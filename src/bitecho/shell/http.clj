@@ -2014,7 +2014,9 @@
                                                  :require-pqc? (boolean (:require-pqc? config))
                                                  :enable-datalog-service-gateway? (boolean (:enable-datalog-service-gateway? config))
                                                  :datalog-service-settlement-mode (or (:datalog-service-settlement-mode config) :burn)
-                                                 :enable-vault-dac-issuance? (boolean (:enable-vault-dac-issuance? config))}
+                                                 :enable-vault-dac-issuance? (boolean (:enable-vault-dac-issuance? config))
+                                                 :enable-plugin-rpc? (boolean (:enable-plugin-rpc? config))
+                                                 :plugin-allow-describe? (boolean (:plugin-allow-describe? config))}
                                 :network-generation (long (or (:network-generation vst)
                                                               (get-in vst [:config :network-generation])
                                                               (:network-generation config)

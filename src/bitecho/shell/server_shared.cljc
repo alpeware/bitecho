@@ -2053,7 +2053,9 @@
              ["--require-pqc" :require-pqc?]
              ["--require-pqc-validator-qc" :require-pqc-validator-qc?]
              ["--enable-peer-devops-admin" :enable-peer-devops-admin?]
-             ["--enable-vault-dac-issuance" :enable-vault-dac-issuance?]])))
+             ["--enable-vault-dac-issuance" :enable-vault-dac-issuance?]
+             ["--enable-plugin-rpc" :enable-plugin-rpc?]
+             ["--plugin-allow-describe" :plugin-allow-describe?]])))
 
 (defn should-bypass-agent-pre-auth-cookie?
   "Wave 47 (Gate 4): Returns true when an incoming agent connection has already proved
@@ -2528,32 +2530,28 @@
               :security_flags
               (flags/security-flags->wire
                (flags/build-security-flags-echo
-                {:subnet-id sid
-                 :subnet-id-overridden? (boolean (and (some? (:subnet-id cfg))
-                                                      (not= (:subnet-id cfg) "devnet.bitecho.org")))
-                 :trusted-dac-anchors dac-anchors
-                 :trusted-dac-anchors-provenance (if (seq dac-anchors) :config :default)
-                 :trusted-deploy-authorities (opt :trusted-deploy-authorities)
-                 :pin-version (opt :pin-version)
-                 :auto-update-pointer (opt :auto-update-pointer)
-                 :keystore-security-tier (or (:keystore-security-tier rt) :ephemeral-memory)
-                 :principal-id (opt :principal-id)
-                 :sig-alg (opt :sig-alg)
-                 :require-pqc-identity? (boolean (opt :require-pqc-identity?))
-                 :require-pqc? (boolean (opt :require-pqc?))
-                 :require-pqc-validator-qc? (boolean (or (:require-pqc-validator-qc? cfg)
-                                                         (get-in cfg [:validator :require-pqc-validator-qc?])
-                                                         (:require-pqc-validator-qc? rt)))
-                 :validator-pqc-qc-ready? (boolean (and (:mldsa65-ready? rt) (seq validator-keys)))
-                 :envelope-v2-read? (boolean (:envelope-v2-read? env2-pol true))
-                 :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol true))
-                 :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol true))
-                 :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
-                 :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
-                 :cell-shadow-mode cs-mode
-                 :enable-datalog-service-gateway? (boolean (opt :enable-datalog-service-gateway?))
-                 :datalog-service-settlement-mode (or (opt :datalog-service-settlement-mode) :burn)
-                 :enable-vault-dac-issuance? (boolean (opt :enable-vault-dac-issuance?))}))
+                (into {:subnet-id sid
+                       :subnet-id-overridden? (boolean (and (some? (:subnet-id cfg))
+                                                            (not= (:subnet-id cfg) "devnet.bitecho.org")))
+                       :trusted-dac-anchors dac-anchors
+                       :trusted-dac-anchors-provenance (if (seq dac-anchors) :config :default)
+                       :keystore-security-tier (or (:keystore-security-tier rt) :ephemeral-memory)
+                       :require-pqc-validator-qc? (boolean (or (:require-pqc-validator-qc? cfg)
+                                                               (get-in cfg [:validator :require-pqc-validator-qc?])
+                                                               (:require-pqc-validator-qc? rt)))
+                       :validator-pqc-qc-ready? (boolean (and (:mldsa65-ready? rt) (seq validator-keys)))
+                       :envelope-v2-read? (boolean (:envelope-v2-read? env2-pol true))
+                       :envelope-v2-emit? (boolean (:envelope-v2-emit? env2-pol true))
+                       :envelope-v2-pin-enforce? (boolean (:envelope-v2-pin-enforce? env2-pol true))
+                       :pre-auth-cookie-enforce? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-enforce?]))
+                       :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
+                       :cell-shadow-mode cs-mode
+                       :datalog-service-settlement-mode (or (opt :datalog-service-settlement-mode) :burn)}
+                      (concat (map (fn [k] [k (opt k)])
+                                   [:trusted-deploy-authorities :pin-version :auto-update-pointer :principal-id :sig-alg])
+                              (map (fn [k] [k (boolean (opt k))])
+                                   [:require-pqc-identity? :require-pqc? :enable-datalog-service-gateway?
+                                    :enable-vault-dac-issuance? :enable-plugin-rpc? :plugin-allow-describe?])))))
               :cell_shadow (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode)
               :envelope_v2 env2-sz
               :config_pointer (when live-st (deploy/statusz-config-pointer-summary live-st))
@@ -2591,25 +2589,23 @@
       :max-old-space-mb max-old-space-mb
       :os (:os-telemetry rt-metrics)
       :os-threshold-counts (get-in rt-metrics [:os-threshold-state :counts])
-      :off-heap-attribution {:agent-conns-count agent-conns-cnt
-                             :peer-ice-pwds-count ice-pwds-cnt
-                             :passthrough-active-pairs (count (:active-pairs pt-reg))
-                             :hot-blob-cache-bytes hot-blob-bytes
-                             :relay-queue-bytes relay-q-bytes
-                             :datachannel-queue-bytes dc-q-bytes
-                             :snapshot-scratch-ab-bytes scratch-ab-bytes
-                             :state-machine-ab-bytes st-ab-bytes
-                             :datachannel-session-ab-bytes dc-sess-ab-bytes
-                             :tls-http-static-ab-bytes tls-ab-bytes
-                             :node-runtime-baseline-ab-bytes (:node-runtime-baseline-ab-bytes mem-acct)
-                             :v8-pending-gc-ab-bytes (:v8-pending-gc-ab-bytes mem-acct)
-                             :attributed-array-buffers-bytes (:attributed-array-buffers-bytes mem-acct)
-                             :array-buffers-bytes (when has-mem-raw? (:array-buffers-bytes memory))
-                             :external-bytes (when has-mem-raw? (:external-bytes memory))
-                             :unattributed-array-buffers-bytes (:unattributed-array-buffers-bytes mem-acct)
-                             :unattributed-ab-pct (:unattributed-ab-pct mem-acct)
-                             :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)
-                             :missing-sources all-missing}
+      :off-heap-attribution (into {:agent-conns-count agent-conns-cnt
+                                   :peer-ice-pwds-count ice-pwds-cnt
+                                   :passthrough-active-pairs (count (:active-pairs pt-reg))
+                                   :hot-blob-cache-bytes hot-blob-bytes
+                                   :relay-queue-bytes relay-q-bytes
+                                   :datachannel-queue-bytes dc-q-bytes
+                                   :snapshot-scratch-ab-bytes scratch-ab-bytes
+                                   :state-machine-ab-bytes st-ab-bytes
+                                   :datachannel-session-ab-bytes dc-sess-ab-bytes
+                                   :tls-http-static-ab-bytes tls-ab-bytes
+                                   :array-buffers-bytes (when has-mem-raw? (:array-buffers-bytes memory))
+                                   :external-bytes (when has-mem-raw? (:external-bytes memory))
+                                   :missing-sources all-missing}
+                                  (map (fn [k] [k (get mem-acct k)]))
+                                  [:node-runtime-baseline-ab-bytes :v8-pending-gc-ab-bytes
+                                   :attributed-array-buffers-bytes :unattributed-array-buffers-bytes
+                                   :unattributed-ab-pct :unattributed-rss-bytes-heuristic])
       :storage {:state-bytes (long (:last-snapshot-bytes rt-metrics 0))
                 :cache-bytes (long0 hot-blob-bytes)
                 :cache-entries (count (or (:entries blob-store) {}))
@@ -2645,26 +2641,24 @@
   [err]
   (if (= :poll-epoch-unsynced err) 503 403))
 
+(defn- build-relay-auth-event
+  [ev-type m ks current-epoch now-ms]
+  (cond-> (assoc (select-keys m (into [:pubkey :timestamp-ms :nonce :signature] ks))
+                 :type ev-type :now-ms now-ms)
+    (some? (:raw-poll-epoch m)) (assoc :poll-epoch (:raw-poll-epoch m))
+    (integer? current-epoch) (assoc :current-epoch current-epoch)))
+
 (defn build-relay-poll-event
   "Builds canonical `:relay-poll` reducer event from `parse-relay-poll-inputs` result."
-  [{:keys [pubkey since-seq since-broadcast-seq raw-poll-epoch timestamp-ms nonce signature subnets]}
-   current-epoch now-ms]
-  (cond-> {:type :relay-poll :pubkey pubkey :since-seq since-seq
-           :since-broadcast-seq since-broadcast-seq :timestamp-ms timestamp-ms
-           :nonce nonce :signature signature :now-ms now-ms}
-    (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-    (integer? current-epoch) (assoc :current-epoch current-epoch)
-    (seq subnets) (assoc :subnets subnets)))
+  [m current-epoch now-ms]
+  (cond-> (build-relay-auth-event :relay-poll m [:since-seq :since-broadcast-seq] current-epoch now-ms)
+    (seq (:subnets m)) (assoc :subnets (:subnets m))))
 
 (defn build-relay-ack-event
   "Builds canonical `:relay-ack` reducer event from `parse-relay-ack-inputs` result."
-  [{:keys [pubkey ack-seq ack-broadcast-seq raw-poll-epoch timestamp-ms nonce signature]}
-   current-epoch now-ms]
-  (cond-> {:type :relay-ack :pubkey pubkey :ack-seq ack-seq
-           :timestamp-ms timestamp-ms :nonce nonce :signature signature :now-ms now-ms}
-    (some? raw-poll-epoch) (assoc :poll-epoch raw-poll-epoch)
-    (integer? current-epoch) (assoc :current-epoch current-epoch)
-    (pos? (long0 ack-broadcast-seq)) (assoc :ack-broadcast-seq ack-broadcast-seq)))
+  [m current-epoch now-ms]
+  (cond-> (build-relay-auth-event :relay-ack m [:ack-seq] current-epoch now-ms)
+    (pos? (long0 (:ack-broadcast-seq m))) (assoc :ack-broadcast-seq (:ack-broadcast-seq m))))
 
 (defn merge-cached-chain-state-snapshots
   "Merges freshly fetched validator snapshots with non-stale (<60s) cached snapshots, fresh-wins."

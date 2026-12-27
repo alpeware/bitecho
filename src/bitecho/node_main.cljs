@@ -18,6 +18,7 @@
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
@@ -4376,7 +4377,7 @@
   (if-not (and (ln-shared/non-blank-str? state-dir) (map? record))
     {:ok? false :error :rpc-wal-write-failed :detail "invalid-state-dir-or-record"}
     (try
-      (node-shell/append-service-gateway-wal-str! state-dir (str (pr-str record) "\n"))
+      (node-shell/append-service-gateway-wal-str! state-dir (str (pr-str (service-gw/hex-normalize-proof record)) "\n"))
       {:ok? true}
       (catch :default e
         {:ok? false :error :rpc-wal-write-failed :detail (or (when e (.-message e)) (str e))}))))
@@ -4442,8 +4443,16 @@
           {:registry (:registry reloaded)
            :sources (:sources reloaded)
            :reply-routes {}})
-        (catch :default _
-          {:registry (plugin-rpc/init-plugin-registry init-opts) :sources {} :reply-routes {}})))))
+        (catch :default e
+          (emit-stderr-diagnose!
+           {:reason :plugin-pins-reload-failed
+            :path pfile
+            :error (peer-rpc/sanitize-error-detail (or (when e (.-message e)) (str e)))})
+          {:registry (-> (plugin-rpc/init-plugin-registry init-opts)
+                         (update-in [:diagnostics :plugin-pins-reload-failed] inc0)
+                         (assoc-in [:diagnostics :last-error] :plugin-pins-reload-failed))
+           :sources {}
+           :reply-routes {}})))))
 
 (defn- parse-caps-csv
   [raw]
@@ -4478,20 +4487,19 @@
         state-dir (or (:state-dir ctx) (get-in ctx [:opts :state-dir]))
         sub (str/lower-case (str (or (get cmd-map "subcommand") "list")))
         svc (get cmd-map "service_id")
-        now-ms (.now js/Date)]
+        now-ms (.now js/Date)
+        err-done #(done-fn (merge {"ok" false "error" %1} %2))]
     (if-not rt-atom
-      (done-fn {"ok" false "error" "plugin-runtime-unavailable"})
+      (err-done "plugin-runtime-unavailable" nil)
       (let [raw-price (get cmd-map "price_ech")
             parsed-price (when (some? raw-price)
-                           (let [s (str/trim (str raw-price))]
-                             (if (re-matches #"^\d+$" s)
-                               (let [n (js/Number s)]
-                                 (if (service-gw/safe-ech-int? n)
-                                   {:ok? true :val n}
-                                   {:ok? false :error "plugin-invalid-price-ech"}))
+                           (let [s (str/trim (str raw-price))
+                                 n (when (re-matches #"^\d+$" s) (js/Number s))]
+                             (if (and n (service-gw/safe-ech-int? n))
+                               {:ok? true :val n}
                                {:ok? false :error "plugin-invalid-price-ech"})))]
-        (if (and (some? parsed-price) (not (:ok? parsed-price)))
-          (done-fn {"ok" false "error" (:error parsed-price)})
+        (if (and parsed-price (not (:ok? parsed-price)))
+          (err-done (:error parsed-price) nil)
           (let [op-price (:val parsed-price)
                 op-settle (when-let [m (get cmd-map "settlement_mode")]
                             (keyword (str/lower-case (str/trim (str m)))))
@@ -4506,18 +4514,7 @@
                                         ev)
                                   fx-box (volatile! [])
                                   gw-fx-box (volatile! [])
-                                  reg-entry (fn [gw entry]
-                                              (let [b (:active entry)]
-                                                (if-not (map? b)
-                                                  [gw []]
-                                                  (let [ov0 (if (map? (:pricing-override entry)) (:pricing-override entry) {})
-                                                        eff-p (long (if (some? (:price-ech ov0)) (:price-ech ov0) (or (get-in b [:manifest :price-ech]) 0)))
-                                                        eff-m (or (:settlement-mode ov0) (if (pos? eff-p) :escrow :burn))
-                                                        ov (cond-> (assoc ov0 :advertise? (boolean (:advertise? entry)))
-                                                             (and (= :escrow eff-m) (:provider-principal gw) (nil? (:recipient-principal ov0)))
-                                                             (assoc :recipient-principal (:provider-principal gw)))]
-                                                    (service-gw/transition-gateway
-                                                     gw {:type :register-service :service (plugin-rpc/resolve-plugin-service-spec b ov)})))))
+                                  reg-entry plugin-rpc/register-plugin-entry-in-gateway
                                   reg' (swap! rt-atom
                                               (fn [rt]
                                                 (let [cur (or (get-in rt [:plugin-rpc :registry])
@@ -4610,16 +4607,14 @@
                                           "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
             (case sub
               "list"
-              (let [plugins (get-in @rt-atom [:plugin-rpc :registry :plugins] {})]
-                (done-fn {"ok" true
-                          "plugins" (mapv (fn [[k p]]
-                                            {"service_id" k
-                                             "enabled" (boolean (:enabled? p))
-                                             "version" (get-in p [:active :manifest :version])
-                                             "manifest_cid" (get-in p [:active :manifest-cid])
-                                             "source_cid" (get-in p [:active :source-cid])
-                                             "lkg_version" (get-in p [:lkg :manifest :version])})
-                                          plugins)}))
+              (done-fn {"ok" true
+                        "plugins" (mapv (fn [[k p]]
+                                          (let [a (:active p)]
+                                            {"service_id" k "enabled" (boolean (:enabled? p))
+                                             "version" (get-in a [:manifest :version])
+                                             "manifest_cid" (:manifest-cid a) "source_cid" (:source-cid a)
+                                             "lkg_version" (get-in p [:lkg :manifest :version])}))
+                                        (get-in @rt-atom [:plugin-rpc :registry :plugins] {}))})
 
               "status"
               (let [reg (get-in @rt-atom [:plugin-rpc :registry] (plugin-rpc/init-plugin-registry))]
@@ -4629,14 +4624,11 @@
                           "diagnostics" (:diagnostics reg)}))
 
               "install"
-              (let [mfile (get cmd-map "manifest_file")
-                    sfile (get cmd-map "source_file")
-                    mcid (get cmd-map "manifest_cid")
-                    auth (get cmd-map "authority")
-                    ptr-path (get cmd-map "pointer_path")
-                    local-only? (true? (get cmd-map "local_only"))
-                    req-sub (get cmd-map "subnet_id")
-                    caps (parse-caps-csv (get cmd-map "grant_caps"))
+              (let [{mfile "manifest_file" sfile "source_file" mcid "manifest_cid"
+                     auth "authority" ptr-path "pointer_path" req-sub "subnet_id"
+                     raw-local "local_only" raw-caps "grant_caps"} cmd-map
+                    local-only? (true? raw-local)
+                    caps (parse-caps-csv raw-caps)
                     core-st (:core @rt-atom)
                     do-install! (fn [mbytes sbytes scid sstr actual-auth op-pol]
                                   (apply-ev! {:type :install-plugin :manifest-bytes mbytes :expected-manifest-cid mcid
@@ -4647,15 +4639,21 @@
                 (cond
                   (and (string? ptr-path) (string? mcid) (string? auth) (string? req-sub))
                   (let [ptr (get-in core-st [:artifact-pointers [req-sub ptr-path]])
-                        vptr (plugin-rpc/verify-signed-pointer-for-plugin-install ptr mcid req-sub ptr-path)]
+                        vptr (plugin-rpc/verify-signed-pointer-for-plugin-install
+                              ptr mcid req-sub ptr-path
+                              {:rotation-registry (:rotation-registry core-st)
+                               :require-pqc? (boolean (:require-pqc? core-st))
+                               :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
+                               :now-epoch (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
+                               :now-ms now-ms})]
                     (if-not (:ok? vptr)
-                      (done-fn {"ok" false "error" (name (:error vptr)) "detail" (:detail vptr)})
+                      (err-done (name (:error vptr)) {"detail" (:detail vptr)})
                       (let [blob-bs #(get-in core-st [:artifact-blobs % :blob/bytes] (get-in core-st [:blobs % :blob/bytes]))
                             mbytes (blob-bs mcid)
                             scid (:source-cid (when mbytes (try (edn/read-string {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil))))
                             sbytes (when scid (blob-bs scid))]
                         (if-not (and mbytes sbytes)
-                          (done-fn {"ok" false "error" "plugin-artifact-blobs-not-hydrated" "manifest_cid" mcid "source_cid" scid})
+                          (err-done "plugin-artifact-blobs-not-hydrated" {"manifest_cid" mcid "source_cid" scid})
                           (do-install! mbytes sbytes scid (fressian/bytes->utf8 sbytes) (:actual-authority vptr)
                                        {:granted-capabilities caps :caller-policy {:required-subnet req-sub :allow-dac-scope? true}})))))
 
@@ -4667,12 +4665,11 @@
                                    (cond-> {:granted-capabilities caps}
                                      req-sub (assoc :caller-policy {:required-subnet req-sub :allow-dac-scope? true}))))
                     (catch :default e
-                      (done-fn {"ok" false "error" "plugin-file-read-failed"
-                                "detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))
+                      (err-done "plugin-file-read-failed" {"detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))
 
                   :else
-                  (done-fn {"ok" false "error" "missing-install-args"
-                            "required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
+                  (err-done "missing-install-args"
+                            {"required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
 
               "enable" (apply-ev! (cond-> {:type :enable-plugin :service-id svc :now-ms now-ms}
                                     (contains? cmd-map "advertise")
@@ -4681,7 +4678,7 @@
               "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
               "rollback" (apply-ev! {:type :rollback-plugin :service-id svc :now-ms now-ms} nil)
               "remove" (apply-ev! {:type :remove-plugin :service-id svc :now-ms now-ms} nil)
-              (done-fn {"ok" false "error" "unknown-plugin-subcommand" "subcommand" sub}))))))))
+              (err-done "unknown-plugin-subcommand" {"subcommand" sub}))))))))
 
 (defn- handle-ctl-service-node!
   "BIP-057 Phase 2 (`Lumen H2`): Local & remote `ctl service <list|quote>` handler for dry-run
@@ -4733,12 +4730,10 @@
    `(:enable-plugin-rpc? opts)` (default OFF) and single-authority `runtime-atom` (`[:plugin-rpc]`)."
   [runtime-atom opts send-reply-fn! req-evt]
   (when (true? (:enable-plugin-rpc? opts))
-    (let [op-str (str (or (get req-evt "op") ""))
+    (let [{raw-op "op" sid-wire "session_id" sender "from" req-id "req_id" raw-p "payload"} req-evt
+          op-str (str (or raw-op ""))
           op-kw (peer-rpc/normalize-op op-str)
-          sid-wire (get req-evt "session_id")
-          sender (get req-evt "from")
-          req-id (get req-evt "req_id")
-          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
+          raw-payload (if (map? raw-p) raw-p {})
           now-ms (.now js/Date)
           core-st (:core @runtime-atom)
           member-subs (set (hub-ops/verified-member-subnets-for-peer core-st sender))
@@ -4749,6 +4744,7 @@
                           ok? (assoc "result" (or data {}))
                           (map? rcpt) (assoc "settlement_receipt" rcpt)
                           (not ok?) (assoc "error" (if (keyword? err-kw) (name err-kw) (str (or err-kw "plugin-rpc-error")))))))
+          fail-req! #(reply-for! sid-wire req-id op-str false nil % nil)
           step-gw! (fn [ev]
                      (server-shared/step-atom-in!
                       runtime-atom [:service-gateway]
@@ -4759,7 +4755,8 @@
                   runtime-atom [:plugin-rpc :registry]
                   #(plugin-rpc/transition-plugin-registry
                     (or % (plugin-rpc/init-plugin-registry))
-                    {:type :describe-plugins :sender sender :member-subnets member-subs :now-ms now-ms}))
+                    {:type :describe-plugins :sender sender :member-subnets member-subs
+                     :rotation-registry (:rotation-registry core-st) :now-ms now-ms}))
               desc-fx (first-fx fx :send-plugin-describe)]
           (if desc-fx
             (reply-for! sid-wire req-id op-str true {:plugins (:plugins desc-fx)} nil nil)
@@ -4781,13 +4778,16 @@
               local-ch-id (when (map? wire-payment)
                             (or (:dac-id wire-payment) (get wire-payment "dac_id") (get wire-payment "dac-id")))
               ch-meta (service-gw/resolve-local-channel-meta
-                       core-st local-ch-id cur-ep {:sender sender :settlement-mode (:settlement-mode gw-svc)})
+                       core-st local-ch-id cur-ep {:sender sender :settlement-mode (:settlement-mode gw-svc)
+                                                   :rotation-registry (:rotation-registry core-st)})
               gw-admit-fx (when paid-svc?
                             (step-gw! (cond-> {:type :admit-paid-rpc :sender sender :service-id svc-name :op op-kw
                                                :req-id req-id :payload raw-payload :current-epoch cur-ep :now-ms now-ms
                                                :channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
                                                :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                               :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment}
+                                               :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
+                                               :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
+                                               :rotation-registry (:rotation-registry core-st)}
                                         (some? (:channel-raw-cap ch-meta)) (assoc :channel-raw-cap (:channel-raw-cap ch-meta))
                                         (some? (:channel-spent ch-meta)) (assoc :channel-spent (:channel-spent ch-meta)))))
               wal-admit-res (if (seq gw-admit-fx) (flush-gateway-wal-effects! runtime-atom state-dir gw-admit-fx) {:ok? true})
@@ -4801,33 +4801,49 @@
                                 (when flush? (flush-gateway-wal-effects! runtime-atom state-dir rfx)))))
               _ (when-not (:ok? wal-admit-res) (release-gw! :rpc-wal-write-failed false))]
           (cond
-            unregistered-paid? (reply-for! sid-wire req-id op-str false nil :rpc-service-not-registered nil)
-            (not (:ok? wal-admit-res)) (reply-for! sid-wire req-id op-str false nil :rpc-wal-write-failed nil)
+            unregistered-paid? (fail-req! :rpc-service-not-registered)
+            (not (:ok? wal-admit-res)) (fail-req! :rpc-wal-write-failed)
             gw-cached-fx (reply-for! sid-wire req-id op-str true (:result gw-cached-fx) nil (:settlement-receipt gw-cached-fx))
-            (and paid-svc? gw-diag-fx) (reply-for! sid-wire req-id op-str false nil (:reason gw-diag-fx) nil)
+            (and paid-svc? gw-diag-fx) (fail-req! (:reason gw-diag-fx))
             :else
             (let [fx-box (volatile! [])
                   route-key [(peer-rpc/normalize-pubkey sender) op-kw req-id]]
-              (swap! runtime-atom
-                     (fn [rt]
-                       (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
-                             verified-dac (plugin-rpc/verify-wire-dac-for-plugin-invoke
-                                           (or (get req-evt "dac") (:dac req-evt))
-                                           {:sender sender :trust-anchors (or (:trusted-dac-anchors core-st) #{})
-                                            :current-epoch cur-ep :revoked-dac-ids (or (:revoked-dacs core-st) #{})})
-                             [reg' fx] (plugin-rpc/transition-plugin-registry
-                                        reg {:type :admit-invoke :sender sender :member-subnets member-subs
-                                             :dac verified-dac :op op-kw :req-id req-id :skip-idempotency? paid-svc?
-                                             :payload raw-payload :now-ms now-ms})
-                             queued-or-exec? (and (not (first-fx fx :diagnose)) (not (first-fx fx :return-cached-plugin-response)))]
-                         (vreset! fx-box fx)
-                         (cond-> (assoc-in rt [:plugin-rpc :registry] reg')
-                           queued-or-exec?
-                           (assoc-in [:plugin-rpc :reply-routes route-key]
-                                     (cond-> {:session-id sid-wire :op-str op-str}
-                                       gw-disp-fx (assoc :lease-id (:lease-id gw-disp-fx)
-                                                         :gw-generation (:generation gw-disp-fx)
-                                                         :claim-deadline-epoch (max cur-ep (dec (:channel-expiry-epoch ch-meta))))))))))
+              (let [wire-dac-diag (volatile! nil)]
+                (swap! runtime-atom
+                       (fn [rt]
+                         (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
+                               dac-res (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                                        (or (get req-evt "dac") (:dac req-evt))
+                                        {:sender sender :trust-anchors (or (:trusted-dac-anchors core-st) #{})
+                                         :current-epoch cur-ep :revoked-dac-ids (or (:revoked-dacs core-st) #{})
+                                         :rotation-registry (:rotation-registry core-st)
+                                         :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
+                                         :network-uri (or (:network-uri core-st) "bitecho://devnet")
+                                         :genesis-cid (:network-genesis-cid core-st)
+                                         :op op-kw :return-result? true})
+                               verified-dac (:dac dac-res)
+                               reg-pre (if-let [dg (:diagnose dac-res)]
+                                         (do (vreset! wire-dac-diag dg)
+                                             (-> reg
+                                                 (update-in [:diagnostics (:reason dg)] inc0)
+                                                 (assoc-in [:diagnostics :last-error] (:reason dg))))
+                                         reg)
+                               [reg' fx] (plugin-rpc/transition-plugin-registry
+                                          reg-pre {:type :admit-invoke :sender sender :member-subnets member-subs
+                                                   :rotation-registry (:rotation-registry core-st)
+                                                   :dac verified-dac :op op-kw :req-id req-id :skip-idempotency? paid-svc?
+                                                   :payload raw-payload :now-ms now-ms})
+                               queued-or-exec? (and (not (first-fx fx :diagnose)) (not (first-fx fx :return-cached-plugin-response)))]
+                           (vreset! fx-box fx)
+                           (cond-> (assoc-in rt [:plugin-rpc :registry] reg')
+                             queued-or-exec?
+                             (assoc-in [:plugin-rpc :reply-routes route-key]
+                                       (cond-> {:session-id sid-wire :op-str op-str}
+                                         gw-disp-fx (assoc :lease-id (:lease-id gw-disp-fx)
+                                                           :gw-generation (:generation gw-disp-fx)
+                                                           :claim-deadline-epoch (max cur-ep (dec (:channel-expiry-epoch ch-meta))))))))))
+                (when-let [dg @wire-dac-diag]
+                  (emit-stderr-diagnose! dg)))
               (let [fx @fx-box
                     cached-fx (first-fx fx :return-cached-plugin-response)
                     exec-fx (first-fx fx :execute-plugin-invoke)
@@ -4843,8 +4859,9 @@
                   ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`, `Axiom L2`)
                   (loop [cur-exec exec-fx initial? true]
                     (when cur-exec
-                      (let [svc (:service-id cur-exec)
-                            rkey [(:sender cur-exec) (:op cur-exec) (:req-id cur-exec)]
+                      (let [{svc :service-id e-sender :sender e-op :op e-req :req-id e-seq :service-seq
+                             e-gen :generation e-sgen :service-generation e-caps :capabilities} cur-exec
+                            rkey [e-sender e-op e-req]
                             rt-snap @runtime-atom
                             lease-id (get-in rt-snap [:plugin-rpc :reply-routes rkey :lease-id])
                             ;; Re-verify reserve liveness before executing promoted queued calls (`Twin B H2`)
@@ -4860,9 +4877,9 @@
                                        (sci-plugin/eval-plugin-invocation
                                         {:source src-str
                                          :handler-symbol (get-in active-plug [:manifest :handler-symbol])
-                                         :ctx {:sender (:sender cur-exec) :service-id svc :op (:op cur-exec) :req-id (:req-id cur-exec)
-                                               :service-seq (:service-seq cur-exec) :ts-ms (.now js/Date) :state (:state cur-exec)}
-                                         :payload (:payload cur-exec) :capabilities (:capabilities cur-exec) :bounds (:bounds cur-exec)
+                                         :ctx {:sender e-sender :service-id svc :op e-op :req-id e-req
+                                               :service-seq e-seq :ts-ms (.now js/Date) :state (:state cur-exec)}
+                                         :payload (:payload cur-exec) :capabilities e-caps :bounds (:bounds cur-exec)
                                          :artifact-ro-fn (fn [{:keys [subnet cid path max-bytes]}]
                                                            (let [t (or cid (get-in cur-core [:artifact-pointers [subnet path] :pointer/target]))
                                                                  bs (when t (get-in cur-core [:artifact-blobs t :blob/bytes] (get-in cur-core [:blobs t :blob/bytes])))]
@@ -4870,9 +4887,11 @@
                                                                    (> (fressian/count-bytes bs) max-bytes) {:ok? false :error :artifact-too-large}
                                                                    :else {:ok? true :text (ln-shared/try-nil fressian/bytes->utf8 bs)})))
                                          :operator-artifact-policy {:allowed-subnets (set (keep identity [(get-in active-plug [:effective-caller-policy :required-subnet])]))
-                                                                    :allowed-prefixes ["plans/" "docs/"]}
-                                         :caller-authorized-subnets (set (hub-ops/verified-member-subnets-for-peer cur-core (:sender cur-exec)))
-                                         :snapshot (when (contains? (:capabilities cur-exec) :cap/snapshot-ro)
+                                                                    :allowed-prefixes (or (get-in cur-core [:peer-rpc-state :policy :plugin-artifact-ro-prefixes])
+                                                                                          (:plugin-artifact-ro-prefixes opts)
+                                                                                          ["plans/" "docs/"])}
+                                         :caller-authorized-subnets (set (hub-ops/verified-member-subnets-for-peer cur-core e-sender))
+                                         :snapshot (when (contains? e-caps :cap/snapshot-ro)
                                                      {:status {:finalized-epoch (:finalized-epoch cur-core) :version (or (:version cur-core) "unknown")}
                                                       :peers (:sessions cur-core)})}))
                             out-box (volatile! nil)]
@@ -4880,9 +4899,9 @@
                                (fn [rt]
                                  (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
                                        [reg' cfx] (plugin-rpc/transition-plugin-registry
-                                                   reg (merge {:type :complete-invoke :service-id svc :sender (:sender cur-exec)
-                                                               :req-id (:req-id cur-exec) :generation (:generation cur-exec)
-                                                               :service-generation (:service-generation cur-exec) :now-ms (.now js/Date)}
+                                                   reg (merge {:type :complete-invoke :service-id svc :sender e-sender
+                                                               :req-id e-req :generation e-gen
+                                                               :service-generation e-sgen :now-ms (.now js/Date)}
                                                               eval-res))
                                        res-accepted? (boolean (first-fx cfx :send-peer-rpc-res))
                                        rinfo (get-in rt [:plugin-rpc :reply-routes rkey])
@@ -4894,6 +4913,7 @@
                                                               :now-ms (.now js/Date)
                                                               :current-epoch (long (or (:finalized-epoch (:core rt)) (:epoch (:core rt)) 0))
                                                               :claim-deadline-epoch (:claim-deadline-epoch rinfo)}
+                                                       (fn? (:service-gateway-proof-fn rt)) (assoc :provider-proof-fn (:service-gateway-proof-fn rt))
                                                        (fn? (:service-gateway-sign-fn rt)) (assoc :provider-sign-fn (:service-gateway-sign-fn rt))))
                                                     [(:service-gateway rt) nil])]
                                    (vreset! out-box [cfx rinfo gcfx])
@@ -4908,8 +4928,8 @@
                           (when (and resp (not gw-late-fx))
                             (if target-sid
                               (if-not (:ok? wal-comp-res)
-                                (reply-for! target-sid (:req-id cur-exec) (or (:op-str rt-info) op-str) false nil :rpc-wal-write-failed nil)
-                                (reply-for! target-sid (:req-id cur-exec) (or (:op-str rt-info) op-str)
+                                (reply-for! target-sid e-req (or (:op-str rt-info) op-str) false nil :rpc-wal-write-failed nil)
+                                (reply-for! target-sid e-req (or (:op-str rt-info) op-str)
                                             (boolean (:ok? resp)) (:data resp) (:error resp) (:settlement-receipt gw-send-fx)))
                               (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] inc0)))
                           (recur (first-fx cfx :execute-plugin-invoke) false)))))
@@ -5160,7 +5180,13 @@
                                                            :allow-unsandboxed? (boolean (:mealy-allow-unsandboxed? opts))})
                                                   :procs {}}
                                       :plugin-rpc (load-plugin-pins-node! state-dir opts)
-                                      :service-gateway (load-service-gateway-node! state-dir (:pubkey-hex identity) (:privkey-bytes identity))
+                                      :service-gateway (load-service-gateway-node! state-dir
+                                                                                   (or (:principal-id identity) (:pubkey-hex identity))
+                                                                                   (or (server-shared/identity->server-mldsa65-signer identity)
+                                                                                       (:privkey-bytes identity)))
+                                      :service-gateway-proof-fn (when-let [ps (server-shared/identity->server-mldsa65-signer identity)]
+                                                                  (let [s (assoc ps :context :tx)]
+                                                                    #(some-> (principal/sign-principal-proof s %) :proof service-gw/hex-normalize-proof)))
                                       :service-gateway-sign-fn (when-let [sk (:privkey-bytes identity)]
                                                                  (fn [msg-bytes] (crypto/sign sk msg-bytes)))
                                       :service-gateway-pack-cap-fn (when-let [sk (:privkey-bytes identity)]
@@ -5186,7 +5212,9 @@
                            (swap! state-atom hub-ops/seed-mealy-rpc-policy (:mealy-dev-members opts)))
                        _ (when (true? (:enable-peer-devops-admin? opts))
                            (swap! state-atom hub-ops/enable-peer-devops-admin-policy))
-                       _ (do (swap! state-atom hub-ops/enable-plugin-rpc-policy (true? (:enable-plugin-rpc? opts))) nil)
+                       _ (do (swap! state-atom hub-ops/enable-plugin-rpc-policy
+                                    (true? (:enable-plugin-rpc? opts))
+                                    (true? (:plugin-allow-describe? opts))) nil)
                        _ (ln-shared/load-transport-floor!
                           (cursor runtime-atom [:conn]) state-dir nil
                           {:apply-conn-event! apply-conn-event!

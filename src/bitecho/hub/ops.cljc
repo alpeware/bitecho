@@ -1984,12 +1984,16 @@
                (assoc-in [:policy :enable-devops-admin?] true)))))
 
 (defn enable-plugin-rpc-policy
-  "Syncs `:enable-plugin-rpc?` on `:peer-rpc-state` from boot flag `--enable-plugin-rpc`
-   (default OFF, fail-closed)."
-  [state enabled?]
-  (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))]
-    (assoc state :peer-rpc-state
-           (assoc-in rpc-st [:policy :enable-plugin-rpc?] (boolean enabled?)))))
+  "Syncs `:enable-plugin-rpc?` and `:plugin-allow-describe?` on `:peer-rpc-state` from boot flags
+   `--enable-plugin-rpc` / `--plugin-allow-describe` (default OFF, fail-closed)."
+  ([state enabled?]
+   (enable-plugin-rpc-policy state enabled? false))
+  ([state enabled? allow-describe?]
+   (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))]
+     (assoc state :peer-rpc-state
+            (-> rpc-st
+                (assoc-in [:policy :enable-plugin-rpc?] (boolean enabled?))
+                (assoc-in [:policy :plugin-allow-describe?] (boolean allow-describe?)))))))
 
 (defn handle-peer-rpc-frame-in-session
   "Pure Sans-IO inbound E2EE peer-RPC request/response frame handler.

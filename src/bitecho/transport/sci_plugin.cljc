@@ -17,6 +17,7 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
             [clojure.string :as str]
+            [clojure.walk :as walk]
             [sci.core :as sci]))
 
 (defn- now-ms-default
@@ -71,78 +72,38 @@
                                      {:error :plugin-call-depth-limit
                                       :depth (:depth st)
                                       :max-call-depth max-d})))))
-        exit! (fn []
-                (vswap! (:state meter) update :depth dec)
-                nil)
-        m-str (fn [& xs] (step-tick! 1) (apply prpc/metered-str meter xs))
-        m-concat (fn [& colls] (step-tick! 1) (apply prpc/metered-concat meter colls))
-        m-keys (fn [m] (step-tick! 1) (prpc/metered-keys meter m))
-        m-vals (fn [m] (step-tick! 1) (prpc/metered-vals meter m))
-        m-mapv (fn [f coll] (step-tick! 1) (prpc/metered-mapv meter f coll))
-        m-filterv (fn [pred coll] (step-tick! 1) (prpc/metered-filterv meter pred coll))
-        m-reduce (fn
-                   ([f coll]
-                    (step-tick! 1)
-                    (if (empty? coll)
-                      (f)
-                      (prpc/metered-reduce meter f (first coll) (rest coll))))
-                   ([f init coll]
-                    (step-tick! 1)
-                    (prpc/metered-reduce meter f init coll)))
-        m-split (fn [s delim] (step-tick! 1) (prpc/metered-split meter s delim))
-        m-assoc (fn [m & kvs] (step-tick! 1) (alloc-val! (apply assoc m kvs)))
-        m-assoc-in (fn [m ks v] (step-tick! 1) (alloc-val! (assoc-in m ks v)))
-        m-conj (fn [coll & xs] (step-tick! 1) (alloc-val! (apply conj coll xs)))
+        exit! (fn [] (vswap! (:state meter) update :depth dec) nil)
+        wrap-m (fn [f] (fn [& xs] (step-tick! 1) (apply f meter xs)))
+        wrap-a (fn [f] (fn [& xs] (step-tick! 1) (alloc-val! (apply f xs))))
+        wrap-s (fn [f] (fn [& xs] (step-tick! 1) (apply f xs)))
         m-into (fn [to from]
                  (step-tick! 1)
                  (reduce (fn [acc elem]
                            (step-tick! 1)
                            (prpc/meter-alloc! meter (max 8 (utf8-byte-len (pr-str elem))))
                            (conj acc elem))
-                         to
-                         from))
-        m-merge (fn [& ms] (step-tick! 1) (alloc-val! (apply merge ms)))
-        m-vec (fn [coll]
-                (step-tick! 1)
-                (reduce (fn [acc elem]
-                          (step-tick! 1)
-                          (prpc/meter-alloc! meter (max 8 (utf8-byte-len (pr-str elem))))
-                          (conj acc elem))
-                        []
-                        coll))
-        m-subs (fn
-                 ([s start] (step-tick! 1) (alloc-val! (subs s start)))
-                 ([s start end] (step-tick! 1) (alloc-val! (subs s start end))))
-        str-ns {'lower-case (fn [s] (step-tick! 1) (alloc-val! (str/lower-case s)))
-                'upper-case (fn [s] (step-tick! 1) (alloc-val! (str/upper-case s)))
-                'trim (fn [s] (step-tick! 1) (alloc-val! (str/trim s)))
-                'starts-with? (fn [s sub] (step-tick! 1) (str/starts-with? s sub))
-                'ends-with? (fn [s sub] (step-tick! 1) (str/ends-with? s sub))
-                'includes? (fn [s sub] (step-tick! 1) (str/includes? s sub))
-                'split m-split}
-        core-ns {'__enter__ enter!
-                 '__exit__ exit!
-                 'str m-str
-                 'concat m-concat
-                 'keys m-keys
-                 'vals m-vals
-                 'mapv m-mapv
-                 'filterv m-filterv
-                 'reduce m-reduce
-                 'split m-split
-                 'assoc m-assoc
-                 'assoc-in m-assoc-in
-                 'conj m-conj
-                 'into m-into
-                 'merge m-merge
-                 'vec m-vec
-                 'subs m-subs
-                 'lower-case ('lower-case str-ns)
-                 'upper-case ('upper-case str-ns)
-                 'trim ('trim str-ns)
-                 'starts-with? ('starts-with? str-ns)
-                 'ends-with? ('ends-with? str-ns)
-                 'includes? ('includes? str-ns)}]
+                         to from))
+        m-reduce (fn
+                   ([f coll]
+                    (step-tick! 1)
+                    (if (empty? coll) (f) (prpc/metered-reduce meter f (first coll) (rest coll))))
+                   ([f init coll]
+                    (step-tick! 1)
+                    (prpc/metered-reduce meter f init coll)))
+        str-ns (merge (into {} (map (fn [[k f]] [k (wrap-a f)]))
+                            [['lower-case str/lower-case] ['upper-case str/upper-case] ['trim str/trim]])
+                      (into {} (map (fn [[k f]] [k (wrap-s f)]))
+                            [['starts-with? str/starts-with?] ['ends-with? str/ends-with?] ['includes? str/includes?]])
+                      {'split (wrap-m prpc/metered-split)})
+        core-ns (merge str-ns
+                       {'__enter__ enter! '__exit__ exit! 'reduce m-reduce
+                        'into m-into 'vec #(m-into [] %)}
+                       (into {} (map (fn [[k f]] [k (wrap-m f)]))
+                             [['str prpc/metered-str] ['concat prpc/metered-concat]
+                              ['keys prpc/metered-keys] ['vals prpc/metered-vals]
+                              ['mapv prpc/metered-mapv] ['filterv prpc/metered-filterv]])
+                       (into {} (map (fn [[k f]] [k (wrap-a f)]))
+                             [['assoc assoc] ['assoc-in assoc-in] ['conj conj] ['merge merge] ['subs subs]]))]
     {'clojure.core core-ns
      'clojure.string str-ns}))
 
@@ -197,7 +158,14 @@
             eff-ctx (assoc (or ctx {}) :caps caps-map)
             sci-ctx (sci/init {:namespaces (build-metered-namespaces meter now-fn)
                                :deny defense-in-depth-deny
-                               :classes {}})]
+                               :classes {}})
+            err-res (fn [err stats dur detail]
+                      (cond-> {:ok? false :error err :steps (:steps stats)
+                               :alloc-bytes (:alloc-bytes stats) :duration-ms dur}
+                        detail (assoc :detail detail)))
+            ex-err (fn [err e]
+                     (err-res err (prpc/meter-stats meter) (max 0 (- (long (now-fn)) t0))
+                              (peer-rpc/sanitize-error-detail #?(:clj (.getMessage e) :cljs (.-message e)))))]
         (try
           (doseq [f wrapped-forms]
             (sci/eval-form sci-ctx f))
@@ -205,49 +173,21 @@
                 raw-res (handler-fn eff-ctx (or payload {}))
                 stats (prpc/meter-stats meter)
                 dur (max 0 (- (long (now-fn)) t0))]
-            (if-not (map? raw-res)
-              {:ok? false
-               :error :plugin-invalid-return
-               :steps (:steps stats)
-               :alloc-bytes (:alloc-bytes stats)
-               :duration-ms dur}
-              (if-not (true? (:ok? raw-res))
-                {:ok? false
-                 :error (if (keyword? (:error raw-res)) (:error raw-res) :plugin-exec-failed)
-                 :steps (:steps stats)
-                 :alloc-bytes (:alloc-bytes stats)
-                 :duration-ms dur}
-                (let [san-data (peer-rpc/sanitize-repl-snapshot (or (:data raw-res) {}))
-                      out-bytes (utf8-byte-len (pr-str san-data))]
-                  (if (> out-bytes (:max-output-bytes eff-bounds))
-                    {:ok? false
-                     :error :plugin-output-too-large
-                     :steps (:steps stats)
-                     :alloc-bytes (:alloc-bytes stats)
-                     :duration-ms dur}
-                    (cond-> {:ok? true
-                             :data san-data
-                             :steps (:steps stats)
-                             :alloc-bytes (:alloc-bytes stats)
-                             :duration-ms dur}
-                      (contains? raw-res :next-state)
-                      (assoc :next-state (:next-state raw-res))))))))
+            (cond
+              (not (map? raw-res)) (err-res :plugin-invalid-return stats dur nil)
+              (not (true? (:ok? raw-res)))
+              (err-res (if (keyword? (:error raw-res)) (:error raw-res) :plugin-exec-failed) stats dur nil)
+              :else
+              (let [san-data (peer-rpc/sanitize-repl-snapshot (or (:data raw-res) {}))]
+                (if (> (utf8-byte-len (pr-str san-data)) (:max-output-bytes eff-bounds))
+                  (err-res :plugin-output-too-large stats dur nil)
+                  (cond-> {:ok? true :data san-data :steps (:steps stats)
+                           :alloc-bytes (:alloc-bytes stats) :duration-ms dur}
+                    (contains? raw-res :next-state)
+                    (assoc :next-state
+                           (walk/postwalk #(if (fressian/bytes? %) (fressian/bytes->hex %) %)
+                                          (:next-state raw-res))))))))
           (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
-            (let [d (ex-data e)
-                  stats (prpc/meter-stats meter)]
-              {:ok? false
-               :error (or (:error d) :plugin-eval-error)
-               :detail (peer-rpc/sanitize-error-detail
-                        #?(:clj (.getMessage e) :cljs (.-message e)))
-               :steps (:steps stats)
-               :alloc-bytes (:alloc-bytes stats)
-               :duration-ms (max 0 (- (long (now-fn)) t0))}))
+            (ex-err (or (:error (ex-data e)) :plugin-eval-error) e))
           (catch #?(:clj Throwable :cljs :default) e
-            (let [stats (prpc/meter-stats meter)]
-              {:ok? false
-               :error :plugin-eval-error
-               :detail (peer-rpc/sanitize-error-detail
-                        #?(:clj (.getMessage e) :cljs (.-message e)))
-               :steps (:steps stats)
-               :alloc-bytes (:alloc-bytes stats)
-               :duration-ms (max 0 (- (long (now-fn)) t0))})))))))
+            (ex-err :plugin-eval-error e)))))))

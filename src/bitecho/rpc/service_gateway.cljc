@@ -965,7 +965,7 @@
                          :voucher-nonce (:voucher-nonce lease)
                          :epoch cur-ep
                          :caller-auth (:caller-auth lease)}
-              transient-signer (or (:provider-sign-fn event) (:provider-privkey event))]
+              transient-signer (or (:provider-proof-fn event) (:provider-sign-fn event) (:provider-privkey event))]
           (if (nil? transient-signer)
             (let [wal-rec {:kind :release
                            :lease-id lease-id

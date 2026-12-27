@@ -3355,6 +3355,9 @@
             state-atom (server-shared/init-atom-cursor! serve-root-atom [:state] initial-state)
             _ (when (true? (:enable-peer-devops-admin? opts))
                 (swap! state-atom hub-ops/enable-peer-devops-admin-policy))
+            _ (swap! state-atom hub-ops/enable-plugin-rpc-policy
+                     (boolean (:enable-plugin-rpc? opts))
+                     (boolean (:plugin-allow-describe? opts)))
             _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))
                 (maybe-auto-restore-corrupt-state!
                  state-atom identity state-file

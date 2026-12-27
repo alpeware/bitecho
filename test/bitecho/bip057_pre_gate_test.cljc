@@ -6,11 +6,17 @@
    - Closes `BIP-056` Wave 2b `L1` (`verify-signed-pointer-for-plugin-install` subnet/path scope assertion)."
   (:require
    [bitecho.core.data :as data]
+   [bitecho.core.grant :as grant]
    [bitecho.crypto :as crypto]
+   [bitecho.crypto.pqc :as pqc]
+   [bitecho.crypto.principal :as principal]
    [bitecho.economy.spend-dac :as spend-dac]
    [bitecho.fressian :as fressian]
+   [bitecho.rpc.service-gateway :as service-gw]
    [bitecho.transport.plugin-rpc :as plugin-rpc]
    [bitecho.transport.rpc :as rpc]
+   [clojure.edn :as edn]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [clojure.test.check :as tc]
    [clojure.test.check.generators :as gen]
@@ -319,3 +325,200 @@
           (is (false? (:ok? chk)))
           (is (= 0 (:balance chk)))
           (is (= :voucher-replay (:reason chk))))))))
+
+(deftest gate-hh3a-wire-dac-and-pqc-grant-v1-peer-rpc-test
+  (testing "Gate HH-3a #2 (Nexus #2 + V-HH3-3): wire DAC rotation/never-expires + first-class PQC :grant-v1 :peer-rpc (0x03 & 0x04) + Rule 5 :diagnose"
+    (let [prov (pqc/default-mldsa65-provider)
+          gen-cid (apply str (repeat 64 "a"))
+          net-uri "bitecho://devnet"
+          mk-dsa (fn [tag]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}))
+          issuer-03 (mk-dsa "hh3a-issuer-03")
+          caller-03 (mk-dsa "hh3a-caller-03")
+          ms-kps (mapv #(pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "hh3a-ms-" %)))) [1 2 3])
+          ms-res (principal/build-mldsa65-multisig-descriptor 2 (mapv :public-key ms-kps))
+          ms-desc (:descriptor ms-res)
+          ms-pid (:principal-id ms-res)
+          issuer-04 {:signer-alg :multisig-mldsa65
+                     :principal-id ms-pid
+                     :multisig-descriptor ms-desc
+                     :member-signers (mapv (fn [kp]
+                                             {:signer-alg :mldsa65
+                                              :signer-pk (:public-key kp)
+                                              :signer-sk (:private-key kp)})
+                                           (take 2 ms-kps))}
+          g03 (:grant (grant/issue-peer-rpc-grant
+                       issuer-03
+                       {:grant/issuer (:principal-id issuer-03)
+                        :grant/subject (:principal-id caller-03)
+                        :grant/network-uri net-uri
+                        :grant/genesis-cid gen-cid
+                        :grant/subnet "bitecho.org/dev"
+                        :grant/ops #{:capability-invoke :plugin.echo-calc/eval}
+                        :grant/path-glob "plugin/echo-calc/*"
+                        :grant/budget {:kind :none}
+                        :grant/not-before 1
+                        :grant/expires 200}
+                       prov))
+          g04-base {:bitecho/type :grant-v1
+                    :grant/kind :peer-rpc
+                    :grant/issuer ms-pid
+                    :grant/subject (:principal-id caller-03)
+                    :grant/network-uri net-uri
+                    :grant/genesis-cid gen-cid
+                    :grant/subnet "bitecho.org/dev"
+                    :grant/ops #{:capability-invoke :plugin.echo-calc/eval}
+                    :grant/path-glob "plugin/echo-calc/*"
+                    :grant/budget {:kind :none}
+                    :grant/not-before 1
+                    :grant/expires 200
+                    :grant/depth 0}
+          g04-sb (:bytes (principal/signing-bytes "bitecho-grant-v1" net-uri (grant/canonical-grant-body g04-base)))
+          g04-proof (grant/normalize-proof-hex
+                     {:principal-id ms-pid
+                      :signer-alg :multisig-mldsa65
+                      :multisig-descriptor ms-desc
+                      :member-proofs (mapv #(:proof (principal/sign-principal-proof (assoc % :context :grant) g04-sb prov))
+                                           (:member-signers issuer-04))
+                      :context :grant})
+          g04 (assoc g04-base :grant/id (grant/grant-id g04-base) :grant/proof g04-proof)
+          base-opts {:sender (:principal-id caller-03)
+                     :trust-anchors #{(:principal-id issuer-03) ms-pid}
+                     :current-epoch 50
+                     :revoked-ids #{}
+                     :require-pqc-identity? true
+                     :network-uri net-uri
+                     :genesis-cid gen-cid
+                     :dsa-provider prov
+                     :return-result? true}]
+      ;; 0x03 ML-DSA-65 :grant-v1 :peer-rpc succeeds & authorizes plugin caller
+      (let [r03 (plugin-rpc/verify-wire-dac-for-plugin-invoke g03 base-opts)
+            auth03 (plugin-rpc/authorize-plugin-caller
+                    {:required-subnet "bitecho.org/dev" :allow-dac-scope? true}
+                    {:sender (:principal-id caller-03)
+                     :member-subnets #{}
+                     :dac (:dac r03)
+                     :service-id "echo-calc"
+                     :op :plugin.echo-calc/eval})]
+        (is (true? (:ok? r03)) (pr-str r03))
+        (is (true? (get-in r03 [:dac :verified?])))
+        (is (true? (:ok? auth03)) (pr-str auth03)))
+      ;; 0x04 Multisig ML-DSA-65 :grant-v1 :peer-rpc succeeds & authorizes plugin caller
+      (let [r04 (plugin-rpc/verify-wire-dac-for-plugin-invoke g04 base-opts)
+            auth04 (plugin-rpc/authorize-plugin-caller
+                    {:required-subnet "bitecho.org/dev" :allow-dac-scope? true}
+                    {:sender (:principal-id caller-03)
+                     :member-subnets #{}
+                     :dac (:dac r04)
+                     :service-id "echo-calc"
+                     :op :plugin.echo-calc/eval})]
+        (is (true? (:ok? r04)) (pr-str r04))
+        (is (true? (get-in r04 [:dac :verified?])))
+        (is (true? (:ok? auth04)) (pr-str auth04)))
+      ;; Forged / revoked / expired grant emits structured Rule 5 :diagnose
+      (let [r-rev (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                   g03 (assoc base-opts :revoked-ids #{(:grant/id g03)}))
+            r-exp (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                   g03 (assoc base-opts :current-epoch 250))
+            diag-box (volatile! nil)
+            r-cb (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                  (assoc g03 :grant/expires 999)
+                  (-> base-opts (dissoc :return-result?) (assoc :on-diagnose #(vreset! diag-box %))))]
+        (is (false? (:ok? r-rev)))
+        (is (= :plugin-wire-grant-rejected (get-in r-rev [:diagnose :reason])))
+        (is (false? (:ok? r-exp)))
+        (is (= :plugin-wire-grant-rejected (get-in r-exp [:diagnose :reason])))
+        (is (nil? r-cb))
+        (is (= :plugin-wire-grant-rejected (:reason @diag-box))))
+      ;; Legacy DAC rejected under :require-pqc-identity? true and on never-expires (expires-epoch 0)
+      (let [anc-kp (crypto/generate-keypair)
+            ag-kp (crypto/generate-keypair)
+            anc-hex (fressian/bytes->hex (:public anc-kp))
+            ag-hex (fressian/bytes->hex (:public ag-kp))
+            dac-fields {:anchor-pubkey anc-hex
+                        :agent-pubkey ag-hex
+                        :issued-epoch 10
+                        :expires-epoch 0
+                        :max-spend-per-epoch 0
+                        :scopes ["capability-invoke" "plugin:echo-calc"]}
+            canon-s (data/canonical-dac-string dac-fields)
+            legacy-never-exp (assoc dac-fields
+                                    :dac-id (data/canonical-dac-id dac-fields)
+                                    :signature (fressian/bytes->hex
+                                                (crypto/sign (:private anc-kp) (fressian/utf8->bytes canon-s))))
+            r-never (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                     legacy-never-exp
+                     {:sender ag-hex :trust-anchors #{anc-hex} :current-epoch 20 :return-result? true})
+            r-pqc (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                   legacy-never-exp
+                   {:sender ag-hex :trust-anchors #{anc-hex} :current-epoch 20
+                    :require-pqc-identity? true :return-result? true})]
+        (is (false? (:ok? r-never)))
+        (is (= :plugin-wire-dac-rejected (get-in r-never [:diagnose :reason])))
+        (is (false? (:ok? r-pqc)))
+        (is (= :plugin-wire-dac-rejected (get-in r-pqc [:diagnose :reason]))))
+      ;; Generative tamper check: tampered grants/DACs NEVER verify and ALWAYS emit :diagnose
+      (let [prop-res (tc/quick-check
+                      15
+                      (prop/for-all [bad-exp (gen/choose 201 999)]
+                                    (let [tampered (assoc g03 :grant/expires bad-exp)
+                                          r (plugin-rpc/verify-wire-dac-for-plugin-invoke tampered base-opts)]
+                                      (and (false? (:ok? r))
+                                           (= :plugin-wire-grant-rejected (get-in r [:diagnose :reason]))))))]
+        (is (:pass? prop-res) (pr-str prop-res))))))
+
+(deftest gate-hh3a-paid-plugin-gateway-pqc-provider-proof-wal-test
+  (testing "Gate HH-3a #4 (V-HH3-1): :complete-paid-rpc accepts :provider-proof-fn producing hex-safe PQC WAL (0 #object)"
+    (let [prov (pqc/default-mldsa65-provider)
+          p-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "hh3a-provider-03")))
+          p-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key p-kp)))
+          p-signer {:signer-alg :mldsa65 :signer-pk (:public-key p-kp) :signer-sk (:private-key p-kp)
+                    :principal-id p-pid :context :tx}
+          c-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "hh3a-caller-gw-03")))
+          c-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key c-kp)))
+          c-signer {:signer-alg :mldsa65 :signer-pk (:public-key c-kp) :signer-sk (:private-key c-kp)
+                    :principal-id c-pid}
+          gw0 (service-gw/init-gateway-state {:provider-principal p-pid :signing-configured? true})
+          [gw1 _] (service-gw/transition-gateway
+                   gw0 {:type :register-service
+                        :service {:service-id "echo-calc" :version 1 :ops [:plugin.echo-calc/eval]
+                                  :settlement-mode :burn :recipient-principal p-pid
+                                  :pricing-model :flat :price-ech 5 :reserve-ttl-ms 5000}})
+          svc (get-in gw1 [:services "echo-calc"])
+          quote-map (service-gw/make-quote
+                     {:service-id "echo-calc" :op :plugin.echo-calc/eval
+                      :manifest-cid (:manifest-cid svc) :descriptor-hash (:descriptor-hash svc)
+                      :pricing-model :flat :max-price-ech 5 :settlement-mode :burn
+                      :recipient-principal (:recipient-principal svc) :quoted-epoch 10 :quote-expires-epoch 20})
+          quote-hash (service-gw/compute-quote-hash quote-map)
+          payload {:nums [1 2]}
+          payload-sha (service-gw/canonical-payload-sha256 payload)
+          caller-auth (service-gw/sign-caller-auth
+                       c-signer
+                       {:channel-id "dac-hh3a-1" :seq 1 :max-price-ech 5 :holder c-pid
+                        :settlement-mode :burn :recipient-principal (:recipient-principal svc)
+                        :quote-hash quote-hash :req-id "req-hh3a-1" :payload-sha256 payload-sha})
+          [gw2 afx] (service-gw/transition-gateway
+                     gw1 {:type :admit-paid-rpc
+                          :sender c-pid :service-id "echo-calc" :op :plugin.echo-calc/eval
+                          :req-id "req-hh3a-1" :payload payload :current-epoch 10 :now-ms 1000
+                          :channel-id "dac-hh3a-1" :channel-cap 100 :channel-expiry-epoch 500
+                          :require-pqc-identity? true
+                          :payment {:dac-id "dac-hh3a-1" :seq 1 :max-price-ech 5
+                                    :quote-binding quote-map :caller-auth caller-auth}})
+          disp (first (filter #(= :dispatch-gateway-service (:effect %)) afx))
+          proof-fn #(some-> (principal/sign-principal-proof p-signer % prov) :proof service-gw/hex-normalize-proof)
+          [_ cfx] (service-gw/transition-gateway
+                   gw2 {:type :complete-paid-rpc
+                        :lease-id (:lease-id disp) :generation (:generation disp)
+                        :ok? true :result {:total 6} :now-ms 1100 :current-epoch 10
+                        :provider-proof-fn proof-fn})
+          wal-rec (:record (first (filter #(= :wal-append-fsync (:effect %)) cfx)))
+          wal-str (pr-str wal-rec)
+          rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:effect %)) cfx)))]
+      (is (some? disp) (pr-str afx))
+      (is (map? (:provider-principal-proof rcpt)))
+      (is (not (str/includes? wal-str "#object")) wal-str)
+      (is (= wal-rec (edn/read-string {:readers {}} wal-str))))))

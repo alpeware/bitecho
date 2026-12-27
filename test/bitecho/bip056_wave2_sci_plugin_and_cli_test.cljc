@@ -9,16 +9,25 @@
      `:plugin-step-limit`, `:plugin-call-depth-limit`, literal-delimiter `split`).
    - `S-BIP056-R5`: End-to-end zero-roll lifecycle (`install -> enable -> invoke ->
      upgrade -> rollback -> disable`) + `--enable-plugin-rpc` CLI args/flag inventory."
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.config.flags :as flags]
+            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
             [bitecho.transport.sci-plugin :as sci-plugin]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.edn :as edn]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private pk-auth
   "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -419,3 +428,192 @@
       (is (not (:plugin-allow-describe? p-off)))
       (is (true? (:plugin-allow-describe? p-on)))
       (is (some #{"--plugin-allow-describe"} light-cli/known-command-flags)))))
+
+(defn- make-mldsa65-signer
+  [seed-n]
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "hh3a-mldsa65-" seed-n))))
+        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+    {:signer-alg :mldsa65
+     :signer-pk (:public-key kp)
+     :signer-sk (:private-key kp)
+     :principal-id pid
+     :dsa-provider dsa-prov}))
+
+(defn- make-rotation-reg
+  [prev-id new-id epoch]
+  {:prev->new {prev-id {:v1-id new-id :epoch epoch}}
+   :new->prev {new-id {:prev-id prev-id :epoch epoch}}})
+
+(deftest gate-hh3a-pointer-install-pqc-rotation-expiry-test
+  (testing "Gate HH-3a #1: verify-signed-pointer-for-plugin-install enforces PQC, rotation-registry, and expiry"
+    (let [ed-kp (crypto/generate-keypair)
+          ed-hex (fressian/bytes->hex (:public ed-kp))
+          pqc-s (make-mldsa65-signer 101)
+          b1 (make-bundle 1 echo-calc-v1-source)
+          ed-ptr (data/sign-pointer (:private ed-kp)
+                                    {:pointer/subnet "bitecho.org/dev"
+                                     :pointer/path "plugins/echo-calc.edn"
+                                     :pointer/seq 1
+                                     :pointer/authority ed-hex
+                                     :pointer/target (:manifest-cid b1)
+                                     :pointer/expires-epoch 50
+                                     :pointer/expires 2000
+                                     :pointer/leader-term 1
+                                     :pointer/proof {:proof/type :self}})
+          pqc-body {:pointer/subnet "bitecho.org/dev"
+                    :pointer/path "plugins/echo-calc.edn"
+                    :pointer/seq 1
+                    :pointer/authority (:principal-id pqc-s)
+                    :pointer/target (:manifest-cid b1)
+                    :pointer/expires-epoch 100
+                    :pointer/leader-term 1
+                    :pointer/proof {:proof/type :self}}
+          pqc-canon (data/canonical-pointer-map pqc-body)
+          pqc-payload (data/canonical-pointer-signing-payload pqc-canon)
+          pqc-proof (:proof (principal/sign-principal-proof
+                             (assoc pqc-s :context :pointer)
+                             (crypto/canonical-signing-bytes pqc-payload)
+                             (:dsa-provider pqc-s)))
+          pqc-ptr (assoc pqc-body
+                         :pointer/sig-alg :mldsa65
+                         :pointer/principal-proof pqc-proof)
+          rot-reg (make-rotation-reg ed-hex (:principal-id pqc-s) 10)]
+      ;; Expired by epoch
+      (let [r-exp-ep (prpc/verify-signed-pointer-for-plugin-install
+                      ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
+                      {:now-epoch 50})]
+        (is (false? (:ok? r-exp-ep)))
+        (is (= :pointer-expired (get-in r-exp-ep [:detail :detail]))))
+      ;; Expired by ms
+      (let [r-exp-ms (prpc/verify-signed-pointer-for-plugin-install
+                      ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
+                      {:now-ms 99999999})]
+        (is (false? (:ok? r-exp-ms)))
+        (is (= :pointer-expired (get-in r-exp-ms [:detail :detail]))))
+      ;; Classical Ed25519 rejected under :require-pqc? true
+      (let [r-pqc-req (prpc/verify-signed-pointer-for-plugin-install
+                       ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
+                       {:require-pqc? true :now-epoch 10})]
+        (is (false? (:ok? r-pqc-req)))
+        (is (= :pqc-identity-required (get-in r-pqc-req [:detail :detail]))))
+      ;; Rotated-away authority rejected fail-closed
+      (let [r-rot (prpc/verify-signed-pointer-for-plugin-install
+                   ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
+                   {:rotation-registry rot-reg :now-epoch 10})]
+        (is (false? (:ok? r-rot)))
+        (is (= :plugin-pointer-authority-rotated (:error r-rot))))
+      ;; PQC 0x03 ML-DSA-65 pointer succeeds under :require-pqc-identity? true
+      (let [r-pqc-ok (prpc/verify-signed-pointer-for-plugin-install
+                      pqc-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
+                      {:require-pqc-identity? true :rotation-registry rot-reg :now-epoch 20
+                       :dsa-provider (:dsa-provider pqc-s)})]
+        (is (true? (:ok? r-pqc-ok)) (pr-str r-pqc-ok))
+        (is (= (:principal-id pqc-s) (:actual-authority r-pqc-ok))))
+      ;; Generative expiry boundary check
+      (let [prop-res (tc/quick-check
+                      20
+                      (prop/for-all [now-ep (gen/choose 1 150)]
+                                    (let [r (prpc/verify-signed-pointer-for-plugin-install
+                                             pqc-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn"
+                                             {:require-pqc-identity? true :now-epoch now-ep
+                                              :dsa-provider (:dsa-provider pqc-s)})]
+                                      (if (< now-ep 100)
+                                        (true? (:ok? r))
+                                        (and (false? (:ok? r))
+                                             (= :pointer-expired (get-in r [:detail :detail])))))))]
+        (is (:pass? prop-res) (pr-str prop-res))))))
+
+(deftest gate-hh3a-allowed-peers-rotation-alias-test
+  (testing "Gate HH-3a #3 (V-HH3-2): :allowed-peers rotation-registry alias matching (v0 <-> v1 0x03/0x04)"
+    (let [v0-kp (crypto/generate-keypair)
+          v0-hex (fressian/bytes->hex (:public v0-kp))
+          v1-s (make-mldsa65-signer 202)
+          v1-id (:principal-id v1-s)
+          other-id (:principal-id (make-mldsa65-signer 203))
+          rot-reg (make-rotation-reg v0-hex v1-id 5)
+          pol-v0 {:allowed-peers #{v0-hex} :allow-dac-scope? false}
+          pol-v1 {:allowed-peers #{v1-id} :allow-dac-scope? false}]
+      (is (true? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg}))))
+      (is (true? (:ok? (prpc/authorize-plugin-caller pol-v1 {:sender v0-hex :rotation-registry rot-reg}))))
+      (is (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id}))))
+      (is (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender other-id :rotation-registry rot-reg}))))
+      (let [rev-res (prpc/authorize-plugin-caller
+                     pol-v0 {:sender v1-id :rotation-registry rot-reg :revoked-ids #{v0-hex}})]
+        (is (false? (:ok? rev-res)))
+        (is (= :plugin-caller-revoked (:error rev-res))))
+      (let [prop-res (tc/quick-check
+                      15
+                      (prop/for-all [use-v1-caller? gen/boolean
+                                     use-v1-allow? gen/boolean]
+                                    (let [pol {:allowed-peers #{(if use-v1-allow? v1-id v0-hex)}
+                                               :allow-dac-scope? false}
+                                          caller (if use-v1-caller? v1-id v0-hex)
+                                          r (prpc/authorize-plugin-caller
+                                             pol {:sender caller :rotation-registry rot-reg})]
+                                      (true? (:ok? r)))))]
+        (is (:pass? prop-res) (pr-str prop-res))))))
+
+(deftest gate-hh3a-sci-plugin-next-state-hex-purity-test
+  (testing "Gate HH-3a #7: sci_plugin hex-normalizes raw byte arrays in :next-state (0 #object in EDN)"
+    (let [src "(defn handle [ctx payload]
+                 {:ok? true
+                  :data {:ok true}
+                  :next-state {:raw (:raw payload) :nested {:inner (:raw payload)}}})"
+          prop-res (tc/quick-check
+                    20
+                    (prop/for-all [bs (gen/not-empty (gen/vector (gen/choose 0 255) 1 32))]
+                                  (let [raw-bytes (fressian/utf8->bytes (apply str (map char (map #(mod % 95) bs))))
+                                        res (sci-plugin/eval-plugin-invocation
+                                             {:source src
+                                              :handler-symbol "handle"
+                                              :ctx {:sender pk-caller :service-id "echo-calc" :op :plugin.echo-calc/eval :req-id "r1"}
+                                              :payload {:raw raw-bytes}
+                                              :capabilities #{:cap/kv-scoped}
+                                              :bounds {:max-eval-ms 1000 :max-steps 5000}})
+                                        ns-str (pr-str (:next-state res))
+                                        rt (edn/read-string {:readers {}} ns-str)]
+                                    (and (true? (:ok? res))
+                                         (not (str/includes? ns-str "#object"))
+                                         (string? (:raw rt))
+                                         (= (fressian/bytes->hex raw-bytes) (:raw rt))
+                                         (= (:raw rt) (get-in rt [:nested :inner]))))))]
+      (is (:pass? prop-res) (pr-str prop-res)))))
+
+(deftest gate-hh3a-rule6-flags-and-statusz-observability-test
+  (testing "Gate HH-3a #6 & #7: Rule 6 flags, CLI parsing, /statusz wire keys, and hub-ops policy parity (strictly default-OFF)"
+    (let [reg-by-flag (into {} (map (juxt :flag identity)) flags/flag-registry)]
+      (doseq [[fl k] [["--enable-plugin-rpc" :enable-plugin-rpc?]
+                      ["--plugin-allow-describe" :plugin-allow-describe?]]]
+        (let [entry (get reg-by-flag fl)]
+          (is (some? entry) (str "missing flag in registry: " fl))
+          (is (= k (:config-key entry)))
+          (is (false? (:default entry)))
+          (is (true? (:security-relevant? entry))))))
+    (let [w-off (flags/security-flags->wire (flags/build-security-flags-echo {}))
+          w-on (flags/security-flags->wire
+                (flags/build-security-flags-echo {:enable-plugin-rpc? true
+                                                  :plugin-allow-describe? true}))
+          cli-off (server-shared/parse-window1-pqc-cli-flags [])
+          cli-on (server-shared/parse-window1-pqc-cli-flags ["--enable-plugin-rpc" "--plugin-allow-describe"])
+          sz-off (server-shared/build-full-node-statusz-payload {:cfg {}})
+          sz-on (server-shared/build-full-node-statusz-payload
+                 {:cfg {:enable-plugin-rpc? true :plugin-allow-describe? true}})
+          pol-off (hub-ops/enable-plugin-rpc-policy {} false false)
+          pol-on (hub-ops/enable-plugin-rpc-policy {} true true)]
+      (is (false? (get w-off "plugin_rpc_enabled")))
+      (is (false? (get w-off "plugin_allow_describe")))
+      (is (true? (get w-on "plugin_rpc_enabled")))
+      (is (true? (get w-on "plugin_allow_describe")))
+      (is (not (:enable-plugin-rpc? cli-off)))
+      (is (not (:plugin-allow-describe? cli-off)))
+      (is (true? (:enable-plugin-rpc? cli-on)))
+      (is (true? (:plugin-allow-describe? cli-on)))
+      (is (false? (get-in sz-off [:security_flags "plugin_rpc_enabled"])))
+      (is (false? (get-in sz-off [:security_flags "plugin_allow_describe"])))
+      (is (true? (get-in sz-on [:security_flags "plugin_rpc_enabled"])))
+      (is (true? (get-in sz-on [:security_flags "plugin_allow_describe"])))
+      (is (false? (get-in pol-off [:peer-rpc-state :policy :enable-plugin-rpc?])))
+      (is (false? (get-in pol-off [:peer-rpc-state :policy :plugin-allow-describe?])))
+      (is (true? (get-in pol-on [:peer-rpc-state :policy :enable-plugin-rpc?])))
+      (is (true? (get-in pol-on [:peer-rpc-state :policy :plugin-allow-describe?]))))))

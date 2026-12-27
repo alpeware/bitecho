@@ -77,7 +77,9 @@
          ["--datalog-service-price-ech" :datalog-service-price-ech :long 100 full-only true wired-enforcing]
          ["--datalog-service-settlement-mode" :datalog-service-settlement-mode :string "burn" full-only true wired-enforcing]
          ["--datalog-service-advertise" :datalog-service-advertise? :boolean false full-only true wired-enforcing]
-         ["--enable-vault-dac-issuance" :enable-vault-dac-issuance? :boolean false cli-full true wired-enforcing]]))
+         ["--enable-vault-dac-issuance" :enable-vault-dac-issuance? :boolean false cli-full true wired-enforcing]
+         ["--enable-plugin-rpc" :enable-plugin-rpc? :boolean false all-shells true wired-enforcing]
+         ["--plugin-allow-describe" :plugin-allow-describe? :boolean false all-shells true wired-enforcing]]))
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -256,53 +258,50 @@
 (defn build-security-flags-echo
   "Constructs the canonical EDN `:security-flags` echo map required at startup and in
    `ctl/status` / `/statusz` (BIP-022 §4.1 A.1 + Step 3 Ceremony Window 1)."
-  [{:keys [subnet-id subnet-id-overridden? trusted-dac-anchors trusted-dac-anchors-provenance
-           trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier
-           principal-id sig-alg require-pqc-identity? require-pqc?
-           require-pqc-validator-qc? validator-pqc-qc-ready?
-           envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce?
-           pre-auth-cookie-enforce? pre-auth-cookie-force? cell-shadow-mode
-           enable-datalog-service-gateway? datalog-service-gateway-enabled
-           datalog-service-settlement-mode
-           enable-vault-dac-issuance? vault-dac-issuance-enabled]}]
-  (let [dac-set (parse-anchor-list trusted-dac-anchors)
-        dep-set (parse-anchor-list trusted-deploy-authorities)
-        prov (or trusted-dac-anchors-provenance
-                 (if (seq dac-set) :config :default))
-        read-v2? (if (some? envelope-v2-read?) (boolean envelope-v2-read?) true)
-        emit-v2? (if (some? envelope-v2-emit?) (boolean envelope-v2-emit?) true)
-        pin-enf? (if (some? envelope-v2-pin-enforce?) (boolean envelope-v2-pin-enforce?) true)]
-    {:subnet-id (str (or subnet-id "devnet.bitecho.org"))
-     :subnet-id-overridden? (boolean subnet-id-overridden?)
-     :trusted-dac-anchors (if (seq dac-set) (vec (sort dac-set)) :none)
-     :trusted-dac-anchors-provenance prov
-     :trusted-deploy-authorities (if (seq dep-set) (vec (sort dep-set)) :none)
-     :pin-version (non-blank-str pin-version)
-     :auto-update-pointer (non-blank-str auto-update-pointer)
-     :keystore-security-tier (or keystore-security-tier :ephemeral-memory)
-     :principal-id (non-blank-str principal-id)
-     :sig-alg (non-blank-str sig-alg)
-     :require-pqc-identity? (boolean require-pqc-identity?)
-     :require-pqc? (boolean require-pqc?)
-     :require-pqc-validator-qc? (boolean require-pqc-validator-qc?)
-     :validator-pqc-qc-ready? (boolean validator-pqc-qc-ready?)
-     :envelope-v2-read? read-v2?
-     :envelope-v2-emit? emit-v2?
-     :envelope-v2-pin-enforce? pin-enf?
-     :envelope-v2-pin-status (if pin-enf? :enforcing :disabled)
-     :pre-auth-cookie-enforce? (boolean pre-auth-cookie-enforce?)
-     :pre-auth-cookie-force? (boolean pre-auth-cookie-force?)
-     :pre-auth-cookie-status (cond
-                               (true? pre-auth-cookie-force?) :forced
-                               (true? pre-auth-cookie-enforce?) :enforcing
-                               :else :shadow)
-     :cell-shadow-mode (if (contains? allowed-cell-shadow-modes cell-shadow-mode)
-                         cell-shadow-mode
-                         :disabled)
-     :datalog-service-gateway-enabled (boolean (or enable-datalog-service-gateway? datalog-service-gateway-enabled))
-     :datalog-service-settlement-mode (let [m (or datalog-service-settlement-mode :burn)]
-                                        (if (keyword? m) m (keyword (str/lower-case (str/trim (str m))))))
-     :vault-dac-issuance-enabled (boolean (or enable-vault-dac-issuance? vault-dac-issuance-enabled))}))
+  [opts]
+  (let [dac-set (parse-anchor-list (:trusted-dac-anchors opts))
+        dep-set (parse-anchor-list (:trusted-deploy-authorities opts))
+        def-true #(if (some? (get opts %)) (boolean (get opts %)) true)
+        pin-enf? (def-true :envelope-v2-pin-enforce?)
+        ck-enf? (boolean (:pre-auth-cookie-enforce? opts))
+        ck-frc? (boolean (:pre-auth-cookie-force? opts))
+        cs-mode (:cell-shadow-mode opts)
+        dm (or (:datalog-service-settlement-mode opts) :burn)]
+    (into {:subnet-id (str (or (:subnet-id opts) "devnet.bitecho.org"))
+           :trusted-dac-anchors (if (seq dac-set) (vec (sort dac-set)) :none)
+           :trusted-dac-anchors-provenance (or (:trusted-dac-anchors-provenance opts) (if (seq dac-set) :config :default))
+           :trusted-deploy-authorities (if (seq dep-set) (vec (sort dep-set)) :none)
+           :keystore-security-tier (or (:keystore-security-tier opts) :ephemeral-memory)
+           :envelope-v2-read? (def-true :envelope-v2-read?)
+           :envelope-v2-emit? (def-true :envelope-v2-emit?)
+           :envelope-v2-pin-enforce? pin-enf?
+           :envelope-v2-pin-status (if pin-enf? :enforcing :disabled)
+           :pre-auth-cookie-enforce? ck-enf?
+           :pre-auth-cookie-force? ck-frc?
+           :pre-auth-cookie-status (cond ck-frc? :forced ck-enf? :enforcing :else :shadow)
+           :cell-shadow-mode (if (contains? allowed-cell-shadow-modes cs-mode) cs-mode :disabled)
+           :datalog-service-settlement-mode (if (keyword? dm) dm (keyword (str/lower-case (str/trim (str dm)))))}
+          (concat
+           (map (fn [k] [k (non-blank-str (get opts k))]) [:pin-version :auto-update-pointer :principal-id :sig-alg])
+           (map (fn [k] [k (boolean (get opts k))])
+                [:subnet-id-overridden? :require-pqc-identity? :require-pqc?
+                 :require-pqc-validator-qc? :validator-pqc-qc-ready?])
+           (map (fn [[ek k1 k2]] [ek (boolean (or (get opts k1) (get opts k2)))])
+                [[:datalog-service-gateway-enabled :enable-datalog-service-gateway? :datalog-service-gateway-enabled]
+                 [:vault-dac-issuance-enabled :enable-vault-dac-issuance? :vault-dac-issuance-enabled]
+                 [:plugin-rpc-enabled :enable-plugin-rpc? :plugin-rpc-enabled]
+                 [:plugin-allow-describe :plugin-allow-describe? :plugin-allow-describe]])))))
+
+(def ^:private wire-bool-flags
+  [["subnet_id_overridden" :subnet-id-overridden?]
+   ["require_pqc_identity" :require-pqc-identity?]
+   ["require_pqc" :require-pqc?]
+   ["require_pqc_validator_qc" :require-pqc-validator-qc?]
+   ["validator_pqc_qc_ready" :validator-pqc-qc-ready?]
+   ["datalog_service_gateway_enabled" :datalog-service-gateway-enabled]
+   ["vault_dac_issuance_enabled" :vault-dac-issuance-enabled]
+   ["plugin_rpc_enabled" :plugin-rpc-enabled]
+   ["plugin_allow_describe" :plugin-allow-describe]])
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
@@ -315,33 +314,27 @@
         pin-enf? (b-def-true :envelope-v2-pin-enforce?)
         ck-enf? (b :pre-auth-cookie-enforce?)
         ck-frc? (b :pre-auth-cookie-force?)]
-    {"subnet_id" (:subnet-id echo)
-     "subnet_id_overridden" (b :subnet-id-overridden?)
-     "trusted_dac_anchors" (if (= dac :none) "none" (vec dac))
-     "trusted_dac_anchors_provenance" (name (or (:trusted-dac-anchors-provenance echo) :default))
-     "trusted_deploy_authorities" (if (= dep :none) "none" (vec dep))
-     "pin_version" (:pin-version echo)
-     "auto_update_pointer" (:auto-update-pointer echo)
-     "keystore_security_tier" (name (or (:keystore-security-tier echo) :ephemeral-memory))
-     "principal_id" (:principal-id echo)
-     "sig_alg" (:sig-alg echo)
-     "require_pqc_identity" (b :require-pqc-identity?)
-     "require_pqc" (b :require-pqc?)
-     "require_pqc_validator_qc" (b :require-pqc-validator-qc?)
-     "validator_pqc_qc_ready" (b :validator-pqc-qc-ready?)
-     "env2_read" (b-def-true :envelope-v2-read?)
-     "env2_emit" (b-def-true :envelope-v2-emit?)
-     "env2_pin_enforce" pin-enf?
-     "env2_pin_status" (if pin-enf? "enforcing" "disabled")
-     "pre_auth_cookie_enforce" ck-enf?
-     "pre_auth_cookie_force" ck-frc?
-     "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")
-     "cell_shadow_mode" (name (if (contains? allowed-cell-shadow-modes (:cell-shadow-mode echo))
-                                (:cell-shadow-mode echo)
-                                :disabled))
-     "datalog_service_gateway_enabled" (b :datalog-service-gateway-enabled)
-     "datalog_service_settlement_mode" (name (or (:datalog-service-settlement-mode echo) :burn))
-     "vault_dac_issuance_enabled" (b :vault-dac-issuance-enabled)}))
+    (into {"subnet_id" (:subnet-id echo)
+           "trusted_dac_anchors" (if (= dac :none) "none" (vec dac))
+           "trusted_dac_anchors_provenance" (name (or (:trusted-dac-anchors-provenance echo) :default))
+           "trusted_deploy_authorities" (if (= dep :none) "none" (vec dep))
+           "keystore_security_tier" (name (or (:keystore-security-tier echo) :ephemeral-memory))
+           "env2_read" (b-def-true :envelope-v2-read?)
+           "env2_emit" (b-def-true :envelope-v2-emit?)
+           "env2_pin_enforce" pin-enf?
+           "env2_pin_status" (if pin-enf? "enforcing" "disabled")
+           "pre_auth_cookie_enforce" ck-enf?
+           "pre_auth_cookie_force" ck-frc?
+           "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")
+           "cell_shadow_mode" (name (if (contains? allowed-cell-shadow-modes (:cell-shadow-mode echo))
+                                      (:cell-shadow-mode echo)
+                                      :disabled))
+           "datalog_service_settlement_mode" (name (or (:datalog-service-settlement-mode echo) :burn))}
+          (concat
+           (map (fn [[wk ek]] [wk (get echo ek)])
+                [["pin_version" :pin-version] ["auto_update_pointer" :auto-update-pointer]
+                 ["principal_id" :principal-id] ["sig_alg" :sig-alg]])
+           (map (fn [[wk ek]] [wk (b ek)]) wire-bool-flags)))))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),
@@ -401,44 +394,40 @@
         [:error {:ok? false :error err-kw :flag flag :value raw-val}]
         [:recur (inc i) (assoc acc (get bool-specs flag) parsed)]))))
 
+(defn- parse-strict-bool-flags-loop
+  [args bool-specs init-acc err-kw]
+  (let [argv (vec (or args []))
+        n (count argv)]
+    (loop [i 0 acc init-acc]
+      (if (>= i n)
+        acc
+        (if-let [[tag a b] (parse-strict-bool-token-step argv n i (str (nth argv i)) bool-specs acc err-kw)]
+          (if (= tag :error) a (recur a b))
+          (recur (inc i) acc))))))
+
 (defn parse-envelope-v2-flags
   "Pure strict parser for BIP-059-S5 CLI flags (`--envelope-v2-read`, `--envelope-v2-emit`,
    `--envelope-v2-pin-enforce`). Gate G-A (Wave 49b): defaults unconditionally to `:v 2`
    (`read=true`, `emit=true`, `pin-enforce=true`) at `t=0`. Deprecated `--envelope-v2-pin-persist`
    is accepted cleanly as a rolling-upgrade no-op."
   [args]
-  (let [argv (vec (or args []))
-        n (count argv)
-        bool-specs {"--envelope-v2-read" :envelope-v2-read?
-                    "--envelope-v2-emit" :envelope-v2-emit?
-                    "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce?
-                    "--envelope-v2-pin-persist" :_deprecated-pin-persist?}]
-    (loop [i 0
-           acc {:ok? true :envelope-v2-read? true :envelope-v2-emit? true
-                :envelope-v2-pin-enforce? true}]
-      (if (>= i n)
-        (dissoc acc :_deprecated-pin-persist?)
-        (let [tok (str (nth argv i))]
-          (if-let [[tag a b] (parse-strict-bool-token-step argv n i tok bool-specs acc :invalid-envelope-v2-flag)]
-            (if (= tag :error) a (recur a b))
-            (recur (inc i) acc)))))))
+  (dissoc (parse-strict-bool-flags-loop
+           args
+           {"--envelope-v2-read" :envelope-v2-read? "--envelope-v2-emit" :envelope-v2-emit?
+            "--envelope-v2-pin-enforce" :envelope-v2-pin-enforce? "--envelope-v2-pin-persist" :_deprecated-pin-persist?}
+           {:ok? true :envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-enforce? true}
+           :invalid-envelope-v2-flag)
+          :_deprecated-pin-persist?))
 
 (defn parse-pre-auth-cookie-flags
   "Pure Wave 47 strict CLI parser for `--pre-auth-cookie-enforce` & `--pre-auth-cookie-force`
    (both default `false`). Fails closed on malformed boolean values."
   [args]
-  (let [argv (vec (or args []))
-        n (count argv)
-        bool-specs {"--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?
-                    "--pre-auth-cookie-force" :pre-auth-cookie-force?}]
-    (loop [i 0
-           acc {:ok? true :pre-auth-cookie-enforce? false :pre-auth-cookie-force? false}]
-      (if (>= i n)
-        acc
-        (let [tok (str (nth argv i))]
-          (if-let [[tag a b] (parse-strict-bool-token-step argv n i tok bool-specs acc :invalid-pre-auth-cookie-flag)]
-            (if (= tag :error) a (recur a b))
-            (recur (inc i) acc)))))))
+  (parse-strict-bool-flags-loop
+   args
+   {"--pre-auth-cookie-enforce" :pre-auth-cookie-enforce? "--pre-auth-cookie-force" :pre-auth-cookie-force?}
+   {:ok? true :pre-auth-cookie-enforce? false :pre-auth-cookie-force? false}
+   :invalid-pre-auth-cookie-flag))
 
 (defn- merge-bool-config-override
   "Shared strict config-pointer override validator & merger (`CLI > override > defaults`)."
