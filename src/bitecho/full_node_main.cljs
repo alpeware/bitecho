@@ -35,6 +35,8 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
@@ -6292,17 +6294,28 @@
         auth-sk (kp->sk auth-kp)
         holder-pk (kp->pk-hex holder-kp)
         holder-sk (kp->sk holder-kp)
+        pqc-prov (pqc/default-mldsa65-provider)
+        pqc-kp (pqc/mldsa65-keygen-deterministic (js/Uint8Array. (into-array (range 1 33))))
+        pqc-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key pqc-kp)))
         sm0 (-> (sm/init-state [] auth-pk (config/devnet-6-config))
-                (assoc :epoch 10 :trusted-deploy-authorities #{auth-pk}))
-        ptr (deploy/sign-config-pointer
-             auth-sk
-             {:network "devnet"
-              :seq 1
-              :activate-at-epoch 11
-              :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
-              :domains {:economy {:min-signaling-burn 125}}
-              :policy-theta (assoc deploy/ratified-theta-star :min-signaling-burn 125)
-              :author-pubkey auth-pk})
+                (assoc :epoch 10 :deploy-channel :canary :trusted-deploy-authorities #{pqc-pid}))
+        ptr-draft {:network "devnet"
+                   :seq 1
+                   :activate-at-epoch 11
+                   :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
+                   :domains {:economy {:min-signaling-burn 125}}
+                   :policy-theta (assoc deploy/ratified-theta-star :min-signaling-burn 125)
+                   :author-pubkey pqc-pid}
+        ptr-base (assoc ptr-draft :config-hash
+                        (deploy/sha256-hex (fressian/encode-canonical (deploy/canonical-config-pointer-map ptr-draft))))
+        ptr-proof (:proof (principal/sign-principal-proof
+                           {:signer-alg :mldsa65
+                            :signer-pk (:public-key pqc-kp)
+                            :signer-sk (:private-key pqc-kp)
+                            :context :pointer}
+                           (fressian/encode-canonical (deploy/canonical-config-pointer-signing-payload ptr-base))
+                           pqc-prov))
+        ptr (assoc ptr-base :principal-proof ptr-proof)
         staged (:state (deploy/stage-config-pointer sm0 ptr))
         ticked (:state (sm/handle-event staged {:type :tick :rng (crypto/make-random 42)}))
         audit-check (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail ticked) 11)
