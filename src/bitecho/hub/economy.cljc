@@ -27,25 +27,21 @@
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
+(defn- norm-kw
+  [k]
+  (let [s (if (keyword? k)
+            (if-let [ns (namespace k)] (str ns "/" (name k)) (name k))
+            (str/replace (str k) #"^:+" ""))
+        c (str/replace s #"_" "-")]
+    (if (str/includes? c "/")
+      (let [[ns n] (str/split c #"/" 2)] (keyword ns n))
+      (keyword c))))
+
 (defn- normalize-wire-map
   "Normalizes map keys to hyphenated keywords. Returns nil if `m` is not a map."
   [m]
   (when (map? m)
-    (into {}
-          (for [[k v] m]
-            (let [k-norm (cond
-                           (keyword? k)
-                           (if-let [ns (namespace k)]
-                             (keyword ns (str/replace (name k) #"_" "-"))
-                             (keyword (str/replace (name k) #"_" "-")))
-                           (string? k)
-                           (let [cleaned (str/replace (str/replace k #"^:+" "") #"_" "-")]
-                             (if (str/includes? cleaned "/")
-                               (let [[ns n] (str/split cleaned #"/" 2)]
-                                 (keyword ns n))
-                               (keyword cleaned)))
-                           :else (keyword (str/replace (str k) #"_" "-")))]
-              [k-norm v])))))
+    (into {} (map (fn [[k v]] [(norm-kw k) v])) m)))
 
 (defn- cmd-get [m & ks] (some #(get m %) ks))
 
@@ -95,35 +91,17 @@
   ([sender-pub-hex sender-priv-bytes transfer-opts burn-amount]
    (build-transfer-gossip-envelope sender-pub-hex sender-priv-bytes transfer-opts burn-amount nil))
   ([sender-pub-hex sender-priv-bytes transfer-opts burn-amount pqc-opts]
-   (if (and (map? pqc-opts) (:principal-id pqc-opts))
-     (let [signed-transfer (if-let [dsa (:dsa-provider pqc-opts)]
-                             (account/create-pqc-transfer
-                              (:principal-id pqc-opts)
-                              (:mldsa65-pk-hex pqc-opts)
-                              (:mldsa65-privkey-bytes pqc-opts)
-                              transfer-opts
-                              dsa)
-                             (account/create-pqc-transfer
-                              (:principal-id pqc-opts)
-                              (:mldsa65-pk-hex pqc-opts)
-                              (:mldsa65-privkey-bytes pqc-opts)
-                              transfer-opts))
-           transfer-map (reduce-kv assoc {} signed-transfer)
-           payload-bytes (fressian/encode-canonical {:transfer transfer-map})
-           envelope (common/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
-           thash (account/transfer-hash signed-transfer)]
-       {:envelope envelope
-        :transfer signed-transfer
-        :transfer-hash thash})
-     (let [unsigned (assoc transfer-opts :sender sender-pub-hex)
-           signed-transfer (account/create-transfer sender-priv-bytes unsigned)
-           transfer-map (reduce-kv assoc {} signed-transfer)
-           payload-bytes (fressian/encode-canonical {:transfer transfer-map})
-           envelope (common/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
-           thash (account/transfer-hash signed-transfer)]
-       {:envelope envelope
-        :transfer signed-transfer
-        :transfer-hash thash}))))
+   (let [signed (if (and (map? pqc-opts) (:principal-id pqc-opts))
+                  (if-let [dsa (:dsa-provider pqc-opts)]
+                    (account/create-pqc-transfer (:principal-id pqc-opts) (:mldsa65-pk-hex pqc-opts)
+                                                 (:mldsa65-privkey-bytes pqc-opts) transfer-opts dsa)
+                    (account/create-pqc-transfer (:principal-id pqc-opts) (:mldsa65-pk-hex pqc-opts)
+                                                 (:mldsa65-privkey-bytes pqc-opts) transfer-opts))
+                  (account/create-transfer sender-priv-bytes (assoc transfer-opts :sender sender-pub-hex)))
+         payload-bytes (fressian/encode-canonical {:transfer (reduce-kv assoc {} signed)})]
+     {:envelope (common/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
+      :transfer signed
+      :transfer-hash (account/transfer-hash signed)})))
 
 (defn create-dac
   "Creates a Delegated Agent Certificate (DAC) signed by an anchor cold key."
@@ -227,12 +205,10 @@
 (defn dac-summary
   "Returns a concise JSON-friendly summary map for an attached DAC."
   [dac]
-  (when (map? dac)
-    (let [d (into {} (for [[k v] dac]
-                       [(if (keyword? k) k (keyword (str/replace (name k) #"_" "-"))) v]))]
-      {"dac_id" (:dac-id d)
-       "anchor_pubkey" (:anchor-pubkey d)
-       "expires_epoch" (:expires-epoch d)})))
+  (when-let [d (normalize-wire-map dac)]
+    {"dac_id" (:dac-id d)
+     "anchor_pubkey" (:anchor-pubkey d)
+     "expires_epoch" (:expires-epoch d)}))
 
 (defn gross-up-vault-dac-draw
   "Computes the minimum gross `:vault-spend-dac-spend` draw amount such that after
@@ -271,43 +247,76 @@
                   d)))
             (sort-by #(str (:dac-id %)) (vals (:faucet-spend-dacs state {})))))))
 
+(def ^:private pqc-kw-keys #{:signer-alg :sig-alg :context})
+(def ^:private pqc-byte-keys
+  #{:signer-sk :mldsa65-sk :ed25519-sk :mldsa65-privkey-bytes :mldsa65-sig-priv :ed25519-sig-priv :signing-key})
+
+(defn- norm-pqc-val
+  [v]
+  (cond
+    (map? v)
+    (reduce-kv
+     (fn [m k val']
+       (let [kn (norm-kw k)
+             vn (cond
+                  (and (pqc-kw-keys kn) (string? val')) (norm-kw val')
+                  (and (pqc-byte-keys kn) (string? val'))
+                  (try (basalt/hex->bytes val') (catch #?(:clj Exception :cljs :default) _ val'))
+                  :else (norm-pqc-val val'))]
+         (assoc m kn vn)))
+     {} v)
+    (sequential? v) (mapv norm-pqc-val v)
+    :else v))
+
+(defn- resolve-pqc-opts
+  [cmd-map opts]
+  (or opts (cmd-get cmd-map "pqc_opts" "pqc-opts" :pqc_opts :pqc-opts)))
+
 (defn- build-pqc-vault-proof
   "Builds a hex-normalized `:principal-proof` (`:mldsa65`, `:hybrid-ed25519-mldsa65`, or
-   `:multisig-mldsa65`) over `tuple` under `:context :tx` when PQC signer opts are present."
+   `:multisig-mldsa65`) over `tuple` under `:context :tx` when PQC signer opts are present.
+   Normalizes both keyword-keyed and JSON string-keyed (snake_case/kebab-case) maps."
   [state tuple opts]
-  (let [pqc-signer (or (:pqc-signer opts) (:principal-signer opts) (:pqc-signer state))
-        pre-proof (or (:principal-proof opts) (:principal-proof state))
-        dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+  (let [o (if (map? opts) (norm-pqc-val opts) {})
+        pqc-signer (let [s (or (:pqc-signer o) (:principal-signer o) (:pqc-signer state))]
+                     (when (map? s) (norm-pqc-val s)))
+        pre-proof (let [p (or (:principal-proof o) (:principal-proof state))]
+                    (when (map? p) (norm-pqc-val p)))
+        dsa-prov (or (:dsa-provider o) (pqc/default-mldsa65-provider))
         msg (crypto/canonical-signing-bytes tuple)
-        sign-one #(let [r (principal/sign-principal-proof (assoc % :context :tx) msg dsa-prov)]
-                    (when (:ok? r) (:proof r)))]
+        sign-one #(let [s (cond-> %
+                            (and (nil? (:signer-alg %)) (:sig-alg %)) (assoc :signer-alg (:sig-alg %))
+                            (and (nil? (:signer-pk %)) (:public-key %)) (assoc :signer-pk (:public-key %))
+                            (and (nil? (:signer-sk %)) (or (:signing-key %) (:mldsa65-sig-priv %)))
+                            (assoc :signer-sk (or (:signing-key %) (:mldsa65-sig-priv %))))
+                        r (principal/sign-principal-proof (assoc s :context :tx) msg dsa-prov)]
+                    (when (:ok? r) (:proof r)))
+        pid (or (:principal-id state) (:principal-id o))
+        mldsa-sk (or (:mldsa65-privkey-bytes o) (:mldsa65-sig-priv o) (:signing-key o))
+        pk-raw (or (:mldsa65-pk-hex o) (:public-key o) (:mldsa65-pk o))]
     (some->
      (cond
-       (map? pre-proof) pre-proof
+       pre-proof pre-proof
 
-       (and (map? pqc-signer) (= :multisig-mldsa65 (:signer-alg pqc-signer)))
+       (and pqc-signer (= :multisig-mldsa65 (or (:signer-alg pqc-signer) (:sig-alg pqc-signer))))
        (let [desc (:multisig-descriptor pqc-signer)
-             pid (or (:principal-id pqc-signer) (:principal-id (principal/derive-principal-id :multisig-mldsa65 desc)))
+             mpid (or (:principal-id pqc-signer) (:principal-id (principal/derive-principal-id :multisig-mldsa65 desc)))
              mproofs (vec (keep sign-one (:member-signers pqc-signer)))]
-         (when (and pid (seq mproofs))
-           {:principal-id pid :signer-alg :multisig-mldsa65
+         (when (and mpid (seq mproofs))
+           {:principal-id mpid :signer-alg :multisig-mldsa65
             :multisig-descriptor desc :member-proofs mproofs :context :tx}))
 
-       (map? pqc-signer) (sign-one pqc-signer)
+       pqc-signer (sign-one pqc-signer)
 
-       (and (string? (or (:principal-id state) (:principal-id opts)))
-            (str/starts-with? (or (:principal-id state) (:principal-id opts)) "echp1")
-            (some? (:mldsa65-privkey-bytes opts))
-            (some? (:mldsa65-pk-hex opts)))
-       (let [pk-raw (:mldsa65-pk-hex opts)
-             pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
-             alg (or (:sig-alg opts) (:signer-alg opts) :mldsa65)]
+       (and (string? pid) (str/starts-with? pid "echp1") (some? mldsa-sk) (some? pk-raw))
+       (let [pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
+             alg (or (:sig-alg o) (:signer-alg o) :mldsa65)]
          (sign-one
           (if (= :hybrid-ed25519-mldsa65 alg)
             {:signer-alg :hybrid-ed25519-mldsa65
-             :signer-pk {:ed25519-pk (or (:ed25519-pk opts) (:pubkey state)) :mldsa65-pk pk-bytes}
-             :signer-sk {:ed25519-sk (or (:ed25519-sk opts) (:holder-priv opts)) :mldsa65-sk (:mldsa65-privkey-bytes opts)}}
-            {:signer-alg :mldsa65 :signer-pk pk-bytes :signer-sk (:mldsa65-privkey-bytes opts)}))))
+             :signer-pk {:ed25519-pk (or (:ed25519-pk o) (:pubkey state)) :mldsa65-pk pk-bytes}
+             :signer-sk {:ed25519-sk (or (:ed25519-sk o) (:ed25519-sig-priv o) (:holder-priv o)) :mldsa65-sk mldsa-sk}}
+            {:signer-alg :mldsa65 :signer-pk pk-bytes :signer-sk mldsa-sk}))))
      grant/normalize-proof-hex)))
 
 (defn build-faucet-vault-draw
@@ -403,19 +412,9 @@
                :webauthn-locked
                "Hardware-backed keystore is locked. Tap your YubiKey/WebAuthn authenticator (recoverFromYubiKey) to unlock signing."
                "Private signing key is unavailable or locked. Unlock keystore before invoking signing verbs.")]
-    {:state (common/bump-diag state :keystore-locked-write-rejected)
-     :response {"ok" false
-                "error" "keystore-locked"
-                "verb" (str verb)
-                "keystore_security_tier" tier-str
-                "hint" hint}
-     :effects [{:type :diagnose
-                :effect :diagnose
-                :reason :keystore-locked-write-rejected
-                :keystore-security-tier tier
-                :verb (str verb)}]
-     :net-envelopes []
-     :stdout-events []}))
+    (diag-err-reply state :keystore-locked-write-rejected "keystore-locked"
+                    {"verb" (str verb) "keystore_security_tier" tier-str "hint" hint}
+                    {:keystore-security-tier tier :verb (str verb)})))
 
 (defn exec-transfer
   "Executes a signed balance transfer command."
@@ -425,86 +424,69 @@
   ([state cmd-map privkey-bytes opts]
    (if (nil? privkey-bytes)
      (keystore-locked-result state "transfer")
-     (let [raw-receiver (or (get cmd-map "receiver") (get cmd-map "recipient")
-                            (:receiver cmd-map) (:recipient cmd-map))
-           amount (common/parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)) 0)
+     (let [raw-receiver (cmd-get cmd-map "receiver" "recipient" :receiver :recipient)
+           amount (cmd-long cmd-map 0 "amount" :amount)
            principal-id (or (:principal-id state) (:principal-id opts))
            rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                           (some? (:mldsa65-pk-hex opts)))]
-       (if (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)) (<= amount 0))
+           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))]
+       (cond
+         (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)) (<= amount 0))
          (err-reply state "invalid-transfer-params")
-         (if (and rotated? (not has-mldsa?))
-           (err-reply state "missing-mldsa65-keypair" :transfer-missing-mldsa65-keypair)
-           (let [dac-auth (check-dac-spend-authorization state amount "transfer")]
-             (if-not (:ok? dac-auth)
-               (err-reply state (:error dac-auth))
-               (let [resolved (common/resolve-counterparty state raw-receiver)]
-                 (if-not (:ok? resolved)
-                   (err-reply state (:error resolved))
-                   (let [receiver (:pubkey resolved)
-                         pname (:petname resolved)
-                         burn-amt (common/parse-long-safe (cmd-get cmd-map "burn" :burn) 500)
-                         acct (:account state)
-                         spendable (when acct (common/parse-long-safe (or (:spendable acct) (:balance acct)) 0))]
-                     (if (and acct (< spendable (+ amount burn-amt)))
-                       (err-reply state "insufficient-balance")
-                       (let [seq-num (common/parse-long-safe (or (get cmd-map "seq")
-                                                                 (:seq cmd-map))
-                                                             (inc (long (or (when acct (:seq acct))
-                                                                            (:transfer-seq state)
-                                                                            0))))
-                             deps (vec (or (get cmd-map "deps")
-                                           (:deps cmd-map)
-                                           (when (and acct (seq (:deps acct))) (:deps acct))
-                                           (when-let [prev (:last-transfer-hash state)] [prev])
-                                           []))
-                             net-uri (or (get cmd-map "network_uri")
-                                         (:network-uri cmd-map)
-                                         (:network-uri state)
-                                         (get-in state [:bootstrap :network-uri])
-                                         (config/resolve-network-uri (:subnet-id state)))
-                             pqc-opts (when rotated?
-                                        (cond-> {:principal-id principal-id
-                                                 :mldsa65-pk-hex (:mldsa65-pk-hex opts)
-                                                 :mldsa65-privkey-bytes (:mldsa65-privkey-bytes opts)}
-                                          (:dsa-provider opts) (assoc :dsa-provider (:dsa-provider opts))))
-                             res (build-transfer-gossip-envelope
-                                  (:pubkey state)
-                                  privkey-bytes
-                                  (cond-> {:receiver receiver :amount amount :seq seq-num :deps deps}
-                                    (and (string? net-uri) (not (str/blank? net-uri)))
-                                    (assoc :network-uri net-uri))
-                                  burn-amt
-                                  pqc-opts)
-                             deliver-payload (mapv long (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer res))}))
-                             deliver-env (common/wrap-agent-event
-                                          {:type :on-deliver
-                                           :payload deliver-payload
-                                           :message-id (:transfer-hash res)}
-                                          (:pubkey state)
-                                          privkey-bytes)
-                             new-state (cond-> (-> state
-                                                   (assoc :transfer-seq seq-num
-                                                          :pending-transfer-seq (max (long (or (:pending-transfer-seq state) 0)) seq-num)
-                                                          :pending-transfer-epoch (effective-chain-epoch state)
-                                                          :last-transfer-hash (:transfer-hash res)
-                                                          :dac-spend (:new-dac-spend dac-auth))
-                                                   (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
-                                         acct (-> (assoc-in [:account :seq] seq-num)
-                                                  (assoc-in [:account :deps] [(:transfer-hash res)])
-                                                  (update-in [:account :spendable] - (+ amount burn-amt))))]
-                         {:state new-state
-                          :response (cond-> {"ok" true
-                                             "transfer_hash" (:transfer-hash res)
-                                             "tx_id" (:transfer-hash res)
-                                             "receiver" receiver
-                                             "recipient" receiver
-                                             "amount" amount
-                                             "seq" seq-num}
-                                      pname (assoc "receiver_petname" pname "recipient_petname" pname))
-                          :net-envelopes [(:envelope res) deliver-env]
-                          :stdout-events []})))))))))))))
+         (and rotated? (not has-mldsa?))
+         (err-reply state "missing-mldsa65-keypair" :transfer-missing-mldsa65-keypair)
+         :else
+         (let [dac-auth (check-dac-spend-authorization state amount "transfer")]
+           (if-not (:ok? dac-auth)
+             (err-reply state (:error dac-auth))
+             (let [resolved (common/resolve-counterparty state raw-receiver)]
+               (if-not (:ok? resolved)
+                 (err-reply state (:error resolved))
+                 (let [receiver (:pubkey resolved)
+                       pname (:petname resolved)
+                       burn-amt (cmd-long cmd-map 500 "burn" :burn)
+                       acct (:account state)
+                       spendable (when acct (common/parse-long-safe (or (:spendable acct) (:balance acct)) 0))]
+                   (if (and acct (< spendable (+ amount burn-amt)))
+                     (err-reply state "insufficient-balance")
+                     (let [seq-num (cmd-long cmd-map (inc (long0 (or (when acct (:seq acct)) (:transfer-seq state)))) "seq" :seq)
+                           deps (vec (or (cmd-get cmd-map "deps" :deps)
+                                         (when (and acct (seq (:deps acct))) (:deps acct))
+                                         (when-let [prev (:last-transfer-hash state)] [prev])
+                                         []))
+                           net-uri (or (cmd-get cmd-map "network_uri" :network-uri)
+                                       (:network-uri state)
+                                       (get-in state [:bootstrap :network-uri])
+                                       (config/resolve-network-uri (:subnet-id state)))
+                           pqc-opts (when rotated?
+                                      (cond-> {:principal-id principal-id
+                                               :mldsa65-pk-hex (:mldsa65-pk-hex opts)
+                                               :mldsa65-privkey-bytes (:mldsa65-privkey-bytes opts)}
+                                        (:dsa-provider opts) (assoc :dsa-provider (:dsa-provider opts))))
+                           res (build-transfer-gossip-envelope
+                                (:pubkey state) privkey-bytes
+                                (cond-> {:receiver receiver :amount amount :seq seq-num :deps deps}
+                                  (and (string? net-uri) (not (str/blank? net-uri))) (assoc :network-uri net-uri))
+                                burn-amt pqc-opts)
+                           deliver-env (common/wrap-agent-event
+                                        {:type :on-deliver
+                                         :payload (mapv long (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer res))}))
+                                         :message-id (:transfer-hash res)}
+                                        (:pubkey state) privkey-bytes)
+                           new-state (cond-> (-> state
+                                                 (assoc :transfer-seq seq-num
+                                                        :pending-transfer-seq (max (long0 state :pending-transfer-seq) seq-num)
+                                                        :pending-transfer-epoch (effective-chain-epoch state)
+                                                        :last-transfer-hash (:transfer-hash res)
+                                                        :dac-spend (:new-dac-spend dac-auth))
+                                                 (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
+                                       acct (-> (assoc-in [:account :seq] seq-num)
+                                                (assoc-in [:account :deps] [(:transfer-hash res)])
+                                                (update-in [:account :spendable] - (+ amount burn-amt))))]
+                       (ok-reply new-state
+                                 (cond-> {"ok" true "transfer_hash" (:transfer-hash res) "tx_id" (:transfer-hash res)
+                                          "receiver" receiver "recipient" receiver "amount" amount "seq" seq-num}
+                                   pname (assoc "receiver_petname" pname "recipient_petname" pname))
+                                 [(:envelope res) deliver-env])))))))))))))
 
 (defn attach-event-principal-proof
   "Attaches an ML-DSA-65 `:principal-proof` (`:context :tx`) to an unsigned event map
@@ -541,70 +523,53 @@
   ([state cmd-map privkey-bytes opts]
    (if (nil? privkey-bytes)
      (keystore-locked-result state "settle-intent")
-     (let [raw-receiver (or (get cmd-map "receiver") (get cmd-map "recipient")
-                            (:receiver cmd-map) (:recipient cmd-map))
-           amount (common/parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)) 0)
+     (let [raw-receiver (cmd-get cmd-map "receiver" "recipient" :receiver :recipient)
+           amount (cmd-long cmd-map 0 "amount" :amount)
            principal-id (or (:principal-id state) (:principal-id opts))
            rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                           (some? (:mldsa65-pk-hex opts)))
+           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))
            payer-id (if rotated? principal-id (:pubkey state))]
-       (if (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)) (<= amount 0))
+       (cond
+         (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)) (<= amount 0))
          (err-reply state "invalid-intent-params")
-         (if (and rotated? (not has-mldsa?))
-           (err-reply state "missing-mldsa65-keypair" :settle-intent-missing-mldsa65-keypair)
-           (let [dac-auth (check-dac-spend-authorization state amount ["settle" "settle-intent"])]
-             (if-not (:ok? dac-auth)
-               (err-reply state (:error dac-auth))
-               (let [resolved (common/resolve-counterparty state raw-receiver)]
-                 (if-not (:ok? resolved)
-                   (err-reply state (:error resolved))
-                   (let [receiver (:pubkey resolved)
-                         pname (:petname resolved)
-                         acct (:account state)
-                         spendable (when acct (common/parse-long-safe (or (:spendable acct) (:balance acct)) 0))]
-                     (if (or (= (:pubkey state) receiver)
-                             (= payer-id receiver))
-                       (err-reply state "cannot-settle-self")
-                       (if (and acct (< spendable amount))
-                         (err-reply state "insufficient-balance")
-                         (let [next-intent-seq (inc (long (:intent-seq state 0)))
-                               curr-ep (effective-chain-epoch state)
-                               rid (or (get cmd-map "receipt_id")
-                                       (:receipt_id cmd-map)
-                                       (str "intent:" payer-id ":" receiver ":" amount ":" curr-ep ":" next-intent-seq))
-                               take-amt (burn/calculate-settlement-take amount burn/default-settlement-take-bps)
-                               net-amt (- amount take-amt)
-                               base-ev {:type :settle-intent
-                                        :payer payer-id
-                                        :receiver receiver
-                                        :amount amount
-                                        :epoch curr-ep
-                                        :receipt-id rid}
-                               signed-ev (if rotated?
-                                           (attach-event-principal-proof base-ev opts)
-                                           (assoc base-ev
-                                                  :signature (basalt/bytes->hex
-                                                              (crypto/sign privkey-bytes
-                                                                           (fressian/encode-canonical base-ev)))))
-                               intent-env (common/wrap-agent-event
-                                           signed-ev
-                                           (:pubkey state)
-                                           privkey-bytes)
-                               new-state (cond-> (assoc state :intent-seq next-intent-seq
-                                                        :dac-spend (:new-dac-spend dac-auth))
-                                           acct (update-in [:account :spendable] - amount))]
-                           {:state new-state
-                            :response (cond-> {"ok" true
-                                               "receipt_id" rid
-                                               "payer" payer-id
-                                               "receiver" receiver
-                                               "amount" amount
-                                               "take" take-amt
-                                               "net_amount" net-amt}
-                                        pname (assoc "receiver_petname" pname))
-                            :net-envelopes [intent-env]
-                            :stdout-events []}))))))))))))))
+         (and rotated? (not has-mldsa?))
+         (err-reply state "missing-mldsa65-keypair" :settle-intent-missing-mldsa65-keypair)
+         :else
+         (let [dac-auth (check-dac-spend-authorization state amount ["settle" "settle-intent"])]
+           (if-not (:ok? dac-auth)
+             (err-reply state (:error dac-auth))
+             (let [resolved (common/resolve-counterparty state raw-receiver)]
+               (if-not (:ok? resolved)
+                 (err-reply state (:error resolved))
+                 (let [receiver (:pubkey resolved)
+                       pname (:petname resolved)
+                       acct (:account state)
+                       spendable (when acct (common/parse-long-safe (or (:spendable acct) (:balance acct)) 0))]
+                   (cond
+                     (or (= (:pubkey state) receiver) (= payer-id receiver))
+                     (err-reply state "cannot-settle-self")
+                     (and acct (< spendable amount))
+                     (err-reply state "insufficient-balance")
+                     :else
+                     (let [next-intent-seq (inc (long0 state :intent-seq))
+                           curr-ep (effective-chain-epoch state)
+                           rid (or (cmd-get cmd-map "receipt_id" :receipt_id)
+                                   (str "intent:" payer-id ":" receiver ":" amount ":" curr-ep ":" next-intent-seq))
+                           take-amt (burn/calculate-settlement-take amount burn/default-settlement-take-bps)
+                           net-amt (- amount take-amt)
+                           base-ev {:type :settle-intent :payer payer-id :receiver receiver
+                                    :amount amount :epoch curr-ep :receipt-id rid}
+                           signed-ev (if rotated?
+                                       (attach-event-principal-proof base-ev opts)
+                                       (assoc base-ev :signature
+                                              (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/encode-canonical base-ev)))))
+                           new-state (cond-> (assoc state :intent-seq next-intent-seq :dac-spend (:new-dac-spend dac-auth))
+                                       acct (update-in [:account :spendable] - amount))]
+                       (ok-reply new-state
+                                 (cond-> {"ok" true "receipt_id" rid "payer" payer-id "receiver" receiver
+                                          "amount" amount "take" take-amt "net_amount" net-amt}
+                                   pname (assoc "receiver_petname" pname))
+                                 [(common/wrap-agent-event signed-ev (:pubkey state) privkey-bytes)])))))))))))))
 
 (defn exec-lock-intent
   "Executes a signed escrow lock-intent command."
@@ -1132,9 +1097,12 @@
                              (str "bitecho://vault/" vault-id)))
          raw-bucket (or (cmd-get cmd-map "custody_bucket" "custody-bucket" :custody_bucket :custody-bucket) :ecosystem)
          custody-bucket (if (keyword? raw-bucket) raw-bucket (keyword (str raw-bucket)))
-         principal-id (or (:principal-id state) (:principal-id opts))
+         pqc-opts (norm-pqc-val (resolve-pqc-opts cmd-map opts))
+         principal-id (or (:principal-id state) (:principal-id pqc-opts))
          rotated? (and (string? principal-id) (str/starts-with? (str/lower-case principal-id) "echp1"))
-         has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))
+         has-mldsa? (or (map? (:pqc-signer pqc-opts)) (map? (:principal-signer pqc-opts)) (map? (:principal-proof pqc-opts))
+                        (and (some? (or (:mldsa65-privkey-bytes pqc-opts) (:mldsa65-sig-priv pqc-opts) (:signing-key pqc-opts)))
+                             (some? (or (:mldsa65-pk-hex pqc-opts) (:public-key pqc-opts) (:mldsa65-pk pqc-opts)))))
          payer-pk (if rotated?
                     (str/lower-case (str/trim principal-id))
                     (or (:pubkey state) (get-in state [:identity :pubkey])))
@@ -1152,7 +1120,7 @@
                     {:network-uri network-uri :network-genesis-cid network-genesis-cid
                      :vault-id (str vault-id) :entity-uri entity-uri :custody-bucket custody-bucket
                      :puzzle-hash puzzle-hash :payer payer-pk :balance amount :created-epoch cur-ep})
-             pqc-proof (when rotated? (build-pqc-vault-proof state tuple opts))
+             pqc-proof (when rotated? (build-pqc-vault-proof state tuple pqc-opts))
              sig (when (and (not rotated?) (some? privkey-bytes))
                    (let [raw-sig (crypto/sign-canonical privkey-bytes tuple)]
                      (if (string? raw-sig) raw-sig (basalt/bytes->hex raw-sig))))]
@@ -1201,7 +1169,7 @@
                      :dac-id (str dac-id) :vault-id (str vault-id) :holder-pubkey (str holder-pk)
                      :max-per-epoch-bps max-bps :issued-epoch cur-ep :expires-epoch exp-ep})
              sig-hex (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
-             pqc-proof (build-pqc-vault-proof state tuple (or opts (cmd-get cmd-map "pqc_opts" :pqc-opts)))
+             pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
              payload (cond-> {:type :vault-spend-dac-issue :dac-id (str dac-id) :vault-id (str vault-id)
                               :holder-pubkey (str holder-pk) :max-per-epoch-bps max-bps
                               :issued-epoch cur-ep :expires-epoch exp-ep
@@ -1314,7 +1282,7 @@
                (build-faucet-vault-draw
                 state {:dac-id (str dac-id) :vault-id (str vault-id) :recip-pk recip-pk :amount amount
                        :nonce (cmd-get cmd-map "nonce" :nonce) :holder-priv holder-priv
-                       :privkey-bytes privkey-bytes :opts opts})]
+                       :privkey-bytes privkey-bytes :opts (resolve-pqc-opts cmd-map opts)})]
            (ok-reply next-st {"ok" true "mode" "consensus-vault" "status" "submitted"
                               "dac_id" (str dac-id) "vault_id" (str vault-id) "receiver" recip-pk
                               "amount" amount "epoch" draw-ep "nonce" draw-nonce} [envelope])))
@@ -1361,7 +1329,7 @@
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
              tuple (vault/dac-revoke-signing-tuple {:network-uri network-uri :network-genesis-cid network-genesis-cid
                                                     :dac-id (str dac-id) :vault-id (str vault-id)})
-             pqc-proof (build-pqc-vault-proof state tuple (or opts (cmd-get cmd-map "pqc_opts" :pqc-opts)))
+             pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
              payload (cond-> {:type :vault-spend-dac-revoke :dac-id (str dac-id) :vault-id (str vault-id)
                               :signer-pubkey (:pubkey state)
                               :signature (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
@@ -1384,18 +1352,11 @@
   [raw]
   (cond
     (map? raw) raw
-    (string? raw)
-    (let [s (str/trim raw)]
-      (when-not (str/blank? s)
-        (or (try
-              (let [parsed #?(:clj (json/read-str s)
-                              :cljs (js->clj (js/JSON.parse s)))]
-                (when (map? parsed) parsed))
-              (catch #?(:clj Exception :cljs :default) _ nil))
-            (try
-              (let [parsed (edn/read-string s)]
-                (when (map? parsed) parsed))
-              (catch #?(:clj Exception :cljs :default) _ nil)))))
+    (and (string? raw) (not (str/blank? raw)))
+    (let [s (str/trim raw)
+          try-p #(try (let [p (% s)] (when (map? p) p)) (catch #?(:clj Exception :cljs :default) _ nil))]
+      (or (try-p #?(:clj json/read-str :cljs #(js->clj (js/JSON.parse %))))
+          (try-p edn/read-string)))
     :else nil))
 
 (defn exec-dac-attach
@@ -1403,18 +1364,15 @@
    Parses inline JSON/EDN strings fail-closed and explicitly rejects `spend-dac`
    schema maps so anchor DACs and Spend-DACs are never conflated."
   [state cmd-map]
-  (let [raw-input (or (get cmd-map "dac") (:dac cmd-map) cmd-map)
-        parsed-dac (parse-dac-payload-map raw-input)
-        raw-type (when (map? parsed-dac)
-                   (or (:type parsed-dac) (get parsed-dac "type")))]
+  (let [parsed-dac (parse-dac-payload-map (or (cmd-get cmd-map "dac" :dac) cmd-map))
+        raw-type (when (map? parsed-dac) (cmd-get parsed-dac :type "type"))]
     (cond
       (nil? parsed-dac) (err-reply state "malformed-dac")
       (contains? #{:spend-dac "spend-dac" :vault-spend-dac "vault-spend-dac"} raw-type)
       (err-reply state "wrong-dac-schema-use-spend-dac")
       :else
-      (let [cur-ep (when (:epoch-initialized? state) (:epoch state))
-            res (verify-dac parsed-dac {:expected-agent-pubkey (:pubkey state)
-                                        :current-epoch cur-ep
+      (let [res (verify-dac parsed-dac {:expected-agent-pubkey (:pubkey state)
+                                        :current-epoch (when (:epoch-initialized? state) (:epoch state))
                                         :revoked-dac-ids (:revoked-dacs state)})]
         (if-not (:ok? res)
           (err-reply state (:error res))
@@ -1422,15 +1380,15 @@
             (ok-reply (assoc state :dac dac)
                       {"ok" true "dac_id" (:dac-id res) "anchor_pubkey" (:anchor-pubkey res)
                        "agent_pubkey" (:agent-pubkey res)
-                       "expires_epoch" (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))})))))))
+                       "expires_epoch" (long0 (cmd-get dac :expires-epoch "expires_epoch"))})))))))
 
 (defn exec-dac-revoke
   "Validates and records a signed DAC revocation."
   [state cmd-map]
-  (let [raw-input (or (get cmd-map "revocation") (:revocation cmd-map) cmd-map)
+  (let [raw-input (or (cmd-get cmd-map "revocation" :revocation) cmd-map)
         raw-rev (or (parse-dac-payload-map raw-input) raw-input)
-        rev-map (when (map? raw-rev) (normalize-wire-map raw-rev))
-        rev-anchor (cmd-get rev-map :anchor-pubkey "anchor_pubkey" "anchor-pubkey")
+        rev-map (normalize-wire-map raw-rev)
+        rev-anchor (:anchor-pubkey rev-map)
         attached-dac (:dac state)
         attached-id (cmd-get attached-dac :dac-id "dac_id" "dac-id")
         attached-anchor (cmd-get attached-dac :anchor-pubkey "anchor_pubkey" "anchor-pubkey")
@@ -1446,44 +1404,32 @@
       (not (and (map? raw-rev) (verify-dac-revocation raw-rev))) (err-reply state "invalid-dac-revocation")
       (not (and anchor-matches-attached? anchor-trusted?)) (err-reply state "unauthorized-dac-revocation")
       :else
-      (let [new-revoked (conj (set (or (:revoked-dacs state) #{})) dac-id)
-            cleared-dac? (= attached-id dac-id)
-            new-state (cond-> (assoc state :revoked-dacs new-revoked)
-                        cleared-dac? (assoc :dac nil))]
-        (ok-reply new-state {"ok" true "revoked" true "dac_id" dac-id})))))
+      (ok-reply (cond-> (assoc state :revoked-dacs (conj (set (:revoked-dacs state)) dac-id))
+                  (= attached-id dac-id) (assoc :dac nil))
+                {"ok" true "revoked" true "dac_id" dac-id}))))
 
 (defn handle-wire-transfer
   "Verifies and credits an inbound wire transfer, rejecting cross-network replay."
   [state msg]
-  (let [raw-tf (or (:transfer msg) (get msg "transfer"))
-        tf-net-uri (when (map? raw-tf)
-                     (or (:network-uri raw-tf)
-                         (get raw-tf "network-uri")
-                         (get raw-tf "network_uri")))
-        tf (when (map? raw-tf)
-             (cond-> {:sender (common/normalize-pubkey-hex (str (or (:sender raw-tf) (get raw-tf "sender") "")))
-                      :receiver (common/normalize-pubkey-hex (str (or (:receiver raw-tf) (get raw-tf "receiver") "")))
-                      :amount (long (or (:amount raw-tf) (get raw-tf "amount") 0))
-                      :seq (long (or (:seq raw-tf) (get raw-tf "seq") 0))
-                      :deps (vec (or (:deps raw-tf) (get raw-tf "deps") []))
-                      :signature (or (:signature raw-tf) (get raw-tf "signature"))}
+  (let [raw-tf (normalize-wire-map (cmd-get msg :transfer "transfer"))
+        tf-net-uri (:network-uri raw-tf)
+        tf (when raw-tf
+             (cond-> {:sender (common/normalize-pubkey-hex (str (or (:sender raw-tf) "")))
+                      :receiver (common/normalize-pubkey-hex (str (or (:receiver raw-tf) "")))
+                      :amount (long0 raw-tf :amount)
+                      :seq (long0 raw-tf :seq)
+                      :deps (vec (or (:deps raw-tf) []))
+                      :signature (:signature raw-tf)}
                (and (string? tf-net-uri) (not (str/blank? tf-net-uri)))
                (assoc :network-uri (str/trim tf-net-uri))))
-        expected-net-uri (or (:network-uri state)
-                             (config/resolve-network-uri (:bootstrap state))
-                             (when (contains? (set (vals config/network-uris)) (str (:subnet-id state)))
-                               (str (:subnet-id state)))
-                             "devnet.bitecho.org")
+        expected-net-uri (:network-uri (effective-network-domain state))
         strict-net? (or (= expected-net-uri "mainnet.bitecho.org")
                         (= (:network state) :mainnet)
                         (= (get-in state [:bootstrap :network]) :mainnet))
+        tf-nu (:network-uri tf)
         replay? (and (map? tf)
-                     (or (and (string? (:network-uri tf))
-                              (not (str/blank? (:network-uri tf)))
-                              (not= (:network-uri tf) expected-net-uri))
-                         (and strict-net?
-                              (or (not (string? (:network-uri tf)))
-                                  (str/blank? (:network-uri tf))))))
+                     (or (and (string? tf-nu) (not (str/blank? tf-nu)) (not= tf-nu expected-net-uri))
+                         (and strict-net? (or (not (string? tf-nu)) (str/blank? tf-nu)))))
         my-pub (common/normalize-pubkey-hex (str (or (:pubkey state) "")))
         for-me? (and (map? tf) (not (str/blank? my-pub)) (= (:receiver tf) my-pub))
         valid-sig? (boolean
@@ -1505,10 +1451,8 @@
       replay?
       {:state (common/bump-diag state :network-replay-rejected)
        :net-envelopes []
-       :stdout-events [{"event" "diagnostic"
-                        "reason" "network-replay-rejected"
-                        "expected_network_uri" expected-net-uri
-                        "actual_network_uri" (:network-uri tf)}]}
+       :stdout-events [{"event" "diagnostic" "reason" "network-replay-rejected"
+                        "expected_network_uri" expected-net-uri "actual_network_uri" tf-nu}]}
 
       (not for-me?)
       {:state state :net-envelopes [] :stdout-events []}
@@ -1519,28 +1463,20 @@
        :stdout-events [{"event" "diagnostic" "reason" "invalid-transfer-signature"}]}
 
       :else
-      (let [tx-id (account/transfer-hash tf)
-            credited? (contains? (set (or (:credited-tx-ids state) #{})) tx-id)]
-        (if credited?
+      (let [tx-id (account/transfer-hash tf)]
+        (if (contains? (set (:credited-tx-ids state)) tx-id)
           {:state state :net-envelopes [] :stdout-events []}
           (let [amt (:amount tf)
-                evt {"event" "transfer-received"
-                     "tx_id" tx-id
-                     "from" (:sender tf)
-                     "to" (:receiver tf)
-                     "amount" amt
-                     "seq" (:seq tf)}
-                inbox-entry {:type "transfer-received"
-                             :tx-id tx-id
-                             :from (:sender tf)
-                             :amount amt
-                             :seq (:seq tf)
+                evt {"event" "transfer-received" "tx_id" tx-id "from" (:sender tf)
+                     "to" (:receiver tf) "amount" amt "seq" (:seq tf)}
+                inbox-entry {:type "transfer-received" :tx-id tx-id :from (:sender tf)
+                             :amount amt :seq (:seq tf)
                              :message (str "Received " amt " ECH transfer from " (:sender tf))}]
             {:state (-> state
-                        (update :credited-tx-ids (fn [s] (conj (set (or s #{})) tx-id)))
-                        (update-in [:account :balance] (fn [b] (+ (long (or b 0)) amt)))
-                        (update-in [:account :spendable] (fn [s] (+ (long (or s 0)) amt)))
-                        (update :inbox (fn [ib] (conj (vec (or ib [])) inbox-entry))))
+                        (update :credited-tx-ids #(conj (set %) tx-id))
+                        (update-in [:account :balance] #(+ (long0 %) amt))
+                        (update-in [:account :spendable] #(+ (long0 %) amt))
+                        (update :inbox #(conj (vec %) inbox-entry)))
              :net-envelopes []
              :stdout-events [evt]}))))))
 

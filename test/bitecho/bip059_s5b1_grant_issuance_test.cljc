@@ -552,6 +552,6 @@
         #?(:clj
            (do
              (is (str/includes? (slurp (io/file "skill/SKILL.md")) "--enable-vault-dac-issuance"))
-             (is (str/includes? (slurp (io/file "docs/bips/BIP-059.md")) "Gate HH-2a"))
-             (is (not (str/includes? (slurp (io/file "scripts/run-infra-node.sh")) "--enable-vault-dac-issuance")))
-             (is (not (str/includes? (slurp (io/file "scripts/run-validator-node.sh")) "--enable-vault-dac-issuance")))))))))
+             (is (str/includes? (slurp (io/file "docs/bips/BIP-059.md")) "Gate HH-2b"))
+             (is (str/includes? (slurp (io/file "scripts/run-infra-node.sh")) "BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false"))
+             (is (str/includes? (slurp (io/file "scripts/run-validator-node.sh")) "BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false"))))))))

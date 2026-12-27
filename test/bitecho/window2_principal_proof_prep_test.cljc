@@ -250,13 +250,15 @@
                           :vault-id "vault-pqc-1"
                           :receiver (:principal-id receiver)
                           :amount 10000
-                          :epoch 11})
+                          :epoch 11
+                          :nonce "w2-spend-n1"})
             holder-proof (sign-mldsa65 holder :tx (crypto/canonical-signing-bytes spend-tuple))
             sp-res (vault/spend-via-vault-dac st2
                                               {:dac-id "dac-pqc-1"
                                                :receiver (:principal-id receiver)
                                                :amount 10000
                                                :epoch 11
+                                               :nonce "w2-spend-n1"
                                                :principal-proof holder-proof})
             st3 (:state sp-res)
             rev-tuple (vault/dac-revoke-signing-tuple

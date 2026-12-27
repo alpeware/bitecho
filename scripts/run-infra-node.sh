@@ -95,6 +95,9 @@ if [[ "${BITECHO_ENABLE_DATALOG_GATEWAY:-false}" == "true" ]]; then
     --datalog-service-price-ech "${BITECHO_DATALOG_PRICE_ECH:-100}"
   )
 fi
+if [[ "${BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false}" == "true" || "${BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false}" == "1" ]]; then
+  INFRA_FLAGS+=(--enable-vault-dac-issuance)
+fi
 
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"

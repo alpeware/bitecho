@@ -812,10 +812,36 @@
   ([state dac-id auth-opts]
    (revoke-vault-spend-dac state (assoc (or auth-opts {}) :dac-id dac-id))))
 
+(defn- prune-used-nonces
+  "Prunes `:used-nonces` entries strictly older than `cur-ep`, migrating legacy sets
+   `#{...}` into `{nonce cur-ep}` maps without dropping active replay protection."
+  [used-nonces cur-ep]
+  (cond
+    (map? used-nonces)
+    (reduce-kv (fn [m k v] (if (< (long0 v) cur-ep) m (assoc m k (long0 v)))) {} used-nonces)
+    (set? used-nonces)
+    (into {} (map (fn [n] [n cur-ep])) used-nonces)
+    :else {}))
+
+(defn prune-vault-dac-nonces
+  "Prunes map-form `:used-nonces` entries strictly older than `current-epoch` across `:vault-spend-dacs`."
+  [state current-epoch]
+  (let [ep (long0 current-epoch)
+        dacs (:vault-spend-dacs state)]
+    (if (empty? dacs)
+      state
+      (assoc state :vault-spend-dacs
+             (reduce-kv (fn [m did dac]
+                          (assoc m did (if (map? (:used-nonces dac))
+                                         (assoc dac :used-nonces (prune-used-nonces (:used-nonces dac) ep))
+                                         dac)))
+                        {} dacs)))))
+
 (defn spend-via-vault-dac
   "Debits a vault via a non-revoked, non-expired `:vault-spend-dac` within its per-epoch bps cap.
    Requires valid Ed25519/PQC signature from the delegated `:holder-pubkey` (or its rotated v1
-   principal in `:rotation-registry`), guards same-epoch `:nonce` replay, fails closed on
+   principal in `:rotation-registry`), requires a non-blank string `:nonce` when PQC identity
+   or `:principal-proof` is active, guards & prunes `:used-nonces` across epochs, fails closed on
    `:active-cutover` cell relock errors, and isolates custody burns from `:epoch-settlement-takes`."
   [state {:keys [dac-id receiver amount epoch nonce signature principal-proof]}]
   (let [cutover? (cell-shadow/active-cutover? state)
@@ -828,7 +854,12 @@
         rot (:rotation-registry state)
         holder-pk (:holder-pubkey dac)
         eff-holder (or (when (and rot holder-pk) (principal/resolve-authoritative-id rot holder-pk)) holder-pk)
-        nonce-str (when (and (some? nonce) (not (str/blank? (str nonce)))) (str nonce))
+        allow-v0? (vault-allow-v0? state)
+        require-nonce? (or (not allow-v0?) (map? principal-proof))
+        valid-str-nonce? (and (string? nonce) (not (str/blank? nonce)))
+        nonce-str (if require-nonce?
+                    (when valid-str-nonce? nonce)
+                    (when (and (some? nonce) (not (str/blank? (str nonce)))) (str nonce)))
         tuple (when dac
                 (dac-spend-signing-tuple
                  (cond-> {:network-uri (resolve-vault-network-uri state)
@@ -843,7 +874,9 @@
       (nil? dac) (diag-fail state :vault-dac-not-found {:dac-id dac-id})
       (:revoked? dac) (diag-fail state :vault-dac-revoked {:dac-id dac-id})
       (>= ep (long (:expires-epoch dac))) (diag-fail state :vault-dac-expired {:dac-id dac-id})
-      (and nonce-str (contains? (or (:used-nonces dac) #{}) nonce-str))
+      (and require-nonce? (not valid-str-nonce?))
+      (diag-fail state :vault-spend-dac-missing-nonce {:dac-id dac-id})
+      (and nonce-str (contains? (or (:used-nonces dac) {}) nonce-str))
       (diag-fail state :vault-dac-nonce-replay {:dac-id dac-id :nonce nonce-str})
       (or (nil? v) (not= :active (:status v))) (diag-fail state :vault-not-active {:vault-id (:vault-id dac)})
       (<= amt 0) (diag-fail state :invalid-dac-spend-amount)
@@ -851,7 +884,7 @@
           (circle/advisory-twin? twin-set holder-pk)
           (circle/advisory-twin? twin-set eff-holder)
           (not (verify-vault-sig holder-pk tuple (or principal-proof signature)
-                                 (vault-allow-v0? state)
+                                 allow-v0?
                                  {:rotation-registry rot})))
       (diag-fail state :unauthorized-dac-spend {:dac-id dac-id :vault-id (:vault-id dac)})
       :else
@@ -880,7 +913,8 @@
                     st' (-> (:state rr)
                             (update-in [:vault-spend-dacs dac-id :epoch-spent ep] (fnil + 0) amt)
                             (cond-> nonce-str
-                              (update-in [:vault-spend-dacs dac-id :used-nonces] (fnil conj #{}) nonce-str))
+                              (update-in [:vault-spend-dacs dac-id :used-nonces]
+                                         #(assoc (prune-used-nonces % ep) nonce-str ep)))
                             (update-in [:ledger rec :balance] (fnil + 0) net-amt)
                             (update :total-burned (fnil + 0) take-amt)
                             (cond-> (and (not custody-vault?) (pos? take-amt))
@@ -890,13 +924,14 @@
 (defn apply-bootstrap-sunset
   "At `current-epoch >= bootstrap-sunset-epoch` (default 26,280 for 1h epochs, scaled by
    `:epoch-length-ms` when unset), burns strictly unspent `:custody-bucket :bootstrap` vault
-   balances into `:sunset-custody-burned` (preserving `INV-C1`)."
+   balances into `:sunset-custody-burned` (preserving `INV-C1`), and prunes stale `:used-nonces`."
   [state current-epoch]
-  (let [sunset-ep (treasury/effective-bootstrap-sunset-epoch state)]
+  (let [st0 (prune-vault-dac-nonces state current-epoch)
+        sunset-ep (treasury/effective-bootstrap-sunset-epoch st0)]
     (if (< (long current-epoch) sunset-ep)
-      {:ok? true :burned 0 :state state :effects []}
-      (if (cell-shadow/active-cutover? state)
-        (let [[st' burned] (cell-shadow/direct-sunset-bootstrap-cells state current-epoch)]
+      {:ok? true :burned 0 :state st0 :effects []}
+      (if (cell-shadow/active-cutover? st0)
+        (let [[st' burned] (cell-shadow/direct-sunset-bootstrap-cells st0 current-epoch)]
           {:ok? true
            :burned burned
            :state (update st' :sunset-custody-burned (fnil + 0) burned)
@@ -910,10 +945,10 @@
                              (+ acc-burned b)])
                           [(assoc vm vid v) acc-burned]))
                       [{} 0]
-                      (:vaults state))]
+                      (:vaults st0))]
           {:ok? true
            :burned burned
-           :state (-> state
+           :state (-> st0
                       (assoc :vaults vaults')
                       (update :sunset-custody-burned (fnil + 0) burned))
            :effects []})))))

@@ -81,6 +81,9 @@ VALIDATOR_FLAGS=()
 if [[ -n "${BITECHO_CELL_SHADOW_MODE:-}" ]]; then
   VALIDATOR_FLAGS+=("--cell-shadow-mode=${BITECHO_CELL_SHADOW_MODE}")
 fi
+if [[ "${BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false}" == "true" || "${BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false}" == "1" ]]; then
+  VALIDATOR_FLAGS+=(--enable-vault-dac-issuance)
+fi
 
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"

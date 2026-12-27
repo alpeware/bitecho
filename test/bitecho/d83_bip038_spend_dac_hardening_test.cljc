@@ -768,3 +768,241 @@
            (is (seq (:effects r-relock-fail)))
            (is (nil? (get-in (:state r-relock-fail) [:ledger (:pubkey-hex recip) :balance])))
            (is (true? (:ok? (vault/verify-8-bucket-conservation (:state r-relock-fail))))))))))
+
+(deftest gate-hh2b-vault-dac-l1-l2-l3-and-opt-in-test
+  (let [prov (pqc/default-mldsa65-provider)
+        owner (gen-kp)
+        holder (gen-kp)
+        recip (gen-kp)
+        net "devnet.bitecho.org"
+        ph (apply str (repeat 64 "d"))
+        make-pqc (fn [label]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes label)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:pid pid :pk (:public-key kp) :sk (:private-key kp)
+                      :pk-hex (basalt/bytes->hex (:public-key kp))
+                      :sk-hex (basalt/bytes->hex (:private-key kp))
+                      :signer {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)}}))
+        pqc-owner (make-pqc "hh2b-owner")
+        pqc-holder (make-pqc "hh2b-holder")
+        pqc-m2 (make-pqc "hh2b-m2")
+        ms-desc {:version 1 :threshold 2 :members (vec (sort [(:pid pqc-owner) (:pid pqc-m2)]))}
+        ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
+        hyb-pid (:principal-id (principal/derive-principal-id
+                                :hybrid-ed25519-mldsa65
+                                {:ed25519-pk (:pubkey-hex holder) :mldsa65-pk (:pk pqc-holder)}))
+        base-st (vault/init-vaults-state
+                 {:network-uri net
+                  :total-minted 100000
+                  :ledger {(:pubkey-hex owner) {:balance 100000 :seq 0 :deps []}}})
+        c-tup (vault/vault-create-signing-tuple
+               {:network-uri net :network-genesis-cid "" :vault-id "v-hh2b" :entity-uri "ent/2b"
+                :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
+        c-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup))
+        st1 (:state (vault/create-vault base-st {:vault-id "v-hh2b" :entity-uri "ent/2b" :custody-bucket nil
+                                                 :puzzle-hash ph :balance 50000 :created-epoch 1
+                                                 :payer (:pubkey-hex owner) :signature c-sig}))]
+
+    (testing "L1: build-pqc-vault-proof normalizes string-keyed JSON pqc_opts (snake_case & kebab-case) for 0x03, Hybrid, and 0x04"
+      (let [h-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {:subnet-id net})
+                     (assoc :epoch 10))
+            ;; 0x03 via JSON snake_case flat keys ("principal_id", "sig_alg", "public_key", "mldsa65_sig_priv")
+            r-03-snake (hub-econ/exec-spend-dac-spend
+                        h-st {"cmd" "spend-dac-spend" "dac_id" "dac-l1-03" "vault_id" "v-hh2b"
+                              "to" (:pubkey-hex recip) "amount" 100 "nonce" "l1-n1"
+                              "pqc_opts" {"principal_id" (:pid pqc-holder)
+                                          "sig_alg" "mldsa65"
+                                          "public_key" (:pk-hex pqc-holder)
+                                          "mldsa65_sig_priv" (:sk-hex pqc-holder)}}
+                        (:privkey-bytes holder))
+            ;; 0x03 via JSON kebab-case pqc-signer
+            r-03-kebab (hub-econ/exec-spend-dac-issue
+                        h-st {"cmd" "spend-dac-issue" "dac_id" "dac-l1-03k" "vault_id" "v-hh2b"
+                              "holder" (:pid pqc-holder) "max_per_epoch_bps" 500 "ttl_epochs" 20
+                              "pqc-opts" {"pqc-signer" {"signer-alg" "mldsa65"
+                                                        "signer-pk" (:pk-hex pqc-owner)
+                                                        "signer-sk" (:sk-hex pqc-owner)}}}
+                        (:privkey-bytes owner))
+            ;; Hybrid via JSON snake_case flat keys ("ed25519_sig_priv", "mldsa65_sig_priv")
+            r-hyb-snake (hub-econ/exec-spend-dac-spend
+                         h-st {"cmd" "spend-dac-spend" "dac_id" "dac-l1-hyb" "vault_id" "v-hh2b"
+                               "to" (:pubkey-hex recip) "amount" 100 "nonce" "l1-n2"
+                               "pqc_opts" {"principal_id" hyb-pid
+                                           "sig_alg" "hybrid_ed25519_mldsa65"
+                                           "public_key" (:pk-hex pqc-holder)
+                                           "ed25519_sig_priv" (basalt/bytes->hex (:privkey-bytes holder))
+                                           "mldsa65_sig_priv" (:sk-hex pqc-holder)}}
+                         (:privkey-bytes holder))
+            ;; 0x04 multisig via JSON snake_case nested pqc_signer + multisig_descriptor + member_signers
+            r-04-snake (hub-econ/exec-spend-dac-revoke
+                        h-st {"cmd" "spend-dac-revoke" "dac_id" "dac-l1-04" "vault_id" "v-hh2b"
+                              "pqc_opts" {"pqc_signer"
+                                          {"signer_alg" "multisig_mldsa65"
+                                           "principal_id" ms-pid
+                                           "multisig_descriptor" {"version" 1 "threshold" 2
+                                                                  "members" (:members ms-desc)}
+                                           "member_signers" [{"signer_alg" "mldsa65"
+                                                              "signer_pk" (:pk-hex pqc-owner)
+                                                              "signer_sk" (:sk-hex pqc-owner)}
+                                                             {"signer_alg" "mldsa65"
+                                                              "signer_pk" (:pk-hex pqc-m2)
+                                                              "signer_sk" (:sk-hex pqc-m2)}]}}}
+                        (:privkey-bytes owner))
+            p-03 (get-in (first (:net-envelopes r-03-snake)) [:event :principal-proof])
+            p-03k (get-in (first (:net-envelopes r-03-kebab)) [:event :principal-proof])
+            p-hyb (get-in (first (:net-envelopes r-hyb-snake)) [:event :principal-proof])
+            p-04 (get-in (first (:net-envelopes r-04-snake)) [:event :principal-proof])]
+        (is (= :mldsa65 (:signer-alg p-03)) (pr-str p-03))
+        (is (= (:pid pqc-holder) (:principal-id p-03)))
+        (is (= :mldsa65 (:signer-alg p-03k)) (pr-str p-03k))
+        (is (= (:pid pqc-owner) (:principal-id p-03k)))
+        (is (= :hybrid-ed25519-mldsa65 (:signer-alg p-hyb)) (pr-str p-hyb))
+        (is (= hyb-pid (:principal-id p-hyb)))
+        (is (= :multisig-mldsa65 (:signer-alg p-04)) (pr-str p-04))
+        (is (= ms-pid (:principal-id p-04)))
+        (is (= 2 (count (:member-proofs p-04))))
+        ;; Generative parity: keyword-keyed vs snake_case string-keyed vs kebab-case string-keyed
+        ;; all produce proofs accepted by vault/spend-via-vault-dac under :require-pqc-identity?
+        (let [st-v (assoc st1
+                          :require-pqc-identity? true
+                          :vault-spend-dacs {"dac-l1-gen" {:dac-id "dac-l1-gen" :vault-id "v-hh2b"
+                                                           :holder-pubkey (:pid pqc-holder)
+                                                           :max-per-epoch-bps 5000
+                                                           :issued-epoch 1 :expires-epoch 100
+                                                           :epoch-spent {} :revoked? false}})
+              prop-res (tc/quick-check
+                        10
+                        (prop/for-all [amt (gen/choose 10 100)
+                                       ep (gen/choose 2 50)
+                                       style (gen/elements [:kw :snake :kebab])]
+                                      (let [nonce (str "l1-" (name style) "-" ep "-" amt)
+                                            pqc-opts (case style
+                                                       :kw {:pqc-signer (:signer pqc-holder)}
+                                                       :snake {"pqc_signer" {"signer_alg" "mldsa65"
+                                                                             "signer_pk" (:pk-hex pqc-holder)
+                                                                             "signer_sk" (:sk-hex pqc-holder)}}
+                                                       :kebab {"pqc-signer" {"signer-alg" "mldsa65"
+                                                                             "signer-pk" (:pk-hex pqc-holder)
+                                                                             "signer-sk" (:sk-hex pqc-holder)}})
+                                            cmd (cond-> {"cmd" "spend-dac-spend" "dac_id" "dac-l1-gen"
+                                                         "vault_id" "v-hh2b" "to" (:pubkey-hex recip)
+                                                         "amount" amt "nonce" nonce}
+                                                  (= style :snake) (assoc "pqc_opts" pqc-opts)
+                                                  (= style :kebab) (assoc "pqc-opts" pqc-opts))
+                                            r-cmd (hub-econ/exec-spend-dac-spend
+                                                   (assoc h-st :epoch ep) cmd (:privkey-bytes holder)
+                                                   (when (= style :kw) pqc-opts))
+                                            ev (get-in (first (:net-envelopes r-cmd)) [:event])
+                                            v-res (vault/spend-via-vault-dac st-v ev)]
+                                        (and (true? (:ok? v-res))
+                                             (= :mldsa65 (get-in ev [:principal-proof :signer-alg]))))))]
+          (is (:pass? prop-res) (pr-str prop-res)))))
+
+    (testing "L2: :used-nonces is pruned on epoch advance, blocks same-epoch replay, and stays compatible with legacy sets"
+      (let [i-tup (vault/dac-issue-signing-tuple
+                   {:network-uri net :network-genesis-cid "" :dac-id "dac-l2" :vault-id "v-hh2b"
+                    :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 5000 :issued-epoch 1 :expires-epoch 200})
+            i-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup))
+            st2 (:state (vault/issue-vault-spend-dac
+                         st1 {:dac-id "dac-l2" :vault-id "v-hh2b" :holder-pubkey (:pubkey-hex holder)
+                              :max-per-epoch-bps 5000 :issued-epoch 1 :expires-epoch 200
+                              :signer-pubkey (:pubkey-hex owner) :signature i-sig}))
+            spend-at (fn [st ep n]
+                       (let [t (vault/dac-spend-signing-tuple
+                                {:network-uri net :network-genesis-cid "" :dac-id "dac-l2" :vault-id "v-hh2b"
+                                 :receiver (:pubkey-hex recip) :amount 10 :epoch ep :nonce n})
+                             s (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t))]
+                         (vault/spend-via-vault-dac st {:dac-id "dac-l2" :receiver (:pubkey-hex recip)
+                                                        :amount 10 :epoch ep :nonce n :signature s})))
+            prop-res (tc/quick-check
+                      15
+                      (prop/for-all [ep1 (gen/choose 2 30)
+                                     delta (gen/choose 1 10)
+                                     n1 (gen/fmap #(str "e1-" %) (gen/choose 1 500))
+                                     n2 (gen/fmap #(str "e2-" %) (gen/choose 1 500))]
+                                    (let [ep2 (+ ep1 delta)
+                                          r1 (spend-at st2 ep1 n1)
+                                          r-rep (spend-at (:state r1) ep1 n1)
+                                          r2 (spend-at (:state r1) ep2 n2)
+                                          un2 (get-in (:state r2) [:vault-spend-dacs "dac-l2" :used-nonces])
+                                          ;; Also check apply-bootstrap-sunset prunes on epoch advance
+                                          sunset-st (:state (vault/apply-bootstrap-sunset (:state r2) (inc ep2)))
+                                          un3 (get-in sunset-st [:vault-spend-dacs "dac-l2" :used-nonces])]
+                                      (and (true? (:ok? r1))
+                                           (false? (:ok? r-rep))
+                                           (= :vault-dac-nonce-replay (:error r-rep))
+                                           (true? (:ok? r2))
+                                           (map? un2)
+                                           (not (contains? un2 n1))
+                                           (contains? un2 n2)
+                                           (= 1 (count un2))
+                                           (empty? un3)))))]
+        (is (:pass? prop-res) (pr-str prop-res))
+        ;; Legacy set compatibility: existing #{legacy-n} still rejects replay and migrates cleanly
+        (let [st-leg (assoc-in st2 [:vault-spend-dacs "dac-l2" :used-nonces] #{"legacy-n1"})
+              r-leg-rep (spend-at st-leg 10 "legacy-n1")
+              r-leg-ok (spend-at st-leg 10 "fresh-n1")
+              r-leg-rep2 (spend-at (:state r-leg-ok) 10 "legacy-n1")
+              r-leg-next (spend-at (:state r-leg-ok) 11 "next-ep-n1")
+              un-next (get-in (:state r-leg-next) [:vault-spend-dacs "dac-l2" :used-nonces])]
+          (is (false? (:ok? r-leg-rep)))
+          (is (= :vault-dac-nonce-replay (:error r-leg-rep)))
+          (is (true? (:ok? r-leg-ok)))
+          (is (false? (:ok? r-leg-rep2)) "Legacy nonce must remain protected in same epoch after migration")
+          (is (true? (:ok? r-leg-next)))
+          (is (= {"next-ep-n1" 11} un-next)))))
+
+    (testing "L3: :vault-spend-dac-spend requires non-blank string :nonce when :require-pqc-identity? or PQC proof is active"
+      (let [st-pqc (assoc st1
+                          :require-pqc-identity? true
+                          :vault-spend-dacs {"dac-l3" {:dac-id "dac-l3" :vault-id "v-hh2b"
+                                                       :holder-pubkey (:pid pqc-holder)
+                                                       :max-per-epoch-bps 5000
+                                                       :issued-epoch 1 :expires-epoch 100
+                                                       :epoch-spent {} :revoked? false}})
+            prop-res (tc/quick-check
+                      12
+                      (prop/for-all [bad-nonce (gen/elements [nil "" "   " 42])
+                                     good-nonce (gen/fmap #(str "pqc-n-" %) (gen/choose 1 999))]
+                                    (let [t-bad (vault/dac-spend-signing-tuple
+                                                 {:network-uri net :network-genesis-cid "" :dac-id "dac-l3" :vault-id "v-hh2b"
+                                                  :receiver (:pubkey-hex recip) :amount 50 :epoch 10 :nonce bad-nonce})
+                                          p-bad (:proof (principal/sign-principal-proof
+                                                         (assoc (:signer pqc-holder) :context :tx)
+                                                         (crypto/canonical-signing-bytes t-bad) prov))
+                                          r-bad (vault/spend-via-vault-dac
+                                                 st-pqc {:dac-id "dac-l3" :receiver (:pubkey-hex recip) :amount 50
+                                                         :epoch 10 :nonce bad-nonce :principal-proof p-bad})
+                                          t-ok (vault/dac-spend-signing-tuple
+                                                {:network-uri net :network-genesis-cid "" :dac-id "dac-l3" :vault-id "v-hh2b"
+                                                 :receiver (:pubkey-hex recip) :amount 50 :epoch 10 :nonce good-nonce})
+                                          p-ok (:proof (principal/sign-principal-proof
+                                                        (assoc (:signer pqc-holder) :context :tx)
+                                                        (crypto/canonical-signing-bytes t-ok) prov))
+                                          r-ok (vault/spend-via-vault-dac
+                                                st-pqc {:dac-id "dac-l3" :receiver (:pubkey-hex recip) :amount 50
+                                                        :epoch 10 :nonce good-nonce :principal-proof p-ok})
+                                          r-rep (vault/spend-via-vault-dac
+                                                 (:state r-ok) {:dac-id "dac-l3" :receiver (:pubkey-hex recip) :amount 50
+                                                                :epoch 10 :nonce good-nonce :principal-proof p-ok})]
+                                      (and (false? (:ok? r-bad))
+                                           (= :vault-spend-dac-missing-nonce (:error r-bad))
+                                           (seq (:effects r-bad))
+                                           (true? (:ok? r-ok))
+                                           (false? (:ok? r-rep))
+                                           (= :vault-dac-nonce-replay (:error r-rep))))))]
+        (is (:pass? prop-res) (pr-str prop-res))))
+
+    #?(:clj
+       (testing "Ops Opt-In: run-infra-node.sh & run-validator-node.sh support default-OFF BITECHO_ENABLE_VAULT_DAC_ISSUANCE"
+         (let [infra-sh (slurp "scripts/run-infra-node.sh")
+               val-sh (slurp "scripts/run-validator-node.sh")]
+           (doseq [[label src] [["run-infra-node.sh" infra-sh] ["run-validator-node.sh" val-sh]]]
+             (is (str/includes? src "BITECHO_ENABLE_VAULT_DAC_ISSUANCE:-false")
+                 (str label " must default BITECHO_ENABLE_VAULT_DAC_ISSUANCE to false"))
+             (is (str/includes? src "--enable-vault-dac-issuance")
+                 (str label " must pass --enable-vault-dac-issuance when opted in"))
+             (is (not (str/includes? src "--enable-plugin-rpc"))
+                 (str label " must keep Plugin RPC strictly OFF"))
+             (is (not (str/includes? src "--enable-peer-devops-admin"))
+                 (str label " must keep Peer-devops admin strictly OFF"))))))))
