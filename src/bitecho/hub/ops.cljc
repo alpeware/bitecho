@@ -1604,26 +1604,27 @@
    (let [send-fn (:send-fn opts)
          correlate-ops (:correlate-ops opts)
          {:keys [ensure-fn sync-fn transition-fn]} correlate-ops
-         cmd-name (str/lower-case (str (or (get cmd-map "cmd") (:cmd cmd-map) "rpc")))
+         gv #(or (get cmd-map %1) (%2 cmd-map))
+         cmd-name (str/lower-case (str (or (gv "cmd" :cmd) "rpc")))
          is-repl? (= cmd-name "repl")
          session-id (resolve-peer-rpc-session-id state cmd-map)
          session (when session-id (get-in state [:sessions session-id]))
          op (if is-repl?
               :sci-eval
-              (parse-peer-rpc-op-keyword (or (get cmd-map "op") (:op cmd-map))))
-         expr (or (get cmd-map "expr") (:expr cmd-map))
-         raw-payload (or (get cmd-map "payload") (:payload cmd-map))
+              (parse-peer-rpc-op-keyword (gv "op" :op)))
+         expr (gv "expr" :expr)
+         raw-payload (gv "payload" :payload)
          payload (cond
                    (map? raw-payload) raw-payload
                    (and (string? raw-payload) (not (str/blank? raw-payload)))
                    (try (edn/read-string {:readers {}} raw-payload)
                         (catch #?(:clj Exception :cljs :default) _ {:raw raw-payload}))
                    :else nil)
-         now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map) (:now-ms opts)) nil)
+         now-ms (long (or (common/parse-long-safe (or (gv "now_ms" :now-ms) (:now-ms opts)) nil)
                           (common/parse-long-safe (:now-ms state) nil)
                           0))
          next-seq (inc (long (or (:peer-rpc-req-seq state) 0)))
-         req-id (or (when-let [r (or (get cmd-map "req_id") (:req-id cmd-map))]
+         req-id (or (when-let [r (gv "req_id" :req-id)]
                       (when (and (string? r) (not (str/blank? r))) (str/trim r)))
                     (str "rpc-" next-seq "-" now-ms))]
      (cond
@@ -1653,16 +1654,18 @@
         :stdout-events []}
 
        :else
-       (let [frame (cond-> {:bitecho/type :peer-rpc-req
+       (let [pay (gv "payment" :payment)
+             dac (gv "dac" :dac)
+             g (or (gv "grant" :grant) (gv "grant_v1" :grant-v1))
+             frame (cond-> {:bitecho/type :peer-rpc-req
                             :req-id req-id
                             :op op
                             :ts-ms now-ms}
                      (some? expr) (assoc :expr expr)
                      (some? payload) (assoc :payload payload)
-                     (map? (or (get cmd-map "payment") (:payment cmd-map)))
-                     (assoc :payment (or (get cmd-map "payment") (:payment cmd-map)))
-                     (map? (or (get cmd-map "dac") (:dac cmd-map)))
-                     (assoc :dac (or (get cmd-map "dac") (:dac cmd-map)))
+                     (map? pay) (assoc :payment pay)
+                     (map? dac) (assoc :dac dac)
+                     (map? g) (assoc :grant g)
                      (get cmd-map "app_origin") (assoc :app-origin (get cmd-map "app_origin"))
                      (get cmd-map "app_cid") (assoc :app-cid (get cmd-map "app_cid"))
                      (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
@@ -2007,6 +2010,7 @@
             rev-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
                                       (:revoked-principals state)
                                       (get-in state [:grant-revocations :revoked-ids])))
+            opt-st #(or (% opts) (% state))
             admit-ev {:type :admit-req
                       :req-id (:req-id frame)
                       :authenticated-sender sender
@@ -2021,11 +2025,13 @@
                       :req-ts-ms req-ts-ms
                       :app-origin (:app-origin frame)
                       :capability-scope (:capability-scope frame)
-                      :rotation-registry (or (:rotation-registry opts) (:rotation-registry state))
+                      :rotation-registry (opt-st :rotation-registry)
                       :revoked-ids rev-ids
-                      :trust-anchors (or (:trust-anchors opts) (:trusted-dac-anchors opts) (:trusted-dac-anchors state))
-                      :require-pqc? (boolean (or (:require-pqc? opts) (:require-pqc-identity? opts)
-                                                 (:require-pqc? state) (:require-pqc-identity? state)))}
+                      :trust-anchors (or (:trust-anchors opts) (opt-st :trusted-dac-anchors))
+                      :network-uri (or (opt-st :network-uri)
+                                       (get-in state [:bootstrap :network-uri]) (:subnet-id state) "devnet.bitecho.org")
+                      :genesis-cid (or (:genesis-cid opts) (:network-genesis-cid state))
+                      :require-pqc? (boolean (or (opt-st :require-pqc?) (opt-st :require-pqc-identity?)))}
             [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server rpc-st admit-ev)
             state1 (assoc state :peer-rpc-state rpc-st')
             exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx)

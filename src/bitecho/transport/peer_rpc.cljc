@@ -642,6 +642,7 @@
         rot-reg (or rotation-registry (:rotation-registry pol))
         rev-set (into (set (keep normalize-pubkey (or (:revoked-ids pol) #{})))
                       (keep normalize-pubkey (or revoked-ids #{})))
+        devops-on? (true? (or (:enable-peer-devops-admin? pol) (:enable-devops-admin? pol)))
         req-pqc? (boolean (or require-pqc? require-pqc-identity?
                               (:require-pqc? pol) (:require-pqc-identity? pol)))
         raw-grant (or grant grant-v1
@@ -677,9 +678,7 @@
       (nil? norm-op)
       (fail :peer-rpc-invalid-op {:raw-op op})
 
-      (and (devops-op? norm-op)
-           (not (true? (or (:enable-peer-devops-admin? pol)
-                           (:enable-devops-admin? pol)))))
+      (and (devops-op? norm-op) (not devops-on?))
       (fail :devops-admin-disabled {})
 
       (and (plugin-op? norm-op)
@@ -688,13 +687,7 @@
 
       (and (plugin-op? norm-op)
            (true? (:enable-plugin-rpc? pol)))
-      {:ok? true
-       :grant-source :plugin-rpc
-       :sender auth-pk
-       :op norm-op
-       :sci-tier nil
-       :bounds (clamp-eval-bounds nil)
-       :rate-limit {:max-per-min default-rate-limit-per-min}}
+      (ok-res :plugin-rpc nil nil nil)
 
       :else
       (let [peer-grant (lookup-peer-grant (:peers pol) auth-pk rot-reg)
@@ -725,17 +718,18 @@
                                         (= :devops-admin (or profile (when (map? payload) (:profile payload)))))))
                 need-grant? (or (true? (:require-grant? pol))
                                 (true? (:require-grant? peer-grant))
-                                (and admin-req? (some? raw-grant)))]
+                                (and admin-req? (or req-pqc? (some? raw-grant))))]
             (cond
               (and (= norm-op :sci-eval) (not (contains? valid-sci-tiers tier)))
               (fail :peer-rpc-missing-sci-tier {:grant-source :peer :tier tier})
 
-              (and (= tier :devops-admin)
-                   (not (true? (or (:enable-peer-devops-admin? pol)
-                                   (:enable-devops-admin? pol)))))
+              (and (= tier :devops-admin) (not devops-on?))
               (fail :peer-rpc-devops-admin-disabled {:grant-source :peer})
 
-              (and admin-req? req-pqc? (not (pqc-principal? auth-pk)))
+              (and admin-req? req-pqc?
+                   (not (or (pqc-principal? auth-pk)
+                            (and (map? rot-reg)
+                                 (pqc-principal? (principal/resolve-authoritative-id rot-reg auth-pk))))))
               (fail :pqc-identity-required {:grant-source :peer})
 
               (and need-grant? (nil? raw-grant))

@@ -3268,25 +3268,31 @@
         proc (.start pb)
         max-bytes (int (min 65536 (max 1 (long (or (:max-bytes plan) 65536)))))
         timeout-ms (long (or (:timeout-ms plan) 10000))
+        baos (ByteArrayOutputStream.)
+        is (.getInputStream proc)
+        close-is! #(try (.close is) (catch Exception _))
         reader-fut (future
-                     (with-open [is (.getInputStream proc)
-                                 baos (ByteArrayOutputStream.)]
+                     (try
                        (let [buf (byte-array 4096)]
                          (loop [kept 0]
                            (let [n (.read is buf)]
-                             (if (neg? n)
-                               (.toByteArray baos)
+                             (when-not (neg? n)
                                (let [rem (- max-bytes kept)
                                      take-n (if (pos? rem) (min n rem) 0)]
-                                 (when (pos? take-n) (.write baos buf 0 take-n))
-                                 (recur (+ kept take-n)))))))))
+                                 (when (pos? take-n) (locking baos (.write baos buf 0 take-n)))
+                                 (recur (+ kept take-n)))))))
+                       (catch Exception _)
+                       (finally (close-is!))))
         finished? (.waitFor proc timeout-ms TimeUnit/MILLISECONDS)]
     (if-not finished?
       (do (.destroyForcibly proc)
-          (try (deref reader-fut 500 nil) (catch Exception _ nil))
+          (close-is!)
+          (try (deref reader-fut 500 nil) (catch Exception _))
           {:ok? false :timeout? true})
-      (let [^bytes raw-bytes (try (or (deref reader-fut 2000 (byte-array 0)) (byte-array 0))
-                                  (catch Exception _ (byte-array 0)))
+      (let [drained? (try (not= ::timeout (deref reader-fut 2000 ::timeout))
+                          (catch Exception _ false))
+            _ (when-not drained? (close-is!))
+            ^bytes raw-bytes (locking baos (.toByteArray baos))
             out (String. raw-bytes StandardCharsets/UTF_8)
             exit-code (.exitValue proc)]
         (if (zero? exit-code)

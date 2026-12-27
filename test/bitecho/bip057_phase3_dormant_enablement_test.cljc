@@ -805,8 +805,10 @@
            (is (str/includes? script "--enable-datalog-service-gateway"))
            (is (str/includes? script "BITECHO_ENABLE_PLUGIN_RPC:-false"))
            (is (str/includes? script "BITECHO_PLUGIN_ALLOW_DESCRIBE:-false"))
-           (is (not (str/includes? script "--enable-peer-devops-admin")))
+           (is (str/includes? script "BITECHO_ENABLE_PEER_DEVOPS_ADMIN:-false"))
+           (is (str/includes? script "--enable-peer-devops-admin"))
            (is (str/includes? bip-doc "BITECHO_ENABLE_DATALOG_GATEWAY=true"))
+           (is (str/includes? bip-doc "BITECHO_ENABLE_PEER_DEVOPS_ADMIN=true"))
            (is (str/includes? bip-doc ":principal-proof"))
            ;; Execute run-infra-node.sh with stubbed JAVA_BIN to verify exact argv under default vs opt-in
            (let [fake-java (io/file tmp-dir "fake-java.sh")
@@ -827,21 +829,28 @@
                             (.remove env "BITECHO_ENABLE_DATALOG_GATEWAY")
                             (.remove env "BITECHO_DATALOG_SETTLEMENT_MODE")
                             (.remove env "BITECHO_DATALOG_PRICE_ECH")
+                            (.remove env "BITECHO_ENABLE_PEER_DEVOPS_ADMIN")
                             (doseq [[k v] extra-env] (.put env k v))
                             (let [p (.start pb)
                                   out (slurp (.getInputStream p))
                                   code (.waitFor p)]
                               {:exit code :args (str/split-lines out)})))
                  res-default (run-sh {})
-                 res-false (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "false"})
+                 res-false (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "false"
+                                    "BITECHO_ENABLE_PEER_DEVOPS_ADMIN" "false"})
                  res-on (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "true"})
+                 res-devops-on (run-sh {"BITECHO_ENABLE_PEER_DEVOPS_ADMIN" "true"})
                  res-custom (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "true"
                                      "BITECHO_DATALOG_SETTLEMENT_MODE" "escrow"
                                      "BITECHO_DATALOG_PRICE_ECH" "250"})]
              (is (= 0 (:exit res-default)))
              (is (not (some #{"--enable-datalog-service-gateway"} (:args res-default))))
+             (is (not (some #{"--enable-peer-devops-admin"} (:args res-default))))
              (is (= 0 (:exit res-false)))
              (is (not (some #{"--enable-datalog-service-gateway"} (:args res-false))))
+             (is (not (some #{"--enable-peer-devops-admin"} (:args res-false))))
+             (is (= 0 (:exit res-devops-on)))
+             (is (some #{"--enable-peer-devops-admin"} (:args res-devops-on)))
              (is (= 0 (:exit res-on)))
              (is (some #{"--enable-datalog-service-gateway"} (:args res-on)))
              (is (some #{"--datalog-service-settlement-mode"} (:args res-on)))

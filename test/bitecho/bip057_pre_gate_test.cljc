@@ -640,10 +640,11 @@
          (is (str/includes? node-src ":revoked-ids revoked-ids"))
          ;; Vector L3: :network-uri fallback chain ends with devnet.bitecho.org
          (is (str/includes? node-src "(or (:network-uri core-st) (get-in core-st [:bootstrap :network-uri]) (:subnet-id core-st) \"devnet.bitecho.org\")"))
-         ;; Ops scripts: strictly default-OFF opt-in for Plugin RPC, Peer-devops admin strictly absent
+         ;; Ops scripts: strictly default-OFF opt-in for Plugin RPC & Peer-devops admin
          (doseq [[label src] [["run-infra-node.sh" infra-sh] ["run-validator-node.sh" val-sh]]]
            (is (str/includes? src "BITECHO_ENABLE_PLUGIN_RPC:-false") label)
            (is (str/includes? src "BITECHO_PLUGIN_ALLOW_DESCRIBE:-false") label)
            (is (str/includes? src "--enable-plugin-rpc") label)
            (is (str/includes? src "--plugin-allow-describe") label)
-           (is (not (str/includes? src "--enable-peer-devops-admin")) label))))))
+           (is (str/includes? src "BITECHO_ENABLE_PEER_DEVOPS_ADMIN:-false") label)
+           (is (str/includes? src "--enable-peer-devops-admin") label))))))

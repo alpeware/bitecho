@@ -104,6 +104,9 @@ if [[ "${BITECHO_ENABLE_PLUGIN_RPC:-false}" == "true" || "${BITECHO_ENABLE_PLUGI
     INFRA_FLAGS+=(--plugin-allow-describe)
   fi
 fi
+if [[ "${BITECHO_ENABLE_PEER_DEVOPS_ADMIN:-false}" == "true" ]]; then
+  INFRA_FLAGS+=(--enable-peer-devops-admin)
+fi
 
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"

@@ -474,8 +474,14 @@
           r-rot (peer-rpc/authorize-peer-rpc
                  pol {:authenticated-sender (:principal-id caller-03)
                       :op :devops/service-status
-                      :rotation-registry rot-reg
-                      :require-pqc? true})
+                      :rotation-registry rot-reg})
+          ;; 1b. Gate HH-4b (Lumen 904 L1 / Vector 2146 L1): admin-req? + :require-pqc? true
+          ;; unconditionally requires signed :grant-v1 even when :require-grant? is not set on policy
+          r-rot-pqc-no-grant (peer-rpc/authorize-peer-rpc
+                              pol {:authenticated-sender (:principal-id caller-03)
+                                   :op :devops/service-status
+                                   :rotation-registry rot-reg
+                                   :require-pqc? true})
           ;; 2. Classical caller rejected under :require-pqc? for :devops/* AND :sci-eval :devops-admin
           r-cls-devops (peer-rpc/authorize-peer-rpc
                         pol {:authenticated-sender pk-admin
@@ -558,6 +564,12 @@
                           :genesis-cid gen-cid
                           :dsa-provider prov}]
       (is (true? (:ok? r-rot)) (pr-str r-rot))
+      (is (false? (:ok? r-rot-pqc-no-grant)) (pr-str r-rot-pqc-no-grant))
+      (is (= :peer-rpc-grant-required (:error r-rot-pqc-no-grant)))
+      ;; Even without :require-grant? on pol, :require-pqc? + admin-req? requires valid 0x03/0x04 :grant-v1
+      (is (= :peer-rpc-grant-required (:error (peer-rpc/authorize-peer-rpc pol base-grant-ctx))))
+      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol (assoc base-grant-ctx :grant g03)))))
+      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol (assoc base-grant-ctx :grant g04)))))
       (is (false? (:ok? r-cls-devops)))
       (is (= :pqc-identity-required (:error r-cls-devops)))
       (is (false? (:ok? r-cls-sci)))
@@ -646,3 +658,161 @@
       (is (= :enforcing (:status spec)))
       (is (false? (get-in sz-default [:security_flags "peer_devops_admin_enabled"])))
       (is (true? (get-in sz-enabled [:security_flags "peer_devops_admin_enabled"]))))))
+
+;; =============================================================================
+;; 8. Gate HH-4b Polish & Regression Tests (Lumen 904 L1/L2, Vector 2146 L1/L2)
+;; =============================================================================
+
+(deftest gate-hh4b-l2-session-forwards-network-uri-and-genesis-cid-test
+  (testing "Vector 2146 L2: handle-peer-rpc-frame-in-session forwards :network-uri and :genesis-cid into :admit-req grant verification"
+    (let [prov (pqc/default-mldsa65-provider)
+          gen-cid (apply str (repeat 64 "c"))
+          wrong-cid (apply str (repeat 64 "d"))
+          net-uri "bitecho://hh4b-session-net"
+          mk-dsa (fn [tag]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}))
+          issuer (mk-dsa "hh4b-sess-issuer")
+          caller (mk-dsa "hh4b-sess-caller")
+          g03 (:grant (grant/issue-peer-rpc-grant
+                       issuer
+                       {:grant/issuer (:principal-id issuer)
+                        :grant/subject (:principal-id caller)
+                        :grant/network-uri net-uri
+                        :grant/genesis-cid gen-cid
+                        :grant/subnet "bitecho.org/dev"
+                        :grant/ops #{:devops/service-status}
+                        :grant/budget {:kind :none}
+                        :grant/not-before 1
+                        :grant/expires 500}
+                       prov))
+          base-st (-> (hub-pers/init-light-state {:pubkey-hex pk-admin} {:epoch 50 :economy-enabled? false})
+                      (assoc :finalized-epoch 50
+                             :epoch 50
+                             :network-uri net-uri
+                             :network-genesis-cid gen-cid
+                             :trusted-dac-anchors #{(:principal-id issuer)}
+                             :require-pqc? true
+                             :peer-rpc-state
+                             (peer-rpc/init-peer-rpc-server-state
+                              {:policy {:enable-peer-devops-admin? true
+                                        :peers {(:principal-id caller)
+                                                {:allow #{:devops/service-status}
+                                                 :sci-tier :devops-admin}}}})))
+          frame {:bitecho/type :peer-rpc-req
+                 :req-id "req-hh4b-l2-1"
+                 :op :devops/service-status
+                 :payload {:service "bitecho-validator"}
+                 :grant g03
+                 :ts-ms 1000000}
+          send-stub (fn [st _ _] {:state st :net-envelopes []})
+          ;; Matching :network-uri & :network-genesis-cid -> admitted!
+          res-ok (hub-ops/handle-peer-rpc-frame-in-session
+                  base-st "sess-1" (:principal-id caller) 1 frame nil nil
+                  {:now-ms 1000000} {:send-fn send-stub})
+          ;; Mismatched :network-uri -> rejected!
+          res-bad-net (hub-ops/handle-peer-rpc-frame-in-session
+                       (assoc base-st :network-uri "bitecho://wrong-net")
+                       "sess-1" (:principal-id caller) 1 frame nil nil
+                       {:now-ms 1000000} {:send-fn send-stub})
+          ;; Mismatched :network-genesis-cid -> rejected!
+          res-bad-gen (hub-ops/handle-peer-rpc-frame-in-session
+                       (assoc base-st :network-genesis-cid wrong-cid)
+                       "sess-1" (:principal-id caller) 1 frame nil nil
+                       {:now-ms 1000000} {:send-fn send-stub})]
+      (is (some #(= "peer-rpc-exec-request" (get % "event")) (:stdout-events res-ok))
+          (pr-str (:stdout-events res-ok)))
+      (is (some #(= "peer-rpc-denied" (get % "event")) (:stdout-events res-bad-net))
+          (pr-str (:stdout-events res-bad-net)))
+      (is (some #(= "peer-rpc-denied" (get % "event")) (:stdout-events res-bad-gen))
+          (pr-str (:stdout-events res-bad-gen))))))
+
+#?(:clj
+   (deftest gate-hh4b-l2-jvm-grandchild-fd-drain-test
+     (testing "Lumen 904 L2 JVM: run-bounded-devops-process! completes < 4s and captures parent output when grandchild holds stdout open for 5s"
+       (let [t0 (System/currentTimeMillis)
+             res (light-node/run-bounded-devops-process!
+                  {:bin "/bin/sh"
+                   :argv ["-c" "echo parent-done; (sleep 5) &"]
+                   :timeout-ms 5000
+                   :max-bytes 4096})
+             elapsed-ms (- (System/currentTimeMillis) t0)]
+         (is (true? (:ok? res)) (pr-str res))
+         (is (< elapsed-ms 4000) (str "Expected < 4000ms drain fallback, took " elapsed-ms "ms"))
+         (is (str/includes? (str (:output res)) "parent-done") (pr-str res))))))
+
+(deftest gate-hh4b-w1-exec-peer-rpc-send-forwards-grant-test
+  (testing "V-HH4b-W1: exec-peer-rpc-send forwards :grant / \"grant\" / \"grant_v1\" onto outbound BPR1: frame"
+    (let [captured (atom [])
+          st {:sessions {"sess-w1" {:state "open" :peer pk-peer2}}}
+          dummy-grant {:bitecho/type :grant-v1 :grant/id "g-w1-1" :grant/kind :peer-rpc}
+          opts {:send-fn (fn [s cmd _]
+                           (swap! captured conj {:sid (get cmd "session_id") :msg (get cmd "text")})
+                           {:state s :response {"ok" true} :net-envelopes []})
+                :correlate-ops {:ensure-fn (fn [_] {:pending {} :generation 1})
+                                :sync-fn (fn [s _] s)
+                                :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}}
+          r1 (hub-ops/exec-peer-rpc-send
+              st {"session_id" "sess-w1" "op" "devops/service-status"
+                  "req_id" "req-w1-1" "now_ms" 1000000 "grant" dummy-grant}
+              nil opts)
+          r2 (hub-ops/exec-peer-rpc-send
+              st {"session_id" "sess-w1" "op" "devops/service-status"
+                  "req_id" "req-w1-2" "now_ms" 1000001 "grant_v1" dummy-grant}
+              nil opts)
+          f1 (peer-rpc/decode-peer-rpc-frame (:msg (first @captured)))
+          f2 (peer-rpc/decode-peer-rpc-frame (:msg (second @captured)))]
+      (is (true? (get-in r1 [:response "ok"])) (pr-str r1))
+      (is (true? (get-in r2 [:response "ok"])) (pr-str r2))
+      (is (= dummy-grant (:grant f1)) (pr-str f1))
+      (is (= dummy-grant (:grant f2)) (pr-str f2)))))
+
+(deftest gate-hh4b-w2-rotated-ed25519-session-pqc-grant-test
+  (testing "V-HH4b-W2: unrotated classical fails closed; rotated 302a30...->echp1... requires & passes with signed 0x03 :grant-v1"
+    (let [prov (pqc/default-mldsa65-provider)
+          gen-cid (apply str (repeat 64 "e"))
+          net-uri "bitecho://hh4b-w2"
+          mk-dsa (fn [tag]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}))
+          issuer (mk-dsa "hh4b-w2-issuer")
+          caller (mk-dsa "hh4b-w2-caller")
+          rot-reg {:prev->new {pk-admin {:v1-id (:principal-id caller) :epoch 10}}
+                   :new->prev {(:principal-id caller) {:prev-id pk-admin :epoch 10}}}
+          pol (peer-rpc/init-peer-rpc-policy
+               {:enable-peer-devops-admin? true
+                :peers {pk-admin {:allow #{:devops/service-status} :sci-tier :devops-admin}
+                        pk-peer2 {:allow #{:devops/service-status} :sci-tier :devops-admin}}})
+          g03 (:grant (grant/issue-peer-rpc-grant
+                       issuer
+                       {:grant/issuer (:principal-id issuer)
+                        :grant/subject (:principal-id caller)
+                        :grant/network-uri net-uri
+                        :grant/genesis-cid gen-cid
+                        :grant/subnet "bitecho.org/dev"
+                        :grant/ops #{:devops/service-status}
+                        :grant/budget {:kind :none}
+                        :grant/not-before 1
+                        :grant/expires 500}
+                       prov))
+          base-ctx {:op :devops/service-status
+                    :rotation-registry rot-reg
+                    :trust-anchors #{(:principal-id issuer)}
+                    :current-epoch 50
+                    :require-pqc? true
+                    :network-uri net-uri
+                    :genesis-cid gen-cid
+                    :dsa-provider prov}
+          ;; (a) Unrotated classical-only 302a30... caller fails closed :pqc-identity-required
+          r-unrotated (peer-rpc/authorize-peer-rpc pol (assoc base-ctx :authenticated-sender pk-peer2))
+          ;; (b) Rotated 302a30...->echp1... session caller WITH valid signed 0x03 :grant-v1 PASSES
+          r-rot-ok (peer-rpc/authorize-peer-rpc pol (assoc base-ctx :authenticated-sender pk-admin :grant g03))
+          ;; (c) Rotated 302a30...->echp1... session caller WITHOUT :grant-v1 fails closed :peer-rpc-grant-required (L1)
+          r-rot-no-grant (peer-rpc/authorize-peer-rpc pol (assoc base-ctx :authenticated-sender pk-admin))]
+      (is (false? (:ok? r-unrotated)))
+      (is (= :pqc-identity-required (:error r-unrotated)))
+      (is (true? (:ok? r-rot-ok)) (pr-str r-rot-ok))
+      (is (false? (:ok? r-rot-no-grant)))
+      (is (= :peer-rpc-grant-required (:error r-rot-no-grant))))))
