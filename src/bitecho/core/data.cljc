@@ -744,7 +744,8 @@
                      anchor-hex (normalize-hex raw-anchor)
                      anchor-spki (normalize-spki-hex raw-anchor)]
                  (not (or (contains? norm-anchors anchor-hex)
-                          (and anchor-spki (contains? norm-anchors-spki anchor-spki))))))
+                          (and anchor-spki (contains? norm-anchors-spki anchor-spki))
+                          (some #(principal/principal-equal? raw-anchor % rotation-registry) norm-anchors)))))
           {:ok? false :valid? false :error "dac-anchor-untrusted"}
 
           (let [iss-ep (long raw-iss)

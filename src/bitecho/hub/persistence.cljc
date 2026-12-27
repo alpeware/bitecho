@@ -9,6 +9,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.executor :as executor]
             [bitecho.core.record :as record]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
@@ -545,17 +546,23 @@
                                           (:trusted-directory-pubkey opts))
             :trusted-directory-pubkeys (cond
                                          (contains? opts :trusted-directory-pubkeys)
-                                         (set (keep hub-common/normalize-pubkey-hex (:trusted-directory-pubkeys opts)))
+                                         (set (keep #(principal/canonical-principal-id % {:allow-v0? true})
+                                                    (:trusted-directory-pubkeys opts)))
 
                                          (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
-                                         (let [p (hub-common/normalize-pubkey-hex (or (:directory-pubkey opts) (:trusted-directory-pubkey opts)))]
+                                         (let [p (principal/canonical-principal-id
+                                                  (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
+                                                  {:allow-v0? true})]
                                            (if p #{p} #{}))
 
                                          :else
-                                         (let [bp (hub-common/normalize-pubkey-hex (get-in opts [:bootstrap :directory-pubkey]))]
+                                         (let [bp (principal/canonical-principal-id
+                                                   (get-in opts [:bootstrap :directory-pubkey])
+                                                   {:allow-v0? true})]
                                            (cond-> config/default-trusted-directory-pubkeys
                                              bp (conj bp))))
-            :trusted-dac-anchors (set (keep hub-common/normalize-pubkey-hex (:trusted-dac-anchors opts)))
+            :trusted-dac-anchors (set (keep #(principal/canonical-principal-id % {:allow-v0? true})
+                                            (:trusted-dac-anchors opts)))
             :behavior-cid (or (executor/normalize-cid64 (:behavior-cid opts))
                               (executor/compute-behavior-cid {:runtime-role :light-node
                                                               :version config/version

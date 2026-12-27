@@ -11,6 +11,7 @@
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
@@ -242,7 +243,7 @@
       - a valid §2.4 `rotation-record` (`principal/verify-rotation-record`) binding `existing -> pop-pub`, or
       - a PoP-embedded `prev-pubkey` + `rotation-signature` matching `existing-pubkey`.
    Every rejection includes a counted `:diagnose` map (Rule 5)."
-  [{:keys [net-uri dir-path pop existing-descriptor rotation-record allowlist reserved-names current-epoch]}]
+  [{:keys [net-uri dir-path pop existing-descriptor rotation-record allowlist reserved-names current-epoch rotation-registry]}]
   (let [pop-m (normalize-wire-map pop)
         raw-kem (when (map? pop-m) (:kem-keys pop-m))
         kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))]
@@ -277,7 +278,7 @@
                                                (str/lower-case (str/trim s)))))
                                  reserved-names)
                            config/default-reserved-directory-names)
-            eff-allowlist (into #{} (keep common/normalize-pubkey-hex)
+            eff-allowlist (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true}))
                                 (if (some? allowlist)
                                   allowlist
                                   (vals config/default-circle-member-pubkeys)))
@@ -318,7 +319,7 @@
 
           (and (or (contains? eff-reserved req-nick)
                    (contains? eff-reserved first-seg))
-               (not (contains? eff-allowlist pop-pub)))
+               (not (some #(principal/principal-equal? pop-pub % rotation-registry) eff-allowlist)))
           {:ok? false
            :status 403
            :error :directory-name-reserved
@@ -359,13 +360,55 @@
                    :current-epoch current-epoch}
             next-kem (assoc :kem-keys next-kem)))))))
 
-(defn sign-directory-descriptor
-  "Signs a directory attestation descriptor under a directory authority key after verifying PoP.
-   Agent self-signature proves continuity only; directory signature attests the entry."
-  [directory-privkey-bytes directory-pubkey-hex pop-map {:keys [mailbox issued-epoch expires-epoch]}]
-  (when (and (string? directory-pubkey-hex)
-             (common/valid-pubkey-hex? directory-pubkey-hex)
-             (verify-directory-pop pop-map)
+(defn- canonical-directory-descriptor
+  [d norm-kem]
+  (let [domain (str/lower-case (str/trim (or (:domain d) "bitecho.org")))
+        norm-nick (normalize-directory-path (:nickname d))
+        norm-pub (common/normalize-pubkey-hex (:pubkey d))
+        sorted-hs (vec (sort (distinct (keep #(let [n (rendezvous/normalize-home-node %)]
+                                                (when (and (string? n) (not (str/blank? n))) n))
+                                             (or (:home-set d) [])))))
+        norm-prev (when-let [p (:prev-pubkey d)] (common/normalize-pubkey-hex p))
+        mbox (or (:mailbox d) "")
+        iss-ep (long (:issued-epoch d))
+        exp-ep (long (:expires-epoch d))
+        suites (or (:crypto-suites d) (get d "crypto_suites") (get d "crypto-suites"))
+        rot-sig (:rotation-signature d)]
+    (cond-> {:bitecho/type :directory-descriptor
+             :domain domain
+             :nickname norm-nick
+             :uri (str domain "/" norm-nick)
+             :pubkey norm-pub
+             :home-set sorted-hs
+             :epoch (long (or (:epoch d) iss-ep))
+             :issued-epoch iss-ep
+             :expires-epoch exp-ep
+             :pop-signature (:pop-signature d)}
+      (seq suites) (assoc :crypto-suites (mapv #(if (keyword? %) (name %) (str %)) suites))
+      norm-kem (assoc :kem-keys norm-kem)
+      (seq mbox) (assoc :mailbox mbox)
+      norm-prev (assoc :prev-pubkey norm-prev)
+      (seq rot-sig) (assoc :rotation-signature rot-sig))))
+
+(defn directory-descriptor-signing-payload
+  "Returns canonical UTF-8 signing bytes for a directory attestation descriptor map."
+  [desc]
+  (let [d (normalize-wire-map desc)
+        kem-res (when-let [rk (:kem-keys d)] (sb/normalize-kem-keys-input rk))
+        c (canonical-directory-descriptor d (when (:ok? kem-res) (:kem-keys kem-res)))
+        suites-str (when (seq (:crypto-suites c)) (str/join "," (:crypto-suites c)))
+        kem-str (when-let [nk (:kem-keys c)] (sb/canonical-kem-keys-str nk))
+        base (str "bitecho-directory-attestation-v1|" (:domain c) "|" (:nickname c) "|" (:pubkey c) "|"
+                  (str/join "," (:home-set c)) "|" (or (:mailbox c) "") "|" (:issued-epoch c) "|"
+                  (:expires-epoch c) "|" (or (:prev-pubkey c) "") "|" (:pop-signature c) "|"
+                  (or (:rotation-signature c) ""))]
+    (fressian/utf8->bytes (cond-> base
+                            (seq suites-str) (str "|" suites-str)
+                            kem-str (str "|kem=" kem-str)))))
+
+(defn- build-directory-descriptor-base
+  [pop-map {:keys [mailbox issued-epoch expires-epoch]}]
+  (when (and (verify-directory-pop pop-map)
              (integer? issued-epoch)
              (integer? expires-epoch)
              (>= (long expires-epoch) (long issued-epoch)))
@@ -373,52 +416,38 @@
           raw-kem (:kem-keys pop-m)
           kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))]
       (when (or (nil? raw-kem) (:ok? kem-res))
-        (let [domain (str/lower-case (str/trim (or (:domain pop-m) "bitecho.org")))
-              norm-nick (normalize-directory-path (:nickname pop-m))
-              norm-pub (common/normalize-pubkey-hex (:pubkey pop-m))
-              sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                     (let [n (rendezvous/normalize-home-node hn)]
-                                                       (when (and (string? n) (not (str/blank? n))) n)))
-                                                   (:home-set pop-m)))))
-              norm-prev (when-let [p (:prev-pubkey pop-m)] (common/normalize-pubkey-hex p))
-              pop-sig (:pop-signature pop-m)
-              rot-sig (or (:rotation-signature pop-m) "")
-              mbox (or mailbox "")
-              iss-ep (long issued-epoch)
-              exp-ep (long expires-epoch)
-              suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
-              suites-str (when (seq suites)
-                           (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
-              norm-kem (:kem-keys kem-res)
-              kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
-              base-canonical (str "bitecho-directory-attestation-v1|" domain "|" norm-nick "|" norm-pub "|"
-                                  (str/join "," sorted-hs) "|" mbox "|" iss-ep "|" exp-ep "|"
-                                  (or norm-prev "") "|" pop-sig "|" rot-sig)
-              with-suites (if (seq suites-str)
-                            (str base-canonical "|" suites-str)
-                            base-canonical)
-              canonical-str (if kem-str
-                              (str with-suites "|kem=" kem-str)
-                              with-suites)
-              dir-sig-bytes (crypto/sign directory-privkey-bytes (fressian/utf8->bytes canonical-str))
-              dir-sig-hex (if (string? dir-sig-bytes) dir-sig-bytes (basalt/bytes->hex dir-sig-bytes))]
-          (cond-> {:bitecho/type :directory-descriptor
-                   :domain domain
-                   :nickname norm-nick
-                   :uri (str domain "/" norm-nick)
-                   :pubkey norm-pub
-                   :home-set sorted-hs
-                   :epoch (long (or (:epoch pop-m) iss-ep))
-                   :issued-epoch iss-ep
-                   :expires-epoch exp-ep
-                   :pop-signature pop-sig
-                   :directory-pubkey (common/normalize-pubkey-hex directory-pubkey-hex)
-                   :directory-signature dir-sig-hex}
-            (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites)))
-            norm-kem (assoc :kem-keys norm-kem)
-            (seq mbox) (assoc :mailbox mbox)
-            norm-prev (assoc :prev-pubkey norm-prev)
-            (:rotation-signature pop-m) (assoc :rotation-signature (:rotation-signature pop-m))))))))
+        (canonical-directory-descriptor
+         (assoc pop-m :mailbox mailbox :issued-epoch issued-epoch :expires-epoch expires-epoch)
+         (:kem-keys kem-res))))))
+
+(defn sign-directory-descriptor
+  "Signs a directory attestation descriptor under a directory authority key after verifying PoP.
+   Agent self-signature proves continuity only; directory signature attests the entry."
+  [directory-privkey-bytes directory-pubkey-hex pop-map opts]
+  (when (and (string? directory-pubkey-hex)
+             (common/valid-pubkey-hex? directory-pubkey-hex))
+    (when-let [base-desc (build-directory-descriptor-base pop-map opts)]
+      (let [dir-sig-bytes (crypto/sign directory-privkey-bytes (directory-descriptor-signing-payload base-desc))
+            dir-sig-hex (if (string? dir-sig-bytes) dir-sig-bytes (basalt/bytes->hex dir-sig-bytes))]
+        (assoc base-desc
+               :directory-pubkey (common/normalize-pubkey-hex directory-pubkey-hex)
+               :directory-signature dir-sig-hex)))))
+
+(defn sign-directory-descriptor-pqc
+  "Signs a directory attestation descriptor under a PQC `echp1...` authority (`:context :pointer`)."
+  ([signer pop-map opts]
+   (sign-directory-descriptor-pqc signer pop-map opts (pqc/default-mldsa65-provider)))
+  ([signer pop-map opts dsa-provider]
+   (when (map? signer)
+     (when-let [base-desc (build-directory-descriptor-base pop-map opts)]
+       (let [proof-res (principal/sign-principal-proof
+                        (assoc signer :context :pointer)
+                        (directory-descriptor-signing-payload base-desc)
+                        dsa-provider)]
+         (when (:ok? proof-res)
+           (assoc base-desc
+                  :directory-pubkey (get-in proof-res [:proof :principal-id])
+                  :principal-proof (:proof proof-res))))))))
 
 (def default-directory-descriptor-ttl-epochs
   "Default validity window (in consensus epochs) for server-countersigned directory descriptors (~24h at 10s/epoch)."
@@ -441,6 +470,7 @@
                "pop_signature" (:pop-signature desc)
                "directory_pubkey" (:directory-pubkey desc)
                "directory_signature" (:directory-signature desc)}
+        (:principal-proof desc) (assoc "principal_proof" (:principal-proof desc))
         (seq (:crypto-suites desc)) (assoc "crypto_suites" (vec (:crypto-suites desc)))
         wire-kem (assoc "kem_keys" wire-kem)
         (seq (:mailbox desc)) (assoc "mailbox" (:mailbox desc))
@@ -477,120 +507,104 @@
 
 (defn verify-directory-descriptor
   "Verifies a directory descriptor against a trusted directory authority public key
-   (single HEX string) or a non-empty collection/set of trusted directory authority
-   public keys (per-node `:trusted-directory-pubkeys` config) and current epoch.
-   Strictly fails closed returning {:ok? false :valid? false :error <reason>} on any validation failure."
-  [descriptor trusted-directory-pubkey current-epoch]
-  (try
-    (let [desc (normalize-wire-map descriptor)
-          raw-kem (when (map? desc) (:kem-keys desc))
-          kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
-          trusted-set (cond
-                        (string? trusted-directory-pubkey)
-                        (when (common/valid-pubkey-hex? trusted-directory-pubkey)
-                          #{(common/normalize-pubkey-hex trusted-directory-pubkey)})
+   (single `echp1...` or classical HEX string) or a non-empty collection/set of trusted
+   directory authority keys (`:trusted-directory-pubkeys`) and current epoch.
+   Supports both ML-DSA-65 `echp1...` `:principal-proof` (`:context :pointer`) and
+   classical Ed25519 `:directory-signature`.
+   Strictly fails closed returning {:ok? false :valid? false :error <reason>} on any failure."
+  ([descriptor trusted-directory-pubkey current-epoch]
+   (verify-directory-descriptor descriptor trusted-directory-pubkey current-epoch {}))
+  ([descriptor trusted-directory-pubkey current-epoch
+    {:keys [require-pqc-identity? rotation-registry dsa-provider] :or {require-pqc-identity? false}}]
+   (try
+     (let [desc (normalize-wire-map descriptor)
+           allow-v0? (not require-pqc-identity?)
+           raw-kem (when (map? desc) (:kem-keys desc))
+           kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
+           trusted-set (cond
+                         (string? trusted-directory-pubkey)
+                         (when-let [c (principal/canonical-principal-id trusted-directory-pubkey {:allow-v0? allow-v0?})]
+                           #{c})
 
-                        (coll? trusted-directory-pubkey)
-                        (let [ks (set (keep #(when (and (string? %) (common/valid-pubkey-hex? %))
-                                               (common/normalize-pubkey-hex %))
-                                            trusted-directory-pubkey))]
-                          (when (seq ks) ks))
+                         (coll? trusted-directory-pubkey)
+                         (let [ks (set (keep #(when (string? %)
+                                                (principal/canonical-principal-id % {:allow-v0? allow-v0?}))
+                                             trusted-directory-pubkey))]
+                           (when (seq ks) ks))
 
-                        :else nil)
-          desc-dir-pub (when (and (map? desc) (string? (:directory-pubkey desc))
-                                  (common/valid-pubkey-hex? (:directory-pubkey desc)))
-                         (common/normalize-pubkey-hex (:directory-pubkey desc)))]
-      (cond
-        (or (not (map? desc))
-            (not (string? (:domain desc))) (str/blank? (:domain desc))
-            (not (string? (:nickname desc))) (str/blank? (:nickname desc))
-            (not (string? (:pubkey desc))) (str/blank? (:pubkey desc))
-            (not (string? (:directory-pubkey desc))) (str/blank? (:directory-pubkey desc))
-            (not (string? (:directory-signature desc))) (str/blank? (:directory-signature desc))
-            (not (string? (:pop-signature desc))) (str/blank? (:pop-signature desc))
-            (not (integer? (:issued-epoch desc)))
-            (not (integer? (:expires-epoch desc)))
-            (and (some? (:epoch desc)) (not (integer? (:epoch desc))))
-            (and (some? current-epoch) (not (integer? current-epoch)))
-            (and (some? (:home-set desc))
-                 (not (and (coll? (:home-set desc))
-                           (every? (fn [x] (or (string? x) (keyword? x) (symbol? x))) (:home-set desc)))))
-            (and (some? (:prev-pubkey desc)) (not (string? (:prev-pubkey desc))))
-            (and (some? (:rotation-signature desc)) (not (string? (:rotation-signature desc))))
-            (and (some? (:mailbox desc)) (not (string? (:mailbox desc)))))
-        {:ok? false :valid? false :error "malformed-descriptor"}
+                         :else nil)
+           desc-dir-pub (when (and (map? desc) (string? (:directory-pubkey desc)))
+                          (principal/canonical-principal-id (:directory-pubkey desc) {:allow-v0? allow-v0?}))
+           pqc-dir? (boolean (or (and (string? desc-dir-pub) (str/starts-with? desc-dir-pub "echp1"))
+                                 (some? (:principal-proof desc))
+                                 require-pqc-identity?))]
+       (cond
+         (or (not (map? desc))
+             (not (string? (:domain desc))) (str/blank? (:domain desc))
+             (not (string? (:nickname desc))) (str/blank? (:nickname desc))
+             (not (string? (:pubkey desc))) (str/blank? (:pubkey desc))
+             (not (string? (:directory-pubkey desc))) (str/blank? (:directory-pubkey desc))
+             (and (not pqc-dir?)
+                  (or (not (string? (:directory-signature desc))) (str/blank? (:directory-signature desc))))
+             (not (string? (:pop-signature desc))) (str/blank? (:pop-signature desc))
+             (not (integer? (:issued-epoch desc)))
+             (not (integer? (:expires-epoch desc)))
+             (and (some? (:epoch desc)) (not (integer? (:epoch desc))))
+             (and (some? current-epoch) (not (integer? current-epoch)))
+             (and (some? (:home-set desc))
+                  (not (and (coll? (:home-set desc))
+                            (every? (fn [x] (or (string? x) (keyword? x) (symbol? x))) (:home-set desc)))))
+             (and (some? (:prev-pubkey desc)) (not (string? (:prev-pubkey desc))))
+             (and (some? (:rotation-signature desc)) (not (string? (:rotation-signature desc))))
+             (and (some? (:mailbox desc)) (not (string? (:mailbox desc)))))
+         {:ok? false :valid? false :error "malformed-descriptor"}
 
-        (and (some? raw-kem) (not (:ok? kem-res)))
-        {:ok? false :valid? false :error "invalid-kem-keys"}
+         (and (some? raw-kem) (not (:ok? kem-res)))
+         {:ok? false :valid? false :error "invalid-kem-keys"}
 
-        (or (nil? trusted-set)
-            (nil? desc-dir-pub)
-            (not (contains? trusted-set desc-dir-pub)))
-        {:ok? false :valid? false :error "untrusted-directory-authority"}
+         (or (nil? trusted-set)
+             (nil? desc-dir-pub)
+             (not (some #(principal/principal-equal? desc-dir-pub % rotation-registry) trusted-set)))
+         {:ok? false :valid? false :error "untrusted-directory-authority"}
 
-        (or (< (long (:expires-epoch desc)) (long (:issued-epoch desc)))
-            (and (integer? current-epoch) (< (long (:expires-epoch desc)) (long current-epoch))))
-        {:ok? false :valid? false :error "descriptor-expired"}
+         (or (< (long (:expires-epoch desc)) (long (:issued-epoch desc)))
+             (and (integer? current-epoch) (< (long (:expires-epoch desc)) (long current-epoch))))
+         {:ok? false :valid? false :error "descriptor-expired"}
 
-        (and (integer? current-epoch) (> (long (:issued-epoch desc)) (+ (long current-epoch) 2)))
-        {:ok? false :valid? false :error "descriptor-future-epoch"}
+         (and (integer? current-epoch) (> (long (:issued-epoch desc)) (+ (long current-epoch) 2)))
+         {:ok? false :valid? false :error "descriptor-future-epoch"}
 
-        (not (verify-directory-pop desc))
-        {:ok? false :valid? false :error "invalid-pop-signature"}
+         (not (verify-directory-pop desc))
+         {:ok? false :valid? false :error "invalid-pop-signature"}
 
-        :else
-        (let [domain (str/lower-case (str/trim (:domain desc)))
-              norm-nick (normalize-directory-path (:nickname desc))
-              norm-pub (common/normalize-pubkey-hex (:pubkey desc))
-              hs (or (:home-set desc) [])
-              sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                     (let [n (rendezvous/normalize-home-node hn)]
-                                                       (when (and (string? n) (not (str/blank? n))) n)))
-                                                   hs))))
-              mbox (or (:mailbox desc) "")
-              iss-ep (long (:issued-epoch desc))
-              exp-ep (long (:expires-epoch desc))
-              norm-prev (when-let [p (:prev-pubkey desc)] (common/normalize-pubkey-hex p))
-              pop-sig (:pop-signature desc)
-              rot-sig (or (:rotation-signature desc) "")
-              suites (or (:crypto-suites desc) (get desc "crypto_suites") (get desc "crypto-suites"))
-              suites-str (when (seq suites)
-                           (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
-              norm-kem (:kem-keys kem-res)
-              kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
-              base-canonical (str "bitecho-directory-attestation-v1|" domain "|" norm-nick "|" norm-pub "|"
-                                  (str/join "," sorted-hs) "|" mbox "|" iss-ep "|" exp-ep "|"
-                                  (or norm-prev "") "|" pop-sig "|" rot-sig)
-              with-suites (if (seq suites-str)
-                            (str base-canonical "|" suites-str)
-                            base-canonical)
-              canonical-str (if kem-str
-                              (str with-suites "|kem=" kem-str)
-                              with-suites)
-              dir-pub-bytes (try (basalt/hex->bytes desc-dir-pub) (catch #?(:clj Exception :cljs :default) _ nil))
-              dir-sig-bytes (try (basalt/hex->bytes (:directory-signature desc)) (catch #?(:clj Exception :cljs :default) _ nil))]
-          (if-not (and dir-pub-bytes dir-sig-bytes
-                       (crypto/verify dir-pub-bytes (fressian/utf8->bytes canonical-str) dir-sig-bytes))
-            {:ok? false :valid? false :error "invalid-directory-signature"}
-            (let [canonical-desc (cond-> {:bitecho/type :directory-descriptor
-                                          :domain domain
-                                          :nickname norm-nick
-                                          :uri (str domain "/" norm-nick)
-                                          :pubkey norm-pub
-                                          :home-set sorted-hs
-                                          :epoch (long (or (:epoch desc) iss-ep))
-                                          :issued-epoch iss-ep
-                                          :expires-epoch exp-ep
-                                          :pop-signature pop-sig
-                                          :directory-pubkey desc-dir-pub
-                                          :directory-signature (:directory-signature desc)}
-                                   (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites)))
-                                   norm-kem (assoc :kem-keys norm-kem)
-                                   (seq mbox) (assoc :mailbox mbox)
-                                   norm-prev (assoc :prev-pubkey norm-prev)
-                                   (seq rot-sig) (assoc :rotation-signature rot-sig))]
-              {:ok? true :valid? true :descriptor canonical-desc})))))
-    (catch #?(:clj Exception :cljs :default) _ {:ok? false :valid? false :error "malformed-descriptor"})))
+         :else
+         (let [payload-bytes (directory-descriptor-signing-payload desc)
+               dir-sig-ok? (if pqc-dir?
+                             (let [proof (:principal-proof desc)
+                                   pqc-target (if (str/starts-with? desc-dir-pub "echp1")
+                                                desc-dir-pub
+                                                (or (:principal-id proof) desc-dir-pub))
+                                   vr (principal/verify-principal-proof
+                                       pqc-target payload-bytes proof
+                                       (or dsa-provider (pqc/default-mldsa65-provider))
+                                       {:context :pointer :allow-v0? false})]
+                               (boolean (and (:ok? vr)
+                                             (or (not require-pqc-identity?)
+                                                 (principal/pqc-signer-alg? (:signer-alg vr)))
+                                             (principal/principal-equal? desc-dir-pub (:principal-id vr) rotation-registry))))
+                             (let [dir-pub-bytes (try (basalt/hex->bytes desc-dir-pub) (catch #?(:clj Exception :cljs :default) _ nil))
+                                   dir-sig-bytes (try (basalt/hex->bytes (:directory-signature desc)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                               (boolean (and dir-pub-bytes dir-sig-bytes
+                                             (crypto/verify dir-pub-bytes payload-bytes dir-sig-bytes)))))]
+           (if-not dir-sig-ok?
+             {:ok? false :valid? false :error "invalid-directory-signature"}
+             {:ok? true
+              :valid? true
+              :descriptor (cond-> (assoc (canonical-directory-descriptor desc (:kem-keys kem-res))
+                                         :directory-pubkey desc-dir-pub)
+                            (:directory-signature desc) (assoc :directory-signature (:directory-signature desc))
+                            (:principal-proof desc) (assoc :principal-proof (:principal-proof desc)))}))))
+     (catch #?(:clj Exception :cljs :default) _ {:ok? false :valid? false :error "malformed-descriptor"}))))
 
 (defn check-directory-suite-compatibility
   "Inspects a directory descriptor and validates compatibility with local crypto-suites.
@@ -828,8 +842,7 @@
 
       :else
       (into config/default-trusted-directory-pubkeys
-            (keep #(when (and (string? %) (common/valid-pubkey-hex? %))
-                     (common/normalize-pubkey-hex %))
+            (keep #(principal/canonical-principal-id % {:allow-v0? true})
                   [(:trusted-directory-pubkey state)
                    (get-in state [:bootstrap :directory-pubkey])])))))
 

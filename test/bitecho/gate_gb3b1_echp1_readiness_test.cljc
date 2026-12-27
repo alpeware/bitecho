@@ -1,0 +1,300 @@
+(ns bitecho.gate-gb3b1-echp1-readiness-test
+  "Gate G-B3b-1 (Phase 2 Track 11) — Strict TDD generative tests for `echp1...` Principal-ID
+   readiness across Relay allowlists/trust-anchors, Directory descriptor signing/verification,
+   reserved-name allowlists, and Light-Node persistence bootstrap.
+
+   Rule 1 (Strict TDD): written before implementation to verify RED -> GREEN.
+   Rule 2 (Pure Sans-IO): portable `.cljc`, runs cleanly on both JVM and CLJS."
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.basalt.core :as basalt]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-persistence]
+            [clojure.string :as str]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(defn- make-ed-id [seed]
+  (let [kp (crypto/generate-keypair seed)
+        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pid (:principal-id (principal/derive-principal-id :ed25519 pk-hex))]
+    {:pubkey-hex pk-hex
+     :privkey-bytes (:private kp)
+     :ed-pid pid}))
+
+(defn- make-mldsa-id [seed]
+  (let [seed32 (crypto/sha256 (fressian/utf8->bytes (str "gb3b1-mldsa-" seed)))
+        kp (pqc/mldsa65-keygen-deterministic seed32)
+        pk (:public-key kp)
+        sk (:private-key kp)
+        pid (:principal-id (principal/derive-principal-id :mldsa65 pk))]
+    {:signer {:signer-alg :mldsa65
+              :signer-pk pk
+              :signer-sk sk}
+     :principal-id pid
+     :public-key pk
+     :private-key sk}))
+
+(defn- make-rotation-registry [ed-id mldsa-id epoch]
+  (let [rec-res (principal/sign-rotation-record
+                 {:prev-principal-id (:pubkey-hex ed-id)
+                  :prev-signer {:signer-alg :ed25519
+                                :signer-pk (:pubkey-hex ed-id)
+                                :signer-sk (:privkey-bytes ed-id)}
+                  :new-principal-id (:principal-id mldsa-id)
+                  :new-signer (:signer mldsa-id)
+                  :epoch epoch})]
+    (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) (:record rec-res)))))
+
+;; =============================================================================
+;; 1. Relay `check-subnet-speak-admission` & `check-subnet-read-admission`
+;; =============================================================================
+
+(deftest prop-relay-echp1-trust-anchors-and-allowlist-readiness
+  (testing "Generative (Rule 1): relay speak & read admission preserve echp1 trust-anchors and admit echp1/rotated allowlist & DAC holders"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              sub (gen/elements ["bitecho.org/team" "bitecho.org/dev" "chat/circle-ops"])
+                              epoch (gen/choose 10 500)]
+                             (let [anchor-ed (make-ed-id (str "anchor-ed-" seed))
+                                   anchor-pqc (make-mldsa-id (str "anchor-pqc-" seed))
+                                   member-ed (make-ed-id (str "member-ed-" seed))
+                                   member-pqc (make-mldsa-id (str "member-pqc-" seed))
+                                   dac-holder (make-ed-id (str "holder-" seed))
+                                   stranger (make-ed-id (str "stranger-" seed))
+                                   rot-reg-anchor (make-rotation-registry anchor-ed anchor-pqc 1)
+                                   rot-reg-member (make-rotation-registry member-ed member-pqc 1)
+                                   rot-reg {:prev->new (merge (:prev->new rot-reg-anchor) (:prev->new rot-reg-member))
+                                            :new->prev (merge (:new->prev rot-reg-anchor) (:new->prev rot-reg-member))}
+                                   dac-broadcast (hub-econ/create-dac
+                                                  (:privkey-bytes anchor-ed)
+                                                  {:anchor-pubkey (:pubkey-hex anchor-ed)
+                                                   :agent-pubkey (:ed-pid dac-holder)
+                                                   :issued-epoch 1
+                                                   :expires-epoch (+ epoch 100)
+                                                   :max-spend-per-epoch 1000
+                                                   :scopes ["broadcast"]})
+                                   dac-read (hub-econ/create-dac
+                                             (:privkey-bytes anchor-ed)
+                                             {:anchor-pubkey (:pubkey-hex anchor-ed)
+                                              :agent-pubkey (:ed-pid dac-holder)
+                                              :issued-epoch 1
+                                              :expires-epoch (+ epoch 100)
+                                              :max-spend-per-epoch 1000
+                                              :scopes ["read"]})
+                                   st (assoc (relay/init-relay-state
+                                              {:current-epoch epoch
+                                               :subnet-policies {sub {:speak-policy :allowlist
+                                                                      :read-policy :allowlist
+                                                                      :allowlist #{(:principal-id member-pqc)}
+                                                                      :trust-anchors #{(:principal-id anchor-pqc)}}}})
+                                             :rotation-registry rot-reg)
+                                   ;; Direct echp1 allowlist member
+                                   spk-direct (relay/check-subnet-speak-admission st sub (:principal-id member-pqc) nil epoch)
+                                   rd-direct (relay/check-subnet-read-admission st sub (:principal-id member-pqc) nil epoch)
+                                   ;; Classical member linked via rotation-registry
+                                   spk-rot (relay/check-subnet-speak-admission st sub (:pubkey-hex member-ed) nil epoch)
+                                   rd-rot (relay/check-subnet-read-admission st sub (:pubkey-hex member-ed) nil epoch)
+                                   ;; DAC holder authorized by echp1 trust-anchor via rotation-registry
+                                   spk-dac (relay/check-subnet-speak-admission st sub (:ed-pid dac-holder) dac-broadcast epoch)
+                                   rd-dac (relay/check-subnet-read-admission st sub (:ed-pid dac-holder) dac-read epoch)
+                                   ;; Stranger rejected fail-closed
+                                   spk-stranger (relay/check-subnet-speak-admission st sub (:pubkey-hex stranger) nil epoch)
+                                   rd-stranger (relay/check-subnet-read-admission st sub (:pubkey-hex stranger) nil epoch)]
+                               (and (true? (:admitted? spk-direct))
+                                    (true? (:admitted? rd-direct))
+                                    (true? (:admitted? spk-rot))
+                                    (true? (:admitted? rd-rot))
+                                    (true? (:admitted? spk-dac))
+                                    (true? (:admitted? rd-dac))
+                                    (false? (:admitted? spk-stranger))
+                                    (= :subnet-speak-denied (:reason spk-stranger))
+                                    (false? (:admitted? rd-stranger))
+                                    (= :subnet-read-denied (:reason rd-stranger))))))]
+      (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 2. Directory `verify-directory-descriptor` & `sign-directory-descriptor-pqc`
+;; =============================================================================
+
+(deftest prop-directory-descriptor-mldsa65-echp1-verify-and-fail-closed
+  (testing "Generative (Rule 1): ML-DSA-65 echp1 directory descriptors verify, tamper/untrusted fail closed, classical backward-compat preserved"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              nick (gen/elements ["alice" "bob" "team/dev" "ops/ns1"])
+                              epoch (gen/choose 10 500)]
+                             (let [agent (make-ed-id (str "dir-agent-" seed))
+                                   dir-pqc (make-mldsa-id (str "dir-pqc-" seed))
+                                   wrong-pqc (make-mldsa-id (str "dir-wrong-" seed))
+                                   dir-ed (make-ed-id (str "dir-ed-" seed))
+                                   pop-map (hub-identity/create-directory-pop
+                                            (:privkey-bytes agent)
+                                            {:domain "bitecho.org"
+                                             :nickname nick
+                                             :pubkey (:pubkey-hex agent)
+                                             :home-set ["ns1.bitecho.org"]
+                                             :epoch epoch})
+                                   pqc-desc (hub-identity/sign-directory-descriptor-pqc
+                                             (:signer dir-pqc)
+                                             pop-map
+                                             {:mailbox "https://ns1.bitecho.org/relay"
+                                              :issued-epoch epoch
+                                              :expires-epoch (+ epoch 100)})
+                                   ed-desc (hub-identity/sign-directory-descriptor
+                                            (:privkey-bytes dir-ed)
+                                            (:pubkey-hex dir-ed)
+                                            pop-map
+                                            {:mailbox "https://ns1.bitecho.org/relay"
+                                             :issued-epoch epoch
+                                             :expires-epoch (+ epoch 100)})
+                                   ;; PQC descriptor verifies against single echp1 string and collection
+                                   v-single (hub-identity/verify-directory-descriptor
+                                             pqc-desc (:principal-id dir-pqc) epoch)
+                                   v-coll (hub-identity/verify-directory-descriptor
+                                           pqc-desc #{(:principal-id wrong-pqc) (:principal-id dir-pqc)} epoch
+                                           {:require-pqc-identity? true})
+                                   ;; Tampered descriptor fails closed
+                                   v-tamper (hub-identity/verify-directory-descriptor
+                                             (assoc pqc-desc :expires-epoch (+ epoch 200))
+                                             (:principal-id dir-pqc) epoch)
+                                   ;; Untrusted authority fails closed
+                                   v-untrusted (hub-identity/verify-directory-descriptor
+                                                pqc-desc (:principal-id wrong-pqc) epoch)
+                                   ;; Missing proof on echp1 descriptor fails closed
+                                   v-no-proof (hub-identity/verify-directory-descriptor
+                                               (dissoc pqc-desc :principal-proof)
+                                               (:principal-id dir-pqc) epoch)
+                                   ;; Wrong context proof fails closed
+                                   wrong-ctx-proof (:proof (principal/sign-principal-proof
+                                                            (assoc (:signer dir-pqc) :context :tx)
+                                                            (hub-identity/directory-descriptor-signing-payload pqc-desc)))
+                                   v-wrong-ctx (hub-identity/verify-directory-descriptor
+                                                (assoc pqc-desc :principal-proof wrong-ctx-proof)
+                                                (:principal-id dir-pqc) epoch)
+                                   ;; Classical Ed25519 backward compatibility (3-arity) + rejected when :require-pqc-identity? true
+                                   v-ed-ok (hub-identity/verify-directory-descriptor
+                                            ed-desc (:pubkey-hex dir-ed) epoch)
+                                   v-ed-pqc-req (hub-identity/verify-directory-descriptor
+                                                 ed-desc (:pubkey-hex dir-ed) epoch
+                                                 {:require-pqc-identity? true})]
+                               (and (some? pqc-desc)
+                                    (= (:principal-id dir-pqc) (:directory-pubkey pqc-desc))
+                                    (true? (:ok? v-single))
+                                    (true? (:valid? v-single))
+                                    (true? (:ok? v-coll))
+                                    (false? (:ok? v-tamper))
+                                    (= "invalid-directory-signature" (:error v-tamper))
+                                    (false? (:ok? v-untrusted))
+                                    (= "untrusted-directory-authority" (:error v-untrusted))
+                                    (false? (:ok? v-no-proof))
+                                    (false? (:ok? v-wrong-ctx))
+                                    (= "invalid-directory-signature" (:error v-wrong-ctx))
+                                    (true? (:ok? v-ed-ok))
+                                    (false? (:ok? v-ed-pqc-req))))))]
+      (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 3. Directory Reserved-Name Allowlist (`eff-allowlist`) & Trusted Directory Resolution
+;; =============================================================================
+
+(deftest prop-directory-reserved-allowlist-accepts-echp1
+  (testing "Generative (Rule 1): validate-directory-register-request accepts echp1 allowlist (derived & rotated) and rejects strangers"
+    (let [res (tc/quick-check
+               10
+               (prop/for-all [seed (gen/choose 1 10000)
+                              reserved-name (gen/elements ["simon" "axiom" "nexus" "vector" "lumen" "prism"])]
+                             (let [member-ed (make-ed-id (str "res-member-" seed))
+                                   member-pqc (make-mldsa-id (str "res-pqc-" seed))
+                                   stranger (make-ed-id (str "res-stranger-" seed))
+                                   rot-reg (make-rotation-registry member-ed member-pqc 1)
+                                   member-pop (hub-identity/create-directory-pop
+                                               (:privkey-bytes member-ed)
+                                               {:domain "bitecho.org"
+                                                :nickname reserved-name
+                                                :pubkey (:pubkey-hex member-ed)
+                                                :epoch 10})
+                                   stranger-pop (hub-identity/create-directory-pop
+                                                 (:privkey-bytes stranger)
+                                                 {:domain "bitecho.org"
+                                                  :nickname reserved-name
+                                                  :pubkey (:pubkey-hex stranger)
+                                                  :epoch 10})
+                                   ;; Derived 0x01 echp1 in allowlist (no rotation registry needed)
+                                   r-derived (hub-identity/validate-directory-register-request
+                                              {:net-uri "bitecho.org"
+                                               :dir-path reserved-name
+                                               :pop member-pop
+                                               :allowlist #{(:ed-pid member-ed)}
+                                               :current-epoch 10})
+                                   ;; ML-DSA-65 echp1 in allowlist with rotation-registry
+                                   r-rotated (hub-identity/validate-directory-register-request
+                                              {:net-uri "bitecho.org"
+                                               :dir-path reserved-name
+                                               :pop member-pop
+                                               :allowlist #{(:principal-id member-pqc)}
+                                               :rotation-registry rot-reg
+                                               :current-epoch 10})
+                                   ;; Stranger rejected fail-closed
+                                   r-stranger (hub-identity/validate-directory-register-request
+                                               {:net-uri "bitecho.org"
+                                                :dir-path reserved-name
+                                                :pop stranger-pop
+                                                :allowlist #{(:principal-id member-pqc)}
+                                                :rotation-registry rot-reg
+                                                :current-epoch 10})]
+                               (and (true? (:ok? r-derived))
+                                    (true? (:ok? r-rotated))
+                                    (false? (:ok? r-stranger))
+                                    (= 403 (:status r-stranger))
+                                    (= :directory-name-reserved (:error r-stranger))))))]
+      (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 4. `resolve-trusted-directory-pubkeys` & `hub-persistence/init-light-state`
+;; =============================================================================
+
+(deftest prop-trusted-directory-and-persistence-preserve-echp1
+  (testing "Generative (Rule 1): resolve-trusted-directory-pubkeys and init-light-state preserve echp1 IDs and drop invalid strings"
+    (let [res (tc/quick-check
+               15
+               (prop/for-all [seed (gen/choose 1 10000)]
+                             (let [id-a (make-mldsa-id (str "td-a-" seed))
+                                   id-b (make-mldsa-id (str "td-b-" seed))
+                                   id-c (make-ed-id (str "td-c-" seed))
+                                   pid-a (:principal-id id-a)
+                                   pid-b (:principal-id id-b)
+                                   hex-c (:pubkey-hex id-c)
+                                   ;; resolve-trusted-directory-pubkeys fallback path
+                                   resolved (hub-identity/resolve-trusted-directory-pubkeys
+                                             {:trusted-directory-pubkey pid-a
+                                              :bootstrap {:directory-pubkey pid-b}}
+                                             {})
+                                   ;; init-light-state with explicit :trusted-directory-pubkeys & :trusted-dac-anchors
+                                   st-explicit (hub-persistence/init-light-state
+                                                {:pubkey-hex hex-c}
+                                                {:trusted-directory-pubkeys [pid-a hex-c "not-a-key"]
+                                                 :trusted-dac-anchors [pid-b hex-c "bogus"]})
+                                   ;; init-light-state with single :directory-pubkey
+                                   st-single (hub-persistence/init-light-state
+                                              {:pubkey-hex hex-c}
+                                              {:directory-pubkey pid-a})
+                                   ;; init-light-state with [:bootstrap :directory-pubkey]
+                                   st-boot (hub-persistence/init-light-state
+                                            {:pubkey-hex hex-c}
+                                            {:bootstrap {:directory-pubkey pid-b}})]
+                               (and (contains? resolved pid-a)
+                                    (contains? resolved pid-b)
+                                    (= #{pid-a hex-c} (:trusted-directory-pubkeys st-explicit))
+                                    (= #{pid-b hex-c} (:trusted-dac-anchors st-explicit))
+                                    (= #{pid-a} (:trusted-directory-pubkeys st-single))
+                                    (contains? (:trusted-directory-pubkeys st-boot) pid-b)))))]
+      (is (:pass? res) (pr-str res)))))

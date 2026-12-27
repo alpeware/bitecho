@@ -159,6 +159,7 @@
             [bitecho.gate-c2a-cell-cutover-and-option-b-test]
             [bitecho.gate-c2b2-5ledger-deletion-test]
             [bitecho.gate-e-pre-deletion-hardening-test]
+            [bitecho.gate-gb3b1-echp1-readiness-test]
             [bitecho.http-compression-test]
             [bitecho.hub-persistence-test]
             [bitecho.hub-wire-ingress-test]
@@ -507,6 +508,7 @@
                'bitecho.gate-c2a-cell-cutover-and-option-b-test
                'bitecho.gate-c2b2-5ledger-deletion-test
                'bitecho.gate-e-pre-deletion-hardening-test
+               'bitecho.gate-gb3b1-echp1-readiness-test
                'bitecho.option-b-light-genesis-cache-clear-test
                'bitecho.phase2-schema-v2-digest-and-fee-controller-test
                'bitecho.option-b-genesis-reset-test

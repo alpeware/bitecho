@@ -196,6 +196,7 @@
             [bitecho.gate-c2a-cell-cutover-and-option-b-test]
             [bitecho.gate-c2b2-5ledger-deletion-test]
             [bitecho.gate-e-pre-deletion-hardening-test]
+            [bitecho.gate-gb3b1-echp1-readiness-test]
             [bitecho.governance.core-test]
             [bitecho.homoiconic-compression-ratchet-test]
             [bitecho.http-compression-test]

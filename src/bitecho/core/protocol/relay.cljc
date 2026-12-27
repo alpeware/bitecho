@@ -351,7 +351,7 @@
 
       (:allowlist :dac)
       (let [allowlist (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:allowlist eff-policy) #{}))
-            trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
+            trust-anchors (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
             rot-reg (:rotation-registry state)
@@ -641,7 +641,7 @@
                             (keep #(principal/canonical-principal-id % {:allow-v0? true}))
                             (concat (or (:read-allowlist eff-policy) #{})
                                     (or (:allowlist eff-policy) #{})))
-            trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
+            trust-anchors (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
             rot-reg (:rotation-registry state)
@@ -656,12 +656,14 @@
                                                           :trust-anchors trust-anchors
                                                           :current-epoch eff-epoch
                                                           :revoked-dac-ids revoked
-                                                          :required-scope "read"}))
+                                                          :required-scope "read"
+                                                          :rotation-registry rot-reg}))
                               (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-reader
                                                           :trust-anchors trust-anchors
                                                           :current-epoch eff-epoch
                                                           :revoked-dac-ids revoked
-                                                          :required-scope "broadcast"})))))]
+                                                          :required-scope "broadcast"
+                                                          :rotation-registry rot-reg})))))]
         (if (or allowlisted? dac-ok?)
           {:admitted? true :policy mode}
           {:admitted? false :policy mode :reason :subnet-read-denied}))
