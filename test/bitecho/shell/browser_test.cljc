@@ -7,11 +7,14 @@
    - Deterministic multi-peer browser subnet demo verification."
   (:refer-clojure :exclude [bytes?])
   (:require #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.persistence :as hub-pers]
+            #?(:clj [bitecho.shell.bootstrap-codec :as bc])
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as state-machine]
             #?(:cljs [bitecho.test-env2-helpers :as env2-h])
@@ -1399,3 +1402,29 @@
     (is (= :invalid-query (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)))
     (let [tf (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})]
       (is (map? (:response tf))))))
+
+(deftest default-bootstrap-descriptor-verifies-under-pqc-gen2-test
+  (testing "Browser fallback default-bootstrap-descriptor and repo devnet/bootstrap.{edn,txt} verify under 2-of-3 W4_MS PQC at Gen-2 epochs"
+    #?(:cljs
+       (let [desc browser-main/default-bootstrap-descriptor
+             res-ep0 (hub-fed/verify-bootstrap-descriptor
+                      config/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
+             res-ep900 (hub-fed/verify-bootstrap-descriptor
+                        config/default-devnet-bootstrap-authorities desc 900 {:require-pqc-identity? true})]
+         (is (= 0 (:issued-epoch desc)))
+         (is (= config/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)))
+         (is (true? (:ok? res-ep0)) (str "default-bootstrap-descriptor failed at epoch 0: " (pr-str res-ep0)))
+         (is (true? (:ok? res-ep900)) (str "default-bootstrap-descriptor failed at epoch 900: " (pr-str res-ep900)))))
+    #?(:clj
+       (doseq [[label path parse-fn] [["devnet/bootstrap.edn" "devnet/bootstrap.edn" bc/parse-bootstrap-edn]
+                                      ["devnet/bootstrap.txt" "devnet/bootstrap.txt" bc/parse-bootstrap-txt]]]
+         (when (.exists (io/file path))
+           (let [desc (parse-fn (slurp path))
+                 r0 (hub-fed/verify-bootstrap-descriptor
+                     config/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
+                 r900 (hub-fed/verify-bootstrap-descriptor
+                       config/default-devnet-bootstrap-authorities desc 900 {:require-pqc-identity? true})]
+             (is (= 0 (:issued-epoch desc)) label)
+             (is (= config/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)) label)
+             (is (true? (:ok? r0)) (str label " failed at epoch 0: " (pr-str r0)))
+             (is (true? (:ok? r900)) (str label " failed at epoch 900: " (pr-str r900)))))))))
