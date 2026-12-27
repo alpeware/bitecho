@@ -27,7 +27,8 @@
    [bitecho.rpc.registry :as registry]
    [bitecho.transport.rpc :as rpc]
    [clojure.edn :as edn]
-   [clojure.string :as str]))
+   [clojure.string :as str]
+   [clojure.walk :as walk]))
 
 (def quote-schema
   "Canonical schema keyword for `BIP-057` RPC quotes."
@@ -180,26 +181,25 @@
     (principal/principal-equal? a b rotation-registry) true
     :else (= (rpc/canonical-principal-str a) (rpc/canonical-principal-str b))))
 
+(defn hex-normalize-proof
+  "Recursively converts raw byte arrays (`fressian/bytes?`) inside PQC proof/WAL
+   structures to lowercase hex strings so `(pr-str record)` emits readable EDN
+   without `#object[...]` tags across JVM and CLJS."
+  [v]
+  (walk/postwalk #(if (fressian/bytes? %) (fressian/bytes->hex %) %) v))
+
 (defn- sign-principal-proof-for-gateway
   [signer msg]
-  (let [dsa-prov (or (:dsa-provider signer) (pqc/default-mldsa65-provider))]
-    (if (= :multisig-mldsa65 (:signer-alg signer))
-      (let [mps (or (:member-proofs signer)
-                    (mapv (fn [ms]
-                            (:proof (principal/sign-principal-proof
-                                     (assoc ms :context principal-proof-context)
-                                     msg
-                                     dsa-prov)))
-                          (:member-signers signer)))]
-        {:principal-id (:principal-id signer)
-         :signer-alg :multisig-mldsa65
-         :multisig-descriptor (:multisig-descriptor signer)
-         :member-proofs mps
-         :context principal-proof-context})
-      (:proof (principal/sign-principal-proof
-               (assoc signer :context principal-proof-context)
-               msg
-               dsa-prov)))))
+  (let [dsa-prov (or (:dsa-provider signer) (pqc/default-mldsa65-provider))
+        sign-one #(:proof (principal/sign-principal-proof (assoc % :context principal-proof-context) msg dsa-prov))]
+    (hex-normalize-proof
+     (if (= :multisig-mldsa65 (:signer-alg signer))
+       {:principal-id (:principal-id signer)
+        :signer-alg :multisig-mldsa65
+        :multisig-descriptor (:multisig-descriptor signer)
+        :member-proofs (or (:member-proofs signer) (mapv sign-one (:member-signers signer)))
+        :context principal-proof-context}
+       (sign-one signer)))))
 
 (declare normalize-proof-map)
 
@@ -350,7 +350,7 @@
                   (some? provider-signer-or-privkey) (crypto/sign provider-signer-or-privkey msg)
                   :else nil)]
     (if (map? sig-val)
-      (assoc body :provider-principal-proof sig-val)
+      (assoc body :provider-principal-proof (hex-normalize-proof sig-val))
       (let [sig-hex (when (some? sig-val)
                       (if (string? sig-val) sig-val (fressian/bytes->hex sig-val)))]
         (assoc body :provider-sig sig-hex)))))

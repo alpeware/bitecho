@@ -310,7 +310,7 @@
         (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
                         {:error :service-gateway-wal-invalid-state-dir
                          :state-dir state-dir})))
-      (apply str (map #(str (pr-str %) "\n") wal-recs)))))
+      (apply str (map #(str (pr-str (service-gw/hex-normalize-proof %)) "\n") wal-recs)))))
 
 (declare identity->server-mldsa65-signer)
 
@@ -684,9 +684,7 @@
     {:service-gateway-atom (make-atom-fn gw-st)
      :service-gateway-sign-fn (if pqc-signer
                                 (let [s (assoc pqc-signer :context :tx)]
-                                  (fn [msg-bytes]
-                                    (let [r (principal/sign-principal-proof s msg-bytes)]
-                                      (when (:ok? r) (:proof r)))))
+                                  #(some-> (principal/sign-principal-proof s %) :proof service-gw/hex-normalize-proof))
                                 (fn [msg-bytes] (crypto/sign prov-sk msg-bytes)))
      :service-gateway-wal-fn (fn [effects] (append-wal-fn state-dir effects))
      :boot-diagnostics (:boot-diagnostics gw-st)

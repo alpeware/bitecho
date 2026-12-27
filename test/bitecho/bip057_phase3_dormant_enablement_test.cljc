@@ -853,3 +853,122 @@
            (finally
              (doseq [f (reverse (file-seq tmp-dir))]
                (.delete f))))))))
+
+(deftest prop-hh1c-pqc-wal-hex-normalization-cold-restart-test
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        prov-ed (crypto/generate-keypair)
+        prov-ed-pk (fressian/bytes->hex (:public prov-ed))
+        prov-pqc (pqc/mldsa65-keygen dsa-prov)
+        prov-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key prov-pqc)))
+        c-ed (crypto/generate-keypair)
+        c-pqc (pqc/mldsa65-keygen dsa-prov)
+        c-pqc-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key c-pqc)))
+        c-hyb-pk {:ed25519-pk (:public c-ed) :mldsa65-pk (:public-key c-pqc)}
+        c-hyb-sk {:ed25519-sk (:private c-ed) :mldsa65-sk (:private-key c-pqc)}
+        c-hyb-pid (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65 c-hyb-pk))
+        ms-kps (mapv (fn [_] (pqc/mldsa65-keygen dsa-prov)) (range 3))
+        ms-desc-res (principal/build-mldsa65-multisig-descriptor 2 (mapv :public-key ms-kps))
+        ms-pid (:principal-id ms-desc-res)
+        ms-signer {:signer-alg :multisig-mldsa65
+                   :principal-id ms-pid
+                   :multisig-descriptor (:descriptor ms-desc-res)
+                   :member-signers (mapv (fn [kp]
+                                           {:signer-alg :mldsa65
+                                            :signer-pk (:public-key kp)
+                                            :signer-sk (:private-key kp)})
+                                         (take 2 ms-kps))}
+        ident {:pubkey-hex prov-ed-pk
+               :privkey-bytes (:private prov-ed)
+               :principal-id prov-pid
+               :mldsa65-keypair prov-pqc}]
+    (testing "Gate HH-1c (Vector 2122): PQC 0x03/0x04 gateway proofs & settlement receipts hex-normalize byte arrays for EDN WAL cold-restart replay"
+      (let [res (tc/quick-check
+                 9
+                 (prop/for-all [alg (gen/elements [:mldsa65 :hybrid :multisig])
+                                idx (gen/choose 1 1000)]
+                               (let [wal-buf (atom [])
+                                     gw-ctx (server-shared/maybe-init-native-datalog-service-gateway!
+                                             {:cfg {:enable-datalog-service-gateway? true
+                                                    :datalog-service-price-ech 100
+                                                    :datalog-service-settlement-mode :burn
+                                                    :datalog-service-advertise? true}
+                                              :ident ident
+                                              :default-state-dir "/tmp/hh1c-wal-test"
+                                              :load-wal-lines-fn (fn [_] [])
+                                              :make-atom-fn atom
+                                              :append-wal-fn (fn [dir effs]
+                                                               (when-let [s (server-shared/format-service-gateway-wal-payload dir effs)]
+                                                                 (swap! wal-buf conj s)))
+                                              :now-ms 1000})
+                                     gw0 @(:service-gateway-atom gw-ctx)
+                                     sign-fn (:service-gateway-sign-fn gw-ctx)
+                                     q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
+                                                                      :op :datalog-query
+                                                                      :current-epoch 500})
+                                     [sender signer]
+                                     (case alg
+                                       :mldsa65 [c-pqc-pid {:signer-alg :mldsa65 :signer-pk (:public-key c-pqc) :signer-sk (:private-key c-pqc)}]
+                                       :hybrid [c-hyb-pid {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk c-hyb-pk :signer-sk c-hyb-sk}]
+                                       :multisig [ms-pid ms-signer])
+                                     req-id (str "hh1c-req-" (name alg) "-" idx)
+                                     ch-id (str "dac-hh1c-" idx)
+                                     payload {:where '[[:e :a :v]] :idx idx}
+                                     ca (gw/sign-caller-auth
+                                         signer
+                                         {:channel-id ch-id
+                                          :holder sender
+                                          :recipient-principal nil
+                                          :settlement-mode :burn
+                                          :max-price-ech 100
+                                          :seq 1
+                                          :quote-hash (:quote-hash q)
+                                          :req-id req-id
+                                          :payload-sha256 (gw/canonical-payload-sha256 payload)})
+                                     adm (gw/admit-native-datalog-gateway-request
+                                          gw0 {:sender sender
+                                               :req-id req-id
+                                               :payload payload
+                                               :current-epoch 500
+                                               :now-ms 2000
+                                               :channel-id ch-id
+                                               :channel-cap 5000
+                                               :channel-expiry-epoch 2000
+                                               :faucet-dac? true
+                                               :require-pqc-identity? true
+                                               :payment {:dac-id ch-id
+                                                         :voucher-nonce (str "vn-hh1c-" idx)
+                                                         :max-price-ech 100
+                                                         :quote-binding (:quote q)
+                                                         :caller-auth ca}})
+                                     [gw2 effs2] (gw/transition-gateway
+                                                  (:gateway adm)
+                                                  {:type :complete-paid-rpc
+                                                   :ok? true
+                                                   :lease-id (:lease-id adm)
+                                                   :generation (:generation (:gateway adm))
+                                                   :current-epoch 500
+                                                   :actual-charge-ech 100
+                                                   :now-ms 2005
+                                                   :provider-sign-fn sign-fn})
+                                     _ ((:service-gateway-wal-fn gw-ctx) (concat (:effects adm) effs2))
+                                     wal-text (apply str @wal-buf)
+                                     wal-lines (remove str/blank? (str/split-lines wal-text))
+                                     replayed (gw/init-native-datalog-gateway-state
+                                               {:provider-principal prov-pid
+                                                :signing-configured? true
+                                                :policy {:enabled? true :price-ech 100 :settlement-mode :burn :advertise? true}
+                                                :wal-lines wal-lines
+                                                :now-ms 3000})
+                                     receipt (:receipt (first (vals (:committed-receipts replayed))))
+                                     ver (gw/verify-settlement-receipt
+                                          receipt
+                                          {:provider-pubkey prov-pid
+                                           :require-pqc-identity? true})]
+                                 (and (true? (:ok? adm))
+                                      (some? gw2)
+                                      (seq wal-lines)
+                                      (not (str/includes? wal-text "#object"))
+                                      (false? (:paid-admission-halted? replayed))
+                                      (some? receipt)
+                                      (true? (:ok? ver))))))]
+        (is (true? (:result res)) (pr-str res))))))
