@@ -541,7 +541,9 @@
      (let [cfg (try
                  (let [merged (merge (edn/read-string (slurp f))
                                      (transport-rpc/parse-storage-rpc-cli-flags extra-args)
-                                     (service-gw/parse-service-gateway-cli-flags extra-args))]
+                                     (service-gw/parse-service-gateway-cli-flags extra-args)
+                                     (when (some #{"--enable-vault-dac-issuance"} extra-args)
+                                       {:enable-vault-dac-issuance? true}))]
                    (transport-rpc/resolve-storage-metering-policy merged)
                    (service-gw/resolve-native-datalog-gateway-policy merged)
                    merged)

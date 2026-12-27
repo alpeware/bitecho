@@ -549,6 +549,14 @@
         (is (true? (get wire-on "vault_dac_issuance_enabled")))
         (is (false? (get-in sz-off [:security_flags "vault_dac_issuance_enabled"])))
         (is (true? (get-in sz-on [:security_flags "vault_dac_issuance_enabled"])))
+        (let [cli-off (server-shared/parse-window1-pqc-cli-flags ["infra-node" "cfg.edn" "--require-pqc"])
+              cli-on (server-shared/parse-window1-pqc-cli-flags ["infra-node" "cfg.edn" "--require-pqc" "--enable-vault-dac-issuance"])
+              sz-cli-off (server-shared/build-full-node-statusz-payload {:cfg cli-off :rt {} :live-st {} :now-ms 1000})
+              sz-cli-on (server-shared/build-full-node-statusz-payload {:cfg cli-on :rt {} :live-st {} :now-ms 1000})]
+          (is (not (:enable-vault-dac-issuance? cli-off)))
+          (is (true? (:enable-vault-dac-issuance? cli-on)))
+          (is (false? (get-in sz-cli-off [:security_flags "vault_dac_issuance_enabled"])))
+          (is (true? (get-in sz-cli-on [:security_flags "vault_dac_issuance_enabled"]))))
         #?(:clj
            (do
              (is (str/includes? (slurp (io/file "skill/SKILL.md")) "--enable-vault-dac-issuance"))

@@ -2037,22 +2037,23 @@
                                       ["--pre-auth-cookie-enforce" :pre-auth-cookie-enforce?]
                                       ["--pre-auth-cookie-force" :pre-auth-cookie-force?]
                                       ["--cell-shadow-mode" :cell-shadow-mode]]))]
-    (when-not (:ok? env2-flags)
-      (throw (ex-info (str "Invalid Envelope v2 CLI flag " (:flag env2-flags) ": " (pr-str (:value env2-flags))) env2-flags)))
-    (when-not (:ok? ck-flags)
-      (throw (ex-info (str "Invalid pre-auth cookie CLI flag " (:flag ck-flags) ": " (pr-str (:value ck-flags))) ck-flags)))
-    (when-not (:ok? cs-flags)
-      (throw (ex-info (str "Invalid cell-shadow CLI flag " (:flag cs-flags) ": " (pr-str (:value cs-flags))) cs-flags)))
-    (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
-                   (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
-                   (select-keys cs-flags [:cell-shadow-mode]))
-      (seq explicit-cli-keys) (assoc :explicit-cli-keys explicit-cli-keys)
-      principal-id (assoc :principal-id principal-id)
-      sig-alg (assoc :sig-alg sig-alg)
-      (has-flag? "--require-pqc-identity") (assoc :require-pqc-identity? true)
-      (has-flag? "--require-pqc") (assoc :require-pqc? true)
-      (has-flag? "--require-pqc-validator-qc") (assoc :require-pqc-validator-qc? true)
-      (has-flag? "--enable-peer-devops-admin") (assoc :enable-peer-devops-admin? true))))
+    (doseq [[label res] [["Envelope v2" env2-flags]
+                         ["pre-auth cookie" ck-flags]
+                         ["cell-shadow" cs-flags]]]
+      (when-not (:ok? res)
+        (throw (ex-info (str "Invalid " label " CLI flag " (:flag res) ": " (pr-str (:value res))) res))))
+    (reduce (fn [m [flag k]] (if (has-flag? flag) (assoc m k true) m))
+            (cond-> (merge (select-keys env2-flags [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
+                           (select-keys ck-flags [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
+                           (select-keys cs-flags [:cell-shadow-mode]))
+              (seq explicit-cli-keys) (assoc :explicit-cli-keys explicit-cli-keys)
+              principal-id (assoc :principal-id principal-id)
+              sig-alg (assoc :sig-alg sig-alg))
+            [["--require-pqc-identity" :require-pqc-identity?]
+             ["--require-pqc" :require-pqc?]
+             ["--require-pqc-validator-qc" :require-pqc-validator-qc?]
+             ["--enable-peer-devops-admin" :enable-peer-devops-admin?]
+             ["--enable-vault-dac-issuance" :enable-vault-dac-issuance?]])))
 
 (defn should-bypass-agent-pre-auth-cookie?
   "Wave 47 (Gate 4): Returns true when an incoming agent connection has already proved
