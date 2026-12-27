@@ -1896,28 +1896,15 @@
   [state frame auth-fx]
   (let [op (:op auth-fx)
         snap (build-peer-rpc-snapshot state)]
-    (case op
-      :ping {:ok? true :result {:pong true :epoch (:epoch snap) :pubkey (:pubkey state)}}
-      :status {:ok? true :result (:status snap)}
-      :peers {:ok? true :result (:peers snap)}
-      :diagnostics {:ok? true :result (:diagnostics snap)}
-      :subnets {:ok? true :result (:subnets snap)}
-      :epoch {:ok? true :result (:epoch snap)}
-      :sci-eval
+    (cond
+      (= op :ping) {:ok? true :result {:pong true :epoch (:epoch snap) :pubkey (:pubkey state)}}
+      (contains? #{:status :peers :diagnostics :subnets :epoch} op) {:ok? true :result (get snap op)}
+      (= op :sci-eval)
       (let [tier (:sci-tier auth-fx)]
-        (if (and (puzzle/repl-loaded?)
-                 (contains? #{:readonly :browser-diag} tier))
-          (puzzle/eval-repl {:expr (:expr frame)
-                             :tier tier
-                             :snapshot snap
-                             :bounds (:bounds auth-fx)})
-          {:async? true
-           :tier tier
-           :bounds (:bounds auth-fx)
-           :snapshot snap}))
-      {:async? true
-       :tier (:sci-tier auth-fx)
-       :bounds (:bounds auth-fx)})))
+        (if (and (puzzle/repl-loaded?) (contains? #{:readonly :browser-diag} tier))
+          (puzzle/eval-repl {:expr (:expr frame) :tier tier :snapshot snap :bounds (:bounds auth-fx)})
+          {:async? true :tier tier :bounds (:bounds auth-fx) :snapshot snap}))
+      :else {:async? true :tier (:sci-tier auth-fx) :bounds (:bounds auth-fx)})))
 
 (defn- format-peer-rpc-op-str
   [op]
@@ -1974,14 +1961,18 @@
        (assoc-in [:verified-subnet-members "bitecho.org/dev"] (into existing-members norm-members))))))
 
 (defn enable-peer-devops-admin-policy
-  "Explicitly enables `:enable-peer-devops-admin? true` on `:peer-rpc-state`
-   when `--enable-peer-devops-admin` is passed on boot (default OFF, fail-closed)."
-  [state]
-  (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))]
-    (assoc state :peer-rpc-state
-           (-> rpc-st
-               (assoc-in [:policy :enable-peer-devops-admin?] true)
-               (assoc-in [:policy :enable-devops-admin?] true)))))
+  "Syncs `:enable-peer-devops-admin?` and `:enable-devops-admin?` on `:peer-rpc-state`
+   from boot flag `--enable-peer-devops-admin` (default OFF, fail-closed; clears any
+   previously persisted latch on reboot, V-HH4-1)."
+  ([state]
+   (enable-peer-devops-admin-policy state true))
+  ([state enabled?]
+   (let [en? (boolean enabled?)
+         rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))]
+     (assoc state :peer-rpc-state
+            (-> rpc-st
+                (assoc-in [:policy :enable-peer-devops-admin?] en?)
+                (assoc-in [:policy :enable-devops-admin?] en?))))))
 
 (defn enable-plugin-rpc-policy
   "Syncs `:enable-plugin-rpc?` and `:plugin-allow-describe?` on `:peer-rpc-state` from boot flags
@@ -2013,6 +2004,9 @@
       (= ftype :peer-rpc-req)
       (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
             verified-subnets (verified-member-subnets-for-peer state sender)
+            rev-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
+                                      (:revoked-principals state)
+                                      (get-in state [:grant-revocations :revoked-ids])))
             admit-ev {:type :admit-req
                       :req-id (:req-id frame)
                       :authenticated-sender sender
@@ -2020,188 +2014,137 @@
                       :op (:op frame)
                       :expr (:expr frame)
                       :payload (:payload frame)
+                      :grant (or (:grant frame) (:grant-v1 frame))
                       :member-subnets verified-subnets
                       :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
                       :now-ms now-ms
                       :req-ts-ms req-ts-ms
                       :app-origin (:app-origin frame)
-                      :capability-scope (:capability-scope frame)}
+                      :capability-scope (:capability-scope frame)
+                      :rotation-registry (or (:rotation-registry opts) (:rotation-registry state))
+                      :revoked-ids rev-ids
+                      :trust-anchors (or (:trust-anchors opts) (:trusted-dac-anchors opts) (:trusted-dac-anchors state))
+                      :require-pqc? (boolean (or (:require-pqc? opts) (:require-pqc-identity? opts)
+                                                 (:require-pqc? state) (:require-pqc-identity? state)))}
             [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server rpc-st admit-ev)
             state1 (assoc state :peer-rpc-state rpc-st')
             exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx)
             cached-fx (some #(when (= :return-cached-devops-response (:effect %)) %) fx)
-            diag-fx (some #(when (= :diagnose (:effect %)) %) fx)]
+            diag-fx (some #(when (= :diagnose (:effect %)) %) fx)
+            ack-v (if ack-env [ack-env] [])
+            base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
+            respond (fn [m]
+                      (exec-peer-rpc-respond
+                       state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m)
+                       privkey-bytes opts))]
         (cond
           cached-fx
           (let [cached (:cached-response cached-fx)
-                ok? (if (map? cached) (boolean (:ok? cached)) false)
-                resp (exec-peer-rpc-respond state1
-                                            (cond-> {"session_id" session-id
-                                                     "req_id" (:req-id frame)
-                                                     "op" (:op cached-fx)
-                                                     "ok" ok?
-                                                     "now_ms" now-ms
-                                                     :skip-devops-record? true}
-                                              (and ok? (map? cached)) (assoc "result" (:result cached))
-                                              (not ok?) (assoc "error" (or (when (map? cached) (:error cached))
-                                                                           :devops-admin-idempotency-replay)))
-                                            privkey-bytes
-                                            opts)
-                replay-evt {"event" "peer-rpc-devops-cached-replay"
-                            "session_id" session-id
-                            "from" sender
-                            "req_id" (:req-id frame)
-                            "op" (format-peer-rpc-op-str (:op cached-fx))
-                            "idempotency_key" (:idempotency-key cached-fx)
-                            "duplicate" true}]
+                ok? (boolean (and (map? cached) (:ok? cached)))
+                resp (respond (cond-> {"op" (:op cached-fx) "ok" ok? :skip-devops-record? true}
+                                (and ok? (map? cached)) (assoc "result" (:result cached))
+                                (not ok?) (assoc "error" (or (when (map? cached) (:error cached))
+                                                             :devops-admin-idempotency-replay))))]
             {:state (:state resp)
-             :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
-             :stdout-events [replay-evt]})
+             :net-envelopes (into ack-v (:net-envelopes resp))
+             :stdout-events [(assoc base-ev "event" "peer-rpc-devops-cached-replay"
+                                    "op" (format-peer-rpc-op-str (:op cached-fx))
+                                    "idempotency_key" (:idempotency-key cached-fx) "duplicate" true)]})
 
           (not exec-fx)
           (let [err-k (or (:reason diag-fx) :peer-rpc-denied)
-                resp (exec-peer-rpc-respond state1
-                                            {"session_id" session-id
-                                             "req_id" (:req-id frame)
-                                             "op" (when (or (keyword? (:op frame)) (string? (:op frame))) (:op frame))
-                                             "ok" false
-                                             "error" err-k
-                                             "now_ms" now-ms
-                                             :skip-devops-record? true}
-                                            privkey-bytes
-                                            opts)
-                st-final (common/bump-diag (:state resp) :peer-rpc-denied)
-                denied-evt {"event" "peer-rpc-denied"
-                            "session_id" session-id
-                            "from" sender
-                            "req_id" (:req-id frame)
-                            "op" (format-peer-rpc-op-str (:op frame))
-                            "error" (name err-k)}]
-            {:state st-final
-             :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
-             :stdout-events [denied-evt]})
+                resp (respond {"op" (when (or (keyword? (:op frame)) (string? (:op frame))) (:op frame))
+                               "ok" false "error" err-k :skip-devops-record? true})]
+            {:state (common/bump-diag (:state resp) :peer-rpc-denied)
+             :net-envelopes (into ack-v (:net-envelopes resp))
+             :stdout-events [(assoc base-ev "event" "peer-rpc-denied"
+                                    "op" (format-peer-rpc-op-str (:op frame)) "error" (name err-k))]})
 
           :else
           (let [exec-res (execute-builtin-peer-rpc state1 frame exec-fx)]
             (if (:async? exec-res)
-              (let [op-str (format-peer-rpc-op-str (:op exec-fx))
-                    state2 (if (and (:devops-plan exec-fx) (:idempotency-key exec-fx))
+              (let [state2 (if (and (:devops-plan exec-fx) (:idempotency-key exec-fx))
                              (update state1 :peer-rpc-devops-inflight
                                      append-bounded-rpc-map
                                      [(peer-rpc/normalize-pubkey sender) (:op exec-fx) (:req-id frame)]
-                                     (:idempotency-key exec-fx)
-                                     256)
+                                     (:idempotency-key exec-fx) 256)
                              state1)
-                    req-evt (cond-> {"event" "peer-rpc-exec-request"
-                                     "session_id" session-id
-                                     "from" sender
-                                     "req_id" (:req-id frame)
-                                     "op" op-str
-                                     "member_subnets" verified-subnets}
-                              (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
-                              (:expr frame) (assoc "expr" (:expr frame))
-                              (some? (:payload frame)) (assoc "payload" (:payload frame))
-                              (map? (:payment frame)) (assoc "payment" (:payment frame))
-                              (map? (:dac frame)) (assoc "dac" (:dac frame))
-                              (:devops-plan exec-fx) (assoc "devops_plan" (:devops-plan exec-fx))
-                              (:idempotency-key exec-fx) (assoc "idempotency_key" (:idempotency-key exec-fx))
-                              (:app-origin frame) (assoc "app_origin" (:app-origin frame))
-                              (:app-cid frame) (assoc "app_cid" (:app-cid frame))
-                              (:capability-scope frame) (assoc "capability_scope" (:capability-scope frame))
-                              (:bounds exec-fx) (assoc "bounds" (:bounds exec-fx)))]
-                {:state state2
-                 :net-envelopes (if ack-env [ack-env] [])
-                 :stdout-events [req-evt]})
-              (let [resp (exec-peer-rpc-respond state1
-                                                {"session_id" session-id
-                                                 "req_id" (:req-id frame)
-                                                 "op" (:op exec-fx)
-                                                 "ok" (boolean (:ok? exec-res))
-                                                 "result" (:result exec-res)
-                                                 "error" (:error exec-res)
-                                                 "truncated" (:truncated? exec-res)
-                                                 "duration_ms" (:duration-ms exec-res)
-                                                 "now_ms" now-ms}
-                                                privkey-bytes
-                                                opts)
-                    handled-evt {"event" "peer-rpc-handled"
-                                 "session_id" session-id
-                                 "from" sender
-                                 "req_id" (:req-id frame)
-                                 "ok" (boolean (:ok? exec-res))}]
+                    req-evt (into (cond-> (assoc base-ev "event" "peer-rpc-exec-request"
+                                                 "op" (format-peer-rpc-op-str (:op exec-fx))
+                                                 "member_subnets" verified-subnets)
+                                    (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
+                                    (some? (:payload frame)) (assoc "payload" (:payload frame))
+                                    (map? (:payment frame)) (assoc "payment" (:payment frame))
+                                    (map? (:dac frame)) (assoc "dac" (:dac frame)))
+                                  (keep (fn [[src k wk]] (when-let [v (get src k)] [wk v]))
+                                        [[frame :expr "expr"] [frame :app-origin "app_origin"]
+                                         [frame :app-cid "app_cid"] [frame :capability-scope "capability_scope"]
+                                         [exec-fx :devops-plan "devops_plan"] [exec-fx :idempotency-key "idempotency_key"]
+                                         [exec-fx :bounds "bounds"]]))]
+                {:state state2 :net-envelopes ack-v :stdout-events [req-evt]})
+              (let [resp (respond {"op" (:op exec-fx) "ok" (boolean (:ok? exec-res))
+                                   "result" (:result exec-res) "error" (:error exec-res)
+                                   "truncated" (:truncated? exec-res) "duration_ms" (:duration-ms exec-res)})]
                 {:state (:state resp)
-                 :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
-                 :stdout-events [handled-evt]})))))
+                 :net-envelopes (into ack-v (:net-envelopes resp))
+                 :stdout-events [(assoc base-ev "event" "peer-rpc-handled" "ok" (boolean (:ok? exec-res)))]})))))
 
       (= ftype :peer-rpc-res)
-      (if-not (and (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn) (fn? peer-gen-fn))
-        {:state (common/bump-diag state :peer-rpc-missing-runtime-hooks)
-         :net-envelopes (if ack-env [ack-env] [])
-         :stdout-events [{"event" "diagnostic"
-                          "reason" "peer-rpc-missing-runtime-hooks"
-                          "session_id" session-id}]}
-        (let [req-id (:req-id frame)
-              swept (sweep-expired-peer-rpc-pending state now-ms correlate-ops)
-              st-swept (:state swept)
-              swept-evts (:events swept)
-              corr (ensure-fn st-swept)
-              cur-gen (:generation corr)
-              cur-sess-gen (second (peer-gen-fn corr session-id))
-              corr-entry (get-in corr [:pending [session-id req-id]])
-              [pend-gen pend-sess-gen] (or (:gen-tuple corr-entry) [cur-gen cur-sess-gen])
-              pend-peer (get-in corr-entry [:meta :peer])]
-          (cond
-            (not (and corr-entry
-                      (= (common/normalize-pubkey-hex sender) (common/normalize-pubkey-hex pend-peer))))
-            {:state (common/bump-diag st-swept :peer-rpc-unsolicited-response)
-             :net-envelopes (if ack-env [ack-env] [])
-             :stdout-events (conj swept-evts
-                                  {"event" "diagnostic"
-                                   "reason" "peer-rpc-unsolicited-response"
-                                   "session_id" session-id
-                                   "req_id" req-id})}
+      (let [ack-v (if ack-env [ack-env] [])
+            diag-ev (fn [reason extra] (merge {"event" "diagnostic" "reason" reason "session_id" session-id} extra))]
+        (if-not (and (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn) (fn? peer-gen-fn))
+          {:state (common/bump-diag state :peer-rpc-missing-runtime-hooks)
+           :net-envelopes ack-v
+           :stdout-events [(diag-ev "peer-rpc-missing-runtime-hooks" nil)]}
+          (let [req-id (:req-id frame)
+                swept (sweep-expired-peer-rpc-pending state now-ms correlate-ops)
+                st-swept (:state swept)
+                swept-evts (:events swept)
+                corr (ensure-fn st-swept)
+                cur-gen (:generation corr)
+                cur-sess-gen (second (peer-gen-fn corr session-id))
+                corr-entry (get-in corr [:pending [session-id req-id]])
+                [pend-gen pend-sess-gen] (or (:gen-tuple corr-entry) [cur-gen cur-sess-gen])
+                pend-peer (get-in corr-entry [:meta :peer])]
+            (cond
+              (not (and corr-entry
+                        (= (common/normalize-pubkey-hex sender) (common/normalize-pubkey-hex pend-peer))))
+              {:state (common/bump-diag st-swept :peer-rpc-unsolicited-response)
+               :net-envelopes ack-v
+               :stdout-events (conj swept-evts (diag-ev "peer-rpc-unsolicited-response" {"req_id" req-id}))}
 
-            (or (< pend-gen cur-gen) (< pend-sess-gen cur-sess-gen))
-            {:state (-> (sync-fn st-swept (update corr :pending dissoc [session-id req-id]))
-                        (common/bump-diag :peer-rpc-stale-generation))
-             :net-envelopes (if ack-env [ack-env] [])
-             :stdout-events (conj swept-evts
-                                  {"event" "diagnostic"
-                                   "reason" "peer-rpc-stale-generation"
-                                   "session_id" session-id
-                                   "req_id" req-id
-                                   "pending_generation" pend-gen
-                                   "current_generation" cur-gen})}
+              (or (< pend-gen cur-gen) (< pend-sess-gen cur-sess-gen))
+              {:state (-> (sync-fn st-swept (update corr :pending dissoc [session-id req-id]))
+                          (common/bump-diag :peer-rpc-stale-generation))
+               :net-envelopes ack-v
+               :stdout-events (conj swept-evts (diag-ev "peer-rpc-stale-generation"
+                                                        {"req_id" req-id "pending_generation" pend-gen "current_generation" cur-gen}))}
 
-            :else
-            (let [[corr' _] (transition-fn
-                             corr {:type :call/reply
-                                   :peer-key session-id
-                                   :req-id req-id
-                                   :generation [cur-gen cur-sess-gen]
-                                   :ok? (boolean (:ok? frame))
-                                   :result (:result frame)
-                                   :error (:error frame)
-                                   :settlement-receipt (:settlement-receipt frame)})
-                  st' (-> (sync-fn st-swept corr')
-                          (update :peer-rpc-responses append-bounded-rpc-map req-id frame 256))
-                  res-evt (cond-> {"event" "peer-rpc-response"
-                                   "session_id" session-id
-                                   "from" sender
-                                   "req_id" req-id
-                                   "ok" (boolean (:ok? frame))}
-                            (:op frame) (assoc "op" (format-peer-rpc-op-str (:op frame)))
-                            (:ok? frame) (assoc "result" (:result frame))
-                            (not (:ok? frame)) (assoc "error" (when (:error frame)
-                                                                (if (keyword? (:error frame))
-                                                                  (name (:error frame))
-                                                                  (str (:error frame)))))
-                            (some? (:truncated? frame)) (assoc "truncated" (boolean (:truncated? frame)))
-                            (integer? (:duration-ms frame)) (assoc "duration_ms" (:duration-ms frame))
-                            (map? (:settlement-receipt frame)) (assoc "settlement_receipt" (:settlement-receipt frame)))]
-              {:state st'
-               :net-envelopes (if ack-env [ack-env] [])
-               :stdout-events (conj swept-evts res-evt)}))))
+              :else
+              (let [[corr' _] (transition-fn
+                               corr {:type :call/reply :peer-key session-id :req-id req-id
+                                     :generation [cur-gen cur-sess-gen] :ok? (boolean (:ok? frame))
+                                     :result (:result frame) :error (:error frame)
+                                     :settlement-receipt (:settlement-receipt frame)})
+                    st' (-> (sync-fn st-swept corr')
+                            (update :peer-rpc-responses append-bounded-rpc-map req-id frame 256))
+                    res-evt (cond-> {"event" "peer-rpc-response"
+                                     "session_id" session-id
+                                     "from" sender
+                                     "req_id" req-id
+                                     "ok" (boolean (:ok? frame))}
+                              (:op frame) (assoc "op" (format-peer-rpc-op-str (:op frame)))
+                              (:ok? frame) (assoc "result" (:result frame))
+                              (not (:ok? frame)) (assoc "error" (when (:error frame)
+                                                                  (if (keyword? (:error frame))
+                                                                    (name (:error frame))
+                                                                    (str (:error frame)))))
+                              (some? (:truncated? frame)) (assoc "truncated" (boolean (:truncated? frame)))
+                              (integer? (:duration-ms frame)) (assoc "duration_ms" (:duration-ms frame))
+                              (map? (:settlement-receipt frame)) (assoc "settlement_receipt" (:settlement-receipt frame)))]
+                {:state st'
+                 :net-envelopes ack-v
+                 :stdout-events (conj swept-evts res-evt)})))))
 
       :else
       {:state state :net-envelopes (if ack-env [ack-env] []) :stdout-events []})))

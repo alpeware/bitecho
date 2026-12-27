@@ -5214,8 +5214,8 @@
                        state-atom (cursor runtime-atom [:core])
                        _ (when (:enable-mealy-rpc? opts)
                            (swap! state-atom hub-ops/seed-mealy-rpc-policy (:mealy-dev-members opts)))
-                       _ (when (true? (:enable-peer-devops-admin? opts))
-                           (swap! state-atom hub-ops/enable-peer-devops-admin-policy))
+                       _ (do (swap! state-atom hub-ops/enable-peer-devops-admin-policy
+                                    (true? (:enable-peer-devops-admin? opts))) nil)
                        _ (do (swap! state-atom hub-ops/enable-plugin-rpc-policy
                                     (true? (:enable-plugin-rpc? opts))
                                     (true? (:plugin-allow-describe? opts))) nil)
@@ -5255,20 +5255,40 @@
                                               (map? ev)
                                               (= "peer-rpc-exec-request" (get ev "event"))
                                               (str/starts-with? (str (get ev "op")) "devops/"))
-                                     (ln-shared/handle-devops-rpc-exec-request!
-                                      opts mealy-reply-fn! ev
-                                      (fn [o op payload req-id idem-key]
-                                        (ln-shared/execute-structured-devops-plan!
-                                         o op payload req-id idem-key
-                                         (fn [plan]
-                                           {:ok? true
-                                            :output (.execFileSync node-child-process
-                                                                   (:bin plan)
-                                                                   (clj->js (:argv plan))
-                                                                   #js {"encoding" "utf8"
-                                                                        "timeout" (:timeout-ms plan)
-                                                                        "maxBuffer" (:max-bytes plan)
-                                                                        "shell" false})})))))
+                                     (let [op-str (str (or (get ev "op") ""))
+                                           op-kw (peer-rpc/normalize-op op-str)
+                                           sid-wire (get ev "session_id")
+                                           req-id (get ev "req_id")
+                                           idem-key (get ev "idempotency_key")
+                                           raw-payload (let [p (get ev "payload")] (if (map? p) p {}))
+                                           plan (peer-rpc/build-structured-devops-plan
+                                                 op-kw raw-payload
+                                                 {:enable-peer-devops-admin? true
+                                                  :req-id req-id :idempotency-key idem-key})
+                                           reply! #(mealy-reply-fn!
+                                                    (ln-shared/format-devops-rpc-reply
+                                                     sid-wire req-id op-str op-kw idem-key %))]
+                                       (if-not (:ok? plan)
+                                         (reply! plan)
+                                         (let [clean-env (clj->js (peer-rpc/scrub-subprocess-env
+                                                                   (js->clj (.-env js/process))))]
+                                           (.execFile node-child-process
+                                                      (:bin plan)
+                                                      (clj->js (:argv plan))
+                                                      #js {"encoding" "utf8"
+                                                           "timeout" (:timeout-ms plan)
+                                                           "maxBuffer" (:max-bytes plan)
+                                                           "shell" false
+                                                           "env" clean-env}
+                                                      (fn [err stdout stderr]
+                                                        (let [raw-res (if err
+                                                                        {:ok? false
+                                                                         :timed-out? (boolean (or (.-killed err) (= "ETIMEDOUT" (.-code err))))
+                                                                         :exit-code (when (number? (.-code err)) (long (.-code err)))
+                                                                         :output (str (or stdout "") (when (seq stderr) (str "\n" stderr)))
+                                                                         :detail (or (.-message err) (str err))}
+                                                                        {:ok? true :output (str (or stdout ""))})]
+                                                          (reply! (ln-shared/finalize-devops-plan-result plan raw-res)))))))))
                                    (when (and (true? (:enable-plugin-rpc? opts))
                                               (map? ev)
                                               (= "peer-rpc-exec-request" (get ev "event"))

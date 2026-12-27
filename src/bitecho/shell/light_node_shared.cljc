@@ -4645,6 +4645,24 @@
      opts))
   (:disco @conn-atom))
 
+(defn format-devops-rpc-reply
+  "Formats a canonical `rpc-respond` command map for a completed `:devops/*` execution."
+  [sid-wire req-id op-str op-kw idem-key res]
+  (cond-> {"cmd" "rpc-respond"
+           "session_id" sid-wire
+           "req_id" req-id
+           "op" op-str
+           "ok" (boolean (:ok? res))
+           "now_ms" (now-ms)}
+    idem-key (assoc "idempotency_key" idem-key)
+    (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
+                                {:op op-kw
+                                 :idempotency-key (:idempotency-key res)
+                                 :output (:output res)}))
+    (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
+                                      (name (:error res))
+                                      (str (or (:error res) "devops-admin-exec-failed"))))))
+
 (defn handle-devops-rpc-exec-request!
   "Opt-in shell executor for `:devops/*` `peer-rpc-exec-request` events (BIP-053 M1).
    ONLY runs when `(:enable-peer-devops-admin? opts)` is explicitly `true` (default OFF)."
@@ -4657,21 +4675,7 @@
           idem-key (get req-evt "idempotency_key")
           raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
           res (execute-plan! opts op-kw raw-payload req-id idem-key)]
-      (send-reply-fn!
-       (cond-> {"cmd" "rpc-respond"
-                "session_id" sid-wire
-                "req_id" req-id
-                "op" op-str
-                "ok" (boolean (:ok? res))
-                "now_ms" (now-ms)}
-         idem-key (assoc "idempotency_key" idem-key)
-         (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
-                                     {:op op-kw
-                                      :idempotency-key (:idempotency-key res)
-                                      :output (:output res)}))
-         (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
-                                           (name (:error res))
-                                           (str (or (:error res) "devops-admin-exec-failed")))))))))
+      (send-reply-fn! (format-devops-rpc-reply sid-wire req-id op-str op-kw idem-key res)))))
 
 (defn reconcile-archival-startup!
   "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery shared by Node & JVM."
@@ -5053,6 +5057,29 @@
                      (= 200 status) (on-done (fail-or-nil))
                      :else (on-done {"ok" false "status" status "error" body}))))))))))))
 
+(defn finalize-devops-plan-result
+  "Redacts and normalizes a raw platform subprocess result map against `plan`."
+  [plan res]
+  (cond
+    (:ok? res)
+    {:ok? true
+     :op (:op plan)
+     :idempotency-key (:idempotency-key plan)
+     :output (peer-rpc/redact-string-secrets (str (or (:output res) "")))}
+
+    (or (:timeout? res) (:timed-out? res))
+    {:ok? false
+     :op (:op plan)
+     :error :devops-admin-exec-timeout}
+
+    :else
+    (cond-> {:ok? false
+             :op (:op plan)
+             :error (or (:error res) :devops-admin-exec-failed)
+             :detail (peer-rpc/sanitize-error-detail
+                      (peer-rpc/redact-string-secrets (str (or (kget res :detail :output) ""))))}
+      (some? (:exit-code res)) (assoc :exit-code (:exit-code res)))))
+
 (defn execute-structured-devops-plan!
   "BIP-053 M1 shared structured host-ops executor (Rule 5). Strictly gated behind
    `:enable-peer-devops-admin? true` (default OFF). Validates via
@@ -5067,26 +5094,7 @@
     (if-not (:ok? plan)
       plan
       (try
-        (let [res (exec-plan! plan)]
-          (cond
-            (:ok? res)
-            {:ok? true
-             :op (:op plan)
-             :idempotency-key (:idempotency-key plan)
-             :output (peer-rpc/redact-string-secrets (str (or (:output res) "")))}
-
-            (:timeout? res)
-            {:ok? false
-             :op (:op plan)
-             :error :devops-admin-exec-timeout}
-
-            :else
-            (cond-> {:ok? false
-                     :op (:op plan)
-                     :error (or (:error res) :devops-admin-exec-failed)
-                     :detail (peer-rpc/sanitize-error-detail
-                              (peer-rpc/redact-string-secrets (str (or (kget res :detail :output) ""))))}
-              (some? (:exit-code res)) (assoc :exit-code (:exit-code res)))))
+        (finalize-devops-plan-result plan (exec-plan! plan))
         (catch #?(:clj Exception :cljs :default) e
           {:ok? false
            :op (:op plan)

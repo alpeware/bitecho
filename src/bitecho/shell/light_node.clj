@@ -38,6 +38,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.data.json :as json]
@@ -3253,6 +3254,45 @@
               (.force dch true))
             (catch Exception _ nil))))})))
 
+(defn run-bounded-devops-process!
+  "Executes a structured devops `plan` (`{:bin :argv :timeout-ms :max-bytes}`) via
+   `ProcessBuilder` with a scrubbed minimal environment (`peer-rpc/scrub-subprocess-env`)
+   and concurrent bounded stdout/stderr pipe draining to prevent >64 KiB pipe deadlocks (V-HH4-3)."
+  [plan]
+  (let [^java.util.List cmd-list (into [(:bin plan)] (:argv plan))
+        pb (doto (ProcessBuilder. cmd-list) (.redirectErrorStream true))
+        env-map (.environment pb)
+        scrubbed (peer-rpc/scrub-subprocess-env (into {} env-map))
+        _ (do (.clear env-map)
+              (doseq [[k v] scrubbed] (.put env-map ^String k ^String v)))
+        proc (.start pb)
+        max-bytes (int (min 65536 (max 1 (long (or (:max-bytes plan) 65536)))))
+        timeout-ms (long (or (:timeout-ms plan) 10000))
+        reader-fut (future
+                     (with-open [is (.getInputStream proc)
+                                 baos (ByteArrayOutputStream.)]
+                       (let [buf (byte-array 4096)]
+                         (loop [kept 0]
+                           (let [n (.read is buf)]
+                             (if (neg? n)
+                               (.toByteArray baos)
+                               (let [rem (- max-bytes kept)
+                                     take-n (if (pos? rem) (min n rem) 0)]
+                                 (when (pos? take-n) (.write baos buf 0 take-n))
+                                 (recur (+ kept take-n)))))))))
+        finished? (.waitFor proc timeout-ms TimeUnit/MILLISECONDS)]
+    (if-not finished?
+      (do (.destroyForcibly proc)
+          (try (deref reader-fut 500 nil) (catch Exception _ nil))
+          {:ok? false :timeout? true})
+      (let [^bytes raw-bytes (try (or (deref reader-fut 2000 (byte-array 0)) (byte-array 0))
+                                  (catch Exception _ (byte-array 0)))
+            out (String. raw-bytes StandardCharsets/UTF_8)
+            exit-code (.exitValue proc)]
+        (if (zero? exit-code)
+          {:ok? true :output out}
+          {:ok? false :exit-code exit-code :output out})))))
+
 (defn run-serve!
   "Runs the light node in continuous JSONL serve mode reading STDIN (and optional --cmd-file) and writing STDOUT (and optional --events-out).
    Enforces the atomic single-instance serve lock (`BIP-010` / `P-OPS-3`, Rule 5),
@@ -3353,8 +3393,8 @@
                         (not= (:state floor-rec) initial-state))
                 (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
             state-atom (server-shared/init-atom-cursor! serve-root-atom [:state] initial-state)
-            _ (when (true? (:enable-peer-devops-admin? opts))
-                (swap! state-atom hub-ops/enable-peer-devops-admin-policy))
+            _ (swap! state-atom hub-ops/enable-peer-devops-admin-policy
+                     (boolean (:enable-peer-devops-admin? opts)))
             _ (swap! state-atom hub-ops/enable-plugin-rpc-policy
                      (boolean (:enable-plugin-rpc? opts))
                      (boolean (:plugin-allow-describe? opts)))
@@ -3406,21 +3446,7 @@
                                (fn [o op payload req-id idem-key]
                                  (ln-shared/execute-structured-devops-plan!
                                   o op payload req-id idem-key
-                                  (fn [plan]
-                                    (let [^java.util.List cmd-list (into [(:bin plan)] (:argv plan))
-                                          pb (doto (ProcessBuilder. cmd-list) (.redirectErrorStream true))
-                                          proc (.start pb)
-                                          max-bytes (long (or (:max-bytes plan) 65536))
-                                          timeout-ms (long (or (:timeout-ms plan) 10000))]
-                                      (if-not (.waitFor proc timeout-ms TimeUnit/MILLISECONDS)
-                                        (do (.destroyForcibly proc) {:ok? false :timeout? true})
-                                        (let [raw-bytes (with-open [is (.getInputStream proc)]
-                                                          (.readNBytes is (int (min max-bytes 65536))))
-                                              out (String. ^bytes raw-bytes StandardCharsets/UTF_8)
-                                              exit-code (.exitValue proc)]
-                                          (if (zero? exit-code)
-                                            {:ok? true :output out}
-                                            {:ok? false :exit-code exit-code :output out}))))))))))
+                                  run-bounded-devops-process!)))))
                 serve-cmd-lock (Object.)
                 conn-opts-atom (volatile! nil)
                 reconnect-fn (fn []

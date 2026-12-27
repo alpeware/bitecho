@@ -547,7 +547,9 @@
                                      (when (some #{"--enable-plugin-rpc"} extra-args)
                                        {:enable-plugin-rpc? true})
                                      (when (some #{"--plugin-allow-describe"} extra-args)
-                                       {:plugin-allow-describe? true}))]
+                                       {:plugin-allow-describe? true})
+                                     (when (some #{"--enable-peer-devops-admin"} extra-args)
+                                       {:enable-peer-devops-admin? true}))]
                    (transport-rpc/resolve-storage-metering-policy merged)
                    (service-gw/resolve-native-datalog-gateway-policy merged)
                    merged)

@@ -131,27 +131,15 @@
              st (:state gen-rec)
              sec-echo (flags/security-flags->wire
                        (flags/build-security-flags-echo
-                        {:subnet-id (:subnet-id st)
-                         :subnet-id-overridden? (boolean (:subnet-id-overridden? st false))
-                         :trusted-dac-anchors (:trusted-dac-anchors st)
-                         :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance st)
-                         :trusted-deploy-authorities (:trusted-deploy-authorities st)
-                         :pin-version (:pin-version st)
-                         :auto-update-pointer (:auto-update-pointer st)
-                         :keystore-security-tier (:keystore-security-tier st)
-                         :principal-id (:principal-id st)
-                         :sig-alg (:sig-alg st)
-                         :require-pqc-identity? (:require-pqc-identity? st)
-                         :require-pqc? (:require-pqc? st)
-                         :envelope-v2-read? (if (contains? st :envelope-v2-read?)
-                                              (boolean (:envelope-v2-read? st))
-                                              true)
-                         :envelope-v2-emit? (if (contains? st :envelope-v2-emit?)
-                                              (boolean (:envelope-v2-emit? st))
-                                              true)
-                         :envelope-v2-pin-enforce? (if (contains? st :envelope-v2-pin-enforce?)
-                                                     (boolean (:envelope-v2-pin-enforce? st))
-                                                     true)}))
+                        (into (select-keys st [:subnet-id :trusted-dac-anchors :trusted-dac-anchors-provenance
+                                               :trusted-deploy-authorities :pin-version :auto-update-pointer
+                                               :keystore-security-tier :principal-id :sig-alg
+                                               :require-pqc-identity? :require-pqc?])
+                              (concat
+                               [[:subnet-id-overridden? (boolean (:subnet-id-overridden? st false))]
+                                [:enable-peer-devops-admin? (boolean (:enable-peer-devops-admin? opts))]]
+                               (map (fn [k] [k (if (contains? st k) (boolean (get st k)) true)])
+                                    [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])))))
              stdout-evs (into (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
                                            (:stdout-events reconciled-res)))
                                     (:stdout-events dac-rec))

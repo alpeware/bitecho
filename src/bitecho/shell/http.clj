@@ -2016,7 +2016,8 @@
                                                  :datalog-service-settlement-mode (or (:datalog-service-settlement-mode config) :burn)
                                                  :enable-vault-dac-issuance? (boolean (:enable-vault-dac-issuance? config))
                                                  :enable-plugin-rpc? (boolean (:enable-plugin-rpc? config))
-                                                 :plugin-allow-describe? (boolean (:plugin-allow-describe? config))}
+                                                 :plugin-allow-describe? (boolean (:plugin-allow-describe? config))
+                                                 :enable-peer-devops-admin? (boolean (:enable-peer-devops-admin? config))}
                                 :network-generation (long (or (:network-generation vst)
                                                               (get-in vst [:config :network-generation])
                                                               (:network-generation config)

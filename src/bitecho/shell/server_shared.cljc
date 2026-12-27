@@ -2551,7 +2551,8 @@
                                    [:trusted-deploy-authorities :pin-version :auto-update-pointer :principal-id :sig-alg])
                               (map (fn [k] [k (boolean (opt k))])
                                    [:require-pqc-identity? :require-pqc? :enable-datalog-service-gateway?
-                                    :enable-vault-dac-issuance? :enable-plugin-rpc? :plugin-allow-describe?])))))
+                                    :enable-vault-dac-issuance? :enable-plugin-rpc? :plugin-allow-describe?
+                                    :enable-peer-devops-admin?])))))
               :cell_shadow (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode)
               :envelope_v2 env2-sz
               :config_pointer (when live-st (deploy/statusz-config-pointer-summary live-st))

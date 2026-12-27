@@ -317,4 +317,32 @@
       (is (clojure.string/starts-with? wire "BPR1:"))
       (is (= req decoded))
       (is (nil? (peer-rpc/decode-peer-rpc-frame "Hello normal chat message!")))
-      (is (nil? (peer-rpc/decode-peer-rpc-frame "BPR1:{:not-a-valid-type true}"))))))
+      (is (nil? (peer-rpc/decode-peer-rpc-frame "BPR1:{:not-a-valid-type true}")))))
+
+  (testing "Gate HH-4a (V-HH4-4): SCI REPL :classes {} lockdown and expanded :deny symbols"
+    (doseq [expr ["(System/exit 1)"
+                  "(java.lang.Runtime/getRuntime)"
+                  "(js/process.exit 1)"
+                  "(fn* [x] x)"
+                  "(future 1)"
+                  "(agent 0)"
+                  "(pmap inc [1 2])"
+                  "(pcalls (fn [] 1))"
+                  "(pvalues 1 2)"
+                  "(re-find #\"a\" \"abc\")"
+                  "(re-matches #\"a\" \"a\")"
+                  "(re-seq #\"a\" \"aaa\")"
+                  "(re-pattern \"a\")"
+                  "(apply + [1 2])"
+                  "(comp inc inc)"
+                  "(partial + 1)"
+                  "(memoize inc)"
+                  "(delay 1)"
+                  "(force 1)"
+                  "(bigint 1)"
+                  "(bigdec 1)"
+                  "(read-string \"1\")"
+                  "(volatile! 1)"
+                  "(vswap! x inc)"]]
+      (let [r (sci-repl/eval-repl {:expr expr :tier :readonly :snapshot {:epoch 1}})]
+        (is (false? (:ok? r)) (str "V-HH4-4 must reject: " expr))))))

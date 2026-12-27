@@ -36,6 +36,11 @@ Before Phase 1 enables `:price-ech > 0`:
    - Safe `{:readers {}}` on `load-plugin-pins-node!` & `--path` manifest pre-read + assert `(:pointer/subnet ptr) == req-sub` and `(:pointer/path ptr) == ptr-path` in `verify-signed-pointer-for-plugin-install`.
    - Forward `:dac` on live `:admit-invoke` in `node_main.cljs`.
    - Keep `--enable-plugin-rpc` and `--enable-peer-devops-admin` **default-OFF** across the fleet.
+3. **Gate `HH-4a` Peer-Devops Admin Pre-Unlock Hardening (`V-HH4-1..5`, strictly default-OFF):**
+   - Unconditional boot policy sync (`enable-peer-devops-admin-policy [state enabled?]`) eliminating sticky `state.edn` latches across reboots.
+   - PQC `0x03`/`0x04` `:rotation-registry` alias resolution, fail-closed `:revoked-ids` (`:peer-revoked`), `--require-pqc` guard (`:pqc-identity-required`), and signed `:grant-v1` verification in `peer-rpc/authorize-peer-rpc`.
+   - Subprocess env scrubbing (`peer-rpc/scrub-subprocess-env` allowlisting only `PATH`/`LANG`/`LC_ALL`/`HOME`/`TERM`), async non-blocking Node `execFile`, and concurrent bounded JVM pipe draining (`run-bounded-devops-process!`).
+   - `sci_repl.cljc` `:classes {}` + expanded `:deny` lockdown, `build-devops-admin-argv` `:gentoo-emerge-update` `:target`/`--pretend` fix, and Rule 6 `flags/flag-registry` + `/statusz` `peer_devops_admin_enabled` observability.
 
 ---
 

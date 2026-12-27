@@ -13,19 +13,25 @@
    6. End-to-end live E2EE session replay test in `light-node/core` proving 0 duplicate
       host executions and secret redaction on cached replay."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.args :as args]
             [bitecho.rpc.registry :as rpc-reg]
+            [bitecho.shell.server-shared :as server-shared]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
+            #?(:clj [bitecho.shell.light-node :as light-node])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])))
 
@@ -425,3 +431,218 @@
           p-enabled (args/parse-light-node-args ["serve" "--enable-peer-devops-admin"] {})]
       (is (not (:enable-peer-devops-admin? p-default)))
       (is (true? (:enable-peer-devops-admin? p-enabled))))))
+
+;; =============================================================================
+;; 7. Gate HH-4a Pre-Unlock Hardening Suite (V-HH4-1..5, Strictly Default-OFF)
+;; =============================================================================
+
+(deftest gate-hh4a-v1-sticky-latch-cleared-on-reboot-test
+  (testing "V-HH4-1: booting with true then false clears [:policy :enable-peer-devops-admin?] & [:policy :enable-devops-admin?]"
+    (let [st0 {:peer-rpc-state (peer-rpc/init-peer-rpc-server-state)}
+          st-on (hub-ops/enable-peer-devops-admin-policy st0 true)
+          st-on-1arity (hub-ops/enable-peer-devops-admin-policy st0)
+          st-off (hub-ops/enable-peer-devops-admin-policy st-on false)]
+      (is (true? (get-in st-on [:peer-rpc-state :policy :enable-peer-devops-admin?])))
+      (is (true? (get-in st-on [:peer-rpc-state :policy :enable-devops-admin?])))
+      (is (true? (get-in st-on-1arity [:peer-rpc-state :policy :enable-peer-devops-admin?])))
+      (is (false? (get-in st-off [:peer-rpc-state :policy :enable-peer-devops-admin?])))
+      (is (false? (get-in st-off [:peer-rpc-state :policy :enable-devops-admin?]))))))
+
+(deftest gate-hh4a-v2-pqc-rotation-revocation-and-grant-v1-test
+  (testing "V-HH4-2: rotation alias match, fail-closed revocation, --require-pqc guard, and 0x03/0x04 :grant-v1 verification"
+    (let [prov (pqc/default-mldsa65-provider)
+          gen-cid (apply str (repeat 64 "b"))
+          net-uri "bitecho://devnet"
+          mk-dsa (fn [tag]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp) :principal-id pid}))
+          issuer-03 (mk-dsa "hh4a-issuer-03")
+          caller-03 (mk-dsa "hh4a-caller-03")
+          other-03 (mk-dsa "hh4a-other-03")
+          ms-kps (mapv #(pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "hh4a-ms-" %)))) [1 2 3])
+          ms-res (principal/build-mldsa65-multisig-descriptor 2 (mapv :public-key ms-kps))
+          ms-desc (:descriptor ms-res)
+          ms-pid (:principal-id ms-res)
+          ;; Rotation registry binding classical pk-admin -> PQC caller-03
+          rot-reg {:prev->new {pk-admin {:v1-id (:principal-id caller-03) :epoch 10}}
+                   :new->prev {(:principal-id caller-03) {:prev-id pk-admin :epoch 10}}}
+          pol (peer-rpc/init-peer-rpc-policy
+               {:enable-peer-devops-admin? true
+                :peers {pk-admin {:allow #{:devops/service-status :sci-eval} :sci-tier :devops-admin}}})
+          ;; 1. Rotated echp1... caller matches policy registered under previous principal
+          r-rot (peer-rpc/authorize-peer-rpc
+                 pol {:authenticated-sender (:principal-id caller-03)
+                      :op :devops/service-status
+                      :rotation-registry rot-reg
+                      :require-pqc? true})
+          ;; 2. Classical caller rejected under :require-pqc? for :devops/* AND :sci-eval :devops-admin
+          r-cls-devops (peer-rpc/authorize-peer-rpc
+                        pol {:authenticated-sender pk-admin
+                             :op :devops/service-status
+                             :require-pqc? true})
+          r-cls-sci (peer-rpc/authorize-peer-rpc
+                     pol {:authenticated-sender pk-admin
+                          :op :sci-eval
+                          :require-pqc-identity? true})
+          ;; 3. Fail-closed revocation (direct and via rotated alias)
+          r-rev-direct (peer-rpc/authorize-peer-rpc
+                        pol {:authenticated-sender (:principal-id caller-03)
+                             :op :devops/service-status
+                             :rotation-registry rot-reg
+                             :revoked-ids #{(:principal-id caller-03)}})
+          r-rev-alias (peer-rpc/authorize-peer-rpc
+                       pol {:authenticated-sender (:principal-id caller-03)
+                            :op :devops/service-status
+                            :rotation-registry rot-reg
+                            :revoked-ids #{pk-admin}})
+          ;; 4. Signed 0x03 ML-DSA-65 & 0x04 Multisig :grant-v1 verification
+          g03 (:grant (grant/issue-peer-rpc-grant
+                       issuer-03
+                       {:grant/issuer (:principal-id issuer-03)
+                        :grant/subject (:principal-id caller-03)
+                        :grant/network-uri net-uri
+                        :grant/genesis-cid gen-cid
+                        :grant/subnet "bitecho.org/dev"
+                        :grant/ops #{:devops/service-status :devops-admin}
+                        :grant/budget {:kind :none}
+                        :grant/not-before 1
+                        :grant/expires 100}
+                       prov))
+          g04-base {:bitecho/type :grant-v1
+                    :grant/kind :peer-rpc
+                    :grant/issuer ms-pid
+                    :grant/subject (:principal-id caller-03)
+                    :grant/network-uri net-uri
+                    :grant/genesis-cid gen-cid
+                    :grant/subnet "bitecho.org/dev"
+                    :grant/ops #{:devops/service-status}
+                    :grant/budget {:kind :none}
+                    :grant/not-before 1
+                    :grant/expires 100
+                    :grant/depth 0}
+          g04-sb (:bytes (principal/signing-bytes "bitecho-grant-v1" net-uri (grant/canonical-grant-body g04-base)))
+          g04-proof (grant/normalize-proof-hex
+                     {:principal-id ms-pid
+                      :signer-alg :multisig-mldsa65
+                      :multisig-descriptor ms-desc
+                      :member-proofs (mapv #(:proof (principal/sign-principal-proof
+                                                     {:signer-alg :mldsa65 :signer-pk (:public-key %) :signer-sk (:private-key %) :context :grant}
+                                                     g04-sb prov))
+                                           (take 2 ms-kps))
+                      :context :grant})
+          g04 (assoc g04-base :grant/id (grant/grant-id g04-base) :grant/proof g04-proof)
+          ;; JSON string-keyed form of g03
+          g03-json {"bitecho/type" "grant-v1"
+                    "grant/id" (:grant/id g03)
+                    "grant/kind" "peer-rpc"
+                    "grant/issuer" (:grant/issuer g03)
+                    "grant/subject" (:grant/subject g03)
+                    "grant/network_uri" (:grant/network-uri g03)
+                    "grant/genesis_cid" (:grant/genesis-cid g03)
+                    "grant/subnet" (:grant/subnet g03)
+                    "grant/ops" ["devops/service-status" "devops-admin"]
+                    "grant/budget" {"kind" "none"}
+                    "grant/not_before" 1
+                    "grant/expires" 100
+                    "grant/depth" 0
+                    "grant/proof" (:grant/proof g03)}
+          pol-req-grant (assoc pol :require-grant? true)
+          base-grant-ctx {:authenticated-sender (:principal-id caller-03)
+                          :op :devops/service-status
+                          :rotation-registry rot-reg
+                          :trust-anchors #{(:principal-id issuer-03) ms-pid}
+                          :current-epoch 50
+                          :require-pqc? true
+                          :network-uri net-uri
+                          :genesis-cid gen-cid
+                          :dsa-provider prov}]
+      (is (true? (:ok? r-rot)) (pr-str r-rot))
+      (is (false? (:ok? r-cls-devops)))
+      (is (= :pqc-identity-required (:error r-cls-devops)))
+      (is (false? (:ok? r-cls-sci)))
+      (is (= :pqc-identity-required (:error r-cls-sci)))
+      (is (false? (:ok? r-rev-direct)))
+      (is (= :peer-revoked (:error r-rev-direct)))
+      (is (false? (:ok? r-rev-alias)))
+      (is (= :peer-revoked (:error r-rev-alias)))
+      ;; Grant checks
+      (is (= :peer-rpc-grant-required (:error (peer-rpc/authorize-peer-rpc pol-req-grant base-grant-ctx))))
+      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-req-grant (assoc base-grant-ctx :grant g03)))))
+      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-req-grant (assoc base-grant-ctx :grant g03-json)))))
+      (is (true? (:ok? (peer-rpc/authorize-peer-rpc pol-req-grant (assoc base-grant-ctx :grant g04)))))
+      ;; Forged / tampered grant rejected
+      (is (false? (:ok? (peer-rpc/authorize-peer-rpc pol-req-grant (assoc base-grant-ctx :grant (assoc g03 :grant/expires 999))))))
+      ;; Expired grant rejected
+      (is (false? (:ok? (peer-rpc/authorize-peer-rpc pol-req-grant (assoc base-grant-ctx :grant g03 :current-epoch 101)))))
+      ;; Wrong grantee rejected
+      (let [pol-other (assoc-in pol-req-grant [:peers (:principal-id other-03)] {:allow #{:devops/service-status}})]
+        (is (false? (:ok? (peer-rpc/authorize-peer-rpc pol-other (assoc base-grant-ctx :authenticated-sender (:principal-id other-03) :grant g03)))))))))
+
+(deftest gate-hh4a-v3-env-scrubbing-and-jvm-pipe-drain-test
+  (testing "V-HH4-3 generative property: scrub-subprocess-env strips all secret env vars and retains only allowlist"
+    (let [secret-keys ["BITECHO_PASSPHRASE" "BITECHO_KEYSTORE" "KEYSTORE_PASS" "SSH_AUTH_SOCK"
+                       "AWS_SECRET_ACCESS_KEY" "CLOUDFLARE_API_TOKEN" "GOOGLE_APPLICATION_CREDENTIALS"]
+          allowed-keys #{"PATH" "LANG" "LC_ALL" "HOME" "TERM"}
+          res (tc/quick-check
+               40
+               (prop/for-all
+                [extra (gen/map (gen/elements secret-keys) (gen/not-empty gen/string-alphanumeric))
+                 inc-path? gen/boolean
+                 lang (gen/elements ["C.UTF-8" "en_US.UTF-8" ""])]
+                (let [env-in (cond-> (assoc extra "LANG" lang "HOME" "/tmp/test" "TERM" "xterm")
+                               inc-path? (assoc "PATH" "/custom/bin"))
+                      clean (peer-rpc/scrub-subprocess-env env-in)]
+                  (and (every? allowed-keys (keys clean))
+                       (every? #(not (contains? clean %)) secret-keys)
+                       (string? (get clean "PATH"))
+                       (if inc-path?
+                         (= "/custom/bin" (get clean "PATH"))
+                         (= "/usr/sbin:/usr/bin:/sbin:/bin" (get clean "PATH")))))))]
+      (is (true? (:pass? res)) (pr-str res))))
+
+  #?(:clj
+     (testing "V-HH4-3 JVM: run-bounded-devops-process! drains >128 KiB without deadlock and scrubs env"
+       (let [r-big (light-node/run-bounded-devops-process!
+                    {:bin "/usr/bin/head" :argv ["-c" "131072" "/dev/zero"]
+                     :timeout-ms 5000 :max-bytes 4096})
+             r-env (light-node/run-bounded-devops-process!
+                    {:bin "/usr/bin/env" :argv [] :timeout-ms 5000 :max-bytes 4096})]
+         (is (true? (:ok? r-big)) (pr-str r-big))
+         (is (= 4096 (count (:output r-big))))
+         (is (true? (:ok? r-env)) (pr-str r-env))
+         (is (not (str/includes? (:output r-env) "BITECHO_")))
+         (is (not (str/includes? (:output r-env) "AWS_")))
+         (is (not (str/includes? (:output r-env) "CLOUDFLARE_")))
+         (is (str/includes? (:output r-env) "PATH="))))))
+
+(deftest gate-hh4a-v4-build-devops-admin-argv-emerge-update-test
+  (testing "V-HH4-4: build-devops-admin-argv :gentoo-emerge-update respects :dry-run? and :target"
+    (let [r-dry (peer-rpc/build-devops-admin-argv {:verb :gentoo-emerge-update :dry-run? true :target "@world"})
+          r-live (peer-rpc/build-devops-admin-argv {:verb :gentoo-emerge-update :dry-run? false
+                                                    :target "net-libs/nodejs" :idempotency-key "emerge-1"})
+          r-live-no-idem (peer-rpc/build-devops-admin-argv {:verb :gentoo-emerge-update :dry-run? false :target "@world"})]
+      (is (true? (:ok? r-dry)) (pr-str r-dry))
+      (is (= "/usr/bin/emerge" (:bin r-dry)))
+      (is (= ["--update" "--deep" "--newuse" "--pretend" "@world"] (:argv r-dry)))
+      (is (true? (:ok? r-live)) (pr-str r-live))
+      (is (= ["--update" "--deep" "--newuse" "net-libs/nodejs"] (:argv r-live)))
+      (is (false? (:ok? r-live-no-idem)))
+      (is (= :devops-admin-idempotency-key-required (:error r-live-no-idem))))))
+
+(deftest gate-hh4a-v5-rule6-flag-registry-and-statusz-parity-test
+  (testing "V-HH4-5: --enable-peer-devops-admin registered in flag-registry (default-OFF) and echoed in /statusz"
+    (let [reg-map (into {} (map (juxt :flag identity)) flags/flag-registry)
+          spec (get reg-map "--enable-peer-devops-admin")
+          cli-default (server-shared/parse-window1-pqc-cli-flags [])
+          cli-enabled (server-shared/parse-window1-pqc-cli-flags ["--enable-peer-devops-admin"])
+          sz-default (server-shared/build-full-node-statusz-payload {:cfg cli-default})
+          sz-enabled (server-shared/build-full-node-statusz-payload {:cfg cli-enabled})]
+      (is (some? spec))
+      (is (= :enable-peer-devops-admin? (:config-key spec)))
+      (is (= false (:default spec)))
+      (is (true? (:security-relevant? spec)))
+      (is (true? (:wired? spec)))
+      (is (= :enforcing (:status spec)))
+      (is (false? (get-in sz-default [:security_flags "peer_devops_admin_enabled"])))
+      (is (true? (get-in sz-enabled [:security_flags "peer_devops_admin_enabled"]))))))

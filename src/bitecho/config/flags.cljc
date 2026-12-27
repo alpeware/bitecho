@@ -79,7 +79,8 @@
          ["--datalog-service-advertise" :datalog-service-advertise? :boolean false full-only true wired-enforcing]
          ["--enable-vault-dac-issuance" :enable-vault-dac-issuance? :boolean false cli-full true wired-enforcing]
          ["--enable-plugin-rpc" :enable-plugin-rpc? :boolean false all-shells true wired-enforcing]
-         ["--plugin-allow-describe" :plugin-allow-describe? :boolean false all-shells true wired-enforcing]]))
+         ["--plugin-allow-describe" :plugin-allow-describe? :boolean false all-shells true wired-enforcing]
+         ["--enable-peer-devops-admin" :enable-peer-devops-admin? :boolean false cli-full true wired-enforcing]]))
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -290,7 +291,8 @@
                 [[:datalog-service-gateway-enabled :enable-datalog-service-gateway? :datalog-service-gateway-enabled]
                  [:vault-dac-issuance-enabled :enable-vault-dac-issuance? :vault-dac-issuance-enabled]
                  [:plugin-rpc-enabled :enable-plugin-rpc? :plugin-rpc-enabled]
-                 [:plugin-allow-describe :plugin-allow-describe? :plugin-allow-describe]])))))
+                 [:plugin-allow-describe :plugin-allow-describe? :plugin-allow-describe]
+                 [:peer-devops-admin-enabled :enable-peer-devops-admin? :peer-devops-admin-enabled]])))))
 
 (def ^:private wire-bool-flags
   [["subnet_id_overridden" :subnet-id-overridden?]
@@ -301,7 +303,8 @@
    ["datalog_service_gateway_enabled" :datalog-service-gateway-enabled]
    ["vault_dac_issuance_enabled" :vault-dac-issuance-enabled]
    ["plugin_rpc_enabled" :plugin-rpc-enabled]
-   ["plugin_allow_describe" :plugin-allow-describe]])
+   ["plugin_allow_describe" :plugin-allow-describe]
+   ["peer_devops_admin_enabled" :peer-devops-admin-enabled]])
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."

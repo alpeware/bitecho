@@ -21,15 +21,22 @@
 (def ^:const ^{:doc "Maximum AST node count accepted by the sandboxed SCI REPL."}
   max-ast-nodes 512)
 
+(def ^:private core-denied-symbols
+  "Core symbols denied both at AST validation time and in `sci/init` `:deny` (V-HH4-4)."
+  '[loop recur while iterate repeat repeatedly cycle trampoline
+    range dotimes doseq dorun doall lazy-seq for letfn
+    reductions tree-seq eduction sequence realized?
+    eval load-string load-file resolve ns-resolve intern alter-var-root
+    def defn defn- defmacro defonce fn fn* set! swap! reset! atom
+    agent future pmap pcalls pvalues slurp spit
+    re-find re-matches re-seq re-pattern apply comp partial memoize
+    delay force bigint bigdec read-string read volatile! vswap!])
+
 (def ^:private forbidden-repl-symbols
   "Symbols rejected statically at AST validation time to prevent unbounded loops/recursion/escape."
-  #{'loop 'recur 'while 'iterate 'repeat 'repeatedly 'cycle 'trampoline
-    'range 'dotimes 'doseq 'dorun 'doall 'lazy-seq 'for 'letfn
-    'reductions 'tree-seq 'eduction 'sequence 'realized?
-    'eval 'load-string 'load-file 'resolve 'ns-resolve 'intern 'alter-var-root
-    'def 'defn 'defn- 'defmacro 'defonce 'fn 'fn* 'set! 'swap! 'reset! 'atom
-    'agent 'future 'pmap 'pcalls 'pvalues 'Thread 'System 'Runtime 'ProcessBuilder
-    'js/eval 'js/Function 'js/window 'js/globalThis 'js/process 'js/require})
+  (into #{'Thread 'System 'Runtime 'ProcessBuilder
+          'js/eval 'js/Function 'js/window 'js/globalThis 'js/process 'js/require}
+        core-denied-symbols))
 
 (defn- validate-repl-ast
   "Walks parsed EDN/Clojure AST checking node count <= `max-ast-nodes` and rejecting
@@ -99,51 +106,46 @@
   (let [rank (get peer-rpc/tier-rank tier 0)
         wrap (fn [f] (make-metered-fn steps-atom max-steps deadline-ms f))
         snap (peer-rpc/sanitize-repl-snapshot snapshot)
-        ro-fns {'status (wrap (fn [] (get snap :status {})))
-                'peers (wrap (fn [] (get snap :peers {})))
-                'diagnostics (wrap (fn [] (get snap :diagnostics {})))
-                'epoch (wrap (fn [] (long (or (get snap :epoch) (get-in snap [:status :finalized-epoch]) 0))))
-                'subnets (wrap (fn [] (vec (or (get snap :subnets) []))))
-                'version (wrap (fn [] (str (or (get snap :version) "unknown"))))
-                'help (wrap (fn [] {:tier tier
-                                    :ops (cond-> [:status :peers :diagnostics :epoch :subnets :version :help]
-                                           (>= rank 2) (into [:webrtc-stats :transport-state :storage-meta :keybox-meta])
-                                           (>= rank 3) (into [:host-metrics :service-status :log-tail])
-                                           (>= rank 4) (into [:devops-admin]))}))}
+        ro-fns {'status #(get snap :status {})
+                'peers #(get snap :peers {})
+                'diagnostics #(get snap :diagnostics {})
+                'epoch #(long (or (get snap :epoch) (get-in snap [:status :finalized-epoch]) 0))
+                'subnets #(vec (or (get snap :subnets) []))
+                'version #(str (or (get snap :version) "unknown"))
+                'help #(do {:tier tier
+                            :ops (cond-> [:status :peers :diagnostics :epoch :subnets :version :help]
+                                   (>= rank 2) (into [:webrtc-stats :transport-state :storage-meta :keybox-meta])
+                                   (>= rank 3) (into [:host-metrics :service-status :log-tail])
+                                   (>= rank 4) (into [:devops-admin]))})}
         browser-fns (when (>= rank 2)
-                      {'webrtc-stats (wrap (fn [] (get snap :webrtc-stats {})))
-                       'transport-state (wrap (fn [] (get snap :transport-state {})))
-                       'storage-meta (wrap (fn [] (get snap :storage-meta {})))
-                       'keybox-meta (wrap (fn [] (get snap :keybox-meta {})))})
+                      {'webrtc-stats #(get snap :webrtc-stats {})
+                       'transport-state #(get snap :transport-state {})
+                       'storage-meta #(get snap :storage-meta {})
+                       'keybox-meta #(get snap :keybox-meta {})})
         devops-ro-fns (when (>= rank 3)
-                        {'host-metrics (wrap (fn [] (if-let [f (:host-metrics host-ops)]
-                                                      (peer-rpc/sanitize-repl-snapshot (f))
-                                                      (get snap :host-metrics {}))))
-                         'service-status (wrap (fn [svc]
-                                                 (if-not (contains? peer-rpc/allowed-devops-services svc)
-                                                   {:ok? false :error :devops-admin-service-not-allowed}
-                                                   (if-let [f (:service-status host-ops)]
-                                                     (peer-rpc/sanitize-repl-snapshot (f svc))
-                                                     {:ok? false :error :host-op-not-configured}))))
-                         'log-tail (wrap (fn
-                                           ([] (if-let [f (:log-tail host-ops)]
-                                                 (peer-rpc/redact-string-secrets
-                                                  (bound-host-string (f 50) max-output-bytes))
-                                                 ""))
-                                           ([n] (let [lim (peer-rpc/clamp-long n 1 200 50)]
-                                                  (if-let [f (:log-tail host-ops)]
-                                                    (peer-rpc/redact-string-secrets
-                                                     (bound-host-string (f lim) max-output-bytes))
-                                                    "")))))})
+                        {'host-metrics #(if-let [f (:host-metrics host-ops)]
+                                          (peer-rpc/sanitize-repl-snapshot (f))
+                                          (get snap :host-metrics {}))
+                         'service-status (fn [svc]
+                                           (if-not (contains? peer-rpc/allowed-devops-services svc)
+                                             {:ok? false :error :devops-admin-service-not-allowed}
+                                             (if-let [f (:service-status host-ops)]
+                                               (peer-rpc/sanitize-repl-snapshot (f svc))
+                                               {:ok? false :error :host-op-not-configured})))
+                         'log-tail (let [tail (fn [n] (if-let [f (:log-tail host-ops)]
+                                                        (peer-rpc/redact-string-secrets
+                                                         (bound-host-string (f (peer-rpc/clamp-long n 1 200 50)) max-output-bytes))
+                                                        ""))]
+                                     (fn ([] (tail 50)) ([n] (tail n))))})
         devops-admin-fns (when (>= rank 4)
-                           {'devops-admin (wrap (fn [op-map]
-                                                  (let [v (peer-rpc/validate-devops-admin-op op-map)]
-                                                    (if-not (:ok? v)
-                                                      v
-                                                      (if-let [f (:exec-devops-admin host-ops)]
-                                                        (peer-rpc/sanitize-repl-snapshot (f v))
-                                                        {:ok? false :error :devops-admin-executor-not-configured})))))})]
-    (merge ro-fns browser-fns devops-ro-fns devops-admin-fns)))
+                           {'devops-admin (fn [op-map]
+                                            (let [v (peer-rpc/validate-devops-admin-op op-map)]
+                                              (if-not (:ok? v)
+                                                v
+                                                (if-let [f (:exec-devops-admin host-ops)]
+                                                  (peer-rpc/sanitize-repl-snapshot (f v))
+                                                  {:ok? false :error :devops-admin-executor-not-configured}))))})]
+    (into {} (map (fn [[k f]] [k (wrap f)])) (merge ro-fns browser-fns devops-ro-fns devops-admin-fns))))
 
 (defn eval-repl
   "Evaluates a single sandboxed SCI REPL expression under `tier` against an immutable
@@ -182,14 +184,10 @@
               (let [steps-atom (atom 0)
                     deadline-ms (+ t0 max-eval-ms)
                     repl-ns (build-repl-ns tier snapshot host-ops steps-atom max-steps deadline-ms max-output-bytes)
-                    ctx (sci/init {:namespaces {'bitecho.repl repl-ns
+                    ctx (sci/init {:classes {}
+                                   :namespaces {'bitecho.repl repl-ns
                                                 'repl repl-ns}
-                                   :deny '[loop recur while iterate repeat repeatedly cycle trampoline
-                                           range dotimes doseq dorun doall lazy-seq for letfn
-                                           reductions tree-seq eduction sequence realized?
-                                           eval load-string resolve ns-resolve intern alter-var-root
-                                           def defn defn- defmacro defonce fn set! swap! reset! atom
-                                           slurp spit]})]
+                                   :deny core-denied-symbols})]
                 (try
                   (let [raw-val (sci/eval-form ctx (:form parsed))
                         _ (when (> (now-ms) deadline-ms)
