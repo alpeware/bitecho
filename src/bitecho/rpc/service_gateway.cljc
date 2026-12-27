@@ -201,24 +201,27 @@
                msg
                dsa-prov)))))
 
+(declare normalize-proof-map)
+
 (defn- verify-gateway-principal-proof
   [proof expected-principal msg {:keys [rotation-registry require-pqc-identity?]}]
-  (cond
-    (not (map? proof))
-    {:ok? false :error :invalid-principal-proof}
+  (let [proof (normalize-proof-map proof)]
+    (cond
+      (not (map? proof))
+      {:ok? false :error :invalid-principal-proof}
 
-    (and (true? require-pqc-identity?)
-         (not (principal/pqc-signer-alg? (:signer-alg proof))))
-    {:ok? false :error :rpc-pqc-identity-required}
+      (and (true? require-pqc-identity?)
+           (not (principal/pqc-signer-alg? (:signer-alg proof))))
+      {:ok? false :error :rpc-pqc-identity-required}
 
-    :else
-    (let [proof-pid (or (:principal-id proof) expected-principal)]
-      (if-not (principals-match? proof-pid expected-principal rotation-registry)
-        {:ok? false :error :principal-mismatch}
-        (principal/verify-principal-proof
-         proof-pid msg proof (pqc/default-mldsa65-provider)
-         {:context principal-proof-context
-          :allow-v0? (not (true? require-pqc-identity?))})))))
+      :else
+      (let [proof-pid (or (:principal-id proof) expected-principal)]
+        (if-not (principals-match? proof-pid expected-principal rotation-registry)
+          {:ok? false :error :principal-mismatch}
+          (principal/verify-principal-proof
+           proof-pid msg proof (pqc/default-mldsa65-provider)
+           {:context principal-proof-context
+            :allow-v0? (not (true? require-pqc-identity?))}))))))
 
 (defn sign-caller-auth
   "Signs a caller payment authorization (`:caller-auth`) over canonical Fressian bytes.
@@ -511,9 +514,12 @@
           (:active-reserves state)))
 
 (defn- active-count-for-caller-service
-  [state sender service-id]
+  [state sender service-id & [rotation-registry]]
   (reduce (fn [acc [_ r]]
-            (if (and (= (:sender r) sender) (= (:service-id r) service-id)) (inc acc) acc))
+            (if (and (= (:service-id r) service-id)
+                     (principals-match? (:sender r) sender rotation-registry))
+              (inc acc)
+              acc))
           0
           (:active-reserves state)))
 
@@ -774,7 +780,8 @@
             (fail-ev state :rpc-hwm-channel-busy {:service-id sid :channel-id channel-id})
 
             (and (= :burn mode)
-                 (>= (active-count-for-caller-service state sender sid) default-max-burn-reserves-per-caller))
+                 (>= (active-count-for-caller-service state sender sid (:rotation-registry event))
+                     default-max-burn-reserves-per-caller))
             (fail-ev state :rpc-caller-concurrency-limit {:service-id sid :sender sender})
 
             :else
@@ -1210,48 +1217,47 @@
 
 (defn- norm-kw-key
   [k]
-  (cond
-    (keyword? k) k
-    (string? k) (keyword (str/replace (str/trim k) "_" "-"))
-    :else k))
+  (if (string? k) (keyword (str/replace (str/replace (str/trim k) #"^:+" "") "_" "-")) k))
 
 (defn- norm-enum-kw
   [v]
   (cond
     (keyword? v) v
-    (string? v) (let [s (str/trim v)]
-                  (when (not (str/blank? s))
-                    (let [s (if (str/starts-with? s ":") (subs s 1) s)
-                          idx (str/index-of s "/")]
-                      (if idx
-                        (keyword (subs s 0 idx) (subs s (inc idx)))
-                        (keyword s)))))
-    :else nil))
+    (string? v) (let [s (str/replace (str/trim v) #"^:+" "")]
+                  (when-not (str/blank? s)
+                    (apply keyword (str/split s #"/" 2))))))
+
+(defn- norm-map
+  [m]
+  (when (map? m) (reduce-kv #(assoc %1 (norm-kw-key %2) %3) {} m)))
+
+(defn- norm-enums
+  [m ks]
+  (reduce #(if (contains? %1 %2) (update %1 %2 norm-enum-kw) %1) m ks))
+
+(defn normalize-proof-map
+  "Recursively normalizes JSON/wire `:principal-proof` / `:provider-principal-proof` maps."
+  [p]
+  (when-let [m (norm-map p)]
+    (cond-> (norm-enums m [:signer-alg :context])
+      (map? (:signer-pk m)) (update :signer-pk norm-map)
+      (map? (:sig m)) (update :sig #(-> % norm-map (norm-enums [:sig-alg])))
+      (map? (:multisig-descriptor m)) (update :multisig-descriptor norm-map)
+      (sequential? (:member-proofs m)) (update :member-proofs #(mapv normalize-proof-map %)))))
 
 (defn normalize-wire-payment
-  "BIP-057 Phase 1b (`Lumen M3`): Normalizes wire `:payment` maps (including string `snake_case`
-   JSON-parsed maps from `parse-json-safe`) into canonical keyword kebab-case maps with keyword
-   enums (`:settlement-mode`, `:pricing-model`, `:op`) for `service-gateway`."
+  "BIP-057 Phase 1b (`Lumen M3`) & Gate HH-1b (`L1`): Normalizes wire `:payment` maps
+   (including string `snake_case` JSON maps and nested `:principal-proof` maps)."
   [p]
-  (when (map? p)
-    (let [norm-map (fn [m]
-                     (reduce-kv (fn [acc k v] (assoc acc (norm-kw-key k) v)) {} m))
-          m0 (norm-map p)
-          qb (when (map? (:quote-binding m0))
-               (let [q (norm-map (:quote-binding m0))]
-                 (cond-> q
-                   (contains? q :settlement-mode) (update :settlement-mode norm-enum-kw)
-                   (contains? q :pricing-model) (update :pricing-model norm-enum-kw)
-                   (contains? q :op) (update :op norm-enum-kw))))
-          ca (when (map? (:caller-auth m0))
-               (let [c (norm-map (:caller-auth m0))]
-                 (cond-> c
-                   (contains? c :settlement-mode) (update :settlement-mode norm-enum-kw))))]
-      (cond-> m0
-        (contains? m0 :settlement-mode) (update :settlement-mode norm-enum-kw)
-        (contains? m0 :pricing-model) (update :pricing-model norm-enum-kw)
-        (map? qb) (assoc :quote-binding qb)
-        (map? ca) (assoc :caller-auth ca)))))
+  (when-let [m0 (norm-map p)]
+    (cond-> (norm-enums m0 [:settlement-mode :pricing-model])
+      (map? (:principal-proof m0)) (update :principal-proof normalize-proof-map)
+      (map? (:provider-principal-proof m0)) (update :provider-principal-proof normalize-proof-map)
+      (map? (:quote-binding m0)) (update :quote-binding #(-> % norm-map (norm-enums [:settlement-mode :pricing-model :op])))
+      (map? (:caller-auth m0)) (update :caller-auth #(let [c (-> % norm-map (norm-enums [:settlement-mode]))]
+                                                       (cond-> c
+                                                         (map? (:principal-proof c))
+                                                         (update :principal-proof normalize-proof-map)))))))
 
 (defn- canonical-principal-key
   "Normalizes 88-hex Ed25519 SPKI, 64-hex raw Ed25519, ech1, and echp1 principals to a canonical lowercase form."
@@ -1639,24 +1645,20 @@
 
 (defn- parse-pos-ech-int-strict
   [raw flag-name]
-  (let [s (str/trim (str raw))]
-    (when-not (re-matches #"[0-9]+" s)
+  (let [s (str/trim (str raw))
+        n (when (re-matches #"[0-9]+" s) #?(:clj (Long/parseLong s) :cljs (js/parseInt s 10)))]
+    (if (and (number? n) (safe-ech-int? n) (pos? n))
+      n
       (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected positive integer)")
-                      {:error :invalid-service-gateway-flag :flag flag-name :value raw})))
-    (let [n #?(:clj (Long/parseLong s) :cljs (js/parseInt s 10))]
-      (when-not (and (safe-ech-int? n) (pos? n))
-        (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected positive integer)")
-                        {:error :invalid-service-gateway-flag :flag flag-name :value raw})))
-      n)))
+                      {:error :invalid-service-gateway-flag :flag flag-name :value raw})))))
 
 (defn- parse-settlement-mode-strict
   [raw flag-name]
-  (let [s (str/lower-case (str/trim (str (if (keyword? raw) (name raw) raw))))]
-    (case s
-      "burn" :burn
-      "escrow" :escrow
-      (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected burn or escrow)")
-                      {:error :invalid-service-gateway-flag :flag flag-name :value raw})))))
+  (case (str/lower-case (str/trim (str (if (keyword? raw) (name raw) raw))))
+    "burn" :burn
+    "escrow" :escrow
+    (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected burn or escrow)")
+                    {:error :invalid-service-gateway-flag :flag flag-name :value raw}))))
 
 (defn parse-service-gateway-cli-flags
   "BIP-057 Phase 3 (`L1`–`L3`): Purely parses optional operator CLI flags for the native
@@ -1665,46 +1667,29 @@
    `--datalog-service-advertise`). Returns `{}` when omitted (strictly default-OFF); fails
    closed with `ex-info` on invalid or missing flag values."
   [args]
-  (let [argv (vec (or args []))]
-    (loop [i 0
-           acc {}]
+  (let [argv (vec (or args []))
+        bool-flags {"--enable-datalog-service-gateway" :enable-datalog-service-gateway?
+                    "--datalog-service-advertise" :datalog-service-advertise?}
+        val-flags {"--datalog-service-price-ech" [:datalog-service-price-ech parse-pos-ech-int-strict]
+                   "--datalog-service-settlement-mode" [:datalog-service-settlement-mode parse-settlement-mode-strict]}]
+    (loop [i 0 acc {}]
       (if (>= i (count argv))
         acc
-        (let [a (str (nth argv i))]
+        (let [a (str (nth argv i))
+              eq-idx (str/index-of a "=")
+              flag (if eq-idx (subs a 0 eq-idx) a)]
           (cond
-            (= a "--enable-datalog-service-gateway")
-            (recur (inc i) (assoc acc :enable-datalog-service-gateway? true))
+            (and (not eq-idx) (contains? bool-flags a))
+            (recur (inc i) (assoc acc (get bool-flags a) true))
 
-            (= a "--datalog-service-advertise")
-            (recur (inc i) (assoc acc :datalog-service-advertise? true))
-
-            (= a "--datalog-service-price-ech")
-            (if (< (inc i) (count argv))
-              (recur (+ i 2)
-                     (assoc acc :datalog-service-price-ech
-                            (parse-pos-ech-int-strict (nth argv (inc i)) "--datalog-service-price-ech")))
-              (throw (ex-info "Missing value for --datalog-service-price-ech"
-                              {:error :missing-flag-value :flag "--datalog-service-price-ech"})))
-
-            (str/starts-with? a "--datalog-service-price-ech=")
-            (let [v (subs a (count "--datalog-service-price-ech="))]
-              (recur (inc i)
-                     (assoc acc :datalog-service-price-ech
-                            (parse-pos-ech-int-strict v "--datalog-service-price-ech"))))
-
-            (= a "--datalog-service-settlement-mode")
-            (if (< (inc i) (count argv))
-              (recur (+ i 2)
-                     (assoc acc :datalog-service-settlement-mode
-                            (parse-settlement-mode-strict (nth argv (inc i)) "--datalog-service-settlement-mode")))
-              (throw (ex-info "Missing value for --datalog-service-settlement-mode"
-                              {:error :missing-flag-value :flag "--datalog-service-settlement-mode"})))
-
-            (str/starts-with? a "--datalog-service-settlement-mode=")
-            (let [v (subs a (count "--datalog-service-settlement-mode="))]
-              (recur (inc i)
-                     (assoc acc :datalog-service-settlement-mode
-                            (parse-settlement-mode-strict v "--datalog-service-settlement-mode"))))
+            (contains? val-flags flag)
+            (let [[k parse-fn] (get val-flags flag)]
+              (if eq-idx
+                (recur (inc i) (assoc acc k (parse-fn (subs a (inc eq-idx)) flag)))
+                (if (< (inc i) (count argv))
+                  (recur (+ i 2) (assoc acc k (parse-fn (nth argv (inc i)) flag)))
+                  (throw (ex-info (str "Missing value for " flag)
+                                  {:error :missing-flag-value :flag flag})))))
 
             :else
             (recur (inc i) acc)))))))
@@ -1714,25 +1699,20 @@
    service gateway policy from `cfg`. Strictly default-OFF (`{:enabled? false}`) unless
    `:enable-datalog-service-gateway?` is explicitly `true`."
   [cfg]
-  (let [m (or cfg {})
-        raw-en (:enable-datalog-service-gateway? m)
-        _ (when (and (some? raw-en) (not (boolean? raw-en)))
-            (throw (ex-info (str "Invalid :enable-datalog-service-gateway?: " (pr-str raw-en))
-                            {:error :invalid-service-gateway-config :key :enable-datalog-service-gateway?})))
-        raw-adv (:datalog-service-advertise? m)
-        _ (when (and (some? raw-adv) (not (boolean? raw-adv)))
-            (throw (ex-info (str "Invalid :datalog-service-advertise?: " (pr-str raw-adv))
-                            {:error :invalid-service-gateway-config :key :datalog-service-advertise?})))
-        price (if (contains? m :datalog-service-price-ech)
-                (parse-pos-ech-int-strict (:datalog-service-price-ech m) ":datalog-service-price-ech")
-                100)
-        mode (if (contains? m :datalog-service-settlement-mode)
-               (parse-settlement-mode-strict (:datalog-service-settlement-mode m) ":datalog-service-settlement-mode")
-               :burn)]
-    {:enabled? (true? raw-en)
-     :price-ech price
-     :settlement-mode mode
-     :advertise? (true? raw-adv)}))
+  (let [m (or cfg {})]
+    (doseq [k [:enable-datalog-service-gateway? :datalog-service-advertise?]]
+      (let [v (get m k)]
+        (when (and (some? v) (not (boolean? v)))
+          (throw (ex-info (str "Invalid " k ": " (pr-str v))
+                          {:error :invalid-service-gateway-config :key k})))))
+    {:enabled? (true? (:enable-datalog-service-gateway? m))
+     :price-ech (if (contains? m :datalog-service-price-ech)
+                  (parse-pos-ech-int-strict (:datalog-service-price-ech m) ":datalog-service-price-ech")
+                  100)
+     :settlement-mode (if (contains? m :datalog-service-settlement-mode)
+                        (parse-settlement-mode-strict (:datalog-service-settlement-mode m) ":datalog-service-settlement-mode")
+                        :burn)
+     :advertise? (true? (:datalog-service-advertise? m))}))
 
 (defn init-native-datalog-gateway-state
   "BIP-057 Phase 3 (`L1`–`L3`) + BIP-059 S0: Purely initializes a native `:datalog-query`

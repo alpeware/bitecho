@@ -88,6 +88,13 @@ INFRA_FLAGS=(
 if [[ -n "${BITECHO_CELL_SHADOW_MODE:-}" ]]; then
   INFRA_FLAGS+=("--cell-shadow-mode=${BITECHO_CELL_SHADOW_MODE}")
 fi
+if [[ "${BITECHO_ENABLE_DATALOG_GATEWAY:-false}" == "true" ]]; then
+  INFRA_FLAGS+=(
+    --enable-datalog-service-gateway
+    --datalog-service-settlement-mode "${BITECHO_DATALOG_SETTLEMENT_MODE:-burn}"
+    --datalog-service-price-ech "${BITECHO_DATALOG_PRICE_ECH:-100}"
+  )
+fi
 
 if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"

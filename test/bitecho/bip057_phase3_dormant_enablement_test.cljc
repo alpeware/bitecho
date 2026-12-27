@@ -18,13 +18,13 @@
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.shell.server-shared :as server-shared]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:clj [bitecho.shell.http :as http])
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.string :as str]))
+            #?(:clj [clojure.java.io :as io]))
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute PosixFilePermissions])))
 
@@ -558,3 +558,298 @@
       (is (= "escrow" (get wire-on "datalog_service_settlement_mode")))
       (is (false? (get-in sz [:security_flags "datalog_service_gateway_enabled"])))
       (is (= "burn" (get-in sz [:security_flags "datalog_service_settlement_mode"]))))))
+
+;; =============================================================================
+;; 5. Gate HH-1b: JSON/HTTP Proof Normalization (L1), Rotated Concurrency Cap (L2),
+;;    and Rule 6 Ops Opt-In (`scripts/run-infra-node.sh` + `BIP-057`)
+;; =============================================================================
+
+(defn- stringify-wire-value
+  [v snake?]
+  (let [k->str (fn [k]
+                 (let [s (if (keyword? k)
+                           (if-let [ns-s (namespace k)]
+                             (str ns-s "/" (name k))
+                             (name k))
+                           (str k))]
+                   (if snake?
+                     (str/replace s "-" "_")
+                     s)))]
+    (cond
+      (map? v)
+      (reduce-kv (fn [acc k val]
+                   (assoc acc (k->str k) (stringify-wire-value val snake?)))
+                 {}
+                 v)
+
+      (sequential? v)
+      (mapv #(stringify-wire-value % snake?) v)
+
+      (keyword? v)
+      (if-let [ns-s (namespace v)]
+        (str ns-s "/" (name v))
+        (name v))
+
+      #?(:clj (bytes? v) :cljs (instance? js/Uint8Array v))
+      (fressian/bytes->hex v)
+
+      :else v)))
+
+(deftest prop-hh1b-json-string-keyed-proof-normalization-test
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        prov-dsa (pqc/mldsa65-keygen dsa-prov)
+        prov-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key prov-dsa)))
+        prov-signer {:signer-alg :mldsa65 :signer-pk (:public-key prov-dsa) :signer-sk (:private-key prov-dsa) :principal-id prov-pid}
+        ;; 0x03 ML-DSA-65 caller
+        caller-dsa (pqc/mldsa65-keygen dsa-prov)
+        caller-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key caller-dsa)))
+        caller-signer {:signer-alg :mldsa65 :signer-pk (:public-key caller-dsa) :signer-sk (:private-key caller-dsa) :principal-id caller-pid}
+        ;; 0x02 Hybrid Ed25519+ML-DSA-65 caller
+        hyb-ed (crypto/generate-keypair)
+        hyb-dsa (pqc/mldsa65-keygen dsa-prov)
+        hyb-pk {:ed25519-pk (:public hyb-ed) :mldsa65-pk (:public-key hyb-dsa)}
+        hyb-pid (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65 hyb-pk))
+        hyb-signer {:signer-alg :hybrid-ed25519-mldsa65
+                    :signer-pk hyb-pk
+                    :signer-sk {:ed25519-sk (:private hyb-ed) :mldsa65-sk (:private-key hyb-dsa)}
+                    :principal-id hyb-pid}
+        ;; 0x04 2-of-3 Multisig ML-DSA-65 caller
+        ms-kps (mapv (fn [_] (pqc/mldsa65-keygen dsa-prov)) (range 3))
+        ms-desc-res (principal/build-mldsa65-multisig-descriptor 2 (mapv :public-key ms-kps))
+        ms-pid (:principal-id ms-desc-res)
+        ms-signer {:signer-alg :multisig-mldsa65
+                   :principal-id ms-pid
+                   :multisig-descriptor (:descriptor ms-desc-res)
+                   :member-signers (mapv (fn [kp]
+                                           {:signer-alg :mldsa65
+                                            :signer-pk (:public-key kp)
+                                            :signer-sk (:private-key kp)})
+                                         (take 2 ms-kps))}]
+    (testing "L1 Generative check: HTTP/JSON string-keyed PQC proofs (mldsa65, hybrid, multisig) verify identically to Fressian wire callers"
+      (let [res (tc/quick-check
+                 12
+                 (prop/for-all [kind (gen/elements [:mldsa65 :hybrid :multisig])
+                                snake? gen/boolean
+                                price (gen/choose 10 500)
+                                seq-n (gen/choose 1 20)
+                                mode (gen/elements [:burn :escrow])
+                                req-pqc? gen/boolean]
+                               (let [[active-pid active-signer] (case kind
+                                                                  :mldsa65 [caller-pid caller-signer]
+                                                                  :hybrid [hyb-pid hyb-signer]
+                                                                  :multisig [ms-pid ms-signer])
+                                     rec-p (when (= :escrow mode) prov-pid)
+                                     spec (gw/make-native-datalog-service-spec
+                                           {:price-ech price :settlement-mode mode
+                                            :recipient-principal rec-p :advertise? true})
+                                     [gw0 _] (gw/transition-gateway
+                                              (gw/init-gateway-state {:provider-principal prov-pid :signing-configured? true})
+                                              {:type :register-service :service spec})
+                                     q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
+                                                                      :op :datalog-query
+                                                                      :current-epoch 500})
+                                     payload {:where '[[:e :a :v]] :n seq-n}
+                                     ca (gw/sign-caller-auth active-signer
+                                                             {:channel-id "ch-json-pqc-1"
+                                                              :holder active-pid
+                                                              :recipient-principal rec-p
+                                                              :settlement-mode mode
+                                                              :max-price-ech price
+                                                              :seq seq-n
+                                                              :quote-hash (:quote-hash q)
+                                                              :req-id (str "req-json-pqc-" seq-n)
+                                                              :payload-sha256 (gw/canonical-payload-sha256 payload)})
+                                     json-payment (stringify-wire-value
+                                                   {:dac-id "ch-json-pqc-1"
+                                                    :voucher-nonce (str "vn-json-" seq-n)
+                                                    :max-price-ech price
+                                                    :quote-binding (:quote q)
+                                                    :caller-auth ca}
+                                                   snake?)
+                                     norm-pay (gw/normalize-wire-payment json-payment)
+                                     admit (gw/admit-native-datalog-gateway-request
+                                            gw0 {:sender active-pid
+                                                 :req-id (str "req-json-pqc-" seq-n)
+                                                 :payload payload
+                                                 :current-epoch 500
+                                                 :now-ms 1000
+                                                 :channel-id "ch-json-pqc-1"
+                                                 :channel-cap 5000
+                                                 :channel-expiry-epoch 2000
+                                                 :faucet-dac? false
+                                                 :require-pqc-identity? req-pqc?
+                                                 :payment json-payment})
+                                     comp (when (:ok? admit)
+                                            (gw/complete-native-datalog-gateway-request
+                                             (:gateway admit)
+                                             {:lease-id (:lease-id admit)
+                                              :generation (:generation admit)
+                                              :ok? true
+                                              :result {:results [[1 :a "v"]] :count 1}
+                                              :fuel-used 4
+                                              :now-ms 1010
+                                              :current-epoch 500
+                                              :claim-deadline-epoch 1900
+                                              :provider-sign-fn (fn [msg]
+                                                                  (:proof (principal/sign-principal-proof
+                                                                           (assoc prov-signer :context :tx)
+                                                                           msg)))}))
+                                     rcpt (:settlement-receipt comp)
+                                     ;; Also verify receipt when :provider-principal-proof is string-keyed (JSON round-trip)
+                                     rcpt-json-proof (when rcpt
+                                                       (update rcpt :provider-principal-proof #(stringify-wire-value % snake?)))
+                                     ver-json (when rcpt-json-proof
+                                                (gw/verify-settlement-receipt
+                                                 rcpt-json-proof {:provider-pubkey prov-pid
+                                                                  :require-pqc-identity? req-pqc?}))]
+                                 (and (keyword? (get-in norm-pay [:caller-auth :principal-proof :signer-alg]))
+                                      (keyword? (get-in norm-pay [:caller-auth :principal-proof :context]))
+                                      (true? (:ok? admit))
+                                      (true? (:ok? comp))
+                                      (true? (:ok? ver-json))))))]
+        (is (true? (:result res)) (pr-str res))))
+
+    (testing "L1: normalize-wire-payment normalizes top-level principal_proof and provider_principal_proof maps"
+      (let [norm (gw/normalize-wire-payment
+                  {"principal_proof" {"signer_alg" "mldsa65" "context" "pointer" "principal_id" caller-pid}
+                   "provider_principal_proof" {"signer_alg" "multisig-mldsa65"
+                                               "context" "tx"
+                                               "multisig_descriptor" {"threshold" 2 "member_pids" [caller-pid]}
+                                               "member_proofs" [{"signer_alg" "mldsa65" "context" "tx"}]}})]
+        (is (= :mldsa65 (get-in norm [:principal-proof :signer-alg])))
+        (is (= :pointer (get-in norm [:principal-proof :context])))
+        (is (= :multisig-mldsa65 (get-in norm [:provider-principal-proof :signer-alg])))
+        (is (= 2 (get-in norm [:provider-principal-proof :multisig-descriptor :threshold])))
+        (is (= :mldsa65 (get-in norm [:provider-principal-proof :member-proofs 0 :signer-alg])))))))
+
+(deftest prop-hh1b-rotated-caller-concurrency-cap-test
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        prov-kp (crypto/generate-keypair)
+        prov-pk (fressian/bytes->hex (:public prov-kp))
+        old-kp (crypto/generate-keypair)
+        old-pk (fressian/bytes->hex (:public old-kp))
+        caller-dsa (pqc/mldsa65-keygen dsa-prov)
+        caller-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key caller-dsa)))
+        caller-signer {:signer-alg :mldsa65 :signer-pk (:public-key caller-dsa) :signer-sk (:private-key caller-dsa) :principal-id caller-pid}
+        rot-rec (:record (principal/sign-rotation-record
+                          {:prev-principal-id old-pk
+                           :prev-signer {:signer-alg :ed25519 :signer-pk (:public old-kp) :signer-sk (:private old-kp)}
+                           :new-principal-id caller-pid
+                           :new-signer caller-signer
+                           :epoch 100}))
+        rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))]
+    (testing "L2 Generative check: rotated echp1... caller cannot bypass :burn per-caller concurrency cap via classical vs PQC alias"
+      (let [res (tc/quick-check
+                 10
+                 (prop/for-all [a1 (gen/elements [:old :new])
+                                a2 (gen/elements [:old :new])
+                                a3 (gen/elements [:old :new])]
+                               (let [spec (gw/make-native-datalog-service-spec
+                                           {:price-ech 100 :settlement-mode :burn :advertise? true})
+                                     [gw0 _] (gw/transition-gateway
+                                              (gw/init-gateway-state {:provider-principal prov-pk :signing-configured? true})
+                                              {:type :register-service :service spec})
+                                     q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
+                                                                      :op :datalog-query
+                                                                      :current-epoch 500})
+                                     mk-admit (fn [gw alias-k idx]
+                                                (let [sender (if (= :old alias-k) old-pk caller-pid)
+                                                      signer (if (= :old alias-k) (:private old-kp) caller-signer)
+                                                      ch-id (str "dac-rot-conc-" idx)
+                                                      req-id (str "req-rot-conc-" idx)
+                                                      payload {:where '[[:e :a :v]] :idx idx}
+                                                      ca (gw/sign-caller-auth
+                                                          signer
+                                                          {:channel-id ch-id
+                                                           :holder sender
+                                                           :recipient-principal nil
+                                                           :settlement-mode :burn
+                                                           :max-price-ech 100
+                                                           :seq 1
+                                                           :quote-hash (:quote-hash q)
+                                                           :req-id req-id
+                                                           :payload-sha256 (gw/canonical-payload-sha256 payload)})]
+                                                  (gw/admit-native-datalog-gateway-request
+                                                   gw {:sender sender
+                                                       :req-id req-id
+                                                       :payload payload
+                                                       :current-epoch 500
+                                                       :now-ms (+ 1000 idx)
+                                                       :channel-id ch-id
+                                                       :channel-cap 5000
+                                                       :channel-expiry-epoch 2000
+                                                       :faucet-dac? true
+                                                       :rotation-registry rot-reg
+                                                       :payment {:dac-id ch-id
+                                                                 :voucher-nonce (str "vn-conc-" idx)
+                                                                 :max-price-ech 100
+                                                                 :quote-binding (:quote q)
+                                                                 :caller-auth ca}})))
+                                     r1 (mk-admit gw0 a1 1)
+                                     r2 (mk-admit (:gateway r1) a2 2)
+                                     r3 (mk-admit (:gateway r2) a3 3)]
+                                 (and (true? (:ok? r1))
+                                      (true? (:ok? r2))
+                                      (false? (:ok? r3))
+                                      (= :rpc-caller-concurrency-limit (:error r3))))))]
+        (is (true? (:result res)) (pr-str res))))))
+
+#?(:clj
+   (deftest hh1b-run-infra-node-optin-and-doc-parity-test
+     (testing "Rule 6: scripts/run-infra-node.sh keeps Datalog gateway strictly default-OFF and supports BITECHO_ENABLE_DATALOG_GATEWAY=true"
+       (let [script (slurp "scripts/run-infra-node.sh")
+             bip-doc (slurp "docs/bips/BIP-057-unified-paid-rpc-services.md")
+             tmp-dir (.toFile (Files/createTempDirectory "hh1b-infra-script-" (make-array java.nio.file.attribute.FileAttribute 0)))]
+         (try
+           (is (str/includes? script "BITECHO_ENABLE_DATALOG_GATEWAY"))
+           (is (str/includes? script "--enable-datalog-service-gateway"))
+           (is (not (str/includes? script "--enable-plugin-rpc")))
+           (is (not (str/includes? script "--enable-peer-devops-admin")))
+           (is (str/includes? bip-doc "BITECHO_ENABLE_DATALOG_GATEWAY=true"))
+           (is (str/includes? bip-doc ":principal-proof"))
+           ;; Execute run-infra-node.sh with stubbed JAVA_BIN to verify exact argv under default vs opt-in
+           (let [fake-java (io/file tmp-dir "fake-java.sh")
+                 fake-jar (io/file tmp-dir "bitecho.jar")
+                 fake-env (io/file tmp-dir "active-runtime.env")
+                 _ (spit fake-java "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+                 _ (.setExecutable fake-java true)
+                 _ (spit fake-jar "stub-jar")
+                 _ (spit fake-env "RUNTIME=jvm\n")
+                 run-sh (fn [extra-env]
+                          (let [pb (ProcessBuilder. ["bash" "scripts/run-infra-node.sh"])
+                                env (.environment pb)]
+                            (.put env "BITECHO_MAINTENANCE_HOLD" (.getAbsolutePath (io/file tmp-dir "no-hold")))
+                            (.put env "BITECHO_RUNTIME_ENV" (.getAbsolutePath fake-env))
+                            (.put env "BITECHO_JVM_JAR" (.getAbsolutePath fake-jar))
+                            (.put env "BITECHO_JAVA_BIN" (.getAbsolutePath fake-java))
+                            (.put env "BITECHO_INFRA_CONFIG" "/etc/bitecho-infra/config.edn")
+                            (.remove env "BITECHO_ENABLE_DATALOG_GATEWAY")
+                            (.remove env "BITECHO_DATALOG_SETTLEMENT_MODE")
+                            (.remove env "BITECHO_DATALOG_PRICE_ECH")
+                            (doseq [[k v] extra-env] (.put env k v))
+                            (let [p (.start pb)
+                                  out (slurp (.getInputStream p))
+                                  code (.waitFor p)]
+                              {:exit code :args (str/split-lines out)})))
+                 res-default (run-sh {})
+                 res-false (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "false"})
+                 res-on (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "true"})
+                 res-custom (run-sh {"BITECHO_ENABLE_DATALOG_GATEWAY" "true"
+                                     "BITECHO_DATALOG_SETTLEMENT_MODE" "escrow"
+                                     "BITECHO_DATALOG_PRICE_ECH" "250"})]
+             (is (= 0 (:exit res-default)))
+             (is (not (some #{"--enable-datalog-service-gateway"} (:args res-default))))
+             (is (= 0 (:exit res-false)))
+             (is (not (some #{"--enable-datalog-service-gateway"} (:args res-false))))
+             (is (= 0 (:exit res-on)))
+             (is (some #{"--enable-datalog-service-gateway"} (:args res-on)))
+             (is (some #{"--datalog-service-settlement-mode"} (:args res-on)))
+             (is (some #{"burn"} (:args res-on)))
+             (is (some #{"--datalog-service-price-ech"} (:args res-on)))
+             (is (some #{"100"} (:args res-on)))
+             (is (= 0 (:exit res-custom)))
+             (is (some #{"escrow"} (:args res-custom)))
+             (is (some #{"250"} (:args res-custom))))
+           (finally
+             (doseq [f (reverse (file-seq tmp-dir))]
+               (.delete f))))))))
