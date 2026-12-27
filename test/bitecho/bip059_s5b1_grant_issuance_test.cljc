@@ -9,10 +9,13 @@
      with explicit `:vault-spend` hard-hold rejection (`:grant-vault-issuance-held`), legacy
      adapter chaining ban, and `clojure.test.check` authority-`<=` + MAX_SAFE_INTEGER checks."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.shell.server-shared :as server-shared]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             #?(:clj [clojure.java.io :as io])
@@ -462,3 +465,93 @@
          (is (not (re-find #"System/currentTimeMillis|js/Date\.now" src)))
          (is (not (re-find #"update-in .* :diagnostics" src)))
          (is (not (re-find #"sci\.core|edamame\.core|bitecho\.economy\.puzzle" src)))))))
+
+(deftest gate-hh2a-grant-vault-spend-hardening-and-flags-test
+  (let [prov (pqc/default-mldsa65-provider)
+        issuer (kp-from-seed 61)
+        holder (kp-from-seed 67)
+        dsa1 (mldsa-signer prov)
+        dsa2 (mldsa-signer prov)
+        base-vault-spec {:grant/kind :vault-spend
+                         :grant/issuer (:pid issuer)
+                         :grant/subject (:pid holder)
+                         :grant/network-uri net-uri
+                         :grant/genesis-cid gen-cid
+                         :grant/subnet subnet-id
+                         :grant/ops #{:vault-spend-dac-spend}
+                         :grant/budget {:kind :bps :vault-id "vault-hh2a-1" :max-per-epoch-bps 500
+                                        :vault-balance 100000 :spent-by-epoch {10 0}}
+                         :grant/not-before 1
+                         :grant/expires 100}]
+    (testing "Item 3b: normalize-proof-hex deep-normalizes byte arrays inside :multisig-descriptor and :member-proofs"
+      (let [raw-bytes (crypto/sha256 (:public issuer))
+            nested-proof {:signer-alg :multisig-mldsa65
+                          :multisig-descriptor {:version 1 :threshold 2 :members [(:pid dsa1) (:pid dsa2)] :raw-hash raw-bytes}
+                          :member-proofs [{:principal-id (:pid dsa1) :signer-alg :mldsa65 :signer-pk raw-bytes :sig raw-bytes}]}
+            norm (grant/normalize-proof-hex nested-proof)
+            printed (pr-str norm)]
+        (is (not (str/includes? printed "#object")) (str "EDN must not contain #object: " printed))
+        (is (= norm (edn-roundtrip norm)))
+        (is (string? (get-in norm [:multisig-descriptor :raw-hash])))
+        (is (string? (get-in norm [:member-proofs 0 :sig])))))
+
+    (testing "Item 4a: issue-grant holds :vault-spend by default and unlocks ONLY on {:enable-vault-dac-issuance? true}"
+      (doseq [bad-opts [nil {} {:enable-vault-dac-issuance? false} {:enable-vault-dac-issuance? "true"}]]
+        (let [r (grant/issue-grant (:private issuer) base-vault-spec prov bad-opts)]
+          (is (false? (:ok? r)))
+          (is (= :grant-vault-issuance-held (:error r)))))
+      (let [r-ok (grant/issue-grant (:private issuer) base-vault-spec prov {:enable-vault-dac-issuance? true})]
+        (is (true? (:ok? r-ok)) (pr-str r-ok))
+        (is (= :vault-spend (get-in r-ok [:grant :grant/kind])))))
+
+    (testing "Item 4b: validate-grant-schema requires non-blank string :vault-id on :vault-spend"
+      (let [res (tc/quick-check
+                 20
+                 (prop/for-all [bad-vid (gen/elements [nil "" "   " 123 :v1])]
+                               (let [spec (assoc-in base-vault-spec [:grant/budget :vault-id] bad-vid)
+                                     r (grant/issue-grant (:private issuer) spec prov {:enable-vault-dac-issuance? true})]
+                                 (and (false? (:ok? r)) (= :grant-missing-vault-id (:error r))))))]
+        (is (:pass? res) (pr-str res))))
+
+    (testing "Item 4c: authorized? prefers live :vault-balance and :spent-by-epoch from policy over static budget"
+      (let [g (:grant (grant/issue-grant (:private issuer) base-vault-spec prov {:enable-vault-dac-issuance? true}))
+            res (tc/quick-check
+                 25
+                 (prop/for-all [live-bal (gen/choose 0 20000)
+                                live-spent (gen/choose 0 2000)
+                                amt (gen/choose 1 2000)]
+                               (let [pol {:current-epoch 10 :network-uri net-uri :genesis-cid gen-cid
+                                          :trust-anchors #{(:pid issuer)}
+                                          :vault-balance live-bal
+                                          :spent-by-epoch {10 live-spent}}
+                                     auth (grant/authorized?
+                                           {:grant g
+                                            :request {:op :vault-spend-dac-spend :subnet subnet-id :actor (:pid holder) :amount amt}
+                                            :policy pol})
+                                     expected-cap (grant/safe-mul-quot-10000 (+ live-bal live-spent) 500)]
+                                 (if (> (+ live-spent amt) expected-cap)
+                                   (and (false? (:ok? auth)) (= :grant-vault-bps-exceeded (:error auth)))
+                                   (true? (:ok? auth))))))]
+        (is (:pass? res) (pr-str res))))
+
+    (testing "Item 5: Rule 6 flag-registry, CLI, security-flags echo & /statusz default-OFF observability"
+      (let [reg-map (into {} (map (juxt :flag identity) flags/flag-registry))
+            entry (get reg-map "--enable-vault-dac-issuance")
+            wire-off (flags/security-flags->wire (flags/build-security-flags-echo {}))
+            wire-on (flags/security-flags->wire (flags/build-security-flags-echo {:enable-vault-dac-issuance? true}))
+            sz-off (server-shared/build-full-node-statusz-payload {:cfg {} :rt {} :live-st {} :now-ms 1000})
+            sz-on (server-shared/build-full-node-statusz-payload {:cfg {:enable-vault-dac-issuance? true} :rt {} :live-st {} :now-ms 1000})]
+        (is (some? entry))
+        (is (= false (:default entry)))
+        (is (true? (:security-relevant? entry)))
+        (is (contains? (set cli/known-command-flags) "--enable-vault-dac-issuance"))
+        (is (false? (get wire-off "vault_dac_issuance_enabled")))
+        (is (true? (get wire-on "vault_dac_issuance_enabled")))
+        (is (false? (get-in sz-off [:security_flags "vault_dac_issuance_enabled"])))
+        (is (true? (get-in sz-on [:security_flags "vault_dac_issuance_enabled"])))
+        #?(:clj
+           (do
+             (is (str/includes? (slurp (io/file "skill/SKILL.md")) "--enable-vault-dac-issuance"))
+             (is (str/includes? (slurp (io/file "docs/bips/BIP-059.md")) "Gate HH-2a"))
+             (is (not (str/includes? (slurp (io/file "scripts/run-infra-node.sh")) "--enable-vault-dac-issuance")))
+             (is (not (str/includes? (slurp (io/file "scripts/run-validator-node.sh")) "--enable-vault-dac-issuance")))))))))

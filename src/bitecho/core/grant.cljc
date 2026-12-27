@@ -17,7 +17,8 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [clojure.set :as set]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [clojure.walk :as walk]))
 
 (def ^:private grant-kinds #{:admission :read :write :spend :vault-spend :app-grant :caretaker :peer-rpc})
 (def ^:private spend-kinds #{:spend :vault-spend})
@@ -274,79 +275,61 @@
            win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
            :else {:ok? true :grant grant})
          (= :vault-spend kind)
-         (cond
-           (not (and (= :bps bkind) (exact-pos-int? (:max-per-epoch-bps budget)) (<= (:max-per-epoch-bps budget) 10000)))
-           (fail-grant :grant-invalid-vault-bps nil {:budget budget})
-           win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
-           :else {:ok? true :grant grant})
+         (let [vid (or (:vault-id budget) (:grant/vault-id grant))]
+           (cond
+             (or (not (string? vid)) (str/blank? vid))
+             (fail-grant :grant-missing-vault-id nil {:budget budget})
+             (not (and (= :bps bkind) (exact-pos-int? (:max-per-epoch-bps budget)) (<= (:max-per-epoch-bps budget) 10000)))
+             (fail-grant :grant-invalid-vault-bps nil {:budget budget})
+             win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
+             :else {:ok? true :grant grant}))
          (or (not (or (= :none bkind) (and (= :cap-ech bkind) (exact-pos-int? (:cap budget)) (nonneg-int? (:spent budget 0)))))
              win-bad?)
          (fail-grant :grant-invalid-budget-or-window nil {:budget budget :not-before nb :expires exp :depth depth})
          :else {:ok? true :grant grant})))))
 
-(defn- bytes->lc-hex
-  [x]
-  (cond
-    (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
-    (string? x) (str/lower-case (str/trim x))
-    :else x))
-
 (defn- hex-str?
   [x]
   (and (string? x) (pos? (count x)) (boolean (re-matches #"[0-9a-f]+" x))))
 
-(defn- normalize-proof-hex
-  "Hex-normalizes raw byte arrays (`byte[]`/`Uint8Array`) inside P2 proof maps
-   so `:grant-v1` and `:grant-revocation-v1` records roundtrip safely through EDN."
+(def ^:private hex-proof-keys #{:signer-pk :sig :ed25519-pk :mldsa65-pk :ed25519-sig :mldsa65-sig})
+
+(defn normalize-proof-hex
+  "Hex-normalizes raw byte arrays (`byte[]`/`Uint8Array`) anywhere inside P2 proof maps
+   (including `:multisig-descriptor` and `:member-proofs`) for safe EDN roundtrips."
   [proof]
   (when (map? proof)
-    (let [norm-pk (cond
-                    (map? (:signer-pk proof))
-                    (cond-> (:signer-pk proof)
-                      (some? (:ed25519-pk (:signer-pk proof))) (update :ed25519-pk bytes->lc-hex)
-                      (some? (:mldsa65-pk (:signer-pk proof))) (update :mldsa65-pk bytes->lc-hex))
-                    (some? (:signer-pk proof)) (bytes->lc-hex (:signer-pk proof))
-                    :else nil)
-          norm-sig (cond
-                     (map? (:sig proof))
-                     (cond-> (:sig proof)
-                       (some? (:ed25519-sig (:sig proof))) (update :ed25519-sig bytes->lc-hex)
-                       (some? (:mldsa65-sig (:sig proof))) (update :mldsa65-sig bytes->lc-hex))
-                     (some? (:sig proof)) (bytes->lc-hex (:sig proof))
-                     :else nil)]
-      (cond-> proof
-        (some? norm-pk) (assoc :signer-pk norm-pk)
-        (some? norm-sig) (assoc :sig norm-sig)
-        (sequential? (:member-proofs proof))
-        (update :member-proofs #(mapv normalize-proof-hex %))))))
+    (walk/postwalk
+     (fn [x]
+       (cond
+         (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
+         (and (map-entry? x) (hex-proof-keys (key x)) (string? (val x)))
+         [(key x) (str/lower-case (str/trim (val x)))]
+         :else x))
+     proof)))
 
 (defn- valid-hex-proof?
   "Verifies normalized P2 proof fields are closed key sets with lowercase hex strings
    (no raw bytes, nil, unknown keys, or non-EDN values)."
   [proof]
   (and (map? proof)
-       (keyword? (:signer-alg proof))
-       (case (:signer-alg proof)
-         (:ed25519 :mldsa65)
-         (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} (keys proof))
-              (hex-str? (:signer-pk proof))
-              (hex-str? (:sig proof)))
-         :hybrid-ed25519-mldsa65
-         (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} (keys proof))
-              (map? (:signer-pk proof))
-              (every? #{:ed25519-pk :mldsa65-pk} (keys (:signer-pk proof)))
-              (hex-str? (:ed25519-pk (:signer-pk proof)))
-              (hex-str? (:mldsa65-pk (:signer-pk proof)))
-              (map? (:sig proof))
-              (every? #{:sig-alg :ed25519-sig :mldsa65-sig} (keys (:sig proof)))
-              (hex-str? (:ed25519-sig (:sig proof)))
-              (hex-str? (:mldsa65-sig (:sig proof))))
-         :multisig-mldsa65
-         (and (every? #{:principal-id :signer-alg :multisig-descriptor :member-proofs :context} (keys proof))
-              (sequential? (:member-proofs proof))
-              (seq (:member-proofs proof))
-              (every? valid-hex-proof? (:member-proofs proof)))
-         false)))
+       (let [{:keys [signer-alg signer-pk sig member-proofs]} proof
+             ks (keys proof)]
+         (case signer-alg
+           (:ed25519 :mldsa65)
+           (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} ks)
+                (hex-str? signer-pk) (hex-str? sig))
+           :hybrid-ed25519-mldsa65
+           (and (every? #{:principal-id :signer-alg :signer-pk :sig :context} ks)
+                (map? signer-pk) (every? #{:ed25519-pk :mldsa65-pk} (keys signer-pk))
+                (hex-str? (:ed25519-pk signer-pk)) (hex-str? (:mldsa65-pk signer-pk))
+                (map? sig) (every? #{:sig-alg :ed25519-sig :mldsa65-sig} (keys sig))
+                (hex-str? (:ed25519-sig sig)) (hex-str? (:mldsa65-sig sig)))
+           :multisig-mldsa65
+           (and (every? #{:principal-id :signer-alg :multisig-descriptor :member-proofs :context} ks)
+                (sequential? member-proofs) (seq member-proofs)
+                (every? valid-hex-proof? member-proofs))
+           false))))
 
 (defn sign-grant
   "Computes canonical `:grant/id` and signs `:bitecho/grant-v1` via P2 `:context :grant`."
@@ -650,7 +633,8 @@
              :grant/network-uri (or (:network-uri state) (get-in state [:config :network-uri]) "devnet.bitecho.org")
              :grant/genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
              :grant/subnet (or (:entity-uri vault) "global") :grant/path-glob nil :grant/ops #{:vault-spend-dac-spend}
-             :grant/budget {:kind :bps :max-per-epoch-bps bps :vault-balance bal :spent-by-epoch sp-map}
+             :grant/budget {:kind :bps :vault-id (or (:vault-id dac) (:vault-id vault))
+                            :max-per-epoch-bps bps :vault-balance bal :spent-by-epoch sp-map}
              :grant/not-before iss :grant/expires exp
              :grant/nonce-policy {:mode :sequential-hwm} :legacy-kind :vault-dac
              :legacy-revoked? (true? (:revoked? dac)) :legacy-expiry-inclusive? false :legacy-raw {:vault vault :dac dac}})))))))
@@ -804,8 +788,9 @@
               (fail-grant :grant-budget-exceeded nil {:cap (:cap b) :spent (exact->num new-spent)})
               {:ok? true :grant grant :remaining-budget (exact->num (exact- (:cap b) new-spent)) :effects []}))
           (= :bps (:kind b))
-          (let [raw-already (get-in b [:spent-by-epoch cur-ep] 0)
-                v-bal (or (:vault-balance b) 0)]
+          (let [sp-map (if (contains? pol :spent-by-epoch) (:spent-by-epoch pol) (:spent-by-epoch b))
+                raw-already (if (map? sp-map) (get sp-map cur-ep 0) :invalid)
+                v-bal (if (contains? pol :vault-balance) (:vault-balance pol) (or (:vault-balance b) 0))]
             (if-not (and (nonneg-int? raw-already) (nonneg-int? v-bal))
               (fail-grant :grant-invalid-vault-bps)
               (let [tot-bal (exact+ v-bal raw-already)
@@ -1144,15 +1129,20 @@
 
 (defn issue-grant
   "Pure Wave A root `:grant-v1` issuer wrapping `validate-grant-schema` + P2 `:context :grant`.
-   Rejects `:vault-spend` (`:grant-vault-issuance-held`), legacy adapters, parent-cid roots,
-   and nil/missing `:grant/budget`. Signs with hex-normalized proof for EDN safety."
-  ([signer-or-priv spec] (issue-grant signer-or-priv spec (pqc/default-mldsa65-provider)))
+   Rejects `:vault-spend` (`:grant-vault-issuance-held`) unless `(true? (:enable-vault-dac-issuance? opts))`,
+   legacy adapters, parent-cid roots, and nil/missing `:grant/budget`. Signs with hex-normalized proof for EDN safety."
+  ([signer-or-priv spec] (issue-grant signer-or-priv spec (pqc/default-mldsa65-provider) nil))
   ([signer-or-priv spec dsa-provider]
+   (if (and (map? dsa-provider) (not (contains? dsa-provider :sign-fn)) (contains? dsa-provider :enable-vault-dac-issuance?))
+     (issue-grant signer-or-priv spec (pqc/default-mldsa65-provider) dsa-provider)
+     (issue-grant signer-or-priv spec dsa-provider nil)))
+  ([signer-or-priv spec dsa-provider opts]
    (cond
      (not (map? spec))
      (fail-grant :grant-malformed)
 
-     (= :vault-spend (:grant/kind spec))
+     (and (= :vault-spend (:grant/kind spec))
+          (not (true? (:enable-vault-dac-issuance? opts))))
      (fail-grant :grant-vault-issuance-held nil {:kind :vault-spend})
 
      (contains? spec :legacy-adapter?)

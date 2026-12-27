@@ -2551,7 +2551,8 @@
                  :pre-auth-cookie-force? (boolean (get-in rt-metrics [:defense-state :policy :pre-auth-cookie-force?]))
                  :cell-shadow-mode cs-mode
                  :enable-datalog-service-gateway? (boolean (opt :enable-datalog-service-gateway?))
-                 :datalog-service-settlement-mode (or (opt :datalog-service-settlement-mode) :burn)}))
+                 :datalog-service-settlement-mode (or (opt :datalog-service-settlement-mode) :burn)
+                 :enable-vault-dac-issuance? (boolean (opt :enable-vault-dac-issuance?))}))
               :cell_shadow (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode)
               :envelope_v2 env2-sz
               :config_pointer (when live-st (deploy/statusz-config-pointer-summary live-st))

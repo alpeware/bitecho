@@ -76,7 +76,8 @@
          ["--enable-datalog-service-gateway" :enable-datalog-service-gateway? :boolean false full-only true wired-enforcing]
          ["--datalog-service-price-ech" :datalog-service-price-ech :long 100 full-only true wired-enforcing]
          ["--datalog-service-settlement-mode" :datalog-service-settlement-mode :string "burn" full-only true wired-enforcing]
-         ["--datalog-service-advertise" :datalog-service-advertise? :boolean false full-only true wired-enforcing]]))
+         ["--datalog-service-advertise" :datalog-service-advertise? :boolean false full-only true wired-enforcing]
+         ["--enable-vault-dac-issuance" :enable-vault-dac-issuance? :boolean false cli-full true wired-enforcing]]))
 
 (def unwired-envelope-v2-pin-flags
   "Wave 46 (Rule 6): All Envelope v2 pin flags are wired (empty unwired set)."
@@ -250,6 +251,8 @@
 (def ^:private held-cell-shadow-modes #{})
 (def ^:private allowed-cell-shadow-modes #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
 
+(defn- non-blank-str [s] (when (and (string? s) (not (str/blank? s))) s))
+
 (defn build-security-flags-echo
   "Constructs the canonical EDN `:security-flags` echo map required at startup and in
    `ctl/status` / `/statusz` (BIP-022 §4.1 A.1 + Step 3 Ceremony Window 1)."
@@ -260,7 +263,8 @@
            envelope-v2-read? envelope-v2-emit? envelope-v2-pin-enforce?
            pre-auth-cookie-enforce? pre-auth-cookie-force? cell-shadow-mode
            enable-datalog-service-gateway? datalog-service-gateway-enabled
-           datalog-service-settlement-mode]}]
+           datalog-service-settlement-mode
+           enable-vault-dac-issuance? vault-dac-issuance-enabled]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
@@ -273,11 +277,11 @@
      :trusted-dac-anchors (if (seq dac-set) (vec (sort dac-set)) :none)
      :trusted-dac-anchors-provenance prov
      :trusted-deploy-authorities (if (seq dep-set) (vec (sort dep-set)) :none)
-     :pin-version (when (and (string? pin-version) (not (str/blank? pin-version))) pin-version)
-     :auto-update-pointer (when (and (string? auto-update-pointer) (not (str/blank? auto-update-pointer))) auto-update-pointer)
+     :pin-version (non-blank-str pin-version)
+     :auto-update-pointer (non-blank-str auto-update-pointer)
      :keystore-security-tier (or keystore-security-tier :ephemeral-memory)
-     :principal-id (when (and (string? principal-id) (not (str/blank? principal-id))) principal-id)
-     :sig-alg (when (and (string? sig-alg) (not (str/blank? sig-alg))) sig-alg)
+     :principal-id (non-blank-str principal-id)
+     :sig-alg (non-blank-str sig-alg)
      :require-pqc-identity? (boolean require-pqc-identity?)
      :require-pqc? (boolean require-pqc?)
      :require-pqc-validator-qc? (boolean require-pqc-validator-qc?)
@@ -297,7 +301,8 @@
                          :disabled)
      :datalog-service-gateway-enabled (boolean (or enable-datalog-service-gateway? datalog-service-gateway-enabled))
      :datalog-service-settlement-mode (let [m (or datalog-service-settlement-mode :burn)]
-                                        (if (keyword? m) m (keyword (str/lower-case (str/trim (str m))))))}))
+                                        (if (keyword? m) m (keyword (str/lower-case (str/trim (str m))))))
+     :vault-dac-issuance-enabled (boolean (or enable-vault-dac-issuance? vault-dac-issuance-enabled))}))
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
@@ -335,7 +340,8 @@
                                 (:cell-shadow-mode echo)
                                 :disabled))
      "datalog_service_gateway_enabled" (b :datalog-service-gateway-enabled)
-     "datalog_service_settlement_mode" (name (or (:datalog-service-settlement-mode echo) :burn))}))
+     "datalog_service_settlement_mode" (name (or (:datalog-service-settlement-mode echo) :burn))
+     "vault_dac_issuance_enabled" (b :vault-dac-issuance-enabled)}))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),

@@ -881,7 +881,7 @@
                              :grant/subnet "bitecho.org/dev"
                              :grant/ops #{:vault-spend-dac-spend}
                              :grant/path-glob nil
-                             :grant/budget {:kind :bps :max-per-epoch-bps 500 :vault-balance max-i :spent-by-epoch {10 1000}}
+                             :grant/budget {:kind :bps :vault-id "vault-s2-max" :max-per-epoch-bps 500 :vault-balance max-i :spent-by-epoch {10 1000}}
                              :grant/not-before 1
                              :grant/expires 100})
                     :request {:op :vault-spend-dac-spend :subnet "bitecho.org/dev" :actor (:pid holder) :amount 10}

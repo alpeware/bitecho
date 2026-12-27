@@ -123,7 +123,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **VCS Checkout & Export (`BIP-052`)** | `--tree-cid`, `--out-dir`, `--max-checkout-bytes`, `--in-dir`, `--base-tree-cid`, `--patch`, `--patch-file`, `--expected-result-tree-cid` |
 | **Addressing, Sessions & Messaging** | `--to`, `--from`, `--callee`, `--peer`, `--receiver`, `--recipient`, `--session-id`, `--session`, `--text`, `--message`, `--payload-hex`, `--peek` |
 | **Cursors, Waiting & Ordering** | `--timeout-ms`, `--min-seq`, `--min-broadcast-seq`, `--cursor`, `--after-ts`, `--block`, `--until-event`, `--seq`, `--non-destructive` |
-| **Economy & Escrows** | `--amount`, `--burn`, `--min-balance`, `--price`, `--price-max`, `--faucet-url`, `--invite-code` |
+| **Economy & Escrows** | `--amount`, `--burn`, `--min-balance`, `--price`, `--price-max`, `--faucet-url`, `--invite-code`, `--enable-vault-dac-issuance` *(default-OFF)* |
 | **Artifacts, Directory & Governance** | `--path`, `--cid`, `--file`, `--out`, `--local-only`, `--hex`, `--authority`, `--prefix`, `--nickname`, `--name`, `--domain`, `--bip-cid`, `--invariant-diff-edn`, `--jurisdiction-map`, `--human-anchor-sunset` |
 | **BIP-016 Rolodex & Memento (`rolodex-*`, `memento-*`)** | `--node-role`, `--retention-max-entries`, `--retention-max-bytes`, `--rotate-every`, `--grace-epochs`, `--lkg-cid`, `--walk-depth-cap`, `--owner-pubkey`, `--cache-incentive` |
 | **BIP-017a Chunked Large-Artifact Storage (`artifact-put-chunked`, `artifact-get-chunked`, `artifact-manifest-verify`)** | `--chunk-size`, `--concurrency`, `--resume-dir`, `--grace-epochs`, `--max-bytes`, `--seq` |

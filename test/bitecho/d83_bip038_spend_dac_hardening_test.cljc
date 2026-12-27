@@ -15,10 +15,13 @@
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            #?(:clj [bitecho.economy.cell-shadow :as cell-shadow])
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
-            #?(:clj [bitecho.hub.economy :as hub-econ])
+            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
@@ -567,3 +570,201 @@
           res (sm/handle-event legacy-sm c-env)]
       (is (= 10000 (get-in (:state res) [:vaults "v-legacy-snap" :balance])) (pr-str (:commands res)))
       (is (= 40000 (get-in (:state res) [:ledger (:pubkey-hex owner) :balance]))))))
+
+(deftest gate-hh2a-vault-dac-pre-unlock-hardening-test
+  (let [prov (pqc/default-mldsa65-provider)
+        owner (gen-kp)
+        holder (gen-kp)
+        recip (gen-kp)
+        net "devnet.bitecho.org"
+        ph (apply str (repeat 64 "c"))
+        make-pqc (fn [label]
+                   (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes label)))
+                         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
+                     {:pid pid :pk (:public-key kp) :sk (:private-key kp)
+                      :signer {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)}}))
+        pqc-owner (make-pqc "hh2a-owner")
+        pqc-holder (make-pqc "hh2a-holder")
+        pqc-m2 (make-pqc "hh2a-m2")
+        ms-desc {:version 1 :threshold 2 :members (vec (sort [(:pid pqc-owner) (:pid pqc-m2)]))}
+        ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
+        base-st (vault/init-vaults-state
+                 {:network-uri net
+                  :total-minted 100000
+                  :ledger {(:pubkey-hex owner) {:balance 100000 :seq 0 :deps []}}})
+        c-tup (vault/vault-create-signing-tuple
+               {:network-uri net :network-genesis-cid "" :vault-id "v-hh2a" :entity-uri "ent/1"
+                :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
+        c-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup))
+        st1 (:state (vault/create-vault base-st {:vault-id "v-hh2a" :entity-uri "ent/1" :custody-bucket nil
+                                                 :puzzle-hash ph :balance 50000 :created-epoch 1
+                                                 :payer (:pubkey-hex owner) :signature c-sig}))]
+
+    (testing "Item 2a: issue-vault-spend-dac validates non-blank dac-id and expires-epoch > issued-epoch"
+      (let [res (tc/quick-check
+                 20
+                 (prop/for-all [bad-id (gen/elements [nil "" "   "])
+                                iss-ep (gen/choose 5 50)
+                                delta (gen/choose 0 10)]
+                               (let [exp-ep (- iss-ep delta)
+                                     i-tup (vault/dac-issue-signing-tuple
+                                            {:network-uri net :network-genesis-cid "" :dac-id "dac-bad-exp" :vault-id "v-hh2a"
+                                             :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500
+                                             :issued-epoch iss-ep :expires-epoch exp-ep})
+                                     i-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup))
+                                     r-id (vault/issue-vault-spend-dac
+                                           st1 {:dac-id bad-id :vault-id "v-hh2a" :holder-pubkey (:pubkey-hex holder)
+                                                :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50
+                                                :signer-pubkey (:pubkey-hex owner) :signature i-sig})
+                                     r-exp (vault/issue-vault-spend-dac
+                                            st1 {:dac-id "dac-bad-exp" :vault-id "v-hh2a" :holder-pubkey (:pubkey-hex holder)
+                                                 :max-per-epoch-bps 500 :issued-epoch iss-ep :expires-epoch exp-ep
+                                                 :signer-pubkey (:pubkey-hex owner) :signature i-sig})]
+                                 (and (false? (:ok? r-id)) (= :invalid-dac-id (:error r-id)) (seq (:effects r-id))
+                                      (false? (:ok? r-exp)) (= :invalid-dac-expiry (:error r-exp)) (seq (:effects r-exp))))))]
+        (is (:pass? res) (pr-str res))))
+
+    (testing "Item 2b: same-epoch nonce replay guard in dac-spend-signing-tuple & spend-via-vault-dac"
+      (let [i-tup (vault/dac-issue-signing-tuple
+                   {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
+                    :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100})
+            i-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup))
+            st2 (:state (vault/issue-vault-spend-dac
+                         st1 {:dac-id "dac-nonce" :vault-id "v-hh2a" :holder-pubkey (:pubkey-hex holder)
+                              :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100
+                              :signer-pubkey (:pubkey-hex owner) :signature i-sig}))
+            res (tc/quick-check
+                 15
+                 (prop/for-all [n1 (gen/fmap #(str "n-" %) (gen/choose 1 1000))
+                                n2 (gen/fmap #(str "m-" %) (gen/choose 1 1000))]
+                               (let [t1 (vault/dac-spend-signing-tuple
+                                         {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
+                                          :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce n1})
+                                     s1 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t1))
+                                     r1 (vault/spend-via-vault-dac
+                                         st2 {:dac-id "dac-nonce" :receiver (:pubkey-hex recip) :amount 100
+                                              :epoch 10 :nonce n1 :signature s1})
+                                     r-rep (vault/spend-via-vault-dac
+                                            (:state r1) {:dac-id "dac-nonce" :receiver (:pubkey-hex recip) :amount 100
+                                                         :epoch 10 :nonce n1 :signature s1})
+                                     t2 (vault/dac-spend-signing-tuple
+                                         {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
+                                          :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce n2})
+                                     s2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t2))
+                                     r2 (vault/spend-via-vault-dac
+                                         (:state r1) {:dac-id "dac-nonce" :receiver (:pubkey-hex recip) :amount 100
+                                                      :epoch 10 :nonce n2 :signature s2})]
+                                 (and (true? (:ok? r1))
+                                      (contains? (get-in (:state r1) [:vault-spend-dacs "dac-nonce" :used-nonces]) n1)
+                                      (false? (:ok? r-rep))
+                                      (= :vault-dac-nonce-replay (:error r-rep))
+                                      (seq (:effects r-rep))
+                                      (true? (:ok? r2))))))]
+        (is (:pass? res) (pr-str res))))
+
+    (testing "Item 3a: :rotation-registry allows rotated v0->v1 0x03/0x04 owner & holder proofs under :require-pqc-identity?"
+      (let [rot-reg {:prev->new {(:pubkey-hex owner) {:v1-id (:pid pqc-owner) :epoch 2}
+                                 (:pubkey-hex holder) {:v1-id (:pid pqc-holder) :epoch 2}}
+                     :new->prev {(:pid pqc-owner) {:prev-id (:pubkey-hex owner) :epoch 2}
+                                 (:pid pqc-holder) {:prev-id (:pubkey-hex holder) :epoch 2}}}
+            st-rot (assoc st1 :rotation-registry rot-reg :require-pqc-identity? true)
+            i-tup (vault/dac-issue-signing-tuple
+                   {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"
+                    :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 100})
+            i-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-owner) :context :tx)
+                                                            (crypto/canonical-signing-bytes i-tup) prov))
+            r-iss (vault/issue-vault-spend-dac
+                   st-rot {:dac-id "dac-rot" :vault-id "v-hh2a" :holder-pubkey (:pubkey-hex holder)
+                           :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 100 :principal-proof i-proof})
+            _ (is (true? (:ok? r-iss)) (pr-str (dissoc r-iss :state)))
+            s-tup (vault/dac-spend-signing-tuple
+                   {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"
+                    :receiver (:pubkey-hex recip) :amount 100 :epoch 5 :nonce "rot-n1"})
+            s-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-holder) :context :tx)
+                                                            (crypto/canonical-signing-bytes s-tup) prov))
+            r-sp (vault/spend-via-vault-dac
+                  (:state r-iss) {:dac-id "dac-rot" :receiver (:pubkey-hex recip) :amount 100
+                                  :epoch 5 :nonce "rot-n1" :principal-proof s-proof})
+            _ (is (true? (:ok? r-sp)) (pr-str (dissoc r-sp :state)))
+            v-tup (vault/dac-revoke-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"})
+            v-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-owner) :context :tx)
+                                                            (crypto/canonical-signing-bytes v-tup) prov))
+            r-rev (vault/revoke-vault-spend-dac (:state r-sp) {:dac-id "dac-rot" :principal-proof v-proof})]
+        (is (true? (:ok? r-rev)) (pr-str (dissoc r-rev :state)))))
+
+    (testing "Item 3c: hub/economy hex-normalizes :principal-proof for :mldsa65, :hybrid, and :multisig-mldsa65 on draw/issue/revoke"
+      (let [h-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {:subnet-id net})
+                     (assoc :principal-id (:pid pqc-holder)))
+            draw-mldsa (hub-econ/build-faucet-vault-draw
+                        h-st {:dac-id "dac-p1" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
+                              :nonce "draw-1" :holder-priv (:privkey-bytes holder) :privkey-bytes (:privkey-bytes holder)
+                              :opts {:pqc-signer (:signer pqc-holder) :dsa-provider prov}})
+            hyb-signer {:signer-alg :hybrid-ed25519-mldsa65
+                        :signer-pk {:ed25519-pk (:pubkey-hex holder) :mldsa65-pk (:pk pqc-holder)}
+                        :signer-sk {:ed25519-sk (:privkey-bytes holder) :mldsa65-sk (:sk pqc-holder)}}
+            draw-hyb (hub-econ/build-faucet-vault-draw
+                      h-st {:dac-id "dac-p2" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
+                            :nonce "draw-2" :holder-priv (:privkey-bytes holder) :privkey-bytes (:privkey-bytes holder)
+                            :opts {:pqc-signer hyb-signer :dsa-provider prov}})
+            ms-signer {:signer-alg :multisig-mldsa65 :principal-id ms-pid
+                       :multisig-descriptor ms-desc :member-signers [(:signer pqc-owner) (:signer pqc-m2)]}
+            draw-ms (hub-econ/build-faucet-vault-draw
+                     h-st {:dac-id "dac-p3" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
+                           :nonce "draw-3" :holder-priv (:privkey-bytes holder) :privkey-bytes (:privkey-bytes holder)
+                           :opts {:pqc-signer ms-signer :dsa-provider prov}})
+            iss-res (hub-econ/exec-spend-dac-issue
+                     h-st {"cmd" "spend-dac-issue" "dac_id" "dac-p4" "vault_id" "v-hh2a"
+                           "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 20}
+                     (:privkey-bytes owner) {:pqc-signer (:signer pqc-owner) :dsa-provider prov})
+            rev-res (hub-econ/exec-spend-dac-revoke
+                     h-st {"cmd" "spend-dac-revoke" "dac_id" "dac-p4" "vault_id" "v-hh2a"}
+                     (:privkey-bytes owner) {:pqc-signer (:signer pqc-owner) :dsa-provider prov})]
+        (doseq [p [(get-in draw-mldsa [:payload :principal-proof])
+                   (get-in draw-hyb [:payload :principal-proof])
+                   (get-in draw-ms [:payload :principal-proof])
+                   (get-in (first (:net-envelopes iss-res)) [:event :principal-proof])
+                   (get-in (first (:net-envelopes rev-res)) [:event :principal-proof])]]
+          (is (map? p))
+          (is (not (str/includes? (pr-str p) "#object")) (str "Hex-normalized proof must not have #object: " (pr-str p))))))
+
+    #?(:clj
+       (testing "Item 1: Schema v3 :active-cutover fails closed with :diagnose and preserves INV-C1 when cell ops fail"
+         (let [st-cut (assoc base-st :cell-shadow-mode :active-cutover :cells {} :cell-by-origin {})
+               ;; 1a: direct-lock-cell failure in create-vault must NOT debit payer or violate INV-C1
+               r-lock-fail (with-redefs [cell-shadow/direct-lock-cell (fn [_ _] {:ok? false :error :injected-lock-fail})]
+                             (vault/create-vault st-cut {:vault-id "v-cut-1" :entity-uri "ent/1" :custody-bucket nil
+                                                         :puzzle-hash ph :balance 50000 :created-epoch 1
+                                                         :payer (:pubkey-hex owner) :signature c-sig}))
+               ;; Create vault normally in :active-cutover
+               c-tup2 (vault/vault-create-signing-tuple
+                       {:network-uri net :network-genesis-cid "" :vault-id "v-cut-ok" :entity-uri "ent/1"
+                        :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
+               c-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup2))
+               st-cut1 (:state (vault/create-vault st-cut {:vault-id "v-cut-ok" :entity-uri "ent/1" :custody-bucket nil
+                                                           :puzzle-hash ph :balance 50000 :created-epoch 1
+                                                           :payer (:pubkey-hex owner) :signature c-sig2}))
+               i-tup2 (vault/dac-issue-signing-tuple
+                       {:network-uri net :network-genesis-cid "" :dac-id "dac-cut" :vault-id "v-cut-ok"
+                        :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100})
+               i-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup2))
+               st-cut2 (:state (vault/issue-vault-spend-dac
+                                st-cut1 {:dac-id "dac-cut" :vault-id "v-cut-ok" :holder-pubkey (:pubkey-hex holder)
+                                         :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100
+                                         :signer-pubkey (:pubkey-hex owner) :signature i-sig2}))
+               s-tup2 (vault/dac-spend-signing-tuple
+                       {:network-uri net :network-genesis-cid "" :dac-id "dac-cut" :vault-id "v-cut-ok"
+                        :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce "cut-n1"})
+               s-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) s-tup2))
+               ;; 1b: direct-relock-cell failure in spend-via-vault-dac must fail closed & preserve INV-C1
+               r-relock-fail (with-redefs [cell-shadow/direct-relock-cell (fn [_ _] {:ok? false :error :injected-relock-fail})]
+                               (vault/spend-via-vault-dac
+                                st-cut2 {:dac-id "dac-cut" :receiver (:pubkey-hex recip) :amount 100
+                                         :epoch 10 :nonce "cut-n1" :signature s-sig2}))]
+           (is (false? (:ok? r-lock-fail)))
+           (is (seq (:effects r-lock-fail)))
+           (is (= 100000 (get-in (:state r-lock-fail) [:ledger (:pubkey-hex owner) :balance])))
+           (is (true? (:ok? (vault/verify-8-bucket-conservation (:state r-lock-fail)))))
+           (is (false? (:ok? r-relock-fail)))
+           (is (seq (:effects r-relock-fail)))
+           (is (nil? (get-in (:state r-relock-fail) [:ledger (:pubkey-hex recip) :balance])))
+           (is (true? (:ok? (vault/verify-8-bucket-conservation (:state r-relock-fail))))))))))
