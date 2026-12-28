@@ -765,6 +765,7 @@
       (and (string? (:genesis-cid pol)) (not (str/blank? (:genesis-cid pol))) (not= (:genesis-cid pol) (:grant/genesis-cid grant)))
       (fail-grant :grant-genesis-mismatch)
       (and (contains? spend-kinds (:grant/kind grant))
+           (not (and legacy? (true? (:allow-issuer-equals-subject? pol))))
            (not (principal/identity-aliases-disjoint?
                  (principal/identity-alias-set (:grant/issuer grant) (:rotation-registry pol))
                  (principal/identity-alias-set (or sub-id (:grant/subject grant)) (:rotation-registry pol)))))

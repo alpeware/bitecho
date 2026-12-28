@@ -586,6 +586,35 @@
 
 (defn- err-msg-str [e] #?(:clj (.getMessage ^Throwable e) :cljs (str e)))
 
+(defn- schema-v3?
+  [s]
+  (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
+
+(defn consensus-requires-cutover?
+  "Returns true iff consensus/snapshot state carries Schema v3+ or non-empty Cell tables."
+  [state]
+  (boolean (and (map? state)
+                (or (schema-v3? state) (seq (:cells state)) (seq (:rev-by-origin state)) (seq (:cell-nullifiers state))))))
+
+(defn resolve-cell-mode
+  "Single-authority Cell lifecycle mode resolver across `state`."
+  [state]
+  (let [m (when (map? state) (or (cfg-val state nil :cell-shadow-mode nil) (get-in state [:cell-shadow :mode])))]
+    (cond
+      (contains? valid-modes m) m
+      (not (map? state)) :disabled
+      (or (schema-v3? state)
+          (and (consensus-requires-cutover? state)
+               (not (some #(seq (get-in state %))
+                          [[:escrows] [:bounty-escrows] [:vaults] [:rollup-ledger :escrows] [:durable :bridge/htlc :htlcs]]))))
+      :active-cutover
+      :else :disabled)))
+
+(defn active-cutover?
+  "Returns true iff `state` is operating in `:active-cutover` mode."
+  [state]
+  (= :active-cutover (resolve-cell-mode state)))
+
 (defn rehydrate-shadow-from-consensus-cells
   "Gate G-C2a / G-C2b-2: Purely reconstructs `:cell-shadow` working indexes (`:by-origin`,
    `:totals-by-origin`, `:totals-by-custody`, `:burn-totals`, `:cells`, `:nullifiers`,
@@ -594,7 +623,11 @@
   ([state] (rehydrate-shadow-from-consensus-cells state nil))
   ([state opts]
    (try
-     (let [mode (or (:mode opts) (cfg-val state nil :cell-shadow-mode :active-cutover))
+     (let [mode (or (:mode opts)
+                    (let [m (resolve-cell-mode state)]
+                      (if (and (= :disabled m) (consensus-requires-cutover? state))
+                        :active-cutover
+                        m)))
            sh0 (assoc (init-shadow-state (net-opts state opts mode))
                       :nullifiers (into {} (map (fn [[k v]] [(str k) (long (or v 0))])) (or (:cell-nullifiers state) {}))
                       :rev-by-origin (into {} (map (fn [[k v]] [k (long (or v 0))])) (or (:rev-by-origin state) {}))
@@ -656,35 +689,6 @@
 
 (defn- cells-of [s] (or (:cells s) (get-in s [:cell-shadow :cells]) {}))
 (defn- live-kind? [c ok] (and (map? c) (= :live (:status c)) (= ok (:origin-kind c))))
-
-(defn- schema-v3?
-  [s]
-  (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
-
-(defn consensus-requires-cutover?
-  "Returns true iff consensus/snapshot state carries Schema v3+ or non-empty Cell tables."
-  [state]
-  (boolean (and (map? state)
-                (or (schema-v3? state) (seq (:cells state)) (seq (:rev-by-origin state)) (seq (:cell-nullifiers state))))))
-
-(defn resolve-cell-mode
-  "Single-authority Cell lifecycle mode resolver across `state`."
-  [state]
-  (let [m (when (map? state) (or (cfg-val state nil :cell-shadow-mode nil) (get-in state [:cell-shadow :mode])))]
-    (cond
-      (contains? valid-modes m) m
-      (not (map? state)) :disabled
-      (or (schema-v3? state)
-          (and (consensus-requires-cutover? state)
-               (not (some #(seq (get-in state %))
-                          [[:escrows] [:bounty-escrows] [:vaults] [:rollup-ledger :escrows] [:durable :bridge/htlc :htlcs]]))))
-      :active-cutover
-      :else :disabled)))
-
-(defn active-cutover?
-  "Returns true iff `state` is operating in `:active-cutover` mode."
-  [state]
-  (= :active-cutover (resolve-cell-mode state)))
 
 (defn cell-by-origin
   "Returns the `:live` Cell for `[origin-kind origin-id]` from `state-or-sh`, or nil."

@@ -493,29 +493,45 @@
          (seq pins) (assoc :trusted-mldsa65-pubkeys pins)
          req-pqc? (assoc :require-pqc-identity? true))))))
 
+(defn- apply-replicated-record
+  [existing-ptr prev-chain-cids ptr opts]
+  (let [ex (when existing-ptr (:record (record/normalize-record existing-ptr)))
+        k (when ex [(:subnet ex) (:path ex)])
+        ch (into [] (keep #(when % {:target % :cid %})) prev-chain-cids)
+        t0 (cond-> (record/init-record-table {:retention-policy :retention/latest})
+             ex (assoc-in [:records k] ex)
+             (and k (seq ch)) (assoc-in [:chains k] ch))]
+    (record/apply-record t0 ptr opts)))
+
 (defn- reject-replication
-  [state reason-key subnet path subnet-mismatch? check-blob? valid-blob? valid-ptr? ptr-ver target-match? ord]
+  [state reason-key subnet path subnet-mismatch? check-blob? valid-blob? valid-ptr? ptr-ver target-match? rec-res]
   (let [ptr-err (:error ptr-ver)
         pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
-        equiv? (= :equivocation ord)
+        delta-ptr-err? (and (not valid-ptr?) (= :delta-depth-exceeded ptr-err))
+        equiv? (boolean (:equivocation? rec-res))
+        stale? (boolean (:stale? rec-res))
+        rec-err (or (when delta-ptr-err? ptr-err) (when (and (not equiv?) (not stale?)) (:error rec-res)))
         cause (cond
                 subnet-mismatch? "pointer-subnet-mismatch"
                 (and check-blob? (not valid-blob?)) "invalid-blob"
                 (and (not valid-ptr?) pin-err?) (name ptr-err)
+                delta-ptr-err? (name ptr-err)
                 (not valid-ptr?) "invalid-pointer"
                 (not target-match?) "target-mismatch"
                 equiv? "remote-pointer-equivocation"
-                (= :stale ord) "stale-sequence"
+                stale? "stale-sequence"
+                (keyword? rec-err) (name rec-err)
                 :else "invalid-replicate")]
     {:state (cond-> (hub-common/bump-diag state :replication-rejected)
               pin-err? (hub-common/bump-diag :replication-pin-rejected)
-              equiv? (hub-common/bump-diag :replication-equivocation))
+              equiv? (hub-common/bump-diag :replication-equivocation)
+              (keyword? rec-err) (hub-common/bump-diag rec-err))
      :net-envelopes []
      :stdout-events [{"event" "diagnostic" "reason" reason-key "cause" cause "subnet_id" subnet "path" path}]}))
 
 (defn handle-wire-storage-replicate
   "Pure handler for incoming `:storage-replicate` messages with PQC-pin, subnet-mismatch,
-   and `record/compare-record-order` ordering/equivocation parity (`R4`)."
+   and `record/apply-record` ordering/equivocation/delta-chain parity (`R4` / Slice P5-A)."
   [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer")))
@@ -526,31 +542,32 @@
         current-seq (long (or (get-in state [:storage-min-seqs [subnet path]])
                               (when existing-ptr (:pointer/seq existing-ptr))
                               0))
+        prev-chain (get-in state [:storage-chains [subnet path]])
+        prev-cids (vec (or (:chain-cids prev-chain)
+                           (when-let [t (:pointer/target existing-ptr)] [t])
+                           []))
         subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
         ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
         ptr-ver (when (and (map? ptr) (not subnet-mismatch?)) (data/verify-pointer ptr ptr-ctx))
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
         valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         target-match? (boolean (and valid-blob? valid-ptr? (= (:pointer/target ptr) (:blob/cid blob))))
-        ord (when (and valid-blob? valid-ptr? target-match?)
-              (record/compare-record-order existing-ptr ptr
+        rec-res (when (and valid-blob? valid-ptr? target-match?)
+                  (apply-replicated-record existing-ptr prev-cids ptr
                                            {:principal-type (:principal-type ptr-ver)
-                                            :min-floor current-seq}))]
+                                            :min-floor current-seq
+                                            :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
-      (= :idempotent ord)
+      (:idempotent? rec-res)
       {:state state :net-envelopes [] :stdout-events []}
 
-      (not= :advance ord)
+      (not (:applied? rec-res))
       (reject-replication state "storage-replication-rejected" subnet path
-                          subnet-mismatch? true valid-blob? valid-ptr? ptr-ver target-match? ord)
+                          subnet-mismatch? true valid-blob? valid-ptr? ptr-ver target-match? rec-res)
 
       :else
       (let [cid (:blob/cid blob)
             sz (fressian/count-bytes (:blob/bytes blob))
-            prev-chain (get-in state [:storage-chains [subnet path]])
-            prev-cids (vec (or (:chain-cids prev-chain)
-                               (when existing-ptr [(:pointer/target existing-ptr)])
-                               []))
             delta-mode? (= :delta (:pointer/mode ptr))
             obsolete-cids (if delta-mode? [] (vec (remove #{cid} prev-cids)))
             next-chain (if delta-mode?
@@ -586,7 +603,7 @@
          :stdout-events [evt]}))))
 
 (defn handle-wire-artifact-replicate
-  "Pure handler for incoming `:artifact-replicate` / `:replicate-pointer` messages (`R4`)."
+  "Pure handler for incoming `:artifact-replicate` / `:replicate-pointer` messages (`R4` / Slice P5-A)."
   [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer") msg))
@@ -611,12 +628,14 @@
                           (and valid-blob? (= (:pointer/target ptr) (:blob/cid blob)))
                           (or (some? (get-in state [:artifact-blobs (:pointer/target ptr)]))
                               (some? (get-in state [:blobs (:pointer/target ptr)])))))
-        ord (when (and valid-ptr? target-match?)
-              (record/compare-record-order existing-ptr ptr
+        prev-cids (vec (when-let [t (:pointer/target existing-ptr)] [t]))
+        rec-res (when (and valid-ptr? target-match?)
+                  (apply-replicated-record existing-ptr prev-cids ptr
                                            {:principal-type (:principal-type ptr-ver)
-                                            :min-floor current-seq}))]
+                                            :min-floor current-seq
+                                            :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
-      (= :idempotent ord)
+      (:idempotent? rec-res)
       {:state (cond-> state
                 valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
        :cache-effects (if valid-blob?
@@ -630,9 +649,9 @@
        :net-envelopes []
        :stdout-events []}
 
-      (not= :advance ord)
+      (not (:applied? rec-res))
       (reject-replication state "artifact-replication-rejected" subnet path
-                          subnet-mismatch? false valid-blob? valid-ptr? ptr-ver target-match? ord)
+                          subnet-mismatch? false valid-blob? valid-ptr? ptr-ver target-match? rec-res)
 
       tombstone?
       (let [evt {"event" "artifact-revoked"
@@ -677,7 +696,7 @@
          :stdout-events [evt]}))))
 
 (defn handle-wire-capability-replicate
-  "Pure handler for incoming `:capability-replicate` messages (`R4`)."
+  "Pure handler for incoming `:capability-replicate` messages (`R4` / Slice P5-A)."
   [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer")))
@@ -691,17 +710,19 @@
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
         valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         target-match? (boolean (and valid-blob? valid-ptr? (= (:pointer/target ptr) (:blob/cid blob))))
-        ord (when (and valid-blob? valid-ptr? target-match?)
-              (record/compare-record-order existing-ptr ptr
+        prev-cids (vec (when-let [t (:pointer/target existing-ptr)] [t]))
+        rec-res (when (and valid-blob? valid-ptr? target-match?)
+                  (apply-replicated-record existing-ptr prev-cids ptr
                                            {:principal-type (:principal-type ptr-ver)
-                                            :min-floor current-seq}))]
+                                            :min-floor current-seq
+                                            :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
-      (= :idempotent ord)
+      (:idempotent? rec-res)
       {:state state :net-envelopes [] :stdout-events []}
 
-      (not= :advance ord)
+      (not (:applied? rec-res))
       (reject-replication state "capability-replication-rejected" subnet path
-                          subnet-mismatch? true valid-blob? valid-ptr? ptr-ver target-match? ord)
+                          subnet-mismatch? true valid-blob? valid-ptr? ptr-ver target-match? rec-res)
 
       :else
       (let [evt {"event" "capability-published"

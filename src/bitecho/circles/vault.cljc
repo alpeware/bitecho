@@ -812,6 +812,7 @@
                                :amount amt}
                      :policy {:allow-legacy-adapter? true
                               :allow-self-signed-root? true
+                              :allow-issuer-equals-subject? (map? (:owner-multisig v))
                               :ignore-not-before? true
                               :current-epoch ep
                               :vault-balance (long (or (:balance v) 0))

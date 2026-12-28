@@ -343,7 +343,8 @@
                  (data/verify-pointer norm-ptr verify-ctx)
                  (data/verify-pointer norm-ptr))]
          (if (:ok? v)
-           {:ok? true :pointer (:pointer v)}
+           (cond-> {:ok? true :pointer (:pointer v)}
+             (:principal-type v) (assoc :principal-type (:principal-type v)))
            {:ok? false :error (or (:error v) :invalid-pointer-signature)}))))))
 
 (defn merge-upgraded-policy

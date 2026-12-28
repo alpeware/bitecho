@@ -305,6 +305,7 @@
         (if-not (map? ptr)
           a
           (let [existing (get a k)]
+            ;; Axiom M1: MUST pass `{}` — never trust `:principal-type` from unverified legacy on-disk maps.
             (if (or (nil? existing)
                     (= :advance (record/compare-record-order existing ptr {})))
               (assoc a k ptr)

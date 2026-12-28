@@ -2,8 +2,8 @@
   (:require
    #?(:clj [clojure.java.io :as io])
    [bitecho.basalt.core :as basalt]
-   [bitecho.core.data :as data]
    [bitecho.core.mesh :as core-mesh]
+   [bitecho.core.record :as record]
    [bitecho.crypto :as crypto]
    [bitecho.crypto.principal :as principal]
    [bitecho.rpc.envelope-v2 :as env2]
@@ -127,15 +127,13 @@
                  s0 (gen/choose 1 100)
                  t1 (gen/elements [0 1 2 3])
                  s1 (gen/choose 1 100)]
-                (let [p0 {:pointer/leader-term t0 :pointer/seq s0}
-                      p1 {:pointer/leader-term t1 :pointer/seq s1}
-                      k0 (data/pointer-order-tuple p0)
-                      k1 (data/pointer-order-tuple p1)]
-                  (and (= k0 [(long t0) (long s0)])
-                       (= k1 [(long t1) (long s1)])
-                       (= (compare k0 k1)
-                          (let [ct (compare (long t0) (long t1))]
-                            (if (zero? ct)
-                              (compare (long s0) (long s1))
-                              ct)))))))]
+                (let [p0 {:pointer/leader-term t0 :pointer/seq s0 :pointer/target "a"}
+                      p1 {:pointer/leader-term t1 :pointer/seq s1 :pointer/target "b"}
+                      ord (record/compare-record-order p0 p1 {:principal-type :leader})
+                      cmp (let [ct (compare (long t1) (long t0))]
+                            (if (zero? ct) (compare (long s1) (long s0)) ct))
+                      expected (cond (pos? cmp) :advance
+                                     (neg? cmp) :stale
+                                     :else :equivocation)]
+                  (= ord expected))))]
       (is (true? (:pass? res)) (pr-str res)))))

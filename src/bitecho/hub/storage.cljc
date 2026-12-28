@@ -1928,8 +1928,10 @@
   "Validates incoming verified `ptr` against `existing-ptr` and `min-floor` via
    `bitecho.core.record/compare-record-order`. Returns `nil` when acceptable, or a
    fail-closed map `{:ok? false ...}` when stale or equivocating."
-  [state diag-kind p-sub p-path existing-ptr ptr min-floor]
-  (case (record/compare-record-order existing-ptr ptr {:min-floor min-floor})
+  [state diag-kind p-sub p-path existing-ptr ptr min-floor principal-type]
+  (case (record/compare-record-order existing-ptr ptr
+                                     (cond-> {:min-floor min-floor}
+                                       principal-type (assoc :principal-type principal-type)))
     :stale
     {:ok? false
      :stale? true
@@ -2256,7 +2258,8 @@
                                        :principal {:type :pubkey :pubkey (:pointer/authority norm-ptr)}}]}
                           nil)]
                   (if (:ok? ar)
-                    {:ok? true :pointer norm-ptr}
+                    (cond-> {:ok? true :pointer norm-ptr}
+                      (:principal-type ar) (assoc :principal-type (:principal-type ar)))
                     {:ok? false :error (or (:error ar) :invalid-anchor-pointer)}))))
 
             :else
@@ -2302,14 +2305,17 @@
                   [(or (get-in state [:artifact-pointers [p-sub p-path]])
                        (get-in state [:pointers [p-sub p-path]]))
                    (long (or (get-in state [:artifact-min-seqs [p-sub p-path]]) 0))])]
-            (if-let [bad (check-remote-pointer-monotonicity state kind p-sub p-path existing-ptr ptr min-floor)]
+            (if-let [bad (check-remote-pointer-monotonicity state kind p-sub p-path existing-ptr ptr min-floor (:principal-type v))]
               bad
               (let [next-st
                     (case kind
-                      :anchor
+                      (:anchor :bip :artifact-path)
                       (let [blob-map {:blob/cid cid
                                       :blob/bytes blob-bytes
-                                      :blob/media-type "application/fressian"}]
+                                      :blob/media-type (case kind
+                                                         :anchor "application/fressian"
+                                                         :bip "text/markdown"
+                                                         (infer-artifact-media-type p-path (:blob/media-type ptr)))}]
                         (-> state
                             (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
                             (assoc-in [:pointers [p-sub p-path]] ptr)
@@ -2330,32 +2336,6 @@
                             (assoc-in [:blobs cid] blob-map)
                             (common/sync-read-index-capability state p-sub p-path ptr blob-map)))
 
-                      :bip
-                      (let [blob-map {:blob/cid cid
-                                      :blob/bytes blob-bytes
-                                      :blob/media-type "text/markdown"}]
-                        (-> state
-                            (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                            (assoc-in [:pointers [p-sub p-path]] ptr)
-                            (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
-                            (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
-                            (assoc-in [:artifact-blobs cid] blob-map)
-                            (assoc-in [:blobs cid] blob-map)
-                            (common/sync-read-index-pointer state p-sub p-path :artifact ptr)))
-
-                      :artifact-path
-                      (let [blob-map {:blob/cid cid
-                                      :blob/bytes blob-bytes
-                                      :blob/media-type (infer-artifact-media-type p-path (:blob/media-type ptr))}]
-                        (-> state
-                            (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                            (assoc-in [:pointers [p-sub p-path]] ptr)
-                            (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
-                            (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
-                            (assoc-in [:artifact-blobs cid] blob-map)
-                            (assoc-in [:blobs cid] blob-map)
-                            (common/sync-read-index-pointer state p-sub p-path :artifact ptr)))
-
                       :storage-path
                       (let [blob-map {:blob/cid cid
                                       :blob/bytes blob-bytes
@@ -2374,77 +2354,58 @@
                  :cid cid
                  :pointer ptr}))))))))
 
-(defn hydrate-fetched-artifact-pointer
-  "Pure Sans-IO (#6 / lumen-0196): verifies a fetched pointer's Ed25519 signature fail-closed,
-   enforces monotonic `(leader-term, seq)` order (rejecting lagging replicas without downgrading),
-   and hydrates `[:artifact-pointers [p-sub p-path]]`, `[:pointers [p-sub p-path]]`,
-   `[:artifact-min-seqs [p-sub p-path]]`, and `:read-index` without requiring a blob download."
-  [state subnet path raw-ptr]
-  (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
+(defn- hydrate-fetched-pointer
+  [state subnet path raw-ptr verify-ctx {:keys [list-kind diag-kind ptr-key seq-key idx-kind clear-tombstone?]}]
+  (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path verify-ctx)]
     (if-not (:ok? v)
       {:ok? false
        :state (common/bump-diag state :remote-pointer-verify-failed)
        :error (or (:error v) :remote-pointer-verify-failed)
-       :diagnose {:effect :diagnose
-                  :reason (or (:error v) :remote-pointer-verify-failed)
-                  :kind :artifact-list}}
+       :diagnose {:effect :diagnose :reason (or (:error v) :remote-pointer-verify-failed) :kind list-kind}}
       (let [ptr (:pointer v)
             p-sub (str (:pointer/subnet ptr))
             p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
-            existing-ptr (or (get-in state [:artifact-pointers [p-sub p-path]])
+            existing-ptr (or (get-in state [ptr-key [p-sub p-path]])
                              (get-in state [:pointers [p-sub p-path]]))
-            min-floor (long (or (get-in state [:artifact-min-seqs [p-sub p-path]]) 0))]
-        (if-let [bad (check-remote-pointer-monotonicity state :artifact-pointer p-sub p-path existing-ptr ptr min-floor)]
+            min-floor (long (or (get-in state [seq-key [p-sub p-path]]) 0))]
+        (if-let [bad (check-remote-pointer-monotonicity state diag-kind p-sub p-path existing-ptr ptr min-floor (:principal-type v))]
           bad
           (if (= existing-ptr ptr)
-            {:ok? true
-             :state state
-             :cid (:pointer/target ptr)
-             :pointer ptr}
+            {:ok? true :state state :cid (:pointer/target ptr) :pointer ptr}
             {:ok? true
              :state (-> state
-                        (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                        (assoc-in [ptr-key [p-sub p-path]] ptr)
                         (assoc-in [:pointers [p-sub p-path]] ptr)
-                        (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
-                        (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
-                        (common/sync-read-index-pointer state p-sub p-path :artifact ptr))
+                        (assoc-in [seq-key [p-sub p-path]] (:pointer/seq ptr))
+                        (cond-> clear-tombstone?
+                          (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path])))
+                        (common/sync-read-index-pointer state p-sub p-path idx-kind ptr))
              :cid (:pointer/target ptr)
              :pointer ptr}))))))
+
+(defn hydrate-fetched-artifact-pointer
+  "Pure Sans-IO (#6 / lumen-0196): verifies a fetched pointer's Ed25519 signature fail-closed,
+   enforces monotonic `(leader-term, seq)` order, and hydrates `:artifact-pointers`, `:pointers`,
+   `:artifact-min-seqs`, and `:read-index`."
+  ([state subnet path raw-ptr]
+   (hydrate-fetched-artifact-pointer state subnet path raw-ptr nil))
+  ([state subnet path raw-ptr verify-ctx]
+   (hydrate-fetched-pointer state subnet path raw-ptr verify-ctx
+                            {:list-kind :artifact-list :diag-kind :artifact-pointer
+                             :ptr-key :artifact-pointers :seq-key :artifact-min-seqs
+                             :idx-kind :artifact :clear-tombstone? true})))
 
 (defn hydrate-fetched-storage-pointer
   "Pure Sans-IO (lumen-0196): verifies a fetched storage pointer fail-closed, enforces
    monotonic `(leader-term, seq)` order, and hydrates `:storage-pointers`, `:pointers`,
    `:storage-min-seqs`, and `:read-index`."
-  [state subnet path raw-ptr]
-  (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
-    (if-not (:ok? v)
-      {:ok? false
-       :state (common/bump-diag state :remote-pointer-verify-failed)
-       :error (or (:error v) :remote-pointer-verify-failed)
-       :diagnose {:effect :diagnose
-                  :reason (or (:error v) :remote-pointer-verify-failed)
-                  :kind :storage-list}}
-      (let [ptr (:pointer v)
-            p-sub (str (:pointer/subnet ptr))
-            p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
-            existing-ptr (or (get-in state [:storage-pointers [p-sub p-path]])
-                             (get-in state [:pointers [p-sub p-path]]))
-            min-floor (long (or (get-in state [:storage-min-seqs [p-sub p-path]]) 0))]
-        (if-let [bad (check-remote-pointer-monotonicity state :storage-pointer p-sub p-path existing-ptr ptr min-floor)]
-          bad
-          (if (= existing-ptr ptr)
-            {:ok? true
-             :state state
-             :cid (:pointer/target ptr)
-             :pointer ptr}
-            {:ok? true
-             :state (-> state
-                        (assoc-in [:storage-pointers [p-sub p-path]] ptr)
-                        (assoc-in [:pointers [p-sub p-path]] ptr)
-                        (assoc-in [:storage-min-seqs [p-sub p-path]] (:pointer/seq ptr))
-                        (common/sync-read-index-pointer state p-sub p-path :storage ptr))
-             :cid (:pointer/target ptr)
-             :pointer ptr}))))))
+  ([state subnet path raw-ptr]
+   (hydrate-fetched-storage-pointer state subnet path raw-ptr nil))
+  ([state subnet path raw-ptr verify-ctx]
+   (hydrate-fetched-pointer state subnet path raw-ptr verify-ctx
+                            {:list-kind :storage-list :diag-kind :storage-pointer
+                             :ptr-key :storage-pointers :seq-key :storage-min-seqs
+                             :idx-kind :storage :clear-tombstone? false})))
 
 (def max-artifact-list-readthrough-entries
   "Maximum number of pointer entries hydrated per cold-start `/artifact/v1/list` read-through.

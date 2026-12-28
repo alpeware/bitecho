@@ -16,6 +16,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -1112,8 +1113,13 @@
               (check-pointer-linearizability w)))
           mutated-03
           (fn [sc-fn]
-            (with-redefs [data/pointer-order-tuple (fn [p] [0 (long (or (:pointer/seq p) 0))])]
-              (sc-fn)))]
+            (let [orig record/compare-record-order]
+              (with-redefs [record/compare-record-order
+                            (fn
+                              ([existing incoming] (orig existing incoming {}))
+                              ([existing incoming opts]
+                               (orig existing incoming (dissoc opts :principal-type))))]
+                (sc-fn))))]
       (swap! results assoc :MUT-03 (verify-mutant-killed :MUT-03 scenario-03 mutated-03)))
 
     ;; MUT-04: Verify-mint-signature returns true on tampered mint allocations
@@ -1568,10 +1574,12 @@
                :ptr-b ptr-b}))
           mutated-08
           (fn [sc-fn]
-            (with-redefs [data/pointer-order-tuple
-                          (fn [p] [(long (or (:pointer/leader-term p) 0))
-                                   (long (or (:pointer/seq p) 0))])]
-              (sc-fn)))]
+            (let [orig record/compare-record-order]
+              (with-redefs [record/compare-record-order
+                            (fn
+                              ([existing incoming] (let [r (orig existing incoming {})] (if (= :equivocation r) :stale r)))
+                              ([existing incoming opts] (let [r (orig existing incoming opts)] (if (= :equivocation r) :stale r))))]
+                (sc-fn))))]
       (swap! results assoc :JEP-08 (verify-jepsen-bug :JEP-08 "data/pointer-canonical-sort-tuple" scenario-08 mutated-08)))
 
     ;; JEP-09: Subnet leader election multi-leader convergence on higher-term heartbeat

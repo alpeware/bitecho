@@ -7,6 +7,7 @@
   (:require [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.crypto.subnet-broadcast :as sb]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
 
@@ -109,10 +110,7 @@
                             :envelope-v2-emit? true
                             :envelope-v2-pin-enforce? eff-pin-enf?
                             :cell-shadow-mode (or (safe-map-get runtime-ctx :cell-shadow-mode)
-                                                  (safe-map-get state :cell-shadow-mode)
-                                                  (safe-map-get (safe-map-get state :config) :cell-shadow-mode)
-                                                  (safe-map-get (safe-map-get state :cell-shadow) :mode)
-                                                  :disabled)}
+                                                  (cell-shadow/resolve-cell-mode state))}
                            (concat
                             (map (fn [k] [k (safe-map-get state k)])
                                  [:trusted-dac-anchors :trusted-dac-anchors-provenance
