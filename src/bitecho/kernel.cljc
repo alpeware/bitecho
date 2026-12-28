@@ -656,9 +656,17 @@
    "epoch-tick"            :hub.airgap/exec-epoch-tick
    "verify-subnet-anchor"  :hub.airgap/exec-verify-subnet-anchor})
 
+(def ^:const zero-genesis-cid
+  "Fallback 64-hex genesis CID when a state map has not yet bound `:genesis-anchor-cid`."
+  "0000000000000000000000000000000000000000000000000000000000000000")
+
 (def ^:private trusted-chain-ingress
-  "Vector 2175 Condition 2: Explicit trusted validator/system ingress channels permitted to invoke `:chain/*`."
+  "Vector 2175 Condition 2: Explicit trusted validator/system ingress channels permitted to invoke `:chain/event` and `:chain/tx`."
   #{:wire :timer :boot :internal :rpc})
+
+(def ^:private trusted-consensus-chain-ingress
+  "Lumen 926 L1: Narrowed consensus ingress set excluding `:rpc` for `:chain/{tick,propose,vote}`."
+  #{:wire :timer :boot :internal})
 
 (def mount-chain
   "Slice P1-A: Mounts `bitecho.state-machine/handle-event` at `[:durable :chain]` via
@@ -669,13 +677,15 @@
             {:init-fn (fn [] (sm/init-state [] ""))}))
 
 (defn- apply-chain-event
-  [state event sm-event]
-  (if-not (contains? trusted-chain-ingress (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :chain-untrusted-ingress
-             :op (:op event)
-             :ingress (:ingress event)}]]
-    (mount-chain state {:sm-event sm-event})))
+  ([state event sm-event]
+   (apply-chain-event state event sm-event trusted-chain-ingress))
+  ([state event sm-event allowed-ingress]
+   (if-not (contains? allowed-ingress (:ingress event))
+     [state [{:fx/type :fx/diagnose
+              :code :chain-untrusted-ingress
+              :op (:op event)
+              :ingress (:ingress event)}]]
+     (mount-chain state {:sm-event sm-event}))))
 
 (defmethod apply-verb :chain/event
   [state event]
@@ -688,7 +698,8 @@
    event
    (cond-> (assoc (or (:event event) {}) :type :tick)
      (and (some? (:rng event)) (nil? (:rng (:event event))))
-     (assoc :rng (:rng event)))))
+     (assoc :rng (:rng event)))
+   trusted-consensus-chain-ingress))
 
 (defmethod apply-verb :chain/propose
   [state event]
@@ -697,7 +708,8 @@
    event
    (cond-> (assoc (or (:event event) {}) :type :receive-propose)
      (some? (:block event)) (assoc :block (:block event))
-     (some? (:sender event)) (assoc :sender (:sender event)))))
+     (some? (:sender event)) (assoc :sender (:sender event)))
+   trusted-consensus-chain-ingress))
 
 (defmethod apply-verb :chain/vote
   [state event]
@@ -706,7 +718,8 @@
    event
    (cond-> (assoc (or (:event event) {}) :type :receive-vote)
      (some? (:vote event)) (assoc :vote (:vote event))
-     (some? (:sender event)) (assoc :sender (:sender event)))))
+     (some? (:sender event)) (assoc :sender (:sender event)))
+   trusted-consensus-chain-ingress))
 
 (defmethod apply-verb :chain/tx
   [state event]
@@ -715,6 +728,16 @@
      state
      event
      (if (:type ev) ev (assoc ev :type :receive-receipt)))))
+
+(defn chain-fx->command
+  "Reconstructs a `state-machine` command map from a normalized `:chain/event` `:fx/*` effect."
+  [f]
+  (let [ft (:fx/type f)]
+    (cond
+      (and (= :fx/diagnose ft) (= :unknown-effect-kind (:code f)) (map? (:raw f))) (:raw f)
+      (= :fx/send ft) (assoc (dissoc f :fx/type :op) :type (:op f))
+      (= :fx/diagnose ft) (assoc (dissoc f :fx/type) :type :diagnose :effect :diagnose :reason (or (:reason f) (:code f)))
+      :else f)))
 
 (def ^:private hub-ns->mount
   "Slice P1-A: Direct mapping from hub action namespace to the 8 mounted native `[s fx]` hub reducers."
@@ -941,6 +964,13 @@
 
           :else
           (let [[state1 fx] (apply-verb state value)
+                untrusted? (boolean (some #(and (= :fx/diagnose (:fx/type %))
+                                                (keyword? (:code %))
+                                                (str/ends-with? (name (:code %)) "-untrusted-ingress"))
+                                          fx))
+                state2 (if (and (not untrusted?) (integer? ev-gen) (> (long ev-gen) cur-gen))
+                         (assoc-in state1 [:ephemeral :kernel/generations scope] (long ev-gen))
+                         state1)
                 fx' (cond-> (vec fx)
                       (seq excess)
                       (conj {:fx/type :fx/diagnose
@@ -948,7 +978,7 @@
                              :code :unknown-wire-keys
                              :op (:op value)
                              :keys (vec (sort (keys excess)))}))]
-            (fold-diagnostics state1 fx')))))))
+            (fold-diagnostics state2 fx')))))))
 
 (defn step
   "Batch Sans-IO transition: `(step state events) -> {:state state' :effects effects'}`."
@@ -961,6 +991,28 @@
                 events)]
     {:state state'
      :effects raw-fx}))
+
+(defn resolve-kernel-root
+  "Reuses persistent `raw-k` if valid, else initializes `{:genesis-cid gcid}`, and computes
+   `[k0 gcid eff-scope eff-gen]` with monotonic generation fallback."
+  [raw-k raw-gcid scope gen-opt]
+  (let [gcid (if (and (string? raw-gcid) (= 64 (count raw-gcid))) raw-gcid zero-genesis-cid)
+        k0 (if (and (map? raw-k) (map? (:ephemeral raw-k))) raw-k (init-kernel-state {:genesis-cid gcid}))
+        eff-scope (or scope :light/command)
+        cur-gen (long (or (get-in k0 [:ephemeral :kernel/generations [gcid eff-scope]]) 0))]
+    [k0 gcid eff-scope (if (integer? gen-opt) (long gen-opt) (inc cur-gen))]))
+
+(defn step-chain-event
+  "Slice P1-C: Steps a live validator `state-machine` event through `kernel/step-one` (`:chain/event`)."
+  [kernel-state sm-event {:keys [genesis-cid ingress scope generation schema-version]}]
+  (let [chain-st (get-in kernel-state [:durable :chain])
+        [k0 gcid eff-scope eff-gen] (resolve-kernel-root kernel-state (or genesis-cid (get-in chain-st [:config :network-genesis-cid])) (or scope :chain) generation)
+        eff-ingress (or ingress :internal)
+        [k1 kfx] (step-one (assoc-in k0 [:durable :chain] chain-st)
+                           (cond-> {:op :chain/event :genesis-cid gcid :ingress eff-ingress
+                                    :scope eff-scope :generation eff-gen :event sm-event}
+                             (= :wire eff-ingress) (assoc :schema-version (long (or schema-version 1)))))]
+    {:kernel k1 :state (get-in k1 [:durable :chain]) :effects kfx :commands (mapv chain-fx->command kfx)}))
 
 ;; ---------------------------------------------------------------------------
 ;; SC-4b Pure Generation-Tagged Persist Reducer

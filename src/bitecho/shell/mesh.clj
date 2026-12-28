@@ -11,6 +11,8 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.kernel :as kernel]
+            [bitecho.runtime :as bip048-rt]
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.kernel-exec :as kernel-exec]
@@ -1172,22 +1174,29 @@
          persist-done-ch (when persist? (start-persistence-worker! persist-ch snapshot-filename opts))
          stop-ch (async/chan)
          set-st! #(do (reset! state-atom %) %)]
-     (async/go-loop [state initial-state]
+     (async/go-loop [state initial-state
+                     kst (kernel/init-kernel-state {:chain initial-state})]
        (let [[val port] (async/alts! [events-in network-in stop-ch])]
          (cond
            (= port stop-ch) nil
-           (nil? val) (recur state)
+           (nil? val) (recur state kst)
            (and (= port network-in) (not (valid-network-event? val)))
-           (recur (set-st! (update state :dropped-network-events-count inc0)))
+           (recur (set-st! (update state :dropped-network-events-count inc0)) kst)
            (and (= port events-in) (= (:type val) :query-state))
-           (do (async/put! (:reply-chan val) state) (recur state))
+           (do (async/put! (:reply-chan val) state) (recur state kst))
            :else
-           (let [res (try (sm/handle-event state val) (catch Throwable t {:exception t}))]
+           (let [res (try
+                       (kernel/step-chain-event (assoc-in kst [:durable :chain] state) val
+                                                {:ingress (if (= port network-in) :wire (if (= (:type val) :tick) :timer :internal))
+                                                 :scope :chain})
+                       (catch Throwable t {:exception t}))]
              (if-let [t (:exception res)]
                (recur (set-st! (-> state (update :event-errors-count inc0)
-                                   (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))))
-               (let [{new-state :state commands :commands} res
-                     need-persist? (and persist? (or persist-every? (and (= port events-in) (= (:type val) :tick))))
+                                   (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t))))))
+                      kst)
+               (let [{new-state :state commands :commands kst' :kernel} res
+                     has-vote? (boolean (some bip048-rt/vote-shaped-command? commands))
+                     need-persist? (and persist? (or persist-every? has-vote? (and (= port events-in) (= (:type val) :tick))))
                      [pres stopped?] (if need-persist?
                                        (let [ack-ch (async/chan 1)
                                              _ (async/>! persist-ch {::persist-state new-state ::ack-ch ack-ch})
@@ -1198,10 +1207,11 @@
                    (if (:ok? pres)
                      (do (set-st! new-state)
                          (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
-                         (recur new-state))
+                         (recur new-state (update kst' :durable dissoc :chain)))
                      (let [err (or (:error pres) :persist-failed)]
                        (recur (set-st! (-> state (update :persist-errors-count inc0) (assoc :last-persist-error err)
-                                           (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))))))))))))
+                                           (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))
+                              kst))))))))))
      {:events-in events-in :network-in network-in :net-out net-out :app-out app-out
       :persist-ch persist-ch :persist-done-ch persist-done-ch :stop-ch stop-ch :state-atom state-atom})))
 

@@ -2663,9 +2663,10 @@
          cmd-ok? (boolean (get resp "ok" true))
          dispatch-fn (or route-fn route-browser-envelope!)]
      (swap! na (fn [curr]
-                 (let [base (-> curr
-                                (assoc :light-state new-st)
-                                (assoc :sessions (:sessions new-st)))]
+                 (let [base (cond-> (-> curr
+                                        (assoc :light-state new-st)
+                                        (assoc :sessions (:sessions new-st)))
+                              (map? (:kernel cmd-res)) (assoc :kernel (:kernel cmd-res)))]
                    (if update-state-fn (update-state-fn base cmd-ok?) base))))
      (doseq [env out-envs]
        (dispatch-fn na env))

@@ -4811,15 +4811,18 @@
       :hybrid-broadcast-pqc? live-ok?})))
 
 (defn best-known-browser-epoch
-  "Pure helper extracting the highest known non-negative consensus epoch from browser node/light-state."
+  "Pure helper extracting the highest known non-negative consensus epoch from browser node/light-state.
+   Returns 0 while `:epoch-sync-pending?` is true (`L-V2`)."
   [node-snap]
-  (let [ls (when (map? (:light-state node-snap)) (:light-state node-snap))]
-    (long (reduce max 0
-                  (keep #(when (integer? %) (long %))
-                        [(:epoch ls) (:finalized-epoch ls)
-                         (get-in ls [:account :finalized-epoch])
-                         (get-in ls [:latest-checkpoint :epoch])
-                         (:epoch node-snap) (:finalized-epoch node-snap)])))))
+  (if (and (map? node-snap) (:epoch-sync-pending? node-snap))
+    0
+    (let [ls (when (map? (:light-state node-snap)) (:light-state node-snap))]
+      (long (reduce max 0
+                    (keep #(when (integer? %) (long %))
+                          [(:epoch ls) (:finalized-epoch ls)
+                           (get-in ls [:account :finalized-epoch])
+                           (get-in ls [:latest-checkpoint :epoch])
+                           (:epoch node-snap) (:finalized-epoch node-snap)]))))))
 
 (defn merge-browser-storage-voucher-dacs
   "Pure helper merging newly provisioned `{dac-id dac}` into `:spend-dacs` while evicting

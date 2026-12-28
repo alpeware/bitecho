@@ -49,6 +49,7 @@
             [bitecho.host.core :as host]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
@@ -4307,50 +4308,43 @@
             (let [ev (peek @queue-atom)
                   _ (swap! queue-atom pop)
                   st @state-atom
+                  k-holder (or (:shell-atom ctx) runtime-metrics-atom)
                   res (try
-                        (sm/handle-event st ev)
-                        (catch :default t
-                          {:exception t}))]
+                        (kernel/step-chain-event
+                         (assoc-in (:validator-kernel @k-holder) [:durable :chain] st)
+                         ev
+                         {:ingress (if from-network? :wire (if (= (:type ev) :tick) :timer :internal))
+                          :scope :chain})
+                        (catch :default t {:exception t}))]
               (if-let [t (:exception res)]
                 (do
-                  (swap! state-atom
-                         (fn [s]
-                           (-> s
-                               (update :event-errors-count inc0)
-                               (assoc :last-event-error (or (.-message t) (str t))))))
-                  (swap! runtime-metrics-atom
-                         status-core/transition-full-node-runtime-metrics
-                         {:type :validator-event-error})
+                  (swap! state-atom #(-> % (update :event-errors-count inc0) (assoc :last-event-error (or (.-message t) (str t)))))
+                  (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :validator-event-error})
                   (log-diag! :validator-event-error :event-type (:type ev) :detail (or (.-message t) (str t))))
-                (let [{new-state :state commands :commands} res]
-                  (reset! state-atom new-state)
-                  (when-let [rr (:rotation-registry new-state)]
-                    (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
-                  (doseq [cmd commands]
-                    (cond
-                      (= (:type cmd) :app-event) nil
-                      (or (= (:type cmd) :diagnose) (= (:effect cmd) :diagnose))
-                      (log-diagnostic! cmd)
-                      (core-mesh/is-network-command? cmd)
-                      (if (and persist? (bip048-rt/vote-shaped-command? cmd))
-                        (let [vote-ep (bip048-rt/vote-command-epoch cmd)
-                              vsh (:vote-barrier-shell ctx)]
-                          (if (and vote-ep vsh)
-                            (let [floor-durable {:epoch vote-ep
-                                                 :voted-epochs (conj (set (or (:voted-epochs new-state) #{})) vote-ep)}
-                                  p-res (node-shell/persist-durable-barrier! vsh floor-durable)]
-                              (if (:ok? p-res)
-                                (send-net-out-cmd! ctx cmd)
-                                (log-diag! :sc4-vote-persist-failed
-                                           :epoch vote-ep
-                                           :cmd-type (:type cmd)
-                                           :error (:error p-res))))
-                            (log-diag! :sc4-vote-barrier-missing
-                                       :epoch vote-ep
-                                       :cmd-type (:type cmd))))
-                        (send-net-out-cmd! ctx cmd))
-                      :else
-                      (swap! queue-atom conj cmd)))))
+                (let [{new-state :state commands :commands k1 :kernel} res
+                      v-cmds (when persist? (filterv #(and (core-mesh/is-network-command? %) (bip048-rt/vote-shaped-command? %)) commands))
+                      v-eps (keep bip048-rt/vote-command-epoch v-cmds)
+                      max-ep (reduce max 0 v-eps)
+                      vsh (:vote-barrier-shell ctx)
+                      barrier-ok?
+                      (if (empty? v-cmds)
+                        true
+                        (if (and (pos? max-ep) vsh)
+                          (let [p-res (node-shell/persist-durable-barrier! vsh {:epoch max-ep :voted-epochs (into (set (or (:voted-epochs new-state) #{})) v-eps)})]
+                            (or (:ok? p-res)
+                                (do (log-diag! :sc4-vote-persist-failed :epoch max-ep :cmd-type (:type (first v-cmds)) :error (:error p-res)) false)))
+                          (do (log-diag! :sc4-vote-barrier-missing :epoch max-ep :cmd-type (:type (first v-cmds))) false)))]
+                  (when barrier-ok?
+                    (reset! state-atom new-state)
+                    (swap! k-holder assoc :validator-kernel (update k1 :durable dissoc :chain))
+                    (when-let [rr (:rotation-registry new-state)]
+                      (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
+                    (doseq [cmd commands]
+                      (cond
+                        (= (:type cmd) :app-event) nil
+                        (or (= (:type cmd) :diagnose) (= (:effect cmd) :diagnose)) (log-diagnostic! cmd)
+                        (core-mesh/is-network-command? cmd) (send-net-out-cmd! ctx cmd)
+                        :else (swap! queue-atom conj cmd))))))
               (recur (inc steps)))))
         (when (and persist? snapshot-file tick?)
           (save-validator-state-to-disk!

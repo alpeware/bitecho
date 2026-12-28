@@ -57,7 +57,7 @@
                                  (some #(contains? invalidated %) inline-blob-state-keys)
                                  (contains? (:governance invalidated) :blobs)))
         stripped (-> (apply dissoc invalidated :connected? :connection-error :conn-diagnostics :runtime-ctx :storage-read-cache
-                            :p2p-legs :p2p-ring-state
+                            :kernel :p2p-legs :p2p-ring-state
                             :kem-member-keys :x25519-priv :mlkem768-dk :x25519-seed-hex :mlkem768-seed-hex
                             :keybox-keyring :epoch-master-key
                             inline-blob-state-keys)
@@ -199,7 +199,7 @@
           (cond-> (sequential? (:inbox state)) (assoc :inbox direct-inbox)
                   (seq merged-ptrs) (assoc :pointers merged-ptrs)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order))
-          (dissoc :event-history :artifact-pointers :broadcast-seen :read-index :storage-read-cache)))))
+          (dissoc :event-history :artifact-pointers :broadcast-seen :read-index :storage-read-cache :kernel)))))
 
 (defn hydrate-light-state-after-decode
   "Pure helper (BIP-033 Item 2 + BIP-034 PR 1). Hydrates canonical persisted state after decode
