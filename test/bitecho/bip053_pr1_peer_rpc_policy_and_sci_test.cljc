@@ -230,15 +230,11 @@
       (is (= :sci-eval-step-limit (:error r)))))
 
   (testing "Unloaded SCI REPL runtime fails closed with :sci-runtime-not-loaded"
-    (let [saved @puzzle-ops/sci-runtime-atom]
-      (try
-        (reset! puzzle-ops/sci-runtime-atom nil)
-        (binding [puzzle-ops/*disable-auto-clj-sci* true]
-          (let [r (puzzle-ops/eval-repl {:expr "(repl/epoch)" :tier :readonly :snapshot {:epoch 1}})]
-            (is (false? (:ok? r)))
-            (is (= :sci-runtime-not-loaded (:error r)))))
-        (finally
-          (reset! puzzle-ops/sci-runtime-atom saved)))))
+    (binding [puzzle-ops/*sci-runtime* nil
+              puzzle-ops/*disable-auto-clj-sci* true]
+      (let [r (puzzle-ops/eval-repl {:expr "(repl/epoch)" :tier :readonly :snapshot {:epoch 1}})]
+        (is (false? (:ok? r)))
+        (is (= :sci-runtime-not-loaded (:error r))))))
 
   (testing "PR 2 M1 hardening: core loop/range/seq-forcing constructs rejected at AST validation"
     (doseq [expr ["(dotimes [i 100] i)"

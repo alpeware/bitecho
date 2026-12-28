@@ -39,6 +39,25 @@
     (.start srv)
     {:port port :stop! #(.stop srv 0)}))
 
+(defspec ^{:doc "Pure Sans-IO `faucet/issue-faucet-challenge` without `:rng`/`:nonce` is 100% deterministic for fixed `(state, net-uri, now-ms)` and strictly advances `:challenge-seq` with distinct 32-hex nonces."}
+  prop-issue-faucet-challenge-deterministic-replay 25
+  (prop/for-all [net-suffix (gen/not-empty gen/string-alphanumeric)
+                 now-ms gen/nat
+                 init-seq gen/nat]
+                (let [net-uri (str "net-" net-suffix ".bitecho.org")
+                      st0 (assoc (faucet/init-faucet-state) :challenge-seq init-seq)
+                      r1a (faucet/issue-faucet-challenge st0 {:network-uri net-uri} now-ms)
+                      r1b (faucet/issue-faucet-challenge st0 {:network-uri net-uri} now-ms)
+                      r2 (faucet/issue-faucet-challenge (:state r1a) {:network-uri net-uri} now-ms)
+                      n1 (get-in r1a [:challenge :nonce])
+                      n2 (get-in r2 [:challenge :nonce])]
+                  (and (= r1a r1b)
+                       (string? n1)
+                       (re-matches #"[0-9a-f]{32}" n1)
+                       (= (inc init-seq) (get-in r1a [:state :challenge-seq]))
+                       (= (+ init-seq 2) (get-in r2 [:state :challenge-seq]))
+                       (not= n1 n2)))))
+
 (defspec ^{:doc "Pure Sans-IO `faucet/build-spend-dac-claim-request` signs canonical v2 Fressian PoP accepted by `faucet/reduce-faucet-spend-dac-issue`."}
   prop-build-spend-dac-claim-request-accepted-by-faucet-reducer 25
   (prop/for-all [seed (gen/not-empty gen/string-alphanumeric)

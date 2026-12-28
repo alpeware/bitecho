@@ -54,8 +54,8 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 332241
-   :max-sexprs-per-cap 8306.03
+   :max-total-sexprs 332238
+   :max-sexprs-per-cap 8306.0
    :min-cljc-share 0.78770
    :max-ns-sexprs 14900
    :min-live-capabilities 40
@@ -69,13 +69,13 @@
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 10
-   :max-total-atoms 105
+   :max-total-atoms 104
    :max-crypto-atoms 71
-   :max-shell-atoms 34
-   :max-economy-atoms 1
+   :max-shell-atoms 33
+   :max-economy-atoms 0
    :max-volatiles 30
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
-   :max-kernel-purity-violations 17
+   :max-kernel-purity-violations 8
    :max-duplicate-defn-names 5
    :max-diag-update-ins 313
    :max-silent-diagnose-sinks 0
@@ -92,12 +92,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 364535
+   :max-test-sexprs 364533
    :max-test-prod-sexpr-ratio 1.09721
    :max-historical-test-files 316
    :max-test-slurp-calls 775
    :max-test-private-var-pokes 123
-   :min-defspec-share 0.2829})
+   :min-defspec-share 0.2831})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

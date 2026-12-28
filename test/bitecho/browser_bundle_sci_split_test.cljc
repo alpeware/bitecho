@@ -55,45 +55,41 @@
 
 (deftest unloaded-sci-boundary-fails-closed-test
   (testing "When SCI runtime is unloaded, puzzle evaluation, executor, escrow, and light-core puzzle verbs fail closed cleanly"
-    (let [saved @puzzle-ops/sci-runtime-atom
-          test-pk (apply str (repeat 64 "a"))]
-      (try
-        (reset! puzzle-ops/sci-runtime-atom nil)
-        (binding [puzzle-ops/*disable-auto-clj-sci* true]
-          (let [eval-out (puzzle-ops/eval-puzzle "(fn [_ _] [])" {} {})
-                exec-out (executor/execute-sci-puzzle
-                          (executor/make-exec-request {:behavior-cid test-pk
-                                                       :behavior-source "(fn [_ _] [])"
-                                                       :message {}
-                                                       :env {:amount 10}}))
-                boundary-out (executor/eval-puzzle-via-boundary "(fn [_ _] [])" {} {})
-                bounty-out (escrow/build-bounty-escrow-predicate
-                            {:bounty-id "b1"
-                             :claimant-pubkey test-pk
-                             :expires-epoch 100})
-                st (hub-pers/init-light-state {:pubkey test-pk} {:subnet-id "devnet.bitecho.org"})
-                ph-res (hub-dispatch/handle-command st {"cmd" "puzzle-hash" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
-                pe-res (hub-dispatch/handle-command st {"cmd" "puzzle-eval" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
-                lk-res (hub-dispatch/handle-command st {"cmd" "lock-intent" "amount" 10 "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
-                rel-res (hub-dispatch/handle-command st {"cmd" "release-intent" "escrow_id" "e1" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)]
-            (is (false? (:valid? eval-out)))
-            (is (= :sci-runtime-not-loaded (:error eval-out)))
-            (is (false? (:ok? exec-out)))
-            (is (= :sci-runtime-not-loaded (:error exec-out)))
-            (is (false? (:valid? boundary-out)))
-            (is (= :sci-runtime-not-loaded (:error boundary-out)))
-            (is (false? (:ok? bounty-out)))
-            (is (= :sci-runtime-not-loaded (:error bounty-out)))
-            (is (false? (get-in ph-res [:response "ok"])))
-            (is (= "sci-runtime-not-loaded" (get-in ph-res [:response "error"])))
-            (is (false? (get-in pe-res [:response "ok"])))
-            (is (= "sci-runtime-not-loaded" (get-in pe-res [:response "error"])))
-            (is (false? (get-in lk-res [:response "ok"])))
-            (is (= "sci-runtime-not-loaded" (get-in lk-res [:response "error"])))
-            (is (false? (get-in rel-res [:response "ok"])))
-            (is (= "sci-runtime-not-loaded" (get-in rel-res [:response "error"])))))
-        (finally
-          (reset! puzzle-ops/sci-runtime-atom saved))))))
+    (let [test-pk (apply str (repeat 64 "a"))]
+      (binding [puzzle-ops/*sci-runtime* nil
+                puzzle-ops/*disable-auto-clj-sci* true]
+        (let [eval-out (puzzle-ops/eval-puzzle "(fn [_ _] [])" {} {})
+              exec-out (executor/execute-sci-puzzle
+                        (executor/make-exec-request {:behavior-cid test-pk
+                                                     :behavior-source "(fn [_ _] [])"
+                                                     :message {}
+                                                     :env {:amount 10}}))
+              boundary-out (executor/eval-puzzle-via-boundary "(fn [_ _] [])" {} {})
+              bounty-out (escrow/build-bounty-escrow-predicate
+                          {:bounty-id "b1"
+                           :claimant-pubkey test-pk
+                           :expires-epoch 100})
+              st (hub-pers/init-light-state {:pubkey test-pk} {:subnet-id "devnet.bitecho.org"})
+              ph-res (hub-dispatch/handle-command st {"cmd" "puzzle-hash" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
+              pe-res (hub-dispatch/handle-command st {"cmd" "puzzle-eval" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
+              lk-res (hub-dispatch/handle-command st {"cmd" "lock-intent" "amount" 10 "puzzle_source" "(fn [_ _] [])"} :defer-crypto)
+              rel-res (hub-dispatch/handle-command st {"cmd" "release-intent" "escrow_id" "e1" "puzzle_source" "(fn [_ _] [])"} :defer-crypto)]
+          (is (false? (:valid? eval-out)))
+          (is (= :sci-runtime-not-loaded (:error eval-out)))
+          (is (false? (:ok? exec-out)))
+          (is (= :sci-runtime-not-loaded (:error exec-out)))
+          (is (false? (:valid? boundary-out)))
+          (is (= :sci-runtime-not-loaded (:error boundary-out)))
+          (is (false? (:ok? bounty-out)))
+          (is (= :sci-runtime-not-loaded (:error bounty-out)))
+          (is (false? (get-in ph-res [:response "ok"])))
+          (is (= "sci-runtime-not-loaded" (get-in ph-res [:response "error"])))
+          (is (false? (get-in pe-res [:response "ok"])))
+          (is (= "sci-runtime-not-loaded" (get-in pe-res [:response "error"])))
+          (is (false? (get-in lk-res [:response "ok"])))
+          (is (= "sci-runtime-not-loaded" (get-in lk-res [:response "error"])))
+          (is (false? (get-in rel-res [:response "ok"])))
+          (is (= "sci-runtime-not-loaded" (get-in rel-res [:response "error"]))))))))
 
 #?(:clj
    (deftest browser-base-static-dependency-isolation-test

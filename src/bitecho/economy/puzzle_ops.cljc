@@ -2,7 +2,7 @@
   "Zero-SCI Pure Sans-IO Puzzle Runtime Boundary (`FEAT-BROWSER-BUNDLE-SCI-SPLIT`).
 
    Holds puzzle constants, precomputed constant CIDs, fail-closed verb predicates,
-   and an injectable runtime atom (`sci-runtime-atom`) populated by
+   and an injectable dynamic runtime var (`*sci-runtime*`, 0 atoms) populated by
    `bitecho.economy.puzzle` when SCI + Edamame are loaded:
    - JVM (`:clj`): auto-resolves `bitecho.economy.puzzle` lazily on first call.
    - Node CLI / Tests: `node_main`, `full_node_main`, and test runners require
@@ -112,9 +112,10 @@
   canonical-bounty-cid-hex)
 
 (defonce
-  ^{:doc "Registered SCI/Edamame implementation map `{:canonicalize-puzzle-ast fn, :puzzle-cid fn, :eval-puzzle fn}`."}
-  sci-runtime-atom
-  (atom nil))
+  ^{:dynamic true
+    :doc "Registered SCI/Edamame implementation map `{:canonicalize-puzzle-ast fn, :puzzle-cid fn, :eval-puzzle fn, :eval-repl fn}`."}
+  *sci-runtime*
+  nil)
 
 (defn register-sci-runtime!
   "Registers the concrete SCI + Edamame evaluator ops into the pure boundary."
@@ -123,14 +124,16 @@
              (ifn? (:canonicalize-puzzle-ast ops))
              (ifn? (:puzzle-cid ops))
              (ifn? (:eval-puzzle ops)))
-    (swap! sci-runtime-atom #(merge (or % {}) ops))
+    #?(:clj (alter-var-root #'*sci-runtime* #(merge (or % {}) ops))
+       :cljs (set! *sci-runtime* (merge (or *sci-runtime* {}) ops)))
     true))
 
 (defn register-repl-runtime!
-  "Registers the BIP-053 tiered SCI REPL evaluator into the existing `sci-runtime-atom` (0 new atoms)."
+  "Registers the BIP-053 tiered SCI REPL evaluator into `*sci-runtime*` (0 atoms)."
   [eval-repl-fn]
   (when (ifn? eval-repl-fn)
-    (swap! sci-runtime-atom assoc :eval-repl eval-repl-fn)
+    #?(:clj (alter-var-root #'*sci-runtime* assoc :eval-repl eval-repl-fn)
+       :cljs (set! *sci-runtime* (assoc (or *sci-runtime* {}) :eval-repl eval-repl-fn)))
     true))
 
 (def ^:dynamic *disable-auto-clj-sci*
@@ -140,7 +143,7 @@
 (defn- ensure-clj-sci!
   []
   #?(:clj
-     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-puzzle @sci-runtime-atom)))
+     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-puzzle *sci-runtime*)))
        (try
          (requiring-resolve 'bitecho.economy.puzzle/eval-puzzle)
          (catch Throwable _ nil)))
@@ -149,7 +152,7 @@
 (defn- ensure-clj-repl!
   []
   #?(:clj
-     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-repl @sci-runtime-atom)))
+     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-repl *sci-runtime*)))
        (try
          (requiring-resolve 'bitecho.transport.sci-repl/eval-repl)
          (catch Throwable _ nil)))
@@ -159,14 +162,14 @@
   "Returns true iff the BIP-053 SCI REPL runtime is loaded and registered."
   []
   (ensure-clj-repl!)
-  (ifn? (:eval-repl @sci-runtime-atom)))
+  (ifn? (:eval-repl *sci-runtime*)))
 
 (defn eval-repl
   "Delegates BIP-053 tiered SCI REPL evaluation to the registered lazy SCI REPL runtime,
    failing closed with `{:ok? false :error :sci-runtime-not-loaded}` when unloaded."
   [req]
   (ensure-clj-repl!)
-  (if-let [f (:eval-repl @sci-runtime-atom)]
+  (if-let [f (:eval-repl *sci-runtime*)]
     (f req)
     {:ok? false
      :error :sci-runtime-not-loaded}))
@@ -175,7 +178,7 @@
   "Returns true iff the SCI + Edamame runtime is loaded and registered."
   []
   (ensure-clj-sci!)
-  (let [rt @sci-runtime-atom]
+  (let [rt *sci-runtime*]
     (boolean (and (map? rt)
                   (ifn? (:canonicalize-puzzle-ast rt))
                   (ifn? (:puzzle-cid rt))
@@ -185,12 +188,12 @@
   "Delegates AST canonicalization to registered Edamame ops; returns nil if unloaded."
   [puzzle-source]
   (ensure-clj-sci!)
-  (when-let [f (:canonicalize-puzzle-ast @sci-runtime-atom)]
+  (when-let [f (:canonicalize-puzzle-ast *sci-runtime*)]
     (f puzzle-source)))
 
 (defn try-puzzle-cid
   "Non-throwing SCI-safe CID resolver (BIP-059-CELL-SHADOW FM-3):
-   - Fast-paths known precomputed canonical puzzle sources without touching `sci-runtime-atom`.
+   - Fast-paths known precomputed canonical puzzle sources without touching `*sci-runtime*`.
    - Delegates custom string sources to registered `:puzzle-cid-strict` (when `:strict? true`)
      or `:puzzle-cid`, returning `{:ok? false :error :sci-runtime-not-loaded}` when unloaded
      (never throwing in SCI-free browser base bundles)."
@@ -210,7 +213,7 @@
      :else
      (do
        (ensure-clj-sci!)
-       (let [rt @sci-runtime-atom]
+       (let [rt *sci-runtime*]
          (if strict?
            (if-let [f (:puzzle-cid-strict rt)]
              (f puzzle-source)
@@ -227,7 +230,7 @@
   (if (string? puzzle-source)
     (do
       (ensure-clj-sci!)
-      (if-let [f (:puzzle-cid @sci-runtime-atom)]
+      (if-let [f (:puzzle-cid *sci-runtime*)]
         (f puzzle-source)
         (throw (ex-info "SCI/Edamame puzzle runtime not loaded"
                         {:reason :sci-runtime-not-loaded}))))
@@ -240,7 +243,7 @@
    (eval-puzzle puzzle-source solution env-ctx nil))
   ([puzzle-source solution env-ctx opts]
    (ensure-clj-sci!)
-   (if-let [f (:eval-puzzle @sci-runtime-atom)]
+   (if-let [f (:eval-puzzle *sci-runtime*)]
      (f puzzle-source solution env-ctx opts)
      {:valid? false
       :error :sci-runtime-not-loaded

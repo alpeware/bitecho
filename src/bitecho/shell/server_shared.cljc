@@ -2618,7 +2618,11 @@
                      (let [body-json (when body-bytes (parse-json-fn body-bytes))
                            net-uri (or (get body-json "network_uri") (get query-params "network_uri")
                                        (:network-uri config) "devnet.bitecho.org")
-                           ch (:challenge (step-faucet! faucet-atom #(faucet/issue-faucet-challenge % {:network-uri net-uri} now-ms)))]
+                           ch (:challenge (step-faucet! faucet-atom #(faucet/issue-faucet-challenge
+                                                                      %
+                                                                      {:network-uri net-uri
+                                                                       :nonce (fressian/bytes->hex (crypto/random-bytes 16))}
+                                                                      now-ms)))]
                        (send-json! 200 {"ok" true "challenge" ch})))]
         (if (= method :POST) (read-body! 16384 false issue!) (issue! nil))))
 
@@ -2650,9 +2654,7 @@
                          {:default-net-uri (:network-uri config) :epoch (resolve-spend-dac-epoch-fn body-json)})
                  sd-res (step-faucet! faucet-atom #(faucet/reduce-faucet-spend-dac-issue % sd-req now-ms))
                  fwd-targets (when (and (:ok? sd-res) on-spend-dac-ok!) (on-spend-dac-ok! sd-res))
-                 {:keys [status body]} (if (some? fwd-targets)
-                                         (build-faucet-spend-dac-response sd-res {:fwd-targets fwd-targets})
-                                         (build-faucet-spend-dac-response sd-res))]
+                 {:keys [status body]} (build-faucet-spend-dac-response sd-res {:fwd-targets fwd-targets})]
              (send-json! status body))))))
 
     :else (send-404!)))

@@ -154,27 +154,15 @@
       (is (true? (:valid? ev-res)) (pr-str ev-res)))
 
     ;; Non-throwing `puzzle-ops/try-puzzle-cid` fast-paths precomputed CIDs even when SCI is unloaded
-    (let [saved @puzzle-ops/sci-runtime-atom]
-      (try
-        (reset! puzzle-ops/sci-runtime-atom nil)
-        #?(:clj
-           (binding [puzzle-ops/*disable-auto-clj-sci* true]
-             (is (= {:ok? true :cid puzzle-ops/standard-htlc-cid-hex :precomputed? true}
-                    (puzzle-ops/try-puzzle-cid puzzle-ops/standard-htlc-puzzle-source)))
-             (is (= {:ok? true :cid puzzle-ops/canonical-bounty-cid-hex :precomputed? true}
-                    (puzzle-ops/try-puzzle-cid puzzle-ops/canonical-bounty-puzzle-source)))
-             (let [unloaded (puzzle-ops/try-puzzle-cid "(fn [e s] [])")]
-               (is (false? (:ok? unloaded)))
-               (is (= :sci-runtime-not-loaded (:error unloaded)))))
-           :cljs
-           (do
-             (is (= {:ok? true :cid puzzle-ops/standard-htlc-cid-hex :precomputed? true}
-                    (puzzle-ops/try-puzzle-cid puzzle-ops/standard-htlc-puzzle-source)))
-             (let [unloaded (puzzle-ops/try-puzzle-cid "(fn [e s] [])")]
-               (is (false? (:ok? unloaded)))
-               (is (= :sci-runtime-not-loaded (:error unloaded))))))
-        (finally
-          (reset! puzzle-ops/sci-runtime-atom saved))))))
+    (binding [puzzle-ops/*sci-runtime* nil
+              puzzle-ops/*disable-auto-clj-sci* true]
+      (is (= {:ok? true :cid puzzle-ops/standard-htlc-cid-hex :precomputed? true}
+             (puzzle-ops/try-puzzle-cid puzzle-ops/standard-htlc-puzzle-source)))
+      (is (= {:ok? true :cid puzzle-ops/canonical-bounty-cid-hex :precomputed? true}
+             (puzzle-ops/try-puzzle-cid puzzle-ops/canonical-bounty-puzzle-source)))
+      (let [unloaded (puzzle-ops/try-puzzle-cid "(fn [e s] [])")]
+        (is (false? (:ok? unloaded)))
+        (is (= :sci-runtime-not-loaded (:error unloaded)))))))
 
 ;; =============================================================================
 ;; 3. 8-Bucket Conservation + BIP-058 `:burn-and-recycle` (`D5`)

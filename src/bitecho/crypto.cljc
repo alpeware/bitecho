@@ -8,9 +8,11 @@
   (:require [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian])
   #?(:clj
-     (:import [java.security MessageDigest KeyPairGenerator KeyFactory Signature]
+     (:import [java.io ByteArrayInputStream]
+              [java.security MessageDigest KeyPairGenerator KeyFactory Signature]
+              [java.security.cert CertificateFactory X509Certificate]
               [java.security.spec X509EncodedKeySpec PKCS8EncodedKeySpec]
-              [java.util Random Arrays])))
+              [java.util Arrays Date Random])))
 
 ;; =============================================================================
 ;; Pure Synchronous SHA-256
@@ -1655,3 +1657,126 @@
    :datalog/max-advisory-clock-skew-ms     600000
    :grant/legacy-max-future-skew-epochs    2
    :validator-quorum/inband-max-epoch-skew 2})
+
+;; =============================================================================
+;; Platform WebAuthn / X.509 & EC2 P-256 Verification Primitives (BIP-060 W7-A)
+;; =============================================================================
+
+#?(:cljs
+   (defn node-crypto-module
+     "Returns the cached Node.js `node:crypto` module, or `nil` in browser runtimes."
+     []
+     node-crypto))
+
+(defn verify-ec2-p256-der
+  "Verifies a DER-encoded ECDSA P-256 (`SHA256withECDSA`) signature over `msg-bytes`
+   using a DER SPKI public key (`spki-bytes`). Fails closed (`false`) on error or when
+   unsupported in the current runtime."
+  [spki-bytes msg-bytes sig-bytes]
+  (try
+    #?(:clj
+       (let [kf (KeyFactory/getInstance "EC")
+             pub (.generatePublic kf (X509EncodedKeySpec. ^bytes spki-bytes))
+             verifier (Signature/getInstance "SHA256withECDSA")]
+         (.initVerify verifier pub)
+         (.update verifier ^bytes msg-bytes)
+         (boolean (.verify verifier ^bytes sig-bytes)))
+       :cljs
+       (if node-crypto
+         (boolean (.verify node-crypto "sha256"
+                           (js/Buffer.from msg-bytes)
+                           #js {:key (js/Buffer.from spki-bytes)
+                                :format "der"
+                                :type "spki"}
+                           (js/Buffer.from sig-bytes)))
+         false))
+    (catch #?(:clj Throwable :cljs :default) _ false)))
+
+(defn verify-x5c-chain-and-sig
+  "Fail-closed platform X.509 `x5c` certificate chain, validity-window, and `attStmt.sig`
+   verification over `auth-data-bytes || client-data-hash-bytes` against pinned
+   `trusted-root-fps`. Accepts optional `{:now-ms :cert-now-ms :leaf-spki-fallback}`."
+  ([x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps]
+   (verify-x5c-chain-and-sig x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps nil))
+  ([x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps opts]
+   (let [ders (vec x5c-ders)]
+     (if (or (empty? ders) (some #(or (nil? %) (zero? (fressian/count-bytes %))) ders))
+       {:ok? false :error :faucet-attestation-x5c-invalid}
+       #?(:clj
+          (try
+            (let [cf (CertificateFactory/getInstance "X.509")
+                  certs (mapv (fn [bs]
+                                ^X509Certificate (.generateCertificate cf (ByteArrayInputStream. ^bytes bs)))
+                              ders)
+                  leaf ^X509Certificate (first certs)
+                  root ^X509Certificate (last certs)
+                  root-fp (sha256-hex (.getEncoded root))
+                  cert-now (:cert-now-ms opts)
+                  check-date (when (number? cert-now)
+                               (Date. (long cert-now)))]
+              (doseq [^X509Certificate c certs]
+                (if check-date
+                  (.checkValidity c check-date)
+                  (.checkValidity c)))
+              (doseq [i (range (dec (count certs)))]
+                (let [^X509Certificate child (nth certs i)
+                      ^X509Certificate issuer (nth certs (inc i))]
+                  (.verify child (.getPublicKey issuer))))
+              (if-not (contains? trusted-root-fps root-fp)
+                {:ok? false :error :faucet-attestation-root-untrusted :root-fingerprint root-fp}
+                (let [signed-data (fressian/concat-bytes auth-data-bytes client-data-hash-bytes)
+                      leaf-pk (.getPublicKey leaf)
+                      alg (case (.getAlgorithm leaf-pk)
+                            "EC" "SHA256withECDSA"
+                            "EdDSA" "Ed25519"
+                            "Ed25519" "Ed25519"
+                            "RSA" "SHA256withRSA"
+                            "SHA256withECDSA")
+                      verifier (Signature/getInstance alg)]
+                  (.initVerify verifier leaf-pk)
+                  (.update verifier ^bytes signed-data)
+                  (if (.verify verifier ^bytes sig-bytes)
+                    {:ok? true
+                     :root-fingerprint root-fp
+                     :leaf-fingerprint (sha256-hex (.getEncoded leaf))}
+                    {:ok? false :error :faucet-attstmt-sig-invalid}))))
+            (catch clojure.lang.ExceptionInfo e
+              {:ok? false :error (or (:error (ex-data e)) :faucet-attestation-x5c-invalid)})
+            (catch Throwable _
+              {:ok? false :error :faucet-attestation-x5c-invalid}))
+          :cljs
+          (let [now-ms (or (:cert-now-ms opts) (:now-ms opts))
+                leaf-spki-fallback (:leaf-spki-fallback opts)
+                root-fp (sha256-hex (last ders))
+                leaf-fp (sha256-hex (first ders))]
+            (if-not (contains? trusted-root-fps root-fp)
+              {:ok? false :error :faucet-attestation-root-untrusted :root-fingerprint root-fp}
+              (let [signed-data (fressian/concat-bytes auth-data-bytes client-data-hash-bytes)]
+                (if (and node-crypto (.-X509Certificate node-crypto))
+                  (try
+                    (let [X509 (.-X509Certificate node-crypto)
+                          certs (mapv #(new X509 (js/Buffer.from %)) ders)
+                          now (long (if (and (number? now-ms) (>= (long now-ms) 946684800000))
+                                      now-ms
+                                      (.now js/Date)))]
+                      (doseq [c certs]
+                        (let [vf (js/Date.parse (.-validFrom c))
+                              vt (js/Date.parse (.-validTo c))]
+                          (when (or (js/isNaN vf) (js/isNaN vt) (< now vf) (> now vt))
+                            (throw (ex-info "cert expired or not yet valid" {:error :faucet-attestation-x5c-expired})))))
+                      (doseq [i (range (dec (count certs)))]
+                        (when-not (.verify (nth certs i) (.-publicKey (nth certs (inc i))))
+                          (throw (ex-info "chain sig failed" {:error :faucet-attestation-x5c-invalid}))))
+                      (let [leaf-pub (.-publicKey (first certs))
+                            ktype (.-asymmetricKeyType leaf-pub)
+                            digest-alg (if (= ktype "ed25519") nil "sha256")
+                            ok? (.verify node-crypto digest-alg (js/Buffer.from signed-data) leaf-pub (js/Buffer.from sig-bytes))]
+                        (if ok?
+                          {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
+                          {:ok? false :error :faucet-attstmt-sig-invalid})))
+                    (catch :default e
+                      {:ok? false :error (or (:error (ex-data e)) :faucet-attestation-x5c-invalid)}))
+                  (if (and leaf-spki-fallback
+                           (verify leaf-spki-fallback signed-data sig-bytes))
+                    {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
+                    {:ok? false :error :faucet-attstmt-sig-invalid}))))))))))
