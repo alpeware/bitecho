@@ -201,7 +201,7 @@
                                     (= cost (:total_ech_metered ssum))
                                     (false? (:ok? er1))
                                     (= :storage-voucher-insufficient (:error er1))
-                                    (= :diagnose (get-in er1 [:diagnose :effect]))
+                                    (= :fx/diagnose (get-in er1 [:diagnose :fx/type]))
                                     (true? (:ok? er2))
                                     (= cost (:charged-ech er2))
                                     (true? (:ok? er3))
@@ -238,7 +238,7 @@
         (is (false? (:admitted? r)))
         (is (= 402 (:status r)))
         (is (= :storage-rpc-enforcement-required (:error r)))
-        (is (= :diagnose (get-in r [:diagnose :effect]))))
+        (is (= :fx/diagnose (get-in r [:diagnose :fx/type]))))
 
       ;; H1: Spoofed :replicated? true on GET/HEAD NEVER bypasses :enforce private blob check
       (doseq [m [:GET :HEAD]]
@@ -252,7 +252,7 @@
           (is (false? (:admitted? r)))
           (is (= 402 (:status r)))
           (is (= :blob-not-in-public-allowlist (:error r)))
-          (is (= :diagnose (get-in r [:diagnose :effect])))))
+          (is (= :fx/diagnose (get-in r [:diagnose :fx/type])))))
 
       ;; Enforce mode rejects client POST fail-closed with 402 + :diagnose
       (let [r (infra/evaluate-http-artifact-enforcement
@@ -260,7 +260,7 @@
         (is (false? (:admitted? r)))
         (is (= 402 (:status r)))
         (is (= :storage-rpc-enforcement-required (:error r)))
-        (is (= :diagnose (get-in r [:diagnose :effect]))))
+        (is (= :fx/diagnose (get-in r [:diagnose :fx/type]))))
 
       ;; Enforce mode rejects private GET /artifact/v1/blob/<cid> fail-closed with 402 + :diagnose
       (let [r (infra/evaluate-http-artifact-enforcement
@@ -271,7 +271,7 @@
         (is (false? (:admitted? r)))
         (is (= 402 (:status r)))
         (is (= :blob-not-in-public-allowlist (:error r)))
-        (is (= :diagnose (get-in r [:diagnose :effect]))))
+        (is (= :fx/diagnose (get-in r [:diagnose :fx/type]))))
 
       ;; Enforce mode allows allowlisted public CID and exempt static public-web/bootstrap/health paths
       (doseq [p [(str "/artifact/v1/blob/" pub-cid)

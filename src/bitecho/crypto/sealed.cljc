@@ -84,7 +84,7 @@
          {:ok? false
           :error "pqc-suite-required"
           :diagnose {:type :diagnose
-                     :effect :diagnose
+                     :fx/type :fx/diagnose
                      :reason :pqc-suite-required
                      :caller-suites (vec caller-list)
                      :callee-suites (vec callee-set)}
@@ -855,7 +855,7 @@
                        {:ok? false
                         :error :pqc-x25519-failed
                         :message #?(:clj (.getMessage t) :cljs (.-message t))
-                        :diagnose {:effect :diagnose :reason :pqc-x25519-failed}}))]
+                        :diagnose {:fx/type :fx/diagnose :reason :pqc-x25519-failed}}))]
     (if-not (:ok? x25519-res)
       x25519-res
       (let [norm-role (case role

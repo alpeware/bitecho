@@ -1704,7 +1704,7 @@
              :canonical-verbs canon-list
              :hint (str "Top-level CLI verb '" v "' has been retired. Use canonical '" repl
                         "' (or '" ctl-alt "' against a running 'serve' daemon).")
-             :diagnose {:effect :diagnose
+             :diagnose {:fx/type :fx/diagnose
                         :reason :deprecated-top-level-verb
                         :verb v
                         :canonical-replacement repl}})
@@ -1714,7 +1714,7 @@
            :canonical-verbs canon-list
            :hint (str "Unknown top-level CLI verb '" v "'. Valid top-level verbs: "
                       (str/join ", " canon-list) ".")
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :unknown-top-level-verb
                       :verb v}})))))
 
@@ -1771,7 +1771,7 @@
   (let [entry (get legacy-verb-desugar-table verb)]
     (if (and entry (not (contains? canonical-cli-verbs-set verb)))
       {:deprecated? true
-       :diagnostics [{:effect :diagnose
+       :diagnostics [{:fx/type :fx/diagnose
                       :reason :legacy-verb-used
                       :legacy-verb verb
                       :canonical-verb (:canonical entry)}]}
@@ -1897,7 +1897,7 @@
     (if need-rotate?
       (let [next-ino (inc (long (or (:next-ino fs) 2)))
             new-ino (long (or (:next-ino fs) 2))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :reason :events-log-rotated
                   :rotated-bytes (count cur)
                   :max-bytes cap}]

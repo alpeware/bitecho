@@ -115,7 +115,7 @@
 (defn- make-error-outcome
   [reason behavior-cid fuel-budget fuel-used extra]
   (let [safe-budget (if (integer? fuel-budget) (long fuel-budget) 0)
-        diag (merge {:effect :diagnose
+        diag (merge {:fx/type :fx/diagnose
                      :type :diagnose
                      :reason reason
                      :behavior-cid behavior-cid
@@ -287,7 +287,7 @@
       (not ok?)
       (let [reason (or (:failure-type outcome) (:error outcome) :executor-failed)
             diags (vec (or (seq (:diagnostics outcome))
-                           [{:effect :diagnose
+                           [{:fx/type :fx/diagnose
                              :type :diagnose
                              :reason reason
                              :behavior-cid (:behavior-cid outcome)}]))
@@ -301,7 +301,7 @@
 
       (some forbidden-effect? prop-effects)
       (let [bad (first (filter forbidden-effect? prop-effects))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :store-write-denied
                   :behavior-cid (:behavior-cid outcome)

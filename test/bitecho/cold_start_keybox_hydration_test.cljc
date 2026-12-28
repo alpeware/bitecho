@@ -44,7 +44,7 @@
                                           "now_ms" 1797720000000}
                                          {:now-ms 1797720000000})
                                    fetch-fx (filter #(= :http/fetch-keybox-bundle (:effect %)) (:effects prep))
-                                   diag-fx (filter #(= :diagnose (:effect %)) (:effects prep))]
+                                   diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects prep))]
                                (and (= :missing-key (:status resolved))
                                     (= ep (:key-epoch resolved))
                                     (false? (:ok? prep))

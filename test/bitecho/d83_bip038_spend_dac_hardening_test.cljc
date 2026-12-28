@@ -335,10 +335,10 @@
                        (= charge1 (get-in l1 [:spent (:dac-id dac)]))
                        (false? (:ok? r-replay))
                        (= :voucher-replay (:error r-replay))
-                       (= :diagnose (get-in r-replay [:diagnose :effect]))
+                       (= :fx/diagnose (get-in r-replay [:diagnose :fx/type]))
                        (false? (:ok? r-over))
                        (= :voucher-cap-exceeded (:error r-over))
-                       (= :diagnose (get-in r-over [:diagnose :effect]))))))]
+                       (= :fx/diagnose (get-in r-over [:diagnose :fx/type]))))))]
       (is (:pass? res) (pr-str res)))))
 
 ;; =============================================================================

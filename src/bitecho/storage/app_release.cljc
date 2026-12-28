@@ -562,7 +562,7 @@
                                :reason (name (or (get-in tr-res [:effects 0 :cause]) (:error tr-res)))
                                :effects (:effects tr-res)}
                               (let [legacy-fx (when-not trust-bound?
-                                                [{:effect :fx/diagnose
+                                                [{:fx/type :fx/diagnose
                                                   :code :app-release-legacy-unbound-tolerated
                                                   :severity :info
                                                   :release-cid (:release-cid sig-res)

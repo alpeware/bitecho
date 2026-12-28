@@ -369,7 +369,7 @@
                  (integer? eff-take-bps) (<= 0 eff-take-bps burn/max-settlement-take-bps))
       {:ok? false
        :error :invalid-bounty-predicate-spec
-       :diagnostics [{:effect :diagnose
+       :diagnostics [{:fx/type :fx/diagnose
                       :code :invalid-bounty-predicate-spec
                       :count 1
                       :detail {:bounty-id bid
@@ -448,7 +448,7 @@
         (if-not (puzzle/sci-loaded?)
           {:ok? false
            :error :sci-runtime-not-loaded
-           :diagnostics [{:effect :diagnose :code :sci-runtime-not-loaded :count 1 :detail {:bounty-id bid}}]}
+           :diagnostics [{:fx/type :fx/diagnose :code :sci-runtime-not-loaded :count 1 :detail {:bounty-id bid}}]}
           {:ok? true
            :predicate-src pred-src
            :predicate-sha256 sha256-hex
@@ -500,7 +500,7 @@
    :error err-kw
    :payout-ech 0
    :take-burned-ech 0
-   :diagnostics [{:effect :diagnose
+   :diagnostics [{:fx/type :fx/diagnose
                   :code err-kw
                   :count 1
                   :detail detail}]})

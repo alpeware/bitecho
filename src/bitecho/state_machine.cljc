@@ -471,7 +471,7 @@
          res (principal/apply-rotation-binding reg record dsa-provider)]
      (if-not (:ok? res)
        (let [reason (or (:error res) :principal-rotation-rejected)
-             diag (merge {:type :diagnose :effect :diagnose :reason reason}
+             diag (merge {:type :diagnose :fx/type :fx/diagnose :reason reason}
                          (when (map? (:diagnose res)) (:diagnose res)))]
          (assoc res
                 :diagnose diag
@@ -1493,7 +1493,7 @@
                         (assoc-in [:config :mesh-nodes] new-mesh)
                         (update-in [:diagnostics :validator-set-promoted] (fnil inc 0)))
                 diag {:type :diagnose
-                      :effect :diagnose
+                      :fx/type :fx/diagnose
                       :reason :validator-set-promoted
                       :epoch ep
                       :committee new-vals
@@ -2044,7 +2044,7 @@
     (if replay?
       {:state (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
        :commands [{:type :diagnose
-                   :effect :diagnose
+                   :fx/type :fx/diagnose
                    :reason :network-replay-rejected
                    :expected-network-uri (state-network-uri state)}]}
       (if expired-gossip?
@@ -2053,7 +2053,7 @@
         (if invalid-transfer-gossip?
           {:state (update-in state [:diagnostics :invalid-transfer-gossip-rejected] (fnil inc 0))
            :commands [{:type :diagnose
-                       :effect :diagnose
+                       :fx/type :fx/diagnose
                        :reason :invalid-transfer-gossip-rejected
                        :message-id msg-id}]}
           (if (and (some? msg-id) valid-burn? valid-signature?)
@@ -2715,7 +2715,7 @@
 
 (defn- diag-cmd
   ([reason] (diag-cmd reason nil))
-  ([reason extra] (merge {:type :diagnose :effect :diagnose :reason reason} extra)))
+  ([reason extra] (merge {:type :diagnose :fx/type :fx/diagnose :reason reason} extra)))
 
 (defn- diag-reject
   ([state reason] (diag-reject state reason nil))
@@ -3479,7 +3479,7 @@
         replay? (or (foreign-network-replay? state payload-data)
                     (foreign-network-replay? state transfer-map))
         replay-cmd {:type :diagnose
-                    :effect :diagnose
+                    :fx/type :fx/diagnose
                     :reason :network-replay-rejected
                     :expected-network-uri (state-network-uri state)
                     :actual-network-uri (or (:network-uri transfer-map) (:network-uri payload-data))}]
@@ -4096,7 +4096,7 @@
         (cond
           (not (:ok? bounty-opts))
           {:state (update-in state [:diagnostics :invalid-bounty-escrow-lock] (fnil inc 0))
-           :commands [{:type :diagnose :effect :diagnose :reason :invalid-bounty-escrow-lock :error (:error bounty-opts)}]}
+           :commands [{:type :diagnose :fx/type :fx/diagnose :reason :invalid-bounty-escrow-lock :error (:error bounty-opts)}]}
 
           (or (nil? payer-hex) (nil? receiver-hex) (= payer-hex receiver-hex)
               (not (integer? amount)) (not (pos? amount))
@@ -4156,18 +4156,18 @@
                                 (or (:epoch event) (:epoch state) 0)))]
       (if-not (and escrow (= :locked (:status escrow)))
         {:state (update-in state [:diagnostics :release-intent-escrow-not-found] (fnil inc 0))
-         :commands [{:effect :diagnose :reason :release-intent-escrow-not-found :escrow-id escrow-id}]}
+         :commands [{:fx/type :fx/diagnose :reason :release-intent-escrow-not-found :escrow-id escrow-id}]}
         (let [{:keys [amount tb-res replay-ok? eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth? solution sender-hex]}
               (eval-escrow-release-auth state escrow escrow-id event current-epoch :event
                                         #(payer-write-authorized? state event %1 %2))]
           (cond
             (not replay-ok?)
             {:state (update-in state [:diagnostics :bounty-escrow-replay-rejected] (fnil inc 0))
-             :commands [{:type :diagnose :effect :diagnose :reason :bounty-escrow-replay-rejected :escrow-id escrow-id}]}
+             :commands [{:type :diagnose :fx/type :fx/diagnose :reason :bounty-escrow-replay-rejected :escrow-id escrow-id}]}
 
             (or (not (:ok? tb-res)) (not (pos? amount)))
             {:state (update-in state [:diagnostics :rejected-release-intents] (fnil inc 0))
-             :commands [{:type :diagnose :effect :diagnose :reason (or (:error tb-res) :invalid-escrow-amount) :escrow-id escrow-id}]}
+             :commands [{:type :diagnose :fx/type :fx/diagnose :reason (or (:error tb-res) :invalid-escrow-amount) :escrow-id escrow-id}]}
 
             (not (or payer-auth? preimage-auth? puzzle-auth?))
             {:state (-> state
@@ -4207,7 +4207,7 @@
               (if (:ok? rel)
                 {:state (:state rel) :commands []}
                 {:state (fail-rcpt state (:error rel))
-                 :commands [{:type :diagnose :effect :diagnose :reason (:error rel) :escrow-id escrow-id}]}))))))))
+                 :commands [{:type :diagnose :fx/type :fx/diagnose :reason (:error rel) :escrow-id escrow-id}]}))))))))
 
 (defn- handle-refund-intent
   "Handles request to refund escrowed funds on timeout or receiver voluntary refund."
@@ -5404,7 +5404,7 @@
              :threshold (or (get-in state [:config :w4-ms-threshold]) 2)}
         [pol' fx] (receipt/transition-physics-receipt-policy pol p-ev ctx)
         st' (reduce (fn [s f]
-                      (if (= :diagnose (:effect f))
+                      (if (fx/diagnose? f)
                         (update-in s [:diagnostics (or (:reason f) :physics-policy-diagnose)] (fnil inc 0))
                         s))
                     (assoc state :physics-receipt-policy pol')
@@ -5466,7 +5466,7 @@
                (= :htlc-lock ev-type) (assoc :payer actor-hex)
                (= :htlc-claim ev-type) (assoc :caller actor-hex))
         reject #(do {:state state
-                     :commands [{:type :diagnose :effect :diagnose :reason :htlc-tx-rejected :verb ev-type :error %}]})]
+                     :commands [{:type :diagnose :fx/type :fx/diagnose :reason :htlc-tx-rejected :verb ev-type :error %}]})]
     (cond
       (and (not= :htlc-refund ev-type) (not (htlc-actor-authorized? state event actor-hex sender-hex)))
       (reject :htlc-unauthorized)

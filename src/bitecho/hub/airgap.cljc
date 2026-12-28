@@ -212,7 +212,7 @@
                   :stdout-events (:stdout-events reduced)}
            ack-skipped?
            (assoc :effects [{:type :diagnose
-                             :effect :diagnose
+                             :fx/type :fx/diagnose
                              :reason :keystore-locked-ack-skipped
                              :max-relay-seq max-relay-seq}])
            (seq (:p2p-dials reduced))

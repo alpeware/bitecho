@@ -224,7 +224,7 @@
                              :data {:y 2 :x 1}
                              :now-ms 1020})
           audit2 (first (filter #(= :audit (:effect %)) fx2))]
-      (is (= :stale-generation-ignored (:reason (first (filter #(= :diagnose (:effect %)) fx-stale)))))
+      (is (= :stale-generation-ignored (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-stale)))))
       (is (some? (get-in r-stale [:plugins "svc-a" :in-flight])))
       (is (empty? (get-in r2 [:plugins "svc-a" :applied-req-ids])))
       ;; Canonical Fressian result-sha256 is key-order invariant

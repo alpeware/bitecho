@@ -42,7 +42,7 @@
         ok (fn [mode tier] {:ok? true :mode mode :tier tier :diagnostics []})
         fail (fn [err detail hint]
                {:ok? false :error err :detail detail :hint hint
-                :diagnostics [{:effect :diagnose :reason err :detail detail :hint hint}]})]
+                :diagnostics [{:fx/type :fx/diagnose :reason err :detail detail :hint hint}]})]
     (cond
       (true? ephemeral-keystore?) (ok :ephemeral-memory :ephemeral-memory)
       (true? has-encrypted?) (if has-pw?
@@ -325,7 +325,7 @@
                     (if (:ok? legacy-res)
                       (assoc legacy-res
                              :legacy-salsa20-ctr? true
-                             :diagnose {:effect :diagnose
+                             :diagnose {:fx/type :fx/diagnose
                                         :reason :keystore-legacy-salsa20-ctr-opened})
                       std-res))
                   std-res)
@@ -403,17 +403,17 @@
      (if (not= 32 (fressian/count-bytes dsa-seed))
        {:ok? false
         :error :invalid-mldsa65-seed
-        :diagnose {:effect :diagnose :reason :invalid-mldsa65-seed}}
+        :diagnose {:fx/type :fx/diagnose :reason :invalid-mldsa65-seed}}
        (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
          (if-not (:ok? dsa-kp)
            {:ok? false
             :error :mldsa65-keygen-failed
-            :diagnose {:effect :diagnose :reason :mldsa65-keygen-failed}}
+            :diagnose {:fx/type :fx/diagnose :reason :mldsa65-keygen-failed}}
            (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))]
              (if-not (:ok? derived)
                {:ok? false
                 :error :principal-derivation-failed
-                :diagnose {:effect :diagnose :reason :principal-derivation-failed}}
+                :diagnose {:fx/type :fx/diagnose :reason :principal-derivation-failed}}
                (let [pid (:principal-id derived)
                      pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
                      seed-hex (str/lower-case (fressian/bytes->hex dsa-seed))]
@@ -445,14 +445,14 @@
        (let [err (or (:error opened) :invalid-passphrase-or-corrupt)]
          {:ok? false
           :error err
-          :diagnose {:effect :diagnose :reason :keystore-unlock-failed :detail (name err)}})
+          :diagnose {:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail (name err)}})
        (let [existing (open-keystore-mldsa65 opened _dsa-provider)]
          (cond
            (not (:ok? existing))
            (let [err (or (:error existing) :invalid-mldsa65-seed)]
              {:ok? false
               :error err
-              :diagnose {:effect :diagnose :reason :mldsa65-keystore-corrupt :detail (name err)}})
+              :diagnose {:fx/type :fx/diagnose :reason :mldsa65-keystore-corrupt :detail (name err)}})
 
            (:present? existing)
            {:ok? true
@@ -471,7 +471,7 @@
              (if-not (:ok? dsa-kp)
                {:ok? false
                 :error :mldsa65-keygen-failed
-                :diagnose {:effect :diagnose :reason :mldsa65-keygen-failed}}
+                :diagnose {:fx/type :fx/diagnose :reason :mldsa65-keygen-failed}}
                (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
                      pid (:principal-id derived)
                      pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
@@ -494,7 +494,7 @@
                               (= pid (:principal-id verify-dsa)))
                    {:ok? false
                     :error :keystore-roundtrip-verification-failed
-                    :diagnose {:effect :diagnose :reason :keystore-roundtrip-verification-failed}}
+                    :diagnose {:fx/type :fx/diagnose :reason :keystore-roundtrip-verification-failed}}
                    {:ok? true
                     :already-provisioned? false
                     :modified? true
@@ -526,13 +526,13 @@
        {:ok? false
         :error :identity-not-unlocked
         :message "Identity public key is missing or invalid; unlock your identity first."
-        :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+        :diagnose {:fx/type :fx/diagnose :reason :identity-not-unlocked}}
 
        (not (or has-raw-sk? has-pre-sig?))
        {:ok? false
         :error :identity-not-unlocked
         :message "Identity is locked (missing Ed25519 signer); unlock your identity before rotating to ML-DSA-65."
-        :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+        :diagnose {:fx/type :fx/diagnose :reason :identity-not-unlocked}}
 
        :else
        (let [use-kp? (and (map? mldsa65-keypair)
@@ -548,7 +548,7 @@
          (if-not (:ok? dsa-kp)
            {:ok? false
             :error :mldsa65-keygen-failed
-            :diagnose {:effect :diagnose :reason :mldsa65-keygen-failed}}
+            :diagnose {:fx/type :fx/diagnose :reason :mldsa65-keygen-failed}}
            (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
                  new-pid (:principal-id derived)
                  ed-pub-bytes (fressian/hex->bytes ed-spki-hex)
@@ -609,7 +609,7 @@
       {:ok? false
        :error :identity-not-unlocked
        :message "Unlock your YubiKey identity first (click Recover YubiKey)."
-       :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+       :diagnose {:fx/type :fx/diagnose :reason :identity-not-unlocked}}
 
       (or (not unlocked?)
           (= :webauthn-locked keystore-tier)
@@ -617,13 +617,13 @@
       {:ok? false
        :error :identity-not-unlocked
        :message "Identity is locked. Click Recover YubiKey to unlock before upgrading to ML-DSA-65."
-       :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+       :diagnose {:fx/type :fx/diagnose :reason :identity-not-unlocked}}
 
       (not yubikey-backed?)
       {:ok? false
        :error :yubikey-prf-required
        :message "YubiKey hardware identity is required for ML-DSA-65 upgrade (ephemeral/WebCrypto-only sessions cannot upgrade without YubiKey PRF)."
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :yubikey-prf-required
                   :tier keystore-tier}}
 
@@ -631,7 +631,7 @@
       {:ok? false
        :error :epoch-not-synced
        :message "Light node epoch is not synced yet (epoch <= 0). Connect to the network and wait for epoch sync before upgrading."
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :epoch-not-synced
                   :epoch epoch}}
 
@@ -674,7 +674,7 @@
            {:ok? false
             :error :prf-output-missing
             :message "YubiKey PRF output missing or invalid; ensure your YubiKey supports WebAuthn PRF."
-            :diagnose {:effect :diagnose :reason :prf-output-missing}}
+            :diagnose {:fx/type :fx/diagnose :reason :prf-output-missing}}
            (let [bundle (build-v0-to-mldsa65-rotation-bundle
                          (cond-> {:ed25519-pubkey-hex (:prev-principal-id pre)
                                   :ed25519-privkey-bytes ed25519-privkey-bytes
@@ -692,7 +692,7 @@
                  {:ok? false
                   :error :mldsa65-principal-mismatch
                   :message "Derived ML-DSA-65 principal ID mismatch."
-                  :diagnose {:effect :diagnose :reason :mldsa65-principal-mismatch}}
+                  :diagnose {:fx/type :fx/diagnose :reason :mldsa65-principal-mismatch}}
                  bundle)))))))))
 
 (defn rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
@@ -879,17 +879,17 @@
        (not (and (integer? kseq) (pos? (long kseq))))
        {:ok? false
         :error :invalid-kem-seq
-        :diagnose {:effect :diagnose :reason :invalid-kem-seq}}
+        :diagnose {:fx/type :fx/diagnose :reason :invalid-kem-seq}}
 
        (not= 32 (fressian/count-bytes x-seed))
        {:ok? false
         :error :invalid-x25519-seed
-        :diagnose {:effect :diagnose :reason :invalid-x25519-seed}}
+        :diagnose {:fx/type :fx/diagnose :reason :invalid-x25519-seed}}
 
        (not= 64 (fressian/count-bytes m-seed))
        {:ok? false
         :error :invalid-mlkem768-seed
-        :diagnose {:effect :diagnose :reason :invalid-mlkem768-seed}}
+        :diagnose {:fx/type :fx/diagnose :reason :invalid-mlkem768-seed}}
 
        :else
        (let [x-kp (sealed/x25519-keypair-from-seed x-seed)
@@ -898,7 +898,7 @@
                       (true? (:ok? m-kp)) (:public-key m-kp) (:private-key m-kp))
            {:ok? false
             :error :kem-keygen-failed
-            :diagnose {:effect :diagnose :reason :kem-keygen-failed}}
+            :diagnose {:fx/type :fx/diagnose :reason :kem-keygen-failed}}
            (let [raw-kem {:kem/seq (long kseq)
                           :kem/alg sb/hybrid-kem-keys-alg
                           :x25519-pub (:public x-kp)
@@ -991,14 +991,14 @@
      (if-not (:ok? opened)
        {:ok? false
         :error :keystore-unlock-failed
-        :diagnose {:effect :diagnose
+        :diagnose {:fx/type :fx/diagnose
                    :reason :keystore-unlock-failed
                    :detail (:error opened)}}
        (let [existing (open-keystore-kem-keys opened kem-provider)]
          (if-not (:ok? existing)
            {:ok? false
             :error (:error existing)
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason (:error existing)}}
            (if (and (some? kem-seq) (or (not (integer? kem-seq)) (not (pos? (long kem-seq)))))
              {:ok? false
@@ -1031,7 +1031,7 @@
                      (if-not (:ok? fresh)
                        {:ok? false
                         :error (:error fresh)
-                        :diagnose (or (:diagnose fresh) {:effect :diagnose :reason (:error fresh)})}
+                        :diagnose (or (:diagnose fresh) {:fx/type :fx/diagnose :reason (:error fresh)})}
                        (let [iters (long (or iterations
                                              (get-in keystore-map [:kdf :iterations])
                                              min-kdf-iterations))
@@ -1052,7 +1052,7 @@
                                       (= (:kem-keys fresh) (:kem-keys verify-kem)))
                            {:ok? false
                             :error :keystore-kem-verify-failed
-                            :diagnose {:effect :diagnose :reason :keystore-kem-verify-failed}}
+                            :diagnose {:fx/type :fx/diagnose :reason :keystore-kem-verify-failed}}
                            {:ok? true
                             :modified? true
                             :already-provisioned? false
@@ -1084,17 +1084,17 @@
       (nil? key-provider)
       {:ok? false
        :error :hardware-unlock-required
-       :diagnose {:effect :diagnose :reason :hardware-unlock-required}}
+       :diagnose {:fx/type :fx/diagnose :reason :hardware-unlock-required}}
 
       (and (some? kem-seq) (or (not (integer? kem-seq)) (not (pos? (long kem-seq)))))
       {:ok? false
        :error :invalid-kem-seq
-       :diagnose {:effect :diagnose :reason :invalid-kem-seq}}
+       :diagnose {:fx/type :fx/diagnose :reason :invalid-kem-seq}}
 
       (and norm-existing rot? (some? kem-seq) (<= (long kem-seq) cur-seq))
       {:ok? false
        :error :invalid-kem-seq
-       :diagnose {:effect :diagnose :reason :invalid-kem-seq :current-seq cur-seq :requested-seq (long kem-seq)}}
+       :diagnose {:fx/type :fx/diagnose :reason :invalid-kem-seq :current-seq cur-seq :requested-seq (long kem-seq)}}
 
       :else
       (let [domain-key (derive-domain-key key-provider "bitecho-kem-seed-v1")]
@@ -1103,14 +1103,14 @@
           (let [err (or (:error domain-key) :hardware-unlock-required)]
             {:ok? false
              :error err
-             :diagnose {:effect :diagnose :reason err}})
+             :diagnose {:fx/type :fx/diagnose :reason err}})
 
           (or (nil? domain-key)
               (not (fressian/bytes? domain-key))
               (< (fressian/count-bytes domain-key) 32))
           {:ok? false
            :error :kem-seed-missing
-           :diagnose {:effect :diagnose :reason :kem-seed-missing}}
+           :diagnose {:fx/type :fx/diagnose :reason :kem-seed-missing}}
 
           :else
           (let [idempotent? (boolean (and norm-existing (not rot?)))
@@ -1140,11 +1140,11 @@
             (if-not (:ok? fresh)
               {:ok? false
                :error (:error fresh)
-               :diagnose (or (:diagnose fresh) {:effect :diagnose :reason (:error fresh)})}
+               :diagnose (or (:diagnose fresh) {:fx/type :fx/diagnose :reason (:error fresh)})}
               (if (and idempotent? (not= (:kem-keys fresh) norm-existing))
                 {:ok? false
                  :error :kem-keys-mismatch
-                 :diagnose {:effect :diagnose :reason :kem-keys-mismatch :kem-seq target-seq}}
+                 :diagnose {:fx/type :fx/diagnose :reason :kem-keys-mismatch :kem-seq target-seq}}
                 (let [eff-member-id (let [raw-id (or member-id
                                                      (when-let [pk (public-key key-provider)]
                                                        (pubkey-hex->spki-hex pk)))]
@@ -1221,14 +1221,14 @@
           (not= 32 (fressian/count-bytes epoch-master-key)))
       {:ok? false
        :error :invalid-archival-keybox
-       :diagnose {:effect :diagnose :reason :invalid-archival-keybox}}
+       :diagnose {:fx/type :fx/diagnose :reason :invalid-archival-keybox}}
 
       :else
       (let [opened (open-keystore-edn keystore-map passphrase)]
         (if-not (:ok? opened)
           {:ok? false
            :error (or (:error opened) :invalid-passphrase-or-corrupt)
-           :diagnose {:effect :diagnose :reason :keystore-unlock-failed}}
+           :diagnose {:fx/type :fx/diagnose :reason :keystore-unlock-failed}}
           (let [prev-meta (or (:metadata opened) {})
                 mk-hex (str/lower-case (fressian/bytes->hex epoch-master-key))
                 entry (cond-> {:epoch-master-key-hex mk-hex}
@@ -1252,7 +1252,7 @@
                                            str/lower-case)))
               {:ok? false
                :error :keystore-archival-verify-failed
-               :diagnose {:effect :diagnose :reason :keystore-archival-verify-failed}}
+               :diagnose {:fx/type :fx/diagnose :reason :keystore-archival-verify-failed}}
               {:ok? true
                :subnet-id norm-sub
                :key-epoch ep-n

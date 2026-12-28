@@ -115,7 +115,7 @@
                                   true)
                       drop-ok? (if (= cmd :drop)
                                  (and (= (:dropped st') (inc expected-drops))
-                                      (some #(= :diagnose (:effect %)) effs))
+                                      (some #(= :fx/diagnose (:fx/type %)) effs))
                                  true)]
                   {:st st'
                    :max-gen (max max-gen (:generation st'))
@@ -214,7 +214,7 @@
           (pos? (count (:answers decoded-resp)))
           (if relay-attack?
             (and (some #(str/starts-with? % "550") (:responses rcpt-res))
-                 (some #(= :diagnose (:effect %)) (:effects rcpt-res)))
+                 (some #(= :fx/diagnose (:fx/type %)) (:effects rcpt-res)))
             (some #(str/starts-with? % "250") (:responses rcpt-res)))
           (true? (:ok? (data/verify-pointer norm-ptr)))))))
 

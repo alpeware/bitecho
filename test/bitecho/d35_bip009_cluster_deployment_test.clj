@@ -186,7 +186,7 @@
             (= "0000000000000000000000000000000000000000000000000000000000000000"
                (:active-code-cid st1))
             (= 1 (get-in st1 [:diagnostics :code-switch-rejected]))
-            (some #(and (= :diagnose (:effect %))
+            (some #(and (= :fx/diagnose (:fx/type %))
                         (= :code-verification-failed (:reason %)))
                   (:effects res)))))))
 
@@ -336,7 +336,7 @@
        (and (false? (:delivered? res))
             (= [:validator-udp :https-relay] (:transports-tried res))
             (= 1 (get-in st1 [:diagnostics :control-plane-transports-exhausted]))
-            (some #(and (= :diagnose (:effect %))
+            (some #(and (= :fx/diagnose (:fx/type %))
                         (= :control-plane-transports-exhausted (:reason %)))
                   (:effects res)))))))
 

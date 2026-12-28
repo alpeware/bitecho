@@ -228,7 +228,7 @@
          v1-retired {:ok? false
                      :error :env2-v1-wire-retired
                      :wire-version :v1
-                     :diagnose {:effect :diagnose
+                     :diagnose {:fx/type :fx/diagnose
                                 :type :diagnose
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
@@ -238,11 +238,11 @@
                        (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
                          (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
                            {:ok? true :msg unwrapped :wire-version :v2 :peer-id (:sender u) :effects (:effects u-res)}
-                           (let [d {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}]
+                           (let [d {:fx/type :fx/diagnose :type :diagnose :reason :wire-ingress-decode-dropped}]
                              {:ok? false :error :wire-ingress-decode-dropped :wire-version :v2
                               :diagnose d :effects (conj (vec (:effects u-res)) d)}))
                          (let [err (or (:error u-res) :env2-invalid-signed-envelope)
-                               d (or (:diagnose u-res) {:effect :diagnose :type :diagnose :reason err})]
+                               d (or (:diagnose u-res) {:fx/type :fx/diagnose :type :diagnose :reason err})]
                            {:ok? false :error err :wire-version :v2
                             :diagnose d :effects (vec (or (seq (:effects u-res)) [d]))}))))]
      (cond
@@ -264,7 +264,7 @@
                    {:ok? false
                     :error :wire-ingress-decode-dropped
                     :wire-version :v1
-                    :diagnose {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
+                    :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
 
        (env2-candidate-map? raw-payload-or-event)
        (verify-v2 raw-payload-or-event nil)
@@ -279,7 +279,7 @@
            {:ok? false
             :error :wire-ingress-decode-dropped
             :wire-version :v1
-            :diagnose {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
+            :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Chain-State Quorum Sync Handler

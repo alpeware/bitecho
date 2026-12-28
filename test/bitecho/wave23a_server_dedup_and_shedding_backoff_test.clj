@@ -100,7 +100,7 @@
                             (and (false? (:persist? res))
                                  (true? (:backed-off? res))
                                  (= 1 (count (:effects res)))
-                                 (= :diagnose (:effect (first (:effects res))))
+                                 (= :fx/diagnose (:fx/type (first (:effects res))))
                                  (= :snapshot-encode-backoff-shedding (:reason (first (:effects res))))
                                  (= tier (:pressure-state (first (:effects res)))))
 

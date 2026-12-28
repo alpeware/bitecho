@@ -94,7 +94,7 @@
                        (false? (:allowed? r-legacy))
                        (= 410 (:status r-legacy))
                        (= :legacy-http-sunset (:error r-legacy))
-                       (= :diagnose (get-in r-legacy [:diagnose :effect]))))))]
+                       (= :fx/diagnose (get-in r-legacy [:diagnose :fx/type]))))))]
       (is (:pass? res) (pr-str res))))
 
   (testing "select-transport-route targets /relay/v1/send (not /rpc/v1) for HTTP fallback"

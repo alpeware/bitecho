@@ -139,7 +139,7 @@
                   (if-not (:ok? w-res)
                     (let [err (or (:error w-res) :env2-sign-failed)
                           diag (or (:diagnose w-res)
-                                   {:effect :diagnose :type :diagnose :reason err})]
+                                   {:fx/type :fx/diagnose :type :diagnose :reason err})]
                       (when-let [sa (:state-atom eff)]
                         (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
                       (if-let [od! (:on-diagnose! eff)]
@@ -1015,7 +1015,7 @@
            (let [b (Files/readAllBytes (.toPath f))]
              (when (pos? (alength b))
                (if (fressian/nippy-payload? b)
-                 (let [eff {:effect :diagnose
+                 (let [eff {:fx/type :fx/diagnose
                             :reason :legacy-nippy-snapshot-rejected
                             :error "legacy-nippy-snapshot-rejected"
                             :state-file (str f)}]
@@ -2180,15 +2180,15 @@
         (cond
           (nil? raw-tcp) [0 []]
           (and (integer? raw-tcp) (<= 0 (long raw-tcp) 65535)) [(int raw-tcp) []]
-          :else [0 [{:effect :diagnose :reason :tcp-port-invalid :port raw-tcp}]])
+          :else [0 [{:fx/type :fx/diagnose :reason :tcp-port-invalid :port raw-tcp}]])
         effective-raw-udp (if (some? raw-udp) raw-udp tcp-port)
         [udp-port udp-diags]
         (cond
           (nil? effective-raw-udp) [0 []]
           (not (and (integer? effective-raw-udp) (<= 0 (long effective-raw-udp) 65535)))
-          [0 [{:effect :diagnose :reason :udp-port-invalid :port effective-raw-udp}]]
+          [0 [{:fx/type :fx/diagnose :reason :udp-port-invalid :port effective-raw-udp}]]
           (and (pos? (long effective-raw-udp)) (contains? reserved (int effective-raw-udp)))
-          [0 [{:effect :diagnose :reason :udp-port-collision :port (int effective-raw-udp)}]]
+          [0 [{:fx/type :fx/diagnose :reason :udp-port-collision :port (int effective-raw-udp)}]]
           :else [(int effective-raw-udp) []])]
     {:tcp-port tcp-port
      :udp-port udp-port

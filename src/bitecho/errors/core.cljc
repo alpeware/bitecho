@@ -164,7 +164,7 @@
   (let [canon (if (and (map? err-map) (contains? error-catalog (:error err-map)))
                 err-map
                 (canonical-error err-map {}))]
-    {:effect :diagnose
+    {:fx/type :fx/diagnose
      :type :diagnose
      :reason (:error canon)
      :category (:category canon)

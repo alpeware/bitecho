@@ -97,7 +97,7 @@
                          (= :none (:trusted-dac-anchors echo))
                          (= :cleared (:trusted-dac-anchors-provenance echo))
                          (= 1 (long (get-in st1 [:diagnostics :cleared-trusted-dac-anchors] 0)))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :cleared-trusted-dac-anchors (:reason %)))
                                effs))
 
@@ -108,7 +108,7 @@
                            (= :config (:trusted-dac-anchors-provenance echo))
                            (= (vec (sort persisted-set)) (:trusted-dac-anchors echo))
                            (= 1 (long (get-in st1 [:diagnostics :inherited-trusted-dac-anchors] 0)))
-                           (some #(and (= :diagnose (:effect %))
+                           (some #(and (= :fx/diagnose (:fx/type %))
                                        (= :inherited-trusted-dac-anchors (:reason %)))
                                  effs))
                       (and (empty? (:trusted-dac-anchors st1))
@@ -241,7 +241,7 @@
                        (empty? (:storage-pointers st1))
                        (empty? (:storage-min-seqs st1))
                        (= 1 (long (get-in st1 [:diagnostics :storage-publish-failed] 0)))
-                       (some #(and (= :diagnose (:effect %))
+                       (some #(and (= :fx/diagnose (:fx/type %))
                                    (= :storage-publish-failed (:reason %)))
                              (:effects res))))))
 
@@ -305,7 +305,7 @@
                        (true? (get resp "local_only"))
                        (= 1 (get resp "seq"))
                        (= 1 (long (get-in st1 [:diagnostics :storage-put-local-only] 0)))
-                       (some #(and (= :diagnose (:effect %))
+                       (some #(and (= :fx/diagnose (:fx/type %))
                                    (= :storage-put-local-only (:reason %)))
                              (:effects res))))))
 
@@ -330,7 +330,7 @@
                        (= (name (:category err)) (get wire "category"))
                        (= (:recoverable? err) (get wire "recoverable"))
                        (map? (get wire "detail"))
-                       (= :diagnose (:effect diag))
+                       (= :fx/diagnose (:fx/type diag))
                        (= :diagnose (:type diag))
                        (= code (:reason diag))))))
 
@@ -375,7 +375,7 @@
       (is (true? (get resp "recoverable")))
       (is (map? (get resp "detail")))
       (is (pos? (long (get-in st1 [:diagnostics :session-not-open] 0))))
-      (is (some #(and (= :diagnose (:effect %)) (= :session-not-open (:reason %))) (:effects res)))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :session-not-open (:reason %))) (:effects res)))))
 
   (testing "exec-broadcast with insufficient balance returns canonical validation error with counted Rule 5 :diagnose"
     (let [kp (crypto/generate-keypair "bip022-row9-bcast-seed")

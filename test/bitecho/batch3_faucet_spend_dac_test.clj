@@ -95,7 +95,7 @@
                        (false? (:ok? res))
                        (= :faucet-spend-dac-disabled (:error res))
                        (= 1 (get-in res [:state :diagnostics :faucet-spend-dac-disabled]))
-                       (some #(and (= :diagnose (:effect %))
+                       (some #(and (= :fx/diagnose (:fx/type %))
                                    (= :faucet-spend-dac-disabled (:reason %)))
                              (:effects res))))))
 

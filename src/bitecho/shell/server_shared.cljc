@@ -20,6 +20,7 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.sync :as hub-sync]
@@ -235,7 +236,7 @@
                            :settlement-mode (:settlement-mode pol)}
                     (= :escrow (:settlement-mode pol)) (assoc :recipient-principal prov-pk)))
             [st' reg-fx] (pipeline/register-service state (assoc spec :executor-id :exec/datalog))
-            reg-diags (filterv #(or (= :diagnose (:effect %)) (= :fx/diagnose (:fx/type %))) reg-fx)
+            reg-diags (filterv fx/diagnose? reg-fx)
             gw-st (assoc st'
                          :services (get-in st' [:registry :services])
                          :active-reserves {}
@@ -265,7 +266,7 @@
             (core-mesh/plan-relay-agent-forward @agent-conns plan-or-eff (merge {:skip-bridge? true} plan-opts))
             plan-or-eff)]
       (when (and on-read-denied! (seq denied-read-targets))
-        (on-read-denied! {:effect :diagnose
+        (on-read-denied! {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :subnet-read-denied
                           :subnet subnet-id
@@ -309,7 +310,7 @@
          (and (= :close-resources (:effect eff)) close-fn)
          (try (close-fn (:resources eff)) (catch #?(:clj Exception :cljs :default) _ nil))
 
-         (and (= :diagnose (:effect eff)) on-diagnose-fn)
+         (and (fx/diagnose? eff) on-diagnose-fn)
          (on-diagnose-fn eff)))
      @shell-atom)))
 
@@ -522,7 +523,7 @@
      :state-dir (when flush? state-dir)
      :shell-atom (when flush? shell-atom)
      :effects (if flush?
-                [{:effect :diagnose
+                [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :pointer-snapshot-shutdown-flushed
                   :had-timer? (some? tid)}]
@@ -686,7 +687,7 @@
   [ls-atom msg on-diagnose!]
   (let [cur-gen (:generation @ls-atom)
         effs (step-atom-pair! ls-atom #(core-mesh/transition-ledger-sync % {:type :response :generation cur-gen :response msg}))]
-    (when on-diagnose! (doseq [ef effs :when (= :diagnose (:effect ef))] (on-diagnose! ef)))
+    (when on-diagnose! (doseq [ef effs :when (fx/diagnose? ef)] (on-diagnose! ef)))
     effs))
 
 (defn open-peer-conns-for-query
@@ -910,7 +911,7 @@
       {:ok? true :sender (or pubkey default-sender)}
       {:ok? false
        :error :invalid-peer-artifact-auth
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :http-blob-auth-failed
                   :error :invalid-peer-artifact-auth}})
@@ -1662,7 +1663,7 @@
       (not (:admitted? post-p)) {:ok? false :kind :pressure :gate post-p}
       staged-missing? {:ok? false :kind :staged-missing :status 503
                        :body {"ok" false "error" "admission-control-source-missing"}
-                       :diagnose {:effect :diagnose :reason :admission-control-source-missing :source :staged-unhashed-bytes-atom}
+                       :diagnose {:fx/type :fx/diagnose :reason :admission-control-source-missing :source :staged-unhashed-bytes-atom}
                        :admitted-pressure-diag admitted-p-diag}
       (not (:ok? quota-res)) {:ok? false :kind :quota :status 507
                               :body {"ok" false "error" "chunk-store-quota-exceeded"
@@ -1866,7 +1867,7 @@
 
          :rx-v1
          (let [ph (env2/hash-peer-prefix (:peer-id evt))
-               diag (cond-> {:effect :diagnose
+               diag (cond-> {:fx/type :fx/diagnose
                              :type :diagnose
                              :reason :env2-v1-wire-retired}
                       ph (assoc :peer-hash ph)
@@ -2151,7 +2152,7 @@
           wire-bytes (assoc :wire-bytes wire-bytes)))
       (let [err (or (:error res) (:reason res) :env2-sign-failed)
             diag (or (:diagnose res)
-                     {:effect :diagnose :type :diagnose :reason err :detail err})]
+                     {:fx/type :fx/diagnose :type :diagnose :reason err :detail err})]
         {:ok? false
          :envelope nil
          :wire-version nil
@@ -2214,7 +2215,7 @@
             eff-err (cond retired? :env2-v1-wire-retired
                           (env2-rejection-error? err-kw) err-kw
                           :else :wire-malformed)
-            diag (or (:diagnose u-res) {:effect :diagnose :type :diagnose :reason eff-err})]
+            diag (or (:diagnose u-res) {:fx/type :fx/diagnose :type :diagnose :reason eff-err})]
         {:unwrapped nil
          :wire-version (if retired? :v1 :v2)
          :error eff-err

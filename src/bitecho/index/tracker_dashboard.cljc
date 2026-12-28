@@ -173,7 +173,7 @@
   (if-not (contains? valid-soak-filter-modes mode)
     {:ok? false
      :error :invalid-soak-filter-mode
-     :diagnostics [{:effect :diagnose
+     :diagnostics [{:fx/type :fx/diagnose
                     :reason :invalid-soak-filter-mode
                     :mode mode}]}
     (let [item-vec (vec (or items []))
@@ -200,7 +200,7 @@
            (not (sequential? (:items snapshot))))
      {:ok? false
       :error :invalid-tracker-snapshot
-      :diagnostics [{:effect :diagnose
+      :diagnostics [{:fx/type :fx/diagnose
                      :reason :invalid-tracker-snapshot
                      :schema (when (map? snapshot) (:schema snapshot))}]}
      (let [items (vec (:items snapshot))
@@ -357,7 +357,7 @@
                 (cond
                   prior-seen?
                   (-> acc
-                      (update :diags conj {:effect :diagnose
+                      (update :diags conj {:fx/type :fx/diagnose
                                            :reason :tracker-actor-seq-rollback
                                            :actor actor
                                            :prev-seq prev-seq
@@ -371,7 +371,7 @@
 
                   (not (tracker/optional-actor-tolerated? actor now-ms false))
                   (-> acc
-                      (update :diags conj {:effect :diagnose
+                      (update :diags conj {:fx/type :fx/diagnose
                                            :reason :optional-actor-tolerance-expired
                                            :actor actor
                                            :expiry-ms tracker/optional-actor-expiry-ms
@@ -385,7 +385,7 @@
 
                   :else
                   (-> acc
-                      (update :diags conj {:effect :diagnose
+                      (update :diags conj {:fx/type :fx/diagnose
                                            :severity :warning
                                            :reason :optional-actor-log-absent
                                            :actor actor
@@ -395,7 +395,7 @@
 
                 (or (nil? actor) (nil? expected-pk))
                 (-> acc
-                    (update :diags conj {:effect :diagnose
+                    (update :diags conj {:fx/type :fx/diagnose
                                          :reason :tracker-actor-unpinned
                                          :actor actor})
                     (assoc-in [:freshness (or actor :unknown)]
@@ -403,7 +403,7 @@
 
                 (not= actual-pk expected-pk)
                 (-> acc
-                    (update :diags conj {:effect :diagnose
+                    (update :diags conj {:fx/type :fx/diagnose
                                          :reason :tracker-actor-authority-mismatch
                                          :actor actor
                                          :expected-authority expected-pk
@@ -413,7 +413,7 @@
 
                 (or (not (map? log)) (not (sequential? (:events log))))
                 (-> acc
-                    (update :diags conj {:effect :diagnose
+                    (update :diags conj {:fx/type :fx/diagnose
                                          :reason :tracker-actor-log-invalid
                                          :actor actor})
                     (assoc-in [:freshness actor]
@@ -421,7 +421,7 @@
 
                 (not= (normalize-actor-kw (:actor log)) actor)
                 (-> acc
-                    (update :diags conj {:effect :diagnose
+                    (update :diags conj {:fx/type :fx/diagnose
                                          :reason :tracker-actor-id-mismatch
                                          :actor actor
                                          :log-actor (:actor log)})
@@ -430,7 +430,7 @@
 
                 (and (some? prev-seq) (or (nil? seq-num) (< seq-num prev-seq)))
                 (-> acc
-                    (update :diags conj {:effect :diagnose
+                    (update :diags conj {:fx/type :fx/diagnose
                                          :reason :tracker-actor-seq-rollback
                                          :actor actor
                                          :prev-seq prev-seq
@@ -451,7 +451,7 @@
         :error :no-verified-actor-logs
         :snapshot nil
         :actor-freshness freshness
-        :diagnostics (conj diags {:effect :diagnose
+        :diagnostics (conj diags {:fx/type :fx/diagnose
                                   :reason :no-verified-actor-logs})}
        (let [folded-res (tracker/fold-actor-logs
                          valid-logs
@@ -549,7 +549,7 @@
                                (str/includes? js "SHA-256")))
                      (conj :missing-bridge-auth-or-edn-bounds))
         diagnostics (mapv (fn [v]
-                            {:effect :diagnose
+                            {:fx/type :fx/diagnose
                              :reason v
                              :app "web/app/tracker"})
                           violations)]
@@ -677,7 +677,7 @@
            (not (sequential? (:items snapshot))))
      {:ok? false
       :error :invalid-tracker-snapshot
-      :diagnostics [{:effect :diagnose
+      :diagnostics [{:fx/type :fx/diagnose
                      :reason :invalid-tracker-snapshot
                      :schema (when (map? snapshot) (:schema snapshot))}]}
      (let [eff-now (long (or now-ms (:updated-at-ms snapshot) 0))
@@ -797,7 +797,7 @@
                          :else :synced)
            canary-in-flight? (= :canary-in-flight roll-status)
            elapsed-diags (mapv (fn [s]
-                                 {:effect :diagnose
+                                 {:fx/type :fx/diagnose
                                   :reason :soak-elapsed-awaiting-disposition
                                   :item-id (:item-id s)
                                   :overdue-ms (:overdue-ms s)
@@ -806,7 +806,7 @@
                                elapsed-soaks)
            diags (cond-> elapsed-diags
                    (= :unavailable roll-status)
-                   (conj {:effect :diagnose
+                   (conj {:fx/type :fx/diagnose
                           :reason :fleet-roll-pointers-unavailable
                           :has-active? (some? norm-active)
                           :has-canary? (some? norm-canary)}))

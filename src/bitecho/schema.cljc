@@ -71,20 +71,22 @@
 
 (def scalar-types
   "Canonical scalar predicate registry for `bitecho.schema`."
-  {:principal   {:pred valid-principal?   :gen :gen/principal}
-   :cid64       {:pred valid-cid64?       :gen :gen/cid64}
-   :genesis-cid {:pred valid-cid64?       :gen :gen/cid64}
-   :subnet-uri  {:pred non-blank-string?  :gen :gen/subnet-uri}
-   :nat-int     {:pred nat-int-val?       :gen :gen/nat-int}
-   :pos-int     {:pred pos-int-val?       :gen :gen/pos-int}
-   :asset-id    {:pred valid-asset-id?    :gen :gen/asset-id}
-   :bytes       {:pred byte-buffer-like?  :gen :gen/bytes}
-   :string      {:pred string?            :gen :gen/string}
-   :keyword     {:pred keyword?           :gen :gen/keyword}
-   :boolean     {:pred boolean?           :gen :gen/boolean}
-   :map         {:pred map?               :gen :gen/map}
-   :vector      {:pred vector?            :gen :gen/vector}
-   :any         {:pred (constantly true)  :gen :gen/any}})
+  (into {}
+        (map (fn [[k p g]] [k {:pred p :gen g}]))
+        [[:principal valid-principal? :gen/principal]
+         [:cid64 valid-cid64? :gen/cid64]
+         [:genesis-cid valid-cid64? :gen/cid64]
+         [:subnet-uri non-blank-string? :gen/subnet-uri]
+         [:nat-int nat-int-val? :gen/nat-int]
+         [:pos-int pos-int-val? :gen/pos-int]
+         [:asset-id valid-asset-id? :gen/asset-id]
+         [:bytes byte-buffer-like? :gen/bytes]
+         [:string string? :gen/string]
+         [:keyword keyword? :gen/keyword]
+         [:boolean boolean? :gen/boolean]
+         [:map map? :gen/map]
+         [:vector vector? :gen/vector]
+         [:any (constantly true) :gen/any]]))
 
 (def envelope-meta-keys
   "Standard transport/lifecycle envelope keys permitted alongside verb fields."
@@ -577,35 +579,86 @@
 
     :else false))
 
+(defn- check-spec-fields
+  [m req opt]
+  [(vec (sort (remove #(contains? m %) (keys req))))
+   (vec (for [[k sdef] (merge opt req)
+              :when (contains? m k)
+              :when (not (matches-spec? sdef (get m k)))]
+          {:key k :expected sdef}))])
+
 (defn conform
   "Validates `raw-event` against `verb-registry`.
    Returns `{:ok? bool :value map :missing [...] :invalid [...] :excess {...} :valid-flags [...]}`."
   [raw-event]
   (if-not (map? raw-event)
     {:ok? false :value nil :missing [:op] :invalid [] :excess {} :valid-flags []}
-    (let [op (:op raw-event)
-          spec (get verb-registry op)]
-      (if-not spec
-        {:ok? false :value raw-event :unknown-op? true :missing [] :invalid [] :excess {} :valid-flags []}
-        (let [req (:req spec)
-              opt (or (:opt spec) {})
-              allowed-keys (into (set (concat (keys req) (keys opt))) envelope-meta-keys)
-              valid-flags (vec (sort (keys (get-in spec [:cli :flags]))))
-              missing (vec (sort (remove #(contains? raw-event %) (keys req))))
-              invalid (vec
-                       (for [[k sdef] (merge opt req)
-                             :when (contains? raw-event k)
-                             :let [v (get raw-event k)]
-                             :when (not (matches-spec? sdef v))]
-                         {:key k :expected sdef}))
-              excess (into {} (remove (fn [[k _]] (contains? allowed-keys k)) raw-event))
-              ok? (and (empty? missing) (empty? invalid))]
-          {:ok? ok?
-           :value (if ok? (select-keys raw-event allowed-keys) raw-event)
-           :missing missing
-           :invalid invalid
-           :excess excess
-           :valid-flags valid-flags})))))
+    (if-let [spec (get verb-registry (:op raw-event))]
+      (let [req (:req spec)
+            opt (or (:opt spec) {})
+            allowed-keys (into (set (concat (keys req) (keys opt))) envelope-meta-keys)
+            [missing invalid] (check-spec-fields raw-event req opt)
+            ok? (and (empty? missing) (empty? invalid))]
+        {:ok? ok?
+         :value (if ok? (select-keys raw-event allowed-keys) raw-event)
+         :missing missing
+         :invalid invalid
+         :excess (into {} (remove #(contains? allowed-keys (key %)) raw-event))
+         :valid-flags (vec (sort (keys (get-in spec [:cli :flags]))))})
+      {:ok? false :value raw-event :unknown-op? true :missing [] :invalid [] :excess {} :valid-flags []})))
+
+;; =============================================================================
+;; Canonical 10-Family `:fx/*` Effect-Verb Registry (BIP-060 Wave 2A)
+;; =============================================================================
+
+(def effect-registry
+  "Single-source canonical 10-family `:fx/*` effect-verb registry (`BIP-059` / `BIP-060`)."
+  (into {}
+        (map (fn [[k doc & kvs]]
+               [k {:doc doc :req {:fx/type [:= k]} :opt (apply hash-map :op :keyword kvs)}]))
+        [[:fx/send "Send framed bytes, envelope, or replication message over network."
+          :to :any :peer :any :envelope :any :payload :any]
+         [:fx/stream "Open, send on, receive from, or close a generation-fenced duplex stream."
+          :stream-id :any :peer :any :node :any :payload :any]
+         [:fx/cas "Content-addressed storage (CAS) blob/chunk get, put, stat, or delete."
+          :cid :string :bytes :any]
+         [:fx/persist "Persist closed-schema durable state/WAL/snapshot (forbids secret keys per SC-4a)."
+          :payload :any :record :any :state :any :seq :nat-int]
+         [:fx/crypto "Async or delegated cryptographic sign, agree, or batch verify."
+          :req-id :any :payload :any :alg :keyword]
+         [:fx/timer "Schedule or cancel a deterministic shell timer."
+          :id :any :delay-ms :nat-int :deadline-ms :nat-int]
+         [:fx/exec "Execute a bounded plugin, Mealy turn, or gateway service invocation."
+          :service-id :any :session-id :any :req-id :any :payload :any]
+         [:fx/host "Host lifecycle operation (kexec, bundle swap, restart, update)."
+          :cid :string :version :any :reason :keyword]
+         [:fx/emit "Emit an event, reply, stdout line, or telemetry record to the shell."
+          :channel :keyword :event :any :payload :any]
+         [:fx/diagnose "Counted Rule-5 diagnostic effect (never silently dropped)."
+          :code :any :reason :any :severity :keyword :detail :any :scope :vector :raw :any]]))
+
+(def effect-families
+  "Canonical BIP-059/060 10-family `:fx/*` effect budget derived from `effect-registry`."
+  (set (keys effect-registry)))
+
+(defn conform-effect
+  "Validates a canonical `:fx/*` effect map against `effect-registry` and `SC-4a` secret persistence guards."
+  [fx]
+  (if-not (map? fx)
+    {:ok? false :value nil :missing [:fx/type] :invalid [] :forbidden-keys []}
+    (let [ft (:fx/type fx)]
+      (if-let [spec (get effect-registry ft)]
+        (let [[missing invalid] (check-spec-fields fx (:req spec) (or (:opt spec) {}))
+              forbidden (if (= :fx/persist ft) (find-forbidden-persist-keys fx) [])]
+          (cond-> {:ok? (and (empty? missing) (empty? invalid) (empty? forbidden))
+                   :value fx :missing missing :invalid invalid :forbidden-keys forbidden}
+            (seq forbidden) (assoc :error :secret-persist-rejected)))
+        {:ok? false :value fx :unknown-effect? true :missing [] :invalid [] :forbidden-keys []}))))
+
+(defn valid-effect?
+  "Returns true iff `fx` conforms to `effect-registry` (including `SC-4a` `:fx/persist` secret checks)."
+  [fx]
+  (boolean (:ok? (conform-effect fx))))
 
 (def value-taking-cli-flags
   "Flags whose immediately following token is a string/numeric/payload value rather than another CLI flag."
@@ -729,7 +782,7 @@
                     (str/join ", " unknown-distinct)
                     ". Valid flags: "
                     (str/join ", " valid-hints))
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :reason :unknown-cli-flag
                     :verb norm-verb
                     :unknown-flags unknown-distinct}}))))

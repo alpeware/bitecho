@@ -1170,14 +1170,14 @@
        :error :invalid-db
        :db nil
        :ri nil
-       :diagnostics [{:effect :diagnose :code :invalid-db :count 1}]}
+       :diagnostics [{:fx/type :fx/diagnose :code :invalid-db :count 1}]}
       (let [[ri0 db0] pair]
         (if-not (map? cap)
           {:ok? false
            :error :invalid-capability-record
            :db db0
            :ri ri0
-           :diagnostics [{:effect :diagnose :code :invalid-capability-record :count 1}]}
+           :diagnostics [{:fx/type :fx/diagnose :code :invalid-capability-record :count 1}]}
           (let [raw-scope (if (contains? cap :cap/scope) (:cap/scope cap) (:scope cap))
                 scope (normalize-capability-scope raw-scope)
                 sub-s (some-> (or (:cap/subnet-id cap) (:subnet-id cap) (:subnet cap)) norm-str str/trim)
@@ -1202,7 +1202,7 @@
                :error :invalid-capability-scope
                :db db0
                :ri ri0
-               :diagnostics [{:effect :diagnose
+               :diagnostics [{:fx/type :fx/diagnose
                               :code :invalid-capability-scope
                               :count 1
                               :detail {:raw-scope raw-scope
@@ -1220,7 +1220,7 @@
                :error :invalid-capability-record
                :db db0
                :ri ri0
-               :diagnostics [{:effect :diagnose
+               :diagnostics [{:fx/type :fx/diagnose
                               :code :invalid-capability-record
                               :count 1
                               :detail {:cap/subnet-id sub-s
@@ -1247,7 +1247,7 @@
                    :error :stale-capability-projection
                    :db db0
                    :ri ri0
-                   :diagnostics [{:effect :diagnose
+                   :diagnostics [{:fx/type :fx/diagnose
                                   :code :stale-capability-projection
                                   :count 1
                                   :detail {:cap/subnet-id sub-s
@@ -1297,7 +1297,7 @@
        :ri nil
        :projected-count 0
        :rejected-count 0
-       :diagnostics [{:effect :diagnose :code :invalid-db :count 1}]}
+       :diagnostics [{:fx/type :fx/diagnose :code :invalid-db :count 1}]}
       (let [[ri0 db0] pair]
         (reduce (fn [acc cap]
                   (let [res (project-cross-subnet-capability (:ri acc) cap)]
@@ -1389,39 +1389,39 @@
                   (into #{} (keep #(some-> % norm-str str/trim not-empty)) subnets))]
     (cond
       (nil? pair)
-      (let [diags [{:effect :diagnose :code :invalid-db :count 1}]]
+      (let [diags [{:fx/type :fx/diagnose :code :invalid-db :count 1}]]
         {:ok? false :error :invalid-db :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
 
       (and require-consent? (nil? req-trace-scope))
-      (let [diags [{:effect :diagnose
+      (let [diags [{:fx/type :fx/diagnose
                     :code :invalid-trace-scope
                     :count 1
                     :detail {:trace-scope trace-scope}}]]
         {:ok? false :error :invalid-trace-scope :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
 
       (and (some? cap-kind) (nil? kind-filter))
-      (let [diags [{:effect :diagnose
+      (let [diags [{:fx/type :fx/diagnose
                     :code :invalid-cap-kind
                     :count 1
                     :detail {:cap-kind cap-kind}}]]
         {:ok? false :error :invalid-cap-kind :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
 
       (and (some? max-price-ech) (or (not (integer? max-price-ech)) (neg? max-price-ech)))
-      (let [diags [{:effect :diagnose
+      (let [diags [{:fx/type :fx/diagnose
                     :code :invalid-max-price
                     :count 1
                     :detail {:max-price-ech max-price-ech}}]]
         {:ok? false :error :invalid-max-price :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
 
       (and (some? current-epoch) (not (integer? current-epoch)))
-      (let [diags [{:effect :diagnose
+      (let [diags [{:fx/type :fx/diagnose
                     :code :invalid-current-epoch
                     :count 1
                     :detail {:current-epoch current-epoch}}]]
         {:ok? false :error :invalid-current-epoch :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
 
       (and (some? now-ms) (not (integer? now-ms)))
-      (let [diags [{:effect :diagnose
+      (let [diags [{:fx/type :fx/diagnose
                     :code :invalid-now-ms
                     :count 1
                     :detail {:now-ms now-ms}}]]
@@ -1461,7 +1461,7 @@
                      (cond
                        (true? (:cap/revoked? row))
                        (update acc :denied conj
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :code :capability-revoked
                                 :count 1
                                 :agent/pubkey (:agent/pubkey row)
@@ -1471,7 +1471,7 @@
 
                        (not (capability-scope-allows? (:cap/scope row) (:cap/subnet-id row) caller-sub))
                        (update acc :denied conj
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :code :capability-scope-denied
                                 :count 1
                                 :agent/pubkey (:agent/pubkey row)
@@ -1482,7 +1482,7 @@
 
                        (= :missing-current-epoch (capability-expiry-status row current-epoch now-ms))
                        (update acc :denied conj
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :code :missing-current-epoch-for-expiring-capability
                                 :count 1
                                 :agent/pubkey (:agent/pubkey row)
@@ -1492,7 +1492,7 @@
 
                        (= :missing-now-ms (capability-expiry-status row current-epoch now-ms))
                        (update acc :denied conj
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :code :missing-now-ms-for-expiring-capability
                                 :count 1
                                 :agent/pubkey (:agent/pubkey row)
@@ -1502,7 +1502,7 @@
 
                        (= :expired (capability-expiry-status row current-epoch now-ms))
                        (update acc :denied conj
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :code :capability-expired
                                 :count 1
                                 :agent/pubkey (:agent/pubkey row)
@@ -1516,7 +1516,7 @@
                                   (:cap/subnet-id row)
                                   req-trace-scope)))
                        (update acc :denied conj
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :code :trace-consent-denied
                                 :count 1
                                 :agent/pubkey (:agent/pubkey row)

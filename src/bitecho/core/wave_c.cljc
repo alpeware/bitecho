@@ -47,7 +47,7 @@
       [(-> floor-state
            (update :dropped (fnil inc 0))
            (assoc :last-error :policy-seq-rollback-rejected))
-       [{:effect :diagnose
+       [{:fx/type :fx/diagnose
          :type :diagnose
          :reason :policy-seq-rollback-rejected
          :floor-seq cur-seq
@@ -57,7 +57,7 @@
       [(-> floor-state
            (update :dropped (fnil inc 0))
            (assoc :last-error :policy-equivocation))
-       [{:effect :diagnose
+       [{:fx/type :fx/diagnose
          :type :diagnose
          :reason :policy-equivocation
          :seq inc-seq
@@ -91,7 +91,7 @@
         (if (< p-seq floor)
           {:ok? false
            :error :policy-seq-rollback-rejected
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :policy-seq-rollback-rejected
                       :phase :boot-failed
@@ -113,7 +113,7 @@
        :policy seed-genesis-policy
        :policy-seq-floor (long (:pointer/seq seed-genesis-policy))
        :policy-cid (some-> (:pointer/target seed-genesis-policy) str/trim str/lower-case not-empty)
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :genesis-policy-seeded
                   :phase :boot-seeded
@@ -123,7 +123,7 @@
       :else
       {:ok? false
        :error :missing-or-invalid-policy-pointer
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :missing-or-invalid-policy-pointer
                   :phase :boot-failed
@@ -175,7 +175,7 @@
                 :faucet-max-grant-ech (long faucet)}}
       {:ok? false
        :error :invalid-operational-params
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :invalid-operational-params}})))
 
@@ -205,7 +205,7 @@
       [(-> state
            (update :dropped (fnil inc 0))
            (assoc :last-error :stale-cutover-generation))
-       [{:effect :diagnose
+       [{:fx/type :fx/diagnose
          :type :diagnose
          :reason :stale-cutover-generation
          :current-generation cur-gen
@@ -222,7 +222,7 @@
           [(-> state
                (update :dropped (fnil inc 0))
                (assoc :last-error :invalid-provenance-transition))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :invalid-provenance-transition}]])
 
@@ -236,7 +236,7 @@
           [(-> state
                (update :dropped (fnil inc 0))
                (assoc :last-error :invalid-revert-pointer))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :invalid-revert-pointer}]])
 
@@ -251,7 +251,7 @@
           [(-> state
                (update :dropped (fnil inc 0))
                (assoc :last-error :missing-presigned-revert-pointer))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :missing-presigned-revert-pointer}]])
 
@@ -260,21 +260,21 @@
           [(assoc state
                   :phase :rolled-back
                   :last-error :cutover-rolled-back)
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :cutover-rolled-back
              :revert-seq (long (or (:revert-seq event) (get-in state [:pre-signed-revert :seq]) 0))}]]
           [(-> state
                (update :dropped (fnil inc 0))
                (assoc :last-error :invalid-rollback-phase))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :invalid-rollback-phase}]])
 
         [(-> state
              (update :dropped (fnil inc 0))
              (assoc :last-error :unknown-cutover-event))
-         [{:effect :diagnose
+         [{:fx/type :fx/diagnose
            :type :diagnose
            :reason :unknown-cutover-event}]]))))
 

@@ -136,7 +136,7 @@
                          (= :legacy-global-subnet-retired (:error res))
                          (= expected-persisted (:subnet-id st'))
                          (pos? (long (get-in st' [:diagnostics :legacy-global-subnet-rejected] 0)))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :legacy-global-subnet-rejected (:reason %)))
                                effs))
 
@@ -152,7 +152,7 @@
                          (true? (:blocked? res))
                          (= expected-persisted (:subnet-id st'))
                          (= 1 (long (get-in st' [:diagnostics :cross-network-subnet-switch-blocked] 0)))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :cross-network-subnet-switch-blocked (:reason %)))
                                effs)
                          ;; Persisted sessions/account preserved when blocked
@@ -500,7 +500,7 @@
       (is (true? (:auto-sync-in-flight? s1)))
       (is (some #(= :run-auto-sync (:effect %)) e1))
       (is (false? (:auto-sync-in-flight? s2)))
-      (is (some #(and (= :diagnose (:effect %)) (= :auto-sync-timeout (:reason %))) e2))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-sync-timeout (:reason %))) e2))
       (is (some #(= :run-auto-sync (:effect %)) e3)
           "hidden -> visible must trigger an immediate catch-up sync"))))
 
@@ -531,14 +531,14 @@
       ;; Exceeding 30000ms hard ceiling force-closes with counted :passthrough-drain-timeout
       (is (= :closed (:phase st3)))
       (is (some #(= :cancel-drain-timeout (:effect %)) effs3))
-      (is (some #(and (= :diagnose (:effect %)) (= :passthrough-drain-timeout (:reason %))) effs3))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :passthrough-drain-timeout (:reason %))) effs3))
       (is (some #(= :destroy-socket (:effect %)) effs3))))
 
   (testing "Global max-draining-pairs cap evicts oldest with counted :passthrough-drain-cap-evicted"
     (let [res (core-infra/enforce-draining-pair-cap ["p1" "p2" "p3"] "p4" 3)]
       (is (= ["p2" "p3" "p4"] (:draining-order res)))
       (is (= "p1" (:evicted-pair-id res)))
-      (is (some #(and (= :diagnose (:effect %)) (= :passthrough-drain-cap-evicted (:reason %)))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :passthrough-drain-cap-evicted (:reason %)))
                 (:effects res))))))
 
 ;; =============================================================================
@@ -627,19 +627,19 @@
       ;; Livelock guard
       (is (= (:generation st1) (:generation st1-poll)) "Poll during active fetch must NOT bump generation")
       (is (= :fetching-mesh (:phase st1-poll)))
-      (is (some #(and (= :diagnose (:effect %)) (= :update-poll-suppressed (:reason %))) effs1-poll))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :update-poll-suppressed (:reason %))) effs1-poll))
 
       ;; HTTPS fallback
       (is (= :fetching-https (:phase st2)))
       (is (= 1 (get-in st2 [:diagnostics :auto-update-mesh-fallback])))
-      (is (some #(and (= :diagnose (:effect %)) (= :auto-update-mesh-fallback (:reason %))) effs2))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-update-mesh-fallback (:reason %))) effs2))
       (is (some #(= :fetch-bundle-blob (:effect %)) effs2))
 
       ;; LKG rollback + CID quarantine
       (is (contains? (:quarantined-cids st4) target-cid))
       (is (some #(= :restore-lkg-light-bundle (:effect %)) effs4))
       (is (= :watching (:phase st5)))
-      (is (some #(and (= :diagnose (:effect %)) (= :light-update-quarantined-cid (:reason %))) effs5))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-quarantined-cid (:reason %))) effs5))))
 
   (testing "Gate 5(a): connected mesh peer serves multi-chunk BIP-017a blob -> reassembled bytes match SHA-256 CID with 0 HTTPS requests"
     (let [signer (make-pqc-deploy-signer "bip021-611")
@@ -767,7 +767,7 @@
       (is (contains? (:quarantined-cids st-rb) bad-cid))
       (is (some #(= :restore-lkg-light-bundle (:effect %)) effs-rb))
       (is (some #(= :fetch-pointer (:effect %)) effs-poll) "Post-rollback :poll-tick must emit :fetch-pointer, never :update-poll-suppressed")
-      (is (some #(and (= :diagnose (:effect %)) (= :light-update-quarantined-cid (:reason %))) effs-q))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-quarantined-cid (:reason %))) effs-q))
       (is (= :fetching-https (:phase st-b1)))
       (is (some #(= :fetch-bundle-blob (:effect %)) effs-b1))
       (is (= :health-checking (:phase st-b2)))

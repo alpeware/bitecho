@@ -201,7 +201,7 @@
                (> (+ (inbox-queued-bytes st) incoming-bytes) max-inbox-bytes))
         (let [[next-st evicted] (evict-oldest-inbox-entry st)]
           (if evicted
-            (let [diag {:effect :diagnose
+            (let [diag {:fx/type :fx/diagnose
                         :reason :queued-bytes-evicted
                         :evicted-scope :inbox
                         :evicted-message-id (:envelope-id evicted)
@@ -220,7 +220,7 @@
          effs []]
     (if (and (seq xs) (> (+ (tier-queued-bytes xs) incoming-bytes) max-tier-bytes))
       (let [evicted (first xs)
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :reason :queued-bytes-evicted
                   :evicted-scope tier
                   :evicted-message-id (:envelope-id evicted)
@@ -460,7 +460,7 @@
                                             (normalize-pubkey-hex pk))))
                             raw-muted)]
         (if (contains? muted-set sender-key)
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :reason :welcome-sender-muted
                       :subnet-id norm-sub
                       :sender sender-key
@@ -491,7 +491,7 @@
             (if (>= (count cur-ts) max-per-win)
               (let [oldest (long (first cur-ts))
                     retry-after (max 1 (- (+ oldest win-ms) eff-now))
-                    diag {:effect :diagnose
+                    diag {:fx/type :fx/diagnose
                           :reason :welcome-rate-limited
                           :subnet-id norm-sub
                           :sender sender-key
@@ -1525,7 +1525,7 @@
                          :else nil)
             payload-size (if wire-bytes (fressian/count-bytes wire-bytes) 0)
             reject! (fn [err diag-k extra & [resp-extra]]
-                      (let [diag (merge {:effect :diagnose :reason err :now-ms now-ms} extra)
+                      (let [diag (merge {:fx/type :fx/diagnose :reason err :now-ms now-ms} extra)
                             new-st (-> state
                                        (update-in [:diagnostics :rejected] inc0)
                                        (update-in [:diagnostics diag-k] inc0))]
@@ -1717,7 +1717,7 @@
                                {"required" min-burn "provided" burn-amt})
 
                       dup-id
-                      (let [diag {:effect :diagnose :reason :duplicate-envelope :envelope-id dup-id :now-ms now-ms}]
+                      (let [diag {:fx/type :fx/diagnose :reason :duplicate-envelope :envelope-id dup-id :now-ms now-ms}]
                         {:state (update-in state [:diagnostics :duplicates] inc0)
                          :ok? true
                          :duplicate? true
@@ -1830,7 +1830,7 @@
                                 state' (if (:ok? p2p-chk) (:state p2p-chk) st-after-bal)]
                             (cond
                               (not (:ok? bal-chk))
-                              (let [diag {:effect :diagnose
+                              (let [diag {:fx/type :fx/diagnose
                                           :reason :insufficient-balance-at-relay
                                           :sender sender
                                           :required (:required bal-chk)
@@ -1851,7 +1851,7 @@
                                  :effects [diag]})
 
                               (not (:ok? p2p-chk))
-                              (let [diag {:effect :diagnose
+                              (let [diag {:fx/type :fx/diagnose
                                           :reason :unsolicited-p2p-rate-limited
                                           :sender sender
                                           :count (:count p2p-chk)
@@ -1875,7 +1875,7 @@
                                                                 (map normalize-pubkey-hex (keys kv))))
                                                    (set (map normalize-pubkey-hex kv)))]
                                      (not (contains? allowed sender))))
-                              (let [diag {:effect :diagnose
+                              (let [diag {:fx/type :fx/diagnose
                                           :reason :unknown-validator
                                           :validator-pubkey sender
                                           :now-ms now-ms}
@@ -1922,7 +1922,7 @@
                                 (if (and (= :tier/lobby tier)
                                          (not from-val?)
                                          (> payload-size max-lobby-bytes))
-                                  (let [diag {:effect :diagnose
+                                  (let [diag {:fx/type :fx/diagnose
                                               :reason :lobby-payload-too-large
                                               :subnet-id sub-id
                                               :size payload-size
@@ -2037,7 +2037,7 @@
                                                      (dissoc cur-inboxes victim-recipient)
                                                      cur-inboxes)
                                     inbox-evict-effects (if (and inboxes-full? victim-recipient)
-                                                          [{:effect :diagnose :reason :inbox-evicted :recipient victim-recipient}]
+                                                          [{:fx/type :fx/diagnose :reason :inbox-evicted :recipient victim-recipient}]
                                                           [])
                                     existing-inbox (filterv (fn [e] (>= (long (:received-at e 0)) cutoff-ms))
                                                             (get pruned-inboxes recipient []))
@@ -2094,7 +2094,7 @@
       :relay-poll
       (let [v (verify-poll-request state event)]
         (if-not (:ok? v)
-          (let [diag {:effect :diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
+          (let [diag {:fx/type :fx/diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
                            (update-in [:diagnostics :rejected] inc0)
                            (cond->
@@ -2185,7 +2185,7 @@
                          (update-in [:diagnostics :subnet-read-denied] (fnil + 0) denied-count))
                 effs (cond-> []
                        watermark-reset?
-                       (conj {:effect :diagnose
+                       (conj {:fx/type :fx/diagnose
                               :reason :relay-watermark-reset
                               :pubkey norm-pk
                               :since-seq raw-since-seq
@@ -2193,7 +2193,7 @@
                               :since-broadcast-seq raw-since-bseq
                               :max-broadcast-seq max-bcast-seq})
                        (pos? denied-count)
-                       (conj {:effect :diagnose
+                       (conj {:fx/type :fx/diagnose
                               :reason :subnet-read-denied
                               :pubkey norm-pk
                               :denied-count denied-count
@@ -2216,7 +2216,7 @@
             pop-event (assoc event :since-seq ack-seq)
             v (verify-poll-request state pop-event)]
         (if-not (:ok? v)
-          (let [diag {:effect :diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
+          (let [diag {:fx/type :fx/diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
                            (update :diagnostics update :rejected inc0)
                            (cond->
@@ -2262,7 +2262,7 @@
                          ack-bseq (assoc "acked_broadcast_seq" ack-bseq))
              :effects []})))
 
-      (let [diag {:effect :diagnose :reason :unknown-relay-event :event-type (:type event) :now-ms now-ms}
+      (let [diag {:fx/type :fx/diagnose :reason :unknown-relay-event :event-type (:type event) :now-ms now-ms}
             new-st (update-in state [:diagnostics :rejected] inc0)]
         {:state new-st
          :ok? false
@@ -2336,7 +2336,7 @@
 
     (true? upstream-forwarded?)
     {:mode :skip-loop
-     :diagnose {:effect :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :type :diagnose
                 :reason :relay-validator-forward-loop-skipped
                 :envelope-id (:envelope-id eff)}}
@@ -2380,7 +2380,7 @@
          :wire-bytes (:wire-bytes eff)
          :envelope-id (:envelope-id eff)}
         {:mode :unconfigured
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :relay-validator-forward-unconfigured
                     :envelope-id (:envelope-id eff)}}))))

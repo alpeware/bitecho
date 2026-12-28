@@ -46,7 +46,7 @@
                 (let [res (sealed/negotiate-crypto-suite c-suites s-suites {:require-pqc? true})]
                   (and (false? (:ok? res))
                        (= "pqc-suite-required" (:error res))
-                       (= :diagnose (get-in res [:diagnose :effect]))
+                       (= :fx/diagnose (get-in res [:diagnose :fx/type]))
                        (= :pqc-suite-required (get-in res [:diagnose :reason]))))))
 
 (defspec ^{:doc "Phase 4 Invariant: With {:require-pqc? true}, negotiate-crypto-suite selects a hybrid v2 suite when mutually supported."}
@@ -144,7 +144,7 @@
           cmd (first (:commands res))]
       (is (= 1 (get-in res [:state :diagnostics :principal-rotation-rejected])))
       (is (some? cmd))
-      (is (= :diagnose (:effect cmd)))
+      (is (= :fx/diagnose (:fx/type cmd)))
       (is (keyword? (:reason cmd))))))
 
 ;; =============================================================================

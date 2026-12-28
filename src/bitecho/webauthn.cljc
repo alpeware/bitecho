@@ -500,7 +500,7 @@
     (if (or (nil? prf-bs) (< (count prf-bs) 32))
       {:ok? false
        :error :prf-output-missing
-       :diagnose {:effect :diagnose :reason :prf-output-missing}}
+       :diagnose {:fx/type :fx/diagnose :reason :prf-output-missing}}
       (let [tag-bs (to-byte-seq (fressian/utf8->bytes mldsa65-prf-domain-tag))
             seed-input (to-byte-array (into (vec tag-bs) prf-bs))
             seed-32 (crypto/sha256 seed-input)

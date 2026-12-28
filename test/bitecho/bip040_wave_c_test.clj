@@ -52,7 +52,7 @@
                     (pos? delta)
                     (and (= (+ base-seq delta) (:policy-seq-floor floor1))
                          (= cid-b (:policy-cid floor1))
-                         (empty? (filter #(= :diagnose (:effect %)) effs)))
+                         (empty? (filter #(= :fx/diagnose (:fx/type %)) effs)))
 
                     (neg? delta)
                     (and (= base-seq (:policy-seq-floor floor1))

@@ -134,7 +134,7 @@
                   (and (false? (:ok? d-res))
                        (= :invalid-pointer-signature (:error d-res))
                        (= 1 (get-in d-res [:state :diagnostics :rejected-pointers] 0))
-                       (some #(= :diagnose (:effect %)) (:effects d-res))
+                       (some #(= :fx/diagnose (:fx/type %)) (:effects d-res))
                        (false? (get-in g-res [:response "ok"]))
                        (= "invalid-pointer" (get-in g-res [:response "error"]))
                        (= "pointer-verify-failed" (get-in g-res [:response "diagnose" "reason"]))

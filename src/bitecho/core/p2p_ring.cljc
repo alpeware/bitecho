@@ -296,7 +296,7 @@
              (> next-retry eff-now)
              {:ring-runtime ring-runtime
               :actions actions
-              :diagnostics (conj diagnostics {:effect :diagnose
+              :diagnostics (conj diagnostics {:fx/type :fx/diagnose
                                               :type :diagnose
                                               :reason :p2p-ring-backoff-deferred
                                               :peer-pk pk
@@ -311,7 +311,7 @@
                                             :consecutive-failures next-fails
                                             :next-retry-at-ms next-at))
                 :actions actions
-                :diagnostics (conj diagnostics {:effect :diagnose
+                :diagnostics (conj diagnostics {:fx/type :fx/diagnose
                                                 :type :diagnose
                                                 :reason :p2p-ring-burn-floor-deferred
                                                 :peer-pk pk
@@ -335,7 +335,7 @@
                 :diagnostics diagnostics})))
          {:ring-runtime ring-runtime
           :actions actions
-          :diagnostics (conj diagnostics {:effect :diagnose
+          :diagnostics (conj diagnostics {:fx/type :fx/diagnose
                                           :type :diagnose
                                           :reason :p2p-ring-peer-unresolved
                                           :peer-spec (strip-raw-ips (str spec))})}))

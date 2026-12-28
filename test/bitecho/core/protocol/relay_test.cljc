@@ -168,7 +168,7 @@
       (is (= 1 (get-in (:state res) [:diagnostics :too-large])))
       (is (= 1 (get-in (:state res) [:diagnostics :rejected])))
       (is (= 1 (count (:effects res))))
-      (is (= :diagnose (:effect (first (:effects res))))))))
+      (is (= :fx/diagnose (:fx/type (first (:effects res))))))))
 
 (deftest test-invalid-signature-rejection
   (testing "Envelopes with tampered signatures or malformed payloads are rejected fail-closed"
@@ -184,7 +184,7 @@
       (is (= :invalid-signature (:error res)))
       (is (= 1 (get-in (:state res) [:diagnostics :invalid-sig])))
       (is (= 1 (get-in (:state res) [:diagnostics :rejected])))
-      (is (= :diagnose (:effect (first (:effects res))))))))
+      (is (= :fx/diagnose (:fx/type (first (:effects res))))))))
 
 (deftest test-broadcast-ring-delivery
   (testing "Broadcast envelopes with recipient '*' or nil are appended to broadcast ring buffer"
@@ -312,7 +312,7 @@
       ;; r3 must have emitted a :queued-bytes-evicted diagnose effect
       (let [evicted-eff (first (filter #(= :queued-bytes-evicted (:reason %)) (:effects r3)))]
         (is (some? evicted-eff))
-        (is (= :diagnose (:effect evicted-eff)))
+        (is (= :fx/diagnose (:fx/type evicted-eff)))
         (is (pos? (:evicted-bytes evicted-eff))))
       ;; First message must be gone from recip1's inbox, leaving only the third message
       (is (= 1 (count (get-in st3 [:inboxes recip1]))))

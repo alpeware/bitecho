@@ -5,26 +5,23 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (Rule 2).
    - Zero silent drops: every unknown or malformed effect normalizes to a counted
      `:fx/diagnose` (`:unknown-effect-kind`, Rule 5)."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 (def effect-families
-  "Canonical BIP-059 10-family `:fx/*` effect budget."
-  #{:fx/send
-    :fx/stream
-    :fx/cas
-    :fx/persist
-    :fx/crypto
-    :fx/timer
-    :fx/exec
-    :fx/host
-    :fx/emit
-    :fx/diagnose})
+  "Canonical BIP-059 10-family `:fx/*` effect budget (single source: `bitecho.schema/effect-families`)."
+  schema/effect-families)
 
-(defn valid-effect?
-  "Returns true iff `fx` is a map whose `:fx/type` belongs to `effect-families`."
-  [fx]
-  (boolean (and (map? fx)
-                (contains? effect-families (:fx/type fx)))))
+(def valid-effect?
+  "Returns true iff `fx` conforms to `bitecho.schema/effect-registry`."
+  schema/valid-effect?)
+
+(defn diagnose?
+  "Returns true iff `e` is a canonical `{:fx/type :fx/diagnose ...}` or legacy `{:effect :diagnose ...}` effect."
+  [e]
+  (boolean (and (map? e)
+                (or (= :fx/diagnose (:fx/type e))
+                    (= :diagnose (:effect e))))))
 
 (defn partition-effects
   "Partitions a sequence of effect maps into `{:valid [...] :invalid [...]}`."
@@ -47,14 +44,10 @@
 
 (defn- normalize-diagnose
   [fx]
-  (let [code (or (:code fx) (:reason fx) (:error fx) :unknown-diagnostic)
-        severity (or (:severity fx) :error)
-        base (-> fx
-                 (dissoc :effect :type :kind :reason :error)
-                 (assoc :fx/type :fx/diagnose
-                        :code code
-                        :severity severity))]
-    base))
+  (assoc (dissoc fx :effect :type :kind :reason :error)
+         :fx/type :fx/diagnose
+         :code (or (:code fx) (:reason fx) (:error fx) :unknown-diagnostic)
+         :severity (or (:severity fx) :error)))
 
 (defn- kw-name-str
   [k]
@@ -63,128 +56,92 @@
     (string? k) k
     :else ""))
 
+(def ^:private exact-tag->fx-op
+  {:fx/stream-open [:fx/stream :open]
+   :fx/stream-send [:fx/stream :send]
+   :fx/stream-recv [:fx/stream :recv]
+   :fx/stream-close [:fx/stream :close]
+   :stream-open [:fx/stream :open]
+   :open-stream [:fx/stream :open]
+   :stream-send [:fx/stream :send]
+   :stream-recv [:fx/stream :recv]
+   :stream-close [:fx/stream :close]
+   :close-stream [:fx/stream :close]
+   :close-node [:fx/stream :close]
+   :fetch-blob [:fx/cas :get]
+   :blob-get [:fx/cas :get]
+   :get-chunk [:fx/cas :get]
+   :cache-put [:fx/cas :put]
+   :put-cache-blob [:fx/cas :put]
+   :blob-put [:fx/cas :put]
+   :put-chunk [:fx/cas :put]
+   :eager-push [:fx/cas :put]
+   :cas-stat [:fx/cas :stat]
+   :blob-stat [:fx/cas :stat]
+   :cas-delete [:fx/cas :delete]
+   :blob-delete [:fx/cas :delete]
+   :timer-set [:fx/timer :set]
+   :schedule-timer [:fx/timer :set]
+   :set-timer [:fx/timer :set]
+   :timer-cancel [:fx/timer :cancel]
+   :cancel-timer [:fx/timer :cancel]})
+
 (defn normalize-effect
   "Idempotently normalizes a legacy or canonical effect map into the 10-family
    BIP-059 `:fx/*` algebra. Non-maps and unrecognized tags never drop silently:
    they become `{:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}`."
   [fx]
   (if-not (map? fx)
-    {:fx/type :fx/diagnose
-     :code :unknown-effect-kind
-     :severity :error
-     :raw fx}
+    {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}
     (let [tag (raw-effect-tag fx)
-          tname (kw-name-str tag)]
+          tname (kw-name-str tag)
+          retag (fn [ft op] (assoc (dissoc fx :effect :kind :type) :fx/type ft :op op))]
       (cond
-        ;; Already canonical :fx/diagnose (or legacy diagnose/audit/obs)
-        (contains? #{:fx/diagnose :diagnose :audit :obs-record} tag)
+        (#{:fx/diagnose :diagnose :audit :obs-record} tag)
         (normalize-diagnose fx)
 
-        ;; Already one of the other 9 canonical families
-        (contains? effect-families tag)
-        (-> (strip-legacy-tag-keys fx)
-            (assoc :fx/type tag))
+        (effect-families tag)
+        (assoc (strip-legacy-tag-keys fx) :fx/type tag)
 
-        ;; Legacy BIP-048 :fx/telemetry -> :fx/emit (or :fx/diagnose when :op :diagnose)
         (= :fx/telemetry tag)
         (if (= :diagnose (:op fx))
           (normalize-diagnose (merge (dissoc fx :fx/type :op :diagnostic)
                                      (when (map? (:diagnostic fx)) (:diagnostic fx))))
-          (-> (strip-legacy-tag-keys fx)
-              (assoc :fx/type :fx/emit
-                     :channel (or (:channel fx)
-                                  (if (= :rpc-reply (:op fx)) :reply :event)))))
+          (assoc (strip-legacy-tag-keys fx)
+                 :fx/type :fx/emit
+                 :channel (or (:channel fx) (if (= :rpc-reply (:op fx)) :reply :event))))
 
-        ;; Stream family
-        (= :fx/stream-open tag)
-        (-> (strip-legacy-tag-keys fx) (assoc :fx/type :fx/stream :op :open))
-        (= :fx/stream-send tag)
-        (-> (strip-legacy-tag-keys fx) (assoc :fx/type :fx/stream :op :send))
-        (= :fx/stream-recv tag)
-        (-> (strip-legacy-tag-keys fx) (assoc :fx/type :fx/stream :op :recv))
-        (= :fx/stream-close tag)
-        (-> (strip-legacy-tag-keys fx) (assoc :fx/type :fx/stream :op :close))
-        (contains? #{:stream-open :open-stream} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/stream :op :open))
-        (contains? #{:stream-send} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/stream :op :send))
-        (contains? #{:stream-recv} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/stream :op :recv))
-        (contains? #{:stream-close :close-stream :close-node} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/stream :op :close))
+        (contains? exact-tag->fx-op tag)
+        (let [[ft op] (get exact-tag->fx-op tag)]
+          (if (str/starts-with? (str tag) ":fx/")
+            (assoc (strip-legacy-tag-keys fx) :fx/type ft :op op)
+            (retag ft op)))
 
-        ;; Send family (:send, :send-*, :broadcast, :net-envelope, :relay-send, :http/replicate-*)
-        (or (contains? #{:send :broadcast :net-envelope :relay-send :http/replicate-pointer :http/replicate-blob} tag)
+        (or (#{:send :broadcast :net-envelope :relay-send :http/replicate-pointer :http/replicate-blob} tag)
             (str/starts-with? tname "send-"))
-        (-> (strip-legacy-tag-keys fx)
-            (dissoc :type)
-            (assoc :fx/type :fx/send
-                   :op (or (:op fx) tag)))
+        (retag :fx/send (or (:op fx) tag))
 
-        ;; CAS family
-        (contains? #{:fetch-blob :blob-get :get-chunk} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/cas :op :get))
-        (contains? #{:cache-put :put-cache-blob :blob-put :put-chunk :eager-push} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/cas :op :put))
-        (contains? #{:cas-stat :blob-stat} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/cas :op :stat))
-        (contains? #{:cas-delete :blob-delete} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/cas :op :delete))
-
-        ;; Persist family
-        (or (contains? #{:wal-append :wal-append-fsync :save-root :save-state :save-snapshot} tag)
+        (or (#{:wal-append :wal-append-fsync :save-root :save-state :save-snapshot} tag)
             (str/starts-with? tname "persist-"))
-        (-> (strip-legacy-tag-keys fx)
-            (dissoc :type)
-            (assoc :fx/type :fx/persist
-                   :op (or (:op fx) tag)))
+        (retag :fx/persist (or (:op fx) tag))
 
-        ;; Crypto family
-        (or (contains? #{:crypto-sign :crypto-agree :verify-batch :sign :agree} tag)
+        (or (#{:crypto-sign :crypto-agree :verify-batch :sign :agree} tag)
             (str/starts-with? tname "crypto-"))
-        (-> (strip-legacy-tag-keys fx)
-            (dissoc :type)
-            (assoc :fx/type :fx/crypto
-                   :op (or (:op fx) tag)))
+        (retag :fx/crypto (or (:op fx) tag))
 
-        ;; Timer family
-        (contains? #{:timer-set :schedule-timer :set-timer} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/timer :op :set))
-        (contains? #{:timer-cancel :cancel-timer} tag)
-        (-> (strip-legacy-tag-keys fx) (dissoc :type) (assoc :fx/type :fx/timer :op :cancel))
+        (#{:execute-plugin-invoke :execute-mealy-turn :dispatch-gateway-service} tag)
+        (retag :fx/exec (or (:op fx) tag))
 
-        ;; Exec family
-        (contains? #{:execute-plugin-invoke :execute-mealy-turn :dispatch-gateway-service} tag)
-        (-> (strip-legacy-tag-keys fx)
-            (dissoc :type)
-            (assoc :fx/type :fx/exec
-                   :op (or (:op fx) tag)))
+        (#{:kexec :swap-bundle :restart-node :apply-update} tag)
+        (retag :fx/host (or (:op fx) tag))
 
-        ;; Host family
-        (contains? #{:kexec :swap-bundle :restart-node :apply-update} tag)
-        (-> (strip-legacy-tag-keys fx)
-            (dissoc :type)
-            (assoc :fx/type :fx/host
-                   :op (or (:op fx) tag)))
-
-        ;; Emit family
-        (contains? #{:emit :emit-event :rpc-reply :stdout :response :telemetry} tag)
-        (-> (strip-legacy-tag-keys fx)
-            (dissoc :type)
-            (assoc :fx/type :fx/emit
-                   :channel (or (:channel fx)
-                                (case tag
-                                  (:rpc-reply :response) :reply
-                                  :stdout :stdout
-                                  :event))
-                   :op (or (:op fx) tag)))
+        (#{:emit :emit-event :rpc-reply :stdout :response :telemetry} tag)
+        (assoc (retag :fx/emit (or (:op fx) tag))
+               :channel (or (:channel fx)
+                            (case tag (:rpc-reply :response) :reply :stdout :stdout :event)))
 
         :else
-        {:fx/type :fx/diagnose
-         :code :unknown-effect-kind
-         :severity :error
-         :raw-tag tag
-         :raw fx}))))
+        {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw-tag tag :raw fx}))))
 
 (defn normalize-effects
   "Normalizes a sequence of legacy/canonical effects into a vector of canonical `:fx/*` maps."

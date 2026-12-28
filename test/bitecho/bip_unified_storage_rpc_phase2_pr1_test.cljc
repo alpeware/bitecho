@@ -93,19 +93,19 @@
           str-res (rpc/validate-rpc-req str-req)]
       (is (false? (:ok? over-res)))
       (is (= :chunk-length-exceeds-mtu (:error over-res)))
-      (is (= :diagnose (get-in over-res [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in over-res [:diagnose :fx/type])))
 
       (is (false? (:ok? mismatch-res)))
       (is (= :chunk-cid-mismatch (:error mismatch-res)))
-      (is (= :diagnose (get-in mismatch-res [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in mismatch-res [:diagnose :fx/type])))
 
       (is (false? (:ok? empty-res)))
       (is (= :invalid-chunk-bytes (:error empty-res)))
-      (is (= :diagnose (get-in empty-res [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in empty-res [:diagnose :fx/type])))
 
       (is (false? (:ok? str-res)))
       (is (= :invalid-chunk-bytes (:error str-res)))
-      (is (= :diagnose (get-in str-res [:diagnose :effect]))))))
+      (is (= :fx/diagnose (get-in str-res [:diagnose :fx/type]))))))
 
 ;; =============================================================================
 ;; 2. Encoded Binary Fressian Envelope <= 256 KiB SCTP MTU Test (Axiom Q1)
@@ -163,10 +163,10 @@
           res-ptr (rpc/dispatch-rpc-request :http req-ptr ctx)]
       (is (false? (:ok? res-put)))
       (is (= :rpc-unverified-sender (:error res-put)))
-      (is (= :diagnose (get-in res-put [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in res-put [:diagnose :fx/type])))
       (is (false? (:ok? res-ptr)))
       (is (= :rpc-unverified-sender (:error res-ptr)))
-      (is (= :diagnose (get-in res-ptr [:diagnose :effect])))))
+      (is (= :fx/diagnose (get-in res-ptr [:diagnose :fx/type])))))
 
   (testing "verified outer sender context is delivered to 2-arity handlers and ignores spoofed payload :sender"
     (let [chunk (make-bytes 32 9)
@@ -309,7 +309,7 @@
       (is (= 0 (:charged-ech r-retry)))
       (is (false? (:ok? r-insuff)))
       (is (= :storage-voucher-insufficient (:error r-insuff)))
-      (is (= :diagnose (get-in r-insuff [:diagnose :effect]))))))
+      (is (= :fx/diagnose (get-in r-insuff [:diagnose :fx/type]))))))
 
 ;; =============================================================================
 ;; 6. Strict Read-Only Public-Web HTTP Allowlist (Axiom Q2)
@@ -326,7 +326,7 @@
         (let [r (infra/public-web-http-read-allowed? p {:allow-unauthenticated-blob-get? true})]
           (is (false? (:allowed? r)) (str "Expected rejection for " p))
           (is (= :invalid-public-web-path (:reason r)))
-          (is (= :diagnose (get-in r [:diagnose :effect])))))))
+          (is (= :fx/diagnose (get-in r [:diagnose :fx/type])))))))
 
   (testing "static public-web prefixes are allowed; arbitrary private /artifact/v1/blob/<cid> are rejected unless allowlisted"
     (let [pub-cid "1111111111111111111111111111111111111111111111111111111111111111"
@@ -347,10 +347,10 @@
             r-other (infra/public-web-http-read-allowed? "/internal/admin" opts)]
         (is (false? (:allowed? r-priv)))
         (is (= :blob-not-in-public-allowlist (:reason r-priv)))
-        (is (= :diagnose (get-in r-priv [:diagnose :effect])))
+        (is (= :fx/diagnose (get-in r-priv [:diagnose :fx/type])))
 
         (is (true? (:allowed? r-priv-compat)))
 
         (is (false? (:allowed? r-other)))
         (is (= :not-in-public-web-allowlist (:reason r-other)))
-        (is (= :diagnose (get-in r-other [:diagnose :effect])))))))
+        (is (= :fx/diagnose (get-in r-other [:diagnose :fx/type])))))))

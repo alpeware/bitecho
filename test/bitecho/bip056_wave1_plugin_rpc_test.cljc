@@ -13,6 +13,7 @@
      delimiter only (never regex `Pattern`), bounded by `step!` + `alloc!`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.transport.plugin-rpc :as prpc]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -333,7 +334,7 @@
                         :req-id "req-1"
                         :payload {:n 999}
                         :now-ms 1025})
-          mismatch-diag (first (filter #(= :diagnose (:effect %)) fx6))
+          mismatch-diag (first (filter fx/diagnose? fx6))
           _ (is (= :plugin-idempotency-payload-mismatch (:reason mismatch-diag)))
           _ (is (= 1 (get-in s6 [:diagnostics :plugin-idempotency-payload-mismatch])))
           ;; Caller 2 using SAME req-id "req-1" MUST NOT collide with Caller 1!
@@ -358,7 +359,7 @@
                           :ok? true
                           :data {:stale true}
                           :now-ms 1035})]
-        (is (= :stale-generation-ignored (:reason (first (filter #(= :diagnose (:effect %)) fx8)))))
+        (is (= :stale-generation-ignored (:reason (first (filter fx/diagnose? fx8)))))
         (is (= 1 (get-in s8 [:diagnostics :stale-generation-ignored]))))))
 
   (testing "Single-flight serialization, bounded queue <= 8 overflow, atomic rollback on failure, upgrade & .lkg rollback"
@@ -433,10 +434,10 @@
           ;; Explicit operator rollback restores v1 from .lkg
           [s-rb _] (prpc/transition-plugin-registry
                     s-v2 {:type :rollback-plugin :service-id "echo-calc" :now-ms 3010})]
-      (is (= :plugin-service-busy (:reason (first (filter #(= :diagnose (:effect %)) fx-ov)))))
+      (is (= :plugin-service-busy (:reason (first (filter fx/diagnose? fx-ov)))))
       (is (nil? (get-in s-fail [:plugins "echo-calc" :kv-state])))
       (is (= 2 (get-in s-v2 [:plugins "echo-calc" :active :manifest :version])))
-      (is (= :plugin-version-downgrade-rejected (:reason (first (filter #(= :diagnose (:effect %)) fx-down)))))
+      (is (= :plugin-version-downgrade-rejected (:reason (first (filter fx/diagnose? fx-down)))))
       (is (= 1 (get-in s-rb [:plugins "echo-calc" :active :manifest :version])))))
 
   (testing "Generative command-sequence model on transition-plugin-registry preserves invariants & :diagnose conservation"
@@ -489,7 +490,7 @@
                                                                  :member-subnets #{"bitecho.org/dev"}
                                                                  :now-ms t})
                                                  [st' fx] (prpc/transition-plugin-registry state ev)
-                                                 dc (count (filter #(= :diagnose (:effect %)) fx))]
+                                                 dc (count (filter fx/diagnose? fx))]
                                              {:state st'
                                               :diag-emitted (+ diag-emitted dc)
                                               :t (+ t 10)}))
@@ -583,7 +584,7 @@
                            {:type :describe-plugins :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"} :now-ms 100})]
       (is (false? (:ok? r-no-sub)))
       (is (true? (:ok? r-dac-ok)))
-      (is (= :plugin-describe-disabled (:reason (first (filter #(= :diagnose (:effect %)) fx-desc-off))))))))
+      (is (= :plugin-describe-disabled (:reason (first (filter fx/diagnose? fx-desc-off))))))))
 
 ;; =============================================================================
 ;; Lumen Stage-2 r1 Adversarial Probe Regressions (M1, M2, M3, L1, L2, L3)
@@ -679,10 +680,10 @@
                             :req-id "flight-3"
                             :payload {:n 3}
                             :now-ms 1023})]
-      (is (= :plugin-idempotency-payload-mismatch (:reason (first (filter #(= :diagnose (:effect %)) fx-diff)))))
-      (is (= :plugin-invoke-already-in-flight (:reason (first (filter #(= :diagnose (:effect %)) fx-same)))))
+      (is (= :plugin-idempotency-payload-mismatch (:reason (first (filter fx/diagnose? fx-diff)))))
+      (is (= :plugin-invoke-already-in-flight (:reason (first (filter fx/diagnose? fx-same)))))
       (is (empty? (get-in s5 [:plugins "echo-calc" :queue])))
-      (is (= :plugin-output-too-large (:reason (first (filter #(= :diagnose (:effect %)) fx-big)))))
+      (is (= :plugin-output-too-large (:reason (first (filter fx/diagnose? fx-big)))))
       (is (nil? (get-in s6 [:plugins "echo-calc" :kv-state])))
       (is (nil? (get-in s8 [:plugins "echo-calc" :in-flight])))
       (is (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis))

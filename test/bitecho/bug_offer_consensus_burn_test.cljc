@@ -65,7 +65,7 @@
                 {:effect :forward-to-validators :wire-bytes (fressian/utf8->bytes "wire") :envelope-id "env-2"}
                 {:local-validator? false})]
       (is (= :unconfigured (:mode plan)))
-      (is (= :diagnose (get-in plan [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in plan [:diagnose :fx/type])))
       (is (= :relay-validator-forward-unconfigured (get-in plan [:diagnose :reason])))))
 
   (testing "resolves validator URLs from [:validator :cluster :validators] maps and :validator-bootstrap-urls (M1)"

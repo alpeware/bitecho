@@ -47,7 +47,7 @@
              (stale-generation? st0 event))
       (let [ev-gen (long (:generation event 0))
             st' (update st0 :ignored-stale (fnil inc 0))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :kind :ignored-stale
                   :reason :ignored-stale-generation
                   :event-type ev-type
@@ -96,7 +96,7 @@
                       (assoc :phase :failed
                              :last-error err)
                       (update :dropped (fnil inc 0)))
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :kind :lifecycle-failed
                     :reason err
                     :generation cur-gen}]
@@ -107,7 +107,7 @@
               st' (-> st0
                       (assoc :last-error reason)
                       (update :dropped (fnil inc 0)))
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :kind :dropped
                     :reason reason
                     :generation cur-gen}]
@@ -116,7 +116,7 @@
         :diagnose
         (let [reason (or (:reason event) (:error event) :diagnostic-event)
               st' (assoc st0 :last-error reason)
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :kind :diagnose
                     :reason reason
                     :generation cur-gen}]
@@ -126,7 +126,7 @@
         (let [st' (-> st0
                       (assoc :last-error :unknown-lifecycle-event)
                       (update :dropped (fnil inc 0)))
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :kind :unknown-event
                     :reason :unknown-lifecycle-event
                     :event-type ev-type

@@ -327,7 +327,7 @@
                 true)))
        (and (false? (:ok? res))
             (pos? (get-in (:state res) [:diagnostics :spend-dac-rejected] 0))
-            (some #(= :diagnose (:effect %)) (:effects res)))))))
+            (some #(= :fx/diagnose (:fx/type %)) (:effects res)))))))
 
 (defspec ^{:doc "BIP-010 Prop 6 (P-FAUCET-2): A2-to-A1 migration registers an outstanding A2 spend-DAC on-chain at its exact remaining cap attested by co-signed receipts, and post-migration spends validate on-chain without the faucet online."}
   prop-a2-to-a1-spend-dac-migration-preserves-remaining-cap 50
@@ -457,7 +457,7 @@
       ;; Stale bundle emits counted :stale-browser-bundle diagnose (Rule 5)
       (is (false? (:fresh? stale-check)))
       (is (= 1 (get-in (:state stale-check) [:diagnostics :stale-browser-bundle])))
-      (is (some #(and (= :diagnose (:effect %))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :stale-browser-bundle (:reason %)))
                 (:effects stale-check))))))
 

@@ -838,7 +838,7 @@
             {:state (common/bump-diag state err-k)
              :response {"ok" false
                         "error" (name err-k)}
-             :effects [{:effect :diagnose
+             :effects [{:fx/type :fx/diagnose
                         :type :diagnose
                         :reason err-k}]
              :net-envelopes []
@@ -853,7 +853,7 @@
         {:state (common/bump-diag state :missing-datalog-query)
          :response {"ok" false
                     "error" "missing-datalog-query"}
-         :effects [{:effect :diagnose
+         :effects [{:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :missing-datalog-query}]
          :net-envelopes []
@@ -869,7 +869,7 @@
              :response {"ok" false
                         "error" "invalid-datalog-query"
                         "detail" (or (:detail parsed) "edn-parse-failed")}
-             :effects [{:effect :diagnose
+             :effects [{:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :invalid-datalog-query
                         :detail (or (:detail parsed) "edn-parse-failed")}]
@@ -901,7 +901,7 @@
                                       "error" err-str}
                                (:detail qres) (assoc "detail" (:detail qres))
                                (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
-                   :effects [{:effect :diagnose
+                   :effects [{:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :datalog-query-failed
                               :error err-str}]
@@ -987,7 +987,7 @@
                     :response (cond-> {"ok" false
                                        "error" (name err-k)}
                                 (some? detail) (assoc "detail" (if (keyword? detail) (name detail) (str detail))))
-                    :effects [(cond-> {:effect :diagnose
+                    :effects [(cond-> {:fx/type :fx/diagnose
                                        :type :diagnose
                                        :reason err-k}
                                 (some? detail) (assoc :detail detail))]
@@ -1125,7 +1125,7 @@
                       "error" (name err-k)}
                op-name (assoc "op" op-name)
                detail (assoc "detail" (datalog-val->json detail)))
-   :effects [{:effect :diagnose
+   :effects [{:fx/type :fx/diagnose
               :type :diagnose
               :reason err-k
               :detail detail}]
@@ -1657,7 +1657,7 @@
 
        (not (and (fn? send-fn) (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn)))
        (assoc (peer-rpc-err (common/bump-diag state :peer-rpc-missing-runtime-hooks) "peer-rpc-missing-runtime-hooks")
-              :effects [{:effect :diagnose :reason :peer-rpc-missing-runtime-hooks}])
+              :effects [{:fx/type :fx/diagnose :reason :peer-rpc-missing-runtime-hooks}])
 
        :else
        (let [pay (gv "payment" :payment)
@@ -1754,7 +1754,7 @@
 
        (not (fn? send-fn))
        (assoc (peer-rpc-err (common/bump-diag state :peer-rpc-missing-runtime-hooks) "peer-rpc-missing-runtime-hooks")
-              :effects [{:effect :diagnose :reason :peer-rpc-missing-runtime-hooks}])
+              :effects [{:fx/type :fx/diagnose :reason :peer-rpc-missing-runtime-hooks}])
 
        :else
        (let [is-devops? (peer-rpc/devops-op? op)
@@ -1805,7 +1805,7 @@
                                         "reason" (if (keyword? (:reason d)) (name (:reason d)) (str (:reason d)))
                                         "session_id" session-id
                                         "req_id" req-id})
-                                     (filter #(= :diagnose (:effect %)) rec-fx))]
+                                     (filter fx/diagnose? rec-fx))]
                  [(-> state
                       (assoc :peer-rpc-state rpc-st')
                       (update :peer-rpc-devops-inflight dissoc inflight-k))
@@ -2017,7 +2017,7 @@
             state1 (assoc state :peer-rpc-state rpc-st')
             exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx)
             cached-fx (some #(when (= :return-cached-devops-response (:effect %)) %) fx)
-            diag-fx (some #(when (= :diagnose (:effect %)) %) fx)
+            diag-fx (first (filter fx/diagnose? fx))
             ack-v (if ack-env [ack-env] [])
             base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
             respond (fn [m]

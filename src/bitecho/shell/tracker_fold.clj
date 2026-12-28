@@ -120,7 +120,7 @@
                         {:kind :read :status status :body-str body}))
                 (do
                   (binding [*out* *err*]
-                    (println (pr-str {:effect :diagnose
+                    (println (pr-str {:fx/type :fx/diagnose
                                       :reason :http-auth-v1-n1-fallback
                                       :kind :read
                                       :url url-str})))

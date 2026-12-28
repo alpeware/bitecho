@@ -110,7 +110,7 @@
        :hint (str "Invalid boolean flag value(s) for '" norm-verb "': "
                   (str/join ", " invalid-distinct)
                   ". Boolean flags accept only '=true' or '=false'.")
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :invalid-bool-flag-value
                   :verb norm-verb
                   :invalid-flags invalid-distinct}})))

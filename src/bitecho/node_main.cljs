@@ -21,6 +21,7 @@
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.messaging :as hub-msg]
@@ -1779,7 +1780,7 @@
       (non-blank-str? pw-file)
       (if-not (.existsSync node-fs pw-file)
         {:passphrase nil
-         :diagnostics [{:effect :diagnose
+         :diagnostics [{:fx/type :fx/diagnose
                         :reason :keystore-passphrase-file-not-found
                         :path pw-file}]}
         (let [st (.statSync node-fs pw-file)
@@ -1788,7 +1789,7 @@
               pw (str/trim (.readFileSync node-fs pw-file "utf8"))]
           {:passphrase (when-not (str/blank? pw) pw)
            :diagnostics (if insecure?
-                          [{:effect :diagnose
+                          [{:fx/type :fx/diagnose
                             :reason :keystore-passphrase-file-insecure-perms
                             :path pw-file}]
                           [])}))
@@ -2029,7 +2030,7 @@
                (cb {:ok? false :state @state-atom
                     :response (light-rt/format-backup-restore-response res {:cmd-key? false})})
                (let [st' (assoc (:state res) :keystore-security-tier (:keystore-security-tier identity))]
-                 (doseq [e (:effects res)] (when (= :diagnose (:effect e)) (emit-stderr-diagnose! e)))
+                 (doseq [e (:effects res)] (when (fx/diagnose? e) (emit-stderr-diagnose! e)))
                  (reset! state-atom st')
                  (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
                  (cb {:ok? true :state st'
@@ -2521,7 +2522,7 @@
            env2/wrap-agent-event-detailed req pk priv nil
            (ln-shared/build-outbound-env2-opts sa ident opts opts))]
     (when-not (:ok? r)
-      (let [d (or (:diagnose r) {:effect :diagnose :type :diagnose :reason (or (:error r) :env2-sign-failed)})]
+      (let [d (or (:diagnose r) {:fx/type :fx/diagnose :type :diagnose :reason (or (:error r) :env2-sign-failed)})]
         (when sa (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
         (if-let [od! (:on-diagnose! opts)]
           (od! d)
@@ -4458,7 +4459,7 @@
                                                 (let [cur (or (get-in rt [:plugin-rpc :registry])
                                                               (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
                                                       [nxt fx] (plugin-rpc/transition-plugin-registry cur ev')
-                                                      ok-ev? (not (some #(= :diagnose (:effect %)) fx))
+                                                      ok-ev? (not (some fx/diagnose? fx))
                                                       srcs0 (or (get-in rt [:plugin-rpc :sources]) {})
                                                       srcs2 (prune-unreferenced-plugin-sources
                                                              nxt (if (and extra-src ok-ev?)
@@ -4492,7 +4493,7 @@
                                                               [gw-unreg fx-unreg] (service-gw/transition-gateway gw-rel {:type :unregister-service :service-id svc})]
                                                           [gw-unreg (into fx-rel fx-unreg)])
                                                         :else [gw0 []])
-                                                      gw-diag? (boolean (some #(= :diagnose (:effect %)) gw-fx))]
+                                                      gw-diag? (boolean (some fx/diagnose? gw-fx))]
                                                   (vreset! fx-box fx)
                                                   (vreset! gw-fx-box gw-fx)
                                                   (if (and (#{:install-plugin :enable-plugin :rollback-plugin} ev-t) gw-diag?)
@@ -4529,8 +4530,8 @@
                                                         :else rt1))))))
                                   fx @fx-box
                                   gw-fx @gw-fx-box
-                                  diag (or (first (filter #(= :diagnose (:effect %)) fx))
-                                           (first (filter #(= :diagnose (:effect %)) gw-fx)))]
+                                  diag (or (first (filter fx/diagnose? fx))
+                                           (first (filter fx/diagnose? gw-fx)))]
                               (flush-gateway-wal-effects! rt-atom state-dir gw-fx)
                               (when (and extra-src (not diag))
                                 (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
@@ -4691,7 +4692,7 @@
                      (rt-adapter/step-atom-in!
                       runtime-atom [:service-gateway]
                       #(service-gw/transition-gateway (or % (service-gw/init-gateway-state {})) ev)))
-          first-fx (fn [fxs eff] (first (filter #(= eff (:effect %)) fxs)))]
+          first-fx (fn [fxs eff] (first (filter (if (= :diagnose eff) fx/diagnose? #(= eff (:effect %))) fxs)))]
       (if (= op-kw :plugin/describe)
         (let [fx (rt-adapter/step-atom-in!
                   runtime-atom [:plugin-rpc :registry]

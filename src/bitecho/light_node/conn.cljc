@@ -2,7 +2,8 @@
   "Shared pure Sans-IO single-authority connection lifecycle reducer (`Rule 4`, `BIP-037` Wave 4 §A4).
    Consumed identically by Node.js (`node_main.cljs`), JVM (`shell/light_node.clj`),
    and browser/sim shells so zero connection state-machine logic is duplicated across shells."
-  (:require [bitecho.core.transport-disco :as disco]))
+  (:require [bitecho.core.transport-disco :as disco]
+            [bitecho.fx :as fx]))
 
 (defn init-conn-state
   "Initializes the pure single-authority connection lifecycle state map."
@@ -70,7 +71,7 @@
               failover-attempts (long (or (:failover-attempts event) (count failed-nodes)))
               failed-drop-count (long (count failed-nodes))
               diag-effects (mapv (fn [fn-info]
-                                   {:effect :diagnose
+                                   {:fx/type :fx/diagnose
                                     :reason :dial-failover
                                     :validator-id (:validator-id fn-info)
                                     :error (or (:error fn-info) "listener-disabled")})
@@ -98,7 +99,7 @@
         :dial-failed
         (let [err (or (:error event) "listener-disabled")
               node-to-close (or (:node event) (:node conn))
-              diag-eff {:effect :diagnose :reason :dial-failed :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :dial-failed :error err}
               effects (cond-> []
                         node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
@@ -119,7 +120,7 @@
         :on-close
         (let [err (or (:error event) "connection-closed")
               node-to-close (:node conn)
-              diag-eff {:effect :diagnose :reason :on-close :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :on-close :error err}
               effects (cond-> []
                         node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
@@ -138,7 +139,7 @@
 
         :encode-failed
         (let [err (or (:error event) "encode-failed")
-              diag-eff {:effect :diagnose :reason :encode-failed :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :encode-failed :error err}
               new-conn (-> conn
                            (assoc :last-error err
                                   :dropped (inc (:dropped conn 0))
@@ -148,7 +149,7 @@
 
         :send-rejected
         (let [err (or (:error event) "send-rejected")
-              diag-eff (cond-> {:effect :diagnose
+              diag-eff (cond-> {:fx/type :fx/diagnose
                                 :reason :send-rejected
                                 :error err}
                          (some? (:status event)) (assoc :status (:status event)))
@@ -161,7 +162,7 @@
         :send-failed
         (let [err (or (:error event) "send-failed")
               node-to-close (:node conn)
-              diag-eff {:effect :diagnose :reason :send-failed :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :send-failed :error err}
               effects (cond-> []
                         node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
@@ -182,7 +183,7 @@
 
         :persist-failed
         (let [err (or (:error event) "persist-failed")
-              diag-eff {:effect :diagnose :reason :persist-failed :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :persist-failed :error err}
               new-conn (-> conn
                            (assoc :last-error err
                                   :dropped (inc (long (:dropped conn 0))))
@@ -191,7 +192,7 @@
 
         :legacy-nippy-snapshot-rejected
         (let [err (or (:error event) "legacy-nippy-snapshot-rejected")
-              diag-eff {:effect :diagnose :reason :legacy-nippy-snapshot-rejected :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :legacy-nippy-snapshot-rejected :error err}
               new-conn (-> conn
                            (assoc :last-error err
                                   :dropped (inc (long (:dropped conn 0))))
@@ -200,7 +201,7 @@
 
         :auto-sync-failed
         (let [err (or (:error event) "auto-sync-failed")
-              diag-eff {:effect :diagnose :reason :auto-sync-failed :error err}
+              diag-eff {:fx/type :fx/diagnose :reason :auto-sync-failed :error err}
               new-conn (-> conn
                            (assoc :last-error err)
                            (push-diagnostic diag-eff))]
@@ -208,7 +209,7 @@
 
         :finalized-epoch-stalled
         (let [diag-eff (or (:diagnose event)
-                           {:effect :diagnose
+                           {:fx/type :fx/diagnose
                             :type :diagnose
                             :reason :finalized-epoch-stalled
                             :finalized-epoch (:finalized-epoch event)
@@ -220,7 +221,7 @@
 
         :disco/floor-loaded
         (let [[new-disco effs] (disco/transition-disco (:disco conn) (assoc event :type :floor-loaded))
-              diag-cnt (count (filter #(= :diagnose (:effect %)) effs))
+              diag-cnt (count (filter fx/diagnose? effs))
               new-conn (-> conn
                            (assoc :disco new-disco)
                            (cond-> (pos? diag-cnt)
@@ -230,7 +231,7 @@
 
         :disco/descriptor-received
         (let [[new-disco effs] (disco/transition-disco (:disco conn) (assoc event :type :descriptor-received))
-              diag-cnt (count (filter #(= :diagnose (:effect %)) effs))
+              diag-cnt (count (filter fx/diagnose? effs))
               last-err (some :reason effs)
               new-conn (-> conn
                            (assoc :disco new-disco)

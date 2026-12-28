@@ -88,7 +88,7 @@
        :online? false
        :node-id nid
        :error :invalid-node-telemetry
-       :diagnostics [{:effect :diagnose
+       :diagnostics [{:fx/type :fx/diagnose
                       :reason :invalid-node-telemetry
                       :node-id nid}]}
       (let [wrapped (mget raw-resp :statusz "statusz")
@@ -213,7 +213,7 @@
                                     rt-diags)
          :diagnostics (if online?
                         []
-                        [{:effect :diagnose
+                        [{:fx/type :fx/diagnose
                           :reason :node-statusz-offline
                           :node-id resolved-id}])}))))
 
@@ -226,7 +226,7 @@
    (if-not (sequential? node-entries)
      {:ok? false
       :error :invalid-fleet-telemetry-input
-      :diagnostics [{:effect :diagnose :reason :invalid-fleet-telemetry-input}]}
+      :diagnostics [{:fx/type :fx/diagnose :reason :invalid-fleet-telemetry-input}]}
      (let [thresh (merge default-alert-thresholds (or (:thresholds opts) {}))
            nodes (mapv (fn [entry]
                          (cond
@@ -319,7 +319,7 @@
     {:ok? false
      :connected? false
      :error :invalid-light-node-status
-     :diagnostics [{:effect :diagnose :reason :invalid-light-node-status}]}
+     :diagnostics [{:fx/type :fx/diagnose :reason :invalid-light-node-status}]}
     (let [acct (or (mget raw-status :account "account") {})
           peers (or (mget raw-status :peers "peers") {})
           sync-m (or (mget raw-status :sync "sync") {})
@@ -435,7 +435,7 @@
                                (str/includes? js "getRandomValues")))
                      (conj :missing-bridge-auth-checks))
         diagnostics (mapv (fn [v]
-                            {:effect :diagnose
+                            {:fx/type :fx/diagnose
                              :reason v
                              :app "web/app/statusz"})
                           violations)]

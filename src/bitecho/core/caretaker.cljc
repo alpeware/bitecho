@@ -108,7 +108,7 @@
        :error (or (:caretaker/stopped-reason ct) :caretaker-stopped)
        :failure-type :capability-denied
        :caretaker ct
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :caretaker-stopped
                   :caretaker-id (:caretaker/id ct)
                   :verb v}]}
@@ -119,7 +119,7 @@
          :error :caretaker-expired
          :failure-type :capability-denied
          :caretaker caretaker
-         :effects (conj effects {:effect :diagnose
+         :effects (conj effects {:fx/type :fx/diagnose
                                  :reason :caretaker-expired
                                  :caretaker-id (:caretaker/id ct)
                                  :verb v})})
@@ -129,7 +129,7 @@
        :error :verb-not-allowed
        :failure-type :capability-denied
        :caretaker (update ct :caretaker/audit conj {:event :denied :reason :verb-not-allowed :verb v})
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :capability-denied
                   :caretaker-id (:caretaker/id ct)
                   :verb v}]}
@@ -139,7 +139,7 @@
        :error :subnet-not-allowed
        :failure-type :capability-denied
        :caretaker (update ct :caretaker/audit conj {:event :denied :reason :subnet-not-allowed :verb v :subnet-id sub})
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :capability-denied
                   :caretaker-id (:caretaker/id ct)
                   :verb v
@@ -150,7 +150,7 @@
        :error :caretaker-budget-exceeded
        :failure-type :capability-denied
        :caretaker (update ct :caretaker/audit conj {:event :denied :reason :caretaker-budget-exceeded :verb v :cost-ech cost})
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :caretaker-budget-exceeded
                   :caretaker-id (:caretaker/id ct)
                   :verb v

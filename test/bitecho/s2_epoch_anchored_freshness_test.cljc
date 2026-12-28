@@ -81,7 +81,7 @@
                                               :now-ms now-ms
                                               :req-ts-ms now-ms})]
                                (and (pos? req-ep)
-                                    (= :diagnose (:effect (first fx)))
+                                    (= :fx/diagnose (:fx/type (first fx)))
                                     (= :peer-rpc-stale-epoch (:reason (first fx)))
                                     (= :peer-rpc-stale-epoch (get-in st1 [:diagnostics :last-error]))
                                     (= 1 (get-in st1 [:diagnostics :replayed]))

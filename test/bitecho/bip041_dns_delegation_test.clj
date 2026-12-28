@@ -290,7 +290,7 @@
                               cmds)
                       start-cnt (count (filter #(= :start (:type %)) cmds))]
                   (and (= start-cnt (:generation state))
-                       (every? #(contains? #{:diagnose :close-node :emit} (:effect %)) effects)))))
+                       (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close-node :emit} (:effect %))) effects)))))
 
 ;; =============================================================================
 ;; 8 & 9. Pre-Cutover Parity Diff, Revert-Pointer Renewal, & Ops Script (Rule 6)

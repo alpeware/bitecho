@@ -185,14 +185,14 @@
       (not (stun-binding-request? v))
       {:ok? false
        :error :invalid-stun-binding-request
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :stun-invalid-request
                   :byte-length (count v)}]}
 
       (or (not (integer? port)) (not (<= 1 port 65535)))
       {:ok? false
        :error :invalid-peer-port
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :stun-invalid-request
                   :error :invalid-peer-port}]}
 
@@ -245,7 +245,7 @@
           :else
           {:ok? false
            :error :invalid-peer-ip
-           :effects [{:effect :diagnose
+           :effects [{:fx/type :fx/diagnose
                       :reason :stun-invalid-request
                       :error :invalid-peer-ip}]})))))
 

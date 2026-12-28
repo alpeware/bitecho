@@ -21,6 +21,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -121,7 +122,7 @@
 
 (defn- fail-diag
   [reason detail]
-  (let [diag (merge {:effect :diagnose :type :diagnose :reason reason} detail)]
+  (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} detail)]
     {:ok? false :error reason :detail detail :diagnose diag}))
 
 (def ^:private plugin-bound-specs
@@ -1161,7 +1162,7 @@
               (reduce (fn [acc _] (inc-diag acc :plugin-cancelled-by-lifecycle)) st pending)
               st)
         diag-fx (mapv (fn [rec]
-                        {:effect :diagnose
+                        {:fx/type :fx/diagnose
                          :type :diagnose
                          :reason :plugin-cancelled-by-lifecycle
                          :service-id svc
@@ -1191,7 +1192,7 @@
         cur-gen (long (or (:generation st) 1))
         ev-gen (:generation event)
         fail (fn [reason detail]
-               (let [diag (merge {:effect :diagnose :type :diagnose :reason reason} detail)]
+               (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} detail)]
                  [(inc-diag st reason) [diag]]))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (fail :stale-generation-ignored {:event-gen ev-gen :current-gen cur-gen :event-type (:type event)})
@@ -1518,9 +1519,9 @@
                                 :duration-ms (:duration-ms event)
                                 :now-ms (:now-ms event)})]
                        output-too-big?
-                       (conj {:effect :diagnose :type :diagnose :reason :plugin-output-too-large :service-id svc})
+                       (conj {:fx/type :fx/diagnose :type :diagnose :reason :plugin-output-too-large :service-id svc})
                        next-st-too-big?
-                       (conj {:effect :diagnose :type :diagnose :reason :plugin-state-too-large :service-id svc})
+                       (conj {:fx/type :fx/diagnose :type :diagnose :reason :plugin-state-too-large :service-id svc})
                        (seq next-exec-fx)
                        (into next-exec-fx))]
               [st' fx])))
@@ -1534,7 +1535,7 @@
    and is NOT enabled. Returns `{:registry reg' :sources {scid src-str} :diagnostics [...]}`."
   [init-opts pins blob-lookup-fn now-ms]
   (let [ts (long (or now-ms 0))
-        diags-of #(filterv (fn [f] (= :diagnose (:effect f))) %)]
+        diags-of #(filterv fx/diagnose? %)]
     (reduce-kv
      (fn [{:keys [registry sources diagnostics]} svc pin]
        (let [mcid (chunk-const/normalize-cid64 (:manifest-cid pin))
@@ -1589,6 +1590,6 @@
   (reduce-kv
    (fn [{:keys [gateway diagnostics]} _svc entry]
      (let [[gw' fx] (register-plugin-entry-in-gateway gateway entry)]
-       {:gateway gw' :diagnostics (into diagnostics (filter #(= :diagnose (:effect %))) fx)}))
+       {:gateway gw' :diagnostics (into diagnostics (filter fx/diagnose?) fx)}))
    {:gateway (or gw-state (gw/init-gateway-state {})) :diagnostics []}
    (or (:plugins registry) {})))

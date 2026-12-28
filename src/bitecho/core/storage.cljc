@@ -364,7 +364,7 @@
                     (when-let [leg-exact (canonical-fressian-decode-exact (:plaintext leg-res))]
                       (assoc leg-exact
                              :legacy-salsa20-ctr? true
-                             :diagnose {:effect :diagnose :reason :storage-legacy-salsa20-ctr-opened})))))
+                             :diagnose {:fx/type :fx/diagnose :reason :storage-legacy-salsa20-ctr-opened})))))
               {:ok? false :error :corrupt-payload :plaintext pt}))))))
 
 (defn- decrypt-and-decode-storage-payload
@@ -619,7 +619,7 @@
   (if-not (contains? supported-capability-types capability-type)
     {:ok? false
      :error :unsupported-capability-type
-     :diagnose {:effect :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :type :diagnose
                 :reason :unsupported-capability-type
                 :capability-type capability-type}}
@@ -646,7 +646,7 @@
       (if (> (fressian/count-bytes cap-bytes) max-capability-descriptor-bytes)
         {:ok? false
          :error :capability-descriptor-too-large
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :capability-descriptor-too-large
                     :size-bytes (fressian/count-bytes cap-bytes)
@@ -701,8 +701,8 @@
   [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs now-ms skew-tolerance-ms]
     :or {skew-epochs default-transport-skew-epochs
          skew-tolerance-ms (:transport-disco/skew-tolerance-ms crypto/protocol-skew-policy)}}]
-  (let [fail (fn ([err] {:ok? false :error err :diagnose {:effect :diagnose :type :diagnose :reason err}})
-               ([err extra] {:ok? false :error err :diagnose (merge {:effect :diagnose :type :diagnose :reason err} extra)}))]
+  (let [fail (fn ([err] {:ok? false :error err :diagnose {:fx/type :fx/diagnose :type :diagnose :reason err}})
+               ([err extra] {:ok? false :error err :diagnose (merge {:fx/type :fx/diagnose :type :diagnose :reason err} extra)}))]
     (cond
       (and (map? blob) (some? (:blob/bytes blob))
            (> (fressian/count-bytes (:blob/bytes blob)) max-capability-descriptor-bytes))

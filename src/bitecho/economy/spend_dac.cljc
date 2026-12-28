@@ -282,7 +282,7 @@
         reject (fn reject
                  ([reason] (reject reason nil))
                  ([reason extra]
-                  (let [diag (merge {:effect :diagnose
+                  (let [diag (merge {:fx/type :fx/diagnose
                                      :type :diagnose
                                      :reason reason
                                      :dac-id dac-id
@@ -435,17 +435,17 @@
                          (long (or (:spent a2-allowance) 0)))]
     (cond
       (not sig-ok?)
-      (let [diag {:effect :diagnose :type :diagnose :reason :invalid-a2-allowance-signature :dac-id dac-id}
+      (let [diag {:fx/type :fx/diagnose :type :diagnose :reason :invalid-a2-allowance-signature :dac-id dac-id}
             st' (update-in ledger-state [:diagnostics :spend-dac-migration-rejected] (fnil inc 0))]
         {:ok? false :error :invalid-a2-allowance-signature :state st' :effects [diag]})
 
       (not receipts-valid?)
-      (let [diag {:effect :diagnose :type :diagnose :reason :invalid-a2-co-signed-receipt :dac-id dac-id}
+      (let [diag {:fx/type :fx/diagnose :type :diagnose :reason :invalid-a2-co-signed-receipt :dac-id dac-id}
             st' (update-in ledger-state [:diagnostics :spend-dac-migration-rejected] (fnil inc 0))]
         {:ok? false :error :invalid-a2-co-signed-receipt :state st' :effects [diag]})
 
       (or (>= cur-ep exp-ep) (> attested-spent cap))
-      (let [diag {:effect :diagnose :type :diagnose :reason :expired-or-exhausted-a2-allowance :dac-id dac-id}
+      (let [diag {:fx/type :fx/diagnose :type :diagnose :reason :expired-or-exhausted-a2-allowance :dac-id dac-id}
             st' (update-in ledger-state [:diagnostics :spend-dac-migration-rejected] (fnil inc 0))]
         {:ok? false :error :expired-or-exhausted-a2-allowance :state st' :effects [diag]})
 

@@ -259,7 +259,7 @@
         (is (false? (:ok? res)))
         (is (= :genesis-reset-rejected (:error res)))
         (is (= 1 (get-in (:state res) [:diagnostics :genesis-reset-rejected])))
-        (is (= :diagnose (:effect (first (:effects res)))))))
+        (is (= :fx/diagnose (:fx/type (first (:effects res)))))))
 
     (testing "OB-4 FAIL CLOSED: 1-of-3 W4_MS descriptor (threshold 1) fails closed even if trusted"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms

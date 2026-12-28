@@ -340,7 +340,7 @@
          ;; Verify signature, quorum, CRL, and monotonic floor FIRST (fail-closed before duplicate check)
          v (verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
      (if-not (:ok? v)
-       (let [diag {:effect :diagnose
+       (let [diag {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :config-pointer-rejected
                    :error (:error v)}
@@ -376,7 +376,7 @@
             :effects []}
 
            (<= ptr-seq max-known-seq)
-           (let [diag {:effect :diagnose
+           (let [diag {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :config-pointer-rejected
                        :error :stale-config-pointer-seq
@@ -389,7 +389,7 @@
               :effects [diag]})
 
            (<= act-ep effective-ep)
-           (let [diag {:effect :diagnose
+           (let [diag {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :config-pointer-past-epoch
                        :activate-at-epoch act-ep
@@ -488,7 +488,7 @@
          [st-after-missed missed-effects]
          (reduce (fn [[st effs] missed-ep]
                    (let [m-ptr (get staged-map missed-ep)
-                         diag {:effect :diagnose :type :diagnose :reason :config-activation-missed
+                         diag {:fx/type :fx/diagnose :type :diagnose :reason :config-activation-missed
                                :activate-at-epoch missed-ep :current-epoch ep :config-hash (:config-hash m-ptr)}
                          audit-res (append-audit-record
                                     st {:epoch ep :event-type :config-activation-missed
@@ -622,7 +622,7 @@
                             (not sig-ok?) :invalid-pointer-signature
                             :else :verification-failed)
             cur-ep (long0 (:epoch state))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :code-verification-failed
                   :cause failure-cause
@@ -852,7 +852,7 @@
         ev-gen (:generation event)
         ep (long (or (:epoch event) (:epoch rollout-state) 0))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :stale-generation-callback
                   :event-generation (long ev-gen)
@@ -947,7 +947,7 @@
                                    :last-known-good-config-hash lkg-cfg
                                    :ratified-bip-cid bip-cid
                                    :seed seed}})
-                  diag {:effect :diagnose
+                  diag {:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :rollout-gate-failed-auto-rollback
                         :stage cur-stage
@@ -1360,7 +1360,7 @@
                     (not cid-ok?) :preserved-accounts-cid-mismatch
                     (not gen-ok?) :invalid-network-generation
                     :else :invalid-network-genesis-cid)
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :genesis-reset-rejected
                   :cause cause}
@@ -1655,7 +1655,7 @@
   {:ok? false
    :error err
    :detail detail
-   :effects [(merge {:fx/type :fx/diagnose :type :diagnose :effect :diagnose :code err :reason err :severity :error}
+   :effects [(merge {:fx/type :fx/diagnose :type :diagnose :code err :reason err :severity :error}
                     detail)]})
 
 (defn- lift-carried-legacy-to-cells
@@ -1829,7 +1829,7 @@
   (let [st-gen (long (or (:network-generation state) 1))
         env-gen (:network-generation envelope)]
     (if (and (integer? env-gen) (< (long env-gen) st-gen))
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :stale-network-generation
                   :envelope-generation (long env-gen)
@@ -1909,7 +1909,7 @@
                             "target/bitecho.jar")))
         preflight (verify-runtime-binary-preflight target-rt available-runtimes)]
     (if-not (:ok? preflight)
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :runtime-binary-missing-or-incompatible
                   :node-id nid
@@ -1939,7 +1939,7 @@
             hash-ok? (or (nil? artifact-bytes)
                          (and (some? target-cid) (= target-cid actual-cid)))]
         (if-not hash-ok?
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :code-verification-failed
                       :cause :artifact-hash-mismatch

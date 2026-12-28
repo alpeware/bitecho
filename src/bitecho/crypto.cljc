@@ -1473,7 +1473,7 @@
       (assoc clean-env :crypto/verified? true :crypto/verification-status :ok)
       (assoc clean-env :crypto/verified? false
              :crypto/verification-status :failed
-             :diagnose {:effect :diagnose :reason :pre-verify-failed :sender sender}))))
+             :diagnose {:fx/type :fx/diagnose :reason :pre-verify-failed :sender sender}))))
 
 (defn- execute-sign-and-emit
   [effect]
@@ -1485,7 +1485,7 @@
     (if (or (nil? priv) (nil? payload))
       (let [fail-res {:ok? false
                       :error :missing-private-key-or-payload
-                      :diagnose {:effect :diagnose :reason :sign-and-emit-invalid-input}}
+                      :diagnose {:fx/type :fx/diagnose :reason :sign-and-emit-invalid-input}}
             on-signed (:on-signed effect)]
         (when (fn? on-signed) (on-signed fail-res))
         fail-res)
@@ -1510,7 +1510,7 @@
     (if (or (not (fn? seal-fn)) (nil? data))
       (let [fail-res {:ok? false
                       :error :missing-seal-fn
-                      :diagnose {:effect :diagnose :reason :seal-and-emit-missing-seal-fn}}]
+                      :diagnose {:fx/type :fx/diagnose :reason :seal-and-emit-missing-seal-fn}}]
         (when (fn? on-sealed) (on-sealed fail-res))
         fail-res)
       (let [sealed-out (seal-fn data)]

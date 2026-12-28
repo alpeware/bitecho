@@ -83,7 +83,7 @@
         (let [res (grant/verify-attenuation-chain g [] opts)]
           (is (false? (:ok? res)) (str "Expected fail-closed for opts=" (pr-str opts)))
           (is (= :grant-untrusted-root (:error res)))
-          (is (some #(or (= :diagnose (:effect %)) (= :fx/diagnose (:fx/type %))) (:effects res))))))
+          (is (some #(or (= :fx/diagnose (:fx/type %)) (= :fx/diagnose (:fx/type %))) (:effects res))))))
 
     (testing "grant/verify-attenuation-chain succeeds when :trust-anchors includes issuer"
       (let [res (grant/verify-attenuation-chain g [] {:trust-anchors #{issuer}})]
@@ -199,44 +199,44 @@
   prop-30a-l1-deployed-fleet-two-hop-principal-id-resolution 10
   (prop/for-all [ep (gen/large-integer* {:min 1 :max 500000})
                  dest (gen/elements ["ns1.bitecho.org" "https://ns1.bitecho.org" "node1"])]
-    (let [raw-ed64 (subs test-ed-pub-hex 24)
-          target-pid (:principal-id test-dsa-kp)
-          ev {:type :rpc-req
-              :req-id (str "val-tel-2hop-" ep)
-              :op :pointer-put
-              :subnet-id "bitecho.org/infra"
-              :payload {:path "telemetry/node1/digest.edn" :seq ep}
-              :epoch ep}
+                (let [raw-ed64 (subs test-ed-pub-hex 24)
+                      target-pid (:principal-id test-dsa-kp)
+                      ev {:type :rpc-req
+                          :req-id (str "val-tel-2hop-" ep)
+                          :op :pointer-put
+                          :subnet-id "bitecho.org/infra"
+                          :payload {:path "telemetry/node1/digest.edn" :seq ep}
+                          :epoch ep}
           ;; Learn target-pid cap via authentic inbound rx-v2
-          seed-opts (server-shared/build-server-env2-wrap-opts
-                     {:rt {:envelope-v2-emit? true :explicit-cli-keys #{:envelope-v2-emit?}}
-                      :identity test-identity-with-mldsa
-                      :peer-id "seed"
-                      :peer-supports-v2? true
-                      :epoch ep})
-          seed-tx (server-shared/wrap-server-agent-event-and-track
-                   ev test-ed-pub-hex test-ed-priv-bytes nil seed-opts)
-          rx-res (server-shared/unwrap-server-agent-event-and-track
-                  (:wire-bytes seed-tx) (server-shared/build-agent-unwrap-opts {:envelope-v2-read? true}))
-          learned (server-shared/record-server-env2-metric
-                   (server-shared/init-server-env2-metrics) (:metric-event rx-res))
+                      seed-opts (server-shared/build-server-env2-wrap-opts
+                                 {:rt {:envelope-v2-emit? true :explicit-cli-keys #{:envelope-v2-emit?}}
+                                  :identity test-identity-with-mldsa
+                                  :peer-id "seed"
+                                  :peer-supports-v2? true
+                                  :epoch ep})
+                      seed-tx (server-shared/wrap-server-agent-event-and-track
+                               ev test-ed-pub-hex test-ed-priv-bytes nil seed-opts)
+                      rx-res (server-shared/unwrap-server-agent-event-and-track
+                              (:wire-bytes seed-tx) (server-shared/build-agent-unwrap-opts {:envelope-v2-read? true}))
+                      learned (server-shared/record-server-env2-metric
+                               (server-shared/init-server-env2-metrics) (:metric-event rx-res))
           ;; EXACT deployed /etc/bitecho/config.edn shape: :nodes has SPKI :pubkey only, :validator-keys keyed by raw-64!
-          deployed-cfg {:envelope-v2-emit? true
-                        :explicit-cli-keys #{:envelope-v2-emit?}
-                        :cluster {:nodes {:ns1 {:pubkey test-ed-pub-hex}
-                                          :node1 {:pubkey test-ed-pub-hex}}}
-                        :validator-keys {raw-ed64 {:alg :mldsa65 :principal-id target-pid}}}
-          wrap-opts (server-shared/build-server-env2-wrap-opts
-                     {:rt deployed-cfg
-                      :cfg deployed-cfg
-                      :identity test-identity-with-mldsa
-                      :peer-id dest
-                      :env2-metrics learned
-                      :epoch ep})
-          tx-res (server-shared/wrap-server-agent-event-and-track
-                  ev test-ed-pub-hex test-ed-priv-bytes nil wrap-opts)
-          m1 (server-shared/record-server-env2-metric learned (:metric-event tx-res))]
-      (and (nil? (:peer-supports-v2? wrap-opts))
-           (= target-pid (:peer-id wrap-opts))
-           (= :v2 (:wire-version tx-res))
-           (= 1 (get (server-shared/server-env2-metrics->statusz-map m1) "env2_tx_count"))))))
+                      deployed-cfg {:envelope-v2-emit? true
+                                    :explicit-cli-keys #{:envelope-v2-emit?}
+                                    :cluster {:nodes {:ns1 {:pubkey test-ed-pub-hex}
+                                                      :node1 {:pubkey test-ed-pub-hex}}}
+                                    :validator-keys {raw-ed64 {:alg :mldsa65 :principal-id target-pid}}}
+                      wrap-opts (server-shared/build-server-env2-wrap-opts
+                                 {:rt deployed-cfg
+                                  :cfg deployed-cfg
+                                  :identity test-identity-with-mldsa
+                                  :peer-id dest
+                                  :env2-metrics learned
+                                  :epoch ep})
+                      tx-res (server-shared/wrap-server-agent-event-and-track
+                              ev test-ed-pub-hex test-ed-priv-bytes nil wrap-opts)
+                      m1 (server-shared/record-server-env2-metric learned (:metric-event tx-res))]
+                  (and (nil? (:peer-supports-v2? wrap-opts))
+                       (= target-pid (:peer-id wrap-opts))
+                       (= :v2 (:wire-version tx-res))
+                       (= 1 (get (server-shared/server-env2-metrics->statusz-map m1) "env2_tx_count"))))))

@@ -501,7 +501,7 @@
           (let [fail (fn [code r vid]
                        {:ok? false :error (or (:error r) code) :state state
                         :effects (conj (vec (:effects r))
-                                       {:fx/type :fx/diagnose :type :diagnose :effect :diagnose
+                                       {:fx/type :fx/diagnose :type :diagnose
                                         :code code :reason code :severity :error :vault-id vid})})
                 r1 (cell-shadow/direct-consume-cell st2 {:origin-kind :vault :origin-id c-vault-id :spend-kind :release :epoch ep})]
             (if-not (:ok? r1)
@@ -701,7 +701,7 @@
                 {:ok? true
                  :descriptor (merge base-fields legacy-decoded)
                  :legacy-salsa20-ctr? true
-                 :diagnose {:effect :diagnose
+                 :diagnose {:fx/type :fx/diagnose
                             :reason :circle-legacy-salsa20-ctr-opened}}
                 (diag-fail :shared-descriptor-decryption-failed))
               (diag-fail :shared-descriptor-decryption-failed))
@@ -834,7 +834,7 @@
                    :quorum-threshold (long (:quorum-threshold bundle))
                    :descriptor-cid (:cid v-res)
                    :cold-root-recovery? true}
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :severity :high
                   :reason :cold-root-recovery-activated
                   :recovery-seq rec-seq
@@ -975,7 +975,7 @@
       {:ok? false
        :error :gate-receipt-fields-stripped
        :stripped stripped
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :code :gate-receipt-fields-stripped
                   :stripped stripped}]})))
 
@@ -1006,7 +1006,7 @@
                (update :dropped (fnil inc 0))
                (update-in [:diagnostics :total] (fnil inc 0))
                (update-in [:diagnostics :by-code code] (fnil inc 0)))]
-    [s' [(merge {:effect :diagnose :code code} detail)]]))
+    [s' [(merge {:fx/type :fx/diagnose :code code} detail)]]))
 
 (defn- verify-distinct-crypto-signers
   [signatures payload allowed-signers revoked-signers twin-pubkeys]

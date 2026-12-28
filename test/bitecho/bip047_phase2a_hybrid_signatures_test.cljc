@@ -146,9 +146,9 @@
           (= :hybrid-ed25519-mldsa65 (:sig-alg sig))
           (true? (:ok? ver-ok))
           (false? (:ok? ver-bad-ed))
-          (= :diagnose (get-in ver-bad-ed [:diagnose :effect]))
+          (= :fx/diagnose (get-in ver-bad-ed [:diagnose :fx/type]))
           (false? (:ok? ver-bad-dsa))
-          (= :diagnose (get-in ver-bad-dsa [:diagnose :effect]))
+          (= :fx/diagnose (get-in ver-bad-dsa [:diagnose :fx/type]))
           (string? acct-id)
           (= 64 (count acct-id))))))
 
@@ -219,4 +219,4 @@
       (is (<= (:total-bytes qc4) auth-cap))
       (is (false? (:ok? chk-unanch-over)))
       (is (= :pqc-frame-exceeds-budget (:error chk-unanch-over)))
-      (is (= :diagnose (get-in chk-unanch-over [:diagnose :effect]))))))
+      (is (= :fx/diagnose (get-in chk-unanch-over [:diagnose :fx/type]))))))

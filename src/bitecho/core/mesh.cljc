@@ -858,7 +858,7 @@
          eff-d (sm/effective-sample-threshold d-size d-hat v)
          clamped? (and (pos? v) (> d-hat v))
          diags (if clamped?
-                 [{:effect :diagnose
+                 [{:fx/type :fx/diagnose
                    :reason :contagion-threshold-clamped-to-active-view
                    :validator-count n
                    :active-peer-count v
@@ -1048,7 +1048,7 @@
 
         (:send-failed :invalid-frame)
         (let [err (or (:error event) (name (:type event)))
-              diag-eff (cond-> {:effect :diagnose :reason (:type event) :error err}
+              diag-eff (cond-> {:fx/type :fx/diagnose :reason (:type event) :error err}
                          (:peer event) (assoc :peer (:peer event)))
               new-conn (-> conn
                            (assoc :last-error err
@@ -1060,7 +1060,7 @@
         (let [dial-fail? (= :dial-failed (:type event))
               err (or (:error event) (if dial-fail? "dial-failed" "connection-closed"))
               node-to-close (:node conn)
-              diag-eff (cond-> {:effect :diagnose :reason (:type event) :error err}
+              diag-eff (cond-> {:fx/type :fx/diagnose :reason (:type event) :error err}
                          (:peer event) (assoc :peer (:peer event)))
               effects (cond-> []
                         node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
@@ -1443,7 +1443,7 @@
         stale? (or (not= phase :syncing) (not= ev-gen cur-gen))
         drop-diag (fn [reason extra]
                     [(update sync-st :dropped (fnil inc 0))
-                     [(merge {:effect :diagnose :reason reason :event-generation ev-gen :current-generation cur-gen} extra)]])]
+                     [(merge {:fx/type :fx/diagnose :reason reason :event-generation ev-gen :current-generation cur-gen} extra)]])]
     (case etype
       :start-sync
       (let [next-gen (inc cur-gen)
@@ -1469,10 +1469,10 @@
         (if stale?
           (drop-diag :stale-ledger-sync-error {:error err})
           [(assoc sync-st :phase :idle :last-error err)
-           [{:effect :diagnose :reason :ledger-sync-failed :generation cur-gen :error err}]]))
+           [{:fx/type :fx/diagnose :reason :ledger-sync-failed :generation cur-gen :error err}]]))
 
       [(update sync-st :dropped (fnil inc 0))
-       [{:effect :diagnose :reason :unknown-ledger-sync-event :event-type etype}]])))
+       [{:fx/type :fx/diagnose :reason :unknown-ledger-sync-event :event-type etype}]])))
 
 (defn- decode-wire-safe
   [x]

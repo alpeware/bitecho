@@ -59,7 +59,7 @@
           (= :ml-kem-768 (get-in r-v2 [:suite :kem]))
           (false? (:ok? r-bad-sealed))
           (= :unknown-crypto-suite (:error r-bad-sealed))
-          (= :diagnose (get-in r-bad-sealed [:diagnose :effect]))
+          (= :fx/diagnose (get-in r-bad-sealed [:diagnose :fx/type]))
           (= :unknown-crypto-suite (get-in r-bad-sealed [:diagnose :reason]))
           (false? (:ok? r-nil-sealed))
           (true? (:ok? r-ed))
@@ -67,7 +67,7 @@
           (true? (get-in r-hyb [:suite :pqc?]))
           (false? (:ok? r-bad-sig))
           (= :unknown-signature-suite (:error r-bad-sig))
-          (= :diagnose (get-in r-bad-sig [:diagnose :effect]))))))
+          (= :fx/diagnose (get-in r-bad-sig [:diagnose :fx/type]))))))
 
 ;; =============================================================================
 ;; 2. Hybrid Negotiation & N+1 Fallback Compatibility
@@ -129,7 +129,7 @@
           (not (bytes= (:shared-secret r1) (:shared-secret r-diff-sid)))
           (false? (:ok? r-bad-len))
           (= :pqc-combiner-invalid-input (:error r-bad-len))
-          (= :diagnose (get-in r-bad-len [:diagnose :effect]))
+          (= :fx/diagnose (get-in r-bad-len [:diagnose :fx/type]))
           (false? (:ok? r-bad-zero))
           (= :pqc-combiner-invalid-input (:error r-bad-zero))
           (false? (:ok? r-bad-nil-sid))
@@ -189,7 +189,7 @@
           (false? (:defaulted? v-tagged))
           (false? (:ok? v-bad))
           (= :unknown-signature-suite (:error v-bad))
-          (= :diagnose (get-in v-bad [:diagnose :effect]))
+          (= :fx/diagnose (get-in v-bad [:diagnose :fx/type]))
           (false? (:ok? bad-tag-res))))))
 
 ;; =============================================================================
@@ -214,7 +214,7 @@
           res (sealed/derive-hybrid-session-keys "not-valid-hex" "also-bad" mlkem-ss "sess-x" :initiator)]
       (is (false? (:ok? res)))
       (is (= :pqc-x25519-failed (:error res)))
-      (is (= :diagnose (get-in res [:diagnose :effect]))))))
+      (is (= :fx/diagnose (get-in res [:diagnose :fx/type]))))))
 
 #?(:clj
    (deftest test-bip047-jdk25-mlkem768-provider-and-fail-closed
@@ -244,11 +244,11 @@
              (is (bytes= pt opened))
              (is (false? (:ok? bad-ek)))
              (is (= :pqc-kem-invalid-key (:error bad-ek)))
-             (is (= :diagnose (get-in bad-ek [:diagnose :effect])))
+             (is (= :fx/diagnose (get-in bad-ek [:diagnose :fx/type])))
              (is (false? (:ok? bad-ct)))
              (is (= :pqc-kem-invalid-ciphertext (:error bad-ct)))
-             (is (= :diagnose (get-in bad-ct [:diagnose :effect]))))
+             (is (= :fx/diagnose (get-in bad-ct [:diagnose :fx/type]))))
            (let [unavail (pqc/mlkem768-keygen prov)]
              (is (false? (:ok? unavail)))
              (is (= :pqc-provider-unavailable (:error unavail)))
-             (is (= :diagnose (get-in unavail [:diagnose :effect])))))))))
+             (is (= :fx/diagnose (get-in unavail [:diagnose :fx/type])))))))))

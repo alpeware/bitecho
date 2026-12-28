@@ -94,7 +94,7 @@
             :peer-id peer-id
             :entry old-entry
             :reason :peer-overwritten}
-           {:effect :diagnose
+           {:fx/type :fx/diagnose
             :reason :peer-registry-overwritten
             :registry-name reg-name
             :peer-id peer-id}]])
@@ -111,7 +111,7 @@
               :peer-id evicted-id
               :entry evicted-entry
               :reason :peer-cap-evicted}
-             {:effect :diagnose
+             {:fx/type :fx/diagnose
               :reason :peer-registry-cap-evicted
               :registry-name reg-name
               :peer-id evicted-id
@@ -219,7 +219,7 @@
   [root spec]
   (if (valid-registry-spec? spec)
     [(assoc-in root [:shell/registries (:registry/name spec)] spec) []]
-    [root [{:effect :diagnose
+    [root [{:fx/type :fx/diagnose
             :reason :invalid-registry-spec
             :registry-name (when (map? spec) (:registry/name spec))}]]))
 
@@ -283,7 +283,7 @@
   [root path]
   (let [v (get-in root path ::missing)]
     (if (or (= v ::missing) (nil? v))
-      (let [eff {:effect :diagnose
+      (let [eff {:fx/type :fx/diagnose
                  :reason :telemetry-source-missing
                  :source path}
             prev-missing (vec (or (get-in root [:shell/telemetry :diagnostics :missing-sources]) []))
@@ -354,7 +354,7 @@
       (if (:in-flight? st)
         [(update st :busy-fallbacks (fnil inc 0))
          {:acquired? false :generation (:generation st)}
-         [{:effect :diagnose
+         [{:fx/type :fx/diagnose
            :type :diagnose
            :reason :snapshot-scratch-busy-fallback
            :active-generation (:generation st)}]]
@@ -371,13 +371,13 @@
            []]
           [(update st :stale-releases (fnil inc 0))
            {:released? false :generation (:generation st)}
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :stale-scratch-buffer-release
              :event-generation gen
              :current-generation (:generation st)}]]))
 
-      [st {:ok? false} [{:effect :diagnose
+      [st {:ok? false} [{:fx/type :fx/diagnose
                          :type :diagnose
                          :reason :unknown-scratch-guard-event
                          :event-type (:type event)}]])))
@@ -423,7 +423,7 @@
                      (- (long rss) (+ (long heap-tot) (long ext))))
         effects (if (and (number? unattr-pct)
                          (> (double unattr-pct) default-offheap-attribution-gap-pct-threshold))
-                  [{:effect :diagnose
+                  [{:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :offheap-attribution-gap-high
                     :unattributed-ab-pct unattr-pct
@@ -454,13 +454,13 @@
          total-cnt (reduce + 0 (map count (vals cur-map)))]
      (cond
        (>= (count pk-map) max-pk)
-       [cur-map false [{:effect :diagnose
+       [cur-map false [{:fx/type :fx/diagnose
                         :reason :http-waiter-per-pubkey-cap-exceeded
                         :pubkey pk
                         :cap max-pk}]]
 
        (>= total-cnt max-global)
-       [cur-map false [{:effect :diagnose
+       [cur-map false [{:fx/type :fx/diagnose
                         :reason :http-waiter-global-cap-exceeded
                         :total total-cnt
                         :cap max-global}]]
@@ -478,7 +478,7 @@
          next-len (+ (long (or cur-len 0)) (long (or add-len 0)))]
      (if (> next-len cap)
        {:ok? false
-        :effects [{:effect :diagnose
+        :effects [{:fx/type :fx/diagnose
                    :reason :smtp-line-buffer-overflow
                    :buffered-bytes next-len
                    :max-bytes cap}]}
@@ -563,7 +563,7 @@
                   :total-retries (+ (long (or (:total-retries w) 0)) retries)
                   :max-attempts (max (long (or (:max-attempts w) 0)) att))
         effs (if (and (pos? retries) (>= retries-60s thresh))
-               [{:effect :diagnose
+               [{:fx/type :fx/diagnose
                  :reason :cas-retry-high-contention
                  :label label
                  :retries-60s retries-60s
@@ -694,7 +694,7 @@
 
 (defn- diagnose-fail
   [code detail]
-  (let [fx (merge {:effect :fx/diagnose :code code :last-error code} detail)]
+  (let [fx (merge {:fx/type :fx/diagnose :code code :last-error code} detail)]
     {:ok? false
      :error code
      :effects [fx]}))
@@ -861,7 +861,7 @@
                 :floor-epoch 0
                 :pointer-floor 0
                 :known-head-floors {}}
-       :effects [{:effect :fx/diagnose
+       :effects [{:fx/type :fx/diagnose
                   :code :mode-b-floors-missing-rebootstrap
                   :generation active-gen
                   :last-error :floors-missing}]}
@@ -870,7 +870,7 @@
       (let [p-gen (long persisted-gen)
             floors' (assoc persisted-floors :release-generation active-gen)
             fx (if (true? lkg-recovery?)
-                 [{:effect :fx/diagnose
+                 [{:fx/type :fx/diagnose
                    :code :lkg-recovery-ignored-not-rollback
                    :generation active-gen
                    :persisted-generation p-gen
@@ -922,7 +922,7 @@
                   :pointer-floor new-floor
                   :known-head-floors {}
                   :recovered-from-gen p-gen}
-         :effects [{:effect :fx/diagnose
+         :effects [{:fx/type :fx/diagnose
                     :code :mode-b-lkg-floor-reset
                     :generation active-gen
                     :persisted-generation p-gen
@@ -962,7 +962,7 @@
                        updated)]
          {:ok? true
           :tracker bounded
-          :effects [{:effect :fx/diagnose
+          :effects [{:fx/type :fx/diagnose
                      :code :mode-b-floor-reseed
                      :phase :accepted
                      :peer peer-key
@@ -971,7 +971,7 @@
        {:ok? false
         :error :mode-b-floor-reseed-rate-limited
         :tracker cleaned
-        :effects [{:effect :fx/diagnose
+        :effects [{:fx/type :fx/diagnose
                    :code :mode-b-floor-reseed-rate-limited
                    :phase :aborted
                    :peer peer-key
@@ -1102,7 +1102,7 @@
                           :unpinned-override? unpinned-ovr?)
              unpinned-ovr?
              (update :effects (fnil conj [])
-                     {:effect :fx/diagnose
+                     {:fx/type :fx/diagnose
                       :code :trusted-root-unpinned-override-active
                       :severity :warn
                       :phase :boot
@@ -1254,7 +1254,7 @@
            :recovery-required? true
            :persisted-generation p-gen
            :lkg-generation lkg-gen
-           :effects [{:effect :fx/diagnose
+           :effects [{:fx/type :fx/diagnose
                       :code :mode-b-lkg-rollback-blocked
                       :phase :pupd1
                       :generation lkg-gen
@@ -1804,7 +1804,7 @@
                          :transport tid
                          :envelope envelope})
                       tried-ids)}
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :control-plane-transports-exhausted
                   :peer peer
@@ -2239,7 +2239,7 @@
 
 (defn- wrong-phase-result
   [state ev-type cur-gen]
-  (let [diag {:effect :diagnose
+  (let [diag {:fx/type :fx/diagnose
               :type :diagnose
               :reason :light-update-wrong-phase
               :event-type ev-type
@@ -2355,7 +2355,7 @@
              :next-index 0
              :received-chunks []
              :received-bytes 0}
-        diag {:effect :diagnose
+        diag {:fx/type :fx/diagnose
               :type :diagnose
               :reason :light-update-chunk-manifest-detected
               :manifest-cid (:manifest-cid validated-manifest)
@@ -2382,7 +2382,7 @@
 
 (defn- reject-invalid-update-manifest
   [state ep cur-gen detail]
-  (let [diag (merge {:effect :diagnose
+  (let [diag (merge {:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :light-update-manifest-invalid
                      :generation cur-gen}
@@ -2425,7 +2425,7 @@
                                       :total-bytes nil
                                       :received-chunks []
                                       :etag nil))
-            diag-fo {:effect :diagnose
+            diag-fo {:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :light-update-relay-failover
                      :from-url cur-url
@@ -2456,7 +2456,7 @@
           (let [next-gen (inc cur-gen)
                 raw-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)
                 fb-raw (assoc (reset-http-fallback state raw-urls) :attempt 1)
-                diag-raw {:effect :diagnose
+                diag-raw {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :light-update-manifest-raw-fallback
                           :manifest-cid man-cid
@@ -2491,7 +2491,7 @@
           (let [next-gen (inc cur-gen)
                 man-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) man-cid)
                 fb-man (assoc (reset-http-fallback state man-urls) :attempt 1)
-                diag-man {:effect :diagnose
+                diag-man {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :light-update-manifest-fallback
                           :manifest-cid man-cid
@@ -2519,7 +2519,7 @@
             [st1 (conj (vec extra-diags) diag-man fetch-eff)])
 
           :else
-          (let [diag-fail {:effect :diagnose
+          (let [diag-fail {:fx/type :fx/diagnose
                            :type :diagnose
                            :reason :light-update-blob-fetch-failed
                            :cause :all-relays-exhausted
@@ -2551,7 +2551,7 @@
         ev-gen (:generation event)
         ep (safe-long (:epoch event) 0)]
     (if (and (valid-long? ev-gen) (< (long ev-gen) cur-gen))
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :stale-generation-callback
                   :event-generation (long ev-gen)
@@ -2576,7 +2576,7 @@
                                :policy (extract-persisted-updater-policy st1)}]
               [st1 (cond-> [persist-eff obs-eff]
                      next-ptr-eff (conj next-ptr-eff))])
-            (let [diag {:effect :diagnose
+            (let [diag {:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :light-update-crl-rejected
                         :cause (:error res)}
@@ -2589,7 +2589,7 @@
 
         :crl-fetch-failed
         (let [cause (or (:reason event) :fetch-crl-failed)
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :light-update-crl-fetch-failed
                     :cause cause
@@ -2607,7 +2607,7 @@
 
         :poll-tick
         (if (not= :watching (:phase state))
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :update-poll-suppressed
                       :phase (:phase state)
@@ -2627,7 +2627,7 @@
 
         :pointer-seen
         (if (not= :watching (:phase state))
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :update-poll-suppressed
                       :phase (:phase state)
@@ -2647,7 +2647,7 @@
                 [st1 [obs-eff]])
 
               (and target-cid (contains? (or (:quarantined-cids state) #{}) target-cid))
-              (let [diag {:effect :diagnose
+              (let [diag {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :light-update-quarantined-cid
                           :cid target-cid
@@ -2662,7 +2662,7 @@
                                   (and (valid-long? (:epoch event)) (pos? ep)) (assoc :current-epoch ep))
                     v (verify-config-pointer state ptr verify-opts)]
                 (if-not (:ok? v)
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :light-update-pointer-rejected
                               :cause (:error v)}
@@ -2714,7 +2714,7 @@
                                                                       :proxy-url (:proxy-url state)}
                                                                (some? effective-seq) (assoc :pointer-seq effective-seq)))
                                               pref-diag (when prefer-man?
-                                                          {:effect :diagnose
+                                                          {:fx/type :fx/diagnose
                                                            :type :diagnose
                                                            :reason :light-update-manifest-preferred
                                                            :manifest-cid manifest-cid
@@ -2746,7 +2746,7 @@
                       (let [ptr-seq (long ptr-seq-raw)]
                         (cond
                           (< ptr-seq last-seq)
-                          (let [diag {:effect :diagnose
+                          (let [diag {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :light-update-non-monotonic-seq
                                       :current-seq last-seq
@@ -2764,7 +2764,7 @@
                             ;; Equal :seq + same CID -> clean no-op
                             [state []]
                             ;; Equal :seq reused with a different CID -> refuse
-                            (let [diag {:effect :diagnose
+                            (let [diag {:fx/type :fx/diagnose
                                         :type :diagnose
                                         :reason :light-update-non-monotonic-seq
                                         :current-seq last-seq
@@ -2778,7 +2778,7 @@
                               [st2 [diag obs-eff]]))
 
                           (not valid-cid?)
-                          (let [diag {:effect :diagnose
+                          (let [diag {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :light-update-pointer-rejected
                                       :cause :invalid-target-cid}
@@ -2807,7 +2807,7 @@
                                       v-cmp)))]
                         (cond
                           (<= cmp 0)
-                          (let [diag {:effect :diagnose
+                          (let [diag {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :light-update-non-monotonic-version
                                       :current-version (:current-version state)
@@ -2818,7 +2818,7 @@
                             [st2 [diag obs-eff]])
 
                           (not valid-cid?)
-                          (let [diag {:effect :diagnose
+                          (let [diag {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :light-update-pointer-rejected
                                       :cause :invalid-target-cid}
@@ -2846,14 +2846,14 @@
                 next-gen (inc cur-gen)
                 urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) init-cid)
                 fb0 (assoc (reset-http-fallback state urls) :attempt 1)
-                diag {:effect :diagnose
+                diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :auto-update-mesh-fallback
                       :cause cause
                       :cid init-cid
                       :generation next-gen}
                 pref-diag (when prefer-man?
-                            {:effect :diagnose
+                            {:fx/type :fx/diagnose
                              :type :diagnose
                              :reason :light-update-manifest-preferred
                              :manifest-cid man-cid
@@ -2931,7 +2931,7 @@
                                :total-bytes total-bytes
                                :received-chunks (if valid-partial? [partial-bs] [])
                                :etag (when valid-partial? (normalize-etag-cid (:etag event))))
-                    diag-range {:effect :diagnose
+                    diag-range {:fx/type :fx/diagnose
                                 :type :diagnose
                                 :reason :light-update-http-range-fallback
                                 :relay cur-url
@@ -2939,7 +2939,7 @@
                                 :total-bytes total-bytes
                                 :cause cause
                                 :generation cur-gen}
-                    diag-retry {:effect :diagnose
+                    diag-retry {:fx/type :fx/diagnose
                                 :type :diagnose
                                 :reason :light-update-http-retry
                                 :attempt next-attempt
@@ -2964,7 +2964,7 @@
               (let [next-attempt (inc attempt)
                     delay-ms (compute-http-backoff-ms next-attempt base-ms max-ms)
                     fb' (assoc fb :urls urls :attempt next-attempt)
-                    diag-retry {:effect :diagnose
+                    diag-retry {:fx/type :fx/diagnose
                                 :type :diagnose
                                 :reason :light-update-http-retry
                                 :attempt next-attempt
@@ -3025,7 +3025,7 @@
                     actual-cid (when (and bs (bytes? bs)) (sha256-hex bs))]
                 (if (and target-cid actual-cid (= target-cid actual-cid))
                   (stage-verified-blob state ep cur-gen pending actual-cid bs)
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :light-update-hash-mismatch
                               :expected-cid target-cid
@@ -3060,7 +3060,7 @@
                                         (and (some? prev-total) (not= total (long prev-total))))]
                 (if (or bounds-invalid? etag-conflict?)
                   (let [cause (if etag-conflict? :etag-mismatch :invalid-range-bounds)
-                        diag {:effect :diagnose
+                        diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :light-update-http-truncated
                               :cause cause
@@ -3082,7 +3082,7 @@
                             actual-cid (sha256-hex full-bytes)]
                         (if (= actual-cid target-cid)
                           (stage-verified-blob (assoc state :http-fallback fb') ep cur-gen pending actual-cid full-bytes)
-                          (let [diag {:effect :diagnose
+                          (let [diag {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :light-update-hash-mismatch
                                       :expected-cid target-cid
@@ -3103,7 +3103,7 @@
                          :generation cur-gen}]]))))
 
               :else
-              (let [diag {:effect :diagnose
+              (let [diag {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :light-update-http-truncated
                           :status status
@@ -3175,7 +3175,7 @@
                             exp-final (:expected-total-cid asm)]
                         (if (and size-ok? final-cid (= final-cid exp-final))
                           (stage-verified-blob (assoc state :manifest-assembly nil) ep cur-gen pending final-cid full-bytes)
-                          (let [diag {:effect :diagnose
+                          (let [diag {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :light-update-hash-mismatch
                                       :expected-cid exp-final
@@ -3195,7 +3195,7 @@
                                                                                         :expected-cid exp-final
                                                                                         :actual-cid final-cid})]
                             [st2 [diag obs-eff]])))))
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :light-update-manifest-chunk-mismatch
                               :chunk-index idx
@@ -3236,7 +3236,7 @@
                 (if (:ok? man-res)
                   (begin-manifest-chunk-fetch state cur-gen pending man-res)
                   (reject-invalid-update-manifest state ep cur-gen (dissoc man-res :manifest? :ok?)))
-                (let [diag {:effect :diagnose
+                (let [diag {:fx/type :fx/diagnose
                             :type :diagnose
                             :reason :light-update-hash-mismatch
                             :expected-cid expected-cid
@@ -3295,7 +3295,7 @@
                                                  (> (long p-floor-gen) (long lkg-rel-gen))
                                                  (not lkg-rec?))]
                 (if rollback-floor-blocked?
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :mode-b-lkg-rollback-blocked
                               :code :mode-b-lkg-rollback-blocked
@@ -3318,7 +3318,7 @@
                                                                 :lkg-generation (long lkg-rel-gen)
                                                                 :quarantined-cid failed-cid})]
                     [st2 [diag obs-eff]])
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :light-update-health-check-failed-rollback
                               :lkg-version lkg-ver

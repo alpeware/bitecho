@@ -625,7 +625,7 @@
        :effects []}
       {:bucket (quot (max 0 (long (or now-ms 0))) bip058-faucet-daily-window-ms)
        :wallclock-fallback? true
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :faucet-day-bucket-wallclock-fallback}]})))
 
@@ -660,7 +660,7 @@
                 {:ok? false
                  :error :faucet-bip058-policy-out-of-bounds
                  :reason detail
-                 :effects [{:effect :diagnose
+                 :effects [{:fx/type :fx/diagnose
                             :type :diagnose
                             :reason :faucet-bip058-policy-out-of-bounds
                             :detail detail}]})]
@@ -802,7 +802,7 @@
                (pos? evicted-total)
                (update-in [:diagnostics :faucet-challenge-table-evicted] (fnil + 0) evicted-total))
          effects (if (pos? evicted-total)
-                   [{:effect :diagnose
+                   [{:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :faucet-challenge-table-evicted
                      :expired-purged expired-cnt
@@ -1150,7 +1150,7 @@
                   :error err
                   :reason reason
                   :state (update-in st [:diagnostics err] (fnil inc 0))
-                  :effects [{:effect :diagnose :type :diagnose :reason err :detail reason}]})]
+                  :effects [{:fx/type :fx/diagnose :type :diagnose :reason err :detail reason}]})]
      (cond
        (or (nil? challenge)
            (and claim-net-uri
@@ -1363,7 +1363,7 @@
        {:ok? false
         :error :insufficient-faucet-balance
         :state (update-in state [:diagnostics :insufficient-faucet-balance] (fnil inc 0))
-        :effects [{:effect :diagnose :reason :insufficient-faucet-balance}]}
+        :effects [{:fx/type :fx/diagnose :reason :insufficient-faucet-balance}]}
        (let [voucher (issue-blinded-voucher
                       (:treasury-privkey state)
                       (:treasury-pubkey state)
@@ -1417,15 +1417,15 @@
     (cond
       (or (not (map? voucher)) (not= :faucet/blinded-voucher (:bitecho/type voucher)))
       {:ok? false :error :invalid-voucher :state (update-in state [:diagnostics :invalid-voucher] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :invalid-voucher}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-voucher}]}
 
       (contains? (:redeemed-vouchers state) commitment)
       {:ok? false :error :voucher-already-redeemed :state (update-in state [:diagnostics :voucher-already-redeemed] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :voucher-already-redeemed}]}
+       :effects [{:fx/type :fx/diagnose :reason :voucher-already-redeemed}]}
 
       (or (nil? cl-spki) (not= expected-comm (str/lower-case (str commitment))))
       {:ok? false :error :voucher-commitment-mismatch :state (update-in state [:diagnostics :voucher-commitment-mismatch] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :voucher-commitment-mismatch}]}
+       :effects [{:fx/type :fx/diagnose :reason :voucher-commitment-mismatch}]}
 
       (or (nil? issuer)
           (and expected-issuer (not= issuer expected-issuer))
@@ -1451,12 +1451,12 @@
 
                    :else false))))
       {:ok? false :error :invalid-voucher-signature :state (update-in state [:diagnostics :invalid-voucher-signature] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :invalid-voucher-signature}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-voucher-signature}]}
 
       (and (pos? earmarked) (> amt earmarked))
       {:ok? false :error :insufficient-earmarked-voucher-balance
        :state (update-in state [:diagnostics :insufficient-earmarked-voucher-balance] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :insufficient-earmarked-voucher-balance}]}
+       :effects [{:fx/type :fx/diagnose :reason :insufficient-earmarked-voucher-balance}]}
 
       :else
       (let [receipt {:redeemed-at-epoch (long current-epoch)
@@ -1500,19 +1500,19 @@
       {:ok? false
        :error :invalid-invite-code
        :state (update-in state [:diagnostics :invalid-invite-code] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :invalid-invite-code :detail "missing-or-blank-invite"}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-invite-code :detail "missing-or-blank-invite"}]}
 
       (contains? (:invites state) h)
       {:ok? false
        :error :invite-already-registered
        :state (update-in state [:diagnostics :invite-already-registered] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :invite-already-registered :detail "duplicate-invite-hash-forbidden"}]}
+       :effects [{:fx/type :fx/diagnose :reason :invite-already-registered :detail "duplicate-invite-hash-forbidden"}]}
 
       (and (some? expires-epoch) (not (integer? expires-epoch)))
       {:ok? false
        :error :invalid-invite-expiry
        :state (update-in state [:diagnostics :invalid-invite-expiry] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :invalid-invite-expiry :detail "non-integer-expires-epoch"}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-invite-expiry :detail "non-integer-expires-epoch"}]}
 
       :else
       (let [rec (cond-> {:invite-hash h
@@ -1581,7 +1581,7 @@
       {:ok? false
        :error :unknown-invite
        :state (update-in state [:diagnostics :unknown-invite] (fnil inc 0))
-       :effects [{:effect :diagnose :reason :unknown-invite :detail "invite-not-found"}]})))
+       :effects [{:fx/type :fx/diagnose :reason :unknown-invite :detail "invite-not-found"}]})))
 
 (def default-faucet-url
   "Canonical public Bitecho faucet base URL for Spend-DAC onboarding claims."
@@ -1638,7 +1638,7 @@
                 {:ok? false
                  :error err
                  :reason detail
-                 :effects [{:effect :diagnose
+                 :effects [{:fx/type :fx/diagnose
                             :type :diagnose
                             :reason err
                             :detail detail}]})
@@ -1691,7 +1691,7 @@
                   :error err
                   :reason reason
                   :state (update-in st [:diagnostics err] (fnil inc 0))
-                  :effects [{:effect :diagnose :type :diagnose :reason err :detail reason}]})
+                  :effects [{:fx/type :fx/diagnose :type :diagnose :reason err :detail reason}]})
          nonce (:nonce req)
          challenge (get-in state [:challenges nonce])
          net-uri (or (:network-uri req) (:network-uri state) "devnet.bitecho.org")
@@ -1992,7 +1992,7 @@
     (if (empty? valid-eps)
       {:ok? false
        :finalized-epoch cur
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :faucet-upstream-epoch-sync-failed
                   :current-epoch cur}}
@@ -2029,14 +2029,14 @@
        (nil? payload)
        {:ok? false
         :requests []
-        :diagnose {:effect :diagnose
+        :diagnose {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :faucet-validator-forward-missing-payload}}
 
        (empty? urls)
        {:ok? false
         :requests []
-        :diagnose {:effect :diagnose
+        :diagnose {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :faucet-validator-forward-unconfigured
                    :dac-id (:dac-id sd-res)}}
@@ -2044,7 +2044,7 @@
        (or (nil? signer-pk) (nil? signer-sk))
        {:ok? false
         :requests []
-        :diagnose {:effect :diagnose
+        :diagnose {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :faucet-validator-forward-missing-signer
                    :dac-id (:dac-id sd-res)}}
@@ -2065,7 +2065,7 @@
          (if-not (and (:ok? wres) (map? (:envelope wres)))
            {:ok? false
             :requests []
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :faucet-validator-forward-sign-failed
                        :detail (:reason wres)

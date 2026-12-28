@@ -33,7 +33,7 @@
 
 (defn- diag
   [kind detail]
-  {:effect :diagnose
+  {:fx/type :fx/diagnose
    :type :diagnose
    :kind kind
    :detail detail})

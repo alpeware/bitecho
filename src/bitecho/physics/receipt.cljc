@@ -67,14 +67,14 @@
       (not (map? split-policy))
       {:ok? false
        :error :invalid-split-policy
-       :effects [{:effect :diagnose :type :diagnose :reason :invalid-split-policy}]}
+       :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-split-policy}]}
 
       (and (contains? split-policy :validator-bps)
            (not (and (integer? val-bps) (zero? val-bps))))
       {:ok? false
        :error :paid-rpc-validator-diversion-forbidden
        :validator-bps val-bps
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :paid-rpc-validator-diversion-forbidden
                   :validator-bps val-bps}]}
@@ -83,14 +83,14 @@
                 (>= burn-bps 0) (>= op-bps 0) (>= sub-bps 0)))
       {:ok? false
        :error :invalid-split-bps-type
-       :effects [{:effect :diagnose :type :diagnose :reason :invalid-split-bps-type}]}
+       :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-split-bps-type}]}
 
       (< burn-bps min-burn-floor-bps)
       {:ok? false
        :error :invalid-burn-floor-bps
        :burn-bps burn-bps
        :min-burn-floor-bps min-burn-floor-bps
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :invalid-burn-floor-bps
                   :burn-bps burn-bps
@@ -100,7 +100,7 @@
       {:ok? false
        :error :invalid-split-bps-sum
        :sum (+ burn-bps op-bps sub-bps)
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :invalid-split-bps-sum
                   :sum (+ burn-bps op-bps sub-bps)}]}
@@ -108,7 +108,7 @@
       (and (some? treasury) (not (schema/valid-principal? treasury)))
       {:ok? false
        :error :invalid-treasury-principal
-       :effects [{:effect :diagnose :type :diagnose :reason :invalid-treasury-principal}]}
+       :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-treasury-principal}]}
 
       :else
       {:ok? true
@@ -128,7 +128,7 @@
   (let [fail! (fn [err extra]
                 (merge {:ok? false
                         :error err
-                        :effects [(merge {:effect :diagnose :type :diagnose :reason err} extra)]}
+                        :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason err} extra)]}
                        extra))]
     (if-not (map? split-policy)
       (fail! :invalid-split-policy {})
@@ -187,30 +187,30 @@
        {:ok? false
         :error :invalid-asset-id
         :asset-id asset-id
-        :effects [{:effect :diagnose :type :diagnose :reason :invalid-asset-id :asset-id asset-id}]}
+        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-asset-id :asset-id asset-id}]}
 
        (= :none asset-id)
        {:ok? false
         :error :invalid-paid-asset-id
         :asset-id :none
-        :effects [{:effect :diagnose :type :diagnose :reason :invalid-paid-asset-id :asset-id :none}]}
+        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-paid-asset-id :asset-id :none}]}
 
        (not (integer? gross-amt))
        {:ok? false
         :error :invalid-rollup-amount
-        :effects [{:effect :diagnose :type :diagnose :reason :invalid-rollup-amount}]}
+        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-rollup-amount}]}
 
        (neg? gross-amt)
        {:ok? false
         :error :negative-rollup-amount
-        :effects [{:effect :diagnose :type :diagnose :reason :negative-rollup-amount}]}
+        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :negative-rollup-amount}]}
 
        (> gross-amt max-safe-integer)
        {:ok? false
         :error :rollup-amount-exceeds-safe-int
         :gross-amt gross-amt
         :max-safe-integer max-safe-integer
-        :effects [{:effect :diagnose
+        :effects [{:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :rollup-amount-exceeds-safe-int
                    :gross-amt gross-amt
@@ -330,7 +330,7 @@
   (let [ev-type (:type event)
         cur-ep (:current-epoch event)]
     (if-not (quorum-authorized? event ctx)
-      [policy [{:effect :diagnose
+      [policy [{:fx/type :fx/diagnose
                 :reason :unauthorized-policy-ratchet
                 :event-type ev-type}]]
       (case ev-type
@@ -339,10 +339,10 @@
               rearm-earliest (or (:rearm-earliest-epoch policy) 0)]
           (cond
             (not (and (integer? act-ep) (integer? cur-ep) (not (neg? act-ep))))
-            [policy [{:effect :diagnose :reason :invalid-activation-epoch}]]
+            [policy [{:fx/type :fx/diagnose :reason :invalid-activation-epoch}]]
 
             (and (= :frozen-rollback (:mode policy)) (< cur-ep rearm-earliest))
-            [policy [{:effect :diagnose
+            [policy [{:fx/type :fx/diagnose
                       :reason :rearm-cooldown-active
                       :current-epoch cur-ep
                       :rearm-earliest-epoch rearm-earliest}]]
@@ -350,7 +350,7 @@
             (and (= :enforce (:mode policy))
                  (integer? (:activation-epoch policy))
                  (> act-ep (:activation-epoch policy)))
-            [policy [{:effect :diagnose
+            [policy [{:fx/type :fx/diagnose
                       :reason :policy-downgrade-rejected
                       :current-activation-epoch (:activation-epoch policy)
                       :requested-activation-epoch act-ep}]]
@@ -369,7 +369,7 @@
 
         :set-shadow
         (if (= :enforce (:mode policy))
-          [policy [{:effect :diagnose :reason :policy-downgrade-rejected}]]
+          [policy [{:fx/type :fx/diagnose :reason :policy-downgrade-rejected}]]
           [(assoc policy :mode :shadow) []])
 
         :emergency-freeze
@@ -378,12 +378,12 @@
               cooldown (or (:min-cooldown-epochs policy) default-min-cooldown-epochs)]
           (cond
             (not= :enforce (:mode policy))
-            [policy [{:effect :diagnose :reason :emergency-freeze-not-enforcing}]]
+            [policy [{:fx/type :fx/diagnose :reason :emergency-freeze-not-enforcing}]]
 
             (not (and (integer? cur-ep) (integer? act-ep)
                       (>= cur-ep act-ep)
                       (<= cur-ep (+ act-ep grace))))
-            [policy [{:effect :diagnose
+            [policy [{:fx/type :fx/diagnose
                       :reason :emergency-freeze-window-expired
                       :current-epoch cur-ep
                       :activation-epoch act-ep
@@ -394,12 +394,12 @@
               [(assoc policy
                       :mode :frozen-rollback
                       :rearm-earliest-epoch rearm-at)
-               [{:effect :diagnose
+               [{:fx/type :fx/diagnose
                  :reason :physics-receipt-emergency-freeze
                  :current-epoch cur-ep
                  :rearm-earliest-epoch rearm-at}]])))
 
-        [policy [{:effect :diagnose :reason :unknown-policy-event :event-type ev-type}]]))))
+        [policy [{:fx/type :fx/diagnose :reason :unknown-policy-event :event-type ev-type}]]))))
 
 (def valid-voucher-services
   "Canonical metered service domains for `:economy/voucher` channels."

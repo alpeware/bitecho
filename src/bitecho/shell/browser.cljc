@@ -2800,7 +2800,7 @@
       [(-> st
            (update :ignored-stale inc0)
            (update-in [:diagnostics :stale-auto-sync-callback] inc0))
-       [{:effect :diagnose
+       [{:fx/type :fx/diagnose
          :type :diagnose
          :reason :stale-auto-sync-callback
          :event-generation (long ev-gen)
@@ -2811,7 +2811,7 @@
               active? (boolean (:mesh-or-relay-active? event))]
           (cond
             (:auto-sync-in-flight? st)
-            [st [{:effect :diagnose :type :diagnose :reason :auto-sync-tick-skipped-in-flight}]]
+            [st [{:fx/type :fx/diagnose :type :diagnose :reason :auto-sync-tick-skipped-in-flight}]]
 
             (not active?)
             [(assoc st :visibility vis) []]
@@ -2846,7 +2846,7 @@
         [(-> st
              (assoc :auto-sync-in-flight? false :last-error "auto-sync-timeout")
              (update-in [:diagnostics :auto-sync-timeout] inc0))
-         [{:effect :diagnose
+         [{:fx/type :fx/diagnose
            :type :diagnose
            :reason :auto-sync-timeout
            :generation cur-gen}]]
@@ -3091,7 +3091,7 @@
         :remote-version (str (or remote-ver local-version))
         :state st
         :effects []}
-       (let [diag (cond-> {:effect :diagnose
+       (let [diag (cond-> {:fx/type :fx/diagnose
                            :type :diagnose
                            :reason :stale-browser-bundle
                            :local-version (str local-version)
@@ -3253,7 +3253,7 @@
        :reason :http-relay-fallback
        :next-state (assoc st :boot-catchup-done? true :last-webrtc-open? false)
        :diagnose (when (:last-webrtc-open? st)
-                   {:effect :diagnose
+                   {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :webrtc-to-http-fallback
                     :from-phase :open
@@ -3322,7 +3322,7 @@
       {:transport :http
        :peer-id nil
        :fallback? true
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :chain-state-http-fallback
                   :cause (or cause (if wire-failed? :wire-rpc-failed :no-open-wire-peers))}})))
@@ -3365,7 +3365,7 @@
       {:transport :http
        :peer-id nil
        :fallback? true
-       :diagnose (cond-> {:effect :diagnose
+       :diagnose (cond-> {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :statusz-http-fallback
                           :cause (or cause (if wire-failed? :wire-rpc-failed :target-peer-not-open))}
@@ -3610,7 +3610,7 @@
       (let [prev (get-in st0 [:peers pid])]
         (if (p2p-stale-event? prev ev-gen)
           [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
           (let [next-gen (max (long (or ev-gen 1)) (long0 (:generation prev)))]
             [(assoc-in st0 [:peers pid]
                        {:peer-pk pid
@@ -3631,7 +3631,7 @@
         (cond
           (p2p-stale-event? prev ev-gen)
           [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
 
           (not= :open (:phase prev))
           [st0 []]
@@ -3653,7 +3653,7 @@
         (cond
           (p2p-stale-event? prev ev-gen)
           [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
 
           (nil? prev)
           [st0 []]
@@ -3672,7 +3672,7 @@
         (cond
           (p2p-stale-event? prev ev-gen)
           [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
 
           (nil? prev)
           [st0 []]
@@ -3686,7 +3686,7 @@
                    (update-in [:diagnostics :ice-failovers] inc0))
                [{:effect :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
                 {:effect :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
-                {:effect :diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
+                {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
 
           (= "disconnected" ice-s)
           [(assoc-in st0 [:peers pid]
@@ -3726,7 +3726,7 @@
                   (into acc-effs
                         [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
                          {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
-                         {:effect :diagnose :reason :p2p-asymmetric-stall-failover :peer-pk pk :session-id (:session-id p)}])]
+                         {:fx/type :fx/diagnose :reason :p2p-asymmetric-stall-failover :peer-pk pk :session-id (:session-id p)}])]
 
                  ice-timed-out?
                  [(-> acc-st
@@ -3735,7 +3735,7 @@
                   (into acc-effs
                         [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
                          {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
-                         {:effect :diagnose :reason :p2p-ice-failover :peer-pk pk :session-id (:session-id p) :ice-state "disconnected"}])]
+                         {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pk :session-id (:session-id p) :ice-state "disconnected"}])]
 
                  :else
                  [acc-st acc-effs]))))
@@ -3761,7 +3761,7 @@
               (into acc-effs
                     [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
                      {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
-                     {:effect :diagnose :reason :p2p-reconnect-teardown :peer-pk pk :session-id (:session-id p)}])]
+                     {:fx/type :fx/diagnose :reason :p2p-reconnect-teardown :peer-pk pk :session-id (:session-id p)}])]
              [(assoc-in acc-st [:peers pk] p') acc-effs])))
        [st0 []]
        (:peers st0))
@@ -3837,7 +3837,7 @@
           (str/includes? path ".."))
       {:ok? false
        :error :missing-relay-url-or-pop
-       :diagnose {:effect :diagnose :reason :missing-relay-url-or-pop}}
+       :diagnose {:fx/type :fx/diagnose :reason :missing-relay-url-or-pop}}
 
       (and explicit-base?
            (some? relay-url)
@@ -3845,7 +3845,7 @@
            (not (allowed-directory-base-url? norm-relay opts)))
       {:ok? false
        :error :untrusted-directory-origin
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :untrusted-directory-origin
                   :relay-url (str relay-url)}}
 
@@ -3854,7 +3854,7 @@
         (if (empty? bases)
           {:ok? false
            :error :missing-relay-url-or-pop
-           :diagnose {:effect :diagnose :reason :missing-relay-url-or-pop}}
+           :diagnose {:fx/type :fx/diagnose :reason :missing-relay-url-or-pop}}
           {:ok? true
            :path path
            :urls (mapv #(str % path) bases)
@@ -3874,7 +3874,7 @@
             (not (hub-identity/valid-directory-path? parsed-nick)))
       {:ok? false
        :error :invalid-nickname
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :invalid-nickname
                   :nickname (str raw-nick)}}
       (let [norm-nick (hub-identity/normalize-directory-path parsed-nick)
@@ -3887,7 +3887,7 @@
         (if (and explicit-base (not (allowed-directory-base-url? explicit-base opts)))
           {:ok? false
            :error :untrusted-directory-origin
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :untrusted-directory-origin
                       :base-url explicit-base}}
           (let [bases (ordered-directory-bases primary-raw opts)]
@@ -3917,7 +3917,7 @@
          :response (cond-> {"ok" false
                             "error" (if (keyword? err) (name err) (str err))}
                      (:status outcome) (assoc "http_status" (:status outcome)))
-         :effects [{:effect :diagnose
+         :effects [{:fx/type :fx/diagnose
                     :reason :directory-lookup-http-failed
                     :status (:status outcome)}]})
       (let [raw-desc (or (kget outcome :descriptor "descriptor") (when (string? (:body-text outcome))
@@ -3932,7 +3932,7 @@
              :response {"ok" false
                         "error" "directory-descriptor-invalid"
                         "failure_type" "protocol-mismatch"}
-             :effects [{:effect :diagnose
+             :effects [{:fx/type :fx/diagnose
                         :reason :directory-lookup-verify-failed}]})
           (let [dir-pk (kget cmd-map "directory_pubkey" "directory-pubkey" :directory-pubkey :directory_pubkey)
                 verify-cmd (cond-> {"cmd" "directory-lookup"
@@ -3957,7 +3957,7 @@
                                   "ok" false
                                   "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
                                   "failure_type" "protocol-mismatch")
-                 :effects [{:effect :diagnose
+                 :effects [{:fx/type :fx/diagnose
                             :reason :directory-lookup-verify-failed}]}))))))))
 
 ;; =============================================================================
@@ -3980,7 +3980,7 @@
      (not (string? expected-principal-id))
      {:ok? false
       :error :invalid-expected-principal-id
-      :diagnose {:effect :diagnose
+      :diagnose {:fx/type :fx/diagnose
                  :reason :live-mldsa65-principal-divergence
                  :cause :non-string-expected-principal-id
                  :expected-principal-id (pr-str expected-principal-id)
@@ -3997,7 +3997,7 @@
              {:ok? true :bound? false :live live-mldsa65}
              {:ok? false
               :error :invalid-expected-principal-id
-              :diagnose {:effect :diagnose
+              :diagnose {:fx/type :fx/diagnose
                          :reason :live-mldsa65-principal-divergence
                          :cause :invalid-expected-principal-id
                          :expected-principal-id exp-raw
@@ -4006,7 +4006,7 @@
            (if-not (:ok? v1-chk)
              {:ok? false
               :error :invalid-expected-principal-id
-              :diagnose {:effect :diagnose
+              :diagnose {:fx/type :fx/diagnose
                          :reason :live-mldsa65-principal-divergence
                          :cause (or (:error v1-chk) :invalid-expected-principal-id)
                          :expected-principal-id exp-raw
@@ -4036,7 +4036,7 @@
                   :expected-principal-id norm-exp
                   :derived-principal-id dsa-pid
                   :hybrid-principal-id hyb-pid
-                  :diagnose {:effect :diagnose
+                  :diagnose {:fx/type :fx/diagnose
                              :reason :live-mldsa65-principal-divergence
                              :expected-principal-id norm-exp
                              :derived-principal-id dsa-pid
@@ -4383,7 +4383,7 @@
                 :envelope nil
                 :counter-k :env2-sign-failed
                 :error (or err :env2-sign-failed)
-                :diagnose (or diag {:effect :diagnose :type :diagnose :reason (or err :env2-sign-failed)})})]
+                :diagnose (or diag {:fx/type :fx/diagnose :type :diagnose :reason (or err :env2-sign-failed)})})]
     (cond
       (and (map? env) (= 2 (kget env :v :wire-version)))
       {:ok? true :envelope env :counter-k :env2-tx-count}
@@ -4457,7 +4457,7 @@
    (let [v1-retired {:ok? false
                      :error :env2-v1-wire-retired
                      :env2-kind :rejected
-                     :diagnose {:effect :diagnose
+                     :diagnose {:fx/type :fx/diagnose
                                 :type "diagnose"
                                 :kind :browser-wire-decode-rejected
                                 :reason "env2-v1-wire-retired"}}]
@@ -4481,7 +4481,7 @@
                           {:ok? false
                            :error err-kw
                            :env2-kind :rejected
-                           :diagnose {:effect :diagnose
+                           :diagnose {:fx/type :fx/diagnose
                                       :type "diagnose"
                                       :kind :browser-wire-decode-rejected
                                       :reason (name err-kw)}}))

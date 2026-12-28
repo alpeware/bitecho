@@ -162,7 +162,7 @@
       (is (false? (:ok? r3)))
       (is (= :faucet-daily-cap-exceeded (:error r3)))
       (is (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
-      (is (some #(and (= :diagnose (:effect %))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :faucet-daily-cap-exceeded (:reason %)))
                 (:effects r3)))
       (is (= 50000 (get-in r3 [:state :total-issued-ech])))
@@ -215,7 +215,7 @@
       (is (false? (:ok? r3)))
       (is (= :faucet-daily-cap-exceeded (:error r3)))
       (is (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
-      (is (some #(and (= :diagnose (:effect %))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :faucet-daily-cap-exceeded (:reason %)))
                 (:effects r3)))
       (is (= 50000 (get-in r3 [:state :total-issued-ech])))
@@ -280,7 +280,7 @@
                     (and (true? (:ok? res)) (empty? (:effects res)))
                     (and (false? (:ok? res))
                          (= :faucet-bip058-policy-out-of-bounds (:error res))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :faucet-bip058-policy-out-of-bounds (:reason %)))
                                (:effects res)))))))
 
@@ -334,7 +334,7 @@
                               :idx (inc idx)
                               :ok-all? (and ok-all?
                                             (= :faucet-daily-cap-exceeded (:error res))
-                                            (some #(and (= :diagnose (:effect %))
+                                            (some #(and (= :fx/diagnose (:fx/type %))
                                                         (= :faucet-daily-cap-exceeded (:reason %)))
                                                   (:effects res))
                                             b-drip-ok? b-sd-ok? caps-ok?)})))
@@ -398,7 +398,7 @@
                       res-low (receipt/split-paid-rpc-charge gross {:burn-bps low-burn :validator-bps 0 :operator-bps (- 10000 low-burn)})]
                   (and (false? (:ok? res-20-5))
                        (= :paid-rpc-validator-diversion-forbidden (:error res-20-5))
-                       (some #(and (= :diagnose (:effect %))
+                       (some #(and (= :fx/diagnose (:fx/type %))
                                    (= :paid-rpc-validator-diversion-forbidden (:reason %)))
                              (:effects res-20-5))
                        (false? (:ok? res-v))
@@ -407,7 +407,7 @@
                        (= :paid-rpc-validator-diversion-forbidden (:error res-rollup-v))
                        (false? (:ok? res-low))
                        (= :invalid-burn-floor-bps (:error res-low))
-                       (some #(and (= :diagnose (:effect %))
+                       (some #(and (= :fx/diagnose (:fx/type %))
                                    (= :invalid-burn-floor-bps (:reason %)))
                              (:effects res-low))))))
 
@@ -437,7 +437,7 @@
                                 :split-policy receipt/default-paid-rpc-split-policy}})]
       (is (nil? (get-in gw1 [:services "paid-20-5"])))
       (is (= 1 (get-in gw1 [:diagnostics :paid-rpc-validator-diversion-forbidden])))
-      (is (some #(and (= :diagnose (:effect %))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :paid-rpc-validator-diversion-forbidden (:reason %)))
                 fx1))
       (is (some? (get-in gw2 [:services "paid-25-0"])))

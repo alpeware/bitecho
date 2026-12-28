@@ -69,7 +69,7 @@
     (let [bad (rpc/validate-rpc-req {:type :rpc-req :req-id "r1" :op :not-a-real-op :payload {}})]
       (is (false? (:ok? bad)))
       (is (= :unsupported-rpc-op (:error bad)))
-      (is (= :diagnose (get-in bad [:diagnose :effect])))))
+      (is (= :fx/diagnose (get-in bad [:diagnose :fx/type])))))
 
   (testing "Generative: :blob-get-chunk strictly enforces 1 <= length <= 196608 (192 KiB)"
     (let [ok-prop (tc/quick-check
@@ -131,7 +131,7 @@
       (is (= :http (:route r-ro)))
       (is (= :none (:route r-none)))
       (is (= :no-transport-available (:error r-none)))
-      (is (= :diagnose (get-in r-none [:diagnose :effect]))))))
+      (is (= :fx/diagnose (get-in r-none [:diagnose :fx/type]))))))
 
 (deftest bip039-wave-c-rpc-client-lifecycle-model-test
   (testing "Model-based test.check command sequence: generation-tagged pending correlation, stale callbacks, timeouts, resets (Rules 1, 4, 5)"

@@ -61,7 +61,7 @@
         {:ok? false
          :error :invalid-stream-open
          :state state
-         :effects [{:effect :fx/diagnose :reason :invalid-stream-open}]}
+         :effects [{:fx/type :fx/diagnose :reason :invalid-stream-open}]}
 
         :else
         (let [next-gen (inc (long (or (:generation cur) 0)))
@@ -88,7 +88,7 @@
              :error :stream-not-open
              :padded-wire-bytes 0
              :state st'
-             :effects [{:effect :fx/diagnose :reason :stream-not-open :stream-id stream-id}]})
+             :effects [{:fx/type :fx/diagnose :reason :stream-not-open :stream-id stream-id}]})
 
           (or (not (integer? generation)) (not= ev-gen cur-gen))
           (let [st' (-> state
@@ -98,7 +98,7 @@
              :error :stale-generation-ignored
              :padded-wire-bytes 0
              :state st'
-             :effects [{:effect :fx/diagnose
+             :effects [{:fx/type :fx/diagnose
                         :reason :stale-generation-ignored
                         :genesis-cid genesis-cid
                         :stream-id stream-id
@@ -116,7 +116,7 @@
                  :error err
                  :padded-wire-bytes 0
                  :state st'
-                 :effects [{:effect :fx/diagnose :reason err :stream-id stream-id}]})
+                 :effects [{:fx/type :fx/diagnose :reason err :stream-id stream-id}]})
               (let [pw (:padded-wire-bytes m)
                     st' (update-in state [:streams k :metered-wire-bytes] (fnil + 0) pw)]
                 {:ok? true
@@ -140,7 +140,7 @@
           {:ok? false
            :error :stream-not-open
            :state state
-           :effects [{:effect :fx/diagnose :reason :stream-not-open :stream-id stream-id}]}
+           :effects [{:fx/type :fx/diagnose :reason :stream-not-open :stream-id stream-id}]}
 
           (or (not (integer? generation)) (not= ev-gen cur-gen))
           (let [st' (-> state
@@ -149,7 +149,7 @@
             {:ok? false
              :error :stale-generation-ignored
              :state st'
-             :effects [{:effect :fx/diagnose
+             :effects [{:fx/type :fx/diagnose
                         :reason :stale-generation-ignored
                         :genesis-cid genesis-cid
                         :stream-id stream-id
@@ -167,4 +167,4 @@
       {:ok? false
        :error :unknown-stream-event
        :state state
-       :effects [{:effect :fx/diagnose :reason :unknown-stream-event :type type}]})))
+       :effects [{:fx/type :fx/diagnose :reason :unknown-stream-event :type type}]})))

@@ -67,7 +67,7 @@
         etype (:type event)]
     (cond
       (and (some? ev-gen) (< (long ev-gen) cur-gen))
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :shell (:shell-id st)
                   :reason :stale-generation-callback
                   :event-type etype
@@ -99,7 +99,7 @@
 
       (= etype :failed)
       (let [err (or (:error event) :shell-failed)
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :shell (:shell-id st)
                   :reason err
                   :generation cur-gen
@@ -125,7 +125,7 @@
 
       (= etype :drop)
       (let [reason (or (:reason event) :packet-dropped)
-            diag (cond-> {:effect :diagnose
+            diag (cond-> {:fx/type :fx/diagnose
                           :shell (:shell-id st)
                           :reason reason
                           :generation cur-gen}
@@ -142,7 +142,7 @@
         [st' [diag]])
 
       :else
-      (let [diag {:effect :diagnose :shell (:shell-id st) :reason :unknown-shell-event :event-type etype}
+      (let [diag {:fx/type :fx/diagnose :shell (:shell-id st) :reason :unknown-shell-event :event-type etype}
             st' (record-shell-diagnostic st diag)]
         [st' [diag]]))))
 
@@ -721,7 +721,7 @@
        (nil? clean)
        {:allowed? false
         :reason :invalid-public-web-path
-        :diagnose {:effect :diagnose
+        :diagnose {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :invalid-public-web-path
                    :raw-path (str raw-path)}}
@@ -739,7 +739,7 @@
            (not valid-cid?)
            {:allowed? false
             :reason :invalid-public-web-path
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :invalid-public-web-path
                        :clean-path clean}}
@@ -758,7 +758,7 @@
            {:allowed? false
             :reason :blob-not-in-public-allowlist
             :cid cid
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :blob-not-in-public-allowlist
                        :cid cid}}))
@@ -766,7 +766,7 @@
        :else
        {:allowed? false
         :reason :not-in-public-web-allowlist
-        :diagnose {:effect :diagnose
+        :diagnose {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :not-in-public-web-allowlist
                    :clean-path clean}}))))
@@ -801,7 +801,7 @@
        :mode :enforce
        :status 402
        :error :storage-rpc-enforcement-required
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :storage-rpc-enforcement-required
                   :method m-str
@@ -821,7 +821,7 @@
            :status 402
            :error (or (:reason res) :blob-not-in-public-allowlist)
            :diagnose (or (:diagnose res)
-                         {:effect :diagnose
+                         {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :blob-not-in-public-allowlist
                           :method m-str
@@ -1284,7 +1284,7 @@
                 (update :triggered-count inc0)
                 (cond-> ineffective?
                   (update :ineffective-backoff-count inc0)))
-        trig-diag {:effect :diagnose
+        trig-diag {:fx/type :fx/diagnose
                    :reason :offheap-gc-triggered
                    :array-buffers-bytes (:array-buffers-bytes pre-m)
                    :external-bytes (:external-bytes pre-m)
@@ -1292,7 +1292,7 @@
                    :gc-pause-ms pause}
         effs (cond-> [trig-diag]
                ineffective?
-               (conj {:effect :diagnose
+               (conj {:fx/type :fx/diagnose
                       :reason :offheap-gc-ineffective-backoff
                       :reclaimed-bytes reclaimed
                       :pre-bytes pre-total
@@ -1332,7 +1332,7 @@
              kept (vec (rest next-order))]
          {:draining-order kept
           :evicted-pair-id evicted
-          :effects [{:effect :diagnose
+          :effects [{:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :passthrough-drain-cap-evicted
                      :evicted-pair-id evicted
@@ -1397,7 +1397,7 @@
         ev-gen (:generation event)
         stale? (and (some? ev-gen) (< (long ev-gen) curr-gen))]
     (if stale?
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason :stale-passthrough-callback
                   :event-type (:type event)
                   :event-generation ev-gen
@@ -1468,7 +1468,7 @@
                         side-ck true
                         :drain-timer-active? false)
                  [cancel-eff
-                  {:effect :diagnose :reason :passthrough-drain-timeout :side side :elapsed-ms elapsed}
+                  {:fx/type :fx/diagnose :reason :passthrough-drain-timeout :side side :elapsed-ms elapsed}
                   {:effect :destroy-socket :side side}]]
                 [(assoc st :drain-timer-active? true)
                  [cancel-eff
@@ -1483,7 +1483,7 @@
           (let [reason (if (= side :client)
                          :passthrough-client-error
                          :passthrough-backend-error)
-                diag (cond-> {:effect :diagnose :reason reason}
+                diag (cond-> {:fx/type :fx/diagnose :reason reason}
                        (:detail event) (assoc :detail (:detail event)))
                 already-closed? (= :closed (:phase st))
                 effs (cond-> [diag]
@@ -1504,11 +1504,11 @@
                     side-ck true
                     :drain-timer-active? false)
              [cancel-eff
-              {:effect :diagnose :reason :passthrough-drain-timeout :side side}
+              {:fx/type :fx/diagnose :reason :passthrough-drain-timeout :side side}
               {:effect :destroy-socket :side side}]]
             [(assoc st :drain-timer-active? false) []])
 
-          [st [{:effect :diagnose :reason :unknown-passthrough-event :event-type (:type event)}]])))))
+          [st [{:fx/type :fx/diagnose :reason :unknown-passthrough-event :event-type (:type event)}]])))))
 
 ;; =============================================================================
 ;; 12. BIP-027 S3: Shared Server Hardening Defaults & Pure Config Resolver
@@ -1672,7 +1672,7 @@
       :else
       {:accepted? false
        :queue q
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :peer-artifact-replicate-queue-full
                   :peer peer
@@ -1717,7 +1717,7 @@
                   (assoc :consecutive-errors 0)
                   (assoc :backoff-until-ms 0)))
         perm-effs (if perm-4xx?
-                    [{:effect :diagnose
+                    [{:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :peer-artifact-replicate-perm-rejected
                       :peer peer
@@ -1781,7 +1781,7 @@
      :effective-interval-ms eff-int
      :effects (if probe?
                 []
-                [{:effect :diagnose
+                [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :peer-heartbeat-probe-backed-off
                   :pressure-state tier
@@ -1889,7 +1889,7 @@
       {:accepted? false
        :dropped? true
        :queue q0
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :cold-blob-write-queue-full
                   :cid cid
@@ -1994,7 +1994,7 @@
          :error "peer-replication-paced"
          :retry-after-ms b-ms
          :retry-after-sec retry-sec
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :artifact-http-shed-peer-replication-paced
                     :pressure-state tier
@@ -2004,7 +2004,7 @@
         (and (not severe-fd?) verified-peer-post?)
         {:admitted? true
          :tier-exempt :authenticated-peer-replication
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :artifact-http-shed-peer-replication-admitted
                     :pressure-state tier
@@ -2013,7 +2013,7 @@
         (and (not severe-fd?) public-read-get?)
         {:admitted? true
          :tier-exempt :public-read-get
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :artifact-http-shed-read-tier-admitted
                     :pressure-state tier
@@ -2025,7 +2025,7 @@
          :error "server-busy-shedding"
          :retry-after-ms b-ms
          :retry-after-sec retry-sec
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :artifact-http-shed-pressure
                     :pressure-state tier
@@ -2037,7 +2037,7 @@
        :error "server-busy-backpressure"
        :retry-after-ms b-ms
        :retry-after-sec retry-sec
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :artifact-http-backpressure
                   :pressure-state tier
@@ -2216,7 +2216,7 @@
                ([err extra]
                 (merge {:ok? false
                         :error err
-                        :diagnose (merge {:effect :diagnose
+                        :diagnose (merge {:fx/type :fx/diagnose
                                           :type :diagnose
                                           :reason :http-blob-auth-failed
                                           :error err
@@ -2289,7 +2289,7 @@
                :legacy-wallclock? true
                :sender pk
                :ts-ms parsed-ts
-               :diagnose {:effect :diagnose
+               :diagnose {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :legacy-wallclock-blob-auth
                           :cid norm-cid}}
@@ -2643,7 +2643,7 @@
                ([err extra]
                 (merge {:ok? false
                         :error err
-                        :diagnose (merge {:effect :diagnose
+                        :diagnose (merge {:fx/type :fx/diagnose
                                           :type :diagnose
                                           :reason :http-read-auth-failed
                                           :error err
@@ -2719,7 +2719,7 @@
                :reader pk
                :ts-ms parsed-ts
                :nonce n
-               :diagnose {:effect :diagnose
+               :diagnose {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :legacy-wallclock-read-auth
                           :path (str (or path ""))
@@ -2752,7 +2752,7 @@
       {:ok? false
        :error :http-read-nonce-replayed
        :nonces table
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :http-read-nonce-replayed
                   :reader reader}}
@@ -2769,7 +2769,7 @@
           {:ok? false
            :error :http-read-nonce-rate-limited
            :nonces base
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :http-read-nonce-rate-limited
                       :cap cap}}
@@ -2906,7 +2906,7 @@
               {:admitted? true :policy (:policy adm) :reader reader-pubkey}
 
               :else
-              (let [diag {:effect :diagnose
+              (let [diag {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason :subnet-read-denied
                           :subnet (str (or subnet-id ""))
@@ -3009,7 +3009,7 @@
           {:admitted? true :policy :allowlist :subnet admitted-sub :reader reader-pubkey}
 
           :else
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :subnet-read-denied
                       :cid norm-cid
@@ -3084,7 +3084,7 @@
                     :idle-ms idle-ms})]
      {:reap-keys (mapv :key entries)
       :effects (mapv (fn [{:keys [key authenticated? idle-ms]}]
-                       {:effect :diagnose
+                       {:fx/type :fx/diagnose
                         :reason :agent-conn-idle-reaped
                         :conn-key key
                         :authenticated? authenticated?
@@ -3115,7 +3115,7 @@
                         m1
                         evicted)
              effs (mapv (fn [old-u]
-                          {:effect :diagnose
+                          {:fx/type :fx/diagnose
                            :reason :peer-ice-pwds-evicted
                            :evicted-ufrag old-u
                            :max-entries cap})

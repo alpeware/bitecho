@@ -116,7 +116,7 @@
                                                 :cause (when wire-failed? :rpc-timeout)})]
                                  (and (= :http (:transport decision))
                                       (true? (:fallback? decision))
-                                      (= :diagnose (get-in decision [:diagnose :effect]))
+                                      (= :fx/diagnose (get-in decision [:diagnose :fx/type]))
                                       (= :chain-state-http-fallback (get-in decision [:diagnose :reason])))))))]
       (is (:pass? res) (pr-str res)))))
 
@@ -159,7 +159,7 @@
                                       (nil? (:diagnose decision)))
                                  (and (= :http (:transport decision))
                                       (true? (:fallback? decision))
-                                      (= :diagnose (get-in decision [:diagnose :effect]))
+                                      (= :fx/diagnose (get-in decision [:diagnose :fx/type]))
                                       (= :statusz-http-fallback (get-in decision [:diagnose :reason]))
                                       (= target (get-in decision [:diagnose :target-peer-id])))))))]
       (is (:pass? res) (pr-str res))))

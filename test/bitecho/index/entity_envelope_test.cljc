@@ -53,7 +53,7 @@
                                     (every? (fn [[_k env]]
                                               (>= (:entity/seq env) min-seq))
                                             (:by-key f-guarded))
-                                    (every? (fn [d] (= :diagnose (:effect d))) (:diagnostics f-guarded))))))]
+                                    (every? (fn [d] (= :fx/diagnose (:fx/type d))) (:diagnostics f-guarded))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest authority-pinning-and-fail-closed-validation-test
@@ -137,7 +137,7 @@
         (let [bad-q (ee/query-entities db "not-a-vector")]
           (is (false? (:ok? bad-q)))
           (is (= :invalid-datalog-query (:error bad-q)))
-          (is (= :diagnose (:effect (first (:diagnostics bad-q))))))))))
+          (is (= :fx/diagnose (:fx/type (first (:diagnostics bad-q))))))))))
 
 (deftest pqc-authority-collection-guards-and-query-bounds-test
   (testing "r2: valid-authority? accepts ML-DSA-65 hex (3904/3948) and checksum-verified echp1, rejects forged echp1"

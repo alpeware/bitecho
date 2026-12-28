@@ -36,7 +36,7 @@
                                               reg pid entry {:max-peers max-peers
                                                              :registry-name :test/peers})
                                  close-effs (filter #(= :close-peer (:effect %)) effs)
-                                 diag-effs (filter #(= :diagnose (:effect %)) effs)
+                                 diag-effs (filter #(= :fx/diagnose (:fx/type %)) effs)
                                  step-ok? (and (<= (count (:entries reg')) max-peers)
                                                (= (count (:order reg')) (count (:entries reg')))
                                                (= entry (get-in reg' [:entries pid]))

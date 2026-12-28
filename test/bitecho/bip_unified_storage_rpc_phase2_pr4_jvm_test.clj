@@ -127,7 +127,7 @@
           (is (= 402 (:status out-unpaid)))
           (is (false? (get-in out-unpaid [:rpc-res :ok?])))
           (is (= :storage-voucher-insufficient (get-in out-unpaid [:rpc-res :error])))
-          (is (= :diagnose (get-in out-unpaid [:rpc-res :diagnose :effect])))
+          (is (= :fx/diagnose (get-in out-unpaid [:rpc-res :diagnose :fx/type])))
           ;; Paid succeeds (HTTP 200), retry deduplicates cleanly
           (is (= 200 (:status out-paid1)))
           (is (true? (get-in out-paid1 [:rpc-res :ok?])))

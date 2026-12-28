@@ -42,7 +42,7 @@
                       [_ diags] (hub-pers/sanitize-core-state-for-persistence st0)
                       encoded (hub-pers/encode-light-state st0)
                       decoded (hub-pers/decode-light-state encoded)]
-                  (and (= [{:effect :diagnose :reason :core-state-inline-blob-stripped}] diags)
+                  (and (= [{:fx/type :fx/diagnose :reason :core-state-inline-blob-stripped}] diags)
                        (= epoch (:epoch decoded))
                        (= burn (get-in decoded [:local-accounting :burned-ech]))
                        (= {:public-key bak-pub} (:backup-key decoded))

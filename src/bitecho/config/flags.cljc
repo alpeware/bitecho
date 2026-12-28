@@ -194,7 +194,7 @@
           :stdout-events []})
 
        :clear
-       (let [diag {:effect :diagnose
+       (let [diag {:fx/type :fx/diagnose
                    :type :diagnose
                    :reason :cleared-trusted-dac-anchors
                    :previous-count (count inherited)
@@ -218,7 +218,7 @@
        ;; :omit
        (if (seq inherited)
          (let [sorted-anchors (vec (sort inherited))
-               diag {:effect :diagnose
+               diag {:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :inherited-trusted-dac-anchors
                      :anchors sorted-anchors

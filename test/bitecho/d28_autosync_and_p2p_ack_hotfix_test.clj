@@ -401,6 +401,6 @@
       (is (= 1 (count (get-in poll-res [:response "messages"]))))
       (is (= 1 (count (get-in poll-res [:response "broadcasts"]))))
       (is (= 1 (get-in poll-res [:state :diagnostics :watermark-reset])))
-      (is (some #(and (= :diagnose (:effect %))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :relay-watermark-reset (:reason %)))
                 (:effects poll-res))))))

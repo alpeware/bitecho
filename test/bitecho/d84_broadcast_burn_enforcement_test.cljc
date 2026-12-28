@@ -112,7 +112,7 @@
           (is (empty? (:net-envelopes res)))
           (is (= 1000 (get-in st1 [:account :spendable])))
           (is (= 1 (long (get-in st1 [:diagnostics :burn-below-floor] 0))))
-          (is (some #(and (= :diagnose (:effect %))
+          (is (some #(and (= :fx/diagnose (:fx/type %))
                           (= :burn-below-floor (:reason %)))
                     (:effects res)))))
       (doseq [bad-val [-1 "not-a-number"]]

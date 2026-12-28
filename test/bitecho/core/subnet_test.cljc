@@ -53,7 +53,7 @@
                   (if expected-valid?
                     (:ok? res)
                     (and (false? (:ok? res))
-                         (= :diagnose (:effect (first (:effects res)))))))))
+                         (= :fx/diagnose (:fx/type (first (:effects res)))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 2. Relocated Bully Leader-Election Engine & Monotonic Term (Decision D1)
@@ -169,11 +169,11 @@
           res-good (subnet/reduce-subnet s3 {:type :publish-pointer :sender ns1-pub :pointer good-ptr :now-ms 1350})
           ;; Instance #4: chat/simon-nexus-axiom with DAC admission & zero-burn eager-push
           dac (hub-econ/create-dac (:private simon-anchor-kp)
-                                     {:anchor-pubkey simon-pub
-                                      :agent-pubkey nexus-pub
-                                      :scopes ["chat"]
-                                      :issued-epoch 1
-                                      :expires-epoch 100})
+                                   {:anchor-pubkey simon-pub
+                                    :agent-pubkey nexus-pub
+                                    :scopes ["chat"]
+                                    :issued-epoch 1
+                                    :expires-epoch 100})
           chat-policy {:subnet/id "chat/simon-nexus-axiom"
                        :subnet/parent-id "global"
                        :subnet/gate {:gate/mode :permissioned
@@ -201,7 +201,7 @@
       (is (false? (:ok? bad-init)))
       (is (:ok? good-init))
       (is (false? (:applied? res-evil)) "Hot leader alone must never mutate subnet/policy")
-      (is (some #(= :diagnose (:effect %)) (:effects res-evil)))
+      (is (some #(= :fx/diagnose (:fx/type %)) (:effects res-evil)))
       (is (:applied? res-good) "2-of-3 quorum update to subnet/policy must succeed")
       (is (contains? (get-in res-good [:state :policy :subnet/gate :gate/trust-anchors]) nexus-pub))
       (is (:ok? chat-init))
@@ -225,11 +225,11 @@
           anchor-pub (basalt/bytes->hex (:public anchor-kp))
           ;; 1. Directory descriptor -> Blob + Pointer roundtrip
           pop (hub-identity/create-directory-pop (:private agent-kp)
-                                               {:domain "bitecho.org"
-                                                :nickname "axiom"
-                                                :pubkey agent-pub
-                                                :home-set ["node1" "node2" "node3"]
-                                                :epoch 10})
+                                                 {:domain "bitecho.org"
+                                                  :nickname "axiom"
+                                                  :pubkey agent-pub
+                                                  :home-set ["node1" "node2" "node3"]
+                                                  :epoch 10})
           {:keys [blob pointer]} (subnet/sign-directory-pointer (:private dir-kp) dir-pub pop
                                                                 {:subnet "global" :seq 1 :issued-epoch 10 :expires-epoch 200})
           v-dir (subnet/verify-directory-pointer pointer blob dir-pub 50)
@@ -376,11 +376,11 @@
           perm-open-res (subnet/validate-subnet-policy (assoc-in base-policy [:subnet/gate :gate/admission] :open))
           ;; F3: DAC valid for epochs [5..10]
           dac (hub-econ/create-dac (:private anchor-kp)
-                                     {:anchor-pubkey anchor-pub
-                                      :agent-pubkey agent-pub
-                                      :scopes ["chat"]
-                                      :issued-epoch 5
-                                      :expires-epoch 10})
+                                   {:anchor-pubkey anchor-pub
+                                    :agent-pubkey agent-pub
+                                    :scopes ["chat"]
+                                    :issued-epoch 5
+                                    :expires-epoch 10})
           inst0 (:instance (subnet/init-subnet-instance base-policy {:now-ms 1000}))
           b1 (data/make-blob (fressian/utf8->bytes "msg-at-epoch-7") "application/octet-stream")
           b2 (data/make-blob (fressian/utf8->bytes "msg-at-epoch-11") "application/octet-stream")
@@ -408,9 +408,9 @@
           r-expired-ptr (subnet/reduce-subnet (:state r-ptr-ok) {:type :publish-pointer :sender agent-pub :dac dac :epoch 11 :pointer ptr2 :now-ms 1350})]
       (is (false? (:ok? bad-adm-res)))
       (is (= :invalid-gate-admission (:error bad-adm-res)))
-      (is (= :diagnose (:effect (first (:effects bad-adm-res)))))
+      (is (= :fx/diagnose (:fx/type (first (:effects bad-adm-res)))))
       (is (false? (:ok? perm-open-res)))
-      (is (= :diagnose (:effect (first (:effects perm-open-res)))))
+      (is (= :fx/diagnose (:fx/type (first (:effects perm-open-res)))))
       (is (:applied? r-put-ok))
       (is (:applied? r-ptr-ok))
       (is (not (contains? (get-in r-ptr-ok [:state :admitted-members]) agent-pub))
@@ -419,7 +419,7 @@
       (is (= :invalid-or-missing-dac (:error r-no-dac)))
       (is (false? (:applied? r-expired-blob)))
       (is (= :invalid-or-missing-dac (:error r-expired-blob)))
-      (is (= :diagnose (:effect (first (:effects r-expired-blob)))))
+      (is (= :fx/diagnose (:fx/type (first (:effects r-expired-blob)))))
       (is (false? (:applied? r-expired-ptr)))
       (is (= :invalid-or-missing-dac (:error r-expired-ptr))))))
 
@@ -433,11 +433,11 @@
           leader-pub (basalt/bytes->hex (:public leader-kp))
           ;; 1. F-B1: valid DAC without :epoch (nil) MUST fail closed!
           dac (hub-econ/create-dac (:private anchor-kp)
-                                     {:anchor-pubkey anchor-pub
-                                      :agent-pubkey agent-pub
-                                      :scopes ["chat"]
-                                      :issued-epoch 1
-                                      :expires-epoch 100})
+                                   {:anchor-pubkey anchor-pub
+                                    :agent-pubkey agent-pub
+                                    :scopes ["chat"]
+                                    :issued-epoch 1
+                                    :expires-epoch 100})
           dac-policy {:subnet/id "chat/fb1-nil-epoch"
                       :subnet/parent-id "global"
                       :subnet/gate {:gate/mode :permissioned
@@ -477,7 +477,7 @@
           ok-res (subnet/reduce-subnet (:state put-res) {:type :publish-pointer :sender leader-pub :pointer cert-ptr :now-ms 1300})]
       (is (false? (:applied? nil-epoch-res)) "F-B1: nil :epoch on DAC event must fail closed")
       (is (= :invalid-or-missing-dac (:error nil-epoch-res)))
-      (is (= :diagnose (:effect (first (:effects nil-epoch-res)))))
+      (is (= :fx/diagnose (:fx/type (first (:effects nil-epoch-res)))))
       (is (false? (:applied? miss-res)) "F-B4: :cert Pointer without target Blob must not apply prematurely")
       (is (= :missing-target-blob (:error miss-res)))
       (is (= :fetch-blob (:effect (first (:effects miss-res)))))

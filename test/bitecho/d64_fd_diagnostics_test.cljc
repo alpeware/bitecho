@@ -93,7 +93,7 @@
                                          ok? (and (= should-fire? (boolean fp-eff))
                                                   (= next-active? (boolean (get-in st' [:active :fd_pressure_high])))
                                                   (if should-fire?
-                                                    (and (= :diagnose (:effect fp-eff))
+                                                    (and (= :fx/diagnose (:fx/type fp-eff))
                                                          (= fds (:open-fds fp-eff))
                                                          (= limit (:fd-limit-soft fp-eff))
                                                          (= 75.0 (:threshold fp-eff)))

@@ -147,7 +147,7 @@
              captured (volatile! [])]
          ;; Trigger a :diagnose effect via :drop event with custom 4-arity sink
          (shell-infra/apply-shell-event! sa {:type :drop :reason :test-drop} nil #(vswap! captured conj %))
-         (is (some #(= :diagnose (:effect %)) @captured)
+         (is (some #(= :fx/diagnose (:fx/type %)) @captured)
              "4-arity apply-shell-event! must forward :diagnose effects to on-diagnose-fn")
          ;; Trigger with 2-arity default -> must emit non-silently to *err*
          (let [err-buf (java.io.StringWriter.)]

@@ -226,7 +226,7 @@
          (reduce
           (fn [{:keys [by-key] :as acc} raw-env]
             (if-not (valid-envelope? raw-env)
-              (update acc :diags conj {:effect :diagnose
+              (update acc :diags conj {:fx/type :fx/diagnose
                                        :reason :malformed-entity-envelope
                                        :entity-id (when (map? raw-env) (:entity/id raw-env))})
               (let [env (assoc raw-env
@@ -238,20 +238,20 @@
                     min-seq (get mins k)]
                 (cond
                   (and req-pin? (nil? expected-set))
-                  (update acc :diags conj {:effect :diagnose
+                  (update acc :diags conj {:fx/type :fx/diagnose
                                            :reason :entity-authority-pin-required
                                            :entity-key k
                                            :actual (:entity/authority env)})
 
                   (and expected-set (not (contains? expected-set (:entity/authority env))))
-                  (update acc :diags conj {:effect :diagnose
+                  (update acc :diags conj {:fx/type :fx/diagnose
                                            :reason :entity-authority-mismatch
                                            :entity-key k
                                            :expected expected-set
                                            :actual (:entity/authority env)})
 
                   (and (integer? min-seq) (< (long (:entity/seq env)) (long min-seq)))
-                  (update acc :diags conj {:effect :diagnose
+                  (update acc :diags conj {:fx/type :fx/diagnose
                                            :reason :entity-seq-rollback
                                            :entity-key k
                                            :seq (:entity/seq env)
@@ -393,7 +393,7 @@
            (> (count-where-clauses query) max-query-clauses))
        {:ok? false
         :error :invalid-datalog-query
-        :diagnostics [{:effect :diagnose
+        :diagnostics [{:fx/type :fx/diagnose
                        :reason :invalid-datalog-query}]}
 
        :else
@@ -405,7 +405,7 @@
                    truncated? (> total cap)
                    rows (set (if truncated? (subvec all-rows 0 cap) all-rows))
                    diags (if truncated?
-                           [{:effect :diagnose
+                           [{:fx/type :fx/diagnose
                              :reason :datalog-query-rows-truncated
                              :returned cap
                              :total total}]
@@ -418,13 +418,13 @@
                 :diagnostics diags})
              {:ok? false
               :error (or (:error res) :datalog-query-failed)
-              :diagnostics [{:effect :diagnose
+              :diagnostics [{:fx/type :fx/diagnose
                              :reason (or (:error res) :datalog-query-failed)}]}))
          (catch #?(:clj Throwable :cljs :default) e
            {:ok? false
             :error :datalog-query-failed
             :message #?(:clj (.getMessage e) :cljs (.-message e))
-            :diagnostics [{:effect :diagnose
+            :diagnostics [{:fx/type :fx/diagnose
                            :reason :datalog-query-failed}]}))))))
 
 ;; ---------------------------------------------------------------------------

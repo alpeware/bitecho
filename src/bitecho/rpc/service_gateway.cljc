@@ -22,6 +22,7 @@
    [bitecho.crypto.pqc :as pqc]
    [bitecho.crypto.principal :as principal]
    [bitecho.fressian :as fressian]
+   [bitecho.fx :as fx]
    [bitecho.hub.common :as hub-common]
    [bitecho.physics.receipt :as receipt]
    [bitecho.rpc.registry :as registry]
@@ -81,7 +82,7 @@
 
 (defn- diag
   [reason extra]
-  (merge {:effect :diagnose :type :diagnose :reason reason} extra))
+  (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} extra))
 
 (defn- bump-gw-diag
   [state reason]
@@ -1284,7 +1285,7 @@
         by-eff #(first (filter (fn [e] (= % (:effect e))) fx))
         cached (by-eff :return-cached-gateway-response)
         disp (by-eff :dispatch-gateway-service)
-        diag-fx (by-eff :diagnose)]
+        diag-fx (first (filter fx/diagnose? fx))]
     (cond
       cached {:ok? true :cached? true :gateway gw' :result (:result cached) :settlement-receipt (:settlement-receipt cached) :effects fx}
       disp {:ok? true :cached? false :free? (boolean (:free? disp)) :gateway gw' :lease-id (:lease-id disp) :generation (:generation disp) :effects fx}
@@ -1298,7 +1299,7 @@
         by-eff #(first (filter (fn [e] (= % (:effect e))) fx))
         res-fx (by-eff :send-gateway-response)
         err-fx (by-eff :send-gateway-error)
-        diag-fx (by-eff :diagnose)]
+        diag-fx (first (filter fx/diagnose? fx))]
     (if res-fx
       {:ok? true :gateway gw' :result (:result res-fx) :settlement-receipt (:settlement-receipt res-fx) :effects fx}
       {:ok? false :gateway gw' :error (or (:error err-fx) (:reason diag-fx) :datalog-query-failed) :diagnose diag-fx :effects fx})))
@@ -1395,7 +1396,7 @@
                 (some? price-ech) (assoc :price-ech price-ech)
                 (some? settlement-mode) (assoc :settlement-mode settlement-mode)))
         [st' reg-fx] (transition-gateway state {:type :register-service :service spec})
-        reg-diags (filterv #(= :diagnose (:effect %)) reg-fx)]
+        reg-diags (filterv fx/diagnose? reg-fx)]
     (assoc st' :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))))
 
 (def format-service-wire "Re-export of `bitecho.hub.common/format-service-wire`." hub-common/format-service-wire)

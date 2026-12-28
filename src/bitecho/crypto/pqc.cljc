@@ -196,7 +196,7 @@
       {:ok? false
        :error :unknown-crypto-suite
        :suite-id suite-id
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :unknown-crypto-suite
                   :suite-id suite-id}})))
 
@@ -211,7 +211,7 @@
       {:ok? false
        :error :unknown-signature-suite
        :suite-id suite-id
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :unknown-signature-suite
                   :suite-id suite-id}})))
 
@@ -226,7 +226,7 @@
   (if-not (map? envelope)
     {:ok? false
      :error :invalid-envelope
-     :diagnose {:effect :diagnose :reason :invalid-envelope}}
+     :diagnose {:fx/type :fx/diagnose :reason :invalid-envelope}}
     (let [res (resolve-signature-suite suite-id)]
       (if-not (:ok? res)
         res
@@ -242,7 +242,7 @@
   (if-not (map? envelope)
     {:ok? false
      :error :invalid-envelope
-     :diagnose {:effect :diagnose :reason :invalid-envelope}}
+     :diagnose {:fx/type :fx/diagnose :reason :invalid-envelope}}
     (if-not (contains? envelope :suite-id)
       {:ok? true
        :suite-id default-signature-suite
@@ -306,7 +306,7 @@
     {:ok? false
      :error :pqc-combiner-invalid-input
      :detail :missing-hkdf-fn
-     :diagnose {:effect :diagnose :reason :pqc-combiner-invalid-input :detail :missing-hkdf-fn}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-combiner-invalid-input :detail :missing-hkdf-fn}}
 
     (or (not (fressian/bytes? x25519-ss))
         (not= x25519-ss-bytes (fressian/count-bytes x25519-ss))
@@ -314,7 +314,7 @@
     {:ok? false
      :error :pqc-combiner-invalid-input
      :detail :invalid-x25519-ss
-     :diagnose {:effect :diagnose :reason :pqc-combiner-invalid-input :detail :invalid-x25519-ss}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-combiner-invalid-input :detail :invalid-x25519-ss}}
 
     (or (not (fressian/bytes? mlkem768-ss))
         (not= mlkem768-ss-bytes (fressian/count-bytes mlkem768-ss))
@@ -322,13 +322,13 @@
     {:ok? false
      :error :pqc-combiner-invalid-input
      :detail :invalid-mlkem768-ss
-     :diagnose {:effect :diagnose :reason :pqc-combiner-invalid-input :detail :invalid-mlkem768-ss}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-combiner-invalid-input :detail :invalid-mlkem768-ss}}
 
     (or (nil? session-id) (str/blank? (str session-id)))
     {:ok? false
      :error :pqc-combiner-invalid-input
      :detail :invalid-session-id
-     :diagnose {:effect :diagnose :reason :pqc-combiner-invalid-input :detail :invalid-session-id}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-combiner-invalid-input :detail :invalid-session-id}}
 
     :else
     (let [ikm (concat-bytes x25519-ss mlkem768-ss)
@@ -430,7 +430,7 @@
          (if-not (jdk-mlkem768-available?)
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
            (try
              (let [kpg (KeyPairGenerator/getInstance "ML-KEM-768")
                    kp (.generateKeyPair kpg)
@@ -443,26 +443,26 @@
                   :private-key (.getEncoded priv)}
                  {:ok? false
                   :error :pqc-kem-keygen-failed
-                  :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-keygen-failed}}))
              (catch Throwable t
                {:ok? false
                 :error :pqc-kem-keygen-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-keygen-failed}}))))
 
        (mlkem768-encapsulate [_ ek-bytes]
          (cond
            (not (jdk-mlkem768-available?))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (or (not (fressian/bytes? ek-bytes))
                (not (contains? #{mlkem768-ek-bytes mlkem768-spki-ek-bytes}
                                (fressian/count-bytes ek-bytes))))
            {:ok? false
             :error :pqc-kem-invalid-key
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-key
                        :actual-bytes (when (fressian/bytes? ek-bytes)
                                        (fressian/count-bytes ek-bytes))}}
@@ -473,7 +473,7 @@
                (if-not pub-key
                  {:ok? false
                   :error :pqc-kem-invalid-key
-                  :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}
                  (let [{:keys [ciphertext shared-secret]} (invoke-jca-kem-encapsulate pub-key)]
                    {:ok? true
                     :ciphertext ciphertext
@@ -482,20 +482,20 @@
                {:ok? false
                 :error :pqc-kem-invalid-key
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}))))
 
        (mlkem768-decapsulate [_ dk-key ct-bytes]
          (cond
            (not (jdk-mlkem768-available?))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (or (not (fressian/bytes? ct-bytes))
                (not= mlkem768-ct-bytes (fressian/count-bytes ct-bytes)))
            {:ok? false
             :error :pqc-kem-invalid-ciphertext
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-ciphertext
                        :actual-bytes (when (fressian/bytes? ct-bytes)
                                        (fressian/count-bytes ct-bytes))}}
@@ -503,7 +503,7 @@
            (not (or (instance? PrivateKey dk-key) (fressian/bytes? dk-key)))
            {:ok? false
             :error :pqc-kem-invalid-key
-            :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}
 
            :else
            (try
@@ -515,21 +515,21 @@
                {:ok? false
                 :error :pqc-kem-decaps-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-kem-decaps-failed}})))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-decaps-failed}})))))
      :cljs
      (reify IPqcKem
        (mlkem768-keygen [_]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mlkem768-encapsulate [_ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mlkem768-decapsulate [_ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 ;; =============================================================================
 ;; 7. Cross-Runtime BIP-047 Phase 1B Providers (BouncyCastle JDK 21 & @noble/post-quantum CLJS)
@@ -563,14 +563,14 @@
              {:ok? false
               :error :pqc-kem-keygen-failed
               :message (.getMessage t)
-              :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}})))
+              :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-keygen-failed}})))
 
        (mlkem768-encapsulate [_ ek-bytes]
          (let [raw-ek (when (fressian/bytes? ek-bytes) (spki->raw-mlkem768-ek ek-bytes))]
            (if-not raw-ek
              {:ok? false
               :error :pqc-kem-invalid-key
-              :diagnose {:effect :diagnose
+              :diagnose {:fx/type :fx/diagnose
                          :reason :pqc-kem-invalid-key
                          :actual-bytes (when (fressian/bytes? ek-bytes)
                                          (fressian/count-bytes ek-bytes))}}
@@ -585,7 +585,7 @@
                  {:ok? false
                   :error :pqc-kem-invalid-key
                   :message (.getMessage t)
-                  :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}})))))
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}})))))
 
        (mlkem768-decapsulate [_ dk-bytes ct-bytes]
          (cond
@@ -593,7 +593,7 @@
                (not= mlkem768-ct-bytes (fressian/count-bytes ct-bytes)))
            {:ok? false
             :error :pqc-kem-invalid-ciphertext
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-ciphertext
                        :actual-bytes (when (fressian/bytes? ct-bytes)
                                        (fressian/count-bytes ct-bytes))}}
@@ -602,7 +602,7 @@
                (not= mlkem768-dk-bytes (fressian/count-bytes dk-bytes)))
            {:ok? false
             :error :pqc-kem-invalid-key
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-key
                        :actual-bytes (when (fressian/bytes? dk-bytes)
                                        (fressian/count-bytes dk-bytes))}}
@@ -618,21 +618,21 @@
                {:ok? false
                 :error :pqc-kem-decaps-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-kem-decaps-failed}})))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-decaps-failed}})))))
      :cljs
      (reify IPqcKem
        (mlkem768-keygen [_]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mlkem768-encapsulate [_ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mlkem768-decapsulate [_ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 #?(:cljs
    (defn- get-noble-mlkem768-api []
@@ -656,23 +656,23 @@
                {:ok? false
                 :error :pqc-kem-keygen-failed
                 :message (str e)
-                :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-keygen-failed}}))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))
 
        (mlkem768-encapsulate [_ ek-bytes]
          (cond
            (not (get-noble-mlkem768-api))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (or (not (fressian/bytes? ek-bytes))
                (not= mlkem768-ek-bytes (fressian/count-bytes ek-bytes)))
            {:ok? false
             :error :pqc-kem-invalid-key
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-key
                        :actual-bytes (when (fressian/bytes? ek-bytes)
                                        (fressian/count-bytes ek-bytes))}}
@@ -688,20 +688,20 @@
                {:ok? false
                 :error :pqc-kem-invalid-key
                 :message (str e)
-                :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}))))
 
        (mlkem768-decapsulate [_ dk-bytes ct-bytes]
          (cond
            (not (get-noble-mlkem768-api))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (or (not (fressian/bytes? ct-bytes))
                (not= mlkem768-ct-bytes (fressian/count-bytes ct-bytes)))
            {:ok? false
             :error :pqc-kem-invalid-ciphertext
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-ciphertext
                        :actual-bytes (when (fressian/bytes? ct-bytes)
                                        (fressian/count-bytes ct-bytes))}}
@@ -710,7 +710,7 @@
                (not= mlkem768-dk-bytes (fressian/count-bytes dk-bytes)))
            {:ok? false
             :error :pqc-kem-invalid-key
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :reason :pqc-kem-invalid-key
                        :actual-bytes (when (fressian/bytes? dk-bytes)
                                        (fressian/count-bytes dk-bytes))}}
@@ -725,21 +725,21 @@
                {:ok? false
                 :error :pqc-kem-decaps-failed
                 :message (str e)
-                :diagnose {:effect :diagnose :reason :pqc-kem-decaps-failed}})))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-decaps-failed}})))))
      :clj
      (reify IPqcKem
        (mlkem768-keygen [_]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mlkem768-encapsulate [_ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mlkem768-decapsulate [_ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 (defn default-mlkem768-provider
   "Returns the active runtime's default `IPqcKem` provider:
@@ -769,7 +769,7 @@
           (not= 64 (fressian/count-bytes seed-64)))
     {:ok? false
      :error :pqc-kem-invalid-seed
-     :diagnose {:effect :diagnose :reason :pqc-kem-invalid-seed}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-seed}}
     #?(:clj (try
               (let [kpg (doto (MLKEMKeyPairGenerator.)
                           (.init (MLKEMKeyGenerationParameters. (FixedSecureRandom. ^bytes seed-64)
@@ -784,7 +784,7 @@
                 {:ok? false
                  :error :pqc-kem-keygen-failed
                  :message (.getMessage t)
-                 :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+                 :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-keygen-failed}}))
        :cljs (if-let [api (get-noble-mlkem768-api)]
                (try
                  (let [kp (.keygen api seed-64)]
@@ -795,10 +795,10 @@
                    {:ok? false
                     :error :pqc-kem-keygen-failed
                     :message (str e)
-                    :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+                    :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-keygen-failed}}))
                {:ok? false
                 :error :pqc-provider-unavailable
-                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 (defn mlkem768-encapsulate-deterministic
   "Deterministic FIPS 203 ML-KEM.Encaps_internal(ek, m) for NIST KAT verification.
@@ -809,13 +809,13 @@
         (not= mlkem768-ek-bytes (fressian/count-bytes ek-bytes)))
     {:ok? false
      :error :pqc-kem-invalid-key
-     :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}
 
     (or (not (fressian/bytes? msg-32))
         (not= 32 (fressian/count-bytes msg-32)))
     {:ok? false
      :error :pqc-kem-invalid-seed
-     :diagnose {:effect :diagnose :reason :pqc-kem-invalid-seed}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-seed}}
 
     :else
     #?(:clj (try
@@ -829,7 +829,7 @@
                 {:ok? false
                  :error :pqc-kem-invalid-key
                  :message (.getMessage t)
-                 :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))
+                 :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}))
        :cljs (if-let [api (get-noble-mlkem768-api)]
                (try
                  (let [enc (.encapsulate api ek-bytes msg-32)]
@@ -840,10 +840,10 @@
                    {:ok? false
                     :error :pqc-kem-invalid-key
                     :message (str e)
-                    :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))
+                    :diagnose {:fx/type :fx/diagnose :reason :pqc-kem-invalid-key}}))
                {:ok? false
                 :error :pqc-provider-unavailable
-                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 ;; =============================================================================
 ;; 8. Cross-Runtime BIP-047 Phase 2A FIPS 204 ML-DSA-65 Providers
@@ -913,7 +913,7 @@
          (if-not (jdk-mldsa65-available?)
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
            (try
              (let [kpg (KeyPairGenerator/getInstance "ML-DSA-65")
                    kp (.generateKeyPair kpg)
@@ -924,29 +924,29 @@
                   :private-key (.getEncoded (.getPrivate kp))}
                  {:ok? false
                   :error :pqc-dsa-keygen-failed
-                  :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-keygen-failed}}))
              (catch Throwable t
                {:ok? false
                 :error :pqc-dsa-keygen-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-keygen-failed}}))))
 
        (mldsa65-sign [_ sk-key msg-bytes]
          (cond
            (not (jdk-mldsa65-available?))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (not (fressian/bytes? msg-bytes))
            {:ok? false
             :error :pqc-dsa-invalid-message
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
            (not (or (instance? PrivateKey sk-key) (fressian/bytes? sk-key)))
            {:ok? false
             :error :pqc-dsa-invalid-key
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
            :else
            (try
@@ -960,32 +960,32 @@
                {:ok? false
                 :error :pqc-dsa-sign-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-sign-failed}}))))
 
        (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
          (cond
            (not (jdk-mldsa65-available?))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (or (not (fressian/bytes? pk-bytes))
                (not (contains? #{mldsa65-pk-bytes mldsa65-spki-pk-bytes}
                                (fressian/count-bytes pk-bytes))))
            {:ok? false
             :error :pqc-dsa-invalid-key
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
            (not (fressian/bytes? msg-bytes))
            {:ok? false
             :error :pqc-dsa-invalid-message
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
            (or (not (fressian/bytes? sig-bytes))
                (not= mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
            {:ok? false
             :error :pqc-dsa-invalid-sig
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-sig}}
 
            :else
            (try
@@ -997,26 +997,26 @@
                  {:ok? true}
                  {:ok? false
                   :error :pqc-dsa-verify-failed
-                  :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-verify-failed}}))
              (catch Throwable t
                {:ok? false
                 :error :pqc-dsa-verify-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}})))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-verify-failed}})))))
      :cljs
      (reify IPqcDsa
        (mldsa65-keygen [_]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mldsa65-sign [_ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mldsa65-verify [_ _ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 (defn make-bc-mldsa65-provider
   "Returns an `IPqcDsa` provider backed by BouncyCastle (`bcprov-jdk18on >= 1.79`) FIPS 204 ML-DSA-65.
@@ -1038,20 +1038,20 @@
              {:ok? false
               :error :pqc-dsa-keygen-failed
               :message (.getMessage t)
-              :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}})))
+              :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-keygen-failed}})))
 
        (mldsa65-sign [_ sk-bytes msg-bytes]
          (cond
            (not (fressian/bytes? msg-bytes))
            {:ok? false
             :error :pqc-dsa-invalid-message
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
            (or (not (fressian/bytes? sk-bytes))
                (not= mldsa65-sk-bytes (fressian/count-bytes sk-bytes)))
            {:ok? false
             :error :pqc-dsa-invalid-key
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
            :else
            (try
@@ -1065,7 +1065,7 @@
                {:ok? false
                 :error :pqc-dsa-sign-failed
                 :message (.getMessage t)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-sign-failed}}))))
 
        (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
          (let [raw-pk (when (fressian/bytes? pk-bytes) (spki->raw-mldsa65-pk pk-bytes))]
@@ -1073,18 +1073,18 @@
              (not raw-pk)
              {:ok? false
               :error :pqc-dsa-invalid-key
-              :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+              :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
              (not (fressian/bytes? msg-bytes))
              {:ok? false
               :error :pqc-dsa-invalid-message
-              :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+              :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
              (or (not (fressian/bytes? sig-bytes))
                  (not= mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
              {:ok? false
               :error :pqc-dsa-invalid-sig
-              :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+              :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-sig}}
 
              :else
              (try
@@ -1096,26 +1096,26 @@
                    {:ok? true}
                    {:ok? false
                     :error :pqc-dsa-verify-failed
-                    :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))
+                    :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-verify-failed}}))
                (catch Throwable t
                  {:ok? false
                   :error :pqc-dsa-verify-failed
                   :message (.getMessage t)
-                  :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))))))
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-verify-failed}}))))))
      :cljs
      (reify IPqcDsa
        (mldsa65-keygen [_]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mldsa65-sign [_ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mldsa65-verify [_ _ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 #?(:cljs
    (defn- get-noble-mldsa65-api []
@@ -1139,28 +1139,28 @@
                {:ok? false
                 :error :pqc-dsa-keygen-failed
                 :message (str e)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-keygen-failed}}))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))
 
        (mldsa65-sign [_ sk-bytes msg-bytes]
          (cond
            (not (get-noble-mldsa65-api))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (not (fressian/bytes? msg-bytes))
            {:ok? false
             :error :pqc-dsa-invalid-message
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
            (or (not (fressian/bytes? sk-bytes))
                (not= mldsa65-sk-bytes (fressian/count-bytes sk-bytes)))
            {:ok? false
             :error :pqc-dsa-invalid-key
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
            :else
            (try
@@ -1171,31 +1171,31 @@
                {:ok? false
                 :error :pqc-dsa-sign-failed
                 :message (str e)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-sign-failed}}))))
 
        (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
          (cond
            (not (get-noble-mldsa65-api))
            {:ok? false
             :error :pqc-provider-unavailable
-            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}
 
            (or (not (fressian/bytes? pk-bytes))
                (not= mldsa65-pk-bytes (fressian/count-bytes pk-bytes)))
            {:ok? false
             :error :pqc-dsa-invalid-key
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
            (not (fressian/bytes? msg-bytes))
            {:ok? false
             :error :pqc-dsa-invalid-message
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
            (or (not (fressian/bytes? sig-bytes))
                (not= mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
            {:ok? false
             :error :pqc-dsa-invalid-sig
-            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-sig}}
 
            :else
            (try
@@ -1204,26 +1204,26 @@
                  {:ok? true}
                  {:ok? false
                   :error :pqc-dsa-verify-failed
-                  :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))
+                  :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-verify-failed}}))
              (catch :default e
                {:ok? false
                 :error :pqc-dsa-verify-failed
                 :message (str e)
-                :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}})))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-verify-failed}})))))
      :clj
      (reify IPqcDsa
        (mldsa65-keygen [_]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mldsa65-sign [_ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}})
        (mldsa65-verify [_ _ _ _]
          {:ok? false
           :error :pqc-provider-unavailable
-          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 #?(:clj
    (def ^:private delayed-jdk-mldsa65-available?
@@ -1262,7 +1262,7 @@
           (not= 32 (fressian/count-bytes seed-32)))
     {:ok? false
      :error :pqc-dsa-invalid-seed
-     :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-seed}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-seed}}
     #?(:clj (try
               (let [kpg (doto (MLDSAKeyPairGenerator.)
                           (.init (MLDSAKeyGenerationParameters. (FixedSecureRandom. ^bytes seed-32)
@@ -1277,7 +1277,7 @@
                 {:ok? false
                  :error :pqc-dsa-keygen-failed
                  :message (.getMessage t)
-                 :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+                 :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-keygen-failed}}))
        :cljs (if-let [api (get-noble-mldsa65-api)]
                (try
                  (let [kp (.keygen api seed-32)]
@@ -1288,10 +1288,10 @@
                    {:ok? false
                     :error :pqc-dsa-keygen-failed
                     :message (str e)
-                    :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+                    :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-keygen-failed}}))
                {:ok? false
                 :error :pqc-provider-unavailable
-                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 (defn mldsa65-sign-deterministic
   "Deterministic FIPS 204 ML-DSA.Sign (zero extra entropy) for NIST KAT verification."
@@ -1300,13 +1300,13 @@
     (not (fressian/bytes? msg-bytes))
     {:ok? false
      :error :pqc-dsa-invalid-message
-     :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
     (or (not (fressian/bytes? sk-bytes))
         (not= mldsa65-sk-bytes (fressian/count-bytes sk-bytes)))
     {:ok? false
      :error :pqc-dsa-invalid-key
-     :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+     :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
     :else
     #?(:clj (try
@@ -1320,7 +1320,7 @@
                 {:ok? false
                  :error :pqc-dsa-sign-failed
                  :message (.getMessage t)
-                 :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))
+                 :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-sign-failed}}))
        :cljs (if-let [api (get-noble-mldsa65-api)]
                (try
                  {:ok? true
@@ -1329,10 +1329,10 @@
                    {:ok? false
                     :error :pqc-dsa-sign-failed
                     :message (str e)
-                    :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))
+                    :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-sign-failed}}))
                {:ok? false
                 :error :pqc-provider-unavailable
-                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+                :diagnose {:fx/type :fx/diagnose :reason :pqc-provider-unavailable}}))))
 
 ;; =============================================================================
 ;; 9. Hybrid Ed25519 + ML-DSA-65 Signatures, Fixed-Width Account IDs & BIP-043 Widening
@@ -1434,7 +1434,7 @@
                 (fressian/bytes? msg-bytes))
      {:ok? false
       :error :pqc-dsa-invalid-key
-      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+      :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
      (let [ed-sig (try (ed25519-sign-fn (:ed25519-sk hybrid-sk) msg-bytes)
                        (catch #?(:clj Throwable :cljs :default) _ nil))
            dsa-res (mldsa65-sign dsa-provider (:mldsa65-sk hybrid-sk) msg-bytes)]
@@ -1443,7 +1443,7 @@
              (not= ed25519-sig-bytes (fressian/count-bytes ed-sig)))
          {:ok? false
           :error :pqc-ed25519-sign-failed
-          :diagnose {:effect :diagnose :reason :pqc-ed25519-sign-failed}}
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-ed25519-sign-failed}}
 
          (not (:ok? dsa-res))
          dsa-res
@@ -1467,7 +1467,7 @@
                (:mldsa65-pk hybrid-pk)))
      {:ok? false
       :error :pqc-dsa-invalid-key
-      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+      :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
 
      (not (and (map? sig-map)
                (= :hybrid-ed25519-mldsa65 (:sig-alg sig-map))
@@ -1475,12 +1475,12 @@
                (fressian/bytes? (:mldsa65-sig sig-map))))
      {:ok? false
       :error :pqc-dsa-invalid-sig
-      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+      :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-sig}}
 
      (not (fressian/bytes? msg-bytes))
      {:ok? false
       :error :pqc-dsa-invalid-message
-      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+      :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
      :else
      (let [ed-ok? (try (boolean (ed25519-verify-fn (:ed25519-pk hybrid-pk) msg-bytes (:ed25519-sig sig-map)))
@@ -1490,7 +1490,7 @@
          (not ed-ok?)
          {:ok? false
           :error :pqc-ed25519-verify-failed
-          :diagnose {:effect :diagnose :reason :pqc-ed25519-verify-failed}}
+          :diagnose {:fx/type :fx/diagnose :reason :pqc-ed25519-verify-failed}}
 
          (not (:ok? dsa-res))
          dsa-res
@@ -1523,7 +1523,7 @@
            {:ok? true :sig-alg :ed25519}
            {:ok? false
             :error :pqc-ed25519-verify-failed
-            :diagnose {:effect :diagnose :reason :pqc-ed25519-verify-failed}}))
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-ed25519-verify-failed}}))
 
        (map? sig-entry)
        (let [alg (:sig-alg sig-entry)]
@@ -1544,12 +1544,12 @@
            {:ok? false
             :error :pqc-unsupported-sig-alg
             :sig-alg alg
-            :diagnose {:effect :diagnose :reason :pqc-unsupported-sig-alg :sig-alg alg}}))
+            :diagnose {:fx/type :fx/diagnose :reason :pqc-unsupported-sig-alg :sig-alg alg}}))
 
        :else
        {:ok? false
         :error :pqc-dsa-invalid-sig
-        :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}))))
+        :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-sig}}))))
 
 ;; =============================================================================
 ;; 10. Phase 2 MTU, BFT QC & BIP-030 Defense Ceiling Budget (Nexus seq 900)
@@ -1604,7 +1604,7 @@
        :effective-cap-bytes eff-cap
        :overflow-bytes (- total eff-cap)
        :transport-class transport-class
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :pqc-frame-exceeds-budget
                   :total-bytes total
                   :effective-cap-bytes eff-cap

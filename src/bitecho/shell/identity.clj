@@ -269,7 +269,7 @@
                            PosixFilePermission/OTHERS_WRITE
                            PosixFilePermission/OTHERS_EXECUTE])]
       (when insecure?
-        {:effect :diagnose
+        {:fx/type :fx/diagnose
          :reason :keystore-passphrase-file-insecure-perms
          :path (.getAbsolutePath f)}))
     (catch UnsupportedOperationException _ nil)
@@ -289,7 +289,7 @@
       (let [f (io/file eff-pw-file)]
         (if-not (.exists f)
           {:passphrase nil
-           :diagnostics [{:effect :diagnose
+           :diagnostics [{:fx/type :fx/diagnose
                           :reason :keystore-passphrase-file-not-found
                           :path (.getAbsolutePath f)}]}
           (let [perm-diag (check-passphrase-file-perms f)
@@ -409,7 +409,7 @@
            {:ok? false
             :error :keystore-unlock-failed
             :diagnostics (conj (vec diagnostics)
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :reason :keystore-unlock-failed
                                 :detail (:error opened)})}
            (let [seed (:seed-bytes opened)
@@ -433,7 +433,7 @@
                {:ok? false
                 :error :keystore-unlock-failed
                 :diagnostics (conj (vec diagnostics)
-                                   {:effect :diagnose
+                                   {:fx/type :fx/diagnose
                                     :reason :keystore-unlock-failed
                                     :detail (:error mldsa-res)})}
 
@@ -441,7 +441,7 @@
                {:ok? false
                 :error :keystore-unlock-failed
                 :diagnostics (conj (vec diagnostics)
-                                   {:effect :diagnose
+                                   {:fx/type :fx/diagnose
                                     :reason :keystore-unlock-failed
                                     :detail (:error kem-res)})}
 
@@ -483,7 +483,7 @@
            {:ok? false
             :error :keystore-unlock-failed
             :diagnostics (conj (vec diagnostics)
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :reason :keystore-migration-verify-failed
                                 :detail (:error verify-open)})}
            (let [provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
@@ -494,7 +494,7 @@
                      :keystore-security-tier :encrypted-keystore-0600
                      :raw-pubkey-hex (kp/public-key provider)
                      :diagnostics (conj (vec diagnostics)
-                                        {:effect :diagnose
+                                        {:fx/type :fx/diagnose
                                          :reason :keystore-migrated-to-encrypted
                                          :path (.getAbsolutePath enc-file)})}))))
 

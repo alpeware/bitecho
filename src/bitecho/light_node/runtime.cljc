@@ -704,17 +704,17 @@
             cur-phase (get-in rt [:conn :phase])]
         (cond
           (< ev-gen cur-gen)
-          (let [diag {:effect :diagnose :reason :stale-runtime-generation
+          (let [diag {:fx/type :fx/diagnose :reason :stale-runtime-generation
                       :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
             [(update-in rt [:diagnostics :ignored-stale] inc0) [diag]])
 
           (> ev-gen cur-gen)
-          (let [diag {:effect :diagnose :reason :unexpected-runtime-generation
+          (let [diag {:fx/type :fx/diagnose :reason :unexpected-runtime-generation
                       :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
             [rt [diag]])
 
           (not= :connecting cur-phase)
-          (let [diag {:effect :diagnose :reason :unexpected-runtime-phase
+          (let [diag {:fx/type :fx/diagnose :reason :unexpected-runtime-phase
                       :event-type :conn-open :phase cur-phase :generation cur-gen}]
             [(update-in rt [:diagnostics :unexpected-runtime-phase] inc0) [diag]])
 
@@ -725,11 +725,11 @@
       (let [ev-gen (long (or (:generation event) 0))
             reason (or (:reason event) :closed)]
         (if (< ev-gen cur-gen)
-          (let [diag {:effect :diagnose :reason :stale-runtime-generation
+          (let [diag {:fx/type :fx/diagnose :reason :stale-runtime-generation
                       :event-type :conn-close :event-gen ev-gen :current-gen cur-gen :close-reason reason}]
             [(update-in rt [:diagnostics :ignored-stale] inc0) [diag]])
           (if (> ev-gen cur-gen)
-            (let [diag {:effect :diagnose :reason :unexpected-runtime-generation
+            (let [diag {:fx/type :fx/diagnose :reason :unexpected-runtime-generation
                         :event-type :conn-close :event-gen ev-gen :current-gen cur-gen :close-reason reason}]
               [rt [diag]])
             [(-> rt
@@ -741,7 +741,7 @@
       (let [req-id (str (:req-id event))
             op (:op event)]
         (if (contains? (get-in rt [:rpc :pending]) req-id)
-          (let [diag {:effect :diagnose :reason :rpc-duplicate-register
+          (let [diag {:fx/type :fx/diagnose :reason :rpc-duplicate-register
                       :req-id req-id :op op}]
             [(update-in rt [:diagnostics :rpc-duplicate-register] inc0) [diag]])
           [(assoc-in rt [:rpc :pending req-id] {:op op :registered? true}) []]))
@@ -749,12 +749,12 @@
       (:rpc-complete :rpc-timeout)
       (let [req-id (str (:req-id event))]
         (if-not (contains? (get-in rt [:rpc :pending]) req-id)
-          (let [diag {:effect :diagnose :reason :rpc-unknown-or-settled
+          (let [diag {:fx/type :fx/diagnose :reason :rpc-unknown-or-settled
                       :event-type etype :req-id req-id}]
             [(update-in rt [:diagnostics :rpc-unknown-or-settled] inc0) [diag]])
           [(update-in rt [:rpc :pending] dissoc req-id)
            (if (= etype :rpc-timeout)
-             [{:effect :diagnose :reason :rpc-timeout :req-id req-id}]
+             [{:fx/type :fx/diagnose :reason :rpc-timeout :req-id req-id}]
              [])]))
 
       :p2p-peer-put
@@ -795,7 +795,7 @@
          [{:effect :shutdown-cleanup :generation cur-gen}]])
 
       ;; Unrecognized event -> counted :diagnose (Rule 5)
-      [rt [{:effect :diagnose :reason :unknown-runtime-event :event-type etype}]])))
+      [rt [{:fx/type :fx/diagnose :reason :unknown-runtime-event :event-type etype}]])))
 
 (defn runtime-atom-summary
   "Pure projection of the single-root runtime state for status/diagnostics reporting."
@@ -906,7 +906,7 @@
                        (let [st' (swap! state-atom update-in [:diagnostics diag-k] inc0)]
                          (on-done {:state st'
                                    :response (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
-                                   :effects [(merge {:effect :diagnose :type :diagnose :reason diag-k} extra-diag)]
+                                   :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason diag-k} extra-diag)]
                                    :net-envelopes []
                                    :stdout-events []})))]
     (if-not (:ok? parsed)

@@ -336,7 +336,7 @@
                                                                    :generation stale-gen})]
                                            [st-s (and (= (:phase st2) (:phase st-s))
                                                       (= (:generation st2) (:generation st-s))
-                                                      (some #(= :diagnose (:effect %)) effs-s))])
+                                                      (some #(= :fx/diagnose (:fx/type %)) effs-s))])
                                          [st2 true])
                       ;; Optional transient 503 retry + timer fire on chunk 0
                       [st2c retry-ok?] (if inject-retry?

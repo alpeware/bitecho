@@ -93,7 +93,7 @@
         (is (false? (:ok? res)))
         (is (= :invalid-tracker-snapshot (:error res)))
         (is (= 1 (count (:diagnostics res))))
-        (is (= :diagnose (:effect (first (:diagnostics res)))))))))
+        (is (= :fx/diagnose (:fx/type (first (:diagnostics res)))))))))
 
 (deftest tracker-app-csp-validator-negative-cases-test
   (testing "validate-tracker-app-csp rejects missing CSP, external CDNs, inline script, eval/innerHTML, wildcard postMessage, and keystore access"
@@ -110,7 +110,7 @@
                :wildcard-postmessage-origin
                :missing-bridge-auth-or-edn-bounds}
              (set (:violations res))))
-      (is (every? #(= :diagnose (:effect %)) (:diagnostics res))))))
+      (is (every? #(= :fx/diagnose (:fx/type %)) (:diagnostics res))))))
 
 #?(:clj
    (deftest live-web-app-tracker-bundle-security-and-csp-test
@@ -235,7 +235,7 @@
       (let [bad (td/compute-soak-and-roll-summary {:schema "bad"} {:now-ms base-now-ms})]
         (is (false? (:ok? bad)))
         (is (= :invalid-tracker-snapshot (:error bad)))
-        (is (= :diagnose (:effect (first (:diagnostics bad)))))))))
+        (is (= :fx/diagnose (:fx/type (first (:diagnostics bad)))))))))
 
 (deftest prop-soak-safe-filter-invariants-test
   (testing "FEAT-TRACKER-SOAK-SAFE-FILTER: conservation, transitive dependency propagation, title non-false-positive, and fail-closed mode validation"
@@ -354,7 +354,7 @@
       (is (= :soak-safe (get-in cls ["CYCLE-2" :soak-status])))
       (is (false? (:ok? bad-mode)))
       (is (= :invalid-soak-filter-mode (:error bad-mode)))
-      (is (= :diagnose (:effect (first (:diagnostics bad-mode))))))))
+      (is (= :fx/diagnose (:fx/type (first (:diagnostics bad-mode))))))))
 
 (deftest prop-past-soak-disposition-and-iso-deadline-test
   (testing "FEAT-TRACKER-PAST-SOAK-DISPOSITION: ISO UTC deadline parsing and fail-closed active vs awaiting-disposition split"

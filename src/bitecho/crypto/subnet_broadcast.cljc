@@ -155,7 +155,7 @@
   ([err detail]
    {:ok? false
     :error err
-    :diagnose (merge {:effect :diagnose :reason err} detail)}))
+    :diagnose (merge {:fx/type :fx/diagnose :reason err} detail)}))
 
 (defn- prefix-bytes=? [bs prefix-bs]
   (let [pn (fressian/count-bytes prefix-bs)]
@@ -1555,7 +1555,7 @@
       (if-not (map? envelope)
         {:duplicate? false
          :state st
-         :diagnose {:effect :diagnose :reason :malformed-encrypted-broadcast}}
+         :diagnose {:fx/type :fx/diagnose :reason :malformed-encrypted-broadcast}}
         (let [norm-sender (normalize-hex-id (safe-get envelope :sender))
               seq-n (safe-long (safe-get envelope :seq) 0)
               raw-ct (safe-get envelope :ciphertext-hex)
@@ -1572,7 +1572,7 @@
           (if (contains? seen k)
             {:duplicate? true
              :state (update-in st [:diagnostics :broadcast-duplicates-dropped] (fnil inc 0))
-             :diagnose {:effect :diagnose
+             :diagnose {:fx/type :fx/diagnose
                         :reason :broadcast-duplicates-dropped
                         :sender norm-sender
                         :seq seq-n}}
@@ -1591,7 +1591,7 @@
     (catch #?(:clj Exception :cljs :default) _
       {:duplicate? false
        :state dedup-state
-       :diagnose {:effect :diagnose :reason :malformed-encrypted-broadcast}})))
+       :diagnose {:fx/type :fx/diagnose :reason :malformed-encrypted-broadcast}})))
 
 ;; =============================================================================
 ;; 6. Client Keyring Lifecycle, Grace-Epoch Purge & Bounded Fetch Guard (BIP B §5.2/§6.3)
@@ -1681,7 +1681,7 @@
                    :min-key-epoch next-min
                    :purged-count purged-count
                    :effects (when (pos? purged-count)
-                              [{:effect :diagnose
+                              [{:fx/type :fx/diagnose
                                 :reason :keybox-purged-on-revocation
                                 :subnet-id norm-sub
                                 :purged-count purged-count
@@ -2083,7 +2083,7 @@
                    per-exceeded? (>= (count recent) max-per)
                    global-exceeded? (>= (count global-recent) max-global)]
                (if (or per-exceeded? global-exceeded?)
-                 (let [diag {:effect :diagnose
+                 (let [diag {:fx/type :fx/diagnose
                              :reason :keybox-fetch-rate-limited
                              :subnet-id norm-sub
                              :key-epoch ep-k

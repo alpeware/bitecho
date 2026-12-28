@@ -52,13 +52,16 @@
 
 (defn- resolve-handler [handlers raw-eff norm-eff raw-tag unknown-norm? default-h]
   (let [nt (:fx/type norm-eff)
+        diag? (and (= :fx/diagnose nt) (not unknown-norm?))
         h-pair (when-not unknown-norm? (get handlers [nt (:op norm-eff)]))
         h-raw (get handlers raw-tag)
-        h-norm (when-not unknown-norm? (get handlers nt))]
+        h-norm (when-not unknown-norm? (get handlers nt))
+        h-legacy-diag (when diag? (get handlers :diagnose))]
     (cond
       (fn? h-pair) [h-pair norm-eff]
-      (fn? h-raw) [h-raw (if (fx/effect-families raw-tag) norm-eff raw-eff)]
-      (fn? h-norm) [h-norm norm-eff]
+      (fn? h-raw) [h-raw (if (and (fx/effect-families raw-tag) (not= :fx/diagnose raw-tag)) norm-eff raw-eff)]
+      (fn? h-norm) [h-norm (if (= :fx/diagnose nt) raw-eff norm-eff)]
+      (fn? h-legacy-diag) [h-legacy-diag raw-eff]
       (fn? default-h) [default-h raw-eff])))
 
 (defn- emit-diag! [on-diag! diag]
@@ -178,15 +181,17 @@
     (exec-effects!
      effects
      {:close-node #(when (and (:node %) close-node!) (close-node! (:node %)))
+      :fx/diagnose diag!
       :diagnose diag!
       :ignore-stale diag!})))
 
 (defn exec-writer-effects!
-  "Shared snapshot-writer effect runner (`:write-snapshot`, `:prune-snapshots`, `:diagnose`)."
+  "Shared snapshot-writer effect runner (`:write-snapshot`, `:prune-snapshots`, `:fx/diagnose`)."
   [effects {:keys [write-snapshot! prune-snapshots! on-diagnose!]}]
   (exec-effects!
    effects
    (cond-> {}
      (fn? write-snapshot!) (assoc :write-snapshot write-snapshot!)
      (fn? prune-snapshots!) (assoc :prune-snapshots prune-snapshots!)
-     (fn? on-diagnose!) (assoc :diagnose on-diagnose!))))
+     (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose!
+                               :diagnose on-diagnose!))))

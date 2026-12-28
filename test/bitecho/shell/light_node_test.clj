@@ -1064,7 +1064,7 @@
                 ;; Invariant 4 (No Silent Drops)
                             inv4 (if (and (not stale?) (#{:dial-failed :send-failed :persist-failed} evt-type))
                                    (and (= (:dropped new-conn) (inc (:dropped conn 0)))
-                                        (boolean (some (fn [eff] (and (= :diagnose (:effect eff)) (some? (:error eff)))) effects)))
+                                        (boolean (some (fn [eff] (and (= :fx/diagnose (:fx/type eff)) (some? (:error eff)))) effects)))
                                    true)]
 
                         (if (and inv1 inv2 inv3 inv4)
@@ -1520,7 +1520,7 @@
                        (= attempts (:dropped summary1))
                        (= initial-cursor (:validator-cursor conn1))
                        (= initial-cursor (:validator_cursor summary1))
-                       (= attempts (count (filter #(= :diagnose (:effect %)) effects)))
+                       (= attempts (count (filter #(= :fx/diagnose (:fx/type %)) effects)))
            ;; Next: failure event (:on-close or :send-failed or :dial-failed)
                        (let [[conn2 _eff2] (light-shell/transition-conn conn1 {:type :on-close :generation 1})
                              summary2 (light-shell/conn-diagnostics-summary conn2)]

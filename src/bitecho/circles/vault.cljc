@@ -47,7 +47,7 @@
    {:ok? false
     :error reason
     :state (update-in state [:diagnostics reason] (fnil inc 0))
-    :effects [(merge {:effect :diagnose :reason reason} detail)]}))
+    :effects [(merge {:fx/type :fx/diagnose :reason reason} detail)]}))
 
 (defn treasury-spend-digest-tuple
   "Returns the domain-separated Canonical Fressian tuple for a persistent vault spend (BIP-024 §2.8.2):

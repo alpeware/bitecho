@@ -11,6 +11,7 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.observability.core :as obs]
             [clojure.string :as str]))
 
@@ -142,7 +143,7 @@
         req-gen (long0 generation)]
     (if (< req-gen cur-gen)
       [(update-in defense-state [:diagnostics :stale-defense-policy-ignored] inc0)
-       [{:effect :diagnose
+       [{:fx/type :fx/diagnose
          :type :diagnose
          :reason :stale-defense-policy-ignored
          :generation req-gen
@@ -296,12 +297,12 @@
              (assoc-in [:sources bucket-key] entry)
              (inc-ctr :source-table-evicted)
              (bump-defense-diag :defense-source-table-evicted))
-         {:effect :diagnose :type :diagnose :reason :defense-source-table-evicted :max-tracked-sources max-src}
+         {:fx/type :fx/diagnose :type :diagnose :reason :defense-source-table-evicted :max-tracked-sources max-src}
          true]
         [(-> defense-state
              (inc-ctr :dropped)
              (bump-defense-diag full-reason))
-         {:effect :diagnose :type :diagnose :reason full-reason :max-tracked-sources max-src}
+         {:fx/type :fx/diagnose :type :diagnose :reason full-reason :max-tracked-sources max-src}
          false]))))
 
 (defn- put-source-fail-closed-fresh
@@ -444,7 +445,7 @@
                         (inc-ctr :banned)
                         (bump-defense-diag :defense-ban-enforced))
                 [st2 obs-eff] (maybe-emit-obs-effect st1 now-ms policy source-hash :ban decision route)
-                diag {:effect :diagnose
+                diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :defense-ban-enforced
                       :traffic-class effective-class
@@ -530,7 +531,7 @@
                                     (maybe-emit-obs-effect st1 now-ms policy source-hash action decision route)
                                     [st1 nil])
                     probe-diag (when auth-probe-admitted?
-                                 {:effect :diagnose
+                                 {:fx/type :fx/diagnose
                                   :type :diagnose
                                   :reason :dtls-auth-probe-admitted
                                   :traffic-class effective-class
@@ -538,7 +539,7 @@
                                   :dtls-unauth-strikes cur-dtls-strikes
                                   :abuse-strikes new-abuse-strikes})
                     diag (when (not= action :allow)
-                           {:effect :diagnose
+                           {:fx/type :fx/diagnose
                             :type :diagnose
                             :reason (keyword (str "defense-" (name action)))
                             :traffic-class effective-class
@@ -583,7 +584,7 @@
                            :global-relay-bytes-in-window bytes-so-far)
                     (inc-ctr :relay-pressure-shed)
                     (update-in [:diagnostics :relay-pressure-shed] inc0))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :relay-pressure-shed
                   :traffic-class effective-class
@@ -625,7 +626,7 @@
                                                 :route eff-route
                                                 :now-ms now})
             forced-act (if (= :allow (:action dec1)) :drop (:action dec1))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :oversize-frame
                   :traffic-class effective-class
@@ -705,7 +706,7 @@
                                     :action (if (= :allow (:action dec-pk)) :drop (:action dec-pk))
                                     :violation structural-violation
                                     :reason structural-violation)
-                       (conj acc-effs {:effect :diagnose
+                       (conj acc-effs {:fx/type :fx/diagnose
                                        :type :diagnose
                                        :reason structural-violation
                                        :traffic-class effective-class})]
@@ -900,7 +901,7 @@
                         (inc-ctr :banned)
                         (bump-defense-diag :defense-ban-enforced))
                 [st2 obs-eff] (maybe-emit-obs-effect st1 now policy sh :ban decision eff-route)
-                diag {:effect :diagnose
+                diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :dtls-ingress-connect-rejected
                       :action :ban
@@ -961,7 +962,7 @@
                                     (maybe-emit-obs-effect st1 now policy sh action decision eff-route)
                                     [st1 nil])
                     rej-diag (when (not= action :allow)
-                               {:effect :diagnose
+                               {:fx/type :fx/diagnose
                                 :type :diagnose
                                 :reason :dtls-ingress-connect-rejected
                                 :action action
@@ -1045,7 +1046,7 @@
                 [st2 obs-eff] (if (not= action :allow)
                                 (maybe-emit-obs-effect st1 now policy sh action decision eff-route)
                                 [st1 nil])
-                strike-diag {:effect :diagnose
+                strike-diag {:fx/type :fx/diagnose
                              :type :diagnose
                              :reason (if (= action :ban) :dtls-unauth-idle-reap-banned :dtls-unauth-idle-reap-strike)
                              :action action
@@ -1085,7 +1086,7 @@
           (let [st' (-> defense-state
                         (inc-ctr :dtls-auth-credit-capped)
                         (bump-defense-diag :dtls-auth-credit-capped))
-                diag {:effect :diagnose
+                diag {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :dtls-auth-credit-capped
                       :source-hash sh
@@ -1161,7 +1162,7 @@
                                                 :route eff-route
                                                 :now-ms now})
             forced-act (if (= :ban (:action dec1)) :ban :drop)
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :dtls-oversize-frame
                   :traffic-class effective-class
@@ -1181,9 +1182,9 @@
                                                 :route eff-route
                                                 :now-ms now})
             effs' (if (and (not= :allow (:action dec1))
-                           (not (some #(= :diagnose (:effect %)) effs1)))
+                           (not (some fx/diagnose? effs1)))
                     (conj (vec effs1)
-                          {:effect :diagnose
+                          {:fx/type :fx/diagnose
                            :type :diagnose
                            :reason :dtls-ingress-frame-rejected
                            :action (:action dec1)
@@ -1212,7 +1213,7 @@
 
       (and (= act :drop) (not auth?))
       {:close? true
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :type :diagnose
                   :reason (if invalid-frame?
                             :dtls-unauth-invalid-drop-closed
@@ -1240,7 +1241,7 @@
                                             :route eff-route
                                             :now-ms now})
         forced-act (if (= :ban (:action dec1)) :ban :drop)
-        diag {:effect :diagnose
+        diag {:fx/type :fx/diagnose
               :type :diagnose
               :reason :dtls-malformed-frame
               :action forced-act
@@ -1555,7 +1556,7 @@
               (-> (inc-ctr :pressure-transitions)
                   (update-in [:diagnostics :defense-pressure-transition] inc0)))
         effects (if changed?
-                  [{:effect :diagnose
+                  [{:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :defense-pressure-transition
                     :from prev-tier
@@ -1599,7 +1600,7 @@
                       :enforced? enforce?
                       :reason :missing-cookie-secret}
                (not enforce?) (assoc :shadow-challenge? true))
-             [{:effect :diagnose :type :diagnose :reason :missing-cookie-secret :pressure-state tier}]])
+             [{:fx/type :fx/diagnose :type :diagnose :reason :missing-cookie-secret :pressure-state tier}]])
           (if (verify-pre-auth-cookie secret ip cookie now win ch1-hash-hex)
             [(inc-ctr defense-state :pre-auth-verified)
              {:action :allow :cookie-required? true :enforced? enforce? :cookie-verified? true}
@@ -1622,7 +1623,7 @@
                         :reason reason
                         :backoff-ms (long (or (:pressure-backoff-ms defense-state) 250))}
                  (not enforce?) (assoc :shadow-challenge? true))
-               [{:effect :diagnose
+               [{:fx/type :fx/diagnose
                  :type :diagnose
                  :reason reason
                  :source-hash (resolve-dtls-source-hash policy {:transport-ip ip})

@@ -320,10 +320,10 @@
                        priv-bytes "bitecho.org/dev")]
         (is (false? (get-in r-bad-sub [:response "ok"])))
         (is (= "vcs-unknown-subcommand" (get-in r-bad-sub [:response "error"])))
-        (is (some #(= :diagnose (:effect %)) (:effects r-bad-sub)))
+        (is (some #(= :fx/diagnose (:fx/type %)) (:effects r-bad-sub)))
         (is (false? (get-in r-missing [:response "ok"])))
         (is (= "vcs-missing-tree-blob" (get-in r-missing [:response "error"])))
-        (is (some #(= :diagnose (:effect %)) (:effects r-missing)))))
+        (is (some #(= :fx/diagnose (:fx/type %)) (:effects r-missing)))))
 
     (testing "Shared shell bridge writes export-git stream and materializes checkout via injected IO"
       (let [written (atom {})

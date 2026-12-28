@@ -113,7 +113,7 @@
                                        (and (false? (:allowed? r))
                                             (= 410 (:status r))
                                             (= :legacy-http-sunset (:error r))
-                                            (= :diagnose (get-in r [:diagnose :effect]))))))
+                                            (= :fx/diagnose (get-in r [:diagnose :fx/type]))))))
           exempt-prop (tc/quick-check
                        40
                        (prop/for-all [p (gen/elements tier1-exempt)]

@@ -227,7 +227,7 @@
                            (and (= new-gen cur-gen)
                                 (= (:phase st') (:phase st))
                                 (pos? (long (:ignored-stale st' 0)))
-                                (some #(= :diagnose (:effect %)) effs))
+                                (some #(= :fx/diagnose (:fx/type %)) effs))
                            true))}))
           {:st init-st :ok? true}
           events)]
@@ -697,7 +697,7 @@
           recv-global-kp (crypto/generate-keypair "s-d31-5-recv-global")
           recv-devnet-kp (crypto/generate-keypair "s-d31-5-recv-devnet")
           sender-st (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex sender-kp)}
-                                                 {:subnet-id "chat/private-room"})
+                                               {:subnet-id "chat/private-room"})
           bcast-res (hub-dispatch/handle-command
                      sender-st
                      {"cmd" "broadcast" "subnet_id" "chat/private-room" "text" "unsubscribed broadcast"}
@@ -705,11 +705,11 @@
           bcast-env (first (:net-envelopes bcast-res))
           ;; Node 1: default :subnet-id "global" with empty :subscribed-subnets
           st-global (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex recv-global-kp)}
-                                                 {:subnet-id "global"})
+                                               {:subnet-id "global"})
           res-global (hub-dispatch/handle-wire-payload st-global bcast-env (kp->sk recv-global-kp))
           ;; Node 2: default :subnet-id "devnet.bitecho.org" with empty :subscribed-subnets
           st-devnet (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex recv-devnet-kp)}
-                                                 {:subnet-id "devnet.bitecho.org"})
+                                               {:subnet-id "devnet.bitecho.org"})
           res-devnet (hub-dispatch/handle-wire-payload st-devnet bcast-env (kp->sk recv-devnet-kp))]
       (is (empty? (get-in res-global [:state :broadcast-inbox]))
           "F-D31-BUG-2: Unconfigured 'global' node must drop unsubscribed :p2p-broadcast")

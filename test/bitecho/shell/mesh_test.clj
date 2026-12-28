@@ -1130,7 +1130,7 @@
                 ;; Invariant 4 (No Silent Failures)
                             inv4 (if (and (not stale?) (#{:dial-failed :send-failed :invalid-frame} evt-type))
                                    (and (= (:dropped new-conn) (inc (:dropped conn 0)))
-                                        (boolean (some (fn [eff] (and (= :diagnose (:effect eff)) (some? (:error eff)))) effects)))
+                                        (boolean (some (fn [eff] (and (= :fx/diagnose (:fx/type eff)) (some? (:error eff)))) effects)))
                                    true)]
                         (if (and inv1 inv2 inv3 inv4)
                           (recur (inc idx) new-conn new-installed new-closed)

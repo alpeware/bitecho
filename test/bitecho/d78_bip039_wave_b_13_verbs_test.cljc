@@ -58,7 +58,7 @@
                                     (true? (:deprecated? parsed))
                                     (contains? cli/canonical-cli-verbs-set (:canonical entry))
                                     (= (:canonical entry) (get-in parsed [:cmd-map "canonical_cmd"]))
-                                    (some #(and (= :diagnose (:effect %))
+                                    (some #(and (= :fx/diagnose (:fx/type %))
                                                 (= :legacy-verb-used (:reason %))
                                                 (= lv (:legacy-verb %))
                                                 (= (:canonical entry) (:canonical-verb %)))

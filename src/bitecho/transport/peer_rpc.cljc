@@ -111,8 +111,8 @@
      (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch)))))
 
 (defn- diag-fx
-  ([reason] {:effect :diagnose :type :diagnose :reason reason})
-  ([reason extra] (merge {:effect :diagnose :type :diagnose :reason reason} extra)))
+  ([reason] {:fx/type :fx/diagnose :type :diagnose :reason reason})
+  ([reason extra] (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} extra)))
 
 (defn validate-peer-rpc-req
   "Validates a `:peer-rpc-req` frame (op-extensible keyword op, non-blank req-id, map payload,

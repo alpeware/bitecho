@@ -223,7 +223,7 @@
                        ;; Rule 5 counted :diagnose effect + status diagnostics surfacing
                        (= 1 (count (:effects res)))
                        (= :diagnose (:type diag))
-                       (= :diagnose (:effect diag))
+                       (= :fx/diagnose (:fx/type diag))
                        (= :genesis-cid-cache-cleared (:reason diag))
                        (= old-cid (:prev-genesis-cid diag))
                        (= new-cid (:new-genesis-cid diag))
@@ -897,7 +897,7 @@
             sd-diag (first (filter #(= :spend-dacs-cleared-on-generation-reset (:reason %)) (:effects res)))]
         (is (= 2 (get-in res [:state :diagnostics :spend-dacs-cleared-on-generation-reset])))
         (is (some? sd-diag))
-        (is (= :diagnose (:effect sd-diag)))
+        (is (= :fx/diagnose (:fx/type sd-diag)))
         (is (= 2 (:cleared-count sd-diag)))))
     (testing "No stale Spend-DACs evicted -> counter is not bumped and no extra diagnose emitted"
       (let [clean-st (assoc base-st :spend-dacs {"sdac-fresh" {:dac-id "sdac-fresh" :issued-epoch 5}}

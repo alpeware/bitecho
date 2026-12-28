@@ -62,15 +62,15 @@
   [input default-subnet]
   (let [def-sub (if (valid-subnet-id? default-subnet) (str/trim default-subnet) "bitecho.org/dev")]
     (if (or (not (string? input)) (str/blank? input) (re-find #"[\u0000-\u001f\\]" input))
-      {:ok? false :error :invalid-browser-target :diagnostics [{:effect :diagnose :reason :invalid-browser-target}]}
+      {:ok? false :error :invalid-browser-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-browser-target}]}
       (let [trimmed (-> input str/trim (str/replace #"^#+" "") str/trim)
             lc (str/lower-case trimmed)]
         (cond
           (str/blank? trimmed)
-          {:ok? false :error :invalid-browser-target :diagnostics [{:effect :diagnose :reason :invalid-browser-target}]}
+          {:ok? false :error :invalid-browser-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-browser-target}]}
 
           (some #(str/starts-with? lc %) forbidden-url-prefixes)
-          {:ok? false :error :external-url-rejected :diagnostics [{:effect :diagnose :reason :external-url-rejected}]}
+          {:ok? false :error :external-url-rejected :diagnostics [{:fx/type :fx/diagnose :reason :external-url-rejected}]}
 
           (re-matches cid64-pattern trimmed)
           {:ok? true :kind :cid :cid (str/lower-case trimmed) :subnet def-sub}
@@ -79,20 +79,20 @@
           (let [c (str/trim (subs trimmed 4))]
             (if (re-matches cid64-pattern c)
               {:ok? true :kind :cid :cid (str/lower-case c) :subnet def-sub}
-              {:ok? false :error :invalid-cid-target :diagnostics [{:effect :diagnose :reason :invalid-cid-target}]}))
+              {:ok? false :error :invalid-cid-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-cid-target}]}))
 
           (str/includes? trimmed "@")
           (let [[raw-sub raw-path] (map str/trim (str/split trimmed #"@" 2))
                 clean-path (str/replace (or raw-path "") #"^/+" "")]
             (if (and (valid-subnet-id? raw-sub) (valid-relative-path? clean-path))
               {:ok? true :kind :pointer :subnet raw-sub :path clean-path}
-              {:ok? false :error :invalid-pointer-target :diagnostics [{:effect :diagnose :reason :invalid-pointer-target}]}))
+              {:ok? false :error :invalid-pointer-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-pointer-target}]}))
 
           (str/starts-with? trimmed (str def-sub "/"))
           (let [clean-path (subs trimmed (inc (count def-sub)))]
             (if (valid-relative-path? clean-path)
               {:ok? true :kind :pointer :subnet def-sub :path clean-path}
-              {:ok? false :error :invalid-pointer-target :diagnostics [{:effect :diagnose :reason :invalid-pointer-target}]}))
+              {:ok? false :error :invalid-pointer-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-pointer-target}]}))
 
           :else
           (let [segs (str/split trimmed #"/")]
@@ -103,11 +103,11 @@
                     p (str/join "/" (drop 2 segs))]
                 (if (valid-relative-path? p)
                   {:ok? true :kind :pointer :subnet sub :path p}
-                  {:ok? false :error :invalid-pointer-target :diagnostics [{:effect :diagnose :reason :invalid-pointer-target}]}))
+                  {:ok? false :error :invalid-pointer-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-pointer-target}]}))
               (let [clean-path (str/replace trimmed #"^/+" "")]
                 (if (valid-relative-path? clean-path)
                   {:ok? true :kind :pointer :subnet def-sub :path clean-path}
-                  {:ok? false :error :invalid-pointer-target :diagnostics [{:effect :diagnose :reason :invalid-pointer-target}]})))))))))
+                  {:ok? false :error :invalid-pointer-target :diagnostics [{:fx/type :fx/diagnose :reason :invalid-pointer-target}]})))))))))
 
 (defn resolve-media-renderer
   "Extensible pure media-type renderer dispatch table (BIP-055 §3.1).
@@ -170,14 +170,14 @@
         sz (when size-valid? (long size-bytes))]
     (cond
       (or (nil? c1) (not (re-matches cid64-pattern c1)) (not= c1 c2))
-      {:ok? false :error :artifact-cid-mismatch :diagnostics [{:effect :diagnose :reason :artifact-cid-mismatch}]}
+      {:ok? false :error :artifact-cid-mismatch :diagnostics [{:fx/type :fx/diagnose :reason :artifact-cid-mismatch}]}
 
       (or (not size-valid?) (neg? sz))
-      {:ok? false :error :invalid-artifact-size :diagnostics [{:effect :diagnose :reason :invalid-artifact-size}]}
+      {:ok? false :error :invalid-artifact-size :diagnostics [{:fx/type :fx/diagnose :reason :invalid-artifact-size}]}
 
       (> sz (:max-bytes rend))
       {:ok? false :error :artifact-too-large :max-bytes (:max-bytes rend)
-       :diagnostics [{:effect :diagnose :reason :artifact-too-large :size-bytes sz}]}
+       :diagnostics [{:fx/type :fx/diagnose :reason :artifact-too-large :size-bytes sz}]}
 
       (= kind :cid)
       {:ok? true
@@ -771,7 +771,7 @@
       (if (= :paid-mutation scope)
         ;; BIP-057 Phase 2: one-shot paid confirmation is NEVER cached in :grants!
         [(update-in state [:counters :approved] (fnil inc 0))
-         [{:effect :diagnose :reason :paid-mutation-one-shot-approved :app-origin app-origin :cid norm-cid :scope :paid-mutation}]]
+         [{:fx/type :fx/diagnose :reason :paid-mutation-one-shot-approved :app-origin app-origin :cid norm-cid :scope :paid-mutation}]]
         (let [k [app-origin norm-cid scope]
               ttl (:ttl-ms state default-app-grant-ttl-ms)
               max-g (:max-grants state default-max-app-grants)
@@ -790,11 +790,11 @@
           [(-> state
                (assoc :grants grants' :order order2)
                (update-in [:counters :approved] (fnil inc 0)))
-           [{:effect :diagnose :reason :app-grant-approved :app-origin app-origin :cid norm-cid :scope scope}]]))
+           [{:fx/type :fx/diagnose :reason :app-grant-approved :app-origin app-origin :cid norm-cid :scope scope}]]))
 
       :deny
       [(update-in state [:counters :denied] (fnil inc 0))
-       [{:effect :diagnose :reason :app-grant-denied :app-origin app-origin :cid norm-cid :scope scope}]]
+       [{:fx/type :fx/diagnose :reason :app-grant-denied :app-origin app-origin :cid norm-cid :scope scope}]]
 
       :revoke
       (let [matching (set (filter (fn [[o c _]] (and (= o app-origin) (or (nil? norm-cid) (= c norm-cid))))
@@ -804,13 +804,13 @@
         [(-> state
              (assoc :grants grants' :order order')
              (update-in [:counters :revoked] (fnil + 0) (count matching)))
-         [{:effect :diagnose :reason :app-grant-revoked :app-origin app-origin :cid norm-cid :count (count matching)}]])
+         [{:fx/type :fx/diagnose :reason :app-grant-revoked :app-origin app-origin :cid norm-cid :count (count matching)}]])
 
       :revoke-all
       (let [cnt (count (:grants state {}))]
         [(-> state
              (assoc :grants {} :order [])
              (update-in [:counters :revoked] (fnil + 0) cnt))
-         [{:effect :diagnose :reason :app-grant-revoked-all :count cnt}]])
+         [{:fx/type :fx/diagnose :reason :app-grant-revoked-all :count cnt}]])
 
-      [state [{:effect :diagnose :reason :unknown-app-grant-event :type type}]])))
+      [state [{:fx/type :fx/diagnose :reason :unknown-app-grant-event :type type}]])))

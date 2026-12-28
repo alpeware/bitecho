@@ -776,7 +776,7 @@
                    (subvec v (- (count v) cap))
                    v)
          effs (if (and (number? warn-ms) (> val-ms (long warn-ms)) (some? diag-reason))
-                [{:effect :diagnose
+                [{:fx/type :fx/diagnose
                   :reason diag-reason
                   :value-ms val-ms
                   :threshold-ms (long warn-ms)}]
@@ -1117,17 +1117,17 @@
          disk-fire? (and (number? disk-free) (< (long disk-free) (long (:disk-free-low-bytes cfg))))
          swap-fire? (and (number? swap-used) (> (long swap-used) (long (:swap-used-high-bytes cfg))))
          effs (cond-> []
-                cw-fire? (conj {:effect :diagnose :reason :close_wait_high :value cw :threshold (:close-wait-high cfg)})
-                fds-fire? (conj {:effect :diagnose :reason :open_fds_high :value (long fds) :threshold (:open-fds-high cfg)})
-                fd-pressure-fire? (conj {:effect :diagnose
+                cw-fire? (conj {:fx/type :fx/diagnose :reason :close_wait_high :value cw :threshold (:close-wait-high cfg)})
+                fds-fire? (conj {:fx/type :fx/diagnose :reason :open_fds_high :value (long fds) :threshold (:open-fds-high cfg)})
+                fd-pressure-fire? (conj {:fx/type :fx/diagnose
                                          :reason :fd-pressure-high
                                          :value (double fd-util)
                                          :open-fds (when (number? fds) (long fds))
                                          :fd-limit-soft (when (number? fd-limit) (long fd-limit))
                                          :threshold fd-pressure-thresh})
-                disk-fire? (conj {:effect :diagnose :reason :disk_free_low :value (long disk-free) :threshold (:disk-free-low-bytes cfg)})
-                steal-fire? (conj {:effect :diagnose :reason :cpu_steal_high :value steal :threshold (:cpu-steal-high-pct cfg)})
-                swap-fire? (conj {:effect :diagnose :reason :swap_used_high :value (long swap-used) :threshold (:swap-used-high-bytes cfg)}))
+                disk-fire? (conj {:fx/type :fx/diagnose :reason :disk_free_low :value (long disk-free) :threshold (:disk-free-low-bytes cfg)})
+                steal-fire? (conj {:fx/type :fx/diagnose :reason :cpu_steal_high :value steal :threshold (:cpu-steal-high-pct cfg)})
+                swap-fire? (conj {:fx/type :fx/diagnose :reason :swap_used_high :value (long swap-used) :threshold (:swap-used-high-bytes cfg)}))
          st' (-> st
                  (assoc-in [:streaks :close_wait_high] cw-streak)
                  (assoc-in [:streaks :cpu_steal_high] steal-streak)
@@ -1450,7 +1450,7 @@
          {:ratio ratio
           :cpu-throttle-suspected? suspected?
           :effects (if suspected?
-                     [{:effect :diagnose
+                     [{:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :host-cpu-throttle-detected
                        :cpu-ms (long c)

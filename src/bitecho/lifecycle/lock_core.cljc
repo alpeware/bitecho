@@ -56,7 +56,7 @@
                        :lock-file (:lock-id lock-state)}
                       detail-extra)
         err (errors/canonical-error :duplicate-instance detail)
-        diag (merge {:effect :diagnose
+        diag (merge {:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :duplicate-serve-instance-rejected
                      :locked-pid existing-pid
@@ -84,7 +84,7 @@
       (let [st' (-> st
                     (update-in [:diagnostics :stale-lock-callback] (fnil inc 0))
                     (update-in [:diagnostics :ignored-stale] (fnil inc 0)))
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :stale-lock-callback
                   :event-type ev-type
@@ -142,7 +142,7 @@
                              :last-error nil
                              :reclaim-retries 0)
                       (update-in [:diagnostics :stale-serve-lock-reclaimed] (fnil inc 0)))
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :stale-serve-lock-reclaimed
                     :stale-pid stale-pid
@@ -156,7 +156,7 @@
           (if (< retries max-r)
             (let [next-retry (inc retries)
                   st' (assoc st-counted :reclaim-retries next-retry)
-                  diag {:effect :diagnose
+                  diag {:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :stale-serve-lock-race
                         :retry next-retry
@@ -199,7 +199,7 @@
                                  :last-error nil)
                     handoff? (update-in [:diagnostics :browser-tab-leader-handoff] (fnil inc 0)))
               effs (cond-> []
-                     handoff? (conj {:effect :diagnose
+                     handoff? (conj {:fx/type :fx/diagnose
                                      :type :diagnose
                                      :reason :browser-tab-leader-handoff
                                      :tab-id (:self-id st')
@@ -218,7 +218,7 @@
                              :leader-tab-id (:self-id st)
                              :last-error nil)
                       (update-in [:diagnostics :web-locks-unavailable] (fnil inc 0)))
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :web-locks-unavailable
                     :lock-id (:lock-id st')}]
@@ -252,7 +252,7 @@
 
         ;; Unknown event -> zero silent failures (Rule 5)
         (let [st' (update-in st [:diagnostics :ignored-stale] (fnil inc 0))
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :unknown-lock-event
                     :event-type ev-type

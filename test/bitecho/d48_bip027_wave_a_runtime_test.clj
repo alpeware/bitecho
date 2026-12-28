@@ -124,7 +124,7 @@
                   (and (= expected-skip? (:skip? res))
                        (if expected-skip?
                          (and (= 1 (count (:effects res)))
-                              (= :diagnose (:effect (first (:effects res))))
+                              (= :fx/diagnose (:fx/type (first (:effects res))))
                               (= :snapshot-shutdown-flush-skipped-fresh (:reason (first (:effects res)))))
                          (empty? (:effects res)))))))
 

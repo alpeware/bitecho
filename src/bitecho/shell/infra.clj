@@ -1521,7 +1521,7 @@
                                                        (.send sock (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) peer-port)))
                                      :on-rate-limited! (fn [sk]
                                                          (when diagnose-fn
-                                                           (try (diagnose-fn {:effect :diagnose :reason :stun-rate-limited :detail sk})
+                                                           (try (diagnose-fn {:fx/type :fx/diagnose :reason :stun-rate-limited :detail sk})
                                                                 (catch Exception _ nil))))
                                      :on-invalid! (fn [res]
                                                     (when diagnose-fn
@@ -1529,14 +1529,14 @@
                                                         (try (diagnose-fn eff) (catch Exception _ nil)))))
                                      :on-send-error! (fn [e]
                                                        (when (and (.get running?) diagnose-fn)
-                                                         (try (diagnose-fn {:effect :diagnose :reason :stun-server-io-error :message (.getMessage e)})
+                                                         (try (diagnose-fn {:fx/type :fx/diagnose :reason :stun-server-io-error :message (.getMessage e)})
                                                               (catch Exception _ nil))))})))
                                (catch SocketException _
                                  nil)
                                (catch Exception e
                                  (when (and (.get running?) diagnose-fn)
                                    (try
-                                     (diagnose-fn {:effect :diagnose
+                                     (diagnose-fn {:fx/type :fx/diagnose
                                                    :reason :stun-server-io-error
                                                    :message (.getMessage e)})
                                      (catch Exception _ nil))))))))

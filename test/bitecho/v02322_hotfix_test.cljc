@@ -110,7 +110,7 @@
                          (true? (:blocked? res))
                          (= :legacy-global-subnet-retired (:error res))
                          (pos? (long (get-in st1 [:diagnostics :legacy-global-subnet-rejected] 0)))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :legacy-global-subnet-rejected (:reason %)))
                                (:effects res)))
                     (and (true? (:ok? res))
@@ -124,7 +124,7 @@
                                 (= trimmed (get resp "subnet_id"))
                                 (contains? (:subscribed-subnets st1) trimmed)
                                 (= 1 (get-in st1 [:diagnostics :subnet-id-reconciled]))
-                                (some #(and (= :diagnose (:effect %))
+                                (some #(and (= :fx/diagnose (:fx/type %))
                                             (= :subnet-id-reconciled (:reason %)))
                                       (:effects res)))
                            (and (false? (:reconciled? res))
@@ -214,7 +214,7 @@
                     (and (= :watching (:phase st1))
                          (not (some #(= :fetch-bundle-blob (:effect %)) effs1))
                          (= 1 (get-in st1 [:diagnostics :light-update-non-monotonic-seq]))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :light-update-non-monotonic-seq (:reason %)))
                                effs1))
 
@@ -222,13 +222,13 @@
                     (and (= ptr-seq last-seq) same-cid?)
                     (and (= :watching (:phase st1))
                          (not (some #(= :fetch-bundle-blob (:effect %)) effs1))
-                         (not (some #(= :diagnose (:effect %)) effs1)))
+                         (not (some #(= :fx/diagnose (:fx/type %)) effs1)))
 
         ;; Equal :seq + different CID -> sequence reuse refused
                     (and (= ptr-seq last-seq) (not same-cid?))
                     (and (= :watching (:phase st1))
                          (not (some #(= :fetch-bundle-blob (:effect %)) effs1))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :light-update-non-monotonic-seq (:reason %)))
                                effs1))
 
@@ -238,7 +238,7 @@
                          (= ptr-seq (:last-applied-seq st1))
                          (= ptr-seq (:active-config-seq st1))
                          (not (some #(= :fetch-bundle-blob (:effect %)) effs1))
-                         (not (some #(= :diagnose (:effect %)) effs1)))
+                         (not (some #(= :fx/diagnose (:fx/type %)) effs1)))
 
         ;; Higher :seq + distinct 64-char CID -> triggers update REGARDLESS of semver!
                     :else

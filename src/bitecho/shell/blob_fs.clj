@@ -57,12 +57,12 @@
     (if-not (and (valid-cid? ncid) (fressian/bytes? bs))
       {:ok? false
        :error :malformed-blob
-       :effects [{:effect :diagnose :reason :blob-fs-malformed-write :cid ncid}]}
+       :effects [{:fx/type :fx/diagnose :reason :blob-fs-malformed-write :cid ncid}]}
       (let [actual (data/compute-cid bs)]
         (if (not= ncid actual)
           {:ok? false
            :error :blob-cid-mismatch
-           :effects [{:effect :diagnose :reason :blob-cid-mismatch :expected ncid :actual actual}]}
+           :effects [{:fx/type :fx/diagnose :reason :blob-cid-mismatch :expected ncid :actual actual}]}
           (let [^File dest (blob-file store-dir ncid)
                 ^File mdest (meta-file store-dir ncid)
                 parent (.getParentFile dest)]
@@ -113,14 +113,14 @@
     (if-not (and f (.exists f))
       {:ok? false
        :error :blob-not-found
-       :effects [{:effect :diagnose :reason :blob-fs-miss :cid ncid}]}
+       :effects [{:fx/type :fx/diagnose :reason :blob-fs-miss :cid ncid}]}
       (try
         (let [bs (Files/readAllBytes (.toPath f))
               actual (data/compute-cid bs)]
           (if (not= ncid actual)
             {:ok? false
              :error :blob-cid-mismatch
-             :effects [{:effect :diagnose :reason :blob-fs-corrupt :expected ncid :actual actual}]}
+             :effects [{:fx/type :fx/diagnose :reason :blob-fs-corrupt :expected ncid :actual actual}]}
             (let [m (read-blob-meta store-dir ncid)]
               {:ok? true
                :blob {:blob/cid ncid
@@ -131,7 +131,7 @@
         (catch Exception e
           {:ok? false
            :error :blob-io-error
-           :effects [{:effect :diagnose :reason :blob-fs-io-error :cid ncid :message (.getMessage e)}]})))))
+           :effects [{:fx/type :fx/diagnose :reason :blob-fs-io-error :cid ncid :message (.getMessage e)}]})))))
 
 (defn delete-blob!
   "Deletes `<cid>` and `<cid>.meta.edn` from disk if present."

@@ -52,7 +52,7 @@
                                                      :route "/dtls/agent-connect"
                                                      :now-ms (+ 10000 burst-cap i)})
                                rejected? (contains? #{:drop :ban} (:action dec1))
-                               has-diag? (boolean (some #(= :diagnose (:effect %)) effs1))]
+                               has-diag? (boolean (some #(= :fx/diagnose (:fx/type %)) effs1))]
                            {:st st1
                             :ok? (and ok? rejected? has-diag?)
                             :all-effs (into all-effs effs1)}))
@@ -104,7 +104,7 @@
                        (= :ban (:action (:last-dec after-reaps)))
                        (some #(= :dtls-unauth-idle-reap-banned (:reason %)) (:effs after-reaps))
                        (= :ban (:action dec-during))
-                       (some #(= :diagnose (:effect %)) effs-during)
+                       (some #(= :fx/diagnose (:fx/type %)) effs-during)
                        (= :allow (:action dec-after))
                        (not (str/includes? serialized raw-ip))))))
 

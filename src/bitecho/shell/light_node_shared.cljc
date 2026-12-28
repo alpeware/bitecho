@@ -22,6 +22,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
@@ -2307,7 +2308,7 @@
                                       "error" "export-state-write-failed"
                                       "out" out-path
                                       "message" (str (:error w-res))
-                                      "diagnose" {:effect :diagnose
+                                      "diagnose" {:fx/type :fx/diagnose
                                                   :type :diagnose
                                                   :reason :export-state-write-failed
                                                   :out out-path}}]
@@ -2487,7 +2488,7 @@
                    (do
                      (if (:stale-quorum? r)
                        (record-diag! (:diagnose r))
-                       (record-diag! {:effect :diagnose
+                       (record-diag! {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :chain-state-http-to-wire-fallback
                                       :error (:error r)}))
@@ -2819,7 +2820,7 @@
            (or (not (non-blank-str? pubkey-hex)) (nil? privkey-bytes)))
       {:ok? false
        :error :missing-signing-credentials
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :missing-signing-credentials
                   :op (:op rpc-req)}}
@@ -2835,7 +2836,7 @@
           {:ok? false
            :error (or (kget wrapped :error :reason) :env2-sign-failed)
            :diagnose (or (:diagnose wrapped)
-                         {:effect :diagnose
+                         {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason (or (kget wrapped :error :reason) :env2-sign-failed)
                           :op (:op rpc-req)})})))))
@@ -3142,7 +3143,7 @@
            (fn [cause]
              (on-res {:ok? false
                       :error :storage-rpc-async-sign-failed
-                      :effects [{:effect :diagnose :type :diagnose :reason :storage-rpc-async-sign-failed
+                      :effects [{:fx/type :fx/diagnose :type :diagnose :reason :storage-rpc-async-sign-failed
                                  :stage :pointer-resign :cause cause}]})))))
 
       :else
@@ -3193,7 +3194,7 @@
                                           :blob-res blob-res}
                                          extra-res))))
         fail-diag! (fn [reason diag-extra base-res res-extra]
-                     (let [diag (merge {:effect :diagnose :type :diagnose :reason reason :op :blob-put-chunk} diag-extra)]
+                     (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason reason :op :blob-put-chunk} diag-extra)]
                        (record-diag! diag)
                        (on-done (merge base-res res-extra {:diagnose diag}))))]
     (cond
@@ -3350,7 +3351,7 @@
       :else
       (letfn [(fetch-next! [offset chunks slices-seen last-transport last-mt]
                 (if (>= slices-seen slice-limit)
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :blob-slice-limit-exceeded
                               :cid expected-cid
@@ -3385,7 +3386,7 @@
                                next-mt (rpc/merge-chunk-media-type last-mt data)]
                            (cond
                              (> chunk-len rpc/max-blob-chunk-bytes)
-                             (let [diag {:effect :diagnose
+                             (let [diag {:fx/type :fx/diagnose
                                          :type :diagnose
                                          :reason :blob-slice-exceeds-mtu
                                          :cid expected-cid
@@ -3397,7 +3398,7 @@
 
                              (and max-b (or (> total-bytes max-b) (> next-offset max-b)))
                              (let [obs-bytes (long (max total-bytes next-offset))
-                                   diag {:effect :diagnose
+                                   diag {:fx/type :fx/diagnose
                                          :type :diagnose
                                          :reason :blob-exceeds-max-bytes
                                          :cid expected-cid
@@ -3411,7 +3412,7 @@
                                          :diagnose diag}))
 
                              (and (< next-offset total-bytes) (zero? chunk-len))
-                             (let [diag {:effect :diagnose
+                             (let [diag {:fx/type :fx/diagnose
                                          :type :diagnose
                                          :reason :blob-slice-stalled
                                          :cid expected-cid
@@ -3435,7 +3436,7 @@
                                            :media-type next-mt
                                            :size-bytes (byte-len assembled)
                                            :transport transport})
-                                 (let [diag {:effect :diagnose
+                                 (let [diag {:fx/type :fx/diagnose
                                              :type :diagnose
                                              :reason :blob-cid-mismatch
                                              :expected-cid expected-cid
@@ -3481,7 +3482,7 @@
                         actual-sha (crypto/sha256-hex assembled)]
                     (cond
                       (not= actual-len total-bytes)
-                      (let [diag {:effect :diagnose
+                      (let [diag {:fx/type :fx/diagnose
                                   :type :diagnose
                                   :reason :manifest-total-bytes-mismatch
                                   :expected-bytes total-bytes
@@ -3494,7 +3495,7 @@
                                   :diagnose diag}))
 
                       (not= actual-sha expected-sha)
-                      (let [diag {:effect :diagnose
+                      (let [diag {:fx/type :fx/diagnose
                                   :type :diagnose
                                   :reason :manifest-total-sha256-mismatch
                                   :expected-sha256 expected-sha
@@ -3521,7 +3522,7 @@
                      ch-cid
                      (fn [res]
                        (if-not (:ok? res)
-                         (let [diag {:effect :diagnose
+                         (let [diag {:fx/type :fx/diagnose
                                      :type :diagnose
                                      :reason :chunk-fetch-failed
                                      :chunk-index idx
@@ -3539,7 +3540,7 @@
                                got-sha (when bs (crypto/sha256-hex bs))]
                            (cond
                              (not= got-len ch-size)
-                             (let [diag {:effect :diagnose
+                             (let [diag {:fx/type :fx/diagnose
                                          :type :diagnose
                                          :reason :chunk-size-mismatch
                                          :chunk-index idx
@@ -3554,7 +3555,7 @@
                                          :diagnose diag}))
 
                              (not= got-sha ch-cid)
-                             (let [diag {:effect :diagnose
+                             (let [diag {:fx/type :fx/diagnose
                                          :type :diagnose
                                          :reason :blob-cid-mismatch
                                          :chunk-index idx
@@ -4099,7 +4100,7 @@
                                (sort retained-set))
                   _ ((:save-cache-index! io) state-dir idx0)
                   _ ((:write-state-atomic! io) state-file compacted-bytes)
-                  mig-diag {:effect :diagnose
+                  mig-diag {:fx/type :fx/diagnose
                             :reason :legacy-blobs-migrated-to-cache
                             :migrated-count (count retained-set)
                             :deduplicated-count (:deduplicated-count ex)
@@ -4118,7 +4119,7 @@
                :error :migration-insufficient-disk-space
                :detail (or (ex-message e) (str e))
                :state decoded-state
-               :effects [{:effect :diagnose
+               :effects [{:fx/type :fx/diagnose
                           :reason :migration-insufficient-disk-space
                           :detail (or (ex-message e) (str e))}]})))))))
 
@@ -4428,7 +4429,7 @@
                         (-> st
                             (update-in [:diagnostics tag] inc0)
                             (assoc-in [:diagnostics :last-diagnostic]
-                                      {:effect :diagnose :tag tag :info info}))))))
+                                      {:fx/type :fx/diagnose :tag tag :info info}))))))
 
 (defn- deref-if [x]
   (if #?(:clj (instance? clojure.lang.IDeref x) :cljs (satisfies? IDeref x)) @x x))
@@ -4653,7 +4654,7 @@
                        (mapv #(if (= [:fx/stream :dial] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
         lds (filter fx-diag? lfx)
         fc (reduce conn-core/push-diagnostic (assoc nc :shell-lifecycle nlc) lds)]
-    [(if (and (seq lds) (some #{:diagnose :ignore-stale} (map :effect cfx)))
+    [(if (and (seq lds) (some #(or (fx/diagnose? %) (= :ignore-stale (:effect %))) cfx))
        (assoc fc :last-diagnostic (:last-diagnostic nc))
        fc)
      [cfx lfx]]))
@@ -5711,7 +5712,7 @@
     (if (or (not (map? decoded)) (contains? decoded :__corrupt_error__))
       (do
         (when on-corrupt!
-          (on-corrupt! {:effect :diagnose
+          (on-corrupt! {:fx/type :fx/diagnose
                         :reason :local-state-corrupt-fallback
                         :error "local-state-corrupt-fallback"
                         :state-file (str state-file)
@@ -6599,7 +6600,7 @@
                                              :blob blob :pointer pointer :state st' :effects []}
                                       transport (assoc :transport transport)))))
             fail-publish! (fn [stage status rpc-err err-detail]
-                            (let [diag {:effect :diagnose :reason :backup-publish-failed :stage stage :status (or status 0) :error (or rpc-err err-detail)}
+                            (let [diag {:fx/type :fx/diagnose :reason :backup-publish-failed :stage stage :status (or status 0) :error (or rpc-err err-detail)}
                                   err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
                                   st' (-> (errors/record-error-diagnostic state err) (update-in [:diagnostics :backup-publish-failed] inc0))]
                               (on-done (cond-> {:ok? false :error :storage-publish-failed :canonical-error err

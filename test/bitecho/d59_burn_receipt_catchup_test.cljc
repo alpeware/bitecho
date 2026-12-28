@@ -233,7 +233,7 @@
                       [st' effs] (core-mesh/reconcile-quorum-ledger-sync local-st bad-resps "nonce-1")]
                   (and (= (core-mesh/canonical-ledger-hash (:ledger local-st))
                           (core-mesh/canonical-ledger-hash (:ledger st')))
-                       (some #(= :diagnose (:effect %)) effs)))))
+                       (some #(= :fx/diagnose (:fx/type %)) effs)))))
 
 (defspec ^{:doc "Model-based command-sequence test for single-authority generation-tagged ledger sync lifecycle and stale-generation counting."}
   prop-ledger-sync-shell-lifecycle-model-commands 50
@@ -264,7 +264,7 @@
                                                (not= (:gen c) (:generation st))))
                                stale-counted? (if stale?
                                                 (and (> (:dropped st') (:dropped st))
-                                                     (some #(= :diagnose (:effect %)) effs))
+                                                     (some #(= :fx/diagnose (:fx/type %)) effs))
                                                 true)]
                            {:st st' :prev-gen (:generation st') :ok? (and ok? gen-mono? stale-counted?)}))
                        {:st (core-mesh/init-ledger-sync-state) :prev-gen 0 :ok? true}

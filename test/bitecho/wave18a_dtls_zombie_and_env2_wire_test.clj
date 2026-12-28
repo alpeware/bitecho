@@ -79,7 +79,7 @@
                        (= (* 2 reap-count) strikes-still-present)
                        ;; Second unauth frame without auth still drops with counted :diagnose
                        (= :drop (:action dec-f2))
-                       (boolean (some #(= :diagnose (:effect %)) effs-f2))
+                       (boolean (some #(= :fx/diagnose (:fx/type %)) effs-f2))
                        ;; Verified auth clears unauth strikes cleanly
                        (true? (:credited? auth-dec))
                        (= 0 strikes-after-auth)
@@ -145,7 +145,7 @@
                          :oversize (and (contains? #{:drop :ban} (:action dec-out))
                                         (= :dtls-oversize-frame (:reason dec-out))))
                        (not (true? (:auth-probe-admitted? dec-out)))
-                       (boolean (some #(= :diagnose (:effect %)) effs-out))
+                       (boolean (some #(= :fx/diagnose (:fx/type %)) effs-out))
                        (not (str/includes? serialized raw-ip))))))
 
 ;; =============================================================================
@@ -172,7 +172,7 @@
 
                          (and (= action :drop) (not auth?))
                          (and (true? close?)
-                              (boolean (some #(and (= :diagnose (:effect %))
+                              (boolean (some #(and (= :fx/diagnose (:fx/type %))
                                                    (= (if invalid-frame?
                                                         :dtls-unauth-invalid-drop-closed
                                                         :dtls-unauth-drop-closed)

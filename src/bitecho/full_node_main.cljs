@@ -45,6 +45,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
             [bitecho.hub.common :as hub-common]
@@ -528,7 +529,7 @@
 (def ^:private apply-shell-event!
   (server-shared/make-shell-event-applier log-diagnostic!))
 (defn- log-diag! [reason & kvs]
-  (let [base {:effect :diagnose :reason reason}]
+  (let [base {:fx/type :fx/diagnose :reason reason}]
     (log-diagnostic! (if (seq kvs) (apply assoc base kvs) base))))
 
 ;; =============================================================================
@@ -931,14 +932,14 @@
       (non-blank-str? pw-file)
       (if-not (.existsSync node-fs pw-file)
         (do
-          (emit-diag! {:effect :diagnose :reason :keystore-passphrase-file-not-found :path pw-file})
+          (emit-diag! {:fx/type :fx/diagnose :reason :keystore-passphrase-file-not-found :path pw-file})
           {:passphrase nil})
         (let [st (.statSync node-fs pw-file)
               mode (bit-and (.-mode st) 0777)
               insecure? (pos? (bit-and mode 0077))
               pw (str/trim (.readFileSync node-fs pw-file "utf8"))]
           (when insecure?
-            (emit-diag! {:effect :diagnose :reason :keystore-passphrase-file-insecure-perms :path pw-file}))
+            (emit-diag! {:fx/type :fx/diagnose :reason :keystore-passphrase-file-insecure-perms :path pw-file}))
           {:passphrase (when-not (str/blank? pw) pw)}))
 
       :else
@@ -963,7 +964,7 @@
                            (let [m (edn/read-string (.readFileSync node-fs f "utf8"))]
                              (when (map? m) m))
                            (catch :default e
-                             (emit-diag! {:effect :diagnose :reason :identity-read-failed :file f :detail (.-message e)})
+                             (emit-diag! {:fx/type :fx/diagnose :reason :identity-read-failed :file f :detail (.-message e)})
                              nil))))
          {:keys [passphrase]} (resolve-full-node-keystore-passphrase! shell-atom)
          combined (merge (read-ed-map id-file) (read-ed-map legacy-file))
@@ -2238,7 +2239,7 @@
                     (release-peer-slot!)
                     (when (:shell-atom rt)
                       (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
-                             {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
+                             {:fx/type :fx/diagnose :reason :http-blob-rejected :error err-kw}))
                     (send-json! res (server-shared/classify-blob-put-error-status err-kw {:default-status 403})
                                 {:ok false :error (name err-kw)}))
                   (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt) {:verified-cid? true})
@@ -2425,7 +2426,7 @@
             (do
               (when (:shell-atom rt)
                 (apply-shell-event! (:shell-atom rt)
-                                    {:effect :diagnose :type :diagnose :reason :subnet-required :path clean-path}))
+                                    {:fx/type :fx/diagnose :type :diagnose :reason :subnet-required :path clean-path}))
               (send-err! res 400 "subnet-required"))
             (let [read-acl (check-artifact-read-acl! rt req method clean-path subnet-filter prefix nil nil now-ms)]
               (if-not (:admitted? read-acl)
@@ -2501,7 +2502,7 @@
                               (when-let [ra (:relay-atom rt)]
                                 (inc-diag! ra :peer-relay-validator-forward-failed))
                               (when-let [sa (:shell-atom rt)]
-                                (apply-shell-event! sa {:effect :diagnose
+                                (apply-shell-event! sa {:fx/type :fx/diagnose
                                                         :type :diagnose
                                                         :reason :peer-relay-validator-forward-failed
                                                         :url target-url
@@ -3145,7 +3146,7 @@
                                   (.resume resp)
                                   (when (>= (long (or (.-statusCode resp) 500)) 400)
                                     (apply-shell-event! (:shell-atom rt)
-                                                        {:effect :diagnose
+                                                        {:fx/type :fx/diagnose
                                                          :type :diagnose
                                                          :reason :faucet-validator-forward-failed
                                                          :url url
@@ -3153,7 +3154,7 @@
               (.on req "error"
                    (fn [e]
                      (apply-shell-event! (:shell-atom rt)
-                                         {:effect :diagnose
+                                         {:fx/type :fx/diagnose
                                           :type :diagnose
                                           :reason :faucet-validator-forward-failed
                                           :url url
@@ -3162,7 +3163,7 @@
                    (fn []
                      (.destroy req)
                      (apply-shell-event! (:shell-atom rt)
-                                         {:effect :diagnose
+                                         {:fx/type :fx/diagnose
                                           :type :diagnose
                                           :reason :faucet-validator-forward-failed
                                           :url url
@@ -3171,7 +3172,7 @@
               (.end req))
             (catch :default e
               (apply-shell-event! (:shell-atom rt)
-                                  {:effect :diagnose
+                                  {:fx/type :fx/diagnose
                                    :type :diagnose
                                    :reason :faucet-validator-forward-failed
                                    :url url
@@ -3778,7 +3779,7 @@
                                                   want-close? (boolean (some #(= :close (:type %)) effects))]
                                               (swap! sess-atom assoc :st (:state res))
                                               (doseq [eff effects]
-                                                (when (= :diagnose (:effect eff))
+                                                (when (fx/diagnose? eff)
                                                   (apply-shell-event! shell-atom {:type :drop :reason (:reason eff)})))
                                               (doseq [resp (:responses res)]
                                                 (.write stream (str resp "\r\n")))
@@ -3875,7 +3876,7 @@
                             #(snap/transition-writer % {:type :prune-succeeded
                                                         :generation gen
                                                         :deleted-count del-count}))]
-                   (when (= :diagnose (:effect d))
+                   (when (fx/diagnose? d)
                      (log-diagnostic! d)))))
         (.catch (fn [e]
                   (doseq [d (state-root/swap-transition!
@@ -3883,7 +3884,7 @@
                              #(snap/transition-writer % {:type :prune-failed
                                                          :generation gen
                                                          :error (err-msg e)}))]
-                    (when (= :diagnose (:effect d))
+                    (when (fx/diagnose? d)
                       (log-diagnostic! d))))))))
 
 (defonce ^:private snapshot-scratch-writer
@@ -4317,7 +4318,7 @@
                     (doseq [cmd commands]
                       (cond
                         (= (:type cmd) :app-event) nil
-                        (or (= (:type cmd) :diagnose) (= (:effect cmd) :diagnose)) (log-diagnostic! cmd)
+                        (or (= (:type cmd) :diagnose) (fx/diagnose? cmd)) (log-diagnostic! cmd)
                         (core-mesh/is-network-command? cmd) (send-net-out-cmd! ctx cmd)
                         :else (swap! queue-atom conj cmd))))))
               (recur (inc steps)))))
@@ -4552,7 +4553,7 @@
       :subnet-policies-fn #(:active-subnet-policies @runtime-metrics-atom)
       :on-gossip-rejected! (fn [cr]
                              (log-diagnostic!
-                              (merge {:effect :diagnose
+                              (merge {:fx/type :fx/diagnose
                                       :reason (err-or cr :cleartext-rejected-on-encrypted-subnet)
                                       :transport :datachannel}
                                      (when (map? (:diagnose cr)) (:diagnose cr)))))
@@ -5306,10 +5307,10 @@
                             (cond
                               (= :reconcile-ledger (:effect ef))
                               (doseq [ref (state-root/swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
-                                (when (= :diagnose (:effect ref))
+                                (when (fx/diagnose? ref)
                                   (log-diagnostic! ref)))
 
-                              (= :diagnose (:effect ef))
+                              (fx/diagnose? ef)
                               (log-diagnostic! ef))))
                         4000))))))))
          tick-fn! (fn []

@@ -235,7 +235,7 @@
     (if-not (and service-type control-url)
       {:ok? false
        :error :invalid-gateway
-       :effects [{:effect :diagnose :reason :upnp-invalid-gateway :action action}]}
+       :effects [{:fx/type :fx/diagnose :reason :upnp-invalid-gateway :action action}]}
       (try
         (let [body (build-soap-envelope service-type action arg-pairs)
               client (or (:http-client opts) (default-http-client))
@@ -260,7 +260,7 @@
                :fault-code fault-code
                :fault fault
                :body resp-body
-               :effects [{:effect :diagnose
+               :effects [{:fx/type :fx/diagnose
                           :reason :upnp-soap-fault
                           :action action
                           :fault-code fault-code
@@ -268,7 +268,7 @@
         (catch Exception e
           {:ok? false
            :error :upnp-io-error
-           :effects [{:effect :diagnose :reason :upnp-soap-io-error :action action :message (.getMessage e)}]})))))
+           :effects [{:fx/type :fx/diagnose :reason :upnp-soap-io-error :action action :message (.getMessage e)}]})))))
 
 (defn discover-gateway!
   "Discovers a UPnP `WANIPConnection` / `WANPPPConnection` gateway on the LAN via SSDP `M-SEARCH`
@@ -297,7 +297,7 @@
                (if (<= rem 0)
                  {:ok? false
                   :error :upnp-discovery-timeout
-                  :effects [{:effect :diagnose :reason :upnp-discovery-timeout}]}
+                  :effects [{:fx/type :fx/diagnose :reason :upnp-discovery-timeout}]}
                  (do
                    (.setSoTimeout sock (int (max 25 rem)))
                    (let [rpkt (DatagramPacket. buf (alength buf))
@@ -306,7 +306,7 @@
                      (if-not got?
                        {:ok? false
                         :error :upnp-discovery-timeout
-                        :effects [{:effect :diagnose :reason :upnp-discovery-timeout}]}
+                        :effects [{:fx/type :fx/diagnose :reason :upnp-discovery-timeout}]}
                        (let [raw (String. buf 0 (.getLength rpkt) StandardCharsets/UTF_8)
                              parsed (parse-ssdp-response raw)
                              loc (:location parsed)]
@@ -327,7 +327,7 @@
        (catch Exception e
          {:ok? false
           :error :upnp-discovery-failed
-          :effects [{:effect :diagnose :reason :upnp-discovery-failed :message (.getMessage e)}]})))))
+          :effects [{:fx/type :fx/diagnose :reason :upnp-discovery-failed :message (.getMessage e)}]})))))
 
 (defn get-external-ip!
   "Queries `GetExternalIPAddress` on `gateway`."
@@ -340,7 +340,7 @@
          {:ok? true :external-ip ip :effects []}
          {:ok? false
           :error :missing-external-ip
-          :effects [{:effect :diagnose :reason :upnp-missing-external-ip}]})))))
+          :effects [{:fx/type :fx/diagnose :reason :upnp-missing-external-ip}]})))))
 
 (defn- only-permanent-leases-fault?
   "Returns true iff a failed `AddPortMapping` response indicates UPnP fault `725` (`OnlyPermanentLeasesSupported`)."
@@ -414,14 +414,14 @@
            :ip-classification ip-class
            :mappings mappings
            :effects (if (= :cgnat ip-class)
-                      [{:effect :diagnose :reason :upnp-cgnat-detected :external-ip ext-ip}]
+                      [{:fx/type :fx/diagnose :reason :upnp-cgnat-detected :external-ip ext-ip}]
                       [])}
           (if (and (:manual-port-forward? opts) (string? (:manual-external-ip opts)))
             {:ok? true
              :mode :manual-fallback
              :external-ip (:manual-external-ip opts)
              :mappings mappings
-             :effects [{:effect :diagnose
+             :effects [{:fx/type :fx/diagnose
                         :reason :upnp-manual-fallback
                         :external-ip (:manual-external-ip opts)}]}
             {:ok? false
@@ -435,7 +435,7 @@
          :external-ip (:manual-external-ip opts)
          :mappings mappings
          :effects (conj (vec (:effects disc))
-                        {:effect :diagnose
+                        {:fx/type :fx/diagnose
                          :reason :upnp-manual-fallback
                          :external-ip (:manual-external-ip opts)})}
         disc))))
@@ -509,7 +509,7 @@
        :dns-tcp-ok? dns-tcp-ok?
        :failed-ports failed
        :results results
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :external-reachability-gate-failed
                   :external-ip external-ip
                   :failed-ports (mapv #(select-keys % [:protocol :port :error]) failed)}]})))
@@ -540,14 +540,14 @@
                      (try
                        (Thread/sleep interval-ms)
                        (when (not @stopped?)
-                         (let [res (try (renew-fn) (catch Exception e {:ok? false :error (.getMessage e) :effects [{:effect :diagnose :reason :upnp-renew-exception :message (.getMessage e)}]}))]
+                         (let [res (try (renew-fn) (catch Exception e {:ok? false :error (.getMessage e) :effects [{:fx/type :fx/diagnose :reason :upnp-renew-exception :message (.getMessage e)}]}))]
                            (reset! last-result res)
                            (doseq [eff (:effects res)]
                              (try (diagnose-fn eff) (catch Exception _ nil)))))
                        (catch InterruptedException _
                          (reset! stopped? true))
                        (catch Exception e
-                         (try (diagnose-fn {:effect :diagnose :reason :upnp-renewal-loop-error :message (.getMessage e)}) (catch Exception _ nil))))))
+                         (try (diagnose-fn {:fx/type :fx/diagnose :reason :upnp-renewal-loop-error :message (.getMessage e)}) (catch Exception _ nil))))))
                  "bitecho-upnp-renewal-loop")]
      (.setDaemon thread true)
      (.start thread)

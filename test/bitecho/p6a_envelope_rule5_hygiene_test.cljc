@@ -88,7 +88,7 @@
             res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes bomb-bs :now-ms 1796942000001})]
         (is (false? (:ok? res)))
         (is (= :wire-depth-exceeded (:error res)))
-        (is (some #(and (= :diagnose (:effect %))
+        (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :wire-depth-exceeded (:reason %)))
                   (:effects res)))
         (is (= 1 (get-in res [:state :diagnostics :rejected])))
@@ -110,7 +110,7 @@
             res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes wire-bs :now-ms 1796942000002})]
         (is (false? (:ok? res)))
         (is (= :wire-depth-exceeded (:error res)))
-        (is (some #(and (= :diagnose (:effect %))
+        (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :wire-depth-exceeded (:reason %)))
                   (:effects res)))
         (is (= 1 (get-in res [:state :diagnostics :rejected])))
@@ -141,7 +141,7 @@
                                       (= :wire-depth-exceeded (:error out))
                                       (= 1 (get-in out [:state :diagnostics :rejected]))
                                       (= 1 (get-in out [:state :diagnostics :wire-depth-exceeded]))
-                                      (some #(and (= :diagnose (:effect %))
+                                      (some #(and (= :fx/diagnose (:fx/type %))
                                                   (= :wire-depth-exceeded (:reason %)))
                                             (:effects out))))))]
         (is (:pass? res) (pr-str res))))))

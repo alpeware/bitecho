@@ -71,9 +71,9 @@
                                     (false? (:granted? chk-expired))
                                     (false? (:granted? chk-rot))
                                     (false? (:granted? chk-revoked))
-                                    (= :diagnose (:effect (first eff1)))
+                                    (= :fx/diagnose (:fx/type (first eff1)))
                                     (= :app-grant-approved (:reason (first eff1)))
-                                    (= :diagnose (:effect (first eff2)))
+                                    (= :fx/diagnose (:fx/type (first eff2)))
                                     (= :app-grant-revoked (:reason (first eff2)))))))]
       (is (true? (:result res)) (pr-str res)))))
 

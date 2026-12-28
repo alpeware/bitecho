@@ -7,6 +7,7 @@
    - Static acyclicity, 4-shell live runtime_adapter wiring, and DIAG/ATOMS ratchet"
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
@@ -47,7 +48,7 @@
                    (some? bad-gen) (assoc :generation bad-gen)
                    (= op :persist-ack) (assoc :req-id "req-1"))
               [st1 fx] (rt-adapter/transition-shell-lifecycle st0 ev)
-              diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
+              diag (first (filter fx/diagnose? fx))]
           (is (= (:phase st0) (:phase st1)) (str "phase must not change for " op " bad-gen=" (pr-str bad-gen)))
           (is (= (:pending-persist st0) (:pending-persist st1)))
           (is (= (inc (:ignored-stale st0)) (:ignored-stale st1)))
@@ -64,7 +65,7 @@
           [st2 _] (rt-adapter/transition-shell-lifecycle st1 {:op :persist-start :req-id "req-expected"})
           [st-mismatch fx-mismatch] (rt-adapter/transition-shell-lifecycle
                                      st2 {:op :persist-ack :generation (:generation st2) :req-id "req-other"})
-          diag (first (filter #(= :fx/diagnose (:fx/type %)) fx-mismatch))]
+          diag (first (filter fx/diagnose? fx-mismatch))]
       (is (= {:req-id "req-expected" :generation 1} (:pending-persist st-mismatch)))
       (is (= (inc (:dropped st2)) (:dropped st-mismatch)))
       (is (= :persist-ack-req-id-mismatch (:code diag)))
@@ -79,7 +80,7 @@
         ;; Second ack with nil :pending-persist MUST also fail closed
         (let [[st-dup fx-dup] (rt-adapter/transition-shell-lifecycle
                                st-ok {:op :persist-ack :generation (:generation st-ok) :req-id "req-expected"})
-              diag-dup (first (filter #(= :fx/diagnose (:fx/type %)) fx-dup))]
+              diag-dup (first (filter fx/diagnose? fx-dup))]
           (is (= (inc (:dropped st-ok)) (:dropped st-dup)))
           (is (= :persist-ack-req-id-mismatch (:code diag-dup)))
           (is (not (some #(= :persist-committed (:op %)) fx-dup))))))))
@@ -128,7 +129,7 @@
                        (and (= (:phase st) (:phase st'))
                             (= (inc (:ignored-stale st)) (:ignored-stale st'))
                             (= (inc (:dropped st)) (:dropped st'))
-                            (some #(= :fx/diagnose (:fx/type %)) fx))
+                            (some fx/diagnose? fx))
                        true)
                      ;; Strict :persist-ack req-id binding
                      (if req-mismatch?
@@ -174,7 +175,7 @@
                         :cmd-map {"cmd" "identity"}
                         :privkey-bytes privkey
                         :dispatch-fn (fn [& _] (vswap! dispatch-calls inc) {:state state :response {"ok" true}})})
-              diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
+              diag (first (filter fx/diagnose? fx))]
           (is (= 0 @dispatch-calls) (str "dispatch-fn MUST NOT run for ingress=" bad-ingress))
           (is (= (:durable k0) (:durable k1)) "durable kernel state unchanged on untrusted ingress")
           (is (= :light-command-untrusted-ingress (:code diag)))

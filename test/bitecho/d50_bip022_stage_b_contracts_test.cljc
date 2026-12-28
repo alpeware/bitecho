@@ -325,7 +325,7 @@
                                    :fetch-error {:type :fetch-error :generation stale-gen :now-ms next-now :error "stale-err"}
                                    :timeout {:type :timeout :generation stale-gen :now-ms next-now})
                               [st' effs] (sync-core/step-auto-sync st ev)
-                              diag-eff (first (filter #(= :diagnose (:effect %)) effs))]
+                              diag-eff (first (filter #(= :fx/diagnose (:fx/type %)) effs))]
                           (if (and (= (:in-flight? st) (:in-flight? st'))
                                    (= (:stalled? st) (:stalled? st'))
                                    (= (:last-finalized-epoch st) (:last-finalized-epoch st'))
@@ -347,7 +347,7 @@
                           (if (cond
                                 was-secondary? (empty? fetch-effs)
                                 was-in-flight? (and (empty? fetch-effs)
-                                                    (some #(and (= :diagnose (:effect %))
+                                                    (some #(and (= :fx/diagnose (:fx/type %))
                                                                 (= :auto-sync-tick-skipped-in-flight (:reason %)))
                                                           effs))
                                 :else (= 1 (count fetch-effs)))
@@ -368,7 +368,7 @@
                               advanced? (or (nil? prev-fin) (zero? (long prev-fin)) (> next-ep (long prev-fin)))
                               frozen-ms (if advanced? 0 (max 0 (- next-now (long (or prev-adv next-now)))))
                               should-stall? (and (not advanced?) (pos? next-ep) (>= frozen-ms (:stall-threshold-ms st)))
-                              stall-diag (first (filter #(and (= :diagnose (:effect %))
+                              stall-diag (first (filter #(and (= :fx/diagnose (:fx/type %))
                                                               (= :auto-sync-stalled (:reason %)))
                                                         effs))
                               emit-ev (first (filter #(= :emit-event (:effect %)) effs))]
@@ -391,7 +391,7 @@
                                                                        :now-ms next-now
                                                                        :error (:error c)})]
                           (if (and (false? (:in-flight? st'))
-                                   (some #(and (= :diagnose (:effect %)) (= :auto-sync-failed (:reason %))) effs))
+                                   (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-sync-failed (:reason %))) effs))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
 
@@ -400,7 +400,7 @@
                                                                        :generation cur-gen
                                                                        :now-ms next-now})]
                           (if (and (false? (:in-flight? st'))
-                                   (some #(and (= :diagnose (:effect %)) (= :auto-sync-timeout (:reason %))) effs))
+                                   (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-sync-timeout (:reason %))) effs))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
 
@@ -467,7 +467,7 @@
                                      frozen-ms (- t' 10000)
                                      should-stall? (>= frozen-ms threshold-ms)
                                      emit-ev (first (filter #(= :emit-event (:effect %)) effs))
-                                     stall-diag (first (filter #(and (= :diagnose (:effect %))
+                                     stall-diag (first (filter #(and (= :fx/diagnose (:fx/type %))
                                                                      (= :auto-sync-stalled (:reason %)))
                                                                effs))
                                      step-ok? (and (= frozen-ms (:stall-duration-ms st'))
@@ -512,7 +512,7 @@
                       [st-stale stale-effs] (lock-core/transition-lock st0 {:type :create-exclusive-ok :generation 1 :now-ms 100})
                       stale-ok? (and (= :unlocked (:role st-stale))
                                      (= 1 (get-in st-stale [:diagnostics :stale-lock-callback]))
-                                     (some #(and (= :diagnose (:effect %)) (= :stale-lock-callback (:reason %))) stale-effs))
+                                     (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-lock-callback (:reason %))) stale-effs))
                       [st1 eff1] (lock-core/transition-lock st-stale {:type :acquire-requested :now-ms 200})
                       gen1 (:generation st1)
                       create-req? (some #(= :fs-create-exclusive (:effect %)) eff1)]
@@ -542,7 +542,7 @@
                                 (not (some #(= :activate-leader (:effect %)) eff2))
                                 (= :duplicate-instance (get-in rej [:error :error]))
                                 (= 1 (get-in st2 [:diagnostics :duplicate-serve-instance-rejected]))
-                                (some #(and (= :diagnose (:effect %))
+                                (some #(and (= :fx/diagnose (:fx/type %))
                                             (= :duplicate-serve-instance-rejected (:reason %)))
                                       eff2)))
 
@@ -562,7 +562,7 @@
                                 (true? (:reclaimed-stale-lock? st3))
                                 (= 1 (get-in st3 [:diagnostics :stale-serve-lock-reclaimed]))
                                 (some #(= :activate-leader (:effect %)) eff3)
-                                (some #(and (= :diagnose (:effect %)) (= :stale-serve-lock-reclaimed (:reason %))) eff3)))
+                                (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-serve-lock-reclaimed (:reason %))) eff3)))
 
                          :race-then-ok
                          (let [[st2 _] (lock-core/transition-lock st1 {:type :create-exclusive-exists
@@ -629,7 +629,7 @@
                        (= :leader (:role t2-s3))
                        (> (:generation t2-s3) (:generation t2-s2))
                        (= 1 (get-in t2-s3 [:diagnostics :browser-tab-leader-handoff]))
-                       (some #(and (= :diagnose (:effect %)) (= :browser-tab-leader-handoff (:reason %))) t2-e3)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :browser-tab-leader-handoff (:reason %))) t2-e3)
                        (some #(= :activate-leader (:effect %)) t2-e3)))))
 
 #?(:clj

@@ -100,7 +100,7 @@
             r3 (sd/normalize-light-node-status bad)]
         (is (false? (:ok? r1)))
         (is (= :invalid-node-telemetry (:error r1)))
-        (is (= :diagnose (get-in r1 [:diagnostics 0 :effect])))
+        (is (= :fx/diagnose (get-in r1 [:diagnostics 0 :fx/type])))
         (is (false? (:ok? r2)))
         (is (= :invalid-fleet-telemetry-input (:error r2)))
         (is (false? (:ok? r3)))
@@ -203,7 +203,7 @@
                :wildcard-postmessage-origin
                :missing-bridge-auth-checks}
              (set (:violations res))))
-      (is (every? #(= :diagnose (:effect %)) (:diagnostics res))))))
+      (is (every? #(= :fx/diagnose (:fx/type %)) (:diagnostics res))))))
 
 #?(:clj
    (deftest live-web-app-statusz-bundle-security-and-publish-parity-test

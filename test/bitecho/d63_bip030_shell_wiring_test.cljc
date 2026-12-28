@@ -5,6 +5,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
@@ -144,7 +145,7 @@
                                             :route "/dtls/agent-connect"
                                             :now-ms t'})
                                        drop-has-diag? (or (= :allow (:action dec1))
-                                                          (boolean (some #(= :diagnose (:effect %)) effs1)))]
+                                                          (boolean (some fx/diagnose? effs1)))]
                                    {:st st1 :ok? (and ok? drop-has-diag?) :t t'})
 
                                  :frame
@@ -160,7 +161,7 @@
                                                            (contains? #{:drop :ban} (:action dec1))
                                                            true)
                                        drop-has-diag? (or (= :allow (:action dec1))
-                                                          (boolean (some #(= :diagnose (:effect %)) effs1)))
+                                                          (boolean (some fx/diagnose? effs1)))
                                        [st2 _ effs2]
                                        (if (and (= :allow (:action dec1)) (= kind :malformed))
                                          (defense/record-dtls-invalid-frame
@@ -170,7 +171,7 @@
                                                :now-ms t'})
                                          [st1 nil []])
                                        malformed-diag? (if (and (= :allow (:action dec1)) (= kind :malformed))
-                                                         (boolean (some #(= :diagnose (:effect %)) effs2))
+                                                         (boolean (some fx/diagnose? effs2))
                                                          true)]
                                    {:st st2
                                     :ok? (and ok? oversize-blocked? drop-has-diag? malformed-diag?)
@@ -230,9 +231,9 @@
                             st2 {:transport-ip ip :now-ms 1200})
           summary (defense/defense-status-summary st3 {:now-ms 1200})]
       (is (= :drop (:action dec1)))
-      (is (some #(= :diagnose (:effect %)) effs1))
+      (is (some fx/diagnose? effs1))
       (is (= :ban (:action dec2)))
-      (is (some #(= :diagnose (:effect %)) effs2))
+      (is (some fx/diagnose? effs2))
       (is (= :ban (:action dec3)))
-      (is (some #(= :diagnose (:effect %)) effs3))
+      (is (some fx/diagnose? effs3))
       (is (pos? (:active-bans summary))))))

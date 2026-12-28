@@ -58,7 +58,7 @@
                        (= payload (:value ok-res))
                        (false? (:ok? bad-res))
                        (keyword? (:error bad-res))
-                       (= :diagnose (get-in bad-res [:diagnose :effect]))))))
+                       (= :fx/diagnose (get-in bad-res [:diagnose :fx/type]))))))
 
 (deftest light-hub-inbound-v2-unwrap-and-zero-silent-drops-test
   (testing "Risk 5a + 30B L1: signed ML-DSA-65 Envelope v2 wire frame is unwrapped by hub-wire/handle-wire-payload, increments env2_rx_count, and records authenticated peer v2 cap"

@@ -196,7 +196,7 @@
              (if-let [[victim-cid victim] (first candidates)]
                (let [sz (long (:size victim 0))
                      was-app-pinned? (boolean (:app-pinned? victim))
-                     diag {:effect :diagnose
+                     diag {:fx/type :fx/diagnose
                            :type :diagnose
                            :reason :blob-hot-evicted
                            :cid victim-cid
@@ -253,13 +253,13 @@
          bs (:blob/bytes blob)
          media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
      (if (or (not (string? raw-cid)) (str/blank? raw-cid) (not (bytes? bs)))
-       (let [diag {:effect :diagnose :reason :malformed-blob}
+       (let [diag {:fx/type :fx/diagnose :reason :malformed-blob}
              st' (update-in store [:diagnostics :cid-mismatch] inc0)]
          {:ok? false :error :malformed-blob :store st' :effects [diag]})
        (let [norm-cid (str/lower-case (str/trim raw-cid))
              actual-cid (compute-cid bs)]
          (if (not= norm-cid actual-cid)
-           (let [diag {:effect :diagnose
+           (let [diag {:fx/type :fx/diagnose
                        :reason :blob-cid-mismatch
                        :expected norm-cid
                        :actual actual-cid}
@@ -323,7 +323,7 @@
                                   :pins pins
                                   :app-pinned? app-pinned?
                                   :last-access next-seq}
-                           diag {:effect :diagnose
+                           diag {:fx/type :fx/diagnose
                                  :type :diagnose
                                  :reason :blob-stored-cold
                                  :cid norm-cid
@@ -375,7 +375,7 @@
         {:ok? true :cid norm-cid :store store :effects []}
 
         (> (+ curr-app sz) max-app)
-        (let [diag {:effect :diagnose
+        (let [diag {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :pinned-app-cap-exceeded
                     :cid norm-cid
@@ -731,7 +731,7 @@
                   (empty? leaders)
                   {:ok? false
                    :error :missing-leader-pubkeys
-                   :diagnose {:effect :diagnose :reason :missing-leader-pubkeys :path path}}
+                   :diagnose {:fx/type :fx/diagnose :reason :missing-leader-pubkeys :path path}}
 
                   (not (integer? term))
                   {:ok? false :error :missing-leader-term}
@@ -757,7 +757,7 @@
                   (empty? allowed)
                   {:ok? false
                    :error :missing-allowlist-signers
-                   :diagnose {:effect :diagnose :reason :missing-allowlist-signers :path path}}
+                   :diagnose {:fx/type :fx/diagnose :reason :missing-allowlist-signers :path path}}
 
                   (or (contains? allowed auth)
                       (and norm-auth-spki (contains? allowed-spki norm-auth-spki))
@@ -804,7 +804,7 @@
                   (empty? signers)
                   {:ok? false
                    :error :missing-quorum-signers
-                   :diagnose {:effect :diagnose :reason :missing-quorum-signers :path path}}
+                   :diagnose {:fx/type :fx/diagnose :reason :missing-quorum-signers :path path}}
 
                   (and (= :quorum (:proof/type proof))
                        (contains? signers norm-auth))
@@ -813,7 +813,7 @@
                   :else
                   {:ok? false
                    :error :quorum-proof-required
-                   :diagnose {:effect :diagnose :reason :quorum-proof-required :path path}}))
+                   :diagnose {:fx/type :fx/diagnose :reason :quorum-proof-required :path path}}))
 
               :directory-entity
               (let [norm-id (fn [pk]
@@ -865,7 +865,7 @@
                     (empty? anchors)
                     {:ok? false
                      :error :missing-governance-signers
-                     :diagnose {:effect :diagnose :reason :missing-governance-signers :path path}}
+                     :diagnose {:fx/type :fx/diagnose :reason :missing-governance-signers :path path}}
 
                     (and (= :quorum (:proof/type proof)) (contains? anchors auth))
                     {:ok? true :principal-type :quorum :signers anchors :threshold threshold}
@@ -1338,7 +1338,7 @@
                              {:ok? false
                               :error :unsupported-pointer-sig-alg
                               :sig-alg sig-alg
-                              :diagnose {:effect :diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
+                              :diagnose {:fx/type :fx/diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
 
                              (and pqc-sig-alg? (map? principal-proof))
                              (let [ver (principal/verify-principal-proof
@@ -1358,13 +1358,13 @@
                                  pin-mismatch?
                                  {:ok? false
                                   :error :pqc-downgrade-rejected
-                                  :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
+                                  :diagnose {:fx/type :fx/diagnose :reason :pqc-downgrade-rejected}}
 
                                  (not alg-matches?)
                                  {:ok? false
                                   :error :invalid-pointer-pqc-signature
                                   :detail (or (:error ver) :sig-alg-mismatch)
-                                  :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+                                  :diagnose {:fx/type :fx/diagnose :reason :invalid-pointer-pqc-signature}}
 
                                  :else
                                  (let [proof-res (verify-pointer-proof canon acl-res ctx)]
@@ -1379,17 +1379,17 @@
                              pqc-sig-alg?
                              {:ok? false
                               :error :invalid-pointer-pqc-signature
-                              :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+                              :diagnose {:fx/type :fx/diagnose :reason :invalid-pointer-pqc-signature}}
 
                              (and require-pqc-id? (not= :hybrid-ed25519-mldsa65 sig-alg))
                              {:ok? false
                               :error :pqc-identity-required
-                              :diagnose {:effect :diagnose :reason :pqc-identity-required}}
+                              :diagnose {:fx/type :fx/diagnose :reason :pqc-identity-required}}
 
                              (and pinned-dsa (not= :hybrid-ed25519-mldsa65 sig-alg))
                              {:ok? false
                               :error :pqc-downgrade-rejected
-                              :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
+                              :diagnose {:fx/type :fx/diagnose :reason :pqc-downgrade-rejected}}
 
                              (not (crypto/verify-canonical auth payload sig))
                              {:ok? false :error :invalid-pointer-signature}
@@ -1402,7 +1402,7 @@
                                (if pin-mismatch?
                                  {:ok? false
                                   :error :pqc-mldsa65-pk-mismatch
-                                  :diagnose {:effect :diagnose :reason :pqc-mldsa65-pk-mismatch}}
+                                  :diagnose {:fx/type :fx/diagnose :reason :pqc-mldsa65-pk-mismatch}}
                                  (let [pqc-ok? (if-not (= :hybrid-ed25519-mldsa65 sig-alg)
                                                  true
                                                  (let [dsa-sig-hex (:pointer/mldsa65-sig pointer)
@@ -1431,7 +1431,7 @@
                                    (if-not pqc-ok?
                                      {:ok? false
                                       :error :invalid-pointer-pqc-signature
-                                      :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+                                      :diagnose {:fx/type :fx/diagnose :reason :invalid-pointer-pqc-signature}}
                                      (let [proof-res (verify-pointer-proof canon acl-res ctx)]
                                        (if-not (:ok? proof-res)
                                          proof-res
@@ -1557,7 +1557,7 @@
         v-res (verify-pointer pointer full-ctx)]
     (if-not (:ok? v-res)
       (let [err (:error v-res)
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :reason err
                   :subnet (:pointer/subnet pointer)
                   :path (:pointer/path pointer)}
@@ -1583,7 +1583,7 @@
                                                         :strict-delta? true})]
         (cond
           (:equivocation? rec-res)
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :reason :remote-pointer-equivocation
                       :subnet (:pointer/subnet valid-ptr)
                       :path (:pointer/path valid-ptr)
@@ -1601,7 +1601,7 @@
 
           (not (:ok? rec-res))
           (let [err (:error rec-res)
-                diag {:effect :diagnose
+                diag {:fx/type :fx/diagnose
                       :reason err
                       :subnet (:pointer/subnet valid-ptr)
                       :path (:pointer/path valid-ptr)}
@@ -1613,7 +1613,7 @@
                 delta? (= :delta (:pointer/mode valid-ptr))
                 wc-fb? (true? (:wallclock-fallback? v-res))
                 fb-fx (if wc-fb?
-                        [{:effect :diagnose :type :diagnose :reason :pointer-wallclock-fallback
+                        [{:fx/type :fx/diagnose :type :diagnose :reason :pointer-wallclock-fallback
                           :subnet (:pointer/subnet valid-ptr) :path (:pointer/path valid-ptr)}]
                         [])
                 blobs1 (if new-target (pin-blob (:blobs state) new-target) (:blobs state))

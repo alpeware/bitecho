@@ -102,7 +102,7 @@
             (neg? min-burn)
             (not (contains? #{:permissionless :dac-attested :stake-gated} gate))
             (neg? take-bps))
-      (let [diag {:effect :diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
+      (let [diag {:fx/type :fx/diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
             st' (update-in state [:diagnostics :invalid-lab-subnet-rejected] (fnil inc 0))]
         {:ok? false :error :invalid-lab-subnet :state st' :effects [diag]})
       (let [desc {:subnet-id subnet-id
@@ -123,7 +123,7 @@
   "Computes and anchors a child lab subnet's RFC 6962 binary Merkle state root at `epoch` into `:subnet-anchors`."
   [state subnet-id epoch state-leaves]
   (if-not (contains? (:lab-subnets state) subnet-id)
-    (let [diag {:effect :diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
+    (let [diag {:fx/type :fx/diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
           st' (update-in state [:diagnostics :invalid-lab-subnet-rejected] (fnil inc 0))]
       {:ok? false :error :unknown-lab-subnet :state st' :effects [diag]})
     (let [root (compute-rfc6962-merkle-root state-leaves)
@@ -182,7 +182,7 @@
   (let [gate-res (verify-bip-admission-gates bip)
         bip-id (str (or (:bip-id bip) ""))]
     (if (or (str/blank? bip-id) (not (:ok? gate-res)))
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason :bip-admission-rejected
                   :bip-id bip-id
                   :missing-gates (:missing-gates gate-res)}
@@ -427,17 +427,17 @@
                                    (verify-party-sig a-pub (get-in claim [:auditor :signature]) payload))))]
      (cond
        (or (nil? bounty) (not= :locked (:status bounty)))
-       (let [diag {:effect :diagnose :reason :bounty-quorum-invalid :subnet-id sub-id :bounty-id bounty-id}
+       (let [diag {:fx/type :fx/diagnose :reason :bounty-quorum-invalid :subnet-id sub-id :bounty-id bounty-id}
              st' (update-in state [:diagnostics :bounty-quorum-invalid] (fnil inc 0))]
          {:ok? false :error :bounty-not-locked :state st' :effects [diag]})
 
        (not distinct-signers?)
-       (let [diag {:effect :diagnose :reason :sybil-bounty-claim-rejected :subnet-id sub-id :bounty-id bounty-id}
+       (let [diag {:fx/type :fx/diagnose :reason :sybil-bounty-claim-rejected :subnet-id sub-id :bounty-id bounty-id}
              st' (update-in state [:diagnostics :sybil-bounty-claim-rejected] (fnil inc 0))]
          {:ok? false :error :sybil-bounty-claim-rejected :state st' :effects [diag]})
 
        (not (and auditor-checks? sigs-valid?))
-       (let [diag {:effect :diagnose :reason :bounty-quorum-invalid :subnet-id sub-id :bounty-id bounty-id}
+       (let [diag {:fx/type :fx/diagnose :reason :bounty-quorum-invalid :subnet-id sub-id :bounty-id bounty-id}
              st' (update-in state [:diagnostics :bounty-quorum-invalid] (fnil inc 0))]
          {:ok? false :error :bounty-quorum-invalid :state st' :effects [diag]})
 
@@ -555,7 +555,7 @@
      (if (or (not (contains? tri-circles circle-id))
              (nil? member)
              (<= weight 0.0))
-       (let [diag {:effect :diagnose
+       (let [diag {:fx/type :fx/diagnose
                    :reason :unauthorized-circle-member
                    :subnet-id sub-id
                    :circle circle-id
@@ -575,7 +575,7 @@
                           :weight weight
                           :counterexample (:counterexample response)
                           :regression-vector reg-vec}
-                     diag {:effect :diagnose
+                     diag {:fx/type :fx/diagnose
                            :reason :paramount-objection-recorded
                            :subnet-id sub-id
                            :bip-id bip-id
@@ -594,7 +594,7 @@
                   :state st'
                   :effects [diag]})
                ;; Unsubstantiated objection -> emit counted diagnostic and record as non-blocking consent-by-absence-of-valid-objection
-               (let [diag {:effect :diagnose
+               (let [diag {:fx/type :fx/diagnose
                            :reason :unsubstantiated-objection-ignored
                            :subnet-id sub-id
                            :bip-id bip-id

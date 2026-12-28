@@ -161,7 +161,7 @@
                       parsed-statusz (core-mesh/parse-statusz-line statusz-line)]
                   (and all-valid?
                        (= diag-count corrupt-count)
-                       (= :diagnose (:effect last-ev))
+                       (= :fx/diagnose (:fx/type last-ev))
                        (= :corrupt-block-depth-repaired (:reason last-ev))
                        (= corrupt-count (:count last-ev))
                        (= corrupt-count (count (:hashes last-ev)))
@@ -374,7 +374,7 @@
                        (false? (:ok? r3))
                        (false? (:synced? r3))
                        (true? (:stalled? r3))
-                       (= :diagnose (get-in r3 [:diagnose :effect]))
+                       (= :fx/diagnose (get-in r3 [:diagnose :fx/type]))
                        (= :finalized-epoch-stalled (get-in r3 [:diagnose :reason]))
                        (= frozen-epoch (get-in r3 [:diagnose :finalized-epoch]))
                        (= (+ threshold-ms extra-stall-ms) (get-in r3 [:diagnose :stall-duration-ms]))

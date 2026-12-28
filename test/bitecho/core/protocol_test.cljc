@@ -302,7 +302,7 @@
                       deliver-eff (first (filter #(= :deliver-mail (:type %)) (:effects done)))
                       expected-body (str (str/join "\r\n" body-lines) "\r\n")]
                   (and (str/starts-with? (first (:responses relay-attempt)) "550")
-                       (some #(= :diagnose (:effect %)) (:effects relay-attempt))
+                       (some #(= :fx/diagnose (:fx/type %)) (:effects relay-attempt))
                        (= expected-body (:data-str deliver-eff))
                        (= ["simon@bitecho.org"] (:to deliver-eff))))))
 

@@ -22,6 +22,7 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
@@ -2222,7 +2223,7 @@
                   (swap! node-atom #(cond-> (browser/bump-browser-env2-counter % :env2-rejected-count)
                                       (not v2?) (browser/bump-browser-env2-counter :env2-v1-wire-retired)))
                   (inc-ls-diag! node-atom :p2p-signaling-rejected)
-                  (emit-browser-event! node-atom {:effect :diagnose
+                  (emit-browser-event! node-atom {:fx/type :fx/diagnose
                                                   :reason reason
                                                   :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)}))
                 (let [pin-env (assoc bind-ev :from (or sender-pk (:from env)))
@@ -2230,7 +2231,7 @@
                                      pin-env env2-kind nil {:authenticated? verified?})]
                   (cond
                     (:last-env2-downgrade-rejected? updated)
-                    (emit-browser-event! node-atom {:effect :diagnose
+                    (emit-browser-event! node-atom {:fx/type :fx/diagnose
                                                     :reason (or (:last-env2-downgrade-reason updated) :env2-v1-wire-retired)
                                                     :peer sender-pk :session-id sid :timestamp-ms (.now js/Date)})
                     (browser/p2p-link-bind-admissible? sess sender-pk verified?)
@@ -6562,7 +6563,7 @@
   (when na
     (inc-ls-diag! na reason)
     (swap! na update-in [:diagnostics reason] inc0))
-  {:effect :diagnose :reason reason :detail detail})
+  {:fx/type :fx/diagnose :reason reason :detail detail})
 
 (defn- parse-browser-kem-seq
   [raw]
@@ -6651,7 +6652,7 @@
             res (if (= :invalid parsed-seq)
                   {:ok? false
                    :error :invalid-kem-seq
-                   :diagnose {:effect :diagnose :reason :invalid-kem-seq}}
+                   :diagnose {:fx/type :fx/diagnose :reason :invalid-kem-seq}}
                   (kp/derive-deterministic-kem-keys-from-provider
                    (cond-> {:key-provider provider
                             :member-id pub-hex
@@ -6925,7 +6926,7 @@
             merged (backup/merge-restored-state st (:payload unpacked) obs-hwm)
             next-node (swap! na assoc :light-state (:state merged))]
         (persist-node-state! next-node)
-        (doseq [e (:effects merged) :when (= :diagnose (:effect e))]
+        (doseq [e (:effects merged) :when (fx/diagnose? e)]
           (record-browser-backup-diag! na (:reason e) e))
         (clj->js (browser/format-backup-restore-success unpacked merged))))))
 

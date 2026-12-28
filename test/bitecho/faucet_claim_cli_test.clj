@@ -104,7 +104,7 @@
                       res (faucet/build-spend-dac-claim-request req)]
                   (and (false? (:ok? res))
                        (keyword? (:error res))
-                       (some #(= :diagnose (:effect %)) (:effects res))))))
+                       (some #(= :fx/diagnose (:fx/type %)) (:effects res))))))
 
 (deftest test-cli-parse-faucet-claim-verb-and-flags
   (testing "faucet-claim parses flags, desugars cleanly to ctl, and registers --faucet-url / --invite-code in inventory"
@@ -137,13 +137,13 @@
           st0 (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
           bad-missing (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
           bad-url (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"
-                                                        "invite_code" "INV-1"
-                                                        "faucet_url" "ftp://evil.example"})
+                                                      "invite_code" "INV-1"
+                                                      "faucet_url" "ftp://evil.example"})
           ok-prep (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"
-                                                        "invite_code" "INV-1"})]
+                                                      "invite_code" "INV-1"})]
       (is (false? (:ok? bad-missing)))
       (is (= 1 (get-in bad-missing [:state :diagnostics :faucet-claim-invalid-request])))
-      (is (some #(= :diagnose (:effect %)) (:effects bad-missing)))
+      (is (some #(= :fx/diagnose (:fx/type %)) (:effects bad-missing)))
       (is (false? (:ok? bad-url)))
       (is (= 1 (get-in bad-url [:state :diagnostics :faucet-claim-invalid-request])))
       (is (true? (:ok? ok-prep)))
@@ -164,7 +164,7 @@
         (is (false? (get-in fail-commit [:response "claimed"])))
         (is (= 403 (get-in fail-commit [:response "http_status"])))
         (is (= 1 (get-in fail-commit [:state :diagnostics :faucet-claim-failed])))
-        (is (some #(= :diagnose (:effect %)) (:effects fail-commit)))
+        (is (some #(= :fx/diagnose (:fx/type %)) (:effects fail-commit)))
         (is (true? (get-in ok-commit [:response "ok"])))
         (is (true? (get-in ok-commit [:response "claimed"])))
         (is (= "dac-001" (get-in ok-commit [:response "dac_id"])))

@@ -172,7 +172,7 @@
                       sz (server-shared/server-env2-metrics->statusz-map m)]
                   (and (= :v1 (:wire-version res))
                        (= :fallback-v1 (get-in res [:metric-event :type]))
-                       (= :diagnose (get-in res [:diagnose :effect]))
+                       (= :fx/diagnose (get-in res [:diagnose :fx/type]))
                        (= 0 (get sz "env2_tx_count"))
                        (= 1 (get sz "env2_fallback_v1_count"))))))
 
@@ -282,7 +282,7 @@
       (is (= :v2 (:wire-version tx-b)))
       (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-b) "env2_tx_count")))
       (is (= :v1 (:wire-version tx-c)))
-      (is (= :diagnose (get-in tx-c [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in tx-c [:diagnose :fx/type])))
       (is (= 1 (get (server-shared/server-env2-metrics->statusz-map m-c) "env2_fallback_v1_count"))))))
 
 #?(:clj

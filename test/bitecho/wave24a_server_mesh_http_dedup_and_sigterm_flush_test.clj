@@ -51,7 +51,7 @@
                                  (and (= (:state plan) chosen-st)
                                       (= (:state-dir plan) state-dir)
                                       (= 1 (count (:effects plan)))
-                                      (= :diagnose (:effect (first (:effects plan))))
+                                      (= :fx/diagnose (:fx/type (first (:effects plan))))
                                       (= :pointer-snapshot-shutdown-flushed (:reason (first (:effects plan)))))
                                  (empty? (:effects plan))))))
           res (tc/quick-check 150 prop-flush)]

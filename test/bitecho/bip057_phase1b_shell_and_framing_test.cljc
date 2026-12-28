@@ -129,7 +129,7 @@
                                     :split-policy {:burn-bps 100 :operator-bps 9900 :subnet-bps 0}}})]
       (is (= 7 (:generation (:state replayed))))
       (is (= 42 (:lease-seq (:state replayed))))
-      (is (some #(and (= :diagnose (:effect %)) (= :rpc-invalid-split-policy (:reason %))) fx-bad-sp)))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-invalid-split-policy (:reason %))) fx-bad-sp)))))
 
 (deftest end-to-end-paid-plugin-gateway-and-sci-flow-test
   (testing "BIP-057 Phase 1b: full paid plugin flow (gateway reserve -> plugin admit -> liveness -> SCI eval -> gateway commit -> dual-sig receipt + lifecycle cancel release)"
@@ -293,7 +293,7 @@
                  :allow-paid-billing? true})
           spec (plugin-rpc/resolve-plugin-service-spec vres {})
           [gw1 fx1] (gw/transition-gateway (gw/init-gateway-state {}) {:type :register-service :service spec})
-          diag1 (first (filter #(= :diagnose (:effect %)) fx1))]
+          diag1 (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
       (is (true? (:ok? vres)))
       (is (nil? (get-in gw1 [:services "echo-calc"])))
       (is (= :rpc-missing-recipient-principal (:reason diag1)))))

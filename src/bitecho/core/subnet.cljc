@@ -83,7 +83,7 @@
                (not (str/blank? (:subnet/id policy))))
     {:ok? false
      :error :malformed-subnet-policy
-     :effects [{:effect :diagnose :reason :malformed-subnet-policy}]}
+     :effects [{:fx/type :fx/diagnose :reason :malformed-subnet-policy}]}
     (let [sid (:subnet/id policy)
           parent-id (:subnet/parent-id policy)
           gate (:subnet/gate policy)
@@ -99,57 +99,57 @@
         (not (contains? #{:permissionless :permissioned} gate-mode))
         {:ok? false
          :error :invalid-gate-mode
-         :effects [{:effect :diagnose :reason :invalid-gate-mode :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :invalid-gate-mode :subnet sid}]}
 
         (not (contains? #{:open :allowlist :dac :mtls-cert :min-stake} admission))
         {:ok? false
          :error :invalid-gate-admission
-         :effects [{:effect :diagnose :reason :invalid-gate-admission :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :invalid-gate-admission :subnet sid}]}
 
         (and (= gate-mode :permissioned) (= admission :open))
         {:ok? false
          :error :permissioned-cannot-use-open-admission
-         :effects [{:effect :diagnose :reason :permissioned-cannot-use-open-admission :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :permissioned-cannot-use-open-admission :subnet sid}]}
 
         (not (contains? #{:none :burn-only :full-settlement} econ-mode))
         {:ok? false
          :error :invalid-economy-mode
-         :effects [{:effect :diagnose :reason :invalid-economy-mode :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :invalid-economy-mode :subnet sid}]}
 
         (not (contains? #{:gossip-crdt :streamlet-bft :leader-election} ptr-rep))
         {:ok? false
          :error :invalid-pointer-replication
-         :effects [{:effect :diagnose :reason :invalid-pointer-replication :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :invalid-pointer-replication :subnet sid}]}
 
         (not (contains? #{:eager-push :pull-on-demand} blob-rep))
         {:ok? false
          :error :invalid-blob-replication
-         :effects [{:effect :diagnose :reason :invalid-blob-replication :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :invalid-blob-replication :subnet sid}]}
 
         (and (contains? #{:streamlet-bft :leader-election} ptr-rep)
              (not= gate-mode :permissioned))
         {:ok? false
          :error :consensus-requires-permissioned-gate
-         :effects [{:effect :diagnose :reason :consensus-requires-permissioned-gate :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :consensus-requires-permissioned-gate :subnet sid}]}
 
         (and (= admission :min-stake)
              (not (contains? #{:burn-only :full-settlement} econ-mode)))
         {:ok? false
          :error :min-stake-requires-economy
-         :effects [{:effect :diagnose :reason :min-stake-requires-economy :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :min-stake-requires-economy :subnet sid}]}
 
         (and (= econ-mode :full-settlement)
              (nil? parent-id)
              (not (config/root-subnet-id? sid)))
         {:ok? false
          :error :full-settlement-requires-anchor
-         :effects [{:effect :diagnose :reason :full-settlement-requires-anchor :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :full-settlement-requires-anchor :subnet sid}]}
 
         (and (some? gen-cid)
              (not= (normalize-hex gen-cid) (policy-cid policy)))
         {:ok? false
          :error :genesis-policy-cid-mismatch
-         :effects [{:effect :diagnose :reason :genesis-policy-cid-mismatch :subnet sid}]}
+         :effects [{:fx/type :fx/diagnose :reason :genesis-policy-cid-mismatch :subnet sid}]}
 
         :else
         (let [c-pol (:subnet/confidentiality policy)
@@ -901,7 +901,7 @@
         (if-not (:admitted? adm)
           (let [err (:error adm)
                 rate-limited? (= :self-path-owner-blob-rate-limited err)
-                diag {:effect :diagnose
+                diag {:fx/type :fx/diagnose
                       :reason (if rate-limited? :self-path-owner-blob-rate-limited :subnet-gate-rejected)
                       :error err
                       :subnet sid}
@@ -932,7 +932,7 @@
               (let [raw-err (:error pay-res)
                     err (if (= :insufficient-burn-floor raw-err) :insufficient-burn raw-err)
                     diag-key (if (= :insufficient-burn err) :insufficient-burn err)
-                    diag {:effect :diagnose
+                    diag {:fx/type :fx/diagnose
                           :reason (if (= :insufficient-burn err) :insufficient-subnet-burn err)
                           :subnet sid
                           :required burn-floor
@@ -1025,11 +1025,11 @@
                       (and requires-target-blob? (not (:hit? pre-blob-read)))
                       (let [diag (cond
                                    is-anchor-path?
-                                   {:effect :diagnose :reason :missing-anchor-blob :subnet sid :target target-cid}
+                                   {:fx/type :fx/diagnose :reason :missing-anchor-blob :subnet sid :target target-cid}
                                    is-witness-path?
-                                   {:effect :diagnose :reason :forbidden-witness-descriptor-publish :subnet sid :target target-cid}
+                                   {:fx/type :fx/diagnose :reason :forbidden-witness-descriptor-publish :subnet sid :target target-cid}
                                    :else
-                                   {:effect :diagnose :reason :missing-target-blob :subnet sid :target target-cid})]
+                                   {:fx/type :fx/diagnose :reason :missing-target-blob :subnet sid :target target-cid})]
                         {:state (cond-> (assoc-in inst1 [:data :blobs] (:store pre-blob-read))
                                   is-anchor-path? (update-in [:diagnostics :anchor-rejected] inc0)
                                   is-witness-path? (update-in [:diagnostics :forbidden-witness-descriptor-publish] inc0))
@@ -1062,7 +1062,7 @@
                                                           {:pointer prev-ptr :state-root prev-decoded :target prev-target})]
                                          (verify-subnet-anchor ptr (:blob pre-blob-read) ctx prev-entry)))]
                         (if (and is-anchor-path? (not (:ok? anchor-v)))
-                          (let [diag {:effect :diagnose :reason :anchor-rejected :error (:error anchor-v) :subnet sid :pointer ptr}]
+                          (let [diag {:fx/type :fx/diagnose :reason :anchor-rejected :error (:error anchor-v) :subnet sid :pointer ptr}]
                             {:state (update-in inst1 [:diagnostics :anchor-rejected] inc0)
                              :applied? false
                              :error (:error anchor-v)
@@ -1105,7 +1105,7 @@
                                      :effects (into (conj (vec (:effects res)) rep-eff) (:effects anc-res))})
                                   ;; "subnet/policy" cannot be tombstoned and must have its target Blob present & valid BEFORE recording Pointer!
                                   (if (nil? (:pointer/target valid-ptr))
-                                    (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
+                                    (let [diag {:fx/type :fx/diagnose :reason :invalid-policy-update :subnet sid}]
                                       {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
                                        :applied? false
                                        :error :invalid-policy-update
@@ -1135,7 +1135,7 @@
                                                                  (dissoc :subnet/genesis-policy-cid)))
                                                   v-pol (validate-subnet-policy merged-pol)]
                                               (if-not (and (:ok? v-pol) (= sid (:subnet/id merged-pol)))
-                                                (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
+                                                (let [diag {:fx/type :fx/diagnose :reason :invalid-policy-update :subnet sid}]
                                                   {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
                                                    :applied? false
                                                    :error :invalid-policy-update
@@ -1186,7 +1186,7 @@
                         creds (merge anc-cfg (:anchoring-creds inst1) event)]
                     (if-not (or (:authority-privkey creds) (:quorum-signers creds))
                       {:state inst1 :applied? false :error :missing-anchoring-credentials
-                       :effects [{:effect :diagnose :reason :missing-anchoring-credentials :subnet sid}]}
+                       :effects [{:fx/type :fx/diagnose :reason :missing-anchoring-credentials :subnet sid}]}
                       (apply-subnet-anchor
                        inst1 sid policy anc-cfg creds
                        (long (or (:child-epoch event)
@@ -1210,7 +1210,7 @@
                       (apply-subnet-anchor inst1 sid policy anc-cfg creds next-epoch now-ms)
                       {:state inst1 :applied? false :effects []}))
 
-                  (let [diag {:effect :diagnose :reason :unknown-subnet-event :subnet sid :event-type etype}]
+                  (let [diag {:fx/type :fx/diagnose :reason :unknown-subnet-event :subnet sid :event-type etype}]
                     {:state inst1 :applied? false :error :unknown-subnet-event :effects [diag]}))))))))))
 
 ;; =============================================================================

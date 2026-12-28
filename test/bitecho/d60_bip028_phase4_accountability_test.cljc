@@ -96,7 +96,7 @@
                                  stale-counted? (if matching?
                                                   (not (:in-flight? guard'))
                                                   (and (> (:stale-releases guard') (:stale-releases guard))
-                                                       (some #(= :diagnose (:effect %)) effs)))
+                                                       (some #(= :fx/diagnose (:fx/type %)) effs)))
                                  untorn? (if (and matching? active-bytes)
                                            (= (:expected-hex active-bytes)
                                               (fcore/bytes->hex (:view active-bytes)))

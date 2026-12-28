@@ -109,7 +109,7 @@
 
 (defn- fail-diagnose
   [error extra]
-  (let [diag (merge {:effect :diagnose :type :diagnose :reason error} extra)]
+  (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason error} extra)]
     {:ok? false
      :error error
      :diagnose diag}))
@@ -712,7 +712,7 @@
        :status 410
        :error :legacy-http-sunset
        :hint "Legacy HTTP protocol routes are sunset; use POST /relay/v1/send (:rpc-req) or UDP wire RPC."
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :legacy-http-sunset
                   :path p}}
@@ -722,7 +722,7 @@
        :status 402
        :error :voucher-required
        :hint "Use POST /relay/v1/send (:rpc-req) or UDP wire RPC with a signed Spend-DAC :voucher."
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :voucher-required
                   :path p}}
@@ -757,7 +757,7 @@
     {:route :none
      :http-sockets-opened 0
      :error :no-transport-available
-     :diagnose {:effect :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :type :diagnose
                 :reason :no-transport-available}}))
 
@@ -768,7 +768,7 @@
                  :statusz :statusz-http-fallback
                  :chain-state :chain-state-http-fallback
                  :rpc-http-fallback)]
-    {:effect :diagnose
+    {:fx/type :fx/diagnose
      :type :diagnose
      :reason reason
      :op op
@@ -806,7 +806,7 @@
        :reason :relay-chain-state-stale-quorum
        :detail :network-generation-regression
        :next-unchanged prev-unchanged
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :relay-chain-state-stale-quorum
                   :detail :network-generation-regression
@@ -825,7 +825,7 @@
        :reason :relay-chain-state-stale-quorum
        :detail :epoch-regression
        :next-unchanged prev-unchanged
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :relay-chain-state-stale-quorum
                   :detail :epoch-regression
@@ -839,7 +839,7 @@
            :reason :relay-chain-state-stale-quorum
            :detail :epoch-pinned
            :next-unchanged next-u
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :relay-chain-state-stale-quorum
                       :detail :epoch-pinned
@@ -885,7 +885,7 @@
         {:order []
          :explicit-http? true
          :error :no-transport-available
-         :diagnose {:effect :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :no-transport-available
                     :op op}})
@@ -913,7 +913,7 @@
       {:order []
        :explicit-http? false
        :error :no-transport-available
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :no-transport-available
                   :op op}})))
@@ -950,7 +950,7 @@
             rid (str req-id)]
         (if (contains? (:pending st) rid)
           [(update-in st [:diagnostics :duplicate-req-id] (fnil inc 0))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :duplicate-rpc-req-id
              :req-id rid
@@ -980,14 +980,14 @@
         (cond
           (nil? raw-gen)
           [(update-in st [:diagnostics :dropped] (fnil inc 0))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :missing-rpc-gen
              :req-id rid}]]
 
           (< (long raw-gen) cur-gen)
           [(update-in st [:diagnostics :stale-ignored] (fnil inc 0))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :stale-rpc-response
              :req-id rid
@@ -996,7 +996,7 @@
 
           (not (contains? (:pending st) rid))
           [(update-in st [:diagnostics :dropped] (fnil inc 0))
-           [{:effect :diagnose
+           [{:fx/type :fx/diagnose
              :type :diagnose
              :reason :unknown-rpc-req-id
              :req-id rid
@@ -1027,7 +1027,7 @@
                                       :op (:op entry)
                                       :gen (:gen entry)
                                       :res (make-rpc-res rid false {} :rpc-timeout)}
-                                     {:effect :diagnose
+                                     {:fx/type :fx/diagnose
                                       :type :diagnose
                                       :reason :rpc-timeout
                                       :req-id rid
@@ -1048,7 +1048,7 @@
                                   :op (:op entry)
                                   :gen cur-gen
                                   :res (make-rpc-res rid false {} reason)}
-                                 {:effect :diagnose
+                                 {:fx/type :fx/diagnose
                                   :type :diagnose
                                   :reason :rpc-transport-reset
                                   :req-id rid
@@ -1059,7 +1059,7 @@
         [st' effs])
 
       [(update-in st [:diagnostics :dropped] (fnil inc 0))
-       [{:effect :diagnose
+       [{:fx/type :fx/diagnose
          :type :diagnose
          :reason :unknown-rpc-client-event
          :event-type (:type event)}]])))
@@ -1218,7 +1218,7 @@
            {:ok? false
             :voucher nil
             :error :storage-voucher-ineligible
-            :diagnose {:effect :diagnose
+            :diagnose {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :storage-voucher-ineligible
                        :op op-kw
@@ -1238,7 +1238,7 @@
              {:ok? false
               :voucher nil
               :error reason
-              :diagnose {:effect :diagnose
+              :diagnose {:fx/type :fx/diagnose
                          :type :diagnose
                          :reason reason
                          :op op-kw
@@ -1312,7 +1312,7 @@
            :needs-sign? false
            :state base-st
            :error :storage-voucher-auto-provision-skipped
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :storage-voucher-auto-provision-skipped
                       :cause :missing-signing-key
@@ -1324,7 +1324,7 @@
            :needs-sign? false
            :state base-st
            :error :storage-voucher-auto-provision-skipped
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :storage-voucher-auto-provision-skipped
                       :cause :epoch-not-synced
@@ -1386,7 +1386,7 @@
        :provisioned? false
        :state (:state prep-res)
        :error :storage-voucher-auto-provision-skipped
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :storage-voucher-auto-provision-skipped
                   :cause :missing-signing-key
@@ -1884,7 +1884,7 @@
 
       (= mode :shadow)
       (let [would-charge (if covered-by-voucher? 0 raw-cost)
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason :storage-rpc-meter-shadow
                   :op op
@@ -1999,7 +1999,7 @@
               (let [handler (get-in ctx [:handlers op])]
                 (if-not (fn? handler)
                   (assoc (make-rpc-res (:req-id req) false {} :rpc-handler-not-configured)
-                         :diagnose {:effect :diagnose
+                         :diagnose {:fx/type :fx/diagnose
                                     :type :diagnose
                                     :reason :rpc-handler-not-configured
                                     :op op})

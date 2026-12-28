@@ -163,7 +163,7 @@
                            (storage/pack-encrypted-state pack-opts))]
             (if-not (:ok? pack-res)
               (let [reason (:error pack-res)
-                    diag {:effect :diagnose
+                    diag {:fx/type :fx/diagnose
                           :type :diagnose
                           :reason reason
                           :path path
@@ -221,7 +221,7 @@
                                  :media-type (:blob/media-type blob)
                                  :tier :active-pointer})]
                 (if local-only?
-                  (let [diag {:effect :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :storage-put-local-only
                               :cid cid
@@ -1127,7 +1127,7 @@
                   "path" path
                   "cid" explicit-cid
                   "hint" "Pass either --cid <cid> or --path <path>, not both."}
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :artifact-get-conflicting-targets
                   :subnet subnet
                   :path path
@@ -1229,7 +1229,7 @@
                                 "path" path
                                 "diagnose" diag}
                          cid (assoc "cid" cid))
-             :effects [{:effect :diagnose
+             :effects [{:fx/type :fx/diagnose
                         :reason :pointer-verify-failed
                         :verify-error (:error ptr-v)
                         :subnet subnet
@@ -1859,7 +1859,7 @@
             eff-floor (max local-floor r-seq)
             next-cmd (assoc m "min_remote_seq" merged-remote)]
         (if (> r-seq local-prev-seq)
-          (let [diag {:effect :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :reason :artifact-put-remote-seq-synced
                       :subnet eff-sub
                       :path norm-path
@@ -1904,7 +1904,7 @@
       :else
       (let [err-k (or (when (map? lookup-res) (or (:error lookup-res) (:error-kw lookup-res)))
                       :remote-pointer-seq-lookup-failed)
-            diag (cond-> {:effect :diagnose
+            diag (cond-> {:fx/type :fx/diagnose
                           :reason :artifact-put-remote-seq-lookup-failed
                           :subnet eff-sub
                           :path norm-path
@@ -1938,7 +1938,7 @@
      :state (common/bump-diag state :stale-remote-pointer-ignored)
      :error :stale-remote-pointer
      :pointer existing-ptr
-     :diagnose {:effect :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :reason :stale-remote-pointer
                 :kind diag-kind
                 :subnet p-sub
@@ -1952,7 +1952,7 @@
      :state (common/bump-diag state :remote-pointer-equivocation)
      :error :remote-pointer-equivocation
      :pointer existing-ptr
-     :diagnose {:effect :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :reason :remote-pointer-equivocation
                 :kind diag-kind
                 :subnet p-sub
@@ -2268,7 +2268,7 @@
       {:ok? false
        :state state
        :error (:error v)
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason (if (= :remote-blob-cid-mismatch (:error v))
                             :remote-blob-cid-mismatch
                             :remote-pointer-verify-failed)
@@ -2285,7 +2285,7 @@
           {:ok? false
            :state state
            :error :remote-blob-cid-mismatch
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :remote-blob-cid-mismatch
                       :kind kind
                       :expected-cid cid
@@ -2361,7 +2361,7 @@
       {:ok? false
        :state (common/bump-diag state :remote-pointer-verify-failed)
        :error (or (:error v) :remote-pointer-verify-failed)
-       :diagnose {:effect :diagnose :reason (or (:error v) :remote-pointer-verify-failed) :kind list-kind}}
+       :diagnose {:fx/type :fx/diagnose :reason (or (:error v) :remote-pointer-verify-failed) :kind list-kind}}
       (let [ptr (:pointer v)
             p-sub (str (:pointer/subnet ptr))
             p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
@@ -2429,7 +2429,7 @@
               (common/bump-diag state :artifact-list-readthrough-truncated)
               state)
         eff0 (if truncated?
-               [{:effect :diagnose
+               [{:fx/type :fx/diagnose
                  :reason :artifact-list-readthrough-truncated
                  :subnet subnet
                  :total total
@@ -2444,7 +2444,7 @@
            (-> acc
                (update :state common/bump-diag :remote-pointer-verify-failed)
                (update :failed-count inc)
-               (update :effects conj {:effect :diagnose
+               (update :effects conj {:fx/type :fx/diagnose
                                       :reason :remote-pointer-missing-path
                                       :kind :artifact-list
                                       :subnet subnet}))
@@ -2460,7 +2460,7 @@
                    (assoc :state (:state hyd))
                    (update :stale-ignored-count (fnil inc 0))
                    (update :effects conj (or (:diagnose hyd)
-                                             {:effect :diagnose
+                                             {:fx/type :fx/diagnose
                                               :reason :stale-remote-pointer
                                               :kind :artifact-list
                                               :subnet subnet})))
@@ -2471,7 +2471,7 @@
                    (update :equivocation-count (fnil inc 0))
                    (update :failed-count inc)
                    (update :effects conj (or (:diagnose hyd)
-                                             {:effect :diagnose
+                                             {:fx/type :fx/diagnose
                                               :reason :remote-pointer-equivocation
                                               :kind :artifact-list
                                               :subnet subnet})))
@@ -2481,7 +2481,7 @@
                    (assoc :state (:state hyd))
                    (update :failed-count inc)
                    (update :effects conj (or (:diagnose hyd)
-                                             {:effect :diagnose
+                                             {:fx/type :fx/diagnose
                                               :reason (or (:error hyd) :remote-pointer-verify-failed)
                                               :kind :artifact-list
                                               :subnet subnet}))))))))
@@ -2508,7 +2508,7 @@
               (common/bump-diag state :artifact-list-readthrough-truncated)
               state)
         eff0 (if truncated?
-               [{:effect :diagnose
+               [{:fx/type :fx/diagnose
                  :reason :artifact-list-readthrough-truncated
                  :subnet subnet
                  :total total
@@ -2523,7 +2523,7 @@
            (-> acc
                (update :state common/bump-diag :remote-pointer-verify-failed)
                (update :failed-count inc)
-               (update :effects conj {:effect :diagnose
+               (update :effects conj {:fx/type :fx/diagnose
                                       :reason :remote-pointer-missing-path
                                       :kind :storage-list
                                       :subnet subnet}))
@@ -2539,7 +2539,7 @@
                    (assoc :state (:state hyd))
                    (update :stale-ignored-count (fnil inc 0))
                    (update :effects conj (or (:diagnose hyd)
-                                             {:effect :diagnose
+                                             {:fx/type :fx/diagnose
                                               :reason :stale-remote-pointer
                                               :kind :storage-list
                                               :subnet subnet})))
@@ -2550,7 +2550,7 @@
                    (update :equivocation-count (fnil inc 0))
                    (update :failed-count inc)
                    (update :effects conj (or (:diagnose hyd)
-                                             {:effect :diagnose
+                                             {:fx/type :fx/diagnose
                                               :reason :remote-pointer-equivocation
                                               :kind :storage-list
                                               :subnet subnet})))
@@ -2560,7 +2560,7 @@
                    (assoc :state (:state hyd))
                    (update :failed-count inc)
                    (update :effects conj (or (:diagnose hyd)
-                                             {:effect :diagnose
+                                             {:fx/type :fx/diagnose
                                               :reason (or (:error hyd) :remote-pointer-verify-failed)
                                               :kind :storage-list
                                               :subnet subnet}))))))))
@@ -2592,7 +2592,7 @@
               (common/bump-diag state :capability-list-readthrough-truncated)
               state)
         effs (if truncated?
-               [{:effect :diagnose
+               [{:fx/type :fx/diagnose
                  :reason :capability-list-readthrough-truncated
                  :subnet subnet
                  :total total
@@ -2696,7 +2696,7 @@
       {:ok? false
        :state (common/bump-diag state :remote-blob-cid-mismatch)
        :error :remote-blob-cid-mismatch
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :remote-blob-cid-mismatch
                   :kind :artifact-cid
                   :expected-cid cid
@@ -2776,7 +2776,7 @@
        :effects []}
       (let [failure-type (if (= 403 status) :capability-denied :remote-pointer-publish-failed)
             err-str (if (= 403 status) "capability-denied" "remote-pointer-publish-failed")
-            diag {:effect :diagnose
+            diag {:fx/type :fx/diagnose
                   :type :diagnose
                   :reason failure-type
                   :status status

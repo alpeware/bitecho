@@ -140,18 +140,18 @@
                  ["64-hex-raw" (:raw-hex bob) (:spki-hex bob)]
                  ["petname" "bob" (:spki-hex bob)]]]
           (let [res (hub-dispatch/handle-command st
-                                               {"cmd" "transfer"
-                                                "receiver" target
-                                                "amount" 1000}
-                                               (:priv alice))]
+                                                 {"cmd" "transfer"
+                                                  "receiver" target
+                                                  "amount" 1000}
+                                                 (:priv alice))]
             (is (true? (get-in res [:response "ok"])) (str "transfer should succeed for " label))
             (is (= expected-recv (get-in res [:response "receiver"])) (str "normalized receiver for " label))
             (is (= 2 (count (:net-envelopes res))) (str "gossip + deliver envelopes for " label))))
         (let [bad-res (hub-dispatch/handle-command st
-                                                 {"cmd" "transfer"
-                                                  "receiver" "ech1badchecksum000"
-                                                  "amount" 1000}
-                                                 (:priv alice))]
+                                                   {"cmd" "transfer"
+                                                    "receiver" "ech1badchecksum000"
+                                                    "amount" 1000}
+                                                   (:priv alice))]
           (is (false? (get-in bad-res [:response "ok"])))
           (is (= "unknown-petname" (get-in bad-res [:response "error"])))
           (is (empty? (:net-envelopes bad-res))))))))
@@ -176,10 +176,10 @@
                                             :petname ["peer-x" spki-hex])
                         resolved (hub-common/resolve-counterparty st target)
                         tx-res (hub-dispatch/handle-command st
-                                                          {"cmd" "transfer"
-                                                           "receiver" target
-                                                           "amount" amount}
-                                                          (:priv alice))]
+                                                            {"cmd" "transfer"
+                                                             "receiver" target
+                                                             "amount" amount}
+                                                            (:priv alice))]
                     (and (true? (:ok? resolved))
                          (= expected (:pubkey resolved))
                          (true? (get-in tx-res [:response "ok"]))
@@ -193,10 +193,10 @@
     (prop/for-all [bad-target gen-invalid-target]
                   (let [resolved (hub-common/resolve-counterparty st bad-target)
                         tx-res (hub-dispatch/handle-command st
-                                                          {"cmd" "transfer"
-                                                           "receiver" bad-target
-                                                           "amount" 100}
-                                                          (:priv alice))]
+                                                            {"cmd" "transfer"
+                                                             "receiver" bad-target
+                                                             "amount" 100}
+                                                            (:priv alice))]
                     (and (false? (:ok? resolved))
                          (string? (:error resolved))
                          (false? (get-in tx-res [:response "ok"]))
@@ -245,7 +245,7 @@
             (is (empty? (:net-envelopes res)) (str verb " must emit 0 net-envelopes when locked"))
             (is (= idx (get-in res [:state :diagnostics :keystore-locked-write-rejected]))
                 (str verb " must increment :keystore-locked-write-rejected diagnostic counter"))
-            (is (some #(and (= :diagnose (:effect %))
+            (is (some #(and (= :fx/diagnose (:fx/type %))
                             (= :keystore-locked-write-rejected (:reason %)))
                       (:effects res))
                 (str verb " must emit counted :diagnose effect"))
@@ -268,7 +268,7 @@
         (is (= 5 (get-in res [:response "last_relay_seq"])))
         (is (not (contains? (:response res) "ack_request")))
         (is (= 1 (get-in res [:state :diagnostics :keystore-locked-ack-skipped])))
-        (is (some #(and (= :diagnose (:effect %))
+        (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :keystore-locked-ack-skipped (:reason %))
                         (= 5 (:max-relay-seq %)))
                   (:effects res)))))))
@@ -299,7 +299,7 @@
                                               prev-cnt (long (or (get-in st [:diagnostics :keystore-locked-write-rejected]) 0))
                                               next-cnt (long (or (get-in res [:state :diagnostics :keystore-locked-write-rejected]) 0))
                                               diag-ok? (boolean
-                                                        (some #(and (= :diagnose (:effect %))
+                                                        (some #(and (= :fx/diagnose (:fx/type %))
                                                                     (= :keystore-locked-write-rejected (:reason %)))
                                                               (:effects res)))]
                                           {:st (:state res)
@@ -369,11 +369,11 @@
         (let [nested-params {"args" {"help" true "receiver" (:spki-hex bob) "amount" 100}}
               r-disp (browser-cli/dispatch-browser-cli st0 "transfer" nested-params (:priv alice))
               r-core (hub-dispatch/handle-command (:light-state st0)
-                                                {"cmd" "transfer"
-                                                 "args" {"help" "true"
-                                                         "receiver" (:spki-hex bob)
-                                                         "amount" 100}}
-                                                (:priv alice))]
+                                                  {"cmd" "transfer"
+                                                   "args" {"help" "true"
+                                                           "receiver" (:spki-hex bob)
+                                                           "amount" 100}}
+                                                  (:priv alice))]
           (is (true? (:ok? r-disp)))
           (is (true? (get-in r-disp [:response "help"])))
           (is (= "transfer" (get-in r-disp [:response "verb"])))

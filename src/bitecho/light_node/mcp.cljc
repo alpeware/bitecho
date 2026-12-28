@@ -861,7 +861,7 @@
       {:ok? false
        :error :non-loopback-mcp-bind-rejected
        :host host
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :non-loopback-mcp-bind-rejected
                   :detail (str "refusing-non-loopback-mcp-host:" host)}]}
 
@@ -869,7 +869,7 @@
       {:ok? false
        :error :invalid-mcp-port
        :port raw-port
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :invalid-mcp-port
                   :detail (str "invalid-mcp-port:" raw-port)}]}
 
@@ -903,7 +903,7 @@
       {:ok? false
        :status 403
        :error :mcp-http-origin-rejected
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :mcp-http-origin-rejected
                   :detail (str "rejected-origin:" origin)}]}
 
@@ -911,7 +911,7 @@
       {:ok? false
        :status 413
        :error :mcp-http-body-too-large
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :mcp-http-body-too-large
                   :detail (str "body-bytes-" sz "-exceeds-" max-mcp-http-body-bytes)}]}
 
@@ -928,7 +928,7 @@
       {:ok? false
        :status 405
        :error :method-not-allowed
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :mcp-http-method-not-allowed
                   :detail (str m " " clean-path)}]}
 

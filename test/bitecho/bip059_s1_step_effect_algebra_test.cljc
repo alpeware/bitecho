@@ -10,6 +10,7 @@
      modules, and repo-wide `update-in ... :diagnostics` ceiling `<= 843` (`d0161f8` baseline)."
   (:require [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
+            [bitecho.schema :as schema]
             [bitecho.shell :as shell]
             [bitecho.util.bucket :as bucket]
             [bitecho.util.window :as window]
@@ -17,6 +18,7 @@
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -80,6 +82,39 @@
       (is (= :fx/diagnose (:fx/type u2)))
       (is (= :unknown-effect-kind (:code u2))))))
 
+(defspec ^{:doc "BIP-060 W2-A: schema/effect-registry validates all 10 :fx/* families, rejects SC-4a persist secrets, and fx/diagnose? recognizes canonical + legacy diagnose."}
+  prop-schema-effect-registry-and-diagnose-pred 50
+  (prop/for-all [fam (gen/elements (vec schema/effect-families))
+                 code (gen/elements [:bad-sig :stale-gen :rate-limited :invalid-input])
+                 secret-k (gen/elements (vec schema/forbidden-persist-secret-keys))]
+                (let [eff {:fx/type fam :op :test-op}
+                      conf (schema/conform-effect eff)
+                      bad-persist {:fx/type :fx/persist :payload {(keyword secret-k) "x"}}
+                      bad-conf (schema/conform-effect bad-persist)]
+                  (and (true? (:ok? conf))
+                       (true? (schema/valid-effect? eff))
+                       (false? (:ok? bad-conf))
+                       (= :secret-persist-rejected (:error bad-conf))
+                       (false? (schema/valid-effect? bad-persist))
+                       (true? (fx/diagnose? {:fx/type :fx/diagnose :code code}))
+                       (true? (fx/diagnose? {:effect :diagnose :reason code}))
+                       (= (= fam :fx/diagnose) (fx/diagnose? eff))))))
+
+(deftest schema-effect-registry-single-source-test
+  (testing "BIP-060 W2-A: schema/effect-registry defines all 10 canonical :fx/* families with :doc/:req/:opt and matches fx/effect-families"
+    (is (= #{:fx/send :fx/stream :fx/cas :fx/persist :fx/crypto
+             :fx/timer :fx/exec :fx/host :fx/emit :fx/diagnose}
+           (set (keys schema/effect-registry))))
+    (is (= schema/effect-families fx/effect-families))
+    (doseq [[k spec] schema/effect-registry]
+      (is (string? (:doc spec)) (str "Missing :doc for " k))
+      (is (map? (:req spec)) (str "Missing :req for " k))
+      (is (map? (:opt spec)) (str "Missing :opt for " k)))
+    (is (false? (schema/valid-effect? {:fx/type :fx/unknown})))
+    (is (false? (schema/valid-effect? :not-a-map)))
+    (is (false? (fx/diagnose? nil)))
+    (is (false? (fx/diagnose? {:fx/type :fx/emit})))))
+
 ;; =============================================================================
 ;; 2. Return-Shape Lift Adapters & Mount Lens Combinator
 ;; =============================================================================
@@ -132,7 +167,7 @@
                                            ops)
                                    inc-count (count (filter #(= :inc %) ops))
                                    fail-count (count (filter #(= :fail %) ops))
-                                   diag-fx (filter #(= :fx/diagnose (:fx/type %)) all-fx)]
+                                   diag-fx (filter fx/diagnose? all-fx)]
                                (and (= sibling-v (get-in root' [:durable :other]))
                                     (= {:keep true} (:ephemeral root'))
                                     (= inc-count (get-in root' [:durable :counter-slice :n] 0))
@@ -172,7 +207,7 @@
                                             (if (:ok? r)
                                               (= sq next-hwm)
                                               (and (= prev-hwm next-hwm)
-                                                   (some #(= :fx/diagnose (:fx/type %)) (:effects r))))
+                                                   (some fx/diagnose? (:effects r))))
                                             (<= (count (:streams w')) max-streams))
                                      (recur w' (rest rem-cmds))
                                      false)))))
@@ -296,7 +331,7 @@
                                        b' (:buckets r)]
                                    (if (and (<= (count (:leases b')) max-k)
                                             (or (:ok? r)
-                                                (some #(= :fx/diagnose (:fx/type %)) (:effects r))))
+                                                (some fx/diagnose? (:effects r))))
                                      (recur b' (rest rem-ops))
                                      false)))))
                :seed 20261227)]

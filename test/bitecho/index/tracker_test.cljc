@@ -123,7 +123,7 @@
                                       (empty? diagnostics))
                                  (and (= :verifying (:state item))
                                       (= 1 (count diagnostics))
-                                      (= :diagnose (:effect (first diagnostics)))
+                                      (= :fx/diagnose (:fx/type (first diagnostics)))
                                       (= :invalid-closed-transition (:reason (first diagnostics))))))))]
       (is (:pass? res) (pr-str res)))))
 

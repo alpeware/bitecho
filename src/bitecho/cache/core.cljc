@@ -446,7 +446,7 @@
                   reason (if (= tier :pinned)
                            :cache-pinned-emergency-evicted
                            :cache-blob-evicted)
-                  diag {:effect :diagnose
+                  diag {:fx/type :fx/diagnose
                         :reason reason
                         :cid cid
                         :size-bytes sz
@@ -491,7 +491,7 @@
         corrupt-skipped (- (count disk-entries) (count sorted-valid))
         entries-map (into {} (map (fn [e] [(:cid e) e])) sorted-valid)
         total-bytes (reduce + 0 (map :size-bytes sorted-valid))
-        diag {:effect :diagnose
+        diag {:fx/type :fx/diagnose
               :reason :cache-index-rebuilt
               :entry-count (count entries-map)
               :corrupt-skipped corrupt-skipped}
@@ -544,7 +544,7 @@
            :spilled-cids []
            :required-bytes required-protected
            :available-bytes avail
-           :effects [{:effect :diagnose
+           :effects [{:fx/type :fx/diagnose
                       :reason :migration-insufficient-disk-space
                       :required-bytes required-protected
                       :available-bytes avail
@@ -562,7 +562,7 @@
                       retained-cids (->> classified
                                          (remove #(contains? spilled-set (:cid %)))
                                          (mapv :cid))
-                      summary-diag {:effect :diagnose
+                      summary-diag {:fx/type :fx/diagnose
                                     :reason :migration-disk-pressure
                                     :spilled-count (count spilled)
                                     :retained-count (count retained-cids)
@@ -575,7 +575,7 @@
                    :effects (conj effs summary-diag)})
                 (let [victim (first rem-t2)
                       sz (:size-bytes victim)
-                      ev-diag {:effect :diagnose
+                      ev-diag {:fx/type :fx/diagnose
                                :reason :cache-blob-evicted
                                :cid (:cid victim)
                                :size-bytes sz

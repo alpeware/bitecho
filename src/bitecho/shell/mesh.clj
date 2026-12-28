@@ -1024,7 +1024,7 @@
                           (do
                             (default-mesh-conn-diagnose!
                              (or (:diagnose u-res)
-                                 {:effect :diagnose :type :diagnose :reason (or (:error u-res) :wire-malformed)}))
+                                 {:fx/type :fx/diagnose :type :diagnose :reason (or (:error u-res) :wire-malformed)}))
                             nil))))
      :on-ice-evict-diag! #(log-mesh-error (str "peer-ice-pwds evicted: " (pr-str %)) nil)
      :on-ignored-stale-rpc! (fn [ck evt-type gen]

@@ -953,7 +953,7 @@
              missing-rot-pqc? (and rotated? (or (not has-dsa?) (= :ed25519 (:sig-alg opts))))]
          (cond
            (or (= parsed-burn :invalid) (and (number? parsed-burn) (neg? (long parsed-burn))))
-           (let [diag {:effect :diagnose
+           (let [diag {:fx/type :fx/diagnose
                        :reason :invalid-burn
                        :subnet-id sub-id
                        :provided raw-burn}]
@@ -966,7 +966,7 @@
 
            (and (number? parsed-burn) (pos? floor) (< (long parsed-burn) floor))
            (let [provided (long parsed-burn)
-                 diag {:effect :diagnose
+                 diag {:fx/type :fx/diagnose
                        :reason :burn-below-floor
                        :subnet-id sub-id
                        :required floor
@@ -995,7 +995,7 @@
                        "p2p" false
                        "peers_targeted" 0}
             :effects [{:type :diagnose
-                       :effect :diagnose
+                       :fx/type :fx/diagnose
                        :reason :broadcast-missing-mldsa65-keypair
                        :subnet-id sub-id
                        :principal-id principal-id}]
@@ -1027,7 +1027,7 @@
                    (and reject-clear? force-cleartext?)
                      ;; Pre-Flip-#3 guard (Axiom 2552 L1 / Lumen 89 #3): fail closed on explicit
                      ;; :cleartext? escape hatch when :reject-cleartext? true (zero burn deducted).
-                   (let [diag {:effect :diagnose
+                   (let [diag {:fx/type :fx/diagnose
                                :reason :cleartext-rejected-on-encrypted-subnet
                                :subnet-id sub-id}]
                      {:ok? false
@@ -1060,7 +1060,7 @@
                          prev-rl (long (or (get-in kr0 [:diagnostics :keybox-fetch-rate-limited]) 0))
                          next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
                          rl-delta (max 0 (- next-rl prev-rl))
-                         diag {:effect :diagnose
+                         diag {:fx/type :fx/diagnose
                                :reason :encrypted-broadcast-missing-key
                                :subnet-id sub-id
                                :key-epoch known-ep}
@@ -1121,7 +1121,7 @@
                      (if-not (:ok? sealed)
                        (let [err-k (or (:error sealed) :encrypted-broadcast-seal-failed)
                              diag (or (:diagnose sealed)
-                                      {:effect :diagnose
+                                      {:fx/type :fx/diagnose
                                        :reason err-k
                                        :subnet-id sub-id
                                        :key-epoch (:key-epoch active-key)})]
@@ -1893,7 +1893,7 @@
                          :violation :relay-loop-or-ttl
                          :route "/p2p/hub-relay"
                          :now-ms now-ms})
-                       hop-diag {:effect :diagnose
+                       hop-diag {:fx/type :fx/diagnose
                                  :type :diagnose
                                  :reason :relay-loop-or-ttl
                                  :hop-count cur-hop

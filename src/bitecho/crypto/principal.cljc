@@ -79,7 +79,7 @@
   ([reason detail]
    {:ok? false
     :error reason
-    :diagnose (merge {:effect :diagnose :reason reason} detail)}))
+    :diagnose (merge {:fx/type :fx/diagnose :reason reason} detail)}))
 
 (defn- byte-at
   [bs idx]

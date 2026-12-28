@@ -76,7 +76,7 @@
             guarded (browser/guard-browser-live-mldsa65-node node (:live k1))]
         (is (false? (:ok? v)))
         (is (= :live-mldsa65-principal-divergence (:error v)))
-        (is (= :diagnose (get-in v [:diagnose :effect])))
+        (is (= :fx/diagnose (get-in v [:diagnose :fx/type])))
         (is (= :live-mldsa65-principal-divergence (get-in v [:diagnose :reason])))
         (is (= (:principal-id k2) (get-in v [:diagnose :expected-principal-id])))
         (is (= (:principal-id k1) (get-in v [:diagnose :derived-principal-id])))
@@ -94,11 +94,11 @@
             num-pk (browser/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex 12345} ed-hex)
             vec-pk (browser/verify-live-mldsa65-principal-binding (:principal-id k1) {:mldsa65-pk-hex [:bad]} 999)]
         (is (false? (:ok? bad-pid)))
-        (is (= :diagnose (get-in bad-pid [:diagnose :effect])))
+        (is (= :fx/diagnose (get-in bad-pid [:diagnose :fx/type])))
         (doseq [res [num-pid kw-pid map-pid]]
           (is (false? (:ok? res)))
           (is (= :invalid-expected-principal-id (:error res)))
-          (is (= :diagnose (get-in res [:diagnose :effect]))))
+          (is (= :fx/diagnose (get-in res [:diagnose :fx/type]))))
         (doseq [res [bad-pk num-pk vec-pk]]
           (is (false? (:ok? res)))
           (is (= :live-mldsa65-principal-divergence (:error res))))))))
@@ -118,33 +118,33 @@
                       :last-bundle-cid "63865c6302b59dc865cb14dbe62abe25c83a5459aa8c5d918ceeda02361dd543"
                       :keys {2 {:epoch-master-key ep-key :key-epoch 2}}})
         st-rot-enc (-> (hub-pers/init-light-state {:pubkey ed-hex
-                                                     :principal-id (:principal-id k1)
-                                                     :sig-alg :mldsa65}
-                                                    {:subnet-id sub :epoch 10 :require-pqc? false})
+                                                   :principal-id (:principal-id k1)
+                                                   :sig-alg :mldsa65}
+                                                  {:subnet-id sub :epoch 10 :require-pqc? false})
                        (assoc :keybox-keyring kr)
                        (assoc-in [:account :balance] 5000)
                        (assoc-in [:account :spendable] 5000))
         st-rot-clear (-> (hub-pers/init-light-state {:pubkey ed-hex
-                                                       :principal-id (:principal-id k1)
-                                                       :sig-alg :mldsa65}
-                                                      {:subnet-id "global" :epoch 10 :require-pqc? false})
+                                                     :principal-id (:principal-id k1)
+                                                     :sig-alg :mldsa65}
+                                                    {:subnet-id "global" :epoch 10 :require-pqc? false})
                          (assoc-in [:account :balance] 5000)
                          (assoc-in [:account :spendable] 5000))
         pqc-opts {:mldsa65-pk-hex (get-in k1 [:live :mldsa65-pk-hex])
                   :mldsa65-privkey-bytes (get-in k1 [:live :mldsa65-privkey-bytes])}]
     (testing "Rotated echp1 prepare-broadcast and handle-command reject nil PQC opts on encrypted subnet even when :require-pqc? false (no Ed25519 downgrade, zero burn deducted)"
       (let [prep-fail (hub-msg/prepare-broadcast st-rot-enc
-                                                    {"subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                    ed-priv
-                                                    nil)
+                                                 {"subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                 ed-priv
+                                                 nil)
             cmd-fail (hub-dispatch/handle-command st-rot-enc
-                                                {"cmd" "broadcast" "subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                ed-priv
-                                                nil)
+                                                  {"cmd" "broadcast" "subnet_id" sub "text" "must-not-downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                  ed-priv
+                                                  nil)
             ed-downgrade (hub-msg/prepare-broadcast st-rot-enc
-                                                       {"subnet_id" sub "text" "downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                       ed-priv
-                                                       (assoc pqc-opts :sig-alg :ed25519))]
+                                                    {"subnet_id" sub "text" "downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                    ed-priv
+                                                    (assoc pqc-opts :sig-alg :ed25519))]
         (doseq [res [prep-fail cmd-fail ed-downgrade]]
           (is (false? (get-in res [:response "ok"])))
           (is (= "missing-mldsa65-keypair" (get-in res [:response "error"])))
@@ -154,9 +154,9 @@
 
     (testing "Rotated echp1 also refuses cleartext Ed25519 fallback when ML-DSA-65 credentials are nil"
       (let [clear-fail (hub-msg/prepare-broadcast st-rot-clear
-                                                     {"subnet_id" "global" "text" "no-clear-downgrade" "burn" 100 "now_ms" 1797567000000}
-                                                     ed-priv
-                                                     nil)]
+                                                  {"subnet_id" "global" "text" "no-clear-downgrade" "burn" 100 "now_ms" 1797567000000}
+                                                  ed-priv
+                                                  nil)]
         (is (false? (:ok? clear-fail)))
         (is (= "missing-mldsa65-keypair" (get-in clear-fail [:response "error"])))
         (is (empty? (:net-envelopes clear-fail)))
@@ -164,9 +164,9 @@
 
     (testing "Rotated echp1 with valid ML-DSA-65 credentials seals Hybrid Ed25519+ML-DSA-65 cleanly"
       (let [ok-prep (hub-msg/prepare-broadcast st-rot-enc
-                                                  {"subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
-                                                  ed-priv
-                                                  pqc-opts)
+                                               {"subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
+                                               ed-priv
+                                               pqc-opts)
             wire-env (first (:net-envelopes ok-prep))
             inner (when wire-env (hub-wire/unwrap-wire-message wire-env))]
         (is (true? (:ok? ok-prep)))
@@ -246,9 +246,9 @@
 
        (testing "broadcast-message on divergent rotated echp1 node with unlocked Ed25519 keypair fails closed without Ed25519 downgrade"
          (let [st0 (assoc (hub-pers/init-light-state {:pubkey ed-spki-hex
-                                                        :principal-id prf-pid
-                                                        :sig-alg :mldsa65}
-                                                       {:subnet-id "devnet.bitecho.org" :require-pqc? false})
+                                                      :principal-id prf-pid
+                                                      :sig-alg :mldsa65}
+                                                     {:subnet-id "devnet.bitecho.org" :require-pqc? false})
                           :account {:balance 5000 :spendable 5000})
                na (atom {:keypair {:public-key (:public ed-kp) :private-key (:private ed-kp)}
                          :key-provider (kp/make-memory-key-provider ed-seed :encrypted-keystore-0600)
@@ -274,9 +274,9 @@
                   prf-out (crypto/sha256 (fressian/utf8->bytes "lumen0174|cljs-v1-prf"))
                   prf-pid (:principal-id (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out}))
                   st0 (assoc (hub-pers/init-light-state {:pubkey ed-spki-hex
-                                                           :principal-id prf-pid
-                                                           :sig-alg :mldsa65}
-                                                          {:subnet-id "devnet.bitecho.org" :require-pqc? false})
+                                                         :principal-id prf-pid
+                                                         :sig-alg :mldsa65}
+                                                        {:subnet-id "devnet.bitecho.org" :require-pqc? false})
                              :account {:balance 5000 :spendable 5000})
                   na (atom {:keypair {:public-key (:public ed-kp) :private-key (:private ed-kp)}
                             :key-provider (kp/make-memory-key-provider ed-seed :encrypted-keystore-0600)

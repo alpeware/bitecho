@@ -76,11 +76,11 @@
             bad-dsa (principal/derive-principal-id :mldsa65 (flip-byte dsa-spki 0))
             short-ed (principal/derive-principal-id :ed25519 (bytes-from-seq (range 31)))]
         (is (false? (:ok? bad-ed)))
-        (is (= :diagnose (get-in bad-ed [:diagnose :effect])))
+        (is (= :fx/diagnose (get-in bad-ed [:diagnose :fx/type])))
         (is (false? (:ok? bad-dsa)))
-        (is (= :diagnose (get-in bad-dsa [:diagnose :effect])))
+        (is (= :fx/diagnose (get-in bad-dsa [:diagnose :fx/type])))
         (is (false? (:ok? short-ed)))
-        (is (= :diagnose (get-in short-ed [:diagnose :effect])))))))
+        (is (= :fx/diagnose (get-in short-ed [:diagnose :fx/type])))))))
 
 (deftest algorithm-tag-kat-vectors-test
   (testing "Exact domain-separated SHA-256 KATs for 0x01, 0x02, 0x03, and 0x04 (Axiom M1)"
@@ -154,7 +154,7 @@
                               ["nil" nil]]]
         (let [r (bech32m/bech32m->principal bad-in)]
           (is (false? (:ok? r)) (str "Must reject: " label))
-          (is (= :diagnose (get-in r [:diagnose :effect])) (str "Must emit :diagnose: " label)))))))
+          (is (= :fx/diagnose (get-in r [:diagnose :fx/type])) (str "Must emit :diagnose: " label)))))))
 
 (deftest prop-multisig-order-independence-and-validation
   (testing "0x04 multisig PID is permutation-invariant and rejects invalid thresholds/duplicates"
@@ -178,7 +178,7 @@
                                       (= (:principal-id r1) (:principal-id r2))
                                       (= 63 (count (:principal-id r1)))
                                       (false? (:ok? r-dup))
-                                      (= :diagnose (get-in r-dup [:diagnose :effect]))
+                                      (= :fx/diagnose (get-in r-dup [:diagnose :fx/type]))
                                       (false? (:ok? r-bad-k))
                                       (false? (:ok? r-zero-k)))))))]
       (is (:result res) (pr-str res)))))
@@ -283,7 +283,7 @@
             ;; Tampered epoch fails closed
           (let [tampered (principal/verify-rotation-record (update (:record rot-v1->v1) :epoch inc))]
             (is (false? (:ok? tampered)))
-            (is (= :diagnose (get-in tampered [:diagnose :effect])))))))))
+            (is (= :fx/diagnose (get-in tampered [:diagnose :fx/type])))))))))
 
 (deftest wave1b-twin-hardening-invariants-test
   (testing "Twin Catch #1: bech32m->pubkey MUST reject echp1... and non-ech HRPs (never emit fake :spki-hex)"
@@ -379,7 +379,7 @@
       (is (true? (:ok? signed-tx)))
       (is (true? (:ok? ok-tx)))
       (is (false? (:ok? bad-ptr)))
-      (is (= :diagnose (get-in bad-ptr [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in bad-ptr [:diagnose :fx/type])))
       (is (false? (:ok? bad-ctx)))
       (is (= :invalid-proof-context (get-in bad-ctx [:diagnose :reason]))))))
 
@@ -549,18 +549,18 @@
                   r-hyb-top (principal/verify-principal-proof pid-hyb msg (assoc hyb-base :sig bad) prov {:context :pointer})]
               (is (false? (:ok? r-ed)) (str "ed25519 must fail closed for: " (pr-str bad)))
               (is (= :ed25519-signature-invalid (:error r-ed)))
-              (is (= :diagnose (get-in r-ed [:diagnose :effect])))
+              (is (= :fx/diagnose (get-in r-ed [:diagnose :fx/type])))
               (is (false? (:ok? r-dsa)) (str "mldsa65 must fail closed for: " (pr-str bad)))
               (is (= :pqc-dsa-invalid-sig (:error r-dsa)))
-              (is (= :diagnose (get-in r-dsa [:diagnose :effect])))
+              (is (= :fx/diagnose (get-in r-dsa [:diagnose :fx/type])))
               (is (false? (:ok? r-hyb-ed)) (str "hybrid ed25519-sig must fail closed for: " (pr-str bad)))
-              (is (= :diagnose (get-in r-hyb-ed [:diagnose :effect])))
+              (is (= :fx/diagnose (get-in r-hyb-ed [:diagnose :fx/type])))
               (is (false? (:ok? r-hyb-dsa)) (str "hybrid mldsa65-sig must fail closed for: " (pr-str bad)))
               (is (= :pqc-dsa-invalid-sig (:error r-hyb-dsa)))
-              (is (= :diagnose (get-in r-hyb-dsa [:diagnose :effect])))
+              (is (= :fx/diagnose (get-in r-hyb-dsa [:diagnose :fx/type])))
               (is (false? (:ok? r-hyb-top)) (str "hybrid top-level :sig must fail closed for: " (pr-str bad)))
               (is (= :pqc-dsa-invalid-sig (:error r-hyb-top)))
-              (is (= :diagnose (get-in r-hyb-top [:diagnose :effect]))))))))))
+              (is (= :fx/diagnose (get-in r-hyb-top [:diagnose :fx/type]))))))))))
 
 (deftest prop-principal-proof-hex-sig-roundtrip-and-malformed-fail-closed
   (testing "Generative test.check: valid hex round-trips verify and arbitrary malformed :sig values fail closed without throwing"
@@ -612,11 +612,11 @@
                                     (true? ok-dsa)
                                     (true? ok-hyb)
                                     (false? (:ok? r-ed))
-                                    (= :diagnose (get-in r-ed [:diagnose :effect]))
+                                    (= :fx/diagnose (get-in r-ed [:diagnose :fx/type]))
                                     (false? (:ok? r-dsa))
-                                    (= :diagnose (get-in r-dsa [:diagnose :effect]))
+                                    (= :fx/diagnose (get-in r-dsa [:diagnose :fx/type]))
                                     (false? (:ok? r-hyb))
-                                    (= :diagnose (get-in r-hyb [:diagnose :effect]))))))]
+                                    (= :fx/diagnose (get-in r-hyb [:diagnose :fx/type]))))))]
       (is (:result res) (pr-str res)))))
 
 (deftest window2-pqc-deploy-authority-dual-anchor-defaults-test

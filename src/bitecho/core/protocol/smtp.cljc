@@ -104,7 +104,7 @@
                         (update-in [:diagnostics :oversize-rejected] (fnil inc 0)))]
             {:state st'
              :responses ["552 5.3.4 Message size exceeds fixed maximum"]
-             :effects [{:effect :diagnose :reason :smtp-message-oversize :bytes (:data-bytes state)}]})
+             :effects [{:fx/type :fx/diagnose :reason :smtp-message-oversize :bytes (:data-bytes state)}]})
           (let [data-str (str (str/join "\r\n" (:data-lines state)) "\r\n")]
             {:state (assoc state :state :greeted :mail-from nil :rcpt-to [] :data-lines [] :data-bytes 0 :over-size? false)
              :responses ["250 2.0.0 OK: queued"]
@@ -128,7 +128,7 @@
               {:state st'
                :responses ["552 5.3.4 Message size exceeds fixed maximum"]
                :effects [{:type :close}
-                         {:effect :diagnose :reason :smtp-message-hard-cap-abort :bytes new-bytes}]})
+                         {:fx/type :fx/diagnose :reason :smtp-message-hard-cap-abort :bytes new-bytes}]})
 
             (> new-bytes max-bytes)
             {:state (assoc state
@@ -155,7 +155,7 @@
           (str/blank? trimmed)
           {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
            :responses ["500 5.5.1 Empty command"]
-           :effects [{:effect :diagnose :reason :smtp-empty-command}]}
+           :effects [{:fx/type :fx/diagnose :reason :smtp-empty-command}]}
 
           (or (= upper "EHLO") (str/starts-with? upper "EHLO "))
           (let [helo-arg (str/trim (subs trimmed (min (count trimmed) 4)))
@@ -195,12 +195,12 @@
             (not (:tls-capable? state true))
             {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
              :responses ["454 4.7.0 TLS not available due to temporary reason"]
-             :effects [{:effect :diagnose :reason :smtp-starttls-unavailable}]}
+             :effects [{:fx/type :fx/diagnose :reason :smtp-starttls-unavailable}]}
 
             (:tls-active? state)
             {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
              :responses ["503 5.5.1 TLS already active"]
-             :effects [{:effect :diagnose :reason :smtp-tls-already-active}]}
+             :effects [{:fx/type :fx/diagnose :reason :smtp-tls-already-active}]}
 
             :else
             {:state (assoc state
@@ -218,12 +218,12 @@
           (if-not (:helo state)
             {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
              :responses ["503 5.5.1 Send HELO/EHLO first"]
-             :effects [{:effect :diagnose :reason :smtp-missing-helo}]}
+             :effects [{:fx/type :fx/diagnose :reason :smtp-missing-helo}]}
             (let [{:keys [from size]} (parse-mail-from-line trimmed)]
               (if (and size (> (long size) (long (:max-message-bytes state))))
                 {:state (update-in state [:diagnostics :oversize-rejected] (fnil inc 0))
                  :responses ["552 5.3.4 Message size exceeds fixed maximum"]
-                 :effects [{:effect :diagnose :reason :smtp-declared-size-exceeded :size size}]}
+                 :effects [{:fx/type :fx/diagnose :reason :smtp-declared-size-exceeded :size size}]}
                 {:state (assoc state
                                :mail-from from
                                :rcpt-to []
@@ -237,19 +237,19 @@
           (if-not (or (= (:state state) :mail) (= (:state state) :rcpt))
             {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
              :responses ["503 5.5.1 Need MAIL command"]
-             :effects [{:effect :diagnose :reason :smtp-missing-mail}]}
+             :effects [{:fx/type :fx/diagnose :reason :smtp-missing-mail}]}
             (let [addr (parse-rcpt-to-line trimmed)
                   addr-lower (str/lower-case addr)]
               (cond
                 (not (recipient-allowed? (:allowed-recipients state) (:domain state) addr-lower))
                 {:state (update-in state [:diagnostics :relay-denied] (fnil inc 0))
                  :responses ["550 5.7.1 Relay access denied"]
-                 :effects [{:effect :diagnose :reason :smtp-relay-denied :recipient addr-lower}]}
+                 :effects [{:fx/type :fx/diagnose :reason :smtp-relay-denied :recipient addr-lower}]}
 
                 (>= (count (:rcpt-to state)) 16)
                 {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
                  :responses ["452 4.5.3 Too many recipients"]
-                 :effects [{:effect :diagnose :reason :smtp-too-many-recipients}]}
+                 :effects [{:fx/type :fx/diagnose :reason :smtp-too-many-recipients}]}
 
                 :else
                 {:state (assoc state
@@ -262,7 +262,7 @@
           (if (empty? (:rcpt-to state))
             {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
              :responses ["503 5.5.1 Need RCPT command"]
-             :effects [{:effect :diagnose :reason :smtp-missing-rcpt}]}
+             :effects [{:fx/type :fx/diagnose :reason :smtp-missing-rcpt}]}
             {:state (assoc state
                            :state :reading-data
                            :data-lines []
@@ -294,4 +294,4 @@
           :else
           {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
            :responses ["500 5.5.1 Command unrecognized"]
-           :effects [{:effect :diagnose :reason :smtp-unrecognized-command}]})))))
+           :effects [{:fx/type :fx/diagnose :reason :smtp-unrecognized-command}]})))))

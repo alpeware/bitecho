@@ -69,7 +69,7 @@
                                     qd (count (:pending ps))
                                     backoff-until (long (or (:backoff-until-ms ps) 0))
                                     dispatched (filter #(= :dispatch-peer-replication (:effect %)) es)
-                                    dropped-diags (filter #(and (= :diagnose (:effect %))
+                                    dropped-diags (filter #(and (= :fx/diagnose (:fx/type %))
                                                                 (= :peer-artifact-replicate-queue-full (:reason %)))
                                                           es)
                         ;; Must never dispatch during active backoff window

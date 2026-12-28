@@ -187,7 +187,7 @@
    (if-not (bytes? payload-bytes)
      {:ok? false
       :error :wire-malformed
-      :diagnose {:effect :diagnose :type :diagnose :reason :wire-malformed}}
+      :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :wire-malformed}}
      (let [decode-opts (merge fressian/default-v1-compat-decode-opts opts)
            res (try (fressian/decode-wire-bounded payload-bytes decode-opts)
                     (catch #?(:clj Exception :cljs :default) e
@@ -197,7 +197,7 @@
          (let [err (or (:error res) :wire-malformed)]
            {:ok? false
             :error err
-            :diagnose {:effect :diagnose :type :diagnose :reason err}}))))))
+            :diagnose {:fx/type :fx/diagnose :type :diagnose :reason err}}))))))
 
 (defn thaw-payload
   "Decodes a wire payload using bounded Fressian wire codec (`decode-wire-bounded`, Wave 31B Risk 10).

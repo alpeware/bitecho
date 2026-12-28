@@ -69,7 +69,7 @@
                   (let [res (stun/handle-stun-binding-request raw-bytes {:ip "198.51.100.10" :port 5011})]
                     (and (false? (:ok? res))
                          (keyword? (:error res))
-                         (some #(and (= :diagnose (:effect %))
+                         (some #(and (= :fx/diagnose (:fx/type %))
                                      (= :stun-invalid-request (:reason %)))
                                (:effects res)))))))
 

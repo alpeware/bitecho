@@ -83,7 +83,7 @@
                                       (>= (:remaining-ech sel) req-ech))
                                  (and (false? (:ok? sel))
                                       (nil? (:voucher sel))
-                                      (= :diagnose (get-in sel [:diagnose :effect])))))))]
+                                      (= :fx/diagnose (get-in sel [:diagnose :fx/type])))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest prop-verify-storage-rpc-voucher-balance-fail-closed-test

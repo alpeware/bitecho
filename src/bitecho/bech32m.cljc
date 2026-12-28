@@ -196,21 +196,21 @@
    bad checksum, or payload length != 32 bytes."
   [bech32m-str]
   (if-not (and (string? bech32m-str) (not (str/blank? bech32m-str)))
-    {:ok? false :error :invalid-bech32m :diagnose {:effect :diagnose :reason :invalid-bech32m}}
+    {:ok? false :error :invalid-bech32m :diagnose {:fx/type :fx/diagnose :reason :invalid-bech32m}}
     (let [dec (decode-address bech32m-str)]
       (cond
         (nil? dec)
-        {:ok? false :error :invalid-bech32m :diagnose {:effect :diagnose :reason :invalid-bech32m}}
+        {:ok? false :error :invalid-bech32m :diagnose {:fx/type :fx/diagnose :reason :invalid-bech32m}}
 
         (not= "ech" (:hrp dec))
         {:ok? false
          :error :wrong-hrp
-         :diagnose {:effect :diagnose :reason :wrong-hrp :expected "ech" :actual (:hrp dec)}}
+         :diagnose {:fx/type :fx/diagnose :reason :wrong-hrp :expected "ech" :actual (:hrp dec)}}
 
         (not= 64 (count (:hex dec)))
         {:ok? false
          :error :invalid-pubkey-length
-         :diagnose {:effect :diagnose :reason :invalid-pubkey-length :expected 32 :actual (quot (count (:hex dec)) 2)}}
+         :diagnose {:fx/type :fx/diagnose :reason :invalid-pubkey-length :expected 32 :actual (quot (count (:hex dec)) 2)}}
 
         :else
         (assoc dec
@@ -235,7 +235,7 @@
   [reason detail]
   {:ok? false
    :error reason
-   :diagnose (merge {:effect :diagnose :reason reason} detail)})
+   :diagnose (merge {:fx/type :fx/diagnose :reason reason} detail)})
 
 (defn principal->bech32m
   "Encodes a 32-byte v1 Principal ID (byte array, Uint8Array, or 64-char hex string)

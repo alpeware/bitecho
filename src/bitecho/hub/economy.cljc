@@ -58,7 +58,7 @@
 (defn- diag-err-reply
   [state diag-k err-str resp-extra diag-extra]
   (assoc (ok-reply (common/bump-diag state diag-k) (merge {"ok" false "error" err-str} resp-extra))
-         :effects [(merge {:effect :diagnose :type :diagnose :reason diag-k} diag-extra)]))
+         :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason diag-k} diag-extra)]))
 
 (defn- err-reply
   ([state err] (ok-reply state {"ok" false "error" err}))
@@ -1511,7 +1511,7 @@
   [state agent-id & [reason]]
   (let [agent (get-in state [:supervised-agents agent-id])]
     (if-not agent
-      [state [{:effect :diagnose :reason :agent-not-found :agent-id agent-id}]]
+      [state [{:fx/type :fx/diagnose :reason :agent-not-found :agent-id agent-id}]]
       (let [rev-reason (or reason "emergency-human-anchor-revocation")
             dac (:dac agent)
             dac-id (:dac-id dac)
@@ -1528,7 +1528,7 @@
             new-state (cond-> (assoc-in state [:supervised-agents agent-id :status] :revoked)
                         revocation (assoc-in [:supervised-agents agent-id :revocation] revocation)
                         revocation (update :revoked-dacs (fnil conj #{}) (or (:dac-id revocation) revocation)))
-            effects (cond-> [{:effect :diagnose
+            effects (cond-> [{:fx/type :fx/diagnose
                               :reason :supervised-agent-dac-revoked
                               :agent-id agent-id
                               :dac-id dac-id

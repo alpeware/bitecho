@@ -17,6 +17,7 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
@@ -1702,7 +1703,7 @@
                {:ok? false
                 :error reason
                 :reason reason
-                :diagnose {:effect :diagnose
+                :diagnose {:fx/type :fx/diagnose
                            :type :diagnose
                            :reason reason
                            :detail reason}})
@@ -2524,8 +2525,10 @@
   ([raw-msg] (unwrap-authenticated-agent-event-detailed raw-msg nil))
   ([raw-msg opts]
    (let [fail-u (fn [err ver in-effs extra]
-                  (let [d (or (when-not extra (first (filter #(= :diagnose (or (:effect %) (:type %))) in-effs)))
-                              (merge {:effect :diagnose :type :diagnose :reason err} extra))]
+                  (let [d0 (when-not extra (first (filter #(or (fx/diagnose? %) (= :diagnose (:type %))) in-effs)))
+                        d (if d0
+                            (cond-> d0 (nil? (:reason d0)) (assoc :reason (or (:code d0) err)))
+                            (merge {:fx/type :fx/diagnose :type :diagnose :reason err} extra))]
                     {:ok? false :error err :wire-version ver :diagnose d
                      :effects (if (and (seq in-effs) (not extra)) in-effs (conj (vec in-effs) d))}))]
      (try

@@ -809,7 +809,7 @@
                  :rotate? true})]
       (is (false? (:ok? locked-res)))
       (is (= :hardware-unlock-required (:error locked-res)))
-      (is (= :diagnose (get-in locked-res [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in locked-res [:diagnose :fx/type])))
       (is (true? (:ok? prov1)) (pr-str prov1))
       (is (true? (:modified? prov1)))
       (is (false? (:already-provisioned? prov1)))
@@ -1226,7 +1226,7 @@
           "Self-echo must be deduplicated via :encrypted-broadcast-dedup")
       (is (false? (:ok? fail-pqc)) "Must fail closed rather than downgrade to cleartext under :require-pqc?")
       (is (empty? (:net-envelopes fail-pqc)))
-      (is (some #(= :diagnose (:effect %)) (:effects fail-pqc)))
+      (is (some #(= :fx/diagnose (:fx/type %)) (:effects fail-pqc)))
       (is (false? (:ok? fail-missing)) "Keyring-tracked subnet with missing key must fail closed")
       (is (= "encrypted-broadcast-missing-key" (get-in fail-missing [:response "error"])))
       (is (empty? (:net-envelopes fail-missing)))

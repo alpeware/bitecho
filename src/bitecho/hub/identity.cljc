@@ -260,7 +260,7 @@
       {:ok? false
        :status 400
        :error :invalid-kem-keys
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :invalid-kem-keys
                   :path dir-path}}
 
@@ -268,7 +268,7 @@
       {:ok? false
        :status 400
        :error :invalid-directory-pop
-       :diagnose {:effect :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason :invalid-directory-pop
                   :path dir-path}}
 
@@ -318,7 +318,7 @@
           {:ok? false
            :status 400
            :error :directory-pop-path-mismatch
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :directory-pop-path-mismatch
                       :expected-path req-nick
                       :pop-path pop-nick
@@ -331,7 +331,7 @@
           {:ok? false
            :status 403
            :error :directory-name-reserved
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :directory-name-reserved
                       :path req-nick
                       :pubkey pop-pub}}
@@ -343,7 +343,7 @@
           {:ok? false
            :status 403
            :error :directory-owner-mismatch
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :directory-owner-mismatch
                       :path req-nick
                       :existing-pubkey existing-pub
@@ -353,7 +353,7 @@
           {:ok? false
            :status 400
            :error :stale-kem-seq
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :reason :stale-kem-seq
                       :path req-nick
                       :prev-seq (:kem/seq prev-kem)
@@ -1044,7 +1044,7 @@
                                   "error" (or (:error outcome) "directory-register-failed")
                                   "failure_type" (if (= 403 status) "capability-denied" "directory-register-failed"))
                      status (assoc "http_status" status))
-         :effects [{:effect :diagnose
+         :effects [{:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :directory-register-failed
                     :status status}]})
@@ -1067,7 +1067,7 @@
                               "registered" false
                               "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
                               "failure_type" "protocol-mismatch")
-             :effects [{:effect :diagnose
+             :effects [{:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :protocol-mismatch
                         :detail :directory-register-verify-failed}]}))

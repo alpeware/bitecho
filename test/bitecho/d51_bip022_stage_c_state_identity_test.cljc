@@ -21,6 +21,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.status.core :as status-core]
@@ -286,15 +287,15 @@
                                       {:ok? false :error :invalid-pointer-signature :effects [{:effect :diagnose}]})]
                   (and (false? (:ok? r-cid))
                        (= :invalid-blob-cid (:error r-cid))
-                       (some #(= :diagnose (:effect %)) (:effects r-cid))
+                       (some fx/diagnose? (:effects r-cid))
                        (false? (:ok? r-sig))
                        (= :invalid-pointer-signature (:error r-sig))
-                       (some #(= :diagnose (:effect %)) (:effects r-sig))
+                       (some fx/diagnose? (:effects r-sig))
                        (false? (:ok? r-stale))
                        (= :stale-pointer-rollback (:error r-stale))
-                       (some #(= :diagnose (:effect %)) (:effects r-stale))
+                       (some fx/diagnose? (:effects r-stale))
                        (false? (:ok? r-wrong-owner))
-                       (some #(= :diagnose (:effect %)) (:effects r-wrong-owner))))))
+                       (some fx/diagnose? (:effects r-wrong-owner))))))
 
 (defspec ^{:doc "Row 6 Prop 3 (Model-Based): BIP-016 grow-only tombstones NEVER resurrect a deleted petname across older/cross-runtime restores."}
   prop-bip016-tombstone-monotonicity-model 30
@@ -480,9 +481,9 @@
                           res-spoof (subnet/reduce-subnet inst {:type :publish-pointer :pointer spoof-ptr :sender pub-a :now-ms 1700000004000})
                           res-dist (subnet/reduce-subnet inst {:type :publish-pointer :pointer dist-ptr :sender pub-a :now-ms 1700000004001})]
                       (and (false? (:applied? res-spoof))
-                           (some #(= :diagnose (:effect %)) (:effects res-spoof))
+                           (some fx/diagnose? (:effects res-spoof))
                            (false? (:applied? res-dist))
-                           (some #(= :diagnose (:effect %)) (:effects res-dist))))))))
+                           (some fx/diagnose? (:effects res-dist))))))))
 
 ;; =============================================================================
 ;; 4. Portable Core Integration Tests (Send-Path Quarantine & Status Tier)

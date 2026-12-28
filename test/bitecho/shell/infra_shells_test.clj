@@ -123,11 +123,11 @@
                                                 (and (= (:phase st) (:phase st'))
                                                      (= (:resources st) (:resources st'))
                                                      (= (inc (:ignored-stale st)) (:ignored-stale st'))
-                                                     (some #(= :diagnose (:effect %)) effects))
+                                                     (some #(= :fx/diagnose (:fx/type %)) effects))
 
                                                 (= :drop (:type ev))
                                                 (and (= (inc (:dropped st)) (:dropped st'))
-                                                     (some #(= :diagnose (:effect %)) effects))
+                                                     (some #(= :fx/diagnose (:fx/type %)) effects))
 
                                                 (= :start (:type ev))
                                                 (= (inc cur-gen) (:generation st'))
@@ -135,7 +135,7 @@
                                                 (and (= :failed (:type ev)) (= cur-gen (:generation ev)))
                                                 (and (= :failed (:phase st'))
                                                      (= (:error ev) (:last-error st'))
-                                                     (some #(= :diagnose (:effect %)) effects))
+                                                     (some #(= :fx/diagnose (:fx/type %)) effects))
 
                                                 :else
                                                 (>= (:generation st') cur-gen))]
@@ -174,7 +174,7 @@
           (let [corrupt-res (blob-fs/read-blob! tmp-dir (:blob/cid b1))]
             (is (false? (:ok? corrupt-res)))
             (is (= :blob-cid-mismatch (:error corrupt-res)))
-            (is (= :diagnose (:effect (first (:effects corrupt-res)))))))
+            (is (= :fx/diagnose (:fx/type (first (:effects corrupt-res)))))))
         (finally
           (delete-dir-recursive! tmp-dir))))))
 
@@ -994,7 +994,7 @@
           (is (:ok? del-res))
           (is (empty? @mapped-ports))
           (is (false? (:ok? timeout-res)))
-          (is (= :diagnose (:effect (first (:effects timeout-res)))))
+          (is (= :fx/diagnose (:fx/type (first (:effects timeout-res)))))
           (is (:ok? fallback-res))
           (is (= :manual-fallback (:mode fallback-res)))
           (is (= "136.62.15.220" (:external-ip fallback-res)))
@@ -1056,11 +1056,11 @@
           client-cert-bundle (http-shell/generate-ed25519-client-cert "dac-client.local" 7)
           client-spki-hex (:pubkey-hex client-cert-bundle)
           dac (hub-econ/create-dac (:private anchor-kp)
-                                     {:anchor-pubkey anchor-pub
-                                      :agent-pubkey client-spki-hex
-                                      :scopes ["web"]
-                                      :issued-epoch 10
-                                      :expires-epoch 100})
+                                   {:anchor-pubkey anchor-pub
+                                    :agent-pubkey client-spki-hex
+                                    :scopes ["web"]
+                                    :issued-epoch 10
+                                    :expires-epoch 100})
           dac-hdr (acme-proto/base64url-encode (fressian/encode-canonical dac))]
       (try
         ;; 1. F-B2: multi-node (:all-nodes #{:ns1 :ns2}) with TLS/ACME enabled and NO :tls-secret MUST fail fast!

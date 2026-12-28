@@ -71,15 +71,15 @@
                       sem-by-err (hub-storage/classify-relay-send-result {"ok" false "error" sem-err})
                       sem-by-4xx (hub-storage/classify-relay-send-result {"ok" false "error" custom-err "status" st-4xx})
                       tr-r (hub-storage/classify-relay-send-result (cond-> {"ok" false "error" tr-err}
-                                                                    st-tr (assoc "status" st-tr)))
+                                                                     st-tr (assoc "status" st-tr)))
                       r-429 (hub-storage/classify-relay-send-result {"ok" false
-                                                                    "status" 429
-                                                                    "error" "server-busy-backpressure"
-                                                                    "retry_after_ms" retry-ms})
+                                                                     "status" 429
+                                                                     "error" "server-busy-backpressure"
+                                                                     "retry_after_ms" retry-ms})
                       r-429-kw (hub-storage/classify-relay-send-result {:ok false
-                                                                       :status 429
-                                                                       :error "rate-limited"
-                                                                       :retry-after-ms retry-ms})
+                                                                        :status 429
+                                                                        :error "rate-limited"
+                                                                        :retry-after-ms retry-ms})
                       ok-override-r (hub-storage/classify-relay-send-result {"ok" true "status" non-2xx-err-status})]
                   (and (true? (:ok? ok-r))
                        (= :ok (:kind ok-r))
@@ -188,7 +188,7 @@
                                                                                  :generation cur-gen
                                                                                  :error (:error op)}
                                                                           (:status op) (assoc :status (:status op))))
-                                diag-effs (filter #(= :diagnose (:effect %)) effs)
+                                diag-effs (filter #(= :fx/diagnose (:fx/type %)) effs)
                                 close-effs (filter #(= :close-node (:effect %)) effs)]
                             (and (= (:phase conn) (:phase conn'))
                                  (if was-open?
@@ -223,7 +223,7 @@
                                                                          :error (:error op)})]
                             (and (= :failed (:phase conn'))
                                  (false? (:ok? conn'))
-                                 (some #(= :diagnose (:effect %)) effs)
+                                 (some #(= :fx/diagnose (:fx/type %)) effs)
                                  (recur conn' (rest rem))))
 
                           :redial
@@ -269,7 +269,7 @@
                                    (let [[nc effs] (conn-core/transition-conn @ca ev)]
                                      (reset! ca nc)
                                      (doseq [e effs]
-                                       (when (= :diagnose (:effect e))
+                                       (when (= :fx/diagnose (:fx/type e))
                                          (swap! diag-events conj e)))
                                      nc))
               :sync-conn-diagnostics! (fn [sa ca]
@@ -396,7 +396,7 @@
              (is (= 1 (:dropped @conn-atom))
                  "Rule 5: semantic rejection must increment counted :dropped")
              (is (= "insufficient-burn" (:last-error @conn-atom)))
-             (is (some #(and (= :diagnose (:effect %)) (= :send-rejected (:reason %)))
+             (is (some #(and (= :fx/diagnose (:fx/type %)) (= :send-rejected (:reason %)))
                        (:diagnostics @conn-atom)))
 
              ;; 2. Subsequent `ctl put` with burn 100 succeeds WITHOUT daemon restart/reconnect

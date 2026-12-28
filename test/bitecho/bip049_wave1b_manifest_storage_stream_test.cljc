@@ -214,7 +214,7 @@
           final (reduce (fn [{:keys [state diags]} ev]
                           (let [r (phys-storage/apply-put state ev)]
                             {:state (:state r)
-                             :diags (into diags (filter #(= :fx/diagnose (:effect %)) (:effects r)))}))
+                             :diags (into diags (filter #(= :fx/diagnose (:fx/type %)) (:effects r)))}))
                         {:state s0 :diags []}
                         puts)]
       (is (= 2 (count (mapcat :entries (get-in (:state final) [:record-table :archives ["bitecho.org/obs" "telemetry/ns1"]])))))

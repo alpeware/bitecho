@@ -60,10 +60,7 @@
 (defn- canonical-fx->compat
   [fx]
   (if (= :fx/diagnose (:fx/type fx))
-    (-> fx
-        (dissoc :fx/type :code)
-        (assoc :effect :fx/diagnose
-               :reason (:code fx)))
+    (assoc fx :reason (or (:reason fx) (:code fx)))
     fx))
 
 (defn- ensure-record-table
@@ -117,20 +114,20 @@
       {:ok? false
        :error :invalid-storage-mode
        :state state
-       :effects [{:effect :fx/diagnose :reason :invalid-storage-mode :mode mode}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-storage-mode :mode mode}]}
 
       (not (contains? valid-retention-policies eff-policy))
       {:ok? false
        :error :invalid-retention-policy
        :state state
-       :effects [{:effect :fx/diagnose :reason :invalid-retention-policy :retention-policy eff-policy}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-retention-policy :retention-policy eff-policy}]}
 
       (or (not (schema/non-blank-string? subnet))
           (not (schema/non-blank-string? path)))
       {:ok? false
        :error :invalid-pointer-key
        :state state
-       :effects [{:effect :fx/diagnose :reason :invalid-pointer-key}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-pointer-key}]}
 
       (and (some? envelope-bytes)
            (or (not (schema/safe-long-int? envelope-bytes))
@@ -138,7 +135,7 @@
       {:ok? false
        :error :envelope-too-large
        :state state
-       :effects [{:effect :fx/diagnose :reason :envelope-too-large}]}
+       :effects [{:fx/type :fx/diagnose :reason :envelope-too-large}]}
 
       (not (:ok? chunk-check))
       (let [err (:error chunk-check)
@@ -146,7 +143,7 @@
         {:ok? false
          :error err
          :state st'
-         :effects [{:effect :fx/diagnose :reason err :cid cid}]})
+         :effects [{:fx/type :fx/diagnose :reason err :cid cid}]})
 
       :else
       (let [norm-cid (:cid chunk-check)

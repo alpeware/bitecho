@@ -115,11 +115,11 @@
                        :now-ms 1000})]
       (is (some #(= :dispatch-gateway-service (:effect %)) fx-free))
       (is (not (some #(= :wal-append-fsync (:effect %)) fx-free)))
-      (is (some #(and (= :diagnose (:effect %)) (= :rpc-unverified-sender (:reason %))) fx-nil))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-unverified-sender (:reason %))) fx-nil))
       ;; Deferred :transfer mode rejected fail-closed
       (let [tx-svc (make-test-service prov-hex {:service-id "tx-svc" :price-ech 50 :settlement-mode :transfer})
             [_ fx-tx] (gw/transition-gateway st0 {:type :register-service :service tx-svc})]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-settlement-mode-unsupported (:reason %))) fx-tx))))))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-settlement-mode-unsupported (:reason %))) fx-tx))))))
 
 (deftest r3-economics-dual-sig-receipts-and-quote-binding-test
   (testing "S-BIP057-R3: dual-sig receipt verification, 25% burn floor, faucet :escrow block, payload substitution block, and quote mismatch"
@@ -136,19 +136,19 @@
                                   :seq-n 1 :epoch 500 :now-ms 10000})]
       ;; 1. Faucet DAC on :escrow fails closed (Twin A H4)
       (let [[_ fx-faucet] (gw/transition-gateway st0 (assoc ev :faucet-dac? true))]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-faucet-escrow-forbidden (:reason %))) fx-faucet)))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-faucet-escrow-forbidden (:reason %))) fx-faucet)))
 
       ;; 2. Payload substitution under valid :caller-auth fails closed (Axiom M1)
       (let [[_ fx-sub] (gw/transition-gateway st0 (assoc ev :payload {:a 999 :b 3}))]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-caller-auth-invalid (:reason %))) fx-sub)))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-caller-auth-invalid (:reason %))) fx-sub)))
 
       ;; 3. Quote descriptor-hash mutation under same price fails closed
       (let [[_ fx-q] (gw/transition-gateway st0 (assoc-in ev [:payment :quote-binding :descriptor-hash] (apply str (repeat 64 "a"))))]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-quote-binding-mismatch (:reason %))) fx-q)))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-quote-binding-mismatch (:reason %))) fx-q)))
 
       ;; 4. Quote expired fails closed
       (let [[_ fx-exp] (gw/transition-gateway st0 (assoc ev :current-epoch 999))]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-quote-expired (:reason %))) fx-exp)))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-quote-expired (:reason %))) fx-exp)))
 
       ;; 5. Clean reserve -> commit produces dual-signed receipt with 25% burn floor (25 burned, 75 provider credit)
       (let [[st1 fx1] (gw/transition-gateway st0 ev)
@@ -161,7 +161,7 @@
                                      :req-id "r-2" :payload {:a 4} :channel-id "ch-1"
                                      :seq-n 2 :epoch 500 :now-ms 10005})
             [_ fx-conc] (gw/transition-gateway st1 ev2)
-            _ (is (some #(and (= :diagnose (:effect %)) (= :rpc-hwm-channel-busy (:reason %))) fx-conc))
+            _ (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-hwm-channel-busy (:reason %))) fx-conc))
             ;; Complete call 1 cleanly
             [st2 fx2] (gw/transition-gateway
                        st1
@@ -193,7 +193,7 @@
           (is (= 100 (get-in st3 [:channel-hwm "ch-1" :spent]))))
         ;; Same req-id with mutated payload fails closed
         (let [[_ fx-mut] (gw/transition-gateway st2 (assoc ev :payload {:a 42}))]
-          (is (some #(and (= :diagnose (:effect %)) (= :rpc-idempotency-payload-mismatch (:reason %))) fx-mut)))))))
+          (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-idempotency-payload-mismatch (:reason %))) fx-mut)))))))
 
 (deftest prop-r2-stateful-reserve-commit-conservation-test
   (testing "S-BIP057-R2: stateful test.check model maintains sum(active-reserves) + sum(committed) <= cap, 0 charge on fault/expiry/cancel, and late-commit suppression"
@@ -362,7 +362,7 @@
                                   :seq-n 1 :epoch 500 :now-ms 1000})
           ;; 1. Mismatched :payment :dac-id rejected fail-closed
           [_ fx-desync] (gw/transition-gateway st0 (assoc-in ev [:payment :dac-id] "ch-evil"))]
-      (is (some #(and (= :diagnose (:effect %)) (= :rpc-channel-id-mismatch (:reason %))) fx-desync))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-channel-id-mismatch (:reason %))) fx-desync))
       ;; 2. Active reserve blocks refund mid-execution
       (let [[st1 fx1] (gw/transition-gateway st0 ev)
             wal1 (first (filter #(= :wal-append-fsync (:effect %)) fx1))
@@ -406,13 +406,13 @@
         (doseq [bad-v #?(:clj [99999999999999999999N "99999" -1]
                          :cljs ["99999" -1])]
           (let [[_ fx] (gw/transition-gateway st0 (assoc-in ev [:payment :quote-binding :quote-expires-epoch] bad-v))]
-            (is (some #(and (= :diagnose (:effect %)) (= :rpc-quote-binding-mismatch (:reason %))) fx)))))
+            (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-quote-binding-mismatch (:reason %))) fx)))))
 
       ;; M2: :subnet-bps > 0 rejected fail-closed at :register-service
       (let [sub-svc (assoc svc-esc :service-id "sub-svc"
                            :split-policy {:burn-bps 2500 :operator-bps 6500 :subnet-bps 1000 :treasury-principal other-hex})
             [_ fx-sub] (gw/transition-gateway st0 {:type :register-service :service sub-svc})]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-unsupported-subnet-split (:reason %))) fx-sub)))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-unsupported-subnet-split (:reason %))) fx-sub)))
 
       ;; M3: verify-settlement-receipt rejects mismatched provider-principal, tampered receipt-id, and invalid :burn split
       (let [ev-b (make-paid-admit-ev {:caller-kp caller-kp :svc svc-burn :op :plugin.burn-calc/eval
@@ -472,5 +472,5 @@
             [_ fx-dup2] (gw/transition-gateway st-dup1 ev-b2)
             st-nokey (assoc st0 :signing-configured? false)
             [_ fx-nokey] (gw/transition-gateway st-nokey ev-b1)]
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-voucher-replay (:reason %))) fx-dup2))
-        (is (some #(and (= :diagnose (:effect %)) (= :rpc-missing-provider-key (:reason %))) fx-nokey))))))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-voucher-replay (:reason %))) fx-dup2))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-missing-provider-key (:reason %))) fx-nokey))))))

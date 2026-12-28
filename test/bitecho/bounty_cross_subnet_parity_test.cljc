@@ -223,7 +223,7 @@
         (is (false? (get-in bad [:response "ok"])))
         (is (= "invalid-bounty-scope" (get-in bad [:response "error"])))
         (is (pos? (get-in bad [:state :diagnostics :invalid-bounty-scope] 0)))
-        (is (some #(and (= :diagnose (:effect %))
+        (is (some #(and (= :fx/diagnose (:fx/type %))
                         (= :invalid-bounty-scope (:reason %)))
                   (:effects bad)))))
 

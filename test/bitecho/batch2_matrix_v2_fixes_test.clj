@@ -31,9 +31,9 @@
   (let [kp (crypto/generate-keypair seed)
         pub (str/lower-case (fressian/bytes->hex (:public kp)))
         st (-> (hub-pers/init-light-state {:pubkey pub}
-                                    {:subnet-id subnet-id
-                                     :subscribed-subnets #{subnet-id "bitecho.org/dev" "global"}
-                                     :epoch epoch})
+                                          {:subnet-id subnet-id
+                                           :subscribed-subnets #{subnet-id "bitecho.org/dev" "global"}
+                                           :epoch epoch})
                (assoc :account {:balance (long balance)
                                 :spendable (long balance)
                                 :nonce 0
@@ -89,39 +89,39 @@
                       dac (case role
                             :valid-anchor-dac
                             (hub-econ/create-dac (:private auth-kp)
-                                           {:anchor-pubkey auth-pub
-                                            :agent-pubkey agent-pub
-                                            :issued-epoch 1
-                                            :expires-epoch 500
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["anchor"]})
+                                                 {:anchor-pubkey auth-pub
+                                                  :agent-pubkey agent-pub
+                                                  :issued-epoch 1
+                                                  :expires-epoch 500
+                                                  :max-spend-per-epoch 1000
+                                                  :scopes ["anchor"]})
 
                             :wrong-scope-dac
                             (hub-econ/create-dac (:private auth-kp)
-                                           {:anchor-pubkey auth-pub
-                                            :agent-pubkey agent-pub
-                                            :issued-epoch 1
-                                            :expires-epoch 500
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["broadcast"]})
+                                                 {:anchor-pubkey auth-pub
+                                                  :agent-pubkey agent-pub
+                                                  :issued-epoch 1
+                                                  :expires-epoch 500
+                                                  :max-spend-per-epoch 1000
+                                                  :scopes ["broadcast"]})
 
                             :wrong-issuer-dac
                             (hub-econ/create-dac (:private other-kp)
-                                           {:anchor-pubkey other-pub
-                                            :agent-pubkey agent-pub
-                                            :issued-epoch 1
-                                            :expires-epoch 500
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["anchor"]})
+                                                 {:anchor-pubkey other-pub
+                                                  :agent-pubkey agent-pub
+                                                  :issued-epoch 1
+                                                  :expires-epoch 500
+                                                  :max-spend-per-epoch 1000
+                                                  :scopes ["anchor"]})
 
                             :expired-dac
                             (hub-econ/create-dac (:private auth-kp)
-                                           {:anchor-pubkey auth-pub
-                                            :agent-pubkey agent-pub
-                                            :issued-epoch 1
-                                            :expires-epoch 5
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["anchor"]})
+                                                 {:anchor-pubkey auth-pub
+                                                  :agent-pubkey agent-pub
+                                                  :issued-epoch 1
+                                                  :expires-epoch 5
+                                                  :max-spend-per-epoch 1000
+                                                  :scopes ["anchor"]})
 
                             nil)
                       {:keys [blob pointer]} (make-anchor-pointer-and-blob signer-kp parent-sub child-sub dac)
@@ -147,35 +147,35 @@
           auth-pub (str/lower-case (fressian/bytes->hex (:public auth-kp)))
           holder (make-node "mux-holder" {:subnet-id child-sub :epoch 10})
           valid-dac (hub-econ/create-dac (:private auth-kp)
-                                   {:anchor-pubkey auth-pub
-                                    :agent-pubkey (:pubkey holder)
-                                    :issued-epoch 1
-                                    :expires-epoch 500
-                                    :max-spend-per-epoch 1000
-                                    :scopes ["anchor"]})
+                                         {:anchor-pubkey auth-pub
+                                          :agent-pubkey (:pubkey holder)
+                                          :issued-epoch 1
+                                          :expires-epoch 500
+                                          :max-spend-per-epoch 1000
+                                          :scopes ["anchor"]})
           expired-dac (hub-econ/create-dac (:private auth-kp)
-                                     {:anchor-pubkey auth-pub
-                                      :agent-pubkey (:pubkey holder)
-                                      :issued-epoch 1
-                                      :expires-epoch 5
-                                      :max-spend-per-epoch 1000
-                                      :scopes ["anchor"]})
+                                           {:anchor-pubkey auth-pub
+                                            :agent-pubkey (:pubkey holder)
+                                            :issued-epoch 1
+                                            :expires-epoch 5
+                                            :max-spend-per-epoch 1000
+                                            :scopes ["anchor"]})
           parent-policy (infra/default-infra-policy {:subnet-id parent-sub :trust-anchors #{auth-pub}})
           parent-inst (:instance (subnet/init-subnet-instance parent-policy {:node-id auth-pub :all-nodes #{auth-pub}}))
           st-with-parent (assoc-in (:state holder) [:subnets parent-sub] parent-inst)
           ;; Valid DAC holder runs anchor-subnet -> handle-multiplexed-anchor-effects stores anchor pointer in parent subnet
           st-valid (assoc st-with-parent :dac valid-dac)
           res-valid (hub-dispatch/handle-command st-valid {"cmd" "anchor-subnet"
-                                                 "subnet_id" child-sub
-                                                 "parent_subnet" parent-sub}
-                                       (:privkey holder))
+                                                           "subnet_id" child-sub
+                                                           "parent_subnet" parent-sub}
+                                                 (:privkey holder))
           parent-ptr-valid (get-in (:state res-valid) [:subnets parent-sub :data :pointers [parent-sub (str "anchor/" child-sub)]])
           ;; Expired DAC holder runs anchor-subnet at epoch 10 -> parent subnet rejects (pointer NOT stored)
           st-expired (assoc st-with-parent :dac expired-dac)
           res-expired (hub-dispatch/handle-command st-expired {"cmd" "anchor-subnet"
-                                                     "subnet_id" child-sub
-                                                     "parent_subnet" parent-sub}
-                                         (:privkey holder))
+                                                               "subnet_id" child-sub
+                                                               "parent_subnet" parent-sub}
+                                                   (:privkey holder))
           parent-ptr-expired (get-in (:state res-expired) [:subnets parent-sub :data :pointers [parent-sub (str "anchor/" child-sub)]])]
       (is (true? (get-in res-valid [:response "ok"])))
       (is (some? parent-ptr-valid) "Valid anchor-DAC holder MUST be admitted by parent subnet via handle-multiplexed-anchor-effects")
@@ -192,17 +192,17 @@
                 (let [n (make-node (str "burn-" idx) {:balance bal})
                       payload-hex (fressian/bytes->hex (fressian/utf8->bytes (str "payload-" idx)))
                       prep (hub-dispatch/prepare-artifact-put (:state n)
-                                                    {"cmd" "artifact-put"
-                                                     "subnet_id" "bitecho.org/dev"
-                                                     "path" (str "plans/p-" idx ".txt")
-                                                     "hex" payload-hex
-                                                     "seq" 1}
-                                                    (:privkey n)
-                                                    "bitecho.org/dev")
+                                                              {"cmd" "artifact-put"
+                                                               "subnet_id" "bitecho.org/dev"
+                                                               "path" (str "plans/p-" idx ".txt")
+                                                               "hex" payload-hex
+                                                               "seq" 1}
+                                                              (:privkey n)
+                                                              "bitecho.org/dev")
                       commit (when (:ok? prep)
                                (hub-storage/commit-artifact-put-outcome (:state n)
-                                                               (:publish-intent prep)
-                                                               {:ok? true :confirmed-replicas ["ns1"]}))
+                                                                        (:publish-intent prep)
+                                                                        {:ok? true :confirmed-replicas ["ns1"]}))
                       reported-burn (long (or (get-in commit [:response "burn"]) 0))
                       bal-after (get-in (:state commit) [:account :balance])]
                   (and (true? (:ok? prep))
@@ -220,21 +220,21 @@
           bip-md "# BIP-039: Light Node State Architecture\n"
           hex (fressian/bytes->hex (fressian/utf8->bytes bip-md))
           put-res (hub-dispatch/handle-command (:state n)
-                                     {"cmd" "artifact-put"
-                                      "subnet_id" "bitecho.org/dev"
-                                      "path" "bip/BIP-039"
-                                      "hex" hex
-                                      "local_only" true
-                                      "seq" 1}
-                                     (:privkey n))
+                                               {"cmd" "artifact-put"
+                                                "subnet_id" "bitecho.org/dev"
+                                                "path" "bip/BIP-039"
+                                                "hex" hex
+                                                "local_only" true
+                                                "seq" 1}
+                                               (:privkey n))
           status-res (hub-dispatch/handle-command (:state put-res)
-                                        {"cmd" "bip-status"
-                                         "subnet_id" "bitecho.org/dev"
-                                         "bip_id" "BIP-039"}
-                                        (:privkey n))
+                                                  {"cmd" "bip-status"
+                                                   "subnet_id" "bitecho.org/dev"
+                                                   "bip_id" "BIP-039"}
+                                                  (:privkey n))
           plan (hub-storage/plan-pointer-readthrough (:state n) "bip-status" {"cmd" "bip-status"
-                                                                     "subnet_id" "bitecho.org/dev"
-                                                                     "bip_id" "BIP-039"})
+                                                                              "subnet_id" "bitecho.org/dev"
+                                                                              "bip_id" "BIP-039"})
           ;; Lumen M1: full read-through hydration (`hydrate-fetched-pointer-and-blob` :bip -> `bip-status`)
           bs (fressian/utf8->bytes bip-md)
           blob (data/make-blob bs "text/markdown")
@@ -249,10 +249,10 @@
                 :pointer/proof {:proof/type :self}})
           hyd-res (hub-storage/hydrate-fetched-pointer-and-blob (:state n) :bip "bitecho.org/dev" "bip/BIP-039.md" ptr bs)
           hyd-status (hub-dispatch/handle-command (:state hyd-res)
-                                        {"cmd" "bip-status"
-                                         "subnet_id" "bitecho.org/dev"
-                                         "bip_id" "BIP-039"}
-                                        (:privkey n))]
+                                                  {"cmd" "bip-status"
+                                                   "subnet_id" "bitecho.org/dev"
+                                                   "bip_id" "BIP-039"}
+                                                  (:privkey n))]
       (is (true? (get-in put-res [:response "ok"])))
       (is (true? (get-in status-res [:response "ok"])) (pr-str (:response status-res)))
       (is (= "BIP-039" (get-in status-res [:response "bip_id"])))
@@ -277,10 +277,10 @@
                       peer (make-node (str "peer-" pn-idx))
                       petname (str "friend-" pn-idx)
                       r1 (hub-dispatch/handle-command (:state n)
-                                            {"cmd" "petname-set"
-                                             "petname" petname
-                                             "pubkey" (:pubkey peer)}
-                                            (:privkey n))
+                                                      {"cmd" "petname-set"
+                                                       "petname" petname
+                                                       "pubkey" (:pubkey peer)}
+                                                      (:privkey n))
                       exp-parsed (cli/parse-cli-command "export-state")
                       exp-res (hub-dispatch/handle-command (:state r1) (:cmd-map exp-parsed) (:privkey n))
                       snap-hex (get-in exp-res [:response "state_hex"])
@@ -289,14 +289,14 @@
                       imp-parsed (cli/parse-cli-command (str "import-state --state-hex " snap-hex " --sha256 " checksum))
                       imp-res (hub-dispatch/handle-command (:state fresh) (:cmd-map imp-parsed) (:privkey fresh))
                       no-sha-imp (hub-dispatch/handle-command (:state fresh)
-                                                    {"cmd" "import-state"
-                                                     "state_hex" snap-hex}
-                                                    (:privkey fresh))
+                                                              {"cmd" "import-state"
+                                                               "state_hex" snap-hex}
+                                                              (:privkey fresh))
                       bad-imp (hub-dispatch/handle-command (:state fresh)
-                                                 {"cmd" "import-state"
-                                                  "state_hex" snap-hex
-                                                  "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}
-                                                 (:privkey fresh))]
+                                                           {"cmd" "import-state"
+                                                            "state_hex" snap-hex
+                                                            "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}
+                                                           (:privkey fresh))]
                   (and (true? (:ok? exp-parsed))
                        (true? (:ok? imp-parsed))
                        (= "export-state" (get-in exp-parsed [:cmd-map "cmd"]))
@@ -354,7 +354,7 @@
       (is (true? (:applied? r-blob)))
       (is (true? (:applied? r-ptr)))
       (is (false? (boolean (:applied? r-bad))))
-      (is (some #(= :diagnose (:effect %)) (:effects r-bad)))))
+      (is (some #(= :fx/diagnose (:fx/type %)) (:effects r-bad)))))
 
   (testing "Gap 2: light-node `artifact-put` attaches `:dac` to `:pointer/proof` for `anchor/*` paths"
     (let [deploy-kp (crypto/generate-keypair "n1-put-deploy")
@@ -375,39 +375,39 @@
                    "signature" sig-hex}
           att-res (hub-dispatch/handle-command holder-st {"cmd" "dac-attach" "dac" dac-map} (:privkey holder))
           put-anchor (hub-dispatch/handle-command (:state att-res)
-                                        {"cmd" "artifact-put"
-                                         "subnet_id" "bitecho.org/infra"
-                                         "path" "anchor/bitecho.org/lab-01/probe"
-                                         "text" "{:anchor 1}"}
-                                        (:privkey holder))
+                                                  {"cmd" "artifact-put"
+                                                   "subnet_id" "bitecho.org/infra"
+                                                   "path" "anchor/bitecho.org/lab-01/probe"
+                                                   "text" "{:anchor 1}"}
+                                                  (:privkey holder))
           anchor-ptr (get-in (:state put-anchor) [:pointers ["bitecho.org/infra" "anchor/bitecho.org/lab-01/probe"]])
           put-other (hub-dispatch/handle-command (:state put-anchor)
-                                       {"cmd" "artifact-put"
-                                        "subnet_id" "bitecho.org/dev"
-                                        "path" "plans/non-anchor.txt"
-                                        "text" "hello"}
-                                       (:privkey holder))
+                                                 {"cmd" "artifact-put"
+                                                  "subnet_id" "bitecho.org/dev"
+                                                  "path" "plans/non-anchor.txt"
+                                                  "text" "hello"}
+                                                 (:privkey holder))
           other-ptr (get-in (:state put-other) [:pointers ["bitecho.org/dev" "plans/non-anchor.txt"]])
           ;; Axiom H1: 2-phase networked path (`prepare-artifact-put` -> `commit-artifact-put-outcome`)
           prep-anchor (hub-dispatch/prepare-artifact-put (:state att-res)
-                                               {"cmd" "artifact-put"
-                                                "subnet_id" "bitecho.org/infra"
-                                                "path" "anchor/bitecho.org/lab-01/probe-2phase"
-                                                "text" "{:anchor 2}"}
-                                               (:privkey holder)
-                                               "bitecho.org/infra")
+                                                         {"cmd" "artifact-put"
+                                                          "subnet_id" "bitecho.org/infra"
+                                                          "path" "anchor/bitecho.org/lab-01/probe-2phase"
+                                                          "text" "{:anchor 2}"}
+                                                         (:privkey holder)
+                                                         "bitecho.org/infra")
           prep-anchor-ptr (get-in prep-anchor [:publish-intent :pointer])
           commit-anchor (hub-storage/commit-artifact-put-outcome (:state prep-anchor)
-                                                        (:publish-intent prep-anchor)
-                                                        {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
+                                                                 (:publish-intent prep-anchor)
+                                                                 {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
           committed-ptr (get-in (:state commit-anchor) [:artifact-pointers ["bitecho.org/infra" "anchor/bitecho.org/lab-01/probe-2phase"]])
           prep-other (hub-dispatch/prepare-artifact-put (:state att-res)
-                                              {"cmd" "artifact-put"
-                                               "subnet_id" "bitecho.org/dev"
-                                               "path" "plans/non-anchor-2phase.txt"
-                                               "text" "hello"}
-                                              (:privkey holder)
-                                              "bitecho.org/dev")
+                                                        {"cmd" "artifact-put"
+                                                         "subnet_id" "bitecho.org/dev"
+                                                         "path" "plans/non-anchor-2phase.txt"
+                                                         "text" "hello"}
+                                                        (:privkey holder)
+                                                        "bitecho.org/dev")
           prep-other-ptr (get-in prep-other [:publish-intent :pointer])]
       (is (true? (get-in att-res [:response "ok"])))
       (is (true? (get-in put-anchor [:response "ok"])))
@@ -435,27 +435,27 @@
                       anchor-pk (str/lower-case (fressian/bytes->hex (:public anchor-kp)))
                       agent-pk (str/lower-case (fressian/bytes->hex (:public agent-kp)))
                       valid-dac (hub-econ/create-dac (:private anchor-kp)
-                                               {:anchor-pubkey anchor-pk
-                                                :agent-pubkey agent-pk
-                                                :issued-epoch 1
-                                                :expires-epoch 500
-                                                :max-spend-per-epoch 0
-                                                :scopes ["anchor"]})
+                                                     {:anchor-pubkey anchor-pk
+                                                      :agent-pubkey agent-pk
+                                                      :issued-epoch 1
+                                                      :expires-epoch 500
+                                                      :max-spend-per-epoch 0
+                                                      :scopes ["anchor"]})
                       expected-id (data/canonical-dac-id valid-dac)
                       bad-id-dac (assoc valid-dac :dac-id "custom-non-canonical-dac-id")
                       bad-sig-dac (assoc valid-dac :signature (apply str (repeat 128 "0")))
                       ln-valid (hub-econ/verify-dac valid-dac {:trusted-anchors #{anchor-pk}
-                                                         :expected-agent-pubkey agent-pk
-                                                         :current-epoch 10
-                                                         :required-scope "anchor"})
+                                                               :expected-agent-pubkey agent-pk
+                                                               :current-epoch 10
+                                                               :required-scope "anchor"})
                       ln-bad-id (hub-econ/verify-dac bad-id-dac {:trusted-anchors #{anchor-pk}
-                                                           :expected-agent-pubkey agent-pk
-                                                           :current-epoch 10
-                                                           :required-scope "anchor"})
+                                                                 :expected-agent-pubkey agent-pk
+                                                                 :current-epoch 10
+                                                                 :required-scope "anchor"})
                       ln-bad-sig (hub-econ/verify-dac bad-sig-dac {:trusted-anchors #{anchor-pk}
-                                                             :expected-agent-pubkey agent-pk
-                                                             :current-epoch 10
-                                                             :required-scope "anchor"})
+                                                                   :expected-agent-pubkey agent-pk
+                                                                   :current-epoch 10
+                                                                   :required-scope "anchor"})
                       data-valid (data/verify-anchor-dac valid-dac agent-pk #{anchor-pk} 10 #{})
                       data-bad-id (data/verify-anchor-dac bad-id-dac agent-pk #{anchor-pk} 10 #{})
                       data-bad-sig (data/verify-anchor-dac bad-sig-dac agent-pk #{anchor-pk} 10 #{})]

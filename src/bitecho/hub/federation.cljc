@@ -704,7 +704,7 @@
   (let [pending (:pending-offers state)
         matching (first (filter #(= (:offer-id %) offer-id) pending))]
     (if-not matching
-      [state [{:effect :diagnose :reason :offer-not-found :offer-id offer-id}]]
+      [state [{:fx/type :fx/diagnose :reason :offer-not-found :offer-id offer-id}]]
       (let [new-pending (vec (remove #(= (:offer-id %) offer-id) pending))
             new-state (-> state
                           (assoc :pending-offers new-pending)
@@ -725,13 +725,13 @@
         matching (first (filter #(= (:offer-id %) offer-id) pending))
         rej-reason (or reason "denied-by-human-anchor")]
     (if-not matching
-      [state [{:effect :diagnose :reason :offer-not-found :offer-id offer-id}]]
+      [state [{:fx/type :fx/diagnose :reason :offer-not-found :offer-id offer-id}]]
       (let [new-pending (vec (remove #(= (:offer-id %) offer-id) pending))
             new-state (-> state
                           (assoc :pending-offers new-pending)
                           (assoc :last-denied-reason rej-reason)
                           (update :offers-denied (fnil inc 0)))
-            effect {:effect :diagnose
+            effect {:fx/type :fx/diagnose
                     :reason :offer-denied-by-anchor
                     :offer-id offer-id
                     :peer-id (:peer-id matching)

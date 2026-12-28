@@ -67,7 +67,7 @@
    :max-shell-node-full-sexprs 21232
    :max-shell-jvm-full-sexprs 12142
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
-   :max-legacy-effect-maps 1186
+   :max-legacy-effect-maps 246
    :max-effect-executors 10
    :max-total-atoms 108
    :max-crypto-atoms 71

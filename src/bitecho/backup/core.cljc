@@ -180,12 +180,12 @@
     (if (or (nil? key-provider) (str/blank? (str own-pk)))
       {:ok? false
        :error :hardware-unlock-required
-       :effects [{:effect :diagnose :reason :hardware-unlock-required :stage :backup-pack}]}
+       :effects [{:fx/type :fx/diagnose :reason :hardware-unlock-required :stage :backup-pack}]}
       (let [sym-key (kp/derive-domain-key key-provider backup-domain-context)]
         (if (provider-error? sym-key)
           {:ok? false
            :error (:error sym-key)
-           :effects [{:effect :diagnose :reason (:error sym-key) :stage :backup-derive-key}]}
+           :effects [{:fx/type :fx/diagnose :reason (:error sym-key) :stage :backup-derive-key}]}
           (let [sub-id (str (or subnet-id "bitecho.org/infra"))
                 slot-name (if (and (string? slot) (not (str/blank? slot))) slot default-backup-slot)
                 seq-num (max 1 (long (or seq 1)))
@@ -228,14 +228,14 @@
     (provider-error? sig-bytes)
     {:ok? false
      :error (:error sig-bytes)
-     :effects [{:effect :diagnose :reason (:error sig-bytes) :stage :backup-sign-pointer}]}
+     :effects [{:fx/type :fx/diagnose :reason (:error sig-bytes) :stage :backup-sign-pointer}]}
 
     (not (and (fressian/bytes? sig-bytes)
               (= 64 #?(:clj (alength ^bytes sig-bytes)
                        :cljs (.-length sig-bytes)))))
     {:ok? false
      :error :invalid-pointer-signature
-     :effects [{:effect :diagnose :reason :invalid-pointer-signature :stage :backup-sign-pointer}]}
+     :effects [{:fx/type :fx/diagnose :reason :invalid-pointer-signature :stage :backup-sign-pointer}]}
 
     :else
     (let [pointer (assoc canon-ptr :pointer/sig (str/lower-case (fressian/bytes->hex sig-bytes)))]
@@ -266,7 +266,7 @@
   [err detail]
   {:ok? false
    :error err
-   :effects [(merge {:effect :diagnose :reason err :stage :backup-unpack} detail)]})
+   :effects [(merge {:fx/type :fx/diagnose :reason err :stage :backup-unpack} detail)]})
 
 (defn unpack-encrypted-backup
   "Purely verifies:
@@ -329,7 +329,7 @@
                        :cid (:blob/cid blob)
                        :path ptr-path
                        :effects (if (:legacy-salsa20-ctr? dec-res)
-                                  [{:effect :diagnose
+                                  [{:fx/type :fx/diagnose
                                     :reason :backup-legacy-salsa20-ctr-opened
                                     :cid (:blob/cid blob)
                                     :stage :backup-unpack}]
@@ -518,7 +518,7 @@
                                   :tx-seq fenced-tx
                                   :rx-high-seq fenced-rx))
                  diag (when quarantine?
-                        {:effect :diagnose
+                        {:fx/type :fx/diagnose
                          :type :diagnose
                          :reason :session-rollback-quarantined
                          :session-id sid

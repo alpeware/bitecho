@@ -288,7 +288,7 @@
       (is (= {:count 1} (get-in r4 [:plugins "echo-calc" :kv-state])))
       (is (= 2 (get-in r5 [:plugins "echo-calc" :active :manifest :version])))
       (is (= 1 (get-in r6 [:plugins "echo-calc" :active :manifest :version])))
-      (is (= :plugin-disabled (:reason (first (filter #(= :diagnose (:effect %)) fx8)))))))
+      (is (= :plugin-disabled (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx8)))))))
 
   (testing "peer-rpc & CLI --enable-plugin-rpc flag is default OFF and gates :plugin.*/* fail-closed"
     (let [parsed-off (light-args/parse-light-node-args ["serve" "--state-dir" "/tmp/x"] {})
@@ -328,9 +328,9 @@
       (is (= "plugin" (get cmd-inst "cmd")))
       (is (= "install" (get cmd-inst "subcommand")))
       (is (= "echo-calc" (get cmd-inst "service_id")))
-      (is (= :plugin-rpc-disabled (:reason (first (filter #(= :diagnose (:effect %)) fx-deny)))))
+      (is (= :plugin-rpc-disabled (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-deny)))))
       (is (= 1 (get-in st-deny [:diagnostics :denied])))
-      (is (= :peer-rpc-op-denied (:reason (first (filter #(= :diagnose (:effect %)) fx-unauth)))))
+      (is (= :peer-rpc-op-denied (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-unauth)))))
       (is (= 1 (get-in st-unauth [:diagnostics :denied])))
       (is (= :execute-peer-rpc (:effect (first fx-allow)))))))
 
@@ -651,7 +651,7 @@
                                :now-ms 1000})]
       (is (false? (:ok? r-unauth-invoke)))
       (is (= :peer-rpc-op-denied (:error r-unauth-invoke)))
-      (is (= :diagnose (get-in r-unauth-invoke [:diagnose :effect])))
+      (is (= :fx/diagnose (get-in r-unauth-invoke [:diagnose :fx/type])))
       (is (false? (:ok? r-desc-off)))
       (is (= :plugin-describe-disabled (:error r-desc-off)))
       (is (true? (:ok? r-desc-on)))))
@@ -715,5 +715,5 @@
                                                    :now-ms 1000})]
                                     (and (false? (:ok? r))
                                          (= :peer-rpc-op-denied (:error r))
-                                         (= :diagnose (get-in r [:diagnose :effect]))))))]
+                                         (= :fx/diagnose (get-in r [:diagnose :fx/type]))))))]
       (is (:pass? prop-res) (pr-str prop-res)))))

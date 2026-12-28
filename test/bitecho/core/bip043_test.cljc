@@ -103,7 +103,7 @@
                                                             :deps-manifest-cid nil))]
         (is (false? (:ok? r-fmt)))
         (is (= :unsupported-storage-format (:error r-fmt)))
-        (is (= :diagnose (get-in r-fmt [:diagnose :effect])))
+        (is (= :fx/diagnose (get-in r-fmt [:diagnose :fx/type])))
         (is (false? (:ok? r-no-ver)))
         (is (= :missing-required-field (:error r-no-ver)))
         (is (false? (:ok? r-no-bundle)))
@@ -263,7 +263,7 @@
         (is (= :unsupported-storage-format-backend (:error res)))
         (is (= :bitecho-git-v1 (:storage-format res)))
         (is (true? (:verified-quorum? res)))
-        (is (= :diagnose (get-in res [:diagnose :effect])))))))
+        (is (= :fx/diagnose (get-in res [:diagnose :fx/type])))))))
 
 (deftest test-glep74-manifest-and-option-a-layout
   (let [files-a {"deps.edn" (fressian/utf8->bytes "{:paths [\"src\"]}")

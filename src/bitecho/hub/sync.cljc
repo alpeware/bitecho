@@ -113,7 +113,7 @@
                 "keystore_security_tier" tier-str
                 "hint" hint}
      :effects [{:type :diagnose
-                :effect :diagnose
+                :fx/type :fx/diagnose
                 :reason :keystore-locked-write-rejected
                 :keystore-security-tier tier
                 :verb (str verb)}]
@@ -455,7 +455,7 @@
              frozen-ms (max 0 (- now anchor-ms))]
          (if (and (pos? fin) (>= frozen-ms threshold-ms))
            (let [stall-start (long (or (:stall-started-ms tracker) anchor-ms))
-                 diag {:effect :diagnose
+                 diag {:fx/type :fx/diagnose
                        :type :diagnose
                        :reason :finalized-epoch-stalled
                        :finalized-epoch fin
@@ -638,7 +638,7 @@
                               "claimed" false
                               "error" err
                               "detail" detail}
-                   :effects [{:effect :diagnose
+                   :effects [{:fx/type :fx/diagnose
                               :type :diagnose
                               :reason :faucet-claim-invalid-request
                               :detail detail}]
@@ -714,7 +714,7 @@
                             "network_uri" (:network-uri prep)}
                      status (assoc "http_status" status)
                      stage (assoc "stage" (name stage)))
-         :effects [{:effect :diagnose
+         :effects [{:fx/type :fx/diagnose
                     :type :diagnose
                     :reason :faucet-claim-failed
                     :stage stage
@@ -1056,7 +1056,7 @@
        (and rotated? (not has-mldsa?))
        {:state (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
         :response {"ok" false "error" "missing-mldsa65-keypair"}
-        :effects [{:type :diagnose :effect :diagnose :reason :bounty-create-missing-mldsa65-keypair}]
+        :effects [{:type :diagnose :fx/type :fx/diagnose :reason :bounty-create-missing-mldsa65-keypair}]
         :net-envelopes []
         :stdout-events []}
 
@@ -1184,7 +1184,7 @@
        (and rotated? (not has-mldsa?))
        {:state (common/bump-diag state :bounty-settle-missing-mldsa65-keypair)
         :response {"ok" false "error" "missing-mldsa65-keypair"}
-        :effects [{:type :diagnose :effect :diagnose :reason :bounty-settle-missing-mldsa65-keypair}]
+        :effects [{:type :diagnose :fx/type :fx/diagnose :reason :bounty-settle-missing-mldsa65-keypair}]
         :net-envelopes []
         :stdout-events []}
 
@@ -1424,7 +1424,7 @@
                                  (common/bump-diag (keyword err-str)))
                       :response (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
                                   extra-diag (assoc "detail" extra-diag))
-                      :effects [(merge {:type :diagnose :effect :diagnose :reason (keyword err-str) :bounty-id bounty-id}
+                      :effects [(merge {:type :diagnose :fx/type :fx/diagnose :reason (keyword err-str) :bounty-id bounty-id}
                                        (when extra-diag {:detail extra-diag}))]
                       :net-envelopes []
                       :stdout-events []})]
@@ -1432,7 +1432,7 @@
         (and rotated? (not has-mldsa?))
         {:state (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
          :response {"ok" false "error" "missing-mldsa65-keypair"}
-         :effects [{:type :diagnose :effect :diagnose :reason :bounty-create-missing-mldsa65-keypair}]
+         :effects [{:type :diagnose :fx/type :fx/diagnose :reason :bounty-create-missing-mldsa65-keypair}]
          :net-envelopes []
          :stdout-events []}
 
@@ -1722,7 +1722,7 @@
                                     (common/bump-diag (keyword err-str)))
                          :response (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
                                      detail (assoc "detail" detail))
-                         :effects [(merge {:type :diagnose :effect :diagnose :reason (keyword err-str) :bounty-id bounty-id}
+                         :effects [(merge {:type :diagnose :fx/type :fx/diagnose :reason (keyword err-str) :bounty-id bounty-id}
                                           (when detail {:detail detail}))]
                          :net-envelopes []
                          :stdout-events []})]
@@ -1742,7 +1742,7 @@
         (and rotated? (not has-mldsa?))
         {:state (common/bump-diag state :release-intent-missing-mldsa65-keypair)
          :response {"ok" false "error" "missing-mldsa65-keypair"}
-         :effects [{:type :diagnose :effect :diagnose :reason :release-intent-missing-mldsa65-keypair}]
+         :effects [{:type :diagnose :fx/type :fx/diagnose :reason :release-intent-missing-mldsa65-keypair}]
          :net-envelopes []
          :stdout-events []}
 
@@ -1937,7 +1937,7 @@
              (merge resp
                     {:state (common/bump-diag state :invalid-bounty-scope)
                      :response resp
-                     :effects [{:effect :diagnose :type :diagnose :reason :invalid-bounty-scope :scope raw-scope}]
+                     :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-bounty-scope :scope raw-scope}]
                      :net-envelopes []
                      :stdout-events []}))
            (let [ri (read-index/ensure-read-index state)

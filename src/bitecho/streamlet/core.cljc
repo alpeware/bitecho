@@ -504,7 +504,7 @@
             sorted-block-hashes (mapv second (sort-by first corrupt-blocks))
             all-repaired-hashes (vec (distinct (concat root-hashes sorted-block-hashes)))
             repaired-count (count all-repaired-hashes)
-            diag-ev {:effect :diagnose
+            diag-ev {:fx/type :fx/diagnose
                      :type :diagnose
                      :reason :corrupt-block-depth-repaired
                      :count repaired-count
@@ -1005,7 +1005,7 @@
      (cond
        (not (:ok? ctx-res)) ctx-res
        (not= :mldsa65 alg) {:ok? false :error :unsupported-validator-alg
-                            :diagnose {:effect :diagnose :reason :unsupported-validator-alg :alg alg}}
+                            :diagnose {:fx/type :fx/diagnose :reason :unsupported-validator-alg :alg alg}}
        :else
        (let [sres (pqc/mldsa65-sign dsa-provider sk-bytes (:bytes ctx-res))]
          (if-not (:ok? sres)
@@ -1026,16 +1026,16 @@
      (cond
        (not (:ok? ctx-res)) ctx-res
        (nil? kdesc) {:ok? false :error :unknown-validator-key
-                     :diagnose {:effect :diagnose :reason :unknown-validator-key :validator-id validator-id}}
+                     :diagnose {:fx/type :fx/diagnose :reason :unknown-validator-key :validator-id validator-id}}
        (not= :mldsa65 (:alg kdesc)) {:ok? false :error :unsupported-validator-alg
-                                     :diagnose {:effect :diagnose :reason :unsupported-validator-alg :alg (:alg kdesc)}}
+                                     :diagnose {:fx/type :fx/diagnose :reason :unsupported-validator-alg :alg (:alg kdesc)}}
        :else
        (let [derived (principal/derive-principal-id :mldsa65 (:pk-bytes kdesc))]
          (cond
            (not (:ok? derived)) derived
            (not= (:principal-id derived) (normalize-validator-hex validator-id))
            {:ok? false :error :principal-id-binding-mismatch
-            :diagnose {:effect :diagnose :reason :principal-id-binding-mismatch :validator-id validator-id}}
+            :diagnose {:fx/type :fx/diagnose :reason :principal-id-binding-mismatch :validator-id validator-id}}
            :else
            (pqc/mldsa65-verify dsa-provider (:pk-bytes kdesc) (:bytes ctx-res) sig-bytes)))))))
 
@@ -1101,7 +1101,7 @@
        (and strict? (>= last-fin 1))
        {:ok? false
         :error :static-validator-fallback-forbidden
-        :effects [{:effect :diagnose
+        :effects [{:fx/type :fx/diagnose
                    :reason :static-validator-fallback-forbidden
                    :last-finalized-epoch last-fin}]}
 
@@ -1644,7 +1644,7 @@
           elapsed (- (long (:now-ms event)) (long (:epoch-started-at-ms state)))
           min-dwell (resolve-min-epoch-dwell-ms state)
           diag {:type :diagnose
-                :effect :diagnose
+                :fx/type :fx/diagnose
                 :reason :tick-suppressed-epoch-already-advanced
                 :epoch curr-ep
                 :elapsed-ms elapsed
@@ -1795,7 +1795,7 @@
                        :else nil)]
     (if quorum-epoch
       (let [diag {:type :diagnose
-                  :effect :diagnose
+                  :fx/type :fx/diagnose
                   :reason :quorum-epoch-catchup
                   :from-epoch (long curr-epoch)
                   :to-epoch (long quorum-epoch)
@@ -1810,7 +1810,7 @@
          :state st'
          :diagnose diag})
       (let [diag {:type :diagnose
-                  :effect :diagnose
+                  :fx/type :fx/diagnose
                   :reason reason-on-drop
                   :from-epoch (long curr-epoch)
                   :observed-epoch (long observed-epoch)

@@ -274,7 +274,7 @@
         (for [it items
               dep (sort (or (:blocked-by it) #{}))
               :when (not (contains? by-id dep))]
-          {:effect :diagnose
+          {:fx/type :fx/diagnose
            :type :diagnose
            :reason :dangling-blocked-by-ref
            :item-id (:item-id it)
@@ -285,7 +285,7 @@
               [tier refs] (sort-by (comp str key) (:milestone-refs it))
               dep (sort (or refs #{}))
               :when (not (contains? by-id dep))]
-          {:effect :diagnose
+          {:fx/type :fx/diagnose
            :type :diagnose
            :severity :warning
            :reason :dangling-milestone-ref
@@ -317,7 +317,7 @@
                                      (if (contains? s cyc-key)
                                        [v s d]
                                        [v (conj s cyc-key)
-                                        (conj d {:effect :diagnose
+                                        (conj d {:fx/type :fx/diagnose
                                                  :type :diagnose
                                                  :reason :blocked-by-cycle
                                                  :item-id (first cyc)
@@ -537,7 +537,7 @@
          fail (fn [reason extra]
                 {:ok? false
                  :error reason
-                 :diagnose (merge {:effect :diagnose
+                 :diagnose (merge {:fx/type :fx/diagnose
                                    :type :diagnose
                                    :reason reason
                                    :actor norm-actor}
@@ -693,7 +693,7 @@
                     :has-marker? (some? marker)
                     :has-era1? false
                     :events []
-                    :diagnostics [(merge {:effect :diagnose
+                    :diagnostics [(merge {:fx/type :fx/diagnose
                                           :type :diagnose
                                           :reason reason
                                           :actor actor}
@@ -825,7 +825,7 @@
          any-era1? (boolean (some :has-era1? ok-logs))
          unmigrated (vec (sort (keep #(when (not (:has-marker? %)) (:actor %)) ok-logs)))
          mixed-era-diags (if (and any-era1? (seq unmigrated))
-                           [{:effect :diagnose
+                           [{:fx/type :fx/diagnose
                              :type :diagnose
                              :severity :warning
                              :reason :tracker-mixed-era-fold
@@ -844,7 +844,7 @@
               (cond
                 (or (nil? item-id) (str/blank? item-id))
                 (update acc :diagnostics conj
-                        {:effect :diagnose
+                        {:fx/type :fx/diagnose
                          :type :diagnose
                          :reason :invalid-tracker-item-id
                          :event-id (:event-id ev)
@@ -852,7 +852,7 @@
 
                 (not= :upsert op)
                 (update acc :diagnostics conj
-                        {:effect :diagnose
+                        {:fx/type :fx/diagnose
                          :type :diagnose
                          :reason :unsupported-tracker-op
                          :op op
@@ -866,7 +866,7 @@
                       norm-st (normalize-state raw-st)]
                   (if (nil? norm-st)
                     (update acc :diagnostics conj
-                            {:effect :diagnose
+                            {:fx/type :fx/diagnose
                              :type :diagnose
                              :reason :invalid-tracker-state
                              :state raw-st
@@ -882,7 +882,7 @@
                       (if (and (= :closed norm-st)
                                (not (closed-valid? merged-ev merged-gates)))
                         (update acc :diagnostics conj
-                                {:effect :diagnose
+                                {:fx/type :fx/diagnose
                                  :type :diagnose
                                  :reason :invalid-closed-transition
                                  :item-id item-id
@@ -943,7 +943,7 @@
                           (cond-> (assoc-in acc [:items item-id] merged-item)
                             (not (contains? known-states norm-st))
                             (update :diagnostics conj
-                                    {:effect :diagnose
+                                    {:fx/type :fx/diagnose
                                      :type :diagnose
                                      :severity :warning
                                      :reason :unknown-tracker-state
@@ -955,7 +955,7 @@
                                  (some? (kw-or-nil (:kind fields)))
                                  (not (contains? known-kinds (kw-or-nil (:kind fields)))))
                             (update :diagnostics conj
-                                    {:effect :diagnose
+                                    {:fx/type :fx/diagnose
                                      :type :diagnose
                                      :severity :warning
                                      :reason :unknown-tracker-kind
@@ -1044,13 +1044,13 @@
         (catch #?(:clj Exception :cljs :default) e
           {:ok? false
            :error :datalog-query-failed
-           :diagnose {:effect :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :type :diagnose
                       :reason :invalid-tracker-query
                       :detail #?(:clj (.getMessage e) :cljs (.-message e))}})))
     {:ok? false
      :error :invalid-tracker-query
-     :diagnose {:effect :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :type :diagnose
                 :reason :invalid-tracker-query
                 :detail "query must be a non-empty vector"}}))
@@ -1456,12 +1456,12 @@
          raw-now-ms (:now-ms opts)
          absent-diags (mapv (fn [a]
                               (if (optional-actor-tolerated? a raw-now-ms false)
-                                {:effect :diagnose
+                                {:fx/type :fx/diagnose
                                  :severity :warning
                                  :reason :optional-actor-log-absent
                                  :actor (normalize-owner a)
                                  :expiry-ms optional-actor-expiry-ms}
-                                {:effect :diagnose
+                                {:fx/type :fx/diagnose
                                  :severity :error
                                  :reason :optional-actor-tolerance-expired
                                  :actor (normalize-owner a)
@@ -1634,7 +1634,7 @@
                  within-window? (and prev-open? (< (- now-ms prev-ts) rate-limit-ms))]
              (if within-window?
                (update acc :diagnostics conj
-                       {:effect :diagnose
+                       {:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :telemetry-alert-deduped
                         :item-id id
@@ -1685,7 +1685,7 @@
                          :prev-counters seeded-counters
                          :ab-streak seeded-streak}
          :events []
-         :diagnostics [{:effect :diagnose
+         :diagnostics [{:fx/type :fx/diagnose
                         :type :diagnose
                         :reason :telemetry-baseline-seeded
                         :actor actor

@@ -41,7 +41,7 @@
                   {:st st'
                    :now-ms next-now
                    :ok? (and ok?
-                             (every? #(contains? #{:close-p2p-peer :downgrade-to-mesh :diagnose} (:effect %)) effs))})
+                             (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close-p2p-peer :downgrade-to-mesh} (:effect %))) effs))})
 
                 :reconnect-teardown
                 (let [open-before (count (filter #(= :open (:phase %)) (vals (:peers st))))
@@ -66,7 +66,7 @@
                            (= op :p2p-ice-state) (assoc :state extra))
                       [st' effs] (browser/transition-p2p-liveness st ev)
                       stale? (< (long gen-n) prev-gen)
-                      stale-diag? (some #(and (= :diagnose (:effect %))
+                      stale-diag? (some #(and (= :fx/diagnose (:fx/type %))
                                               (= :ignored-stale (:reason %)))
                                         effs)]
                   {:st st'
@@ -109,7 +109,7 @@
       (is (= 1 (get-in s4 [:diagnostics :asymmetric-stall-failovers])))
       (is (some #(= :close-p2p-peer (:effect %)) effs4))
       (is (some #(and (= :downgrade-to-mesh (:effect %)) (= "sess-1" (:session-id %))) effs4))
-      (is (some #(and (= :diagnose (:effect %)) (= :p2p-asymmetric-stall-failover (:reason %))) effs4))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-asymmetric-stall-failover (:reason %))) effs4))))
 
   (testing "Inbound :p2p-rx clears unacked stall timer so healthy traffic never false-triggers failover"
     (let [s0 (browser/initial-p2p-liveness-state)
@@ -132,7 +132,7 @@
       (is (empty? effs3))
       (is (= :closed (get-in s4 [:peers "p1" :phase])))
       (is (= 1 (get-in s4 [:diagnostics :ice-failovers])))
-      (is (some #(and (= :diagnose (:effect %)) (= :p2p-ice-failover (:reason %))) effs4)))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-ice-failover (:reason %))) effs4)))))
 
 (deftest test-post-teardown-redial-preserves-monotonic-generation-and-failover
   (testing "H1 regression: open -> reconnect-teardown (channel dissoc) -> next-p2p-peer-generation -> re-dial stays tracked and rejects stale pre-teardown callbacks"
@@ -156,7 +156,7 @@
       (is (= 3 gen-redial) "Post-teardown re-dial must advance past bumped liveness generation (2 -> 3)")
       (is (empty? open-effs))
       (is (= :open (get-in s3 [:peers "peer-x" :phase])))
-      (is (some #(and (= :diagnose (:effect %)) (= :ignored-stale (:reason %))) stale-effs))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :ignored-stale (:reason %))) stale-effs))
       (is (= 1 (get-in s4 [:diagnostics :ignored-stale])))
       (is (= :closed (get-in s6 [:peers "peer-x" :phase])))
       (is (= 1 (get-in s6 [:diagnostics :asymmetric-stall-failovers])))

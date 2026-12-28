@@ -5,7 +5,8 @@
    - Executes all 6 canonical `:fx/*` families (`:fx/stream`, `:fx/cas`,
      `:fx/persist`, `:fx/crypto`, `:fx/timer`, `:fx/telemetry`) through
      injectable platform handlers with fail-closed zero-silent-drop diagnostics."
-  (:require [bitecho.lifecycle.lock-core :as lock-core]
+  (:require [bitecho.fx :as fx]
+            [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.shell :as shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [clojure.string :as str]
@@ -365,8 +366,8 @@
                                             :token my-tok :runtime (or (:runtime opts) "light-node") :generation 1})
         [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
     (loop [cur-st st0 effs effs0 all-diags []]
-      (let [next-diags (into all-diags (filter #(= :diagnose (:effect %)) effs))
-            action-eff (first (remove #(= :diagnose (:effect %)) effs))
+      (let [next-diags (into all-diags (filter fx/diagnose? effs))
+            action-eff (first (remove fx/diagnose? effs))
             step (fn [ev] (lock-core/transition-lock cur-st (assoc ev :generation (:generation action-eff) :now-ms now-ms)))]
         (case (:effect action-eff)
           :fs-create-exclusive
@@ -400,7 +401,7 @@
           (let [locked-pid (:holder-pid cur-st)
                 diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
                          (when (:include-fallback-diag? opts)
-                           {:effect :diagnose :type :diagnose :reason :duplicate-serve-instance-rejected
+                           {:fx/type :fx/diagnose :type :diagnose :reason :duplicate-serve-instance-rejected
                             :locked-pid locked-pid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
                 st' (when (:track-state-diags? opts)
                       (update (or (:state opts) {}) :diagnostics

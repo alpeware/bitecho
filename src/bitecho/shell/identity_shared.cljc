@@ -17,28 +17,28 @@
     {:ok? false
      :error :keystore-unlock-failed
      :detail :missing-passphrase
-     :diagnostics [{:effect :diagnose :reason :keystore-unlock-failed :detail :missing-passphrase}]}
+     :diagnostics [{:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail :missing-passphrase}]}
     (let [opened (kp/open-keystore-edn ks-map passphrase)]
       (if-not (:ok? opened)
         (let [det (or (:error opened) :invalid-passphrase-or-corrupt)]
           {:ok? false
            :error :keystore-unlock-failed
            :detail det
-           :diagnostics [{:effect :diagnose :reason :keystore-unlock-failed :detail det}]})
+           :diagnostics [{:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail det}]})
         (let [mldsa-res (kp/open-keystore-mldsa65 opened)]
           (if-not (:ok? mldsa-res)
             (let [det (or (:error mldsa-res) :invalid-mldsa65)]
               {:ok? false
                :error :mldsa65-keystore-corrupt
                :detail det
-               :diagnostics [{:effect :diagnose :reason :mldsa65-keystore-corrupt :detail det}]})
+               :diagnostics [{:fx/type :fx/diagnose :reason :mldsa65-keystore-corrupt :detail det}]})
             (let [kem-res (kp/open-keystore-kem-keys opened)]
               (if-not (:ok? kem-res)
                 (let [det (or (:error kem-res) :invalid-kem-seeds)]
                   {:ok? false
                    :error :keystore-unlock-failed
                    :detail det
-                   :diagnostics [{:effect :diagnose :reason :keystore-unlock-failed :detail det}]})
+                   :diagnostics [{:fx/type :fx/diagnose :reason :keystore-unlock-failed :detail det}]})
                 (let [seed (:seed-bytes opened)
                       provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
                       kp-map (crypto/pure-ed25519-keypair seed)
@@ -87,7 +87,7 @@
              (kp/generate-fresh-kem-keys-metadata (select-keys opts [:x25519-seed-bytes :mlkem768-seed-bytes :kem-seq])))
          fail (fn [r d]
                 {:ok? false :error (or (:error r) d)
-                 :diagnostics [(or (:diagnose r) {:effect :diagnose :reason d})]})]
+                 :diagnostics [(or (:diagnose r) {:fx/type :fx/diagnose :reason d})]})]
      (cond
        (not (:ok? p)) (fail p :mldsa65-keygen-failed)
        (not (:ok? k)) (fail k :kem-keygen-failed)
@@ -215,7 +215,7 @@
           (when-not (:ok? res)
             (let [err (or (:error res) :keystore-unlock-failed)
                   det (or (:detail res) :invalid-passphrase-or-corrupt)]
-              (emit! {:effect :diagnose :reason err :detail (name det)})
+              (emit! {:fx/type :fx/diagnose :reason err :detail (name det)})
               (throw (ex-info (if (= err :mldsa65-keystore-corrupt)
                                 "ML-DSA-65 keystore material corrupt"
                                 (str "Keystore unlock failed: " (name det)))
@@ -278,7 +278,7 @@
           (when-not (:ok? verify-open)
             (throw (ex-info "Keystore migration verification failed"
                             {:error :keystore-unlock-failed})))
-          (let [mig-diag {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file-path}
+          (let [mig-diag {:fx/type :fx/diagnose :reason :keystore-migrated-to-encrypted :path enc-file-path}
                 _ (emit! mig-diag)
                 provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
             (merge {:mode :migrate-legacy-to-encrypted

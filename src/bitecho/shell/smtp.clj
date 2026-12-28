@@ -11,6 +11,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str])
@@ -119,7 +120,7 @@
                 new-st (:state res)
                 effects (:effects res)]
             (doseq [eff effects]
-              (when (= :diagnose (:effect eff))
+              (when (fx/diagnose? eff)
                 (infra/apply-shell-event! shell-atom {:type :drop :reason (:reason eff)})))
             (doseq [resp (:responses res)]
               (.write out (str resp "\r\n")))

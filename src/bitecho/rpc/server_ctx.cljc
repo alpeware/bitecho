@@ -33,7 +33,7 @@
 
 (defn- diag-fx
   [code detail]
-  (merge {:fx/type :fx/diagnose :effect :diagnose :type :diagnose :reason code :code code :severity :error}
+  (merge {:fx/type :fx/diagnose :type :diagnose :reason code :code code :severity :error}
          detail))
 
 (defn- sum-reserves

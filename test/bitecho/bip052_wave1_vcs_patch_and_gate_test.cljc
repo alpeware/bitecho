@@ -517,7 +517,7 @@
                                                ;; Stale/future gen must never mutate pointers
                                                (if (#{:stale-gen :future-gen} cmd)
                                                  (and (= (:pointers state) (:pointers s'))
-                                                      (= :diagnose (:effect (first fx))))
+                                                      (= :fx/diagnose (:fx/type (first fx))))
                                                  true))]
                              {:state s'
                               :log (conj log ev)
@@ -552,7 +552,7 @@
         (is (:ok? root-res))
         (is (false? (:ok? stripped-res)))
         (is (= :gate-receipt-fields-stripped (:error stripped-res)))
-        (is (= :diagnose (:effect (first (:effects stripped-res)))))))))
+        (is (= :fx/diagnose (:fx/type (first (:effects stripped-res)))))))))
 
 (deftest test-s-bip052-r3-w4ms-rollback-and-revoked-signer-protection
   (let [seats (make-seat-keys)

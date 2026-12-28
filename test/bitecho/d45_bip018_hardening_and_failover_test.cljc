@@ -593,7 +593,7 @@
                                                   (= (:backend-closed? st) (:backend-closed? st'))
                                                   (= (inc (long (:ignored-stale st 0)))
                                                      (long (:ignored-stale st' 0)))
-                                                  (some #(and (= :diagnose (:effect %))
+                                                  (some #(and (= :fx/diagnose (:fx/type %))
                                                               (= :stale-passthrough-callback (:reason %)))
                                                         effs))
                                              true)
@@ -635,7 +635,7 @@
                                           true)
                       timeout-diag-ok? (if (= :draining (:phase st))
                                          (and (some #(= :destroy-socket (:effect %)) final-effs)
-                                              (some #(and (= :diagnose (:effect %))
+                                              (some #(and (= :fx/diagnose (:fx/type %))
                                                           (= :passthrough-drain-timeout (:reason %)))
                                                     final-effs))
                                          true)]

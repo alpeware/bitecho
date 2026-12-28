@@ -78,7 +78,7 @@
   ([reason extra]
    (merge {:ok? false
            :error reason
-           :diagnose (merge {:effect :diagnose :reason reason} extra)}
+           :diagnose (merge {:fx/type :fx/diagnose :reason reason} extra)}
           extra)))
 
 (defn- parse-decimal-long

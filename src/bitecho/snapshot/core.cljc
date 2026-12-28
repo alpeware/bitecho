@@ -188,7 +188,7 @@
   [st event]
   (let [curr-gen (long (:generation st 0))
         ev-gen (:generation event)
-        diag {:effect :diagnose
+        diag {:fx/type :fx/diagnose
               :reason :stale-snapshot-callback
               :event-type (:type event)
               :event-generation ev-gen
@@ -233,7 +233,7 @@
                            :force? (boolean (:force? event))
                            :node-id (or (:node-id event) (:node-id st))}]
           (if (some? old-pending)
-            (let [diag {:effect :diagnose
+            (let [diag {:fx/type :fx/diagnose
                         :reason :snapshot-write-coalesced
                         :dropped-epoch (:epoch old-pending)
                         :kept-epoch ep
@@ -280,7 +280,7 @@
               ep (long (or (:epoch event) (:epoch in-flight) 0))
               err (or (:error event) :snapshot-write-failed)
               pending (:pending st)
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :reason :snapshot-write-failed
                     :generation curr-gen
                     :epoch ep
@@ -303,7 +303,7 @@
       (if stale-gen?
         (stale-callback-transition st event)
         (let [err (or (:error event) :snapshot-prune-failed)
-              diag {:effect :diagnose
+              diag {:fx/type :fx/diagnose
                     :reason :snapshot-prune-failed
                     :generation curr-gen
                     :error err}
@@ -313,7 +313,7 @@
           [new-st [diag]]))
 
       ;; Unknown event fallback (Rule 5)
-      (let [diag {:effect :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason :unknown-writer-event
                   :event event}]
         [(assoc st :last-error :unknown-writer-event) [diag]]))))
@@ -341,7 +341,7 @@
                                 (string? (:filename last-saved-entry))))]
     (if (and has-disk-save? (>= (long saved-ep) curr-ep))
       {:skip? true
-       :effects [{:effect :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :reason :snapshot-shutdown-flush-skipped-fresh
                   :epoch curr-ep
                   :saved-epoch (long saved-ep)

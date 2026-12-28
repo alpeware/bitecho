@@ -140,7 +140,7 @@
           (is (= :reject (:action d)))
           (is (= :mcp-bridge-mutation-denied (:error d)))
           (is (= -32001 (get-in d [:rpc-response "error" "code"])))
-          (is (= :diagnose (get-in d [:diagnostics 0 :effect]))))))
+          (is (= :fx/diagnose (get-in d [:diagnostics 0 :fx/type]))))))
 
     (testing ":allow-with-confirm routes legitimate mutations to :confirm-and-execute, yet permanently blocks key/backup cmds"
       (let [d-confirm (bridge/evaluate-bridge-request
@@ -165,7 +165,7 @@
           (is (false? (:ok? d-forbid)))
           (is (= :mcp-bridge-forbidden-command (:error d-forbid)))
           (is (= -32003 (get-in d-forbid [:rpc-response "error" "code"])))
-          (is (= :diagnose (get-in d-forbid [:diagnostics 0 :effect]))))))))
+          (is (= :fx/diagnose (get-in d-forbid [:diagnostics 0 :fx/type]))))))))
 
 (deftest bridge-source-envelope-manifest-and-redaction-test
   (let [valid-env (bridge/wrap-bridge-envelope

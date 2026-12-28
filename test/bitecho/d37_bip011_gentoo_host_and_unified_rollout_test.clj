@@ -330,7 +330,7 @@
                                    (inc next-seq)
                                    (and (= (:current-code-cid st') (:code-cid lkg-before))
                                         (= (:current-host-target st') (:host-target lkg-before))
-                                        (some #(= :diagnose (:effect %)) effs))))
+                                        (some #(= :fx/diagnose (:fx/type %)) effs))))
 
                           :advance-fail-at-host
                           (let [[st1 _] (host/reduce-unified-rollout-tick

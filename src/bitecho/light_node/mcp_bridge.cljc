@@ -558,7 +558,7 @@
    :action :reject
    :error reason
    :rpc-response (jsonrpc-error-response req-id rpc-code message (merge {:reason (name reason)} detail))
-   :diagnostics [(cond-> {:effect :diagnose :reason reason}
+   :diagnostics [(cond-> {:fx/type :fx/diagnose :reason reason}
                    detail (assoc :detail detail))]})
 
 (defn- attach-bc-scope

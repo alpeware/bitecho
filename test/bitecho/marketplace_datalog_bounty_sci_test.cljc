@@ -192,7 +192,7 @@
           (= expected-with-consent got-consent-keys)
           ;; Every excluded candidate emits a counted :diagnose :trace-consent-denied
           (= expected-denied-consent got-denied-consent-keys)
-          (every? #(and (= :diagnose (:effect %)) (= 1 (:count %)))
+          (every? #(and (= :fx/diagnose (:fx/type %)) (= 1 (:count %)))
                   (:denied-diagnostics res-consent))
           ;; Without consent requirement, all non-revoked matching capabilities appear
           (= expected-no-consent-keys got-no-consent-keys)))))
@@ -265,11 +265,11 @@
                      :trace-scope :subnet-only})]
      (and (false? (:ok? bad-proj))
           (= :invalid-capability-scope (:error bad-proj))
-          (some #(and (= :diagnose (:effect %)) (= :invalid-capability-scope (:code %)) (pos? (:count %)))
+          (some #(and (= :fx/diagnose (:fx/type %)) (= :invalid-capability-scope (:code %)) (pos? (:count %)))
                 (:diagnostics bad-proj))
           (false? (:ok? bad-query))
           (= :invalid-trace-scope (:error bad-query))
-          (some #(and (= :diagnose (:effect %)) (= :invalid-trace-scope (:code %)) (pos? (:count %)))
+          (some #(and (= :fx/diagnose (:fx/type %)) (= :invalid-trace-scope (:code %)) (pos? (:count %)))
                 (:denied-diagnostics bad-query))
           (:ok? before-rev)
           (= 1 (count (:matches before-rev)))
@@ -277,7 +277,7 @@
           (:ok? rev-proj)
           (:ok? after-rev)
           (empty? (:matches after-rev))
-          (some #(and (= :diagnose (:effect %)) (= :trace-consent-denied (:code %)) (= 1 (:count %)))
+          (some #(and (= :fx/diagnose (:fx/type %)) (= :trace-consent-denied (:code %)) (= 1 (:count %)))
                 (:denied-diagnostics after-rev))))))
 
 ;; ---------------------------------------------------------------------------
@@ -422,7 +422,7 @@
                       (zero? (:payout-ech r))
                       (zero? (:take-burned-ech r))
                       (some? (:error r))
-                      (some #(and (= :diagnose (:effect %)) (pos? (:count %)))
+                      (some #(and (= :fx/diagnose (:fx/type %)) (pos? (:count %)))
                             (:diagnostics r)))))
              mutations))))
 
