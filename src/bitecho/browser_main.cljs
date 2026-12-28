@@ -298,21 +298,25 @@
         norm-ev (browser-cli/normalize-browser-event state ev-with-meta)
         js-ev (clj->js (browser-cli/event->js-map norm-ev))
         listeners (:event-listeners @browser-runtime-atom)
-        listener-errors (volatile! [])]
-    (doseq [[_id cb] listeners]
-      (try
-        (cb js-ev)
-        (catch :default err
-          (let [emsg (str (or (when err (.-message err)) err "listener-error"))]
-            (vswap! listener-errors conj emsg)
-            (when (deref-safe node-atom)
-              (swap! node-atom
-                     (fn [curr]
-                       (-> curr
-                           (update-in [:conn :diagnostics :event-listener-errors] inc0)
-                           (assoc-in [:conn :diagnostics :last-error] (str "event-listener-error:" emsg))))))))))
-    (when (and (seq @listener-errors) (not= "diagnose" (:type norm-ev)))
-      (doseq [emsg @listener-errors]
+        listener-errors
+        (reduce
+         (fn [errs [_id cb]]
+           (try
+             (cb js-ev)
+             errs
+             (catch :default err
+               (let [emsg (str (or (when err (.-message err)) err "listener-error"))]
+                 (when (deref-safe node-atom)
+                   (swap! node-atom
+                          (fn [curr]
+                            (-> curr
+                                (update-in [:conn :diagnostics :event-listener-errors] inc0)
+                                (assoc-in [:conn :diagnostics :last-error] (str "event-listener-error:" emsg))))))
+                 (conj errs emsg)))))
+         []
+         listeners)]
+    (when (and (seq listener-errors) (not= "diagnose" (:type norm-ev)))
+      (doseq [emsg listener-errors]
         (emit-browser-event! node-atom
                              {:type "diagnose"
                               :kind :event-listener-error
@@ -2123,56 +2127,56 @@
           (and base (exists? js/fetch))
           (let [run-fetches!
                 (fn []
-                  (let [ps (volatile! [])]
-                    (kernel-exec/exec-effects!
-                     keybox-effs
-                     {:http/fetch-keybox-bundle
-                      (fn [eff]
-                        (let [sub (:subnet-id eff)
-                              enc-sub (js/encodeURIComponent (str sub))
-                              path (:path eff)
-                              commit!
-                              (fn [outcome]
-                                (let [iso-ts (.toISOString (js/Date.))
-                                      now-ms (.now js/Date)
-                                      proj (state-root/swap-transition!
-                                            node-atom
-                                            #(let [p (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
-                                               [(:node p) p]))]
-                                  (when proj
-                                    (doseq [ev (:browser-events proj)] (emit-browser-event! node-atom ev))
-                                    (when-let [diag (:diagnose-event proj)] (emit-diagnose-event! node-atom diag))
-                                    (persist-node-state! @node-atom)
-                                    (notify-ui-listeners!))))
-                              fail! #(commit! {:ok? false :error %})]
-                          (vswap! ps conj
-                                  (-> (browser-read-auth-fetch-async!
-                                       node-atom
-                                       (str base "/artifact/v1/pointer?subnet=" enc-sub "&path=" (js/encodeURIComponent (str path)))
-                                       "GET" "/artifact/v1/pointer" sub)
-                                      (.then (fn [pr]
-                                               (if-not (and pr (.-ok pr))
-                                                 (fail! :keybox-bundle-pointer-failed)
-                                                 (-> (.text pr)
-                                                     (.then (fn [ptxt]
-                                                              (let [v (browser/verify-keybox-pointer-payload (parse-pointer-text ptxt) sub path)]
-                                                                (if-not (:ok? v)
-                                                                  (fail! (:error v))
-                                                                  (let [{:keys [cid blob-path]} v]
-                                                                    (-> (browser-read-auth-fetch-async!
-                                                                         node-atom (str base blob-path "?subnet=" enc-sub) "GET" blob-path sub)
-                                                                        (.then (fn [br]
-                                                                                 (if-not (and br (.-ok br))
-                                                                                   (fail! :keybox-bundle-fetch-failed)
-                                                                                   (-> (.arrayBuffer br)
-                                                                                       (.then #(let [u8 (js/Uint8Array. %)]
-                                                                                                 (if (:ok? (browser-cli/verify-artifact-bytes cid u8))
-                                                                                                   (commit! {:ok? true :body-bytes u8 :member-keys mkeys :verify-opts {:subnet-id sub}})
-                                                                                                   (fail! :keybox-bundle-cid-mismatch))))))))
-                                                                        (.catch #(fail! :keybox-bundle-fetch-failed))))))))
-                                                     (.catch #(fail! :keybox-bundle-pointer-failed))))))
-                                      (.catch #(fail! :keybox-bundle-pointer-failed))))))})
-                    (js/Promise.all (clj->js @ps))))]
+                  (let [exec-res
+                        (kernel-exec/exec-effects!
+                         keybox-effs
+                         {:http/fetch-keybox-bundle
+                          (fn [eff]
+                            (let [sub (:subnet-id eff)
+                                  enc-sub (js/encodeURIComponent (str sub))
+                                  path (:path eff)
+                                  commit!
+                                  (fn [outcome]
+                                    (let [iso-ts (.toISOString (js/Date.))
+                                          now-ms (.now js/Date)
+                                          proj (state-root/swap-transition!
+                                                node-atom
+                                                #(let [p (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
+                                                   [(:node p) p]))]
+                                      (when proj
+                                        (doseq [ev (:browser-events proj)] (emit-browser-event! node-atom ev))
+                                        (when-let [diag (:diagnose-event proj)] (emit-diagnose-event! node-atom diag))
+                                        (persist-node-state! @node-atom)
+                                        (notify-ui-listeners!))))
+                                  fail! #(commit! {:ok? false :error %})]
+                              {:follow-up-events
+                               [(-> (browser-read-auth-fetch-async!
+                                     node-atom
+                                     (str base "/artifact/v1/pointer?subnet=" enc-sub "&path=" (js/encodeURIComponent (str path)))
+                                     "GET" "/artifact/v1/pointer" sub)
+                                    (.then (fn [pr]
+                                             (if-not (and pr (.-ok pr))
+                                               (fail! :keybox-bundle-pointer-failed)
+                                               (-> (.text pr)
+                                                   (.then (fn [ptxt]
+                                                            (let [v (browser/verify-keybox-pointer-payload (parse-pointer-text ptxt) sub path)]
+                                                              (if-not (:ok? v)
+                                                                (fail! (:error v))
+                                                                (let [{:keys [cid blob-path]} v]
+                                                                  (-> (browser-read-auth-fetch-async!
+                                                                       node-atom (str base blob-path "?subnet=" enc-sub) "GET" blob-path sub)
+                                                                      (.then (fn [br]
+                                                                               (if-not (and br (.-ok br))
+                                                                                 (fail! :keybox-bundle-fetch-failed)
+                                                                                 (-> (.arrayBuffer br)
+                                                                                     (.then #(let [u8 (js/Uint8Array. %)]
+                                                                                               (if (:ok? (browser-cli/verify-artifact-bytes cid u8))
+                                                                                                 (commit! {:ok? true :body-bytes u8 :member-keys mkeys :verify-opts {:subnet-id sub}})
+                                                                                                 (fail! :keybox-bundle-cid-mismatch))))))))
+                                                                      (.catch #(fail! :keybox-bundle-fetch-failed))))))))
+                                                   (.catch #(fail! :keybox-bundle-pointer-failed))))))
+                                    (.catch #(fail! :keybox-bundle-pointer-failed)))]}))})]
+                    (js/Promise.all (clj->js (:follow-up-events exec-res)))))]
             (if (browser-synced-epoch node-atom)
               (run-fetches!)
               (-> (fetch-cold-browser-epoch-async! node-atom base)
@@ -4441,15 +4445,14 @@
 
 (defn- handle-cli-http-result!
   [node-atom exec-res resp cmd-map verb resolve {:keys [local-only? check-conflicting? record-ptr?]}]
-  (let [handled? (volatile! false)]
-    (kernel-exec/exec-effects!
-     (:effects exec-res)
-     {:http/post-directory
-      (fn [dir-eff]
-        (when-not @handled?
-          (vreset! handled? true)
-          (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve)))})
-    (when-not @handled?
+  (let [dir-eff (first (:follow-up-events
+                        (kernel-exec/exec-effects!
+                         (:effects exec-res)
+                         {:http/post-directory (fn [e] {:follow-up-events [e]})})))
+        handled? (some? dir-eff)]
+    (when dir-eff
+      (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve))
+    (when-not handled?
       (cond
         (and (= "directory-lookup" (:cmd exec-res))
              (not (true? (get resp "ok")))

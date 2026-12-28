@@ -31,14 +31,10 @@
       #{"default-http-runtime-atom"}
       "src/bitecho/shell/light_node.clj"
       #{"jvm-light-runtime-atom"}
-      "src/bitecho/shell/light_node_shared.cljc"
-      #{"storage-rpc-req-seq"}
       "src/bitecho/shell/mesh.clj"
       #{"jvm-mesh-runtime-atom"}
       "src/bitecho/shell/persistence.clj"
-      #{"last-saved-snapshots"}
-      "src/bitecho/shell/tracker_fold.clj"
-      #{"read-auth-nonce-seq"}}))
+      #{"last-saved-snapshots"}}))
 
 (deftest prop-cas-retry-60s-window-invariants
   (testing "60s CAS-retry sliding window maintains monotonic totals, prunes stale >60s samples, and emits :cas-retry-high-contention"

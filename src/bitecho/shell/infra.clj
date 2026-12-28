@@ -441,10 +441,12 @@
                                       % (cond-> {:type (if ok? :write-succeeded :write-failed)
                                                  :generation (:generation cur) :epoch (:epoch cur)}
                                           (not ok?) (assoc :error :io-error))))
-                         next-w (volatile! nil)]
-                     (kernel-exec/exec-effects!
-                      next-effs {:diagnose diag! :write-snapshot #(vreset! next-w %)})
-                     (when-let [nw @next-w] (recur nw)))))))}))
+                         exec-res (kernel-exec/exec-effects!
+                                   next-effs
+                                   {:diagnose diag!
+                                    :write-snapshot (fn [w] {:follow-up-events [w]})})]
+                     (when-let [nw (last (:follow-up-events exec-res))]
+                       (recur nw)))))))}))
         (submit-async-disk-io! rt :pointers-snapshot-write-failed
                                #(write-jvm-pointers-snapshot! state-dir sub-snap))))))
 
@@ -1286,10 +1288,6 @@
          max-asset-bytes (schema/long0 (:max-asset-bytes opts) (* 8 1024 1024))
          now-ms (System/currentTimeMillis)
          sid (:subnet-id @(:subnet-atom rt))
-         tls-migrated? (volatile! false)
-         emails-cnt (volatile! 0)
-         web-cnt (volatile! 0)
-         dns-cnt (volatile! 0)
          publish-blob-at! (fn [b path proof]
                             (publish-blob-and-pointer!
                              rt (cond-> {:blob b :path path :seq (next-seq-for-path rt path)
@@ -1300,70 +1298,77 @@
                                ([b path proof]
                                 (let [cur (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
                                   (when-not (= (:blob/cid b) (:pointer/target cur))
-                                    (publish-blob-at! b path proof)))))]
+                                    (publish-blob-at! b path proof)))))
 
-     ;; 1. Migrate TLS bundle (certs/bundle.edn or fullchain.pem + privkey.pem)
-     (let [bundle-edn (io/file state-dir "certs" "bundle.edn")
-           fullchain (io/file state-dir "certs" "fullchain.pem")
-           privkey (io/file state-dir "certs" "privkey.pem")
-           {:keys [cert-pem key-pem]}
-           (cond
-             (.exists bundle-edn) (try (edn/read-string (slurp bundle-edn)) (catch Exception _ nil))
-             (and (.exists fullchain) (.exists privkey)) {:cert-pem (slurp fullchain) :key-pem (slurp privkey)}
-             :else nil)]
-       (when (and cert-pem key-pem tls-secret)
-         (when-let [leaf-der (acme-proto/extract-first-pem-cert-der cert-pem)]
-           (let [fp (acme-proto/cert-der-sha256-hex leaf-der)
-                 existing (data/resolve-pointer (:data @(:subnet-atom rt)) sid "tls/current-cert" now-ms)]
-             (when-not (= fp (get-in existing [:pointer/proof :fingerprint]))
-               (let [b (data/make-blob (fressian/encode-canonical {:cert-pem cert-pem
-                                                                   :encrypted-key (encrypt-tls-key-pem tls-secret key-pem)})
-                                       "application/fressian")]
-                 (when (:applied? (publish-blob-at! b "tls/current-cert" {:proof/type :cert :fingerprint fp}))
-                   (vreset! tls-migrated? true))))))))
+         ;; 1. Migrate TLS bundle (certs/bundle.edn or fullchain.pem + privkey.pem)
+         tls-migrated?
+         (boolean
+          (let [bundle-edn (io/file state-dir "certs" "bundle.edn")
+                fullchain (io/file state-dir "certs" "fullchain.pem")
+                privkey (io/file state-dir "certs" "privkey.pem")
+                {:keys [cert-pem key-pem]}
+                (cond
+                  (.exists bundle-edn) (try (edn/read-string (slurp bundle-edn)) (catch Exception _ nil))
+                  (and (.exists fullchain) (.exists privkey)) {:cert-pem (slurp fullchain) :key-pem (slurp privkey)}
+                  :else nil)]
+            (when (and cert-pem key-pem tls-secret)
+              (when-let [leaf-der (acme-proto/extract-first-pem-cert-der cert-pem)]
+                (let [fp (acme-proto/cert-der-sha256-hex leaf-der)
+                      existing (data/resolve-pointer (:data @(:subnet-atom rt)) sid "tls/current-cert" now-ms)]
+                  (when-not (= fp (get-in existing [:pointer/proof :fingerprint]))
+                    (let [b (data/make-blob (fressian/encode-canonical {:cert-pem cert-pem
+                                                                        :encrypted-key (encrypt-tls-key-pem tls-secret key-pem)})
+                                            "application/fressian")]
+                      (:applied? (publish-blob-at! b "tls/current-cert" {:proof/type :cert :fingerprint fp})))))))))
 
-     ;; 2. Migrate mail/*.eml -> message/rfc822 Blobs + mail/<rcpt>/<stem> Pointers
-     (let [mail-dir (io/file state-dir "mail")]
-       (when (.exists mail-dir)
-         (doseq [^File f (sort-by #(.getName ^File %) (.listFiles mail-dir))
-                 :when (and (.isFile f) (str/ends-with? (.getName f) ".eml"))]
-           (let [raw (slurp f)
-                 parsed (parse-eml-headers-and-body raw)
-                 rcpt (or (:recipient parsed) (str "postmaster@" domain))
-                 path (str "mail/" rcpt "/" (str/replace (.getName f) #"\.eml$" ""))]
-             (when-not (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)
-               (when (:applied? (publish-blob-at! (data/make-blob (fressian/utf8->bytes raw) "message/rfc822") path nil))
-                 (vswap! emails-cnt inc)))))))
+         ;; 2. Migrate mail/*.eml -> message/rfc822 Blobs + mail/<rcpt>/<stem> Pointers
+         emails-cnt
+         (let [mail-dir (io/file state-dir "mail")]
+           (if (.exists mail-dir)
+             (count
+              (for [^File f (sort-by #(.getName ^File %) (.listFiles mail-dir))
+                    :when (and (.isFile f) (str/ends-with? (.getName f) ".eml"))
+                    :let [raw (slurp f)
+                          rcpt (or (:recipient (parse-eml-headers-and-body raw)) (str "postmaster@" domain))
+                          path (str "mail/" rcpt "/" (str/replace (.getName f) #"\.eml$" ""))]
+                    :when (and (not (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms))
+                               (:applied? (publish-blob-at! (data/make-blob (fressian/utf8->bytes raw) "message/rfc822") path nil)))]
+                true))
+             0))
 
-     ;; 3. Migrate authored static web files & directory/bootstrap descriptors under content-root
-     (when (and content-root (.exists content-root))
-       (let [root-path (.toRealPath (.toPath content-root) (into-array java.nio.file.LinkOption []))]
-         (doseq [^File f (file-seq (.toFile root-path))
-                 :when (and (.isFile f) (<= (.length f) max-asset-bytes))]
-           (let [rel (str/replace (str (.relativize root-path (.toPath f))) "\\" "/")]
-             ;; Skip bare git repositories & hidden files (served zero-copy via content-root fallback)
-             (when-not (or (str/starts-with? rel "git/") (str/starts-with? rel ".") (str/includes? rel "/."))
-               (let [b (data/make-blob (Files/readAllBytes (.toPath f)) (content-type-for-filename rel))]
-                 (when (:applied? (publish-if-changed! b (str "web/" rel)))
-                   (vswap! web-cnt inc))
-                 ;; Also publish canonical "dir/<nick>" or "bootstrap" aliases!
-                 (when-let [[_ nick] (re-matches #"directory/([a-z0-9_-]+)\.json" rel)]
-                   (publish-if-changed! b (str "dir/" nick)))
-                 (when (= rel "devnet/bootstrap.edn")
-                   (publish-if-changed! b "bootstrap"))))))))
+         ;; 3. Migrate authored static web files & directory/bootstrap descriptors under content-root
+         web-cnt
+         (if (and content-root (.exists content-root))
+           (let [root-path (.toRealPath (.toPath content-root) (into-array java.nio.file.LinkOption []))]
+             (count
+              (filter true?
+                      (for [^File f (file-seq (.toFile root-path))
+                            :when (and (.isFile f) (<= (.length f) max-asset-bytes))
+                            :let [rel (str/replace (str (.relativize root-path (.toPath f))) "\\" "/")]
+                            :when (not (or (str/starts-with? rel "git/") (str/starts-with? rel ".") (str/includes? rel "/.")))]
+                        (let [b (data/make-blob (Files/readAllBytes (.toPath f)) (content-type-for-filename rel))
+                              ok? (boolean (:applied? (publish-if-changed! b (str "web/" rel))))]
+                          (when-let [[_ nick] (re-matches #"directory/([a-z0-9_-]+)\.json" rel)]
+                            (publish-if-changed! b (str "dir/" nick)))
+                          (when (= rel "devnet/bootstrap.edn")
+                            (publish-if-changed! b "bootstrap"))
+                          ok?)))))
+           0)
 
-     ;; 4. Migrate static DNS TXT / MX / CAA records from config
-     (let [serial (AtomicLong. 1)
-           publish-dns! (fn [rr-type rel records]
-                          (when (seq records)
-                            (let [b (data/make-blob (fressian/encode-canonical {:records (vec records)}) "application/fressian")]
-                              (when (:applied? (publish-if-changed! b (str "dns/" rr-type "/" rel)
-                                                                    {:proof/type :zone :serial (.getAndIncrement serial)}))
-                                (vswap! dns-cnt inc)))))]
-       (doseq [[rel v] (get-in config [:dns :txt-records] {})]
-         (publish-dns! "TXT" (if (keyword? rel) (name rel) (str rel)) (if (coll? v) v [v])))
-       (when-let [mxs (seq (get-in config [:dns :mx-records]))] (publish-dns! "MX" "@" mxs))
-       (when-let [caas (seq (get-in config [:dns :caa-records]))] (publish-dns! "CAA" "@" caas)))
+         ;; 4. Migrate static DNS TXT / MX / CAA records from config
+         dns-cnt
+         (let [serial (AtomicLong. 1)
+               pub-dns! (fn [rr rel recs]
+                          (when (seq recs)
+                            (:applied? (publish-if-changed!
+                                        (data/make-blob (fressian/encode-canonical {:records (vec recs)}) "application/fressian")
+                                        (str "dns/" rr "/" rel)
+                                        {:proof/type :zone :serial (.getAndIncrement serial)}))))]
+           (+ (count (filter identity
+                             (for [[rel v] (get-in config [:dns :txt-records] {})]
+                               (pub-dns! "TXT" (if (keyword? rel) (name rel) (str rel)) (if (coll? v) v [v])))))
+              (if (pub-dns! "MX" "@" (seq (get-in config [:dns :mx-records]))) 1 0)
+              (if (pub-dns! "CAA" "@" (seq (get-in config [:dns :caa-records]))) 1 0)))]
 
      ;; 5. Ingest repo docs, BIPs, and blog posts into Blob + Pointer store (F-D27-3, F-D27-5)
      (let [resolve-repo-file (fn [rel-path]
@@ -1399,10 +1404,10 @@
                (publish-if-changed! b (str "web/blog/" (.getName f))))))))
 
      {:ok? true
-      :tls-migrated? @tls-migrated?
-      :emails-migrated @emails-cnt
-      :web-assets-migrated @web-cnt
-      :dns-records-migrated @dns-cnt})))
+      :tls-migrated? tls-migrated?
+      :emails-migrated emails-cnt
+      :web-assets-migrated web-cnt
+      :dns-records-migrated dns-cnt})))
 
 (defn list-subnet-emails
   "Lists active `mail/<rcpt>/<id>` Pointers in `rt` in chronological path order."

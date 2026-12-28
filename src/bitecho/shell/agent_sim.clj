@@ -221,7 +221,7 @@
     (catch Exception e
       {:agent-id agent-idx
        :node nil
-       :channel-id (volatile! nil)
+       :channel-id nil
        :connected? false
        :error (.getMessage e)})))
 
@@ -252,24 +252,27 @@
         active-count (count active-conns)]
     (if (zero? active-count)
       0
-      (let [sent (volatile! 0)]
-        (dotimes [i message-count]
-          (let [conn (nth active-conns (mod i active-count))
-                cid @(:channel-id conn)]
-            (when (some? cid)
-              (let [payload-str (format "bitecho-sim-msg-%d-%d-%s"
-                                        i
-                                        (System/currentTimeMillis)
-                                        (UUID/randomUUID))
-                    payload-bytes (.getBytes ^String payload-str StandardCharsets/UTF_8)
-                    envelope (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
-                    frozen (fressian/encode-wire envelope)]
-                (try
-                  (api/send! (:node conn) frozen cid)
-                  (vswap! sent inc)
-                  (catch Exception _ nil)))))
-          (Thread/sleep (long pacing-ms)))
-        @sent))))
+      (reduce
+       (fn [sent i]
+         (let [conn (nth active-conns (mod i active-count))
+               cid (some-> (:channel-id conn) deref)
+               sent' (if (some? cid)
+                       (let [payload-str (format "bitecho-sim-msg-%d-%d-%s"
+                                                 i
+                                                 (System/currentTimeMillis)
+                                                 (UUID/randomUUID))
+                             payload-bytes (.getBytes ^String payload-str StandardCharsets/UTF_8)
+                             envelope (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
+                             frozen (fressian/encode-wire envelope)]
+                         (try
+                           (api/send! (:node conn) frozen cid)
+                           (inc sent)
+                           (catch Exception _ sent)))
+                       sent)]
+           (Thread/sleep (long pacing-ms))
+           sent'))
+       0
+       (range message-count)))))
 
 (defn run-agent-simulation!
   "Boundary swarm runner: connects N light agents to Devnet validators and transmits M signed gossip frames."

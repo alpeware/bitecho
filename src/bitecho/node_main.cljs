@@ -1399,9 +1399,7 @@
 
 (defn- apply-cache-effects*
   [state-file state cache-effects opts io-fns]
-  (let [st-box (volatile! state)
-        bump! (fn [r] (inc-diag! r) (vswap! st-box update-in [:diagnostics r] inc0))
-        ev-res (ln-shared/run-disk-cache-effects!
+  (let [ev-res (ln-shared/run-disk-cache-effects!
                 (.dirname node-path (str state-file))
                 (:cache-index @light-runtime-telemetry-atom)
                 cache-effects
@@ -1411,10 +1409,10 @@
                                       (:cache-budget-bytes @light-runtime-telemetry-atom)
                                       cache/default-max-cache-bytes))}
                 (assoc io-fns
-                       :on-evict! (fn [_] (bump! :cache-blob-evicted))
-                       :on-diag! bump!))]
+                       :on-evict! (fn [_] (inc-diag! :cache-blob-evicted))
+                       :on-diag! inc-diag!))]
     (swap! light-runtime-telemetry-atom assoc :cache-index (:cache-index ev-res))
-    @st-box))
+    (reduce core-infra/bump-diagnostic-counter state (:diag-reasons ev-res))))
 
 (defn execute-cache-effects!
   "BIP-025 §2.1-2.3 (F1/F8/F9): Strictly non-blocking async hot-path drainer for pure reducer
@@ -3542,8 +3540,7 @@
        (fetch-remote-pointer-seq-async! state-atom identity rurl sub-id ptr-path cb))
      :walk-import-dir!
      (fn [in-dir limits]
-       (let [sep (.-sep node-path)
-             prefix-box (volatile! nil)]
+       (let [sep (.-sep node-path)]
          (light-rt/walk-vcs-import-dir!
           in-dir limits
           {:init-root (fn [root-str]
@@ -3552,10 +3549,11 @@
                             {:ok? false}
                             (let [abs-root (.resolve node-path root-str)
                                   abs-real-root (.realpathSync node-fs abs-root)]
-                              (vreset! prefix-box (if (str/ends-with? abs-real-root sep) abs-real-root (str abs-real-root sep)))
                               {:ok? true :abs-root abs-root :real-root abs-real-root}))))
            :real-path #(.realpathSync node-fs %)
-           :within-root? (fn [rp rr] (or (= rp rr) (str/starts-with? rp @prefix-box)))
+           :within-root? (fn [rp rr]
+                           (or (= rp rr)
+                               (str/starts-with? rp (if (str/ends-with? rr sep) rr (str rr sep)))))
            :list-children (fn [cur-dir]
                             (mapv (fn [nm] {:name nm :path (.join node-path cur-dir nm)})
                                   (.readdirSync node-fs cur-dir)))
@@ -4926,26 +4924,27 @@
                                          #js {:cwd real-cwd :env (clj->js clean-env) :shell false
                                               :detached true :stdio #js ["ignore" "pipe" "pipe"]})
                             pid (.-pid proc)
-                            out-buf (volatile! "")
-                            err-buf (volatile! "")
-                            settled? (volatile! false)
-                            tmo-box (volatile! nil)
-                            settle! (fn [f] (when-not @settled? (vreset! settled? true) (when-let [t @tmo-box] (js/clearTimeout t)) (f)))
-                            attach! (fn [stream buf max-n]
+                            proc-st (volatile! {:out "" :err "" :settled? false})
+                            settle! (fn [f]
+                                      (when-not (:settled? @proc-st)
+                                        (vswap! proc-st assoc :settled? true)
+                                        (some-> (:tmo @proc-st) js/clearTimeout)
+                                        (f)))
+                            attach! (fn [stream k max-n]
                                       (.on stream "data"
                                            (fn [chunk]
-                                             (let [cur @buf]
+                                             (let [cur (get @proc-st k)]
                                                (when (< (count cur) max-n)
                                                  (let [s (str cur (.toString chunk "utf8"))]
-                                                   (vreset! buf (if (> (count s) max-n) (subs s 0 max-n) s))))))))]
-                        (vreset! tmo-box (js/setTimeout #(settle! (fn [] (kill-mealy-proc-group! pid) (finish-turn! false nil :mealy-turn-timeout {:timeout-ms timeout-ms}))) timeout-ms))
+                                                   (vswap! proc-st assoc k (if (> (count s) max-n) (subs s 0 max-n) s))))))))]
+                        (vswap! proc-st assoc :tmo (js/setTimeout #(settle! (fn [] (kill-mealy-proc-group! pid) (finish-turn! false nil :mealy-turn-timeout {:timeout-ms timeout-ms}))) timeout-ms))
                         (swap! runtime-atom assoc-in [:mealy-rpc :procs session-id] pid)
-                        (attach! (.-stdout proc) out-buf 65536)
-                        (attach! (.-stderr proc) err-buf 16384)
+                        (attach! (.-stdout proc) :out 65536)
+                        (attach! (.-stderr proc) :err 16384)
                         (.on proc "error" #(settle! (fn [] (finish-turn! false nil :mealy-spawn-failed {:detail (.-message %)}))))
                         (.on proc "close" #(settle! (fn [] (if (zero? (or % 0))
-                                                             (finish-turn! true @out-buf nil {:harness harness :model model :exit-code 0})
-                                                             (finish-turn! false nil :mealy-turn-failed {:exit-code % :stderr @err-buf}))))))))))
+                                                             (finish-turn! true (:out @proc-st) nil {:harness harness :model model :exit-code 0})
+                                                             (finish-turn! false nil :mealy-turn-failed {:exit-code % :stderr (:err @proc-st)}))))))))))
 
               nil)))]
     (exec-fx! init-fxs)

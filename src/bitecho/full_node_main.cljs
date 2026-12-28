@@ -223,36 +223,37 @@
   "Starts a lightweight 1s event-loop lag probe (bounded to last 60 samples) with BIP-025 §5.3 threshold diagnostics."
   []
   (when-not (:loop-sampler-started? @runtime-metrics-atom)
-    (swap! runtime-metrics-atom assoc :loop-sampler-started? true)
-    (let [expected-ms (volatile! (+ (.now js/Date) 1000))
-          warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_EVENT_LOOP_LAG_WARN_MS") js/parseInt) (:event-loop-lag-ms status-core/default-latency-thresholds))
+    (swap! runtime-metrics-atom assoc
+           :loop-sampler-started? true
+           :loop-sampler-expected-ms (+ (.now js/Date) 1000))
+    (let [warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_EVENT_LOOP_LAG_WARN_MS") js/parseInt) (:event-loop-lag-ms status-core/default-latency-thresholds))
           iv (js/setInterval
               (fn []
-                (let [now (.now js/Date)
-                      lag (max 0 (- now @expected-ms))]
-                  (vreset! expected-ms (+ now 1000))
-                  (let [[next-ring effs] (status-core/record-latency-sample
-                                          (:loop-lag-samples @runtime-metrics-atom)
-                                          lag
-                                          {:max-samples status-core/default-latency-ring-max
-                                           :warn-ms warn-ms
-                                           :diag-reason :event-loop-lag-high})]
-                    (swap! runtime-metrics-atom
-                           (fn [m]
-                             (let [prev-samples (:loop-lag-samples m)
-                                   prev-tier (or (get-in m [:defense-state :pressure-state]) :nominal)
-                                   fd-util (double (or (get-in m [:os-telemetry :fd_utilization_pct]) 0.0))
-                                   eff-lag (defense/effective-sustained-lag-ms
-                                            prev-samples lag prev-tier)]
-                               (-> m
-                                   (assoc :loop-lag-samples next-ring)
-                                   (cond-> (seq effs) (update-in [:diagnostics :event-loop-lag-high] inc0))
-                                   (update :defense-state
-                                           (fn [dst]
-                                             (first (defense/update-adaptive-pressure
-                                                     dst {:event-loop-lag-ms eff-lag
-                                                          :fd-utilization-pct fd-util
-                                                          :now-ms now})))))))))))
+                (let [now (.now js/Date)]
+                  (swap! runtime-metrics-atom
+                         (fn [m]
+                           (let [lag (max 0 (- now (or (:loop-sampler-expected-ms m) now)))
+                                 prev-samples (:loop-lag-samples m)
+                                 [next-ring effs] (status-core/record-latency-sample
+                                                   prev-samples
+                                                   lag
+                                                   {:max-samples status-core/default-latency-ring-max
+                                                    :warn-ms warn-ms
+                                                    :diag-reason :event-loop-lag-high})
+                                 prev-tier (or (get-in m [:defense-state :pressure-state]) :nominal)
+                                 fd-util (double (or (get-in m [:os-telemetry :fd_utilization_pct]) 0.0))
+                                 eff-lag (defense/effective-sustained-lag-ms
+                                          prev-samples lag prev-tier)]
+                             (-> m
+                                 (assoc :loop-sampler-expected-ms (+ now 1000)
+                                        :loop-lag-samples next-ring)
+                                 (cond-> (seq effs) (update-in [:diagnostics :event-loop-lag-high] inc0))
+                                 (update :defense-state
+                                         (fn [dst]
+                                           (first (defense/update-adaptive-pressure
+                                                   dst {:event-loop-lag-ms eff-lag
+                                                        :fd-utilization-pct fd-util
+                                                        :now-ms now}))))))))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -1280,22 +1281,20 @@
              (fn [inst]
                (let [r (subnet/reduce-subnet inst eff-ev)]
                  [(:state r) r])))
-        skip-disk? (boolean (:skip-disk-write? event))
-        written-cids (volatile! #{})]
-    (when (and (:applied? res) (not skip-disk?) (= :put-blob (:type event)) (:blob event))
-      (let [cid (core-infra/normalize-cid (:blob/cid (:blob event)))]
-        (vswap! written-cids conj cid)
-        (write-disk-blob! (:state-dir rt) (:blob event) (:shell-atom rt) {:verified-cid? true})))
+        skip-disk? (boolean (:skip-disk-write? event))]
+    (when-not skip-disk?
+      (doseq [b (vals (into {}
+                            (map (juxt #(core-infra/normalize-cid (:blob/cid %)) identity))
+                            (cond-> (keep #(when (= :eager-push-blob (:op %)) (:blob %)) (:effects res))
+                              (and (:applied? res) (= :put-blob (:type event)) (:blob event))
+                              (conj (:blob event)))))]
+        (write-disk-blob! (:state-dir rt) b (:shell-atom rt) {:verified-cid? true})))
     (kernel-exec/exec-effects!
      (:effects res)
      {:diagnose #(apply-shell-event! (:shell-atom rt) (assoc % :type :diagnose))
       :eager-push-blob
       (fn [eff]
-        (let [b (:blob eff)
-              cid (core-infra/normalize-cid (:blob/cid b))]
-          (when (and (not skip-disk?) (not (contains? @written-cids cid)))
-            (vswap! written-cids conj cid)
-            (write-disk-blob! (:state-dir rt) b (:shell-atom rt) {:verified-cid? true}))
+        (let [b (:blob eff)]
           (when-not (:from-peer? event)
             (replicate-artifact-to-peers! rt :blob (u8->buf (:blob/bytes b))
                                           {"Content-Type" (or (:blob/media-type b) "application/octet-stream")
@@ -1439,29 +1438,21 @@
 (defn- read-req-body-bounded!
   [req max-bytes cb]
   (let [chunks #js []
-        total (volatile! 0)
-        done? (volatile! false)]
+        st (volatile! {:total 0 :done? false})
+        finish! (fn [v over?]
+                  (when-not (:done? @st)
+                    (vswap! st assoc :done? true)
+                    (cb v over?)))]
     (.on req "data"
          (fn [chunk]
-           (when-not @done?
-             (let [n (+ @total (.-length chunk))]
+           (when-not (:done? @st)
+             (let [n (+ (:total @st) (.-length chunk))]
                (if (> n max-bytes)
-                 (do
-                   (vreset! done? true)
-                   (cb nil true))
-                 (do
-                   (vreset! total n)
-                   (.push chunks chunk)))))))
-    (.on req "end"
-         (fn []
-           (when-not @done?
-             (vreset! done? true)
-             (cb (.concat js/Buffer chunks) false))))
-    (.on req "error"
-         (fn [_]
-           (when-not @done?
-             (vreset! done? true)
-             (cb nil false))))))
+                 (finish! nil true)
+                 (do (vswap! st assoc :total n)
+                     (.push chunks chunk)))))))
+    (.on req "end" #(finish! (.concat js/Buffer chunks) false))
+    (.on req "error" (fn [_] (finish! nil false)))))
 
 (defn- stream-buf-response!
   "Streams `buf` to HTTP `res` in 64 KiB chunks honoring `res.write` backpressure (`drain`)
@@ -1471,19 +1462,18 @@
     (if (<= total 262144)
       (.end res buf)
       (let [chunk-sz 65536
-            pos (volatile! 0)
-            closed? (volatile! false)]
-        (.once res "close" (fn [] (vreset! closed? true)))
-        (.once res "error" (fn [] (vreset! closed? true)))
+            st (volatile! {:pos 0 :closed? false})]
+        (.once res "close" (fn [] (vswap! st assoc :closed? true)))
+        (.once res "error" (fn [] (vswap! st assoc :closed? true)))
         ((fn write-next! []
-           (when-not @closed?
+           (when-not (:closed? @st)
              (loop []
-               (let [off @pos]
+               (let [off (:pos @st)]
                  (if (>= off total)
                    (.end res)
                    (let [end (min total (+ off chunk-sz))
                          slice (.subarray buf off end)]
-                     (vreset! pos end)
+                     (vswap! st assoc :pos end)
                      (if (.write res slice)
                        (recur)
                        (.once res "drain" write-next!)))))))))))))

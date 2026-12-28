@@ -412,108 +412,111 @@
                   staged-mirror (io/file tmp "mirror.git")
                   staged-unpack (io/file tmp "unpack-verify")
                   mirror-target (io/file (or cache-dir staged-mirror))
-                  unpack-file (when unpack-dir (io/file unpack-dir))
-                  committed? (volatile! false)]
+                  unpack-file (when unpack-dir (io/file unpack-dir))]
               (try
-                (.mkdirs staged-mirror)
-                (let [init-res (run-proc! "git" "init" "--bare" (.getAbsolutePath staged-mirror))]
-                  (if-not (:ok? init-res)
-                    (assoc init-res :step :git-init-bare)
-                    (let [apply-err
-                          (reduce (fn [_ {:keys [bundle-cid bytes]}]
-                                    (let [bf (io/file tmp (str bundle-cid ".bundle"))]
-                                      (Files/write (.toPath bf) ^bytes bytes (into-array java.nio.file.OpenOption []))
-                                      (let [v-res (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
-                                                             "bundle" "verify" (.getAbsolutePath bf))]
-                                        (if-not (:ok? v-res)
-                                          (reduced (assoc v-res :step :git-bundle-verify :bundle-cid bundle-cid))
-                                          (let [f-res (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
-                                                                 "fetch" (.getAbsolutePath bf) "+refs/*:refs/*")]
-                                            (when-not (:ok? f-res)
-                                              (reduced (assoc f-res :step :git-bundle-fetch :bundle-cid bundle-cid))))))))
-                                  nil
-                                  (:bundle-chain plan))]
-                      (if apply-err
-                        apply-err
-                        (let [target-ref (:ref tip-manifest)
-                              rev-res (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
-                                                 "rev-parse" target-ref)]
-                          (if-not (:ok? rev-res)
-                            (assoc rev-res :step :verify-head-ref :ref target-ref)
-                            (let [resolved-sha (str/trim (:out rev-res))]
-                              (if (not= resolved-sha (:commit-sha tip-manifest))
-                                {:ok? false
-                                 :error :commit-sha-mismatch
-                                 :expected (:commit-sha tip-manifest)
-                                 :actual resolved-sha}
-                                (let [_ (when (str/starts-with? target-ref "refs/")
-                                          (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
-                                                     "symbolic-ref" "HEAD" target-ref))
-                                      mirror-tar (io/file tmp "mirror-export.tar.gz")
-                                      mirror-tree (io/file tmp "mirror-tree")
-                                      _ (.mkdirs mirror-tree)
-                                      _ (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
-                                                   "archive" "--format=tar.gz"
-                                                   "-o" (.getAbsolutePath mirror-tar)
-                                                   resolved-sha)
-                                      _ (run-proc! "tar" "-xzf" (.getAbsolutePath mirror-tar)
-                                                   "-C" (.getAbsolutePath mirror-tree))
-                                      mirror-files (collect-tree-files mirror-tree)
-                                      glep-cid (:manifest-cid tip-manifest)
-                                      glep-bytes (fetch-blob-bytes! (assoc fetch-opts :cid glep-cid))
-                                      glep-text (when glep-bytes (String. ^bytes glep-bytes StandardCharsets/UTF_8))
-                                      parsed-glep (when glep-text (bip043/parse-glep74-manifest glep-text))
-                                      glep-mirror-v (if parsed-glep
-                                                      (bip043/verify-glep74-manifest parsed-glep mirror-files)
-                                                      {:ok? false :error :missing-glep74-manifest :cid glep-cid})]
-                                  (if-not (:ok? glep-mirror-v)
-                                    glep-mirror-v
-                                    (let [tar-cid (:tarball-cid tip-manifest)
-                                          tar-bytes (when tar-cid (fetch-blob-bytes! (assoc fetch-opts :cid tar-cid)))
-                                          unpack-check
-                                          (when (or unpack-file tar-cid)
-                                            (cond
-                                              (and tar-cid (nil? tar-bytes))
-                                              {:ok? false :error :missing-tarball-blob :cid tar-cid}
+                (let [res
+                      (do
+                        (.mkdirs staged-mirror)
+                        (let [init-res (run-proc! "git" "init" "--bare" (.getAbsolutePath staged-mirror))]
+                          (if-not (:ok? init-res)
+                            (assoc init-res :step :git-init-bare)
+                            (let [apply-err
+                                  (reduce (fn [_ {:keys [bundle-cid bytes]}]
+                                            (let [bf (io/file tmp (str bundle-cid ".bundle"))]
+                                              (Files/write (.toPath bf) ^bytes bytes (into-array java.nio.file.OpenOption []))
+                                              (let [v-res (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
+                                                                     "bundle" "verify" (.getAbsolutePath bf))]
+                                                (if-not (:ok? v-res)
+                                                  (reduced (assoc v-res :step :git-bundle-verify :bundle-cid bundle-cid))
+                                                  (let [f-res (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
+                                                                         "fetch" (.getAbsolutePath bf) "+refs/*:refs/*")]
+                                                    (when-not (:ok? f-res)
+                                                      (reduced (assoc f-res :step :git-bundle-fetch :bundle-cid bundle-cid))))))))
+                                          nil
+                                          (:bundle-chain plan))]
+                              (if apply-err
+                                apply-err
+                                (let [target-ref (:ref tip-manifest)
+                                      rev-res (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
+                                                         "rev-parse" target-ref)]
+                                  (if-not (:ok? rev-res)
+                                    (assoc rev-res :step :verify-head-ref :ref target-ref)
+                                    (let [resolved-sha (str/trim (:out rev-res))]
+                                      (if (not= resolved-sha (:commit-sha tip-manifest))
+                                        {:ok? false
+                                         :error :commit-sha-mismatch
+                                         :expected (:commit-sha tip-manifest)
+                                         :actual resolved-sha}
+                                        (let [_ (when (str/starts-with? target-ref "refs/")
+                                                  (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
+                                                             "symbolic-ref" "HEAD" target-ref))
+                                              mirror-tar (io/file tmp "mirror-export.tar.gz")
+                                              mirror-tree (io/file tmp "mirror-tree")
+                                              _ (.mkdirs mirror-tree)
+                                              _ (run-proc! "git" "-C" (.getAbsolutePath staged-mirror)
+                                                           "archive" "--format=tar.gz"
+                                                           "-o" (.getAbsolutePath mirror-tar)
+                                                           resolved-sha)
+                                              _ (run-proc! "tar" "-xzf" (.getAbsolutePath mirror-tar)
+                                                           "-C" (.getAbsolutePath mirror-tree))
+                                              mirror-files (collect-tree-files mirror-tree)
+                                              glep-cid (:manifest-cid tip-manifest)
+                                              glep-bytes (fetch-blob-bytes! (assoc fetch-opts :cid glep-cid))
+                                              glep-text (when glep-bytes (String. ^bytes glep-bytes StandardCharsets/UTF_8))
+                                              parsed-glep (when glep-text (bip043/parse-glep74-manifest glep-text))
+                                              glep-mirror-v (if parsed-glep
+                                                              (bip043/verify-glep74-manifest parsed-glep mirror-files)
+                                                              {:ok? false :error :missing-glep74-manifest :cid glep-cid})]
+                                          (if-not (:ok? glep-mirror-v)
+                                            glep-mirror-v
+                                            (let [tar-cid (:tarball-cid tip-manifest)
+                                                  tar-bytes (when tar-cid (fetch-blob-bytes! (assoc fetch-opts :cid tar-cid)))
+                                                  unpack-check
+                                                  (when (or unpack-file tar-cid)
+                                                    (cond
+                                                      (and tar-cid (nil? tar-bytes))
+                                                      {:ok? false :error :missing-tarball-blob :cid tar-cid}
 
-                                              tar-bytes
-                                              (let [tf (io/file tmp "snapshot.tar.gz")]
-                                                (Files/write (.toPath tf) ^bytes tar-bytes (into-array java.nio.file.OpenOption []))
-                                                (if-not (safe-tar-paths? tf)
-                                                  {:ok? false :error :unsafe-tar-path :cid tar-cid}
-                                                  (do
-                                                    (.mkdirs staged-unpack)
-                                                    (let [x-res (run-proc! "tar" "-xzf" (.getAbsolutePath tf)
-                                                                           "-C" (.getAbsolutePath staged-unpack))]
-                                                      (if-not (:ok? x-res)
-                                                        x-res
-                                                        (let [unpack-files (collect-tree-files staged-unpack)
-                                                              v-u (bip043/verify-glep74-manifest parsed-glep unpack-files)
-                                                              eq-v (bip043/tree-equivalent? mirror-files unpack-files)]
-                                                          (cond
-                                                            (not (:ok? v-u)) v-u
-                                                            (not (:ok? eq-v)) eq-v
-                                                            :else {:ok? true :unpacked? true})))))))
+                                                      tar-bytes
+                                                      (let [tf (io/file tmp "snapshot.tar.gz")]
+                                                        (Files/write (.toPath tf) ^bytes tar-bytes (into-array java.nio.file.OpenOption []))
+                                                        (if-not (safe-tar-paths? tf)
+                                                          {:ok? false :error :unsafe-tar-path :cid tar-cid}
+                                                          (do
+                                                            (.mkdirs staged-unpack)
+                                                            (let [x-res (run-proc! "tar" "-xzf" (.getAbsolutePath tf)
+                                                                                   "-C" (.getAbsolutePath staged-unpack))]
+                                                              (if-not (:ok? x-res)
+                                                                x-res
+                                                                (let [unpack-files (collect-tree-files staged-unpack)
+                                                                      v-u (bip043/verify-glep74-manifest parsed-glep unpack-files)
+                                                                      eq-v (bip043/tree-equivalent? mirror-files unpack-files)]
+                                                                  (cond
+                                                                    (not (:ok? v-u)) v-u
+                                                                    (not (:ok? eq-v)) eq-v
+                                                                    :else {:ok? true :unpacked? true})))))))
 
-                                              :else {:ok? true}))]
-                                      (if (and unpack-check (not (:ok? unpack-check)))
-                                        unpack-check
-                                        (do
-                                          (when cache-dir
-                                            (commit-staged-dir! staged-mirror mirror-target))
-                                          (when (and unpack-file (:unpacked? unpack-check))
-                                            (commit-staged-dir! staged-unpack unpack-file))
-                                          (vreset! committed? true)
-                                          {:ok? true
-                                           :head-sha resolved-sha
-                                           :chain-length (count (:bundle-chain plan))
-                                           :glep74-verified? true
-                                           :mirror-dir (.getAbsolutePath mirror-target)
-                                           :unpack-dir (when unpack-file (.getAbsolutePath unpack-file))
-                                           :manifest tip-manifest})))))))))))))
-                (finally
-                  (when (or cache-dir (not @committed?))
-                    (delete-tree! tmp)))))))
+                                                      :else {:ok? true}))]
+                                              (if (and unpack-check (not (:ok? unpack-check)))
+                                                unpack-check
+                                                (do
+                                                  (when cache-dir
+                                                    (commit-staged-dir! staged-mirror mirror-target))
+                                                  (when (and unpack-file (:unpacked? unpack-check))
+                                                    (commit-staged-dir! staged-unpack unpack-file))
+                                                  {:ok? true
+                                                   :head-sha resolved-sha
+                                                   :chain-length (count (:bundle-chain plan))
+                                                   :glep74-verified? true
+                                                   :mirror-dir (.getAbsolutePath mirror-target)
+                                                   :unpack-dir (when unpack-file (.getAbsolutePath unpack-file))
+                                                   :manifest tip-manifest}))))))))))))))]
+                  (when (or cache-dir (not (:ok? res)))
+                    (delete-tree! tmp))
+                  res)
+                (catch Throwable t
+                  (delete-tree! tmp)
+                  (throw t))))))
         {:ok? false :error :manifest-not-found :cid tip-cid}))))
 
 (defn- parse-kv-flags

@@ -121,21 +121,24 @@
        {:ok? true :kept 0 :deleted 0 :errors []}
        (let [filenames (mapv #(.getName ^File %) (or (.listFiles dir) []))
              {:keys [keep delete]} (snap/plan-snapshot-retention node-id filenames current-epoch opts)
-             errors (volatile! [])
-             deleted (volatile! 0)]
-         (doseq [fname delete]
-           (try
-             (let [f (io/file dir fname)]
-               (when (.exists f)
-                 (if (.delete f)
-                   (vswap! deleted inc)
-                   (vswap! errors conj {:file fname :error :delete-returned-false}))))
-             (catch Exception e
-               (vswap! errors conj {:file fname :error (.getMessage e)}))))
-         {:ok? (empty? @errors)
+             {:keys [deleted errors]}
+             (reduce
+              (fn [acc fname]
+                (try
+                  (let [f (io/file dir fname)]
+                    (if (.exists f)
+                      (if (.delete f)
+                        (update acc :deleted inc)
+                        (update acc :errors conj {:file fname :error :delete-returned-false}))
+                      acc))
+                  (catch Exception e
+                    (update acc :errors conj {:file fname :error (.getMessage e)}))))
+              {:deleted 0 :errors []}
+              delete)]
+         {:ok? (empty? errors)
           :kept (count keep)
-          :deleted @deleted
-          :errors @errors})))))
+          :deleted deleted
+          :errors errors})))))
 
 (defn save-epoch-snapshot!
   "Saves `state` to an immutable epoch-addressed snapshot file

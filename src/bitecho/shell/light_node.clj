@@ -744,85 +744,86 @@
                             (or (when norm-path
                                   (get-in @state-atom [:artifact-pointers [req-sub norm-path] :pointer/target]))
                                 (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
-           sync-attempted? (volatile! false)]
-       (when (and (= eff-verb "artifact-get")
-                  (:sync-pointer? sync-plan)
-                  norm-path)
-         (let [ptr-res (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub norm-path rpc-opts)]
-           (cond
-             (or (:ok? ptr-res) (:stale? ptr-res))
-             (vreset! sync-attempted? true)
+           sync-attempted?
+           (boolean
+            (when (and (= eff-verb "artifact-get")
+                       (:sync-pointer? sync-plan)
+                       norm-path)
+              (let [ptr-res (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub norm-path rpc-opts)]
+                (cond
+                  (or (:ok? ptr-res) (:stale? ptr-res))
+                  true
 
-             (and (not (:fail-closed? sync-plan)) cached-ptr-cid)
-             (do
-               (ln-shared/inc-diag! state-atom :artifact-get-pointer-sync-fallback)
-               (vreset! sync-attempted? true))
+                  (and (not (:fail-closed? sync-plan)) cached-ptr-cid)
+                  (do
+                    (ln-shared/inc-diag! state-atom :artifact-get-pointer-sync-fallback)
+                    true)
 
-             :else
-             nil)))
-       (let [st @state-atom
-             chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])
-             hydrate-manifest-if-needed
-             (fn [cur-st blob-or-bytes]
-               (call-sync-cb!
-                #(ln-shared/hydrate-chunk-manifest-blob!
-                  state-atom cur-st blob-or-bytes
-                  {:hydrate-disk! (when state-dir
-                                    (fn [_st sha]
-                                      (let [d (hydrate-cache-blob! state-dir sha state-atom)]
-                                        (when (:ok? d) {:hit? true :val (:blob d)}))))
-                   :can-fetch? (boolean (and (= eff-verb "artifact-get") (not local-only?) (seq urls)))
-                   :req-ctx {:subnet (:subnet rpc-opts) :voucher (:voucher rpc-opts)
-                             :spend-dac-id (:spend-dac-id rpc-opts)}
-                   :rpc-opts rpc-opts
-                   :fetch-chunk! (fn [ch-cid cb]
-                                   (let [hit (some (fn [u]
-                                                     (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u ch-cid rpc-opts)]
-                                                       (when (:ok? r) r)))
-                                                   urls)]
-                                     (if (:ok? hit)
-                                       (cb {:ok? true :bytes (:bytes hit) :transport (:transport hit)})
-                                       (cb {:ok? false :error :chunk-fetch-failed}))))
-                   :write-cache-blob! (when state-dir (fn [sha bs] (write-cache-blob! state-dir sha bs)))
-                   :on-assembled! (fn [sha ^bytes assembled]
-                                    (let [ablob (data/make-blob assembled)]
-                                      (when state-atom (swap! state-atom assoc-in [:artifact-blobs sha] ablob))
-                                      ablob))}
-                  %)))
-             hyd-st (if (seq chain-cids)
-                      (reduce (fn [cur-st target-cid]
-                                (if-let [hot (or (get-in cur-st [:artifact-blobs target-cid])
-                                                 (get-in cur-st [:blobs target-cid]))]
-                                  (hydrate-manifest-if-needed cur-st hot)
-                                  (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
-                                    (if (:ok? hyd)
-                                      (-> cur-st
-                                          (cache/inject-hydrated-blob target-cid (:blob hyd))
-                                          (hydrate-manifest-if-needed (:blob hyd)))
-                                      (if (and (= eff-verb "artifact-get") (not local-only?) (seq urls))
-                                        (let [rem (some (fn [u]
-                                                          (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
-                                                            (when (:ok? r) r)))
-                                                        urls)]
-                                          (if (:ok? rem)
-                                            (-> cur-st
-                                                (cache/inject-hydrated-blob target-cid (:blob rem))
-                                                (hydrate-manifest-if-needed (:blob rem)))
-                                            cur-st))
-                                        cur-st)))))
-                              st
-                              chain-cids)
-                      st)]
-         (if (and @sync-attempted?
-                  (let [req-path (or (get cmd-map "path") (:path cmd-map))
-                        norm-path (when req-path (str/replace (str/trim (str req-path)) #"^/+" ""))
-                        req-sub (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
-                                         (:subnet-id cmd-map) (:subnet-id hyd-st) config/default-network-uri))
-                        tcid (when norm-path (get-in hyd-st [:artifact-pointers [req-sub norm-path] :pointer/target]))]
-                    (and tcid (or (get-in hyd-st [:artifact-blobs tcid])
-                                  (get-in hyd-st [:blobs tcid])))))
-           (vary-meta hyd-st assoc :bitecho/sync-completed? true)
-           hyd-st))))))
+                  :else
+                  false))))
+           st @state-atom
+           chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])
+           hydrate-manifest-if-needed
+           (fn [cur-st blob-or-bytes]
+             (call-sync-cb!
+              #(ln-shared/hydrate-chunk-manifest-blob!
+                state-atom cur-st blob-or-bytes
+                {:hydrate-disk! (when state-dir
+                                  (fn [_st sha]
+                                    (let [d (hydrate-cache-blob! state-dir sha state-atom)]
+                                      (when (:ok? d) {:hit? true :val (:blob d)}))))
+                 :can-fetch? (boolean (and (= eff-verb "artifact-get") (not local-only?) (seq urls)))
+                 :req-ctx {:subnet (:subnet rpc-opts) :voucher (:voucher rpc-opts)
+                           :spend-dac-id (:spend-dac-id rpc-opts)}
+                 :rpc-opts rpc-opts
+                 :fetch-chunk! (fn [ch-cid cb]
+                                 (let [hit (some (fn [u]
+                                                   (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u ch-cid rpc-opts)]
+                                                     (when (:ok? r) r)))
+                                                 urls)]
+                                   (if (:ok? hit)
+                                     (cb {:ok? true :bytes (:bytes hit) :transport (:transport hit)})
+                                     (cb {:ok? false :error :chunk-fetch-failed}))))
+                 :write-cache-blob! (when state-dir (fn [sha bs] (write-cache-blob! state-dir sha bs)))
+                 :on-assembled! (fn [sha ^bytes assembled]
+                                  (let [ablob (data/make-blob assembled)]
+                                    (when state-atom (swap! state-atom assoc-in [:artifact-blobs sha] ablob))
+                                    ablob))}
+                %)))
+           hyd-st (if (seq chain-cids)
+                    (reduce (fn [cur-st target-cid]
+                              (if-let [hot (or (get-in cur-st [:artifact-blobs target-cid])
+                                               (get-in cur-st [:blobs target-cid]))]
+                                (hydrate-manifest-if-needed cur-st hot)
+                                (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
+                                  (if (:ok? hyd)
+                                    (-> cur-st
+                                        (cache/inject-hydrated-blob target-cid (:blob hyd))
+                                        (hydrate-manifest-if-needed (:blob hyd)))
+                                    (if (and (= eff-verb "artifact-get") (not local-only?) (seq urls))
+                                      (let [rem (some (fn [u]
+                                                        (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
+                                                          (when (:ok? r) r)))
+                                                      urls)]
+                                        (if (:ok? rem)
+                                          (-> cur-st
+                                              (cache/inject-hydrated-blob target-cid (:blob rem))
+                                              (hydrate-manifest-if-needed (:blob rem)))
+                                          cur-st))
+                                      cur-st)))))
+                            st
+                            chain-cids)
+                    st)]
+       (if (and sync-attempted?
+                (let [req-path (or (get cmd-map "path") (:path cmd-map))
+                      norm-path (when req-path (str/replace (str/trim (str req-path)) #"^/+" ""))
+                      req-sub (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
+                                       (:subnet-id cmd-map) (:subnet-id hyd-st) config/default-network-uri))
+                      tcid (when norm-path (get-in hyd-st [:artifact-pointers [req-sub norm-path] :pointer/target]))]
+                  (and tcid (or (get-in hyd-st [:artifact-blobs tcid])
+                                (get-in hyd-st [:blobs tcid])))))
+         (vary-meta hyd-st assoc :bitecho/sync-completed? true)
+         hyd-st)))))
 
 (defn hydrate-pointer-readthrough!
   "D2 / FOLLOWUP-MATRIX-V3-07 (JVM): Fail-closed HTTP pointer-layer read-through on local
@@ -3346,20 +3347,22 @@
             p2p-peers-atom (server-shared/make-atom-cursor serve-root-atom [:p2p-peers])
             ingress-peers-atom (server-shared/make-atom-cursor serve-root-atom [:ingress-peers])
             peer-ice-pwds (server-shared/make-atom-cursor serve-root-atom [:peer-ice-pwds])
-            cleaned-flag (volatile! false)
-            started-res (volatile! {:cleaned-flag cleaned-flag
-                                    :daemon-running? daemon-running?
-                                    :release-lock! #(release-serve-lock! state-dir my-lock-pid my-lock-token)
-                                    :p2p-peers-atom p2p-peers-atom
-                                    :ingress-peers-atom ingress-peers-atom
-                                    :peer-ice-pwds peer-ice-pwds
-                                    :conn-atom conn-atom
-                                    :apply-conn-event! apply-conn-event!})]
+            cleaned-flag (server-shared/init-atom-cursor! serve-root-atom [:cleaned-flag] false)
+            started-res (server-shared/init-atom-cursor!
+                         serve-root-atom [:started-res]
+                         {:cleaned-flag cleaned-flag
+                          :daemon-running? daemon-running?
+                          :release-lock! #(release-serve-lock! state-dir my-lock-pid my-lock-token)
+                          :p2p-peers-atom p2p-peers-atom
+                          :ingress-peers-atom ingress-peers-atom
+                          :peer-ice-pwds peer-ice-pwds
+                          :conn-atom conn-atom
+                          :apply-conn-event! apply-conn-event!})]
         (swap! jvm-light-runtime-atom assoc-in [:serve-conn-atoms state-atom] conn-atom)
         (try
-          (let [_ (vswap! started-res assoc
-                          :on-dissoc-serve-conn!
-                          #(swap! jvm-light-runtime-atom update :serve-conn-atoms dissoc state-atom))
+          (let [_ (swap! started-res assoc
+                         :on-dissoc-serve-conn!
+                         #(swap! jvm-light-runtime-atom update :serve-conn-atoms dissoc state-atom))
                 _ (ln-shared/load-transport-floor!
                    conn-atom state-dir nil
                    {:apply-conn-event! apply-conn-event!
@@ -3386,7 +3389,7 @@
                                   o op payload req-id idem-key
                                   run-bounded-devops-process!)))))
                 serve-cmd-lock (Object.)
-                conn-opts-atom (volatile! nil)
+                conn-opts-atom (server-shared/init-atom-cursor! serve-root-atom [:conn-opts] nil)
                 reconnect-fn (fn []
                                (ln-shared/run-serve-reconnect!
                                 state-atom conn-atom conn-opts-atom identity bootstrap
@@ -3414,7 +3417,7 @@
                          :mdns-hostname mdns-host :lan-ip lan-ip :default-p2p-candidates default-cands
                          :runtime-ctx {:runtime :jvm :lock-state lock-state :sync-state @sync-atom})
                 mdns-svc (try (mdns/start-mdns-service! {:initial-hosts {mdns-host lan-ip}}) (catch Exception _ nil))
-                _ (when mdns-svc (vswap! started-res assoc :stop-mdns! #(mdns/stop-mdns-service! mdns-svc)))
+                _ (when mdns-svc (swap! started-res assoc :stop-mdns! #(mdns/stop-mdns-service! mdns-svc)))
                 probe-relay-cap-async! (fn [probe-url cb]
                                          (future
                                            (try
@@ -3447,7 +3450,7 @@
                                                                    state-atom opts rurl (System/currentTimeMillis) probe-relay-cap-async!)))
                                          :stop-node-fn! #(try (save-light-state! state-file @state-atom) (catch Exception _ nil))})))
                 _ (when stop-updater!
-                    (vswap! started-res assoc :stop-updater! stop-updater!)
+                    (swap! started-res assoc :stop-updater! stop-updater!)
                     (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-updater!)))
                 mdns-atom (or mdns-svc (server-shared/init-atom-cursor! serve-root-atom [:mdns] (mdns/init-mdns-table)))
                 cas-retry-atom (server-shared/make-atom-cursor serve-root-atom [:cas-retry])
@@ -3461,10 +3464,10 @@
                                  :peer-ice-pwds peer-ice-pwds :mdns-atom mdns-atom :mdns-svc mdns-svc
                                  :probe-relay-env2-cap! probe-relay-cap-async!
                                  :cmd-lock serve-cmd-lock :async-reconnect? true)
-                _ (vreset! conn-opts-atom conn-opts)
-                _ (vswap! started-res assoc :conn-opts conn-opts)
+                _ (reset! conn-opts-atom conn-opts)
+                _ (swap! started-res assoc :conn-opts conn-opts)
                 ingress-listener (start-ingress-tcp-listener! identity conn-opts)
-                _ (when ingress-listener (vswap! started-res assoc :ingress-listener ingress-listener))
+                _ (when ingress-listener (swap! started-res assoc :ingress-listener ingress-listener))
                 conn-res (reconnect-fn)
                 ctx {:state-atom state-atom :conn-atom conn-atom :out-writer out-writer :events-out events-out
                      :state-file state-file :identity identity :bootstrap bootstrap :ingress-peers-atom ingress-peers-atom
@@ -3583,7 +3586,7 @@
                                 (binding [*out* *err*] (println (str "ERROR: Could not start control server: " (.getMessage e))))
                                 (ln-shared/inc-diag! state-atom :control-server-fatal)
                                 nil))
-                _ (when ctrl-svc (vswap! started-res assoc :ctrl-svc ctrl-svc))
+                _ (when ctrl-svc (swap! started-res assoc :ctrl-svc ctrl-svc))
                 _ (when (and effective-relay-url
                              (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys)
                                  (:kem-member-keys identity)))

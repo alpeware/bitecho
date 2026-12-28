@@ -28,8 +28,6 @@
            [java.nio.file Files]
            [java.util.concurrent TimeUnit]))
 
-(defonce ^:private read-auth-nonce-seq (atom 0))
-
 (defn build-read-auth-headers
   "Purely builds signed strict v2 `X-Bitecho-Read-Epoch` + `X-Bitecho-Read-Sig` headers for
    `GET url-str` on `subnet` when `read-auth-identity` (`{:pubkey-hex :signer}` + `:epoch`)
@@ -44,7 +42,7 @@
               (not (str/blank? (:pubkey-hex read-auth-identity)))
               (fn? (:signer read-auth-identity)))
      (let [path (.getPath (URL. (str url-str)))
-           nonce (str "tf-" now-ms "-" (swap! read-auth-nonce-seq inc))
+           nonce (str "tf-" now-ms "-" (java.util.UUID/randomUUID))
            ep (or (:epoch opts) (:epoch read-auth-identity))]
        (core-infra/sign-http-read-auth
         (:signer read-auth-identity)

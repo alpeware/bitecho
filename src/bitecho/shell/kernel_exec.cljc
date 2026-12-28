@@ -85,9 +85,9 @@
    (let [raw-vec (vec effects)
          pairs (mapv vector raw-vec (fx/normalize-effects raw-vec))
          hmap (if (map? handlers) handlers {})
-         barrier-st (volatile! (if (and (fn? persist-barrier-fn)
-                                        (some #(outbound-send-effect? (first %) (second %)) pairs))
-                                 :pending :ok))
+         init-barrier-st (if (and (fn? persist-barrier-fn)
+                                  (some #(outbound-send-effect? (first %) (second %)) pairs))
+                           :pending :ok)
          dispatch-one!
          (fn [acc raw-eff norm-eff raw-tag nt unknown-norm?]
            (if-let [[hfn payload] (resolve-handler hmap raw-eff norm-eff raw-tag unknown-norm? default-handler)]
@@ -106,34 +106,36 @@
                (record-diag acc :unknown on-diagnose!
                             (diag-map :unknown-effect-type
                                       {:effect-type (or raw-tag nt) :effect-op (:op norm-eff) :raw raw-eff})))))]
-     (reduce
-      (fn [acc [raw-eff norm-eff]]
-        (let [rt (raw-tag-of raw-eff)
-              nt (:fx/type norm-eff)
-              unk? (and (= :fx/diagnose nt) (= :unknown-effect-kind (:code norm-eff)))]
-          (if (outbound-send-effect? raw-eff norm-eff)
-            (let [acc1 (if (= :pending @barrier-st)
-                         (let [bres (run-persist-barrier! persist-barrier-fn)]
-                           (if (:ok? bres)
-                             (do (vreset! barrier-st :ok) acc)
-                             (let [aborted (count (filter #(outbound-send-effect? (first %) (second %)) pairs))]
-                               (vreset! barrier-st :failed)
-                               (when (fn? on-barrier-rollback!)
-                                 (try (on-barrier-rollback! bres) (catch #?(:clj Throwable :cljs :default) _ nil)))
-                               (-> acc
-                                   (assoc :barrier-failed? true)
-                                   (update :diagnosed inc)
-                                   (update :diagnostics conj
-                                           (emit-diag! on-diagnose!
-                                                       (diag-map :persist-barrier-failed {:aborted-sends aborted :error (:error bres)})))))))
-                         acc)]
-              (if (= :ok @barrier-st)
-                (dispatch-one! acc1 raw-eff norm-eff rt nt unk?)
-                (update acc1 :aborted-sends inc)))
-            (dispatch-one! acc raw-eff norm-eff rt nt unk?))))
-      {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0
-       :barrier-failed? false :follow-up-events [] :diagnostics []}
-      pairs))))
+     (dissoc
+      (reduce
+       (fn [acc [raw-eff norm-eff]]
+         (let [rt (raw-tag-of raw-eff)
+               nt (:fx/type norm-eff)
+               unk? (and (= :fx/diagnose nt) (= :unknown-effect-kind (:code norm-eff)))]
+           (if (outbound-send-effect? raw-eff norm-eff)
+             (let [acc1 (if (= :pending (:barrier-st acc))
+                          (let [bres (run-persist-barrier! persist-barrier-fn)]
+                            (if (:ok? bres)
+                              (assoc acc :barrier-st :ok)
+                              (let [aborted (count (filter #(outbound-send-effect? (first %) (second %)) pairs))]
+                                (when (fn? on-barrier-rollback!)
+                                  (try (on-barrier-rollback! bres) (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                (-> acc
+                                    (assoc :barrier-st :failed :barrier-failed? true)
+                                    (update :diagnosed inc)
+                                    (update :diagnostics conj
+                                            (emit-diag! on-diagnose!
+                                                        (diag-map :persist-barrier-failed {:aborted-sends aborted :error (:error bres)})))))))
+                          acc)]
+               (if (= :ok (:barrier-st acc1))
+                 (dispatch-one! acc1 raw-eff norm-eff rt nt unk?)
+                 (update acc1 :aborted-sends inc)))
+             (dispatch-one! acc raw-eff norm-eff rt nt unk?))))
+       {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0
+        :barrier-failed? false :follow-up-events [] :diagnostics []
+        :barrier-st init-barrier-st}
+       pairs)
+      :barrier-st))))
 
 (defn swap-transition!
   "Single-authority reducer swap helper: applies pure `(step-fn st) -> [st' res]`

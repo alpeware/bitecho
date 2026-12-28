@@ -54,30 +54,30 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 332258
-   :max-sexprs-per-cap 8306.5
-   :min-cljc-share 0.78765
+   :max-total-sexprs 332241
+   :max-sexprs-per-cap 8306.03
+   :min-cljc-share 0.78770
    :max-ns-sexprs 14900
    :min-live-capabilities 40
    ;; P4: Per-target shell s-exprs
-   :max-shell-total-sexprs 103539
+   :max-shell-total-sexprs 103522
    :max-shell-browser-sexprs 23459
    :max-shell-node-light-sexprs 26496
-   :max-shell-jvm-light-sexprs 8100
+   :max-shell-jvm-light-sexprs 8098
    :max-shell-node-full-sexprs 20174
-   :max-shell-jvm-full-sexprs 12066
+   :max-shell-jvm-full-sexprs 12055
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 10
-   :max-total-atoms 108
+   :max-total-atoms 105
    :max-crypto-atoms 71
-   :max-shell-atoms 37
+   :max-shell-atoms 34
    :max-economy-atoms 1
-   :max-volatiles 65
+   :max-volatiles 30
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 17
    :max-duplicate-defn-names 5
-   :max-diag-update-ins 316
+   :max-diag-update-ins 313
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
@@ -92,8 +92,8 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 364539
-   :max-test-prod-sexpr-ratio 1.0972
+   :max-test-sexprs 364535
+   :max-test-prod-sexpr-ratio 1.09721
    :max-historical-test-files 316
    :max-test-slurp-calls 775
    :max-test-private-var-pokes 123
