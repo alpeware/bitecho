@@ -844,7 +844,7 @@
                {:ok? false :error (:error vres) :effects [(diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
 
 ;; =============================================================================
-;; 4. Bounded Dual-Read Wire Decoder (`decode-envelope-v2-wire` + `decode-wire-dual`)
+;; 4. Bounded Wire Decoder (`decode-envelope-v2-wire`)
 ;; =============================================================================
 
 (defn- safe-contains?
@@ -861,25 +861,6 @@
   [m]
   (and (map? m)
        (or (safe-contains? m :v) (safe-contains? m "v"))))
-
-(defn v1-agent-wire-frame?
-  "Mixed-key safe predicate returning true iff `m` is a retired `:v 1` agent wire frame
-   (wrapped `{:agent-pubkey ... :event {...}}`, `{:event {:type kw}}`, or bare `:p2p-link-bind`
-   / `:rpc-req` / `:peer-rpc-req`), excluding non-agent protocol payloads (validator snapshots,
-   chunked blobs, BFT consensus, relay control frames)."
-  [m]
-  (boolean
-   (and (map? m)
-        (not= 2 (when (safe-contains? m :v) (get m :v)))
-        (or (and (safe-contains? m :agent-pubkey)
-                 (safe-contains? m :event)
-                 (map? (get m :event)))
-            (and (safe-contains? m :event)
-                 (map? (get m :event))
-                 (keyword? (get-in m [:event :type])))
-            (contains? #{:p2p-link-bind :rpc-req :peer-rpc-req}
-                       (or (when (safe-contains? m :type) (get m :type))
-                           (when (safe-contains? m :bitecho/type) (get m :bitecho/type))))))))
 
 (defn- polyglot-map?
   [m]
@@ -909,43 +890,6 @@
              (if (:ok? v-res)
                (assoc v-res :stats (:stats dec-res))
                v-res))))))))
-
-(defn decode-wire-dual
-  "Single ingress detector routing `:v 2` vs v1 frames with zero polyglot tolerance:
-   - Any map containing both `:v 2` and v1 wrapper keys (`:agent-pubkey`/`:event`/`:bitecho/type`),
-     or any v1 map carrying `:v`/`\"v\"`, fails closed with `:env2-polyglot-rejected`.
-   - `:v 2` frames are decoded under strict bounded Fressian & validated `{:from-wire? true}`.
-   - v1 frames remain compat-gated (`Axiom M2`)."
-  ([ba] (decode-wire-dual ba {}))
-  ([ba opts]
-   (let [dec-res (fressian/decode-wire-bounded ba opts)
-         fail (fn [code detail] {:ok? false :error code :effects [(diag-fx code detail)]})]
-     (if-not (:ok? dec-res)
-       dec-res
-       (let [val (:value dec-res)]
-         (cond
-           (not (map? val)) (fail :wire-malformed {:detail :not-map})
-           (polyglot-map? val) (fail :env2-polyglot-rejected {})
-           (= 2 (:v val))
-           (let [stats (:stats dec-res)
-                 {:keys [max-depth max-nodes max-collection-len]} fressian/default-bounded-decode-opts
-                 [md mn mc] [(long max-depth) (long max-nodes) (long max-collection-len)]]
-             (cond
-               (pos? (long (or (:backrefs-seen stats) 0)))
-               (fail :env2-forbidden-wire-backref {:backrefs-seen (:backrefs-seen stats)})
-               (> (long (or (:depth stats) 0)) md)
-               (fail :wire-depth-exceeded {:depth (:depth stats) :max-depth md})
-               (> (long (or (:nodes stats) 0)) mn)
-               (fail :wire-nodes-exceeded {:nodes (:nodes stats) :max-nodes mn})
-               (> (long (or (:peak-collection-len stats) 0)) mc)
-               (fail :wire-collection-len-exceeded {:count (:peak-collection-len stats) :max-collection-len mc})
-               :else
-               (let [v-res (validate-envelope-v2 val {:from-wire? true})]
-                 (if (:ok? v-res)
-                   {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats stats}
-                   v-res))))
-           (v1-agent-wire-frame? val) (fail :env2-v1-wire-retired {:wire-version :v1})
-           :else {:ok? true :wire-version :v1 :envelope val :stats (:stats dec-res)}))))))
 
 (defn strip-forged-dtls-attestation
   "Recursively strips any untrusted wire-supplied `:dtls-attestation` / `\"dtls-attestation\"` /
@@ -1087,46 +1031,38 @@
           (and (= :rpc/reply t) (contains? #{:blob-get-chunk :blob-get} op))))))
 
 (defn decode-inbound-wire-v1-or-v2
-  "Pure single-entry dual-read inbound adapter (`BIP-059 S5-1b r2` + hygiene `L2`):
+  "Pure single-entry strict Envelope v2 inbound adapter (`BIP-060 Wave 3A`):
    - Accepts raw Fressian bytes (PREFERRED for all wire ingress callers) OR a pre-decoded map.
-   - Raw bytes are first pre-scanned/decoded with the v1-compat budget (`1 MiB` raw/decompressed,
-     `max-depth 64`, `max-nodes 131072`, `max-collection-len 65536`, scalar-only backrefs,
-     v1-compat `:forbidden-tags`) so 192 KiB v1 CAS chunks and 200+ KiB Streamlet checkpoints
-     continue decoding cleanly (`Vector H1`).
-   - Whenever the decoded frame is `:v 2`, raw bytes are strictly re-verified via
-     `decode-envelope-v2-wire` (`64 KiB` `:standard` / `256 KiB` `:cas/chunk`, `0` backrefs,
+   - Raw bytes are decoded in a single strict v2 bounded pass (`256 KiB` `:cas/chunk` outer
+     ceiling, `64 KiB` `:standard` enforced on all non-CAS `:v 2` frames, `0` backrefs,
      `max-depth 32`, `max-nodes 4096`, `max-collection-len 1024`, strict v2 `:forbidden-tags`).
-   - Pre-decoded map callers (`L2`) MUST only be used by internal/already-parsed tests or
-     trusted in-memory adapters; this arm still enforces iterative structural & payload-size
-     bounds (`check-predecoded-map-bounds`: v2 `depth <= 32`, `nodes <= 4096`,
-     `collection-len <= 1024`, `payload-bytes <= 64 KiB` / `256 KiB` for `:cas/chunk`;
-     v1 `depth <= 64`, `nodes <= 131072`, `collection-len <= 65536`, `payload-bytes <= 1 MiB`)
-     before schema validation.
-   - Rejects polyglot frames (`:v 2` + v1 wrapper keys) fail-closed on BOTH v1 and v2 paths.
-   - Rejects wire-forged `:dtls-attestation` on v2 and strips it recursively from untrusted v1 maps.
-   - Enforces mandatory `:net-uri` binding (defaulting to `default-net-uri`, never skipping `:net`)
-     and `validate-rpc-call-channel` when `:channel` is supplied (`Vector M1`).
-   - On v1 path, enforces `:pin-enforce?` downgrade check ONLY for authenticated senders
-     (`:v1-authenticated-sender` or `:v1-sender-authenticated? true`) so forged unauthenticated
-     wire frames cannot spam `:env2-downgrade-rejected` against a pinned victim (`Lumen L4`)."
+   - Pre-decoded map callers enforce iterative structural & payload-size bounds
+     (`check-predecoded-map-bounds`) before schema validation.
+   - Rejects polyglot frames (`:v 2` + v1 wrapper keys) fail-closed with `:env2-polyglot-rejected`.
+   - Unconditionally rejects all non-v2 frames fail-closed with `:env2-v1-wire-retired` and a
+     counted `:fx/diagnose` effect (zero silent drops).
+   - Enforces mandatory `:net-uri` binding (defaulting to `default-net-uri`) and
+     `validate-rpc-call-channel` when `:channel` is supplied."
   ([raw-or-map] (decode-inbound-wire-v1-or-v2 raw-or-map {}))
   ([raw-or-map {:keys [envelope-v2-read? net-uri allow-v0? dsa-provider
                        pin-state pin-enforce? alias-registry alias-fn epoch
                        generation dtls-attestation enforce-dtls-attestation?
-                       allow-record-put? channel agent-only?
-                       v1-authenticated-sender v1-sender-authenticated?]
+                       allow-record-put? channel]
                 :or {envelope-v2-read? true
                      allow-v0? false}}]
    (let [eff-net (or net-uri default-net-uri)
+         v1-retired {:ok? false
+                     :error :env2-v1-wire-retired
+                     :effects [(diag-fx :env2-v1-wire-retired {:wire-version :v1})]}
          decoded-res
          (if (fressian/bytes? raw-or-map)
-           (let [v1-opts (assoc fressian/default-v1-compat-decode-opts
-                                :max-raw-bytes fressian/max-wire-decompressed-bytes
-                                :max-decompressed-bytes fressian/max-wire-decompressed-bytes)
-                 base-res (fressian/decode-wire-bounded raw-or-map v1-opts)]
-             (if-not (:ok? base-res)
-               base-res
-               (let [val (:value base-res)]
+           (let [raw-len (fressian/count-bytes raw-or-map)
+                 std-max (:standard fressian/wire-class-max-bytes)
+                 dec-res (fressian/decode-wire-bounded raw-or-map {:class :cas-chunk :allow-backrefs? false})]
+             (if-not (:ok? dec-res)
+               dec-res
+               (let [val (:value dec-res)
+                     stats (:stats dec-res)]
                  (cond
                    (not (map? val))
                    {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
@@ -1134,15 +1070,22 @@
                    (polyglot-map? val)
                    {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
 
-                   (= 2 (get val :v))
-                   (let [v2-cls (if (cas-chunk-wire-budget-envelope? val) :cas-chunk :standard)
-                         strict-res (decode-envelope-v2-wire raw-or-map {:class v2-cls})]
-                     (if (:ok? strict-res)
-                       {:ok? true :wire-version :v2 :envelope (:envelope strict-res) :stats (:stats strict-res)}
-                       strict-res))
+                   (not= 2 (get val :v))
+                   v1-retired
+
+                   (and (not (cas-chunk-wire-budget-envelope? val))
+                        (or (> raw-len std-max)
+                            (> (long (or (:decompressed-bytes stats) 0)) std-max)))
+                   {:ok? false
+                    :error :wire-size-exceeded
+                    :effects [(diag-fx :wire-size-exceeded {:size (max raw-len (long (or (:decompressed-bytes stats) 0)))
+                                                            :max std-max})]}
 
                    :else
-                   {:ok? true :wire-version :v1 :envelope val :stats (:stats base-res)}))))
+                   (let [v-res (validate-envelope-v2 val {:from-wire? true})]
+                     (if (:ok? v-res)
+                       {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats stats}
+                       v-res))))))
            (cond
              (not (map? raw-or-map))
              {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
@@ -1150,7 +1093,10 @@
              (polyglot-map? raw-or-map)
              {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
 
-             (= 2 (get raw-or-map :v))
+             (not= 2 (get raw-or-map :v))
+             v1-retired
+
+             :else
              (let [v2-budget (if (cas-chunk-wire-budget-envelope? raw-or-map)
                                (:cas-chunk fressian/wire-class-max-bytes)
                                (:standard fressian/wire-class-max-bytes))
@@ -1165,132 +1111,80 @@
                  (let [v-res (validate-envelope-v2 raw-or-map {:from-wire? true})]
                    (if (:ok? v-res)
                      {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats (:stats b-res)}
-                     v-res))))
-
-             :else
-             (let [b-res (check-predecoded-map-bounds
-                          raw-or-map
-                          {:max-depth (:max-depth fressian/default-v1-compat-decode-opts)
-                           :max-nodes (:max-nodes fressian/default-v1-compat-decode-opts)
-                           :max-collection-len (:max-collection-len fressian/default-v1-compat-decode-opts)
-                           :max-payload-bytes fressian/max-wire-decompressed-bytes})]
-               (if-not (:ok? b-res)
-                 b-res
-                 {:ok? true :wire-version :v1 :envelope raw-or-map :stats (:stats b-res)}))))]
+                     v-res))))))]
      (if-not (:ok? decoded-res)
        decoded-res
-       (if (= :v2 (:wire-version decoded-res))
-         (if-not (true? envelope-v2-read?)
-           {:ok? false
-            :error :env2-read-disabled
-            :effects [(diag-fx :env2-read-disabled {:type (get-in decoded-res [:envelope :t])})]}
-           (let [env (:envelope decoded-res)
-                 consensus? (= :chain/consensus (:t env))
-                 record-put? (= :record/put (:t env))
-                 enforced-att? (and consensus?
-                                    (true? enforce-dtls-attestation?)
-                                    (dtls-attestation? dtls-attestation)
-                                    (integer? (:term dtls-attestation)))
-                 chan-res (cond
-                            (and record-put? (not (true? allow-record-put?)))
-                            {:ok? false
-                             :error :env2-record-put-unsupported
-                             :effects [(diag-fx :env2-record-put-unsupported {:id (:id env) :from (:from env)})]}
+       (if-not (true? envelope-v2-read?)
+         {:ok? false
+          :error :env2-read-disabled
+          :effects [(diag-fx :env2-read-disabled {:type (get-in decoded-res [:envelope :t])})]}
+         (let [env (:envelope decoded-res)
+               consensus? (= :chain/consensus (:t env))
+               record-put? (= :record/put (:t env))
+               enforced-att? (and consensus?
+                                  (true? enforce-dtls-attestation?)
+                                  (dtls-attestation? dtls-attestation)
+                                  (integer? (:term dtls-attestation)))
+               chan-res (cond
+                          (and record-put? (not (true? allow-record-put?)))
+                          {:ok? false
+                           :error :env2-record-put-unsupported
+                           :effects [(diag-fx :env2-record-put-unsupported {:id (:id env) :from (:from env)})]}
 
-                            (and (= :rpc/call (:t env)) (some? channel))
-                            (validate-rpc-call-channel (get-in env [:body :op]) channel)
+                          (and (= :rpc/call (:t env)) (some? channel))
+                          (validate-rpc-call-channel (get-in env [:body :op]) channel)
 
-                            :else {:ok? true})]
-             (if-not (:ok? chan-res)
-               chan-res
-               (let [ver-res (cond
-                               enforced-att?
-                               (validate-envelope-v2 (attach-dtls-attestation env dtls-attestation)
-                                                     {:from-wire? false
-                                                      :require-dtls-attestation? true})
+                          :else {:ok? true})]
+           (if-not (:ok? chan-res)
+             chan-res
+             (let [ver-res (cond
+                             enforced-att?
+                             (validate-envelope-v2 (attach-dtls-attestation env dtls-attestation)
+                                                   {:from-wire? false
+                                                    :require-dtls-attestation? true})
 
-                               (and consensus? (not (map? (:proof env))))
-                               {:ok? false
-                                :error :env2-consensus-unverified
-                                :effects [(diag-fx :env2-consensus-unverified {:id (:id env) :from (:from env)})]}
+                             (and consensus? (not (map? (:proof env))))
+                             {:ok? false
+                              :error :env2-consensus-unverified
+                              :effects [(diag-fx :env2-consensus-unverified {:id (:id env) :from (:from env)})]}
 
-                               :else
-                               (verify-envelope-v2 env {:expected-net eff-net
-                                                        :allow-v0? allow-v0?
-                                                        :dsa-provider dsa-provider}))]
-                 (if-not (:ok? ver-res)
-                   ver-res
-                   (if (and (not enforced-att?)
-                            (not (true? allow-v0?))
-                            (not (principal/pqc-signer-alg? (:signer-alg ver-res))))
-                     {:ok? false
-                      :error :env2-pqc-signer-required
-                      :effects [(diag-fx :env2-pqc-signer-required
-                                         {:from (:from (:envelope ver-res))
-                                          :signer-alg (:signer-alg ver-res)})]}
-                     (let [verified-env (:envelope ver-res)
-                           verified-sender (or (:principal-id ver-res) (:from verified-env))
-                           eff-reg (build-effective-alias-registry verified-sender alias-registry alias-fn)
-                           [next-pin pin-fx]
-                           (if (map? pin-state)
-                             (let [st0 (cond-> pin-state
-                                         (some? pin-enforce?) (assoc :pin-enforce? (boolean pin-enforce?)))]
-                               (transition-peer-wire-cap st0 {:type :inbound-frame
-                                                              :peer-id verified-sender
-                                                              :wire-version :v2
-                                                              :authenticated? true
-                                                              :generation generation
-                                                              :epoch (or epoch (:epoch verified-env))
-                                                              :cap (:cap verified-env)
-                                                              :alias-registry eff-reg}))
-                             [nil []])]
-                       (cond-> {:ok? true
-                                :wire-version 2
-                                :type (:t verified-env)
-                                :envelope verified-env
-                                :verified-sender verified-sender
-                                :effects (vec pin-fx)}
-                         (map? next-pin) (assoc :pin-state next-pin)))))))))
-         ;; Non-v2 wire path: unconditionally reject retired :v 1 agent wire frames;
-         ;; preserve non-agent protocol payloads (validator snapshots, chunked blobs, BFT consensus, relay control).
-         (let [clean-v1 (strip-forged-dtls-attestation (:envelope decoded-res))
-               auth-v1-sender (or v1-authenticated-sender
-                                  (when (true? v1-sender-authenticated?)
-                                    (or (:agent-pubkey clean-v1) (:sender clean-v1) (:from clean-v1))))]
-           (cond
-             (or (true? agent-only?) (v1-agent-wire-frame? clean-v1))
-             {:ok? false
-              :error :env2-v1-wire-retired
-              :effects [(diag-fx :env2-v1-wire-retired {:wire-version :v1})]}
-
-             (and (map? pin-state) (string? auth-v1-sender) (not (str/blank? auth-v1-sender)))
-             (let [eff-reg (build-effective-alias-registry auth-v1-sender alias-registry alias-fn)
-                   eff-enf? (if (some? pin-enforce?) (boolean pin-enforce?) true)
-                   st0 (assoc pin-state :pin-enforce? eff-enf?)
-                   [next-pin pin-fx] (transition-peer-wire-cap st0 {:type :inbound-frame
-                                                                    :peer-id auth-v1-sender
-                                                                    :wire-version :v1
-                                                                    :authenticated? true
-                                                                    :generation generation
-                                                                    :epoch epoch
-                                                                    :alias-registry eff-reg})
-                   rej-fx (some #(when (contains? #{:env2-downgrade-rejected :env2-v1-wire-retired} (:code %)) %) pin-fx)]
-               (if rej-fx
-                 {:ok? false
-                  :error (:code rej-fx)
-                  :pin-state next-pin
-                  :effects (vec pin-fx)}
-                 {:ok? true
-                  :wire-version 1
-                  :v1-message clean-v1
-                  :pin-state next-pin
-                  :effects (vec pin-fx)}))
-
-             :else
-             {:ok? true
-              :wire-version 1
-              :v1-message clean-v1
-              :effects []})))))))
+                             :else
+                             (verify-envelope-v2 env {:expected-net eff-net
+                                                      :allow-v0? allow-v0?
+                                                      :dsa-provider dsa-provider}))]
+               (if-not (:ok? ver-res)
+                 ver-res
+                 (if (and (not enforced-att?)
+                          (not (true? allow-v0?))
+                          (not (principal/pqc-signer-alg? (:signer-alg ver-res))))
+                   {:ok? false
+                    :error :env2-pqc-signer-required
+                    :effects [(diag-fx :env2-pqc-signer-required
+                                       {:from (:from (:envelope ver-res))
+                                        :signer-alg (:signer-alg ver-res)})]}
+                   (let [verified-env (:envelope ver-res)
+                         verified-sender (or (:principal-id ver-res) (:from verified-env))
+                         eff-reg (build-effective-alias-registry verified-sender alias-registry alias-fn)
+                         [next-pin pin-fx]
+                         (if (map? pin-state)
+                           (let [st0 (cond-> pin-state
+                                       (some? pin-enforce?) (assoc :pin-enforce? (boolean pin-enforce?)))]
+                             (transition-peer-wire-cap st0 {:type :inbound-frame
+                                                            :peer-id verified-sender
+                                                            :wire-version :v2
+                                                            :authenticated? true
+                                                            :generation generation
+                                                            :epoch (or epoch (:epoch verified-env))
+                                                            :cap (:cap verified-env)
+                                                            :alias-registry eff-reg}))
+                           [nil []])]
+                     (cond-> {:ok? true
+                              :wire-version 2
+                              :type (:t verified-env)
+                              :envelope verified-env
+                              :verified-sender verified-sender
+                              :effects (vec pin-fx)}
+                       (map? next-pin) (assoc :pin-state next-pin)))))))))))))
 
 (defn envelope-v2-status-summary
   "Pure additive `/statusz` observability block for BIP-059-S5 (`env2_read`, `env2_emit`,

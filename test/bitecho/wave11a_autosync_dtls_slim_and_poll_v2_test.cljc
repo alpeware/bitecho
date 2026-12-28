@@ -228,18 +228,10 @@
 ;; 4. Client poll-v2 Field Builder & Narrow Fail-Closed N-1 Fallback
 ;; ---------------------------------------------------------------------------
 
-(defspec ^{:doc "Wave 11A: build-poll-auth-fields emits v2 poll-epoch ONLY for positive bounded synced epochs unless force-v1?; never emits 0 or nil poll-epoch."}
+(defspec ^{:doc "BIP-060 Wave 3A: build-poll-auth-fields emits v2 poll-epoch ONLY for positive bounded synced epochs; fails closed otherwise."}
   prop-poll-auth-v2-fields-and-narrow-n1-fallback 100
   (prop/for-all [epoch-input (gen/one-of [(gen/choose 1 1000000)
-                                          (gen/elements [nil 0 -1 -100 "bad" 9007199254740992])])
-                 force-v1? gen/boolean
-                 status (gen/elements [200 400 403 429 500 503])
-                 err-str (gen/elements ["poll-auth-failed"
-                                        "poll-skew-exceeded"
-                                        "poll-epoch-unsynced"
-                                        "poll-replay-rejected"
-                                        "poll-rate-limited"
-                                        "invalid-poll-epoch"])]
+                                          (gen/elements [nil 0 -1 -100 "bad" 9007199254740992])])]
                 (let [kp (make-validator-kp "w11a-poll-signer")
                       f (relay/build-poll-auth-fields
                          (:private kp)
@@ -247,30 +239,17 @@
                           :since-seq 7
                           :timestamp-ms 1797952000000
                           :poll-epoch epoch-input
-                          :nonce "n-11a"
-                          :force-v1? force-v1?})
-                      valid-ep? (and (not force-v1?)
-                                     (integer? epoch-input)
+                          :nonce "n-11a"})
+                      valid-ep? (and (integer? epoch-input)
                                      (pos? (long epoch-input))
-                                     (<= (long epoch-input) 9007199254740991))
-                      ;; Wave 11+ server tags error responses with auth_v2: true -> NEVER fallback!
-                      fb-w11 (relay/should-fallback-poll-auth-v1?
-                              {:status status :error err-str :auth-v2? true})
-                      fb-reason (relay/should-fallback-poll-auth-v1?
-                                 {:status status :error err-str :reason "invalid-poll-epoch"})
-                      fb-bare (relay/should-fallback-poll-auth-v1?
-                               {:status status :error err-str})
-                      expect-bare? (and (= 403 status)
-                                        (contains? #{"poll-auth-failed" "poll-skew-exceeded"} err-str))]
-                  (and (string? (:sig f))
-                       (if valid-ep?
-                         (and (= :v2 (:auth-version f))
-                              (= (long epoch-input) (:poll-epoch f)))
-                         (and (= :v1 (:auth-version f))
-                              (not (contains? f :poll-epoch))))
-                       (false? fb-w11)
-                       (false? fb-reason)
-                       (= expect-bare? fb-bare)))))
+                                     (<= (long epoch-input) 9007199254740991))]
+                  (if valid-ep?
+                    (and (string? (:sig f))
+                         (= :v2 (:auth-version f))
+                         (= (long epoch-input) (:poll-epoch f)))
+                    (and (false? (:ok? f))
+                         (= :poll-epoch-unsynced (:error f))
+                         (= :fx/diagnose (get-in f [:diagnose :fx/type])))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Server-Side :relay-ack v2 Epoch-Bound Dual-Accept + Anti-Downgrade Tag
@@ -313,15 +292,14 @@
                                           :nonce "ack-v2-cold"
                                           :signature (:sig f-cold)
                                           :now-ms now-ms})
-          ;; Legacy N-1 v1 ack (no poll-epoch) -> MUST dual-accept and increment :legacy-wallclock-poll-auth
-          f-v1 (relay/build-poll-auth-fields sk {:pubkey pk :since-seq 2 :timestamp-ms now-ms :nonce "ack-v1-1" :force-v1? true})
+          ;; Retired legacy v1 ack (no poll-epoch) -> MUST fail closed with :legacy-wallclock-auth-retired
           r-v1 (relay/reduce-relay (:state r-v2) {:type :relay-ack
                                                   :pubkey pk
                                                   :ack-seq 2
                                                   :timestamp-ms now-ms
                                                   :current-epoch srv-ep
                                                   :nonce "ack-v1-1"
-                                                  :signature (:sig f-v1)
+                                                  :signature "00"
                                                   :now-ms now-ms})]
       (is (true? (:ok? r-v2)) (pr-str r-v2))
       (is (= 1 (get-in r-v2 [:response "pruned"])))
@@ -333,5 +311,6 @@
       (is (= :poll-epoch-unsynced (:error r-cold)))
       (is (true? (get-in r-cold [:response "auth_v2"])))
       (is (= 1 (get-in r-cold [:state :diagnostics :epoch-unsynced])))
-      (is (true? (:ok? r-v1)) (pr-str r-v1))
-      (is (= 1 (get-in r-v1 [:state :diagnostics :legacy-wallclock-poll-auth]))))))
+      (is (false? (:ok? r-v1)) (pr-str r-v1))
+      (is (= :legacy-wallclock-auth-retired (:error r-v1)))
+      (is (= 1 (get-in r-v1 [:state :diagnostics :legacy-wallclock-auth-retired]))))))

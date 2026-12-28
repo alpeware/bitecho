@@ -174,10 +174,6 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest should-fallback-and-retry-after-invariants-test
-  (testing "should-fallback-poll-auth-v1? never falls back on 429 or 503"
-    (doseq [st [429 503]
-            err ["rate-limited" "poll-epoch-unsynced" "poll-auth-failed" "poll-skew-exceeded"]]
-      (is (false? (relay/should-fallback-poll-auth-v1? {:status st :error err})))))
   (testing "compute-defense-retry-after returns bounded positive retry-after-ms and retry-after-sec"
     (let [now 1798251000000
           ban-r (relay/compute-defense-retry-after {:action :ban :ban-until-ms (+ now 45000)} now)

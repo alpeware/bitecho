@@ -428,16 +428,38 @@
       (when (and (integer? ep) (pos? ep))
         (long ep)))))
 
+(defn- fetch-cold-jvm-epoch!
+  "Cold-boot safety: fetches synced consensus epoch from `<base>/statusz?format=json`
+   when local state has `synced-epoch == 0`."
+  [^HttpClient client state-atom url-or-base]
+  (when-let [base (try
+                    (let [u (URI/create (str url-or-base))
+                          port (.getPort u)]
+                      (when (and (.getScheme u) (.getHost u))
+                        (str (.getScheme u) "://" (.getHost u) (when (pos? port) (str ":" port)))))
+                    (catch Exception _ nil))]
+    (try
+      (let [req (-> (HttpRequest/newBuilder (URI/create (str base "/statusz?format=json")))
+                    (.timeout (Duration/ofMillis 4000))
+                    (.header "Accept" "application/json")
+                    (.GET)
+                    (.build))
+            resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+        (when (<= 200 (.statusCode resp) 299)
+          (let [m (json/read-str (.body resp))
+                ep (long (or (get m "finalized_epoch") (get m "finalized-epoch") (get m "epoch") 0))]
+            (when (pos? ep)
+              (when state-atom (swap! state-atom assoc :epoch ep))
+              ep))))
+      (catch Exception _ nil))))
+
 (defn- apply-jvm-read-auth-headers
-  "Signs BIP A Wave 2 (U5) / Wave 10B `X-Bitecho-Read-Sig` headers onto a `HttpRequest$Builder`
-   when `rpc-pk` and `rpc-sk` are available. Emits v2 `X-Bitecho-Read-Epoch` when synced
-   `epoch > 0` (unless `force-v1?`), falling back to legacy v1 `X-Bitecho-Read-Ts` on cold boot."
+  "Signs strict v2 `X-Bitecho-Read-Epoch` + `X-Bitecho-Read-Sig` headers onto a
+   `HttpRequest$Builder` when `rpc-pk`, `rpc-sk`, and positive `epoch` are available."
   ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet]
-   (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk method path subnet nil false))
+   (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk method path subnet nil))
   ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet epoch]
-   (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk method path subnet epoch false))
-  ([^java.net.http.HttpRequest$Builder bldr rpc-pk rpc-sk method path subnet epoch force-v1?]
-   (when (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
+   (when (and epoch (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
      (let [ts (System/currentTimeMillis)
            nonce (str ts "-" (java.util.UUID/randomUUID))
            hdrs (core-infra/sign-http-read-auth
@@ -445,51 +467,24 @@
                  {:method method
                   :path path
                   :subnet subnet
-                  :timestamp-ms ts
                   :epoch epoch
-                  :nonce nonce
-                  :force-v1? (boolean force-v1?)})]
+                  :nonce nonce})]
        (doseq [[k v] hdrs]
          (.header bldr (str k) (str v)))))
    bldr))
 
-(defn- jvm-resp-error-body-str
-  [resp]
-  (try
-    (let [b (.body resp)]
-      (cond
-        (string? b) b
-        (bytes? b) (String. ^bytes b StandardCharsets/UTF_8)
-        (instance? java.io.InputStream b)
-        (with-open [^java.io.InputStream is b]
-          (String. (.readAllBytes is) StandardCharsets/UTF_8))
-        :else nil))
-    (catch Exception _ nil)))
-
 (defn- send-jvm-signed-get!
-  "Wave 10B-r2: Sends a signed HTTP GET with v2 `X-Bitecho-Read-Epoch` when synced; if an N-1
-   Wave 9 relay returns an exact legacy 403 rejection (`should-fallback-http-auth-v1?`), records
-   counted Rule 5 `:http-auth-v1-n1-fallback` and retries ONCE with legacy v1."
+  "Sends a signed HTTP GET with strict v2 `X-Bitecho-Read-Epoch` auth (cold-boot fetches
+   epoch from `/statusz?format=json` when unsynced)."
   [^HttpClient client state-atom url rpc-pk rpc-sk path subnet timeout-ms body-handler]
-  (let [ep (synced-epoch-from-state state-atom)
-        has-creds? (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
-        send-once (fn [force-v1?]
-                    (let [bldr (-> (HttpRequest/newBuilder (URI/create url))
-                                   (.timeout (Duration/ofMillis (long timeout-ms)))
-                                   (.GET))]
-                      (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" path subnet ep force-v1?)
-                      (.send client (.build bldr) body-handler)))
-        resp (send-once false)]
-    (if (and has-creds? ep (= 403 (.statusCode resp)))
-      (let [err-body (jvm-resp-error-body-str resp)]
-        (if (core-infra/should-fallback-http-auth-v1?
-             {:kind :read :status 403 :body-str err-body})
-          (do
-            (when state-atom
-              (swap! state-atom core-infra/bump-diagnostic-counter :http-auth-v1-n1-fallback))
-            (send-once true))
-          resp))
-      resp)))
+  (let [has-creds? (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
+        ep (or (synced-epoch-from-state state-atom)
+               (when has-creds? (fetch-cold-jvm-epoch! client state-atom url)))
+        bldr (-> (HttpRequest/newBuilder (URI/create url))
+                 (.timeout (Duration/ofMillis (long timeout-ms)))
+                 (.GET))]
+    (apply-jvm-read-auth-headers bldr rpc-pk rpc-sk "GET" path subnet ep)
+    (.send client (.build bldr) body-handler)))
 
 (defn fetch-and-hydrate-artifact-blob!
   "BIP-026 S3.1 + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Delegates to `ln-shared/fetch-and-hydrate-artifact-blob!`."
@@ -887,7 +882,6 @@
      {:bytes-pred bytes?
       :send-http-rpc! jvm-http-rpc-sender!
       :synced-epoch-fn synced-epoch-from-state
-      :on-v1-fallback! #(when state-atom (swap! state-atom core-infra/bump-diagnostic-counter :http-auth-v1-n1-fallback))
       :post-legacy-blob!
       (fn [url ^bytes bs hdrs on-b]
         (on-b (try
@@ -1084,27 +1078,22 @@
    (try
      (let [client (default-http-client)
            url (str (jvm-artifact-base-url relay-base-url) "/artifact/v1/blob")
-           send-once (fn [eff-opts]
-                       (let [auth-hdrs (when (and signer pubkey (:blob/cid blob))
-                                         (core-infra/sign-http-blob-auth signer pubkey (:blob/cid blob) (System/currentTimeMillis) eff-opts))
-                             bldr (-> (HttpRequest/newBuilder (URI/create url))
-                                      (.timeout (Duration/ofSeconds 10))
-                                      (.header "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian"))
-                                      (.header "X-Bitecho-Blob-Cid" (:blob/cid blob))
-                                      (.header "X-Bitecho-Pubkey" (str (or (get auth-hdrs "X-Bitecho-Pubkey") pubkey))))
-                             _ (doseq [[k v] auth-hdrs
-                                       :when (and (not= k "X-Bitecho-Pubkey") (some? v))]
-                                 (.header bldr (str k) (str v)))
-                             req (-> bldr
-                                     (.POST (HttpRequest$BodyPublishers/ofByteArray ^bytes (:blob/bytes blob)))
-                                     (.build))]
-                         (.send client req (HttpResponse$BodyHandlers/ofString))))
-           resp0 (send-once opts)
-           resp (if (and (:epoch opts) (not (:force-v1? opts)) signer pubkey (:blob/cid blob)
-                         (core-infra/should-fallback-http-auth-v1?
-                          {:kind :blob :status (.statusCode resp0) :body-str (.body resp0)}))
-                  (send-once (assoc (or opts {}) :force-v1? true))
-                  resp0)
+           eff-ep (or (:epoch opts) (fetch-cold-jvm-epoch! client nil url))
+           eff-opts (cond-> (or opts {}) eff-ep (assoc :epoch eff-ep))
+           auth-hdrs (when (and signer pubkey (:blob/cid blob))
+                       (core-infra/sign-http-blob-auth signer pubkey (:blob/cid blob) (System/currentTimeMillis) eff-opts))
+           bldr (-> (HttpRequest/newBuilder (URI/create url))
+                    (.timeout (Duration/ofSeconds 10))
+                    (.header "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian"))
+                    (.header "X-Bitecho-Blob-Cid" (:blob/cid blob))
+                    (.header "X-Bitecho-Pubkey" (str (or (get auth-hdrs "X-Bitecho-Pubkey") pubkey))))
+           _ (doseq [[k v] auth-hdrs
+                     :when (and (not= k "X-Bitecho-Pubkey") (some? v))]
+               (.header bldr (str k) (str v)))
+           req (-> bldr
+                   (.POST (HttpRequest$BodyPublishers/ofByteArray ^bytes (:blob/bytes blob)))
+                   (.build))
+           resp (.send client req (HttpResponse$BodyHandlers/ofString))
            code (.statusCode resp)]
        (if (<= 200 code 299)
          {:ok? true :status code :body (.body resp)}
@@ -1400,22 +1389,6 @@
           (.GET b))
         (.build))))
 
-(defn- run-jvm-relay-with-v1-fallback!
-  [sa send-once!]
-  (let [r0 (send-once! false)]
-    (if (and (:ep-used r0)
-             (false? (get (:res r0) "ok"))
-             (relay/should-fallback-poll-auth-v1?
-              {:status (:status r0)
-               :error (get (:res r0) "error")
-               :reason (get (:res r0) "reason")
-               :auth-v2? (boolean (get (:res r0) "auth_v2"))}))
-      (do
-        (when sa
-          (swap! sa core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
-        (:res (send-once! true)))
-      (:res r0))))
-
 (def submit-relay-envelope!
   "Submits an envelope (hex string, bytes, or map) to the HTTP relay via `ln-shared/submit-relay-envelope!`."
   (fn
@@ -1436,48 +1409,48 @@
         clojure.core/identity)))))
 
 (defn- jvm-relay-opts-and-cbs
-  [opts extra-cbs]
+  [client relay-url opts extra-cbs]
   (let [sa (:state-atom opts)
-        poll-ep (or (:poll-epoch opts) (:poll_epoch opts) (when sa (synced-epoch-from-state sa)))]
+        poll-ep (or (:poll-epoch opts) (:poll_epoch opts)
+                    (when sa (synced-epoch-from-state sa))
+                    (fetch-cold-jvm-epoch! client sa relay-url))]
     [(cond-> (or opts {}) poll-ep (assoc :poll-epoch poll-ep))
      (merge {:bytes-pred bytes?
              :bytes->hex basalt/bytes->hex
              :now-ms #(System/currentTimeMillis)
-             :gen-nonce #(basalt/bytes->hex (crypto/random-bytes 16))
-             :run-with-v1-fallback! (fn [attempt! on-done]
-                                      (on-done (run-jvm-relay-with-v1-fallback! sa #(attempt! % clojure.core/identity))))}
+             :gen-nonce #(basalt/bytes->hex (crypto/random-bytes 16))}
             extra-cbs)]))
 
 (def poll-relay-envelopes!
-  "Polls the HTTP relay via `ln-shared/poll-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
+  "Polls the HTTP relay via `ln-shared/poll-relay-envelopes!` with strict v2 PoP auth."
   (fn
     ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil))
     ([relay-url pubkey privkey opts]
      (let [client (or (:http-client opts) (default-http-client))
            [eff-opts cbs]
            (jvm-relay-opts-and-cbs
-            opts
+            client relay-url opts
             {:send-poll! (fn [spec headers timeout-ms on-res]
                            (let [url (cond-> (:url spec)
                                        (some? (:since-ms opts))
                                        (str "&since_ms=" (java.net.URLEncoder/encode (str (:since-ms opts)) StandardCharsets/UTF_8)))
                                  req (build-jvm-http-request {:method (:method spec) :url url :headers headers :timeout-ms timeout-ms})]
-                             (on-res (assoc (send-relay-http-json! client req) :ep-used (:ep-used spec)))))})]
+                             (on-res (:res (send-relay-http-json! client req)))))})]
        (ln-shared/poll-relay-envelopes! relay-url pubkey privkey eff-opts cbs clojure.core/identity)))))
 
 (def ack-relay-envelopes!
-  "Acknowledges envelopes up to `up-to-seq` via `ln-shared/ack-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
+  "Acknowledges envelopes up to `up-to-seq` via `ln-shared/ack-relay-envelopes!` with strict v2 PoP auth."
   (fn
     ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil))
     ([relay-url pubkey privkey up-to-seq opts]
      (let [client (or (:http-client opts) (default-http-client))
            [eff-opts cbs]
            (jvm-relay-opts-and-cbs
-            opts
+            client relay-url opts
             {:send-ack! (fn [spec timeout-ms on-res]
                           (let [req (build-jvm-http-request {:method (:method spec) :url (:url spec) :headers (:headers spec)
                                                              :body-str (json/write-str (:body-map spec)) :timeout-ms timeout-ms})]
-                            (on-res (assoc (send-relay-http-json! client req) :ep-used (:ep-used spec)))))})]
+                            (on-res (:res (send-relay-http-json! client req)))))})]
        (ln-shared/ack-relay-envelopes! relay-url pubkey privkey up-to-seq eff-opts cbs clojure.core/identity)))))
 
 (def fetch-relay-chain-state!

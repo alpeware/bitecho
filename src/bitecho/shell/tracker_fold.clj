@@ -36,11 +36,9 @@
 (defonce ^:private read-auth-nonce-seq (atom 0))
 
 (defn build-read-auth-headers
-  "Purely builds signed BIP A Wave 2 (`U5`) / Wave 10B `X-Bitecho-Read-Sig` headers for
-   `GET url-str` on `subnet` when `read-auth-identity` (`{:pubkey-hex :signer}` + optional
-   `:epoch`) is provided; returns `nil` when `read-auth-identity` is nil. Emits v2
-   `X-Bitecho-Read-Epoch` when synced `:epoch > 0`, falling back to legacy v1 `X-Bitecho-Read-Ts`
-   on cold boot."
+  "Purely builds signed strict v2 `X-Bitecho-Read-Epoch` + `X-Bitecho-Read-Sig` headers for
+   `GET url-str` on `subnet` when `read-auth-identity` (`{:pubkey-hex :signer}` + `:epoch`)
+   is provided; returns `nil` when `read-auth-identity` is nil."
   ([read-auth-identity subnet url-str]
    (build-read-auth-headers read-auth-identity subnet url-str (System/currentTimeMillis) nil))
   ([read-auth-identity subnet url-str now-ms]
@@ -59,10 +57,8 @@
         {:method "GET"
          :path path
          :subnet (str subnet)
-         :timestamp-ms (long now-ms)
          :epoch ep
-         :nonce nonce
-         :force-v1? (boolean (:force-v1? opts))})))))
+         :nonce nonce})))))
 
 (defn- load-read-auth-identity-readonly!
   "Opens an existing encrypted keystore under `state-dir` read-only (never mutating
@@ -110,24 +106,18 @@
   [subnet read-auth-identity]
   (if read-auth-identity
     (fn [url-str]
-      (let [hdrs (build-read-auth-headers read-auth-identity subnet url-str)]
-        (try
-          (http-get-bytes! url-str hdrs)
-          (catch clojure.lang.ExceptionInfo ex
-            (let [{:keys [status body]} (ex-data ex)]
-              (if (and (contains? hdrs "X-Bitecho-Read-Epoch")
-                       (core-infra/should-fallback-http-auth-v1?
-                        {:kind :read :status status :body-str body}))
-                (do
-                  (binding [*out* *err*]
-                    (println (pr-str {:fx/type :fx/diagnose
-                                      :reason :http-auth-v1-n1-fallback
-                                      :kind :read
-                                      :url url-str})))
-                  (http-get-bytes! url-str (build-read-auth-headers
-                                            read-auth-identity subnet url-str
-                                            (System/currentTimeMillis) {:force-v1? true})))
-                (throw ex)))))))
+      (let [ep (or (:epoch read-auth-identity)
+                   (try
+                     (let [u (URL. (str url-str))
+                           port (.getPort u)
+                           base (str (.getProtocol u) "://" (.getHost u) (when (pos? port) (str ":" port)))
+                           bs (http-get-bytes! (str base "/statusz?format=json") {"Accept" "application/json"})
+                           m (json/read-str (String. ^bytes bs StandardCharsets/UTF_8))
+                           e (long (or (get m "finalized_epoch") (get m "finalized-epoch") (get m "epoch") 0))]
+                       (when (pos? e) e))
+                     (catch Exception _ nil)))
+            hdrs (build-read-auth-headers (cond-> read-auth-identity ep (assoc :epoch ep)) subnet url-str)]
+        (http-get-bytes! url-str hdrs)))
     http-get-bytes!))
 
 (defn fetch-blob-bytes-verified!

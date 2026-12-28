@@ -194,34 +194,13 @@
                 (= 2 (:v m))
                 (or (contains? m :proof) (contains? m :sig) (contains? m :body)))))
 
-(defn- safe-map-has?
-  [m k]
-  (when (map? m)
-    (try (contains? m k) (catch #?(:clj Throwable :cljs :default) _ false))))
-
-(defn- v1-agent-wire-frame?
-  [m]
-  (boolean
-   (and (map? m)
-        (not= 2 (when (safe-map-has? m :v) (get m :v)))
-        (or (and (safe-map-has? m :agent-pubkey)
-                 (safe-map-has? m :event)
-                 (map? (get m :event)))
-            (and (safe-map-has? m :event)
-                 (map? (get m :event))
-                 (keyword? (get-in m [:event :type]))
-                 (not= :tick (get-in m [:event :type])))
-            (contains? #{:p2p-link-bind :rpc-req :peer-rpc-req}
-                       (or (when (safe-map-has? m :type) (get m :type))
-                           (when (safe-map-has? m :bitecho/type) (get m :bitecho/type))))))))
-
 (defn unwrap-wire-message-detailed
-  "Gate G-A (Wave 49b) bounded wire unwrapper returning
-   `{:ok? true :msg m :wire-version (:v1|:v2) :peer-id <str-or-nil>}` or
+  "BIP-060 Wave 3A strict v2 bounded wire unwrapper returning
+   `{:ok? true :msg m :wire-version (:v2|:internal) :peer-id <str-or-nil>}` or
    `{:ok? false :error err-kw :wire-version (:v1|:v2) :diagnose {...}}`.
-   Unconditionally rejects retired `:v 1` agent wire frames with `:env2-v1-wire-retired`
-   while preserving non-agent protocol payloads (validator snapshots, chunked blobs,
-   BFT consensus, relay control frames)."
+   All raw wire bytes (`bytes?`) and `:v 2` envelopes MUST pass strict authenticated Envelope v2
+   verification; retired `:v 1` wire frames fail closed with `:env2-v1-wire-retired` and a
+   counted `:fx/diagnose` effect (zero silent drops)."
   ([raw-payload-or-event] (unwrap-wire-message-detailed raw-payload-or-event nil))
   ([raw-payload-or-event unwrap-opts]
    (let [eff-opts (merge {:envelope-v2-read? true} (when (map? unwrap-opts) unwrap-opts))
@@ -232,8 +211,8 @@
                                 :type :diagnose
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
-         verify-v2 (fn [candidate raw-orig]
-                     (let [u-res (env2/unwrap-authenticated-agent-event-detailed (or raw-orig candidate) eff-opts)
+         verify-v2 (fn [raw-or-map]
+                     (let [u-res (env2/unwrap-authenticated-agent-event-detailed raw-or-map eff-opts)
                            u (:event u-res)]
                        (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
                          (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
@@ -242,43 +221,29 @@
                              {:ok? false :error :wire-ingress-decode-dropped :wire-version :v2
                               :diagnose d :effects (conj (vec (:effects u-res)) d)}))
                          (let [err (or (:error u-res) :env2-invalid-signed-envelope)
+                               wv (if (= err :env2-v1-wire-retired) :v1 :v2)
                                d (or (:diagnose u-res) {:fx/type :fx/diagnose :type :diagnose :reason err})]
-                           {:ok? false :error err :wire-version :v2
+                           {:ok? false :error err :wire-version wv
                             :diagnose d :effects (vec (or (seq (:effects u-res)) [d]))}))))]
      (cond
-       (bytes? raw-payload-or-event)
-       (let [thawed (hub-common/thaw-payload-detailed raw-payload-or-event)]
-         (if-not (:ok? thawed)
-           {:ok? false
-            :error (:error thawed)
-            :wire-version :v1
-            :diagnose (:diagnose thawed)}
-           (let [v (:value thawed)]
-             (cond
-               (env2-candidate-map? v) (verify-v2 v raw-payload-or-event)
-               (v1-agent-wire-frame? v) v1-retired
-               :else
-               (let [m (unwrap-wire-message v)]
-                 (if (map? m)
-                   {:ok? true :msg m :wire-version :v1}
-                   {:ok? false
-                    :error :wire-ingress-decode-dropped
-                    :wire-version :v1
-                    :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
+       (or (bytes? raw-payload-or-event)
+           (env2-candidate-map? raw-payload-or-event))
+       (verify-v2 raw-payload-or-event)
 
-       (env2-candidate-map? raw-payload-or-event)
-       (verify-v2 raw-payload-or-event nil)
-
-       (v1-agent-wire-frame? raw-payload-or-event)
+       (and (map? raw-payload-or-event)
+            (or (contains? raw-payload-or-event :agent-pubkey)
+                (and (map? (:event raw-payload-or-event))
+                     (keyword? (get-in raw-payload-or-event [:event :type]))
+                     (not= :tick (get-in raw-payload-or-event [:event :type])))))
        v1-retired
 
        :else
        (let [m (unwrap-wire-message raw-payload-or-event)]
          (if (map? m)
-           {:ok? true :msg m :wire-version :v1}
+           {:ok? true :msg m :wire-version :internal}
            {:ok? false
             :error :wire-ingress-decode-dropped
-            :wire-version :v1
+            :wire-version :v2
             :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))))))
 
 ;; -----------------------------------------------------------------------------

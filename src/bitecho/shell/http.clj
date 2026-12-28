@@ -821,7 +821,7 @@
       {:response/status 204
        :response/headers {"Access-Control-Allow-Origin" "*"
                           "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
-                          "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Epoch, X-Bitecho-Poll-Epoch, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Ts, X-Bitecho-Blob-Epoch, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Ts, X-Bitecho-Read-Epoch, X-Bitecho-Read-Nonce"}
+                          "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Epoch, X-Bitecho-Poll-Epoch, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Epoch, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Epoch, X-Bitecho-Read-Nonce"}
        :response/body nil}
 
       (not (or (= method :GET) (= method :HEAD)))
@@ -1781,9 +1781,6 @@
                 :on-gate-fail-extra! (fn [gate-res]
                                        (when (and (= :auth (:kind gate-res)) (:diagnostics-atom target-rt))
                                          (swap! (:diagnostics-atom target-rt) update :http-blob-auth-failed inc0)))
-                :on-legacy-wallclock! (fn [_]
-                                        (when-let [da (:diagnostics-atom target-rt)]
-                                          (swap! da update :legacy-wallclock-blob-auth inc0)))
                 :send-json! #(send-http-json! exchange %1 %2 %3)
                 :send-err! #(send-http-json! exchange %1 {"ok" false "error" %2})
                 :persist-and-submit!
@@ -1813,9 +1810,6 @@
                               :method (name method) :clean-path clean-path :subnet-id (or q-subnet "")
                               :now-ms (System/currentTimeMillis) :server-epoch srv-ep
                               :nonce-atom (:diagnostics-atom target-rt)
-                              :on-diagnose-fn (when-let [da (:diagnostics-atom target-rt)]
-                                                #(when (= :legacy-wallclock-read-auth (:reason %))
-                                                   (swap! da update :legacy-wallclock-read-auth inc0)))
                               :record-nonce-diag-fn #(update %1 (get-in %2 [:diagnose :reason] :http-read-nonce-replayed) inc0)})
                   rot-reg (resolve-http-rot-reg target-rt nil inst config)
                   kb-read-acl (when (:ok? read-auth)

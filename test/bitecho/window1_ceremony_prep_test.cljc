@@ -330,10 +330,10 @@
           offer-res (hub-dispatch/handle-command st-a {"cmd" "offer" "to" pub-b} (:private kp-a))
           gossip-env (second (:net-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
-          wire-bytes (fressian/encode-wire {:type :receive-gossip
-                                            :subnet-id (get-in gossip-env [:event :subnet-id])
-                                            :message (get-in gossip-env [:event :message])})
-          recv-res (hub-dispatch/handle-wire-payload st-b wire-bytes (:private kp-b))
+          wire-msg {:type :receive-gossip
+                    :subnet-id (get-in gossip-env [:event :subnet-id])
+                    :message (get-in gossip-env [:event :message])}
+          recv-res (hub-dispatch/handle-wire-payload st-b wire-msg (:private kp-b))
           sid (get-in offer-res [:response "session_id"])]
       (is (true? (get-in offer-res [:response "ok"])))
       (is (every? sealed/hybrid-suite? (:crypto-suites inner-msg)))

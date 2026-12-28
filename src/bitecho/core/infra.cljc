@@ -2135,19 +2135,9 @@
           (zero? diff))))
     false))
 
-(defn http-blob-auth-signing-payload
-  "Canonical Fressian signing payload for legacy v1 `POST /artifact/v1/blob` authentication."
-  [cid ts-ms]
-  ["bitecho-http-blob-v1" (normalize-cid cid) (long ts-ms)])
-
-(defn http-blob-auth-signing-bytes
-  "Canonical signing bytes for legacy v1 HTTP `POST /artifact/v1/blob` authentication."
-  [cid ts-ms]
-  (crypto/canonical-signing-bytes (http-blob-auth-signing-payload (normalize-cid cid) (long ts-ms))))
-
 (defn http-blob-auth-v2-signing-payload
   "Canonical Fressian signing payload for Wave 10B v2 epoch-bound `POST /artifact/v1/blob`
-   authentication (explicit domain separation from v1 wall-clock auth)."
+   authentication."
   [cid epoch]
   ["bitecho-http-blob-auth-v2" (normalize-cid cid) (long epoch)])
 
@@ -2155,14 +2145,6 @@
   "Canonical signing bytes for Wave 10B v2 epoch-bound HTTP `POST /artifact/v1/blob` auth."
   [cid epoch]
   (crypto/canonical-signing-bytes (http-blob-auth-v2-signing-payload (normalize-cid cid) (long epoch))))
-
-(defn format-http-blob-auth-headers
-  "Formats signed legacy v1 HTTP `POST /artifact/v1/blob` headers from raw signature bytes or hex."
-  [pubkey-hex ts-ms sig-bytes]
-  (let [sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
-    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
-     "X-Bitecho-Blob-Ts" (str (long ts-ms))
-     "X-Bitecho-Blob-Sig" sig-hex}))
 
 (defn format-http-blob-auth-v2-headers
   "Formats signed Wave 10B v2 epoch-bound HTTP `POST /artifact/v1/blob` headers
@@ -2176,37 +2158,28 @@
 (defn sign-http-blob-auth
   "Signs HTTP `POST /artifact/v1/blob` auth headers using raw private key bytes or a 1-arg
    signing function `(fn [payload-bytes] sig-bytes)`.
-   When 5-arity `opts` supplies a positive bounded `:epoch` (and `:force-v1?` is not true),
-   emits Wave 10B v2 epoch-bound headers (`X-Bitecho-Blob-Epoch`, domain `bitecho-http-blob-auth-v2`);
-   otherwise emits legacy v1 wall-clock headers (`X-Bitecho-Blob-Ts`) for cold-boot / N-1 compatibility."
+   Strictly v2 epoch-bound (`X-Bitecho-Blob-Epoch`, domain `bitecho-http-blob-auth-v2`).
+   Returns `{}` when `:epoch` is absent or non-positive (v1 wall-clock auth is retired)."
   ([signer pubkey-hex cid ts-ms]
    (sign-http-blob-auth signer pubkey-hex cid ts-ms nil))
-  ([signer pubkey-hex cid ts-ms opts]
+  ([signer pubkey-hex cid _ts-ms opts]
    (let [norm-cid (normalize-cid cid)
-         ep (when-not (true? (:force-v1? opts))
-              (positive-bounded-epoch (:epoch opts)))]
+         ep (positive-bounded-epoch (:epoch opts))]
      (if ep
        (let [payload (http-blob-auth-v2-signing-payload norm-cid ep)
              sig-bytes (if (fn? signer)
                          (signer (crypto/canonical-signing-bytes payload))
                          (crypto/sign-canonical signer payload))]
          (format-http-blob-auth-v2-headers pubkey-hex ep sig-bytes))
-       (let [ts (long ts-ms)
-             payload (http-blob-auth-signing-payload norm-cid ts)
-             sig-bytes (if (fn? signer)
-                         (signer (crypto/canonical-signing-bytes payload))
-                         (crypto/sign-canonical signer payload))]
-         (format-http-blob-auth-headers pubkey-hex ts sig-bytes))))))
+       {}))))
 
 (defn verify-http-blob-auth
-  "Fail-closed verifier for signed HTTP `POST /artifact/v1/blob` headers.
-   - Wave 10B v2 path (whenever `epoch-str` is present and non-blank): validates strictly
-     against `bitecho-http-blob-auth-v2` and `|server-epoch - epoch| <= max-skew-epochs`
-     (ZERO wall-clock dependency!). NEVER falls back to v1 when `epoch-str` is present,
-     failing closed with `:server-epoch-unsynced` (`:retryable? true`) if `server-epoch <= 0`.
-   - N-1 legacy v1 path (only when `epoch-str` is absent): validates `X-Bitecho-Blob-Ts`
-     and emits counted Rule 5 `:legacy-wallclock-blob-auth` diagnostic on success."
-  [{:keys [pubkey sig-hex ts-str epoch-str cid now-ms server-epoch max-skew-ms max-skew-epochs]}]
+  "Fail-closed v2-only verifier for signed HTTP `POST /artifact/v1/blob` headers.
+   Validates strictly against `bitecho-http-blob-auth-v2` and
+   `|server-epoch - epoch| <= max-skew-epochs` (ZERO wall-clock dependency!).
+   Missing `epoch-str` (retired v1 wall-clock auth) fails closed with
+   `:legacy-wallclock-auth-retired` and a counted `:fx/diagnose` map."
+  [{:keys [pubkey sig-hex epoch-str cid server-epoch max-skew-epochs]}]
   (let [pk (when (string? pubkey) (str/lower-case (str/trim pubkey)))
         sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
         norm-cid (normalize-cid cid)
@@ -2233,7 +2206,10 @@
       (nil? norm-cid)
       (fail :invalid-blob-cid)
 
-      has-epoch?
+      (not has-epoch?)
+      (fail :legacy-wallclock-auth-retired {:auth-version :v1})
+
+      :else
       (let [parsed-ep (parse-positive-epoch-str epoch-str)
             srv-ep (positive-bounded-epoch server-epoch)
             ep-skew-cap (max 0 (long (or max-skew-epochs http-blob-auth-max-skew-epochs)))]
@@ -2259,40 +2235,6 @@
                :legacy-wallclock? false
                :sender pk
                :epoch parsed-ep}
-              (fail :invalid-blob-signature)))))
-
-      :else
-      (let [skew-cap (long (or max-skew-ms http-blob-auth-max-skew-ms))
-            parsed-ts (when (and (some? ts-str) (not (str/blank? (str ts-str))))
-                        (try
-                          #?(:clj (Long/parseLong (str/trim (str ts-str)))
-                             :cljs (let [s (str/trim (str ts-str))]
-                                     (when (re-matches #"^-?\d+$" s)
-                                       (js/parseInt s 10))))
-                          (catch #?(:clj Exception :cljs :default) _ nil)))]
-        (cond
-          (nil? parsed-ts)
-          (fail :invalid-blob-timestamp)
-
-          (> (Math/abs (- (long now-ms) (long parsed-ts))) skew-cap)
-          (fail :blob-timestamp-skew-exceeded)
-
-          :else
-          (let [payload (http-blob-auth-signing-payload norm-cid parsed-ts)
-                valid? (try
-                         (let [sig-bytes (basalt/hex->bytes sig)]
-                           (true? (crypto/verify-canonical pk payload sig-bytes)))
-                         (catch #?(:clj Exception :cljs :default) _ false))]
-            (if valid?
-              {:ok? true
-               :auth-version :v1
-               :legacy-wallclock? true
-               :sender pk
-               :ts-ms parsed-ts
-               :diagnose {:fx/type :fx/diagnose
-                          :type :diagnose
-                          :reason :legacy-wallclock-blob-auth
-                          :cid norm-cid}}
               (fail :invalid-blob-signature))))))))
 
 ;; =============================================================================
@@ -2552,24 +2494,9 @@
                     (keybox-bundle-artifact-path? path)))
              matching-ptrs)))))
 
-(defn http-read-auth-signing-payload
-  "Canonical Fressian signing payload for legacy v1 signed HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Sig`)."
-  [method path subnet ts-ms nonce]
-  ["bitecho-http-read-v1"
-   (str/upper-case (str (or method "GET")))
-   (str (or path ""))
-   (str/lower-case (str/trim (str (or subnet ""))))
-   (long (or ts-ms 0))
-   (str (or nonce ""))])
-
-(defn http-read-auth-signing-bytes
-  "Canonical signing bytes for legacy v1 HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Sig`)."
-  [method path subnet ts-ms nonce]
-  (crypto/canonical-signing-bytes (http-read-auth-signing-payload method path subnet ts-ms nonce)))
-
 (defn http-read-auth-v2-signing-payload
   "Canonical Fressian signing payload for Wave 10B v2 epoch-bound HTTP `/artifact/v1/*` read
-   requests (explicit domain separation from v1 wall-clock auth)."
+   requests."
   [method path subnet epoch nonce]
   ["bitecho-http-read-auth-v2"
    (str/upper-case (str (or method "GET")))
@@ -2582,15 +2509,6 @@
   "Canonical signing bytes for Wave 10B v2 epoch-bound HTTP `/artifact/v1/*` read requests."
   [method path subnet epoch nonce]
   (crypto/canonical-signing-bytes (http-read-auth-v2-signing-payload method path subnet epoch nonce)))
-
-(defn format-http-read-auth-headers
-  "Formats signed legacy v1 HTTP `/artifact/v1/*` read auth headers from raw signature bytes or hex."
-  [pubkey-hex ts-ms nonce sig-bytes]
-  (let [sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
-    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
-     "X-Bitecho-Read-Ts" (str (long (or ts-ms 0)))
-     "X-Bitecho-Read-Nonce" (str (or nonce ""))
-     "X-Bitecho-Read-Sig" sig-hex}))
 
 (defn format-http-read-auth-v2-headers
   "Formats signed Wave 10B v2 epoch-bound HTTP `/artifact/v1/*` read auth headers
@@ -2605,35 +2523,26 @@
 (defn sign-http-read-auth
   "Signs HTTP `/artifact/v1/*` read auth headers using raw Ed25519 private key bytes or a
    1-arg signing function `(fn [payload-bytes] sig-bytes)`.
-   When `:epoch` is a positive bounded integer (and `:force-v1?` is not true), emits Wave 10B
-   v2 epoch-bound headers (`X-Bitecho-Read-Epoch`, domain `bitecho-http-read-auth-v2`); otherwise
-   emits legacy v1 wall-clock headers (`X-Bitecho-Read-Ts`) for cold-boot / N-1 compatibility."
-  [signer pubkey-hex {:keys [method path subnet timestamp-ms epoch nonce force-v1?]}]
+   Strictly v2 epoch-bound (`X-Bitecho-Read-Epoch`, domain `bitecho-http-read-auth-v2`).
+   Returns `{}` when `:epoch` is absent or non-positive (v1 wall-clock auth is retired)."
+  [signer pubkey-hex {:keys [method path subnet epoch nonce]}]
   (let [n (str (or nonce ""))
-        ep (when-not (true? force-v1?)
-             (positive-bounded-epoch epoch))]
+        ep (positive-bounded-epoch epoch)]
     (if ep
       (let [payload (http-read-auth-v2-signing-payload method path subnet ep n)
             sig-bytes (if (fn? signer)
                         (signer (crypto/canonical-signing-bytes payload))
                         (crypto/sign-canonical signer payload))]
         (format-http-read-auth-v2-headers pubkey-hex ep n sig-bytes))
-      (let [ts (long (or timestamp-ms 0))
-            payload (http-read-auth-signing-payload method path subnet ts n)
-            sig-bytes (if (fn? signer)
-                        (signer (crypto/canonical-signing-bytes payload))
-                        (crypto/sign-canonical signer payload))]
-        (format-http-read-auth-headers pubkey-hex ts n sig-bytes)))))
+      {})))
 
 (defn verify-http-read-auth
-  "Fail-closed verifier for signed HTTP `/artifact/v1/*` read headers (`X-Bitecho-Read-Sig`).
-   - Wave 10B v2 path (whenever `epoch-str` is present and non-blank): validates strictly
-     against `bitecho-http-read-auth-v2` and `|server-epoch - epoch| <= max-skew-epochs`
-     (ZERO wall-clock dependency!). NEVER falls back to v1 when `epoch-str` is present,
-     failing closed with `:server-epoch-unsynced` (`:retryable? true`) if `server-epoch <= 0`.
-   - N-1 legacy v1 path (only when `epoch-str` is absent): validates `X-Bitecho-Read-Ts`
-     and emits counted Rule 5 `:legacy-wallclock-read-auth` diagnostic on success."
-  [{:keys [pubkey sig-hex ts-str epoch-str nonce method path subnet now-ms server-epoch max-skew-ms max-skew-epochs]}]
+  "Fail-closed v2-only verifier for signed HTTP `/artifact/v1/*` read headers (`X-Bitecho-Read-Sig`).
+   Validates strictly against `bitecho-http-read-auth-v2` and
+   `|server-epoch - epoch| <= max-skew-epochs` (ZERO wall-clock dependency!).
+   Missing `epoch-str` (retired v1 wall-clock auth) fails closed with
+   `:legacy-wallclock-auth-retired` and a counted `:fx/diagnose` map."
+  [{:keys [pubkey sig-hex epoch-str nonce method path subnet server-epoch max-skew-epochs]}]
   (let [pk (relay/normalize-pubkey-hex pubkey)
         sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
         n (when (and (some? nonce) (not (str/blank? (str nonce)))) (str/trim (str nonce)))
@@ -2661,7 +2570,10 @@
       (or (nil? n) (> (count n) 128))
       (fail :invalid-read-nonce)
 
-      has-epoch?
+      (not has-epoch?)
+      (fail :legacy-wallclock-auth-retired {:auth-version :v1})
+
+      :else
       (let [parsed-ep (parse-positive-epoch-str epoch-str)
             srv-ep (positive-bounded-epoch server-epoch)
             ep-skew-cap (max 0 (long (or max-skew-epochs http-read-auth-max-skew-epochs)))]
@@ -2688,64 +2600,23 @@
                :reader pk
                :epoch parsed-ep
                :nonce n}
-              (fail :invalid-read-signature)))))
-
-      :else
-      (let [skew-cap (long (or max-skew-ms http-read-auth-max-skew-ms))
-            parsed-ts (when (and (some? ts-str) (not (str/blank? (str ts-str))))
-                        (try
-                          #?(:clj (Long/parseLong (str/trim (str ts-str)))
-                             :cljs (let [s (str/trim (str ts-str))]
-                                     (when (re-matches #"^-?\d+$" s)
-                                       (js/parseInt s 10))))
-                          (catch #?(:clj Exception :cljs :default) _ nil)))]
-        (cond
-          (nil? parsed-ts)
-          (fail :invalid-read-timestamp)
-
-          (> (Math/abs (- (long now-ms) (long parsed-ts))) skew-cap)
-          (fail :read-timestamp-skew-exceeded)
-
-          :else
-          (let [payload (http-read-auth-signing-payload method path subnet parsed-ts n)
-                valid? (try
-                         (let [sig-bytes (basalt/hex->bytes sig)]
-                           (true? (crypto/verify-canonical pk payload sig-bytes)))
-                         (catch #?(:clj Exception :cljs :default) _ false))]
-            (if valid?
-              {:ok? true
-               :auth-version :v1
-               :legacy-wallclock? true
-               :reader pk
-               :ts-ms parsed-ts
-               :nonce n
-               :diagnose {:fx/type :fx/diagnose
-                          :type :diagnose
-                          :reason :legacy-wallclock-read-auth
-                          :path (str (or path ""))
-                          :subnet (str (or subnet ""))}}
               (fail :invalid-read-signature))))))))
 
 (defn check-and-record-http-read-nonce
-  "Pure Sans-IO epoch/time-bounded replay nonce gate for HTTP `/artifact/v1/*` read auth.
+  "Pure Sans-IO epoch-bounded replay nonce gate for HTTP `/artifact/v1/*` read auth.
    Retains every recorded `[reader nonce]` across the full accepted skew window (`epoch >=
-   server-epoch - max-skew-epochs` for v2, `ts-ms >= now-ms - max-skew-ms` for v1), prunes
-   expired entries only when at/above `max-nonces`, and NEVER evicts unexpired nonces:
+   server-epoch - max-skew-epochs`), prunes expired entries only when at/above `max-nonces`,
+   and NEVER evicts unexpired nonces:
    - Duplicate fresh nonce -> `{:ok? false :error :http-read-nonce-replayed :nonces ... :diagnose ...}`
    - Full table of unexpired nonces -> `{:ok? false :error :http-read-nonce-rate-limited :nonces ... :diagnose ...}`
    - Fresh accepted nonce -> `{:ok? true :nonces updated-table}`."
-  [nonces-map {:keys [reader nonce auth-version epoch ts-ms server-epoch now-ms max-skew-epochs max-skew-ms max-nonces]}]
+  [nonces-map {:keys [reader nonce epoch server-epoch max-skew-epochs max-nonces]}]
   (let [table (or nonces-map {})
         cap (max 1 (long (or max-nonces default-http-read-max-nonces)))
-        v2? (= :v2 auth-version)
         ep-skew (max 0 (long (or max-skew-epochs http-read-auth-max-skew-epochs)))
-        ms-skew (max 0 (long (or max-skew-ms http-read-auth-max-skew-ms)))
         ep-cutoff (when (integer? server-epoch) (- (long server-epoch) ep-skew))
-        ms-cutoff (when (integer? now-ms) (- (long now-ms) ms-skew))
         fresh-entry? (fn [entry]
-                       (if (= :v2 (:ver entry))
-                         (or (nil? ep-cutoff) (>= (long (:val entry)) ep-cutoff))
-                         (or (nil? ms-cutoff) (>= (long (:val entry)) ms-cutoff))))
+                       (or (nil? ep-cutoff) (>= (long (:val entry)) ep-cutoff)))
         k [reader nonce]
         existing (get table k)]
     (if (and (some? existing) (fresh-entry? existing))
@@ -2774,56 +2645,8 @@
                       :reason :http-read-nonce-rate-limited
                       :cap cap}}
           {:ok? true
-           :nonces (assoc base k (if v2?
-                                   {:ver :v2 :val (max (long (or epoch 0))
-                                                       (long (or server-epoch 0)))}
-                                   {:ver :v1 :val (max (long (or ts-ms 0))
-                                                       (long (or now-ms 0)))}))})))))
-
-(defn- extract-json-str-field
-  [s field-name]
-  (when (non-blank-str? s)
-    (let [pat (re-pattern (str "\"" field-name "\"\\s*:\\s*\"([^\"]+)\""))]
-      (second (re-find pat s)))))
-
-(defn should-fallback-http-auth-v1?
-  "Wave 10B-r2 pure N-1 rolling-upgrade fallback predicate for Wave 10+ HTTP clients talking to
-   Wave 9 N-1 relays that do not understand `X-Bitecho-{Read,Blob}-Epoch` yet.
-   Returns `true` ONLY for exact Wave 9 N-1 HTTP 403 rejection signatures:
-   - `:kind :read`: HTTP 403 with `error == \"invalid-read-timestamp\"`, OR bare Wave 9
-     `error == \"subnet-read-denied\"` with NO `auth_v2: true`, NO `reason`, and NO `auth_error`
-     (Wave 10B-r2+ relays always emit uniform anti-oracle `auth_v2: true` on `403 subnet-read-denied`,
-     preventing both membership oracles and v2->v1 downgrade).
-   - `:kind :blob`: HTTP 403 with `error == \"invalid-blob-timestamp\"`.
-   Returns strictly `false` (fail-closed, ZERO downgrade) on all non-403 statuses (including 503
-   `server-epoch-unsynced`) and all Wave 10+ epoch/skew/signature/nonce/ACL errors."
-  [{:keys [kind status error reason auth-error auth-v2? body-str]}]
-  (let [st (when (number? status) (long status))
-        err-s (some-> (or (when (keyword? error) (name error))
-                          (when (string? error) error)
-                          (extract-json-str-field body-str "error"))
-                      str/trim str/lower-case)
-        reason-s (some-> (or (when (keyword? reason) (name reason))
-                             (when (string? reason) reason)
-                             (extract-json-str-field body-str "reason"))
-                         str/trim str/lower-case)
-        auth-err-s (some-> (or (when (keyword? auth-error) (name auth-error))
-                               (when (string? auth-error) auth-error)
-                               (extract-json-str-field body-str "auth_error"))
-                           str/trim str/lower-case)
-        body-auth-v2? (boolean (and (string? body-str)
-                                    (re-find #"\"auth_v2\"\s*:\s*true" body-str)))
-        w10-server? (boolean (or (true? auth-v2?)
-                                 body-auth-v2?
-                                 (non-blank-str? reason-s)
-                                 (non-blank-str? auth-err-s)))]
-    (and (= 403 st)
-         (case kind
-           :read (or (= "invalid-read-timestamp" err-s)
-                     (and (= "subnet-read-denied" err-s)
-                          (not w10-server?)))
-           :blob (= "invalid-blob-timestamp" err-s)
-           false))))
+           :nonces (assoc base k {:ver :v2 :val (max (long (or epoch 0))
+                                                     (long (or server-epoch 0)))})})))))
 
 (defn bump-diagnostic-counter
   "Pure helper to increment a counted Rule 5 diagnostic key inside `(:diagnostics state)`."

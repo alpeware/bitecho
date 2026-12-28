@@ -709,15 +709,6 @@
 
     :else nil))
 
-(defn poll-signing-str
-  "Canonical signing string for legacy HTTP relay poll PoP (v1, wall-clock timestamp)."
-  [pubkey since-seq timestamp-ms nonce]
-  (let [pk (str/lower-case (str/trim (str (or pubkey ""))))
-        seq-num (long (or since-seq 0))
-        ts (long (or timestamp-ms 0))
-        n (str (or nonce ""))]
-    (str "bitecho-relay-poll-v1|" pk "|" seq-num "|" ts "|" n)))
-
 (defn poll-signing-str-v2
   "Canonical domain-separated signing string for epoch-native HTTP relay poll PoP (v2, Wave 10A).
    Zero wall-clock dependency; binds `poll-epoch` directly."
@@ -738,58 +729,29 @@
     (if (string? sig) sig (basalt/bytes->hex sig))))
 
 (defn build-poll-auth-fields
-  "Wave 11A pure client helper for `/relay/v1/poll` and `/relay/v1/ack` authentication.
-   - When `:poll-epoch`/`:poll_epoch` is a positive bounded integer AND `:force-v1?` is not true,
-     signs domain-separated `bitecho-relay-poll-v2` and returns `{:auth-version :v2 :sig ... :poll-epoch ep}`.
-   - Otherwise signs legacy v1 wall-clock PoP and strictly OMITS `:poll-epoch` (never emitting 0 or nil)."
-  [privkey-bytes {:keys [pubkey since-seq timestamp-ms nonce force-v1?] :as req}]
-  (let [raw-ep (when-not (true? force-v1?)
-                 (or (:poll-epoch req) (:poll_epoch req)))
-        ep (parse-safe-poll-epoch raw-ep)]
+  "BIP-060 Wave 3A strict v2-only client helper for `/relay/v1/poll` and `/relay/v1/ack` auth.
+   - When `:poll-epoch`/`:poll_epoch` is a positive bounded integer, signs domain-separated
+     `bitecho-relay-poll-v2` and returns `{:auth-version :v2 :poll-epoch ep :sig ...}`.
+   - Otherwise fails closed with `{:ok? false :auth-version :v2 :error :poll-epoch-unsynced :diagnose ...}`."
+  [privkey-bytes req]
+  (let [ep (parse-safe-poll-epoch (or (:poll-epoch req) (:poll_epoch req)))]
     (if ep
       {:auth-version :v2
        :poll-epoch ep
        :sig (sign-poll-request-v2 privkey-bytes (assoc req :poll-epoch ep))}
-      {:auth-version :v1
-       :sig (let [s (poll-signing-str pubkey since-seq timestamp-ms nonce)
-                  sig (crypto/sign privkey-bytes (fressian/utf8->bytes s))]
-              (if (string? sig) sig (basalt/bytes->hex sig)))})))
-
-(defn should-fallback-poll-auth-v1?
-  "Wave 11A pure fail-closed N-1 rolling-upgrade fallback predicate for `/relay/v1/poll` & `/relay/v1/ack`.
-   Returns `true` ONLY when an N-1 relay (without `auth_v2: true` and without a v2 `reason`)
-   rejects with HTTP 403 (or statusless parsed JSON `{:ok false}`) `poll-auth-failed` / `poll-skew-exceeded`.
-   Strictly `false` (ZERO downgrade) on HTTP 503 / `poll-epoch-unsynced`, `auth_v2: true`,
-   any `reason`, `poll-replay-rejected`, `poll-rate-limited`, or `invalid-poll-epoch`."
-  [{:keys [status error reason auth-v2? body-str]}]
-  (let [st (when (number? status) (long status))
-        status-ok? (or (nil? st) (= 403 st))
-        err-s (some-> (or (when (keyword? error) (name error))
-                          (when (string? error) error))
-                      str/trim str/lower-case)
-        reason-s (some-> (or (when (keyword? reason) (name reason))
-                             (when (string? reason) reason))
-                         str/trim str/lower-case)
-        body-v2? (boolean (and (string? body-str)
-                               (re-find #"\"auth_v2\"\s*:\s*true" body-str)))
-        v2-server? (boolean (or (true? auth-v2?)
-                                body-v2?
-                                (non-blank-str? reason-s)))]
-    (boolean
-     (and status-ok?
-          (not v2-server?)
-          (contains? #{"poll-auth-failed" "poll-skew-exceeded"} err-s)))))
+      {:ok? false
+       :auth-version :v2
+       :error :poll-epoch-unsynced
+       :diagnose {:fx/type :fx/diagnose
+                  :type :diagnose
+                  :reason :poll-epoch-unsynced}})))
 
 (defn sign-poll-request
-  "Signs a poll request using caller's Ed25519 private key. Returns 128-hex lowercase signature.
-   When a positive integer `:poll-epoch`/`:poll_epoch` is supplied, automatically signs using
-   domain-separated `bitecho-relay-poll-v2` (Wave 10A); otherwise signs legacy `v1`."
-  [privkey-bytes {:keys [pubkey since-seq timestamp-ms nonce] :as req}]
-  (if-let [ep (parse-safe-poll-epoch (or (:poll-epoch req) (:poll_epoch req)))]
-    (sign-poll-request-v2 privkey-bytes (assoc req :poll-epoch ep))
-    (let [s (poll-signing-str pubkey since-seq timestamp-ms nonce)
-          sig (crypto/sign privkey-bytes (fressian/utf8->bytes s))]
-      (if (string? sig) sig (basalt/bytes->hex sig)))))
+  "Signs a poll request using caller's Ed25519 private key with domain-separated
+   `bitecho-relay-poll-v2` (v1 wall-clock auth is retired)."
+  [privkey-bytes req]
+  (let [ep (or (parse-safe-poll-epoch (or (:poll-epoch req) (:poll_epoch req))) 0)]
+    (sign-poll-request-v2 privkey-bytes (assoc req :poll-epoch ep))))
 
 (defn- lower-bound-idx
   "Pure O(log N) binary search over vector `v` in `[lo, hi)` returning the smallest
@@ -900,19 +862,6 @@
          :all-bcasts all-bcasts
          :filtered-bcasts filtered-bcasts}))))
 
-(defn- prune-expired-poll-nonces
-  [used-nonces now cutoff]
-  (if (pos? now)
-    (persistent!
-     (reduce-kv
-      (fn [acc k t]
-        (if (>= (long t) cutoff)
-          (assoc! acc k t)
-          acc))
-      (transient {})
-      used-nonces))
-    used-nonces))
-
 (defn- prune-expired-poll-nonces-v2
   [used-nonces cutoff-ep]
   (persistent!
@@ -953,7 +902,6 @@
   ([state req now-override]
    (let [pubkey (or (:pubkey req) (get req "pubkey"))
          since-seq (or (:since-seq req) (:since_seq req) (get req "since-seq") (get req "since_seq"))
-         timestamp-ms (or (:timestamp-ms req) (:timestamp_ms req) (get req "timestamp-ms") (get req "timestamp_ms"))
          nonce (or (:nonce req) (get req "nonce"))
          signature (or (:signature req) (get req "signature"))
          now-ms (or now-override (:now-ms req) (:now_ms req) (get req "now-ms") (get req "now_ms"))
@@ -1028,71 +976,20 @@
                      (some? pruned-v2) (assoc :pruned-nonces-v2 pruned-v2))
                    {:ok? false :error :poll-auth-failed :auth-version :v2 :reason :invalid-signature}))))))
 
-       ;; Legacy N-1 dual-accept v1 wall-clock path (only when poll-epoch is absent)
+       ;; Retired v1 wall-clock poll auth: fail closed with counted :fx/diagnose
        :else
-       (let [ts (long (or timestamp-ms 0))
-             max-skew (long (get state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
-             cutoff (- now max-skew)
-             used-nonces (let [un (get state :used-poll-nonces {})]
-                           (if (map? un) un (into {} (map (fn [p] [p now])) un)))
-             pair [norm-pk nonce-str]
-             existing-ts (get used-nonces pair)
-             replay? (and (some? existing-ts)
-                          (or (<= now 0) (>= (long existing-ts) cutoff)))
-             pruned-nonces (when (and (not replay?) (>= (count used-nonces) max-n))
-                             (prune-expired-poll-nonces used-nonces now cutoff))
-             at-cap? (and (some? pruned-nonces) (>= (count pruned-nonces) max-n))]
-         (cond
-           (or (<= ts 0)
-               (and (pos? now) (> (Math/abs (- now ts)) max-skew)))
-           {:ok? false :error :poll-skew-exceeded :auth-version :v1 :skew-ms (if (pos? ts) (Math/abs (- now ts)) now) :max-skew-ms max-skew}
-
-           replay?
-           {:ok? false :error :poll-replay-rejected :auth-version :v1 :pubkey norm-pk :nonce nonce-str}
-
-           at-cap?
-           {:ok? false :error :poll-rate-limited :auth-version :v1 :pubkey norm-pk}
-
-           :else
-           (let [signing-str (poll-signing-str norm-pk (or since-seq 0) ts nonce-str)
-                 sig-bytes (try (basalt/hex->bytes signature) (catch #?(:clj Exception :cljs :default) _ nil))
-                 valid? (and (some? sig-bytes)
-                             (try (crypto/verify norm-pk (fressian/utf8->bytes signing-str) sig-bytes)
-                                  (catch #?(:clj Exception :cljs :default) _ false)))]
-             (if valid?
-               (cond-> {:ok? true :auth-version :v1 :pubkey norm-pk :nonce nonce-str :now-ms (if (pos? now) now ts)}
-                 (some? pruned-nonces) (assoc :pruned-nonces pruned-nonces))
-               {:ok? false :error :poll-auth-failed :auth-version :v1 :reason :invalid-signature}))))))))
+       {:ok? false
+        :error :legacy-wallclock-auth-retired
+        :auth-version :v1
+        :reason :legacy-wallclock-auth-retired
+        :diagnose {:fx/type :fx/diagnose
+                   :type :diagnose
+                   :reason :legacy-wallclock-auth-retired
+                   :pubkey norm-pk}}))))
 
 ;; =============================================================================
 ;; 3. State Machine Helpers (Pure & Bounded)
 ;; =============================================================================
-
-(defn- record-poll-nonce
-  ([state pubkey nonce]
-   (record-poll-nonce state pubkey nonce 0 nil))
-  ([state pubkey nonce now-ms]
-   (record-poll-nonce state pubkey nonce now-ms nil))
-  ([state pubkey nonce now-ms pre-pruned-nonces]
-   (let [now (long (or now-ms 0))
-         max-skew (long (get state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
-         max-n (long (get state :max-nonces 2048))
-         cutoff (- now max-skew)
-         pair [pubkey (str nonce)]
-         base (cond
-                (map? pre-pruned-nonces)
-                pre-pruned-nonces
-
-                :else
-                (let [un (get state :used-poll-nonces {})
-                      m (if (map? un) un (into {} (map (fn [p] [p now])) un))]
-                  (if (>= (count m) max-n)
-                    (prune-expired-poll-nonces m now cutoff)
-                    m)))]
-     ;; Axiom 2926 L2: enforce cap even for direct non-verify callers
-     (if (and (not (contains? base pair)) (>= (count base) max-n))
-       (assoc state :used-poll-nonces base)
-       (assoc state :used-poll-nonces (assoc base pair now))))))
 
 (defn- record-poll-nonce-v2
   [state nonce-key nonce-epoch server-epoch pre-pruned-nonces-v2]
@@ -1565,29 +1462,29 @@
                                           (merge (select-keys body [:body :msg-id :seq :burn-amount]) base {:type :broadcast :subnet-id sub :from sender}))
                             :session/msg (assoc base :type (if (contains? env2/valid-session-msg-kinds (:kind body)) (:kind body) :session-msg))
                             (assoc base :type (:t v2-env) :subnet-id sub))))
-                v1-retired? (and (not (:ok? inbound)) (= :env2-v1-wire-retired (:error inbound)))
-                v2-failed? (and (not (:ok? inbound)) (not v1-retired?) (= 2 (:wire-version inbound)))
+                plane3-snap? (and (map? raw-env)
+                                  (= :chain-state-snapshot (or (:type raw-env) (:bitecho/type raw-env))))
+                v1-retired? (and (not plane3-snap?) (not (:ok? inbound)) (= :env2-v1-wire-retired (:error inbound)))
+                v2-failed? (and (not plane3-snap?) (not (:ok? inbound)) (not v1-retired?)
+                                (or (= 2 (:wire-version inbound))
+                                    (and (keyword? (:error inbound))
+                                         (or (str/starts-with? (name (:error inbound)) "env2-")
+                                             (str/starts-with? (name (:error inbound)) "pqc-")))))
                 bounds-err? #{:wire-bounds-exceeded :wire-size-exceeded :wire-depth-exceeded
                               :wire-nodes-exceeded :wire-collection-len-exceeded
                               :wire-decompressed-size-exceeded}
                 outer-bounds-err? (conj bounds-err? :wire-container-backref-forbidden
                                         :env2-forbidden-wire-tag :env2-forbidden-wire-backref)
-                outer-res (when (and (not v2-ok?) (not v1-retired?) (not v2-failed?) (not (:ok? inbound)))
-                            (fressian/decode-wire-bounded wire-bytes fressian/default-v1-compat-decode-opts))
-                outer-b-err (or (when-not (:ok? inbound) (outer-bounds-err? (:error inbound)))
-                                (when (and (map? outer-res) (not (:ok? outer-res)))
-                                  (outer-bounds-err? (:error outer-res))))
+                outer-b-err (when (and (not plane3-snap?) (not (:ok? inbound))) (outer-bounds-err? (:error inbound)))
                 decoded (cond
                           v2-ok? v2-ev
+                          plane3-snap? raw-env
                           (or v1-retired? v2-failed?) {:v 2}
-                          outer-b-err nil
-                          :else (or (when (:ok? inbound) (:v1-message inbound))
-                                    (when (:ok? outer-res) (:value outer-res))
-                                    (when (map? raw-env) raw-env)))
-                sig-ok? (if v2-ok?
-                          true
-                          (and (not v1-retired?) (not v2-failed?) (nil? outer-b-err)
-                               (map? decoded) (verify-envelope-signature decoded)))]
+                          :else nil)
+                sig-ok? (cond
+                          v2-ok? true
+                          plane3-snap? (verify-chain-state-snapshot-signature decoded)
+                          :else false)]
             (cond
               v1-retired? (reject! :env2-v1-wire-retired :env2-v1-wire-retired nil)
               outer-b-err (reject! outer-b-err outer-b-err nil)
@@ -2102,7 +1999,8 @@
                             (= :poll-skew-exceeded (:error v)) (update-in [:diagnostics :skew-exceeded] inc0)
                             (= :poll-replay-rejected (:error v)) (update-in [:diagnostics :replay-rejected] inc0)
                             (= :poll-rate-limited (:error v)) (update-in [:diagnostics :rate-limited] inc0)
-                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)))]
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)
+                            (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired inc0)))]
             {:state new-st
              :ok? false
              :error (:error v)
@@ -2113,18 +2011,12 @@
              :effects [diag]})
 
           (let [norm-pk (:pubkey v)
-                nonce (:nonce v)
-                v2? (= :v2 (:auth-version v))
-                srv-ep (when v2?
-                         (or (parse-safe-poll-epoch
-                              (or (:current-epoch event) (:current_epoch event)
-                                  (:finalized-epoch event) (get event "current-epoch")
-                                  (:current-epoch state)))
-                             (:nonce-epoch v)))
-                state-with-nonce (if v2?
-                                   (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
-                                   (-> (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms) (:pruned-nonces v))
-                                       (update :diagnostics update :legacy-wallclock-poll-auth inc0)))
+                srv-ep (or (parse-safe-poll-epoch
+                            (or (:current-epoch event) (:current_epoch event)
+                                (:finalized-epoch event) (get event "current-epoch")
+                                (:current-epoch state)))
+                           (:nonce-epoch v))
+                state-with-nonce (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
                 raw-since-seq (long (or (:since-seq event) 0))
                 raw-since-bseq (long (or (:since-broadcast-seq event) 0))
                 max-inbox-seq (long (get-in state [:inbox-seqs norm-pk] 0))
@@ -2224,7 +2116,8 @@
                             (= :poll-skew-exceeded (:error v)) (update :diagnostics update :skew-exceeded inc0)
                             (= :poll-replay-rejected (:error v)) (update :diagnostics update :replay-rejected inc0)
                             (= :poll-rate-limited (:error v)) (update :diagnostics update :rate-limited inc0)
-                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)))]
+                            (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)
+                            (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired inc0)))]
             {:state new-st
              :ok? false
              :error (:error v)
@@ -2235,18 +2128,12 @@
              :effects [diag]})
 
           (let [norm-pk (:pubkey v)
-                nonce (:nonce v)
-                v2? (= :v2 (:auth-version v))
-                srv-ep (when v2?
-                         (or (parse-safe-poll-epoch
-                              (or (:current-epoch event) (:current_epoch event)
-                                  (:finalized-epoch event) (get event "current-epoch")
-                                  (:current-epoch state)))
-                             (:nonce-epoch v)))
-                state-with-nonce (if v2?
-                                   (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
-                                   (-> (record-poll-nonce state norm-pk nonce (or (:now-ms v) now-ms) (:pruned-nonces v))
-                                       (update :diagnostics update :legacy-wallclock-poll-auth inc0)))
+                srv-ep (or (parse-safe-poll-epoch
+                            (or (:current-epoch event) (:current_epoch event)
+                                (:finalized-epoch event) (get event "current-epoch")
+                                (:current-epoch state)))
+                           (:nonce-epoch v))
+                state-with-nonce (record-poll-nonce-v2 state (:nonce-key v) (:nonce-epoch v) srv-ep (:pruned-nonces-v2 v))
                 existing-inbox (get-in state [:inboxes norm-pk] [])
                 new-inbox (filterv (fn [e] (> (long (:relay-seq e)) ack-seq)) existing-inbox)
                 pruned-count (- (count existing-inbox) (count new-inbox))
@@ -2711,7 +2598,7 @@
    Caller supplies deterministic `:timestamp-ms` and `:nonce` (zero clock/RNG I/O inside core)."
   [relay-url pubkey-hex privkey-bytes opts]
   (let [{:keys [since-seq seq-gte since-broadcast-seq subnets limit timeout-ms wait-ms
-                nonce timestamp-ms force-v1?]} opts
+                nonce timestamp-ms]} opts
         eff-since (long (or since-seq seq-gte 0))
         bseq (long (or since-broadcast-seq 0))
         eff-timeout (if (some? timeout-ms) timeout-ms wait-ms)
@@ -2729,17 +2616,15 @@
               privkey-bytes
               (cond-> {:pubkey (str pubkey-hex)
                        :since-seq eff-since
-                       :timestamp-ms now-ms
-                       :nonce eff-nonce
-                       :force-v1? (boolean force-v1?)}
+                       :nonce eff-nonce}
                 (some? ep) (assoc :poll-epoch ep)))
         ep-used (:poll-epoch auth)
+        sig (or (:sig auth) "")
         headers (cond-> {"X-Bitecho-Pubkey" (str pubkey-hex)
                          "X-Bitecho-Since-Seq" (str eff-since)
                          "X-Bitecho-Since-Broadcast-Seq" (str bseq)
-                         "X-Bitecho-Timestamp-Ms" (str now-ms)
                          "X-Bitecho-Nonce" eff-nonce
-                         "X-Bitecho-Signature" (:sig auth)}
+                         "X-Bitecho-Signature" sig}
                   ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))
                   (some? eff-timeout) (assoc "X-Bitecho-Wait-Ms" (str eff-timeout)))]
     {:method "GET"
@@ -2754,10 +2639,10 @@
      :timestamp-ms now-ms}))
 
 (defn build-relay-ack-request
-  "Pure HTTP request spec for `POST <relay>/relay/v1/ack` with Wave 11A v1/v2 PoP auth headers and JSON body.
+  "Pure HTTP request spec for `POST <relay>/relay/v1/ack` with strict v2 PoP auth headers and JSON body.
    Caller supplies deterministic `:timestamp-ms` and `:nonce` (zero clock/RNG I/O inside core)."
   [relay-url pubkey-hex privkey-bytes up-to-seq opts]
-  (let [{:keys [nonce timestamp-ms force-v1?]} opts
+  (let [{:keys [nonce timestamp-ms]} opts
         ack-seq (long (or up-to-seq 0))
         ack-bseq (if (some? (:ack-broadcast-seq opts))
                    (:ack-broadcast-seq opts)
@@ -2770,17 +2655,13 @@
               privkey-bytes
               (cond-> {:pubkey (str pubkey-hex)
                        :since-seq ack-seq
-                       :timestamp-ms now-ms
-                       :nonce eff-nonce
-                       :force-v1? (boolean force-v1?)}
+                       :nonce eff-nonce}
                 (some? ep) (assoc :poll-epoch ep)))
         ep-used (:poll-epoch auth)
-        sig (:sig auth)
+        sig (or (:sig auth) "")
         body-map (cond-> {"pubkey" (str pubkey-hex)
                           "sig" sig
                           "signature" sig
-                          "ts" now-ms
-                          "timestamp_ms" now-ms
                           "nonce" eff-nonce
                           "ack_seq" ack-seq
                           "up_to_seq" ack-seq}
@@ -2790,7 +2671,6 @@
         headers (cond-> {"Content-Type" "application/json"
                          "X-Bitecho-Pubkey" (str pubkey-hex)
                          "X-Bitecho-Ack-Seq" (str ack-seq)
-                         "X-Bitecho-Timestamp-Ms" (str now-ms)
                          "X-Bitecho-Nonce" eff-nonce
                          "X-Bitecho-Signature" sig}
                   ep-used (assoc "X-Bitecho-Poll-Epoch" (str ep-used))

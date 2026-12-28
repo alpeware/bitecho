@@ -12,7 +12,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -52,10 +51,12 @@
      :filtered-bcasts filtered-bcasts}))
 
 (defn- sign-poll
-  [kp pub-hex since-seq ts nonce]
-  (let [s (relay/poll-signing-str pub-hex since-seq ts nonce)
-        sig (crypto/sign (:private kp) (fressian/utf8->bytes s))]
-    (if (string? sig) sig (basalt/bytes->hex sig))))
+  [kp pub-hex since-seq poll-epoch nonce]
+  (relay/sign-poll-request-v2 (:private kp)
+                              {:pubkey pub-hex
+                               :since-seq since-seq
+                               :poll-epoch poll-epoch
+                               :nonce nonce}))
 
 (def ^:private gen-subnet
   (gen/elements ["global" "bitecho.org/dev" "bitecho.org/welcome-01" "chat/team"]))
@@ -151,41 +152,41 @@
 ;; 2. Generative Security Invariant: Nonce Replay & Cap-Bounded Pruning (M1)
 ;; =============================================================================
 
-(defspec ^{:doc "Axiom 2920 M1: O(1) used-poll-nonces replay protection and amortized pruning never open a replay window, never evict fresh nonces at cap, fail closed with :poll-rate-limited, and bound map size <= max-nonces."}
+(defspec ^{:doc "Axiom 2920 M1: O(1) used-poll-nonces-v2 replay protection and amortized pruning never open a replay window, never evict fresh nonces at cap, fail closed with :poll-rate-limited, and bound map size <= max-nonces."}
   prop-poll-nonce-replay-and-rate-limit-cap-invariant 60
   (prop/for-all [max-n (gen/choose 2 6)
                  steps (gen/vector
                         (gen/tuple
                          (gen/choose 0 5) ;; nonce idx (creates deliberate replays!)
-                         (gen/choose 0 180)) ;; dt-sec advance
+                         (gen/choose 0 180)) ;; dt-ep advance
                         4 25)]
                 (let [kp (crypto/generate-keypair)
                       pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-                      max-skew 300000
+                      max-skew 120
                       init-st (assoc (relay/init-relay-state)
                                      :max-nonces max-n
-                                     :max-skew-ms max-skew)]
+                                     :max-skew-epochs max-skew)]
                   (loop [st init-st
                          oracle-nonces {}
-                         now-ms 1000000
+                         cur-ep 1000
                          rem steps]
                     (if (empty? rem)
-                      (<= (count (:used-poll-nonces st)) max-n)
-                      (let [[n-idx dt-sec] (first rem)
-                            t (+ now-ms (* (long dt-sec) 1000))
-                            cutoff (- t max-skew)
+                      (<= (count (:used-poll-nonces-v2 st)) max-n)
+                      (let [[n-idx dt-ep] (first rem)
+                            ep (+ cur-ep (long dt-ep))
+                            cutoff (- ep max-skew)
                             nonce (str "n-" n-idx)
-                            sig (sign-poll kp pub-hex 0 t nonce)
+                            sig (sign-poll kp pub-hex 0 ep nonce)
                             ev {:type :relay-poll
                                 :pubkey pub-hex
                                 :since-seq 0
                                 :since-broadcast-seq 0
-                                :timestamp-ms t
+                                :poll-epoch ep
+                                :current-epoch ep
                                 :nonce nonce
                                 :signature sig
-                                :now-ms t}
-                ;; Reference oracle (exact 648a5e3 semantics)
-                            oracle-active (into {} (filter (fn [[_ ts]] (>= (long ts) cutoff))) oracle-nonces)
+                                :now-ms (* ep 1000)}
+                            oracle-active (into {} (filter (fn [[_ e]] (>= (long e) cutoff))) oracle-nonces)
                             oracle-err (cond
                                          (contains? oracle-active [pub-hex nonce]) :poll-replay-rejected
                                          (>= (count oracle-active) max-n) :poll-rate-limited
@@ -193,39 +194,40 @@
                             res (relay/reduce-relay st ev)
                             next-st (:state res)
                             next-oracle (if (nil? oracle-err)
-                                          (assoc oracle-active [pub-hex nonce] t)
+                                          (assoc oracle-active [pub-hex nonce] ep)
                                           oracle-active)]
                         (if (and (= (nil? oracle-err) (true? (:ok? res)))
                                  (= oracle-err (:error res))
-                                 (<= (count (:used-poll-nonces next-st)) max-n))
-                          (recur next-st next-oracle t (rest rem))
+                                 (<= (count (:used-poll-nonces-v2 next-st)) max-n))
+                          (recur next-st next-oracle ep (rest rem))
                           false)))))))
 
 (deftest wave9c-poll-nonce-cap-fail-closed-and-post-expiry-recovery-test
-  (testing "At max-nonces cap with fresh nonces, fails closed :poll-rate-limited without evicting fresh nonces; after TTL expiry, prunes and admits cleanly"
+  (testing "At max-nonces cap with fresh nonces, fails closed :poll-rate-limited without evicting fresh nonces; after epoch expiry, prunes and admits cleanly"
     (let [kp (crypto/generate-keypair)
           pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-          st0 (assoc (relay/init-relay-state) :max-nonces 3 :max-skew-ms 10000)
-          do-poll (fn [st nonce now-ms]
+          st0 (assoc (relay/init-relay-state) :max-nonces 3 :max-skew-epochs 10)
+          do-poll (fn [st nonce ep]
                     (relay/reduce-relay
                      st
                      {:type :relay-poll
                       :pubkey pub-hex
                       :since-seq 0
                       :since-broadcast-seq 0
-                      :timestamp-ms now-ms
+                      :poll-epoch ep
+                      :current-epoch ep
                       :nonce nonce
-                      :signature (sign-poll kp pub-hex 0 now-ms nonce)
-                      :now-ms now-ms}))
-          r1 (do-poll st0 "a" 100000)
-          r2 (do-poll (:state r1) "b" 101000)
-          r3 (do-poll (:state r2) "c" 102000)
-          ;; 4th fresh nonce within 10s window MUST fail closed :poll-rate-limited
-          r4 (do-poll (:state r3) "d" 103000)
+                      :signature (sign-poll kp pub-hex 0 ep nonce)
+                      :now-ms (* ep 1000)}))
+          r1 (do-poll st0 "a" 100)
+          r2 (do-poll (:state r1) "b" 101)
+          r3 (do-poll (:state r2) "c" 102)
+          ;; 4th fresh nonce within 10-epoch window MUST fail closed :poll-rate-limited
+          r4 (do-poll (:state r3) "d" 103)
           ;; Replay of "a" within window MUST still fail :poll-replay-rejected (was NOT evicted!)
-          r-rep (do-poll (:state r4) "a" 104000)
-          ;; Advance past 10s skew for "a" (100000 < 110500 - 10000 = 100500) -> "a" expired, "d" now admitted!
-          r5 (do-poll (:state r-rep) "d" 110500)]
+          r-rep (do-poll (:state r4) "a" 104)
+          ;; Advance past 10-epoch skew for "a" (100 < 111 - 10 = 101) -> "a" expired, "d" now admitted!
+          r5 (do-poll (:state r-rep) "d" 111)]
       (is (true? (:ok? r1)))
       (is (true? (:ok? r2)))
       (is (true? (:ok? r3)))
@@ -234,4 +236,4 @@
       (is (false? (:ok? r-rep)))
       (is (= :poll-replay-rejected (:error r-rep)))
       (is (true? (:ok? r5)))
-      (is (<= (count (:used-poll-nonces (:state r5))) 3)))))
+      (is (<= (count (:used-poll-nonces-v2 (:state r5))) 3)))))

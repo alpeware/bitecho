@@ -54,18 +54,18 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 335850
-   :max-sexprs-per-cap 9599.5
+   :max-total-sexprs 334642
+   :max-sexprs-per-cap 9562.0
    :min-cljc-share 0.7870
    :max-ns-sexprs 14900
    :min-live-capabilities 35
-   ;; P4: Per-target shell s-exprs (104,633 total)
-   :max-shell-total-sexprs 104633
-   :max-shell-browser-sexprs 23816
-   :max-shell-node-light-sexprs 26711
-   :max-shell-jvm-light-sexprs 8250
-   :max-shell-node-full-sexprs 21232
-   :max-shell-jvm-full-sexprs 12142
+   ;; P4: Per-target shell s-exprs
+   :max-shell-total-sexprs 104260
+   :max-shell-browser-sexprs 23657
+   :max-shell-node-light-sexprs 26598
+   :max-shell-jvm-light-sexprs 8201
+   :max-shell-node-full-sexprs 20309
+   :max-shell-jvm-full-sexprs 12138
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 10
@@ -88,9 +88,11 @@
    :max-forbidden-browser 1
    :max-forbidden-node-light 2
    :max-forbidden-node-full 0
+   ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
+   :max-v1-sniffers 3
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 366045
+   :max-test-sexprs 366044
    :max-test-prod-sexpr-ratio 1.0999
    :max-historical-test-files 316
    :max-test-slurp-calls 777
@@ -129,6 +131,7 @@
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
+   :max-v1-sniffers 0
    :max-test-files 120
    :max-test-prod-sexpr-ratio 0.5500
    :max-historical-test-files 0
@@ -284,7 +287,17 @@
     "legacy-submap"
     "verify-shadow-parity"
     "hydrate-shadow-from-legacy-state"
-    "commit-active-cell-delta"})
+    "commit-active-cell-delta"
+    ;; BIP-060 Wave 3A deletions: retired v1 agent wire sniffers & v1 wall-clock auth fallbacks
+    "v1-agent-wire-frame?"
+    "browser-v1-agent-wire-frame?"
+    "decode-wire-dual"
+    "should-fallback-poll-auth-v1?"
+    "should-fallback-http-auth-v1?"
+    "run-relay-poll-v2-with-v1-fallback!"
+    "run-node-relay-with-v1-fallback!"
+    "run-jvm-relay-with-v1-fallback!"
+    "poll-signing-str"})
 
 ;; =============================================================================
 ;; Pure AST Scanners (Single-Pass Edamame)
@@ -498,8 +511,48 @@
   [path]
   (e/parse-string-all (slurp path) parse-opts))
 
+(def ^:private v1-sniffer-defn-names
+  "W1: Retired v1 wire sniffer & v1 wall-clock auth fallback definitions."
+  #{"v1-agent-wire-frame?"
+    "browser-v1-agent-wire-frame?"
+    "decode-wire-dual"
+    "should-fallback-poll-auth-v1?"
+    "should-fallback-http-auth-v1?"
+    "poll-signing-str"
+    "run-relay-poll-v2-with-v1-fallback!"
+    "run-node-relay-with-v1-fallback!"
+    "run-jvm-relay-with-v1-fallback!"})
+
+(def ^:private v1-auth-header-literals
+  "W1: Retired v1 wall-clock HTTP auth header/domain string literals."
+  #{"X-Bitecho-Blob-Ts"
+    "x-bitecho-blob-ts"
+    "X-Bitecho-Read-Ts"
+    "x-bitecho-read-ts"
+    "bitecho-http-blob-v1"})
+
+(defn collect-v1-sniffers
+  "Pure W1 AST scanner: returns a deterministic vector of `[path kind token]` hits for
+   retired v1 wire sniffers, `default-v1-compat-decode-opts` references outside
+   `src/bitecho/fressian.cljc`, and retired v1 wall-clock HTTP auth header literals."
+  [path forms]
+  (let [hits (volatile! [])
+        check-v1-compat? (not= path "src/bitecho/fressian.cljc")]
+    (doseq [form forms]
+      (walk-ast
+       form
+       (fn [x]
+         (cond
+           (and (seq? x) (#{'defn 'defn-} (first x)) (symbol? (second x)) (v1-sniffer-defn-names (name (second x))))
+           (vswap! hits conj [path :v1-sniffer-defn (name (second x))])
+           (and check-v1-compat? (symbol? x) (= "default-v1-compat-decode-opts" (name x)))
+           (vswap! hits conj [path :v1-compat-opts x])
+           (and (string? x) (v1-auth-header-literals x))
+           (vswap! hits conj [path :v1-wallclock-header x])))))
+    @hits))
+
 (defn- analyze-prod-ast
-  "Single-pass AST analyzer extracting P5, P6, P7, P8, P9, and P11 counts from `forms`."
+  "Single-pass AST analyzer extracting P5, P6, P7, P8, P9, P11, and W1 counts from `forms`."
   [path forms]
   (let [src-bitecho? (str/starts-with? path "src/bitecho/")
         kernel? (kernel-pure-file? path)
@@ -514,7 +567,8 @@
         purity-hits (volatile! [])
         diag-update-ins (volatile! 0)
         silent-sinks (volatile! [])
-        wrap-missing-opts (volatile! [])]
+        wrap-missing-opts (volatile! [])
+        v1-sniffers (if src-bitecho? (collect-v1-sniffers path forms) [])]
     (when src-bitecho?
       (doseq [form forms]
         (walk-ast
@@ -582,7 +636,8 @@
      :kernel-purity-violations @purity-hits
      :diag-update-ins @diag-update-ins
      :silent-diagnose-sinks @silent-sinks
-     :wrap-agent-event-missing-opts @wrap-missing-opts}))
+     :wrap-agent-event-missing-opts @wrap-missing-opts
+     :v1-sniffers v1-sniffers}))
 
 (defn scan-prod-files
   "Parses all production `.clj`, `.cljc`, and `.cljs` files under `src/` and `services/`
@@ -710,6 +765,7 @@
          diag-update-ins (reduce + 0 (map :diag-update-ins files))
          silent-diagnose-sinks (vec (mapcat :silent-diagnose-sinks files))
          wrap-missing-opts (vec (mapcat :wrap-agent-event-missing-opts files))
+         v1-sniffers (vec (mapcat :v1-sniffers files))
          ;; B1 & B2: Static BFS :require graph over src/
          src-ns-files (filter #(and (str/starts-with? (:path %) "src/") (:ns-sym %)) files)
          known-nses (set (map :ns-sym src-ns-files))
@@ -769,6 +825,9 @@
       :diag-update-ins diag-update-ins
       :silent-diagnose-sinks silent-diagnose-sinks
       :wrap-agent-event-missing-opts wrap-missing-opts
+      ;; W1
+      :v1-sniffer-count (count v1-sniffers)
+      :v1-sniffers v1-sniffers
       ;; B1 & B2
       :reachable-ns-counts {:browser (count reach-browser)
                             :node-light (count reach-node-light)
@@ -819,6 +878,7 @@
          [:forbidden-browser :<= (count (get-in metrics [:forbidden-ns-hits :browser])) (:max-forbidden-browser ratchets) (:max-forbidden-browser targets)]
          [:forbidden-node-light :<= (count (get-in metrics [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets) (:max-forbidden-node-light targets)]
          [:forbidden-node-full :<= (count (get-in metrics [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets) (:max-forbidden-node-full targets)]
+         [:v1-sniffer-count :<= (:v1-sniffer-count metrics) (:max-v1-sniffers ratchets) (:max-v1-sniffers targets)]
          [:test-file-count :<= (:test-file-count metrics) (:max-test-files ratchets) (:max-test-files targets)]
          [:test-prod-sexpr-ratio :<= (:test-prod-sexpr-ratio metrics) (:max-test-prod-sexpr-ratio ratchets) (:max-test-prod-sexpr-ratio targets)]
          [:historical-test-files :<= (:historical-test-files metrics) (:max-historical-test-files ratchets) (:max-historical-test-files targets)]
@@ -955,6 +1015,20 @@
                        (false? (historical-test-file? canon-path))))))
 
 (defspec ^{:fast true
+           :doc "BIP-060 W1: collect-v1-sniffers is deterministic, formatting-invariant, and detects retired v1 sniffers/headers/v1-compat opts."}
+  prop-collect-v1-sniffers-deterministic-invariants 40
+  (prop/for-all [sniffer-name (gen/elements v1-sniffer-defn-names)
+                 hdr-literal (gen/elements v1-auth-header-literals)
+                 ws gen-ws]
+                (let [dirty (str "(defn " sniffer-name " [x] x)\n(def h " (pr-str hdr-literal) ")\n(def o fressian/default-v1-compat-decode-opts)")
+                      scan #(collect-v1-sniffers %1 (e/parse-string-all %2 parse-opts))
+                      h1 (scan "src/bitecho/s.cljc" dirty)]
+                  (and (= h1 (scan "src/bitecho/s.cljc" (str ws dirty ws ";; c\n")))
+                       (= 3 (count h1))
+                       (empty? (scan "src/bitecho/s.cljc" "(defn ok [x] {:v 2})"))
+                       (empty? (scan "src/bitecho/fressian.cljc" "(def o default-v1-compat-decode-opts)"))))))
+
+(defspec ^{:fast true
            :doc "BIP-060 T4: :cap/invoke verb preserves state and emits canonical :fx/telemetry :cap/invoked effect."}
   prop-cap-invoke-verb-telemetry-invariant 30
   (prop/for-all [cap-id (gen/not-empty gen/string-alphanumeric)
@@ -1056,6 +1130,10 @@
           (str "node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-light]))))
       (is (<= (count (get-in m [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets))
           (str "full-node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-full])))))
+
+    (testing "W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks"
+      (is (<= (:v1-sniffer-count m) (:max-v1-sniffers ratchets))
+          (str "W1 v1-sniffer-count exceeded: " (:v1-sniffer-count m) " hits: " (pr-str (:v1-sniffers m)))))
 
     (testing "T1-T4: Test-tree ratchets and anti-gaming behavioral coverage floor"
       (is (<= (:test-file-count m) (:max-test-files ratchets))

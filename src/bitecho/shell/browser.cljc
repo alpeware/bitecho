@@ -2537,7 +2537,10 @@
    (fn [[s-conn r-conn r-state] env]
      (let [raw-payload (or (get-in env [:event :message :payload])
                            (get-in env [:message :payload]))
-           dec-res (when raw-payload (decode-browser-wire-bounded raw-payload))
+           dec-res (when raw-payload
+                     (if (map? raw-payload)
+                       {:ok? true :value raw-payload}
+                       (fressian/decode-wire-bounded raw-payload fressian/default-bounded-decode-opts)))
            wire-msg (when (true? (:ok? dec-res)) (:value dec-res))
            [s-conn-next s-effects] (transition-conn s-conn {:type :send :generation (:generation s-conn) :envelope wire-msg})
            emitted? (some #(= (:type %) :emit) s-effects)]
@@ -4424,33 +4427,12 @@
 
         :else nil))))
 
-(defn- safe-browser-has?
-  [m k]
-  (when (map? m)
-    (try (contains? m k) (catch #?(:clj Throwable :cljs :default) _ false))))
-
-(defn- browser-v1-agent-wire-frame?
-  [m]
-  (boolean
-   (and (map? m)
-        (not= 2 (when (safe-browser-has? m :v) (get m :v)))
-        (or (and (safe-browser-has? m :agent-pubkey)
-                 (safe-browser-has? m :event)
-                 (map? (get m :event)))
-            (and (safe-browser-has? m :event)
-                 (map? (get m :event))
-                 (keyword? (get-in m [:event :type])))
-            (contains? #{:p2p-link-bind :rpc-req :peer-rpc-req}
-                       (or (when (safe-browser-has? m :type) (get m :type))
-                           (when (safe-browser-has? m :bitecho/type) (get m :bitecho/type))))))))
-
 (defn decode-browser-wire-bounded
-  "Gate G-A (Wave 49b) bounded browser wire decoder:
-   - Unconditionally rejects retired `:v 1` agent wire frames fail-closed with `:env2-v1-wire-retired`
-     and a Rule 5 `:diagnose` map (zero silent drops).
-   - Enforces strict v2 bounds (`default-bounded-decode-opts`, `:class :cas-chunk`, `:allow-backrefs? false`)
-     on all `:v 2` frames.
-   - Preserves non-agent protocol payloads (validator snapshots, chunked blobs, BFT consensus, relay control)."
+  "BIP-060 Wave 3A strict v2 bounded browser wire decoder:
+   - Enforces strict v2 bounds (`default-bounded-decode-opts`, `:class :cas-chunk`,
+     `:allow-backrefs? false`) in a single bounded pass.
+   - Unconditionally rejects non-v2 wire frames fail-closed with `:env2-v1-wire-retired`
+     and a Rule 5 `:fx/diagnose` map (zero silent drops)."
   ([raw-or-bytes] (decode-browser-wire-bounded raw-or-bytes nil))
   ([raw-or-bytes opts]
    (let [v1-retired {:ok? false
@@ -4461,52 +4443,32 @@
                                 :kind :browser-wire-decode-rejected
                                 :reason "env2-v1-wire-retired"}}]
      (if (map? raw-or-bytes)
-       (if (browser-v1-agent-wire-frame? raw-or-bytes)
-         v1-retired
+       (if (= 2 (get raw-or-bytes :v))
          {:ok? true
           :value raw-or-bytes
-          :env2-kind (classify-inbound-env2-event raw-or-bytes)})
-       (let [strict-v2? (boolean (:strict-v2? opts))
-             clean-opts (dissoc opts :strict-v2?)
-             strict-opts (assoc fressian/default-bounded-decode-opts
-                                :class :cas-chunk
-                                :allow-backrefs? false)
-             v1-opts (merge (assoc fressian/default-v1-compat-decode-opts
-                                   :class :cas-chunk)
-                            clean-opts)
-             strict-merged (merge clean-opts strict-opts)
-             fail-res (fn [dr]
-                        (let [err-kw (or (:error dr) :wire-decode-failed)]
-                          {:ok? false
-                           :error err-kw
-                           :env2-kind :rejected
-                           :diagnose {:fx/type :fx/diagnose
-                                      :type "diagnose"
-                                      :kind :browser-wire-decode-rejected
-                                      :reason (name err-kw)}}))
-             dr (fressian/decode-wire-bounded raw-or-bytes (if strict-v2? strict-merged v1-opts))]
+          :env2-kind :v2}
+         v1-retired)
+       (let [strict-merged (merge (dissoc opts :strict-v2?)
+                                  (assoc fressian/default-bounded-decode-opts
+                                         :class :cas-chunk
+                                         :allow-backrefs? false))
+             dr (fressian/decode-wire-bounded raw-or-bytes strict-merged)]
          (if-not (true? (:ok? dr))
-           (fail-res dr)
-           (let [v (:value dr)
-                 kind (classify-inbound-env2-event v)]
-             (cond
-               (browser-v1-agent-wire-frame? v)
-               v1-retired
-
-               (and (not strict-v2?) (= :v2 kind))
-               (let [sr (fressian/decode-wire-bounded raw-or-bytes strict-merged)]
-                 (if (true? (:ok? sr))
-                   {:ok? true
-                    :value (:value sr)
-                    :env2-kind :v2
-                    :stats (:stats sr)}
-                   (fail-res sr)))
-
-               :else
+           (let [err-kw (or (:error dr) :wire-decode-failed)]
+             {:ok? false
+              :error err-kw
+              :env2-kind :rejected
+              :diagnose {:fx/type :fx/diagnose
+                         :type "diagnose"
+                         :kind :browser-wire-decode-rejected
+                         :reason (name err-kw)}})
+           (let [v (:value dr)]
+             (if (and (map? v) (= 2 (get v :v)))
                {:ok? true
                 :value v
-                :env2-kind kind
-                :stats (:stats dr)}))))))))
+                :env2-kind :v2
+                :stats (:stats dr)}
+               v1-retired))))))))
 
 ;; =============================================================================
 ;; Wave 40: Pure Browser Backup/Storage-RPC Helpers, Peer Selection & Env2 Caps
@@ -5330,11 +5292,11 @@
     {:ok? true :sig blob-sig}))
 
 (defn build-backup-blob-upload-headers
-  "Pure builder for signed legacy backup `POST /artifact/v1/blob` HTTP headers."
-  [blob own-pk blob-ep blob-ts blob-sig]
+  "Pure builder for signed v2 backup `POST /artifact/v1/blob` HTTP headers."
+  [blob own-pk blob-ep _blob-ts blob-sig]
   (let [auth-hdrs (if blob-ep
                     (core-infra/format-http-blob-auth-v2-headers own-pk blob-ep blob-sig)
-                    (core-infra/format-http-blob-auth-headers own-pk blob-ts blob-sig))]
+                    {})]
     (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
             "X-Bitecho-Blob-Cid" (:blob/cid blob)}
            auth-hdrs)))

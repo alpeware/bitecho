@@ -67,13 +67,14 @@
 (defn- make-poll-event
   [caller-id subnets nonce ts-ms]
   (let [pk (:pubkey-hex caller-id)
-        sig (relay/sign-poll-request (:privkey-bytes caller-id)
-                                     {:pubkey pk :since-seq 0 :timestamp-ms ts-ms :nonce nonce})]
+        sig (relay/sign-poll-request-v2 (:privkey-bytes caller-id)
+                                        {:pubkey pk :since-seq 0 :poll-epoch 10 :nonce nonce})]
     (cond-> {:type :relay-poll
              :pubkey pk
              :since-seq 0
              :since-broadcast-seq 0
-             :timestamp-ms ts-ms
+             :poll-epoch 10
+             :current-epoch 10
              :nonce nonce
              :signature sig
              :now-ms ts-ms}
@@ -204,42 +205,42 @@
   (testing "U5: sign-http-read-auth / verify-http-read-auth roundtrip, tamper rejection, skew rejection, and evaluate-artifact-read-acl"
     (let [member (make-test-identity "u5-member")
           stranger (make-test-identity "u5-stranger")
-          now-ms 1797523400000
+          ep 336000
           hdrs (core-infra/sign-http-read-auth
                 (:privkey-bytes member)
                 (:pubkey-hex member)
                 {:method "GET"
                  :path "/artifact/v1/list"
                  :subnet "bitecho.org/dev"
-                 :timestamp-ms now-ms
+                 :epoch ep
                  :nonce "nonce-123"})
           ok-v (core-infra/verify-http-read-auth
                 {:pubkey (get hdrs "X-Bitecho-Pubkey")
                  :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                 :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                 :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                  :nonce (get hdrs "X-Bitecho-Read-Nonce")
                  :method "GET"
                  :path "/artifact/v1/list"
                  :subnet "bitecho.org/dev"
-                 :now-ms (+ now-ms 1000)})
+                 :server-epoch (+ ep 1)})
           bad-sub-v (core-infra/verify-http-read-auth
                      {:pubkey (get hdrs "X-Bitecho-Pubkey")
                       :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                      :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                      :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                       :nonce (get hdrs "X-Bitecho-Read-Nonce")
                       :method "GET"
                       :path "/artifact/v1/list"
                       :subnet "bitecho.org/team"
-                      :now-ms (+ now-ms 1000)})
+                      :server-epoch (+ ep 1)})
           skew-v (core-infra/verify-http-read-auth
                   {:pubkey (get hdrs "X-Bitecho-Pubkey")
                    :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                   :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                   :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                    :nonce (get hdrs "X-Bitecho-Read-Nonce")
                    :method "GET"
                    :path "/artifact/v1/list"
                    :subnet "bitecho.org/dev"
-                   :now-ms (+ now-ms 400000)})
+                   :server-epoch (+ ep 500)})
           policies {"bitecho.org/dev" {:read-policy :allowlist
                                        :allowlist #{(:pubkey-hex member)}}}]
       (is (true? (:ok? ok-v)))
@@ -247,7 +248,7 @@
       (is (false? (:ok? bad-sub-v)))
       (is (= :invalid-read-signature (:error bad-sub-v)))
       (is (false? (:ok? skew-v)))
-      (is (= :read-timestamp-skew-exceeded (:error skew-v)))
+      (is (= :read-epoch-skew-exceeded (:error skew-v)))
       (testing "ACL admits verified member, denies stranger and unauthenticated on private subnet, admits public web paths"
         (is (true? (:admitted? (core-infra/evaluate-artifact-read-acl
                                 {:subnet-id "bitecho.org/dev"
@@ -287,30 +288,30 @@
                               sub (gen/elements ["bitecho.org/dev" "bitecho.org/team" "bitecho.org/ops" "chat/simon-nexus-axiom"])
                               path (gen/elements ["/artifact/v1/list" "/artifact/v1/pointer" "/artifact/v1/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])
                               nonce (gen/not-empty gen/string-alphanumeric)
-                              skew (gen/choose -200000 200000)]
-                             (let [ts 1797523400000
+                              skew (gen/choose -100 100)]
+                             (let [ep 336000
                                    hdrs (core-infra/sign-http-read-auth
                                          (:privkey-bytes id)
                                          (:pubkey-hex id)
-                                         {:method method :path path :subnet sub :timestamp-ms ts :nonce nonce})
+                                         {:method method :path path :subnet sub :epoch ep :nonce nonce})
                                    v-ok (core-infra/verify-http-read-auth
                                          {:pubkey (get hdrs "X-Bitecho-Pubkey")
                                           :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                                          :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                                          :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                                           :nonce (get hdrs "X-Bitecho-Read-Nonce")
                                           :method method
                                           :path path
                                           :subnet sub
-                                          :now-ms (+ ts skew)})
+                                          :server-epoch (+ ep skew)})
                                    v-tamper (core-infra/verify-http-read-auth
                                              {:pubkey (get hdrs "X-Bitecho-Pubkey")
                                               :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                                              :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                                              :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                                               :nonce (str nonce "x")
                                               :method method
                                               :path path
                                               :subnet sub
-                                              :now-ms (+ ts skew)})]
+                                              :server-epoch (+ ep skew)})]
                                (and (true? (:ok? v-ok))
                                     (false? (:ok? v-tamper))))))]
       (is (true? (:pass? res)) (str "Generative read-auth property failed: " (pr-str res))))))
@@ -394,7 +395,8 @@
    (deftest u5-m1-browser-read-auth-signs-live-create-browser-node-shape-test
      (testing "U5-M1: browser-read-auth-fetch-opts signs X-Bitecho-Read-Sig for live create-browser-node shape (:light-state + :keypair) and verifies via verify-http-read-auth"
        (let [id (make-test-identity "u5-m1-browser-live")
-             live-node-atom (atom {:light-state {:pubkey (:pubkey-hex id)}
+             live-node-atom (atom {:session-synced-epoch 336000
+                                   :light-state {:pubkey (:pubkey-hex id) :epoch 336000}
                                    :keypair {:public-key (:pubkey-bytes (:identity id))
                                              :private-key (:privkey-bytes id)}})
              fetch-opts (browser-main/browser-read-auth-fetch-opts
@@ -403,12 +405,12 @@
              v (core-infra/verify-http-read-auth
                 {:pubkey (get hdrs "X-Bitecho-Pubkey")
                  :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                 :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                 :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                  :nonce (get hdrs "X-Bitecho-Read-Nonce")
                  :method "GET"
                  :path "/artifact/v1/pointer"
                  :subnet "bitecho.org/dev"
-                 :now-ms (.now js/Date)})]
+                 :server-epoch 336000})]
          (is (some? hdrs) "Live browser node shape must attach X-Bitecho-Read-Sig headers")
          (is (true? (:ok? v)) (str "Signed browser read-auth headers must verify: " (pr-str v)))
          (is (= (:pubkey-hex id) (:reader v))))
@@ -572,10 +574,12 @@
                                (js/Promise.resolve (crypto/sign priv-u8 msg-bytes))))
                   pet-pk (:nexus config/default-circle-member-pubkeys)
                   na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                            :session-synced-epoch 336000
                             :key-provider async-kp
                             :keystore-security-tier :webcrypto-non-extractable
                             :keypair {:public-key pub-u8}
                             :light-state {:pubkey pub-hex
+                                          :epoch 336000
                                           :subnet-id "devnet.bitecho.org"
                                           :petnames (sorted-map "nexus" pet-pk)
                                           :backup-seq 0}})
@@ -609,12 +613,12 @@
                               (let [v (core-infra/verify-http-read-auth
                                        {:pubkey (hdr-get hdrs "X-Bitecho-Pubkey")
                                         :sig-hex (hdr-get hdrs "X-Bitecho-Read-Sig")
-                                        :ts-str (hdr-get hdrs "X-Bitecho-Read-Ts")
+                                        :epoch-str (hdr-get hdrs "X-Bitecho-Read-Epoch")
                                         :nonce (hdr-get hdrs "X-Bitecho-Read-Nonce")
                                         :method "GET"
                                         :path (str "/artifact/v1/blob/" (get-in @captured [:pointer "target"]))
                                         :subnet "bitecho.org/infra"
-                                        :now-ms (.now js/Date)})]
+                                        :server-epoch 336000})]
                                 (if (:ok? v)
                                   (do
                                     (swap! captured assoc :read-blob-ok? true)
@@ -630,9 +634,9 @@
                                     vb (core-infra/verify-http-blob-auth
                                         {:pubkey (hdr-get hdrs "X-Bitecho-Pubkey")
                                          :sig-hex (hdr-get hdrs "X-Bitecho-Blob-Sig")
-                                         :ts-str (hdr-get hdrs "X-Bitecho-Blob-Ts")
+                                         :epoch-str (hdr-get hdrs "X-Bitecho-Blob-Epoch")
                                          :cid cid
-                                         :now-ms (.now js/Date)})]
+                                         :server-epoch 336000})]
                                 (swap! captured assoc :blob-headers hdrs :blob-bytes body)
                                 (js/Promise.resolve #js {:ok (boolean (:ok? vb)) :status (if (:ok? vb) 200 403)}))
 
@@ -645,12 +649,12 @@
                               (let [v (core-infra/verify-http-read-auth
                                        {:pubkey (hdr-get hdrs "X-Bitecho-Pubkey")
                                         :sig-hex (hdr-get hdrs "X-Bitecho-Read-Sig")
-                                        :ts-str (hdr-get hdrs "X-Bitecho-Read-Ts")
+                                        :epoch-str (hdr-get hdrs "X-Bitecho-Read-Epoch")
                                         :nonce (hdr-get hdrs "X-Bitecho-Read-Nonce")
                                         :method "GET"
                                         :path "/artifact/v1/list"
                                         :subnet "bitecho.org/infra"
-                                        :now-ms (.now js/Date)})
+                                        :server-epoch 336000})
                                     p (:pointer @captured)]
                                 (if (:ok? v)
                                   (do
@@ -677,12 +681,12 @@
                                  vr (core-infra/verify-http-read-auth
                                      {:pubkey (get hdrs "X-Bitecho-Pubkey")
                                       :sig-hex (get hdrs "X-Bitecho-Read-Sig")
-                                      :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                                      :epoch-str (get hdrs "X-Bitecho-Read-Epoch")
                                       :nonce (get hdrs "X-Bitecho-Read-Nonce")
                                       :method "GET"
                                       :path "/artifact/v1/pointer"
                                       :subnet "bitecho.org/dev"
-                                      :now-ms (.now js/Date)})]
+                                      :server-epoch 336000})]
                              (is (true? (:ok? vr)) (str "browser-read-auth-fetch-opts-async must verify for WebCrypto IAsyncKeyProvider: " (pr-str vr)))
                              (is (= pub-hex (:reader vr))))))
                   (.then (fn [_]

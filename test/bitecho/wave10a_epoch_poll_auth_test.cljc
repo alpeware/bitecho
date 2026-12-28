@@ -109,7 +109,7 @@
                                                          :nonce (str nonce "-v1")
                                                          :signature v1-sig
                                                          :now-ms now-ms})
-                      ;; Cross-domain: valid v2 sig presented without poll-epoch MUST fail closed
+                      ;; Cross-domain: valid v2 sig presented without poll-epoch MUST fail closed with :legacy-wallclock-auth-retired
                       v2-sig (relay/sign-poll-request-v2
                               (:priv client-a)
                               {:pubkey (:pub client-a)
@@ -128,7 +128,7 @@
                        (false? (:ok? r-v1-as-v2))
                        (= :poll-auth-failed (:error r-v1-as-v2))
                        (false? (:ok? r-v2-as-v1))
-                       (= :poll-auth-failed (:error r-v2-as-v1))))))
+                       (= :legacy-wallclock-auth-retired (:error r-v2-as-v1))))))
 
 (defspec ^{:doc "v2 epoch-bounded replay table retains nonces across full max-skew-epochs window in both directions, fails closed at cap, and bounds size <= max-nonces."}
   prop-poll-v2-nonce-replay-and-cap-invariant 40
@@ -198,7 +198,7 @@
       (is (= :poll-epoch-unsynced (:error res)))
       (is (= "poll-epoch-unsynced" (get-in res [:response "error"])))))
 
-  (testing "N-1 dual-accept: legacy v1 request without poll-epoch succeeds and increments :legacy-wallclock-poll-auth"
+  (testing "BIP-060 Wave 3A: retired legacy v1 request without poll-epoch fails closed with :legacy-wallclock-auth-retired + :fx/diagnose"
     (let [now-ms 1797940000000
           st0 (relay/init-relay-state {:relay-id "ns1" :current-epoch 500})
           v1-sig (relay/sign-poll-request
@@ -211,8 +211,9 @@
                                        :nonce "leg-1"
                                        :signature v1-sig
                                        :now-ms now-ms})]
-      (is (true? (:ok? res)))
-      (is (= 1 (get-in res [:state :diagnostics :legacy-wallclock-poll-auth])))))
+      (is (false? (:ok? res)))
+      (is (= :legacy-wallclock-auth-retired (:error res)))
+      (is (= 1 (get-in res [:state :diagnostics :legacy-wallclock-auth-retired])))))
 
   (testing "sign-poll-request auto-dispatches v2 when :poll-epoch is a positive integer"
     (let [st0 (relay/init-relay-state {:relay-id "ns2" :current-epoch 800})
@@ -273,11 +274,11 @@
       (is (= :poll-replay-rejected (:error r2)))))
 
   #?(:clj
-     (testing "Axiom 2926 L2: direct record-poll-nonce refuses to exceed max-nonces cap"
-       (let [st0 (assoc (relay/init-relay-state) :max-nonces 2 :max-skew-ms 60000)
-             rfn #'relay/record-poll-nonce
-             st1 (rfn st0 "pk" "n1" 100000)
-             st2 (rfn st1 "pk" "n2" 101000)
-             st3 (rfn st2 "pk" "n3" 102000)]
-         (is (= 2 (count (:used-poll-nonces st2))))
-         (is (= 2 (count (:used-poll-nonces st3))))))))
+     (testing "Axiom 2926 L2: direct record-poll-nonce-v2 refuses to exceed max-nonces cap"
+       (let [st0 (assoc (relay/init-relay-state) :max-nonces 2 :max-skew-epochs 60)
+             rfn #'relay/record-poll-nonce-v2
+             st1 (rfn st0 ["pk" :poll-v2 "r1" "n1"] 100 100 nil)
+             st2 (rfn st1 ["pk" :poll-v2 "r1" "n2"] 101 101 nil)
+             st3 (rfn st2 ["pk" :poll-v2 "r1" "n3"] 102 102 nil)]
+         (is (= 2 (count (:used-poll-nonces-v2 st2))))
+         (is (= 2 (count (:used-poll-nonces-v2 st3))))))))

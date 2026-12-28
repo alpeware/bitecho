@@ -357,7 +357,7 @@
              kp-sign (requiring-resolve 'bitecho.crypto.key-provider/sign)
              seed (byte-array 32 (byte 7))
              provider (kp-mod seed :encrypted-keystore-0600)
-             auth-id {:pubkey-hex (kp-pk provider) :signer #(kp-sign provider %)}
+             auth-id {:pubkey-hex (kp-pk provider) :signer #(kp-sign provider %) :epoch 336000}
              build-hdrs (requiring-resolve 'bitecho.shell.tracker-fold/build-read-auth-headers)
              verify-auth (requiring-resolve 'bitecho.core.infra/verify-http-read-auth)
              now-ms 1797533000000
@@ -368,20 +368,20 @@
              blob-hdrs (build-hdrs auth-id "bitecho.org/dev" blob-url now-ms)
              v-ptr (verify-auth {:pubkey (get ptr-hdrs "X-Bitecho-Pubkey")
                                  :sig-hex (get ptr-hdrs "X-Bitecho-Read-Sig")
-                                 :ts-str (get ptr-hdrs "X-Bitecho-Read-Ts")
+                                 :epoch-str (get ptr-hdrs "X-Bitecho-Read-Epoch")
                                  :nonce (get ptr-hdrs "X-Bitecho-Read-Nonce")
                                  :method "GET"
                                  :path "/artifact/v1/pointer"
                                  :subnet "bitecho.org/dev"
-                                 :now-ms now-ms})
+                                 :server-epoch 336000})
              v-blob (verify-auth {:pubkey (get blob-hdrs "X-Bitecho-Pubkey")
                                   :sig-hex (get blob-hdrs "X-Bitecho-Read-Sig")
-                                  :ts-str (get blob-hdrs "X-Bitecho-Read-Ts")
+                                  :epoch-str (get blob-hdrs "X-Bitecho-Read-Epoch")
                                   :nonce (get blob-hdrs "X-Bitecho-Read-Nonce")
                                   :method "GET"
                                   :path (str "/artifact/v1/blob/" blob-cid)
                                   :subnet "bitecho.org/dev"
-                                  :now-ms now-ms})]
+                                  :server-epoch 336000})]
          (is (true? (:ok? v-ptr)) (pr-str v-ptr))
          (is (true? (:ok? v-blob)) (pr-str v-blob))
          (is (nil? (build-hdrs nil "bitecho.org/dev" ptr-url now-ms)))))))

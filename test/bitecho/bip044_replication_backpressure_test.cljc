@@ -179,45 +179,45 @@
 ;; 3. Pure Signed HTTP Blob Upload Proof (Closes Unsigned X-Bitecho-Pubkey DoS)
 ;; =============================================================================
 
-(defspec ^{:doc "Property: signed HTTP blob upload auth succeeds iff pubkey, cid, timestamp within skew, and valid Ed25519 signature match."}
+(defspec ^{:doc "Property: signed HTTP blob upload auth succeeds iff pubkey, cid, epoch within skew, and valid Ed25519 signature match."}
   prop-signed-http-blob-auth 40
   (prop/for-all [seed (gen/choose 1 100000)
                  payload-str gen/string-alphanumeric
-                 skew-ms (gen/choose -290000 290000)]
+                 skew-ep (gen/choose -100 100)]
                 (let [kp (crypto/generate-keypair seed)
                       pk-hex (fressian/bytes->hex (:public kp))
                       sk (:private kp)
                       cid (data/compute-cid (fressian/utf8->bytes payload-str))
-                      now-ms 1797280000000
-                      ts-ms (+ now-ms skew-ms)
-                      hdrs (core-infra/sign-http-blob-auth sk pk-hex cid ts-ms)
+                      srv-ep 336000
+                      cli-ep (+ srv-ep skew-ep)
+                      hdrs (core-infra/sign-http-blob-auth sk pk-hex cid 0 {:epoch cli-ep})
                       ok-res (core-infra/verify-http-blob-auth
                               {:pubkey (get hdrs "X-Bitecho-Pubkey")
                                :sig-hex (get hdrs "X-Bitecho-Blob-Sig")
-                               :ts-str (get hdrs "X-Bitecho-Blob-Ts")
+                               :epoch-str (get hdrs "X-Bitecho-Blob-Epoch")
                                :cid cid
-                               :now-ms now-ms})
+                               :server-epoch srv-ep})
           ;; Tampered CID must fail closed
                       bad-cid-res (core-infra/verify-http-blob-auth
                                    {:pubkey (get hdrs "X-Bitecho-Pubkey")
                                     :sig-hex (get hdrs "X-Bitecho-Blob-Sig")
-                                    :ts-str (get hdrs "X-Bitecho-Blob-Ts")
+                                    :epoch-str (get hdrs "X-Bitecho-Blob-Epoch")
                                     :cid (data/compute-cid (fressian/utf8->bytes (str payload-str "!tamper")))
-                                    :now-ms now-ms})
+                                    :server-epoch srv-ep})
           ;; Missing sig (unsigned X-Bitecho-Pubkey spoofing) must fail closed
                       unsigned-res (core-infra/verify-http-blob-auth
                                     {:pubkey pk-hex
                                      :sig-hex nil
-                                     :ts-str (str ts-ms)
+                                     :epoch-str (str cli-ep)
                                      :cid cid
-                                     :now-ms now-ms})
-          ;; Expired timestamp (> 300s skew) must fail closed
+                                     :server-epoch srv-ep})
+          ;; Expired epoch (> max skew) must fail closed
                       expired-res (core-infra/verify-http-blob-auth
                                    {:pubkey (get hdrs "X-Bitecho-Pubkey")
                                     :sig-hex (get hdrs "X-Bitecho-Blob-Sig")
-                                    :ts-str (get hdrs "X-Bitecho-Blob-Ts")
+                                    :epoch-str (get hdrs "X-Bitecho-Blob-Epoch")
                                     :cid cid
-                                    :now-ms (+ ts-ms 305000)})]
+                                    :server-epoch (+ cli-ep 500)})]
                   (and (true? (:ok? ok-res))
                        (= (str/lower-case pk-hex) (:sender ok-res))
                        (false? (:ok? bad-cid-res))

@@ -103,15 +103,18 @@
         since-seq (long (or (:since-seq opts) 0))
         since-bseq (long (or (:since-broadcast-seq opts) 0))
         pub-hex (:pubkey-hex id-map)
-        sig (relay/sign-poll-request (:privkey-bytes id-map)
-                                     {:pubkey pub-hex
-                                      :since-seq since-seq
-                                      :timestamp-ms ts-ms
-                                      :nonce nonce})]
+        ep (long (or (:poll-epoch opts) 100))
+        sig (relay/sign-poll-request-v2 (:privkey-bytes id-map)
+                                        {:pubkey pub-hex
+                                         :since-seq since-seq
+                                         :poll-epoch ep
+                                         :nonce nonce})]
     (cond-> {:type :relay-poll
              :pubkey pub-hex
              :since-seq since-seq
              :since-broadcast-seq since-bseq
+             :poll-epoch ep
+             :current-epoch ep
              :timestamp-ms ts-ms
              :nonce nonce
              :signature sig

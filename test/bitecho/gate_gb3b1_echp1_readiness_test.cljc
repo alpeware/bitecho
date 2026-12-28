@@ -332,14 +332,14 @@
                                                                 :wire-bytes (fressian/encode-wire {:type :p2p-broadcast :subnet-id sub})}]))
                                    mk-poll (fn [id nonce]
                                              (let [pk (:pubkey-hex id)
-                                                   sig (relay/sign-poll-request (:privkey-bytes id)
-                                                                                {:pubkey pk :since-seq 0 :timestamp-ms now-ms :nonce nonce})]
+                                                   sig (relay/sign-poll-request-v2 (:privkey-bytes id)
+                                                                                   {:pubkey pk :since-seq 0 :poll-epoch epoch :nonce nonce})]
                                                {:type :relay-poll
                                                 :pubkey pk
                                                 :since-seq 0
                                                 :since-broadcast-seq 0
                                                 :subnets [sub]
-                                                :timestamp-ms now-ms
+                                                :poll-epoch epoch
                                                 :nonce nonce
                                                 :signature sig
                                                 :current-epoch epoch

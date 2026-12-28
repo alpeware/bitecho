@@ -1097,22 +1097,18 @@
   [body-json query-params hdr]
   (let [pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
         raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
-        ts-ms (parse-long-safe
-               (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
-                   (get body-json "ts") (hdr "x-bitecho-timestamp-ms")) 0)
         nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
         sig (or (get body-json "signature") (get body-json "sig") (hdr "x-bitecho-signature"))
         query-pop? (boolean (and (map? query-params)
                                  (some #(contains? query-params %)
-                                       ["signature" "sig" "nonce" "timestamp_ms" "timestamp-ms" "ts" "poll_epoch" "poll-epoch"])))]
+                                       ["signature" "sig" "nonce" "poll_epoch" "poll-epoch"])))]
     {:pubkey pubkey
      :raw-poll-epoch raw-poll-epoch
-     :timestamp-ms ts-ms
      :nonce nonce
      :signature sig
      :missing-query-pop? (boolean (and query-pop? (or (str/blank? (str sig))
                                                       (str/blank? (str nonce))
-                                                      (and (zero? ts-ms) (nil? raw-poll-epoch)))))}))
+                                                      (nil? raw-poll-epoch))))}))
 
 (defn parse-relay-poll-inputs
   "Pure cross-platform parser for `/relay/v1/poll` body, query params, and HTTP headers."
@@ -1506,30 +1502,27 @@
   (let [hdr (or header-fn (constantly nil))
         raw (core-infra/verify-http-read-auth
              {:pubkey (hdr "x-bitecho-pubkey") :sig-hex (hdr "x-bitecho-read-sig")
-              :ts-str (hdr "x-bitecho-read-ts") :epoch-str (hdr "x-bitecho-read-epoch")
+              :epoch-str (hdr "x-bitecho-read-epoch")
               :nonce (hdr "x-bitecho-read-nonce") :method method :path clean-path
-              :subnet subnet-id :now-ms now-ms :server-epoch server-epoch})]
+              :subnet subnet-id :server-epoch server-epoch})]
     (if-not (:ok? raw)
       raw
-      (do
-        (when (and (:legacy-wallclock? raw) (:diagnose raw) on-diagnose-fn)
-          (on-diagnose-fn (:diagnose raw)))
-        (if-not nonce-atom
-          raw
-          (let [nr (step-atom-pair!
-                    nonce-atom
-                    (fn [st]
-                      (let [r (core-infra/check-and-record-http-read-nonce
-                               (:http-read-nonces st)
-                               {:reader (:reader raw) :nonce (:nonce raw) :auth-version (:auth-version raw)
-                                :epoch (:epoch raw) :ts-ms (:ts-ms raw) :server-epoch server-epoch :now-ms now-ms})
-                            st' (assoc st :http-read-nonces (:nonces r))]
-                        [(if (and (not (:ok? r)) record-nonce-diag-fn) (record-nonce-diag-fn st' r) st') r])))]
-            (if (:ok? nr)
-              raw
-              (do
-                (when (and (:diagnose nr) on-diagnose-fn) (on-diagnose-fn (:diagnose nr)))
-                {:ok? false :error (:error nr) :diagnose (:diagnose nr)}))))))))
+      (if-not nonce-atom
+        raw
+        (let [nr (step-atom-pair!
+                  nonce-atom
+                  (fn [st]
+                    (let [r (core-infra/check-and-record-http-read-nonce
+                             (:http-read-nonces st)
+                             {:reader (:reader raw) :nonce (:nonce raw) :auth-version (:auth-version raw)
+                              :epoch (:epoch raw) :server-epoch server-epoch :now-ms now-ms})
+                          st' (assoc st :http-read-nonces (:nonces r))]
+                      [(if (and (not (:ok? r)) record-nonce-diag-fn) (record-nonce-diag-fn st' r) st') r])))]
+          (if (:ok? nr)
+            raw
+            (do
+              (when (and (:diagnose nr) on-diagnose-fn) (on-diagnose-fn (:diagnose nr)))
+              {:ok? false :error (:error nr) :diagnose (:diagnose nr)})))))))
 
 (defn http-status-text
   "Canonical plain-text body for 403/503/404 web responses."
@@ -1672,7 +1665,7 @@
                              :headers (when (:retryable? auth-res) {"Retry-After" "5"})
                              :body {"ok" false "error" (name (or (:error auth-res) :http-blob-auth-failed))}
                              :diagnose (:diagnose auth-res) :admitted-pressure-diag admitted-p-diag}
-      :else {:ok? true :sender (:sender auth-res) :legacy-wallclock? (boolean (:legacy-wallclock? auth-res))
+      :else {:ok? true :sender (:sender auth-res)
              :auth-diagnose (:diagnose auth-res) :admitted-pressure-diag admitted-p-diag})))
 
 (defn plan-blob-byte-response
@@ -2519,7 +2512,7 @@
 
 (defn- build-relay-auth-event
   [ev-type m ks current-epoch now-ms]
-  (cond-> (assoc (select-keys m (into [:pubkey :timestamp-ms :nonce :signature] ks))
+  (cond-> (assoc (select-keys m (into [:pubkey :nonce :signature] ks))
                  :type ev-type :now-ms now-ms)
     (some? (:raw-poll-epoch m)) (assoc :poll-epoch (:raw-poll-epoch m))
     (integer? current-epoch) (assoc :current-epoch current-epoch)))
@@ -2817,7 +2810,7 @@
            check-pressure! send-gate-rejected! read-body! send-413!
            header-fn parse-json-fn empty-bytes read-quota-res! expected-hmac-fn
            default-sender server-epoch staged-missing? on-admitted-pressure-diag!
-           on-gate-fail-extra! on-legacy-wallclock! persist-and-submit! send-json! send-err!]}]
+           on-gate-fail-extra! persist-and-submit! send-json! send-err!]}]
   (let [{:keys [gate defer-peer-pressure?]}
         (evaluate-artifact-blob-pre-enforcement
          {:method method :path clean-path :metering-mode metering-mode
@@ -2851,7 +2844,6 @@
                                       :pubkey (header-fn "x-bitecho-pubkey")
                                       :default-sender default-sender
                                       :sig-hex (header-fn "x-bitecho-blob-sig")
-                                      :ts-str (header-fn "x-bitecho-blob-ts")
                                       :epoch-str (header-fn "x-bitecho-blob-epoch")
                                       :cid (:blob/cid blob)
                                       :now-ms now-ms
@@ -2870,10 +2862,7 @@
                            (case (:kind gate-res)
                              (:enforcement :pressure) (send-gate-rejected! (:kind gate-res) (:gate gate-res))
                              (send-json! (:status gate-res) (:headers gate-res) (:body gate-res))))
-                         (do
-                           (when (and (:legacy-wallclock? gate-res) on-legacy-wallclock!)
-                             (on-legacy-wallclock! gate-res))
-                           (persist-and-submit! blob blob-len (:sender gate-res))))))))))))))))
+                         (persist-and-submit! blob blob-len (:sender gate-res)))))))))))))))
 
 (defn execute-artifact-pointer-post!
   "Cross-platform `POST /artifact/v1/pointer` body parser, optional hydration hook, and response builder."

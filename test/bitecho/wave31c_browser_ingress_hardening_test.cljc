@@ -20,8 +20,8 @@
       (is (= :v2 (:env2-kind res)))
       (is (= :rpc-res (get-in res [:value :type])))))
 
-  (testing "Already-decoded :wire-version 2 map preserves :env2-kind :v2"
-    (let [res (browser/decode-browser-wire-bounded {:wire-version 2 :type :dm})]
+  (testing "Already-decoded :v 2 map preserves :env2-kind :v2"
+    (let [res (browser/decode-browser-wire-bounded {:v 2 :type :dm})]
       (is (true? (:ok? res)))
       (is (= :v2 (:env2-kind res))))))
 

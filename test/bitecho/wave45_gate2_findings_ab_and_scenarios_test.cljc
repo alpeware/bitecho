@@ -168,8 +168,8 @@
       (let [st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
                  :epoch 600
                  :rotation-registry rot-reg}
-            r1 (wire-ingress/handle-wire-payload st0 (fressian/encode-wire v1-gossip) 1798213001000 {:transport :wire})
-            r2 (wire-ingress/handle-wire-payload (:state r1) (fressian/encode-wire v1-unicast) 1798213002000 {:transport :wire})
+            r1 (wire-ingress/handle-wire-payload st0 (fressian/encode-canonical v1-gossip) 1798213001000 {:transport :wire})
+            r2 (wire-ingress/handle-wire-payload (:state r1) (fressian/encode-canonical v1-unicast) 1798213002000 {:transport :wire})
             st2-resp (get (:response (hub-ops/exec-status (:state r2) 1798213000000)) "envelope_v2")
             node0 {:light-state {:epoch 600 :rotation-registry rot-reg}}
             b-gossip {:type :p2p-broadcast :p2p-broadcast? true :from ed-spki :subnet-id "bitecho.org/welcome-01"}
@@ -663,7 +663,19 @@
                                                       {:max-v 2 :supports-v2? true :source :probe}))))
         bob-send (hub-dispatch/handle-command (:state acc) {"cmd" "send" "session_id" sid "text" (str "hi-alice-" seed-str)} bob-sk)
         bob-env (first (:net-envelopes bob-send))
-        bob-wire (fressian/encode-wire (extract-gossip-msg (:net-envelopes bob-send)))
+        bob-dsa (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "bob-dsa-" seed-str))))
+        bob-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key bob-dsa)))
+        bob-v2-signed (core-mesh/wrap-agent-event-detailed
+                       (:event bob-env) bob-pub bob-sk nil
+                       {:envelope-v2-emit? true
+                        :mldsa65-signer {:signer-alg :mldsa65 :principal-id bob-pid
+                                         :signer-pk (:public-key bob-dsa)
+                                         :signer-sk (:private-key bob-dsa)}
+                        :env2-state (assoc-in (env2/init-peer-wire-caps {:emit-v2? true})
+                                              [:peer-caps relay-url] {:min-v 1 :max-v 2})
+                        :peer-id relay-url
+                        :epoch 363500})
+        bob-wire (core-mesh/encode-agent-envelope-wire (:envelope bob-v2-signed))
         alice-identity {:pubkey-hex alice-pub
                         :privkey-bytes alice-sk
                         :principal-id alice-pid

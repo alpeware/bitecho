@@ -5,7 +5,9 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.sieve.core :as sieve]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -19,27 +21,46 @@
 ;; Helpers
 ;; -----------------------------------------------------------------------------
 
+(defn- sign-v2-event
+  [kp event]
+  (let [signer (env2-h/signer-for-key (:private kp))
+        env0 (-> (env2/sample-envelope-v2 :rpc/call {:from (:principal-id signer) :epoch 100})
+                 (assoc :net env2/default-net-uri
+                        :body {:id "call-001"
+                               :op :bitecho.env2/agent-event
+                               :payload {:event event}}))]
+    (:envelope (env2/sign-envelope-v2 env0 signer))))
+
 (defn- make-signed-envelope
   [kp recipient text]
   (let [sender (basalt/bytes->hex (:public kp))
-        payload (fressian/utf8->bytes text)
-        sig (crypto/sign (:private kp) payload)
-        sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
-    {:sender sender
-     :recipient recipient
-     :payload payload
-     :signature sig-hex}))
+        payload (fressian/utf8->bytes text)]
+    (sign-v2-event kp {:type :sealed-message
+                       :recipient recipient
+                       :sender sender
+                       :payload payload})))
+
+(defn- sign-v2-gossip
+  [kp msg]
+  (let [signer (env2-h/signer-for-key (:private kp))
+        cid (env2/canonical-gossip-content-id msg)
+        base (env2/sample-envelope-v2 :gossip/msg {:from (:principal-id signer) :epoch 100})
+        env0 (assoc base
+                    :id cid
+                    :net env2/default-net-uri
+                    :body {:kind :receive-gossip
+                           :subnet "global"
+                           :msg-id cid
+                           :seq 1
+                           :body msg})]
+    (:envelope (env2/sign-envelope-v2 env0 signer))))
 
 (defn- make-signed-gossip-envelope
   [kp text burn-amt msg-id]
-  (let [sender (basalt/bytes->hex (:public kp))
-        payload (fressian/utf8->bytes text)
+  (let [payload (fressian/utf8->bytes text)
         msg (cond-> (sieve/wrap-message payload (:private kp) (:public kp) burn-amt)
               msg-id (assoc :message-id msg-id))]
-    {:type :receive-gossip
-     :sender sender
-     :message msg
-     :signature (basalt/bytes->hex (crypto/sign (:private kp) (fressian/encode-canonical msg)))}))
+    (sign-v2-gossip kp msg)))
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Generative Property: Deduplication & Monotonic Delivery
@@ -69,24 +90,26 @@
 ;; 2. Generative Property: Proof-of-Possession Poll & Replay Rejection
 ;; -----------------------------------------------------------------------------
 
-(defspec ^{:doc "Property 2: Proof-of-Possession (PoP) verify-poll-request strictly authenticates key possession, rejects clock skew > max-skew-ms, and rejects nonce replay fail-closed."}
+(defspec ^{:doc "Property 2: Proof-of-Possession (PoP) verify-poll-request strictly authenticates key possession, rejects epoch skew > max-skew-epochs, and rejects nonce replay fail-closed."}
   prop-poll-proof-of-possession-and-replay 50
   (for-all [since-seq gen/nat
-            skew-delta (gen/choose 1 60000)]
+            skew-delta (gen/choose 1 60)]
            (let [kp (crypto/generate-keypair)
                  pub (basalt/bytes->hex (:public kp))
                  now-ms 1000000
-                 ts-valid (+ now-ms skew-delta)
-                 ts-expired (+ now-ms 500000) ;; > 300,000 max skew
+                 srv-ep 1000
+                 ep-valid (+ srv-ep skew-delta)
+                 ep-expired (+ srv-ep 500)
                  nonce-1 "test-nonce-1"
-                 sig-valid (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq since-seq :timestamp-ms ts-valid :nonce nonce-1})
-                 sig-expired (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq since-seq :timestamp-ms ts-expired :nonce nonce-1})
-                 st0 (relay/init-relay-state)
+                 sig-valid (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq since-seq :poll-epoch ep-valid :nonce nonce-1})
+                 sig-expired (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq since-seq :poll-epoch ep-expired :nonce "nonce-skew"})
+                 st0 (relay/init-relay-state {:current-epoch srv-ep})
           ;; Valid poll
                  r1 (relay/reduce-relay st0 {:type :relay-poll
                                              :pubkey pub
                                              :since-seq since-seq
-                                             :timestamp-ms ts-valid
+                                             :poll-epoch ep-valid
+                                             :current-epoch srv-ep
                                              :nonce nonce-1
                                              :signature sig-valid
                                              :now-ms now-ms})
@@ -94,15 +117,17 @@
                  r-replay (relay/reduce-relay (:state r1) {:type :relay-poll
                                                            :pubkey pub
                                                            :since-seq since-seq
-                                                           :timestamp-ms ts-valid
+                                                           :poll-epoch ep-valid
+                                                           :current-epoch srv-ep
                                                            :nonce nonce-1
                                                            :signature sig-valid
                                                            :now-ms now-ms})
-          ;; Clock skew exceeded
+          ;; Epoch skew exceeded
                  r-skew (relay/reduce-relay st0 {:type :relay-poll
                                                  :pubkey pub
                                                  :since-seq since-seq
-                                                 :timestamp-ms ts-expired
+                                                 :poll-epoch ep-expired
+                                                 :current-epoch srv-ep
                                                  :nonce "nonce-skew"
                                                  :signature sig-expired
                                                  :now-ms now-ms})]
@@ -137,11 +162,12 @@
                  ack-target (- max-seq 2)
           ;; Send ack for ack-target
                  ack-nonce (str "ack-nonce-" total-count)
-                 ack-sig (relay/sign-poll-request (:private kp-recip) {:pubkey recip-pub :since-seq ack-target :timestamp-ms 2000 :nonce ack-nonce})
+                 ack-sig (relay/sign-poll-request-v2 (:private kp-recip) {:pubkey recip-pub :since-seq ack-target :poll-epoch 100 :nonce ack-nonce})
                  ack-res (relay/reduce-relay final-st {:type :relay-ack
                                                        :pubkey recip-pub
                                                        :ack-seq ack-target
-                                                       :timestamp-ms 2000
+                                                       :poll-epoch 100
+                                                       :current-epoch 100
                                                        :nonce ack-nonce
                                                        :signature ack-sig
                                                        :now-ms 2000})
@@ -174,11 +200,10 @@
   (testing "Envelopes with tampered signatures or malformed payloads are rejected fail-closed"
     (let [st0 (relay/init-relay-state)
           kp (crypto/generate-keypair)
-          bogus-sig (apply str (repeat 128 "0"))
-          env {:sender (basalt/bytes->hex (:public kp))
-               :recipient (basalt/bytes->hex (:public kp))
-               :payload (fressian/utf8->bytes "tampered")
-               :signature bogus-sig}
+          env0 (make-signed-envelope kp (basalt/bytes->hex (:public kp)) "tampered")
+          orig-hex (get-in env0 [:proof :sig])
+          bad-sig (str (if (= \0 (first orig-hex)) "1" "0") (subs orig-hex 1))
+          env (assoc-in env0 [:proof :sig] bad-sig)
           res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 1000})]
       (is (false? (:ok? res)))
       (is (= :invalid-signature (:error res)))
@@ -223,11 +248,9 @@
           kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           payload (fressian/utf8->bytes "tx-payload")
-          sig (crypto/sign (:private kp) payload)
-          env {:type :transfer
-               :sender pub
-               :payload payload
-               :signature (if (string? sig) sig (basalt/bytes->hex sig))}
+          env (sign-v2-event kp {:type :lock-intent
+                                 :sender pub
+                                 :payload payload})
           res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 1000})]
       (is (true? (:ok? res)))
       (is (= "forwarded-validator-only" (get-in res [:response "status"])))
@@ -238,7 +261,7 @@
 
 (deftest test-broadcast-ttl-eviction
   (testing "F-Relay-6: Broadcasts older than 24h TTL are evicted on submit and filtered on poll"
-    (let [st0 (relay/init-relay-state {:ttl-ms 1000})
+    (let [st0 (relay/init-relay-state {:ttl-ms 1000 :current-epoch 100})
           kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           env1 (make-signed-envelope kp "*" "bcast-old")
@@ -247,12 +270,13 @@
           ;; 2000ms later (> ttl 1000ms), submit second broadcast
           s2 (:state (relay/reduce-relay s1 {:type :relay-submit :envelope env2 :now-ms 3000}))
           ;; Poll at now-ms 3500
-          sig (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq 0 :timestamp-ms 3500 :nonce "nonce-poll"})
+          sig (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq 0 :poll-epoch 100 :nonce "nonce-poll"})
           poll-res (relay/reduce-relay s2 {:type :relay-poll
                                            :pubkey pub
                                            :since-seq 0
                                            :since-broadcast-seq 0
-                                           :timestamp-ms 3500
+                                           :poll-epoch 100
+                                           :current-epoch 100
                                            :nonce "nonce-poll"
                                            :signature sig
                                            :now-ms 3500})
@@ -261,24 +285,23 @@
       (is (= 1 (count bcasts)) "Only fresh broadcast returned on poll"))))
 
 (deftest test-poll-skew-and-nonce-rate-limiting
-  (testing "F-Relay-7: ts <= 0 rejected with :poll-skew-exceeded, active nonces >= max-nonces rejected with :poll-rate-limited"
-    (let [st0 (relay/init-relay-state {:max-nonces 2 :max-skew-ms 10000})
+  (testing "F-Relay-7: missing poll-epoch rejected with :legacy-wallclock-auth-retired, active nonces >= max-nonces rejected with :poll-rate-limited"
+    (let [st0 (relay/init-relay-state {:max-nonces 2 :max-skew-epochs 10 :current-epoch 100})
           kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
           now-ms 1000000
-          ;; 1. ts = 0
-          sig0 (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq 0 :timestamp-ms 0 :nonce "n0"})
-          r0 (relay/reduce-relay st0 {:type :relay-poll :pubkey pub :timestamp-ms 0 :nonce "n0" :signature sig0 :now-ms now-ms})
+          ;; 1. missing poll-epoch -> retired
+          r0 (relay/reduce-relay st0 {:type :relay-poll :pubkey pub :timestamp-ms 0 :nonce "n0" :signature "00" :now-ms now-ms})
           ;; 2. poll 1 and poll 2
-          sig1 (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq 0 :timestamp-ms now-ms :nonce "n1"})
-          r1 (relay/reduce-relay st0 {:type :relay-poll :pubkey pub :timestamp-ms now-ms :nonce "n1" :signature sig1 :now-ms now-ms})
-          sig2 (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq 0 :timestamp-ms now-ms :nonce "n2"})
-          r2 (relay/reduce-relay (:state r1) {:type :relay-poll :pubkey pub :timestamp-ms now-ms :nonce "n2" :signature sig2 :now-ms now-ms})
+          sig1 (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq 0 :poll-epoch 100 :nonce "n1"})
+          r1 (relay/reduce-relay st0 {:type :relay-poll :pubkey pub :poll-epoch 100 :current-epoch 100 :nonce "n1" :signature sig1 :now-ms now-ms})
+          sig2 (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq 0 :poll-epoch 100 :nonce "n2"})
+          r2 (relay/reduce-relay (:state r1) {:type :relay-poll :pubkey pub :poll-epoch 100 :current-epoch 100 :nonce "n2" :signature sig2 :now-ms now-ms})
           ;; 3. poll 3 exceeds capacity 2
-          sig3 (relay/sign-poll-request (:private kp) {:pubkey pub :since-seq 0 :timestamp-ms now-ms :nonce "n3"})
-          r3 (relay/reduce-relay (:state r2) {:type :relay-poll :pubkey pub :timestamp-ms now-ms :nonce "n3" :signature sig3 :now-ms now-ms})]
+          sig3 (relay/sign-poll-request-v2 (:private kp) {:pubkey pub :since-seq 0 :poll-epoch 100 :nonce "n3"})
+          r3 (relay/reduce-relay (:state r2) {:type :relay-poll :pubkey pub :poll-epoch 100 :current-epoch 100 :nonce "n3" :signature sig3 :now-ms now-ms})]
       (is (false? (:ok? r0)))
-      (is (= :poll-skew-exceeded (:error r0)))
+      (is (= :legacy-wallclock-auth-retired (:error r0)))
       (is (true? (:ok? r1)))
       (is (true? (:ok? r2)))
       (is (false? (:ok? r3)))
@@ -329,14 +352,14 @@
   (for-all [msg-count (gen/choose 3 8)]
            (let [kp (crypto/generate-keypair)
                  recip (basalt/bytes->hex (:public (crypto/generate-keypair)))
-                 st0 (relay/init-relay-state {:max-total-queued-bytes 600})
+                 st0 (relay/init-relay-state {:max-total-queued-bytes 20000})
                  final-st (reduce (fn [st idx]
                                     (let [env (make-signed-envelope kp recip (str "msg-" idx "-" (apply str (repeat 20 "a"))))
                                           res (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms (+ 1000 idx)})]
                                       (:state res)))
                                   st0
                                   (range msg-count))]
-             (and (<= (relay/total-queued-bytes final-st) 600)
+             (and (<= (relay/total-queued-bytes final-st) 20000)
                   (pos? (get-in final-st [:diagnostics :submitted] 0))))))
 
 (deftest test-signaling-burn-floor-and-gossip-deduplication
@@ -363,12 +386,8 @@
       (is (= 1 (count (:broadcasts st1))))
 
       ;; Re-submit same gossip message wrapped in another agent envelope (e.g. forwarded by validator)
-      (let [sender2 (basalt/bytes->hex (:public kp2))
-            gossip-msg (:message env1)
-            env2 {:type :receive-gossip
-                  :sender sender2
-                  :message gossip-msg
-                  :signature (basalt/bytes->hex (crypto/sign (:private kp2) (fressian/encode-canonical gossip-msg)))}
+      (let [gossip-msg (get-in env1 [:body :body])
+            env2 (sign-v2-gossip kp2 gossip-msg)
             r2 (relay/reduce-relay st1 {:type :relay-submit :envelope env2 :from-validator? true :now-ms 2000})]
         (is (true? (:ok? r2)))
         (is (true? (:duplicate? r2)))
@@ -415,17 +434,17 @@
           (is (= 1 (:relay-seq (first user-inbox))))
 
           ;; 3. Poll by user delivers the validator snapshot envelope
-          (let [ts 1050
-                nonce "poll-nonce-1"
-                sig-poll (relay/sign-poll-request (:private kp-user)
-                                                  {:pubkey user-pub
-                                                   :since-seq 0
-                                                   :timestamp-ms ts
-                                                   :nonce nonce})
+          (let [nonce "poll-nonce-1"
+                sig-poll (relay/sign-poll-request-v2 (:private kp-user)
+                                                     {:pubkey user-pub
+                                                      :since-seq 0
+                                                      :poll-epoch 42
+                                                      :nonce nonce})
                 poll-res (relay/reduce-relay st1 {:type :relay-poll
                                                   :pubkey user-pub
                                                   :since-seq 0
-                                                  :timestamp-ms ts
+                                                  :poll-epoch 42
+                                                  :current-epoch 42
                                                   :nonce nonce
                                                   :signature sig-poll
                                                   :now-ms 1050})]

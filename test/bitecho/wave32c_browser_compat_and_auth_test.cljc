@@ -5,17 +5,19 @@
             [clojure.test :refer [deftest is testing]]))
 
 (deftest wave32c-v1-compat-large-collection-and-symbol-test
-  (testing "default v1-compat decode-browser-wire-bounded accepts >1024 collection entries and symbols"
+  (testing "BIP-060 Wave 3A: strict v2 decode-browser-wire-bounded rejects >1024 collection entries and symbols fail-closed"
     (let [large-vec (vec (range 1200))
           wire-large (fressian/encode-wire {:type :query-chain-state-res
                                             :entries large-vec})
           res-large (browser/decode-browser-wire-bounded wire-large)]
-      (is (true? (:ok? res-large)))
-      (is (= 1200 (count (get-in res-large [:value :entries])))))
+      (is (false? (:ok? res-large)))
+      (is (= :rejected (:env2-kind res-large)))
+      (is (some? (:diagnose res-large))))
     (let [wire-sym (fressian/encode-wire {:type :test-sym :sym 'bitecho/alpha})
           res-sym (browser/decode-browser-wire-bounded wire-sym)]
-      (is (true? (:ok? res-sym)))
-      (is (= 'bitecho/alpha (get-in res-sym [:value :sym]))))))
+      (is (false? (:ok? res-sym)))
+      (is (= :rejected (:env2-kind res-sym)))
+      (is (some? (:diagnose res-sym))))))
 
 (deftest wave32c-one-arity-v2-enforces-strict-bounds-test
   (testing "1-arity production path enforces strict v2 bounds automatically on :v 2 frames"
@@ -67,7 +69,7 @@
        (let [src (slurp "src/bitecho/shell/browser.cljc")]
          (is (str/includes? src "(when (true? (:ok? dec-res))"))
          (is (str/includes? src "unsupported-raw-payload-type"))
-         (is (str/includes? src "fressian/default-v1-compat-decode-opts"))
+         (is (not (str/includes? src "fressian/default-v1-compat-decode-opts")))
          (is (str/includes? src "fressian/default-bounded-decode-opts"))))
      (testing "on-validator-channel-open! emits diagnose events instead of silently swallowing register-home-set failures"
        (let [src (slurp "src/bitecho/browser_main.cljs")]

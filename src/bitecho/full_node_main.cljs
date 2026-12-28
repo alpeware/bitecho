@@ -2224,9 +2224,6 @@
                                      (if (= :staged-missing (:kind gate-res))
                                        (swap! (:shell-atom rt) core-infra/record-shell-diagnostic (:diagnose gate-res))
                                        (apply-shell-event! (:shell-atom rt) (:diagnose gate-res)))))
-            :on-legacy-wallclock! (fn [gate-res]
-                                    (when (and (:shell-atom rt) (:auth-diagnose gate-res))
-                                      (apply-shell-event! (:shell-atom rt) (:auth-diagnose gate-res))))
             :send-json! (fn [st hdrs body]
                           (doseq [[k v] hdrs] (.setHeader res k v))
                           (send-json! res st body))
@@ -3275,7 +3272,7 @@
       (do
         (.writeHead res 204 #js {"Access-Control-Allow-Origin" "*"
                                  "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
-                                 "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Epoch, X-Bitecho-Poll-Epoch, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Ts, X-Bitecho-Blob-Epoch, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Ts, X-Bitecho-Read-Epoch, X-Bitecho-Read-Nonce"})
+                                 "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Epoch, X-Bitecho-Poll-Epoch, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms, X-Bitecho-Ack-Seq, X-Bitecho-Ack-Broadcast-Seq, X-Bitecho-Blob-Cid, X-Bitecho-Blob-Epoch, X-Bitecho-Blob-Sig, X-Bitecho-Read-Sig, X-Bitecho-Read-Epoch, X-Bitecho-Read-Nonce"})
         (.end res))
 
       (str/starts-with? raw-path "/relay/v1/")

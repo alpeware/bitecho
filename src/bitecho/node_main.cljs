@@ -704,25 +704,23 @@
               ep (long (or (get-in st [:account :finalized-epoch]) (:finalized-epoch st) (:epoch st) 0))]
           (when (pos? ep) ep)))))
 
-(defn- run-node-relay-with-v1-fallback!
-  [sa path run-once! done]
-  (run-once!
-   false
-   (fn [res ep-used]
-     (if (and ep-used
-              (map? res)
-              (false? (if (contains? res :ok) (:ok res) (get res "ok")))
-              (relay/should-fallback-poll-auth-v1?
-               {:status (or (:status res) (get res "status"))
-                :error (or (:error res) (get res "error"))
-                :reason (or (:reason res) (get res "reason"))
-                :auth-v2? (boolean (or (:auth_v2 res) (get res "auth_v2")))}))
-       (do
-         (when sa
-           (swap! sa core-infra/bump-diagnostic-counter :poll-auth-v1-n1-fallback))
-         (emit-stderr-diagnose! {:reason :poll-auth-v1-n1-fallback :path path})
-         (run-once! true (fn [res2 _] (done res2))))
-       (done res)))))
+(defn- fetch-cold-node-epoch!
+  "Cold-boot safety: fetches synced consensus epoch from `<relay-base>/statusz?format=json`
+   when local state has `synced-epoch == 0`."
+  [relay-url state-atom on-ep]
+  (let [base (relay/normalize-relay-base-url relay-url)]
+    (if-not base
+      (on-ep nil)
+      (http-get-json!
+       (str base "/statusz?format=json") {"Accept" "application/json"} 4000
+       (fn [res]
+         (let [ep (long (or (when (map? res)
+                              (or (:finalized_epoch res) (:finalized-epoch res) (:epoch res)
+                                  (get res "finalized_epoch") (get res "finalized-epoch") (get res "epoch")))
+                            0))]
+           (when (and (pos? ep) state-atom)
+             (swap! state-atom assoc :epoch ep))
+           (on-ep (when (pos? ep) ep))))))))
 
 (defn- with-promise-or-cb
   [cb start!]
@@ -753,19 +751,16 @@
           done))))))
 
 (defn- node-relay-opts-and-cbs
-  [opts path extra-cbs]
-  (let [ep (synced-poll-epoch-from-opts opts)]
-    [(cond-> (or opts {}) ep (assoc :poll-epoch ep))
-     (merge {:bytes-pred fressian/bytes?
-             :bytes->hex fressian/bytes->hex
-             :now-ms #(.now js/Date)
-             :gen-nonce #(fressian/bytes->hex (crypto/random-bytes 16))
-             :run-with-v1-fallback! (fn [attempt! on-done]
-                                      (run-node-relay-with-v1-fallback! (:state-atom opts) path attempt! on-done))}
-            extra-cbs)]))
+  [opts ep extra-cbs]
+  [(cond-> (or opts {}) ep (assoc :poll-epoch ep))
+   (merge {:bytes-pred fressian/bytes?
+           :bytes->hex fressian/bytes->hex
+           :now-ms #(.now js/Date)
+           :gen-nonce #(fressian/bytes->hex (crypto/random-bytes 16))}
+          extra-cbs)])
 
 (def poll-relay-envelopes!
-  "Polls HTTP relay at `relay-url` via `ln-shared/poll-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
+  "Polls HTTP relay at `relay-url` via `ln-shared/poll-relay-envelopes!` with strict v2 PoP auth."
   (fn
     ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil nil))
     ([relay-url pubkey privkey arg]
@@ -775,15 +770,19 @@
     ([relay-url pubkey privkey opts cb]
      (with-promise-or-cb cb
        (fn [done]
-         (let [[eff-opts cbs]
-               (node-relay-opts-and-cbs
-                opts "/relay/v1/poll"
-                {:send-poll! (fn [spec headers timeout-ms on-res]
-                               (http-get-json! (:url spec) headers timeout-ms #(on-res % (:ep-used spec))))})]
-           (ln-shared/poll-relay-envelopes! relay-url pubkey privkey eff-opts cbs done)))))))
+         (let [run! (fn [ep]
+                      (let [[eff-opts cbs]
+                            (node-relay-opts-and-cbs
+                             opts ep
+                             {:send-poll! (fn [spec headers timeout-ms on-res]
+                                            (http-get-json! (:url spec) headers timeout-ms on-res))})]
+                        (ln-shared/poll-relay-envelopes! relay-url pubkey privkey eff-opts cbs done)))]
+           (if-let [ep (synced-poll-epoch-from-opts opts)]
+             (run! ep)
+             (fetch-cold-node-epoch! relay-url (:state-atom opts) run!))))))))
 
 (def ack-relay-envelopes!
-  "Acknowledges envelopes up to `up-to-seq` via `ln-shared/ack-relay-envelopes!` with Wave 11A v2 PoP auth and N-1 v1 retry."
+  "Acknowledges envelopes up to `up-to-seq` via `ln-shared/ack-relay-envelopes!` with strict v2 PoP auth."
   (fn
     ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil nil))
     ([relay-url pubkey privkey up-to-seq arg]
@@ -793,17 +792,20 @@
     ([relay-url pubkey privkey up-to-seq opts cb]
      (with-promise-or-cb cb
        (fn [done]
-         (let [[eff-opts cbs]
-               (node-relay-opts-and-cbs
-                opts "/relay/v1/ack"
-                {:send-ack! (fn [spec timeout-ms on-res]
-                              (http-post-json!
-                               (:url spec) (js/JSON.stringify (clj->js (:body-map spec)))
-                               (dissoc (:headers spec) "Content-Type") timeout-ms
-                               (fn [res-str]
-                                 (on-res (or (when res-str (read-json-str res-str)) {:ok false :error "network-or-timeout"})
-                                         (:ep-used spec)))))})]
-           (ln-shared/ack-relay-envelopes! relay-url pubkey privkey up-to-seq eff-opts cbs done)))))))
+         (let [run! (fn [ep]
+                      (let [[eff-opts cbs]
+                            (node-relay-opts-and-cbs
+                             opts ep
+                             {:send-ack! (fn [spec timeout-ms on-res]
+                                           (http-post-json!
+                                            (:url spec) (js/JSON.stringify (clj->js (:body-map spec)))
+                                            (dissoc (:headers spec) "Content-Type") timeout-ms
+                                            (fn [res-str]
+                                              (on-res (or (when res-str (read-json-str res-str)) {:ok false :error "network-or-timeout"})))))})]
+                        (ln-shared/ack-relay-envelopes! relay-url pubkey privkey up-to-seq eff-opts cbs done)))]
+           (if-let [ep (synced-poll-epoch-from-opts opts)]
+             (run! ep)
+             (fetch-cold-node-epoch! relay-url (:state-atom opts) run!))))))))
 
 (def fetch-relay-chain-state!
   "Fetches chain-state and bootstrap info from `relay-url` via `ln-shared/fetch-relay-chain-state!`."
@@ -1556,15 +1558,12 @@
         (long ep)))))
 
 (defn- node-read-auth-headers
-  "Signs BIP A Wave 2 (U5) / Wave 10B `X-Bitecho-Read-Sig` headers when signing credentials
-   are available. Emits v2 `X-Bitecho-Read-Epoch` when synced `epoch > 0` (unless `force-v1?`),
-   else legacy v1."
+  "Signs strict v2 `X-Bitecho-Read-Epoch` + `X-Bitecho-Read-Sig` headers when signing credentials
+   and a positive synced `epoch` are available."
   ([pubkey-hex privkey-or-provider method path subnet]
-   (node-read-auth-headers pubkey-hex privkey-or-provider method path subnet nil false))
+   (node-read-auth-headers pubkey-hex privkey-or-provider method path subnet nil))
   ([pubkey-hex privkey-or-provider method path subnet epoch]
-   (node-read-auth-headers pubkey-hex privkey-or-provider method path subnet epoch false))
-  ([pubkey-hex privkey-or-provider method path subnet epoch force-v1?]
-   (when (and (ln-shared/non-blank-str? pubkey-hex) (some? privkey-or-provider))
+   (when (and epoch (ln-shared/non-blank-str? pubkey-hex) (some? privkey-or-provider))
      (let [signer (cond
                     (fn? privkey-or-provider) privkey-or-provider
                     (instance? js/Uint8Array privkey-or-provider) privkey-or-provider
@@ -1577,19 +1576,9 @@
           {:method method
            :path path
            :subnet subnet
-           :timestamp-ms ts
            :epoch epoch
-           :nonce nonce
-           :force-v1? (boolean force-v1?)})
+           :nonce nonce})
          (catch :default _ nil))))))
-
-(defn- record-node-http-auth-v1-fallback!
-  [state-atom kind path]
-  (when state-atom
-    (swap! state-atom core-infra/bump-diagnostic-counter :http-auth-v1-n1-fallback))
-  (emit-stderr-diagnose! {:reason :http-auth-v1-n1-fallback
-                          :kind (name kind)
-                          :path (str (or path ""))}))
 
 (defn- bytes->utf8-safe
   [bs]
@@ -1599,31 +1588,22 @@
       (catch :default _ nil))))
 
 (defn- node-http-get-bytes-signed!
-  "Wave 10B-r2: Executes `http-get-bytes!` with v2 `X-Bitecho-Read-Epoch` when synced; if an N-1
-   Wave 9 relay rejects with an exact legacy 403 signature (`should-fallback-http-auth-v1?`),
-   records counted Rule 5 `:http-auth-v1-n1-fallback` and retries ONCE with legacy v1."
+  "Executes `http-get-bytes!` with strict v2 `X-Bitecho-Read-Epoch` auth (cold-boot fetches
+   epoch from `/statusz?format=json` when unsynced)."
   [state-atom url proxy-url timeout-ms extra-opts {:keys [pk sk method path subnet]} cb]
   (let [m (or method "GET")
-        ep (node-synced-epoch state-atom)
         has-creds? (and (ln-shared/non-blank-str? pk) (some? sk))
-        run-once!
-        (fn [force-v1? on-res]
-          (let [hdrs (when has-creds?
-                       (node-read-auth-headers pk sk m path subnet ep force-v1?))
-                merged-opts (cond-> (or extra-opts {})
-                              (seq hdrs) (update :headers #(merge (or % {}) hdrs)))]
-            (http-get-bytes! url proxy-url timeout-ms (when (seq merged-opts) merged-opts) on-res)))]
-    (run-once!
-     false
-     (fn [res]
-       (if (and has-creds? ep
-                (not (:ok? res))
-                (core-infra/should-fallback-http-auth-v1?
-                 {:kind :read :status (:status res) :body-str (bytes->utf8-safe (:bytes res))}))
-         (do
-           (record-node-http-auth-v1-fallback! state-atom :read path)
-           (run-once! true cb))
-         (cb res))))))
+        run! (fn [ep]
+               (let [hdrs (when has-creds?
+                            (node-read-auth-headers pk sk m path subnet ep))
+                     merged-opts (cond-> (or extra-opts {})
+                                   (seq hdrs) (update :headers #(merge (or % {}) hdrs)))]
+                 (http-get-bytes! url proxy-url timeout-ms (when (seq merged-opts) merged-opts) cb)))]
+    (if-let [ep (node-synced-epoch state-atom)]
+      (run! ep)
+      (if has-creds?
+        (fetch-cold-node-epoch! url state-atom run!)
+        (run! nil)))))
 
 (defn- node-http-get-string-signed!
   "Wave 10B-r2: UTF-8 string variant of `node-http-get-bytes-signed!` with single-shot N-1 v1 fallback."
@@ -1690,7 +1670,6 @@
     :on-legacy-fallback! (fn [reason]
                            (emit-stderr-diagnose! {:reason :capability-publish-legacy-http-fallback
                                                    :detail (str (or reason "legacy-http-fallback"))}))
-    :on-v1-fallback! #(record-node-http-auth-v1-fallback! state-atom :blob "/artifact/v1/blob")
     :post-legacy-blob! (fn [url bs hdrs on-b] (http-post-bytes-detailed! url bs hdrs 15000 on-b))
     :post-legacy-pointer! (fn [url edn on-p] (http-post-bytes-detailed! url edn {"Content-Type" "application/edn"} 15000 on-p))}
    cb))
@@ -1945,25 +1924,19 @@
         :http-post-blob-fn
         (fn [blob done]
           (let [blob-buf (.from js/Buffer (:blob/bytes blob))
-                ep (node-synced-epoch state-atom)
-                post! (fn post! [force-v1?]
+                post! (fn [ep]
                         (let [auth-hdrs (core-infra/sign-http-blob-auth
                                          #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date)
-                                         (cond-> {:epoch ep} force-v1? (assoc :force-v1? true)))]
+                                         {:epoch ep})]
                           (node-http-request!
                            (str base-url "/artifact/v1/blob") "POST"
                            (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
                                    "X-Bitecho-Blob-Cid" (:blob/cid blob) "X-Bitecho-Pubkey" own-pk
                                    "Content-Length" (.-length blob-buf)} auth-hdrs)
-                           blob-buf 10000
-                           (fn [b-res]
-                             (if (and (not force-v1?) ep (not (:ok? b-res))
-                                      (core-infra/should-fallback-http-auth-v1?
-                                       {:kind :blob :status (:status b-res) :body-str (bytes->utf8-safe (:body-buf b-res))}))
-                               (do (record-node-http-auth-v1-fallback! state-atom :blob "/artifact/v1/blob")
-                                   (post! true))
-                               (done b-res))))))]
-            (post! false)))
+                           blob-buf 10000 done)))]
+            (if-let [ep (node-synced-epoch state-atom)]
+              (post! ep)
+              (fetch-cold-node-epoch! base-url state-atom post!))))
         :http-post-pointer-fn
         (fn [ptr done]
           (let [ptr-buf (.from js/Buffer

@@ -325,8 +325,12 @@
                                                   env2/default-net-uri)
                                      :dtls-attestation dtls-att})
                            v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
-                           msg (when (:ok? dec-res)
-                                 (if v2? (:envelope dec-res) (:v1-message dec-res)))]
+                           msg (if v2?
+                                 (:envelope dec-res)
+                                 (when (#{:env2-v1-wire-retired :wire-size-exceeded :env2-forbidden-wire-backref} (:error dec-res))
+                                   (let [v (:value (fressian/decode-wire-bounded (:payload evt) (assoc fressian/default-bounded-decode-opts :max-raw-bytes fressian/max-wire-decompressed-bytes :allow-backrefs? true)))]
+                                     (when (and (map? v) (not (env2/envelope-v2-candidate-map? v)))
+                                       (env2/strip-forged-dtls-attestation v)))))]
                        (cond
                          (not (map? msg))
                          (apply-event! peer-conns peer-hex

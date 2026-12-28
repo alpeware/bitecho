@@ -202,7 +202,7 @@
                  req-id gen-req-id
                  ev-type (gen/elements [:rpc-req :receive-gossip :broadcast :register-home-set :p2p-link-bind])]
                 (let [v1-env (make-fake-v1-agent-envelope pk ev-type req-id)
-                      v1-bytes (fressian/encode-wire v1-env)
+                      v1-bytes (fressian/encode-canonical v1-env)
                       ;; 1. rpc/envelope_v2
                       e2-bytes-res (env2/decode-inbound-wire-v1-or-v2 v1-bytes {})
                       e2-map-res (env2/decode-inbound-wire-v1-or-v2 v1-env {})
@@ -222,15 +222,15 @@
                       br-dec (browser/decode-browser-wire-bounded v1-bytes)
                       br-in (browser/record-browser-inbound-env2-event
                              {:light-state {:diagnostics {}}} v1-env :v1 nil {:authenticated? true})
-                      ;; 6. Non-agent protocol payloads preserved
+                      ;; 6. Non-agent protocol payloads rejected fail-closed on strict v2 decode-inbound-wire-v1-or-v2
                       snap-res (env2/decode-inbound-wire-v1-or-v2
-                                (fressian/encode-wire {:type :chain-state-snapshot :epoch 10 :state-root pk}) {})
+                                (fressian/encode-canonical {:type :chain-state-snapshot :epoch 10 :state-root pk}) {})
                       chunk-res (env2/decode-inbound-wire-v1-or-v2
-                                 (fressian/encode-wire {:type :chunk :cid pk :offset 0}) {})
+                                 (fressian/encode-canonical {:type :chunk :cid pk :offset 0}) {})
                       cons-res (env2/decode-inbound-wire-v1-or-v2
-                                (fressian/encode-wire {:type :vote :epoch 10 :view 1 :block-cid pk}) {})
+                                (fressian/encode-canonical {:type :vote :epoch 10 :view 1 :block-cid pk}) {})
                       ctrl-res (env2/decode-inbound-wire-v1-or-v2
-                                (fressian/encode-wire {:type :keepalive}) {})
+                                (fressian/encode-canonical {:type :keepalive}) {})
                       ;; 7. Internal converters preserved
                       req-v1 {:bitecho/type :rpc-req :type :rpc-req :req-id req-id :op :chain-state :payload {}}
                       res-v1 {:bitecho/type :rpc-res :type :rpc-res :req-id req-id :op :chain-state :ok? true :data {}}]
@@ -262,11 +262,11 @@
                    (true? (:last-env2-downgrade-rejected? br-in))
                    (= :env2-v1-wire-retired (:last-env2-downgrade-reason br-in))
                    (= 1 (long (get-in br-in [:light-state :diagnostics :env2-rejected-count] 0)))
-                   ;; 6. Non-agent protocol payloads preserved
-                   (true? (:ok? snap-res))
-                   (true? (:ok? chunk-res))
-                   (true? (:ok? cons-res))
-                   (true? (:ok? ctrl-res))
+                   ;; 6. BIP-060 Wave 3A: strict v2 decode-inbound-wire-v1-or-v2 rejects all non-v2 frames fail-closed
+                   (= :env2-v1-wire-retired (:error snap-res))
+                   (= :env2-v1-wire-retired (:error chunk-res))
+                   (= :env2-v1-wire-retired (:error cons-res))
+                   (= :env2-v1-wire-retired (:error ctrl-res))
                    ;; 7. Internal converters preserved
                    (= req-v1 (env2/internal-call->v1-req (env2/v1-req->internal-call req-v1)))
                    (= res-v1 (env2/internal-reply->v1-res (env2/v1-res->internal-reply res-v1)))

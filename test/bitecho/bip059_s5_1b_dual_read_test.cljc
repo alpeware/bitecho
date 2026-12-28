@@ -197,19 +197,21 @@
         (is (false? (:ok? res)))
         (is (= :env2-polyglot-rejected (:error res)))))
 
-    (testing "Gate G-A: Retired v1 agent frames fail closed with :env2-v1-wire-retired while non-agent payloads strip forged :dtls-attestation"
+    (testing "BIP-060 Wave 3A: All non-v2 wire frames fail closed with :env2-v1-wire-retired + :fx/diagnose"
       (let [res-v1 (env2/decode-inbound-wire-v1-or-v2 v1-msg {})
             non-agent {:type :checkpoint-response :epoch 332100 :dtls-attestation {:forged true}
                        :nested {"dtls_attestation" {:forged true}}}
-            res-na (env2/decode-inbound-wire-v1-or-v2 non-agent {})]
+            res-na (env2/decode-inbound-wire-v1-or-v2 non-agent {})
+            stripped (env2/strip-forged-dtls-attestation non-agent)]
         (is (false? (:ok? res-v1)))
         (is (= :env2-v1-wire-retired (:error res-v1)))
-        (is (true? (:ok? res-na)))
-        (is (= 1 (:wire-version res-na)))
-        (is (not (contains? (:v1-message res-na) :dtls-attestation)))
-        (is (not (contains? (get-in res-na [:v1-message :nested]) "dtls_attestation")))))
+        (is (seq (:effects res-v1)))
+        (is (false? (:ok? res-na)))
+        (is (= :env2-v1-wire-retired (:error res-na)))
+        (is (not (contains? stripped :dtls-attestation)))
+        (is (not (contains? (:nested stripped) "dtls_attestation")))))
 
-    (testing "Vector H1: 192 KiB v1 :artifact-blob-chunk-res & 200 KiB v1 :checkpoint-response decode cleanly"
+    (testing "BIP-060 Wave 3A: Raw non-v2 frames fail closed on strict v2 decode-inbound-wire-v1-or-v2"
       (let [chunk-v1 {:type :artifact-blob-chunk-res
                       :cid (apply str (repeat 64 "a"))
                       :offset 0
@@ -217,24 +219,17 @@
             snap-v1 {:type :checkpoint-response
                      :epoch 332100
                      :snapshot (u8-bytes (repeat 204800 9))}
-            r-chunk (env2/decode-inbound-wire-v1-or-v2 (fr/encode-wire chunk-v1) {})
-            r-snap (env2/decode-inbound-wire-v1-or-v2 (fr/encode-wire snap-v1) {})]
-        (is (true? (:ok? r-chunk)))
-        (is (= 1 (:wire-version r-chunk)))
-        (is (= :artifact-blob-chunk-res (get-in r-chunk [:v1-message :type])))
-        (is (true? (:ok? r-snap)))
-        (is (= 1 (:wire-version r-snap)))
-        (is (= :checkpoint-response (get-in r-snap [:v1-message :type])))))
+            r-chunk (env2/decode-inbound-wire-v1-or-v2 (fr/encode-canonical chunk-v1) {})
+            r-snap (env2/decode-inbound-wire-v1-or-v2 (fr/encode-canonical snap-v1) {})]
+        (is (false? (:ok? r-chunk)))
+        (is (= :env2-v1-wire-retired (:error r-chunk)))
+        (is (false? (:ok? r-snap)))
+        (is (= :env2-v1-wire-retired (:error r-snap)))))
 
     (testing "Lumen M3: :v 2 frame with 1200-element vector (> max-collection-len 1024) fails closed"
       (let [big-v2 (build-signed-v2-rpc-call pqc-signer {:args {:items (vec (range 1200))}})
             big-bytes (fr/encode-canonical big-v2)
-            r-dual (env2/decode-wire-dual big-bytes {:allow-backrefs? true
-                                                     :max-collection-len 65536
-                                                     :max-nodes 131072})
             r-in (env2/decode-inbound-wire-v1-or-v2 big-bytes {:net-uri env2/default-net-uri})]
-        (is (false? (:ok? r-dual)))
-        (is (= :wire-collection-len-exceeded (:error r-dual)))
         (is (false? (:ok? r-in)))
         (is (= :wire-collection-len-exceeded (:error r-in)))))
 

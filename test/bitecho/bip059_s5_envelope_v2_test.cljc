@@ -356,32 +356,31 @@
         (is (= :env2-invalid-cap (:error (env2/validate-envelope-v2 (assoc base :cap {:min-v 3 :max-v 2}) {:from-wire? true}))))
         (is (= :env2-invalid-cap (:error (env2/validate-envelope-v2 (assoc base :cap {:unknown 1}) {:from-wire? true})))))
 
-      ;; M3: decode-wire-dual with {:allow-backrefs? true} (v1 compat) MUST STILL reject v2 backrefs!
+      ;; M3: decode-envelope-v2-wire MUST STILL reject v2 backrefs even if caller passes :allow-backrefs? true!
       (let [v2-with-backref (let [sample (env2/sample-envelope-v2 :rpc/call {:epoch 331000})
                                   raw (env2/canonical-envelope-v2-bytes sample)]
                               ;; Prepend PUT_PRIORITY_CACHE (205) so Fressian decodes identical map via cache!
                               (fressian/concat-bytes (make-bytes [205]) raw))
-            r-dual-br (env2/decode-wire-dual v2-with-backref {:class :standard :allow-backrefs? true})]
-        (is (not (:ok? r-dual-br)))
-        (is (= :env2-forbidden-wire-backref (:error r-dual-br))))
+            r-br (env2/decode-envelope-v2-wire v2-with-backref {:class :standard :allow-backrefs? true})]
+        (is (not (:ok? r-br)))
+        (is (= :env2-forbidden-wire-backref (:error r-br))))
 
-      ;; Polyglot ban on decode-wire-dual
+      ;; Polyglot ban & v1 retirement on strict decode-inbound-wire-v1-or-v2 / decode-envelope-v2-wire
       (let [poly1 (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}})
             poly2 (fressian/encode-canonical {:type :gossip :v 1 :payload "hi"})
             v1-clean (fressian/encode-canonical {:bitecho/type :rpc-req :type :rpc-req :req-id "r1" :op :chain-state :payload {}})
             v2-clean (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 :rpc/call {:epoch 331000}))
-            r-poly1 (env2/decode-wire-dual poly1 {:class :standard})
-            r-poly2 (env2/decode-wire-dual poly2 {:class :standard})
-            r-v1 (env2/decode-wire-dual v1-clean {:class :standard})
-            r-v2 (env2/decode-wire-dual v2-clean {:class :standard})]
+            r-poly1 (env2/decode-envelope-v2-wire poly1 {:class :standard})
+            r-poly2 (env2/decode-envelope-v2-wire poly2 {:class :standard})
+            r-v1 (env2/decode-inbound-wire-v1-or-v2 v1-clean {})
+            r-v2 (env2/decode-envelope-v2-wire v2-clean {:class :standard})]
         (is (not (:ok? r-poly1)))
         (is (= :env2-polyglot-rejected (:error r-poly1)))
         (is (not (:ok? r-poly2)))
         (is (= :env2-polyglot-rejected (:error r-poly2)))
         (is (not (:ok? r-v1)))
         (is (= :env2-v1-wire-retired (:error r-v1)))
-        (is (:ok? r-v2))
-        (is (= :v2 (:wire-version r-v2)))))))
+        (is (:ok? r-v2))))))
 
 ;; =============================================================================
 ;; 4. Two-Tier Pin Table: No Unauth Poisoning, Alias Closure, Tier A Survival & Rule 4 Lifecycle

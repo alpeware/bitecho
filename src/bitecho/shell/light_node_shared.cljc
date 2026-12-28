@@ -5266,42 +5266,30 @@
   (let [pk-hex (if ((:bytes-pred io) pubkey) ((:bytes->hex io) pubkey) (str pubkey))
         sub-coll (when-let [s (:subnets opts)] (if (coll? s) (vec s) [(str s)]))
         sub-hdr (when (seq sub-coll) (str/join "," sub-coll))
-        poll-ep (:poll-epoch opts)]
-    ((:run-with-v1-fallback! io)
-     (fn [force-v1? on-res]
-       (let [spec (relay/build-relay-poll-request
-                   relay-url pk-hex privkey
-                   (cond-> (assoc opts
-                                  :timestamp-ms ((:now-ms io))
-                                  :nonce (if (and (not force-v1?) (:nonce opts))
-                                           (:nonce opts)
-                                           ((:gen-nonce io)))
-                                  :force-v1? (boolean force-v1?))
-                     poll-ep (assoc :poll-epoch poll-ep)
-                     (seq sub-coll) (assoc :subnets sub-coll)))
-             headers (cond-> (:headers spec)
-                       sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
-         ((:send-poll! io) spec headers (+ (or (kget opts :timeout-ms :wait-ms) 0) 5000) on-res)))
-     on-done)))
+        poll-ep (:poll-epoch opts)
+        spec (relay/build-relay-poll-request
+              relay-url pk-hex privkey
+              (cond-> (assoc opts
+                             :timestamp-ms ((:now-ms io))
+                             :nonce (or (:nonce opts) ((:gen-nonce io))))
+                poll-ep (assoc :poll-epoch poll-ep)
+                (seq sub-coll) (assoc :subnets sub-coll)))
+        headers (cond-> (:headers spec)
+                  sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
+    ((:send-poll! io) spec headers (+ (or (kget opts :timeout-ms :wait-ms) 0) 5000) on-done)))
 
 (defn ack-relay-envelopes!
-  "CPS-capable cross-platform HTTP relay acker with Wave 11A v2 PoP auth and N-1 v1 fallback."
+  "CPS-capable cross-platform HTTP relay acker with strict v2 PoP auth."
   [relay-url pubkey privkey up-to-seq opts io on-done]
   (let [pk-hex (if ((:bytes-pred io) pubkey) ((:bytes->hex io) pubkey) (str pubkey))
-        poll-ep (:poll-epoch opts)]
-    ((:run-with-v1-fallback! io)
-     (fn [force-v1? on-res]
-       (let [spec (relay/build-relay-ack-request
-                   relay-url pk-hex privkey up-to-seq
-                   (cond-> (assoc opts
-                                  :timestamp-ms ((:now-ms io))
-                                  :nonce (if (and (not force-v1?) (:nonce opts))
-                                           (:nonce opts)
-                                           ((:gen-nonce io)))
-                                  :force-v1? (boolean force-v1?))
-                     poll-ep (assoc :poll-epoch poll-ep)))]
-         ((:send-ack! io) spec (or (:timeout-ms opts) 5000) on-res)))
-     on-done)))
+        poll-ep (:poll-epoch opts)
+        spec (relay/build-relay-ack-request
+              relay-url pk-hex privkey up-to-seq
+              (cond-> (assoc opts
+                             :timestamp-ms ((:now-ms io))
+                             :nonce (or (:nonce opts) ((:gen-nonce io))))
+                poll-ep (assoc :poll-epoch poll-ep)))]
+    ((:send-ack! io) spec (or (:timeout-ms opts) 5000) on-done)))
 
 (defn fetch-relay-chain-state!
   "CPS-capable cross-platform HTTP relay chain-state fetcher via `relay/build-relay-chain-state-request`."
@@ -6221,7 +6209,7 @@
    routes via signed `storage-rpc-put-artifact!` primary, fails closed on payment/enforce
    errors, and falls back to signed HTTP blob+pointer with v2->v1 auth retry + Rule 5 diagnostics."
   [state-atom eff-verb res relay-url
-   {:keys [bytes-pred send-http-rpc! synced-epoch-fn on-legacy-fallback! on-v1-fallback!
+   {:keys [bytes-pred send-http-rpc! synced-epoch-fn on-legacy-fallback!
            post-legacy-blob! post-legacy-pointer! storage-rpc-put!]}
    on-done]
   (let [pub-art (hub-storage/extract-publishable-pointer-artifact @state-atom eff-verb res)
@@ -6244,38 +6232,25 @@
                     ptr-url (str base "/artifact/v1/pointer")
                     ptr-edn (pr-str (:pointer pub-art))
                     ep (when synced-epoch-fn (synced-epoch-fn state-atom))
-                    post-blob!
-                    (fn post-blob! [force-v1?]
-                      (let [auth-hdrs (when (and blob-signer blob-pk blob-cid)
-                                        (core-infra/sign-http-blob-auth
-                                         blob-signer blob-pk blob-cid (now-ms)
-                                         (cond-> {:epoch ep} force-v1? (assoc :force-v1? true))))
-                            hdrs (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
-                                        (when blob-cid {"X-Bitecho-Blob-Cid" (str blob-cid)})
-                                        auth-hdrs)]
-                        (post-legacy-blob!
-                         blob-url (:blob-bytes pub-art) hdrs
-                         (fn [b-res]
-                           (cond
-                             (and (not force-v1?) ep blob-signer blob-pk blob-cid
-                                  (core-infra/should-fallback-http-auth-v1?
-                                   {:kind :blob :status (:status b-res) :body-str (:body b-res)}))
-                             (do (when on-v1-fallback! (on-v1-fallback!))
-                                 (post-blob! true))
-
-                             (not (and (:status b-res) (<= 200 (:status b-res) 299)))
-                             (do (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] inc0)
-                                 (on-done {:ok? false :status (:status b-res) :stage :put-blob :body (:body b-res)}))
-
-                             :else
-                             (post-legacy-pointer!
-                              ptr-url ptr-edn
-                              (fn [p-res]
-                                (if-not (and (:status p-res) (<= 200 (:status p-res) 299))
-                                  (do (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] inc0)
-                                      (on-done {:ok? false :status (:status p-res) :stage :publish-pointer :body (:body p-res)}))
-                                  (on-done {:ok? true :status (:status p-res) :stage :publish-pointer})))))))))]
-                (post-blob! false)))]
+                    auth-hdrs (when (and blob-signer blob-pk blob-cid ep)
+                                (core-infra/sign-http-blob-auth
+                                 blob-signer blob-pk blob-cid (now-ms) {:epoch ep}))
+                    hdrs (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
+                                (when blob-cid {"X-Bitecho-Blob-Cid" (str blob-cid)})
+                                auth-hdrs)]
+                (post-legacy-blob!
+                 blob-url (:blob-bytes pub-art) hdrs
+                 (fn [b-res]
+                   (if-not (and (:status b-res) (<= 200 (:status b-res) 299))
+                     (do (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] inc0)
+                         (on-done {:ok? false :status (:status b-res) :stage :put-blob :body (:body b-res)}))
+                     (post-legacy-pointer!
+                      ptr-url ptr-edn
+                      (fn [p-res]
+                        (if-not (and (:status p-res) (<= 200 (:status p-res) 299))
+                          (do (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] inc0)
+                              (on-done {:ok? false :status (:status p-res) :stage :publish-pointer :body (:body p-res)}))
+                          (on-done {:ok? true :status (:status p-res) :stage :publish-pointer})))))))))]
         (if can-rpc?
           (let [st @state-atom
                 blob-map {:blob/cid blob-cid
@@ -7204,31 +7179,25 @@
         (if-not (and (map? blob) (string? cid) (not (str/blank? cid)) (some? payload))
           (on-done {:ok? false :error "artifact-blob-upload-failed" :status nil
                     :detail "missing-blob-payload" :relay-url base-url :cid (or cid resp-cid)})
-          (letfn [(attempt! [n force-v1?]
-                    (let [auth-hdrs (when (and blob-signer blob-pk cid)
+          (letfn [(attempt! [n]
+                    (let [auth-hdrs (when (and blob-signer blob-pk cid blob-epoch)
                                       (core-infra/sign-http-blob-auth
-                                       blob-signer blob-pk cid (now-ms)
-                                       (cond-> (if blob-epoch {:epoch blob-epoch} {})
-                                         force-v1? (assoc :force-v1? true))))
+                                       blob-signer blob-pk cid (now-ms) {:epoch blob-epoch}))
                           hdrs (merge {"X-Bitecho-Blob-Cid" cid} auth-hdrs)]
                       (post-http!
                        (str base-url "/artifact/v1/blob") payload media-type 30000 hdrs
                        (fn [r]
-                         (if (and (not force-v1?) blob-epoch blob-signer blob-pk
-                                  (core-infra/should-fallback-http-auth-v1?
-                                   {:kind :blob :status (:status r) :body-str (:body r)}))
-                           (attempt! n true)
-                           (let [ev (eval-resp r core-infra/evaluate-artifact-blob-upload-response {:expected-cid cid})]
-                             (cond
-                               (:ok? ev) (post-ptr!)
-                               (and (:retryable? ev) (< n max-r) schedule!)
-                               (schedule! (core-infra/compute-retry-after-delay-ms nil n) #(attempt! (inc n) false))
-                               :else (on-done (cond-> {:ok? false :status (:status ev)
-                                                       :error "artifact-blob-upload-failed"
-                                                       :detail (or (:detail ev)
-                                                                   (when-not include-confirmed-replicas?
-                                                                     (name (or (:error ev) :upload-failed)))
-                                                                   {:endpoint base-url :status (:status ev)})}
-                                                (not include-confirmed-replicas?)
-                                                (assoc :relay-url base-url :cid cid))))))))))]
-            (attempt! 0 false)))))))
+                         (let [ev (eval-resp r core-infra/evaluate-artifact-blob-upload-response {:expected-cid cid})]
+                           (cond
+                             (:ok? ev) (post-ptr!)
+                             (and (:retryable? ev) (< n max-r) schedule!)
+                             (schedule! (core-infra/compute-retry-after-delay-ms nil n) #(attempt! (inc n)))
+                             :else (on-done (cond-> {:ok? false :status (:status ev)
+                                                     :error "artifact-blob-upload-failed"
+                                                     :detail (or (:detail ev)
+                                                                 (when-not include-confirmed-replicas?
+                                                                   (name (or (:error ev) :upload-failed)))
+                                                                 {:endpoint base-url :status (:status ev)})}
+                                              (not include-confirmed-replicas?)
+                                              (assoc :relay-url base-url :cid cid)))))))))]
+            (attempt! 0)))))))

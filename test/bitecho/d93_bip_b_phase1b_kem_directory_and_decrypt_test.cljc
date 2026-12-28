@@ -369,7 +369,7 @@
                                    :burn-amount 0
                                    :epoch-master-key mk})
                       enc-env (:envelope sealed-res)
-                      wire-enc (fressian/encode-canonical enc-env)
+                      wire-enc enc-env
                       ;; State A: Keyring already has epoch master key
                       st-with-key (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
                                                                  {:subnet-id sub :epoch 200})
@@ -381,7 +381,7 @@
                       r-dup (hub-dispatch/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
                       ;; T-ENC-2: Forged outer signature rejects BEFORE keyring/dedup/fetch
                       forged-env (assoc enc-env :signature (apply str (repeat 128 "0")))
-                      r-forged (hub-dispatch/handle-wire-payload st-with-key (fressian/encode-canonical forged-env) (:privkey-bytes recv-ed) {:now-ms 10002})
+                      r-forged (hub-dispatch/handle-wire-payload st-with-key forged-env (:privkey-bytes recv-ed) {:now-ms 10002})
                       ;; State B: Missing epoch key triggers bounded :http/fetch-keybox-bundle & pending decrypt on bundle commit
                       st-cold (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
                                                              {:subnet-id sub :epoch 200})
@@ -479,7 +479,7 @@
                        :epoch 200
                        :burn-amount 0
                        :epoch-master-key mk})
-          wire-enc (fressian/encode-canonical (:envelope sealed-res))
+          wire-enc (:envelope sealed-res)
           cold-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
                                                  {:subnet-id sub :epoch 200})
                       (assoc :subscribed-subnets #{sub}
@@ -1486,8 +1486,8 @@
                                                      :suite-id sb/mti-cipher-suite
                                                      :epoch 302700 :key-epoch ep2 :seq 2 :text "locked-2"
                                                      :burn-amount 0 :epoch-master-key emk2 :timestamp-ms (+ t0 100)}))
-                                   wire1 (fressian/encode-canonical msg1)
-                                   wire2 (fressian/encode-canonical msg2)
+                                   wire1 msg1
+                                   wire2 msg2
                                    st0 (-> (hub-pers/init-light-state {:pubkey rx-pub} {:subnet-id sub :epoch 302700})
                                            (update :subscribed-subnets (fnil conj #{}) sub))
                                    ;; Locked pre-unlock ingress (:skip-keybox-fetch? true)

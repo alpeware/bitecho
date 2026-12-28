@@ -158,25 +158,20 @@
 (deftest anti-downgrade-and-cold-boot-fail-closed-test
   (testing "Blob auth: v1 signature NEVER validates as v2, and presence of X-Bitecho-Blob-Epoch NEVER downgrades to v1"
     (let [now-ms 1797947000000
-          v1-hdrs (core-infra/sign-http-blob-auth (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms)
-          ;; Present valid v1 sig + valid v1 ts alongside X-Bitecho-Blob-Epoch -> MUST fail closed on v2!
+          ;; Present forged sig + valid v1 ts alongside X-Bitecho-Blob-Epoch -> MUST fail closed on v2!
           downgrade-attempt (core-infra/verify-http-blob-auth
-                             {:pubkey (get v1-hdrs "X-Bitecho-Pubkey")
-                              :sig-hex (get v1-hdrs "X-Bitecho-Blob-Sig")
-                              :ts-str (get v1-hdrs "X-Bitecho-Blob-Ts")
+                             {:pubkey (:pub-hex test-signer)
+                              :sig-hex "00"
                               :epoch-str "336000"
                               :cid sample-cid
-                              :now-ms now-ms
                               :server-epoch 336000})
           ;; Cold-boot server (server-epoch = 0) with v2 header -> MUST fail closed retryable-unsynced, NEVER fall back to v1!
           v2-hdrs (core-infra/sign-http-blob-auth (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms {:epoch 336000})
           cold-boot (core-infra/verify-http-blob-auth
                      {:pubkey (get v2-hdrs "X-Bitecho-Pubkey")
                       :sig-hex (get v2-hdrs "X-Bitecho-Blob-Sig")
-                      :ts-str (str now-ms)
                       :epoch-str (get v2-hdrs "X-Bitecho-Blob-Epoch")
                       :cid sample-cid
-                      :now-ms now-ms
                       :server-epoch 0})]
       (is (false? (:ok? downgrade-attempt)))
       (is (= :invalid-blob-signature (:error downgrade-attempt)))
@@ -184,20 +179,16 @@
       (is (= :server-epoch-unsynced (:error cold-boot)))
       (is (true? (:retryable? cold-boot)))))
 
-  (testing "Read auth: v1 signature NEVER validates as v2, v2 signature NEVER validates as v1, and cold-boot fails closed"
+  (testing "Read auth: forged v1 signature NEVER validates as v2, v2 without epoch fails closed as retired, and cold-boot fails closed"
     (let [now-ms 1797947000000
-          v1-hdrs (core-infra/sign-http-read-auth
-                   (:priv-bytes test-signer) (:pub-hex test-signer)
-                   {:method "GET" :path "/artifact/v1/list" :subnet "bitecho.org/dev"
-                    :timestamp-ms now-ms :nonce "n-v1"})
           v2-hdrs (core-infra/sign-http-read-auth
                    (:priv-bytes test-signer) (:pub-hex test-signer)
                    {:method "GET" :path "/artifact/v1/list" :subnet "bitecho.org/dev"
                     :timestamp-ms now-ms :epoch 336000 :nonce "n-v2"})
           v1-as-v2 (core-infra/verify-http-read-auth
-                    {:pubkey (get v1-hdrs "X-Bitecho-Pubkey")
-                     :sig-hex (get v1-hdrs "X-Bitecho-Read-Sig")
-                     :ts-str (get v1-hdrs "X-Bitecho-Read-Ts")
+                    {:pubkey (:pub-hex test-signer)
+                     :sig-hex "00"
+                     :ts-str (str now-ms)
                      :epoch-str "336000"
                      :nonce "n-v1"
                      :method "GET" :path "/artifact/v1/list" :subnet "bitecho.org/dev"
@@ -220,42 +211,35 @@
       (is (false? (:ok? v1-as-v2)))
       (is (= :invalid-read-signature (:error v1-as-v2)))
       (is (false? (:ok? v2-as-v1)))
-      (is (= :invalid-read-signature (:error v2-as-v1)))
+      (is (= :legacy-wallclock-auth-retired (:error v2-as-v1)))
       (is (false? (:ok? cold-boot)))
       (is (= :server-epoch-unsynced (:error cold-boot)))
       (is (true? (:retryable? cold-boot))))))
 
 (deftest n-minus-1-legacy-v1-dual-accept-and-counted-rule5-diagnostics-test
-  (testing "Legacy v1 blob & read headers still succeed during N-1 rollout and emit counted Rule 5 diagnostics"
+  (testing "BIP-060 Wave 3A: Legacy v1 wall-clock blob & read headers fail closed with :legacy-wallclock-auth-retired + :fx/diagnose"
     (let [now-ms 1797947000000
-          blob-v1 (core-infra/sign-http-blob-auth (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms)
           blob-res (core-infra/verify-http-blob-auth
-                    {:pubkey (get blob-v1 "X-Bitecho-Pubkey")
-                     :sig-hex (get blob-v1 "X-Bitecho-Blob-Sig")
-                     :ts-str (get blob-v1 "X-Bitecho-Blob-Ts")
+                    {:pubkey (:pub-hex test-signer)
+                     :sig-hex "00"
+                     :ts-str (str now-ms)
                      :cid sample-cid
                      :now-ms now-ms
                      :server-epoch 336000})
-          read-v1 (core-infra/sign-http-read-auth
-                   (:priv-bytes test-signer) (:pub-hex test-signer)
-                   {:method "GET" :path "/artifact/v1/pointer" :subnet "bitecho.org/dev"
-                    :timestamp-ms now-ms :nonce "legacy-1"})
           read-res (core-infra/verify-http-read-auth
-                    {:pubkey (get read-v1 "X-Bitecho-Pubkey")
-                     :sig-hex (get read-v1 "X-Bitecho-Read-Sig")
-                     :ts-str (get read-v1 "X-Bitecho-Read-Ts")
-                     :nonce (get read-v1 "X-Bitecho-Read-Nonce")
+                    {:pubkey (:pub-hex test-signer)
+                     :sig-hex "00"
+                     :ts-str (str now-ms)
+                     :nonce "legacy-1"
                      :method "GET" :path "/artifact/v1/pointer" :subnet "bitecho.org/dev"
                      :now-ms now-ms
                      :server-epoch 336000})]
-      (is (true? (:ok? blob-res)))
-      (is (= :v1 (:auth-version blob-res)))
-      (is (true? (:legacy-wallclock? blob-res)))
-      (is (= :legacy-wallclock-blob-auth (get-in blob-res [:diagnose :reason])))
-      (is (true? (:ok? read-res)))
-      (is (= :v1 (:auth-version read-res)))
-      (is (true? (:legacy-wallclock? read-res)))
-      (is (= :legacy-wallclock-read-auth (get-in read-res [:diagnose :reason]))))))
+      (is (false? (:ok? blob-res)))
+      (is (= :legacy-wallclock-auth-retired (:error blob-res)))
+      (is (= :fx/diagnose (get-in blob-res [:diagnose :fx/type])))
+      (is (false? (:ok? read-res)))
+      (is (= :legacy-wallclock-auth-retired (:error read-res)))
+      (is (= :fx/diagnose (get-in read-res [:diagnose :fx/type]))))))
 
 (deftest malformed-and-out-of-range-epoch-headers-fail-closed-test
   (testing "Negative, zero, non-numeric, and huge BigInt epoch strings fail closed without throwing"
@@ -293,67 +277,41 @@
 (defspec ^{:doc "Wave 10B-r2: should-fallback-http-auth-v1? NEVER falls back on non-403 statuses or Wave 10+ epoch/skew/sig/nonce/acl errors."}
   prop-http-auth-v1-fallback-fail-closed-on-wave10-and-non-403 100
   (prop/for-all [kind (gen/elements [:read :blob])
-                 status (gen/elements [200 400 401 403 404 429 500 503])
-                 w10-err (gen/elements ["invalid-read-epoch"
-                                        "read-epoch-skew-exceeded"
-                                        "invalid-read-signature"
-                                        "http-read-nonce-replayed"
-                                        "http-read-nonce-rate-limited"
-                                        "invalid-blob-epoch"
-                                        "blob-epoch-skew-exceeded"
-                                        "invalid-blob-signature"
-                                        "storage-rpc-enforcement-required"
-                                        "server-epoch-unsynced"
-                                        "not-in-allowlist"])]
-                (let [body-direct (str "{\"ok\":false,\"error\":\"" w10-err "\"}")
-                      body-reason (str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"reason\":\"" w10-err "\"}")]
-                  (and (false? (core-infra/should-fallback-http-auth-v1?
-                                {:kind kind :status status :body-str body-direct}))
-                       (false? (core-infra/should-fallback-http-auth-v1?
-                                {:kind kind :status status :body-str body-reason}))
-                       (if (not= 403 status)
-                         (and (false? (core-infra/should-fallback-http-auth-v1?
-                                       {:kind :read :status status :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"}))
-                              (false? (core-infra/should-fallback-http-auth-v1?
-                                       {:kind :read :status status :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"}))
-                              (false? (core-infra/should-fallback-http-auth-v1?
-                                       {:kind :blob :status status :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"})))
-                         true)))))
+                 ts-str (gen/elements ["1797947000000" "0" "" nil])]
+                (let [r (if (= kind :read)
+                          (core-infra/verify-http-read-auth
+                           {:pubkey (:pub-hex test-signer) :sig-hex "00" :ts-str ts-str
+                            :nonce "n1" :method "GET" :path "/artifact/v1/pointer"
+                            :subnet "chat/test" :server-epoch 336200})
+                          (core-infra/verify-http-blob-auth
+                           {:pubkey (:pub-hex test-signer) :sig-hex "00" :ts-str ts-str
+                            :cid sample-cid :server-epoch 336200}))]
+                  (and (false? (:ok? r))
+                       (= :legacy-wallclock-auth-retired (:error r))
+                       (= :fx/diagnose (get-in r [:diagnose :fx/type]))))))
 
-(deftest http-auth-v1-fallback-narrow-n1-signatures-and-force-v1-test
-  (testing "should-fallback-http-auth-v1? returns true ONLY on exact Wave 9 N-1 403 rejection signatures"
-    ;; Read N-1: Wave 9 relay returns bare 403 {"ok":false,"error":"subnet-read-denied"} (no reason) OR invalid-read-timestamp
-    (is (true? (core-infra/should-fallback-http-auth-v1?
-                {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"})))
-    (is (true? (core-infra/should-fallback-http-auth-v1?
-                {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"})))
-    ;; Wave 10B-r2 relay ALWAYS attaches uniform anti-oracle "auth_v2": true on 403 subnet-read-denied -> NEVER fallback!
-    (is (false? (core-infra/should-fallback-http-auth-v1?
-                 {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"auth_v2\":true}"})))
-    (is (false? (core-infra/should-fallback-http-auth-v1?
-                 {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"reason\":\"invalid-read-epoch\"}"})))
-    (is (false? (core-infra/should-fallback-http-auth-v1?
-                 {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"reason\":\"not-in-allowlist\"}"})))
-    ;; Blob N-1: ONLY invalid-blob-timestamp on 403
-    (is (true? (core-infra/should-fallback-http-auth-v1?
-                {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"})))
-    (is (false? (core-infra/should-fallback-http-auth-v1?
-                 {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"})))
-    (is (false? (core-infra/should-fallback-http-auth-v1?
-                 {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"storage-rpc-enforcement-required\"}"}))))
-  (testing "sign-http-read-auth and sign-http-blob-auth honor :force-v1? true even when :epoch > 0"
+(deftest http-auth-v1-retired-fail-closed-test
+  (testing "BIP-060 Wave 3A: sign-http-read-auth and sign-http-blob-auth strictly emit v2 epoch headers and never emit legacy v1 Ts headers"
     (let [now-ms 1797947000000
           r-hdrs (core-infra/sign-http-read-auth
                   (:priv-bytes test-signer) (:pub-hex test-signer)
                   {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
-                   :timestamp-ms now-ms :epoch 336200 :nonce "n1-fallback-1" :force-v1? true})
+                   :timestamp-ms now-ms :epoch 336200 :nonce "v2-only-1"})
           b-hdrs (core-infra/sign-http-blob-auth
                   (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms
-                  {:epoch 336200 :force-v1? true})]
-      (is (nil? (get r-hdrs "X-Bitecho-Read-Epoch")))
-      (is (= (str now-ms) (get r-hdrs "X-Bitecho-Read-Ts")))
-      (is (nil? (get b-hdrs "X-Bitecho-Blob-Epoch")))
-      (is (= (str now-ms) (get b-hdrs "X-Bitecho-Blob-Ts"))))))
+                  {:epoch 336200})
+          r-no-ep (core-infra/sign-http-read-auth
+                   (:priv-bytes test-signer) (:pub-hex test-signer)
+                   {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
+                    :timestamp-ms now-ms :nonce "v2-no-ep"})
+          b-no-ep (core-infra/sign-http-blob-auth
+                   (:priv-bytes test-signer) (:pub-hex test-signer) sample-cid now-ms {})]
+      (is (= "336200" (get r-hdrs "X-Bitecho-Read-Epoch")))
+      (is (nil? (get r-hdrs "X-Bitecho-Read-Ts")))
+      (is (= "336200" (get b-hdrs "X-Bitecho-Blob-Epoch")))
+      (is (nil? (get b-hdrs "X-Bitecho-Blob-Ts")))
+      (is (empty? r-no-ep))
+      (is (empty? b-no-ep)))))
 
 (deftest read-nonce-behind-head-epoch-and-cold-boot-503-acl-test
   (testing "Behind-head client epoch (server-epoch - skew) stays protected in replay table for full server skew window"

@@ -156,10 +156,12 @@
            (catch :default _ nil))
       (try (let [e (edn/read-string ptxt)] (when (map? e) e))
            (catch :default _ nil))))
-(defn- attach-read-auth-headers! [base signer pk m-str path subnet ts ep nonce force-v1?]
-  (gobj/set base "headers" (clj->js (core-infra/sign-http-read-auth
-                                     signer pk {:method m-str :path (str (or path "")) :subnet (str (or subnet ""))
-                                                :timestamp-ms ts :epoch ep :nonce nonce :force-v1? (boolean force-v1?)})))
+(defn- attach-read-auth-headers! [base signer pk m-str path subnet ep nonce]
+  (let [hdrs (core-infra/sign-http-read-auth
+              signer pk {:method m-str :path (str (or path "")) :subnet (str (or subnet ""))
+                         :epoch ep :nonce nonce})]
+    (when (seq hdrs)
+      (gobj/set base "headers" (clj->js hdrs))))
   base)
 
 (defn- resolve-direct-node-atom
@@ -4040,25 +4042,22 @@
             (.then (fn [data] (resolve (js->clj data :keywordize-keys true))))
             (.catch (fn [err] (resolve {:ok false :error (.-message err)})))))))))
 
-(defn- run-relay-poll-v2-with-v1-fallback!
-  "Shared HTTP relay runner for epoch-bound `poll-v2` requests with single-shot N-1 v1 retry."
-  [relay-url pubkey opts fallback-path build-req-fn]
+(defn- run-relay-poll-v2!
+  "Shared HTTP relay runner for strict v2 epoch-bound `poll-v2` requests (cold-boot epoch fetch)."
+  [relay-url pubkey opts build-req-fn]
   (js/Promise.
    (fn [resolve _]
      (let [pk-hex (if (fressian/bytes? pubkey) (fressian/bytes->hex pubkey) (str pubkey))
            na (:node-atom opts)
            poll-ep (or (browser/kget opts :poll-epoch :poll_epoch) (when na (browser-synced-epoch na)))
-           run-once!
-           (fn [eff-ep force-v1?]
+           exec-with-ep!
+           (fn [eff-ep]
              (let [now-ms (.now js/Date)
-                   nonce (if (and (not force-v1?) (:nonce opts))
-                           (:nonce opts)
-                           (fressian/bytes->hex (crypto/random-bytes 16)))
+                   nonce (or (:nonce opts) (fressian/bytes->hex (crypto/random-bytes 16)))
                    req (build-req-fn
                         pk-hex
-                        (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce :force-v1? (boolean force-v1?))
+                        (cond-> (assoc opts :timestamp-ms now-ms :nonce nonce)
                           eff-ep (assoc :poll-epoch eff-ep)))
-                   ep-used (:ep-used req)
                    fetch-opts (cond-> {:method (:method req)
                                        :headers (clj->js (:headers req))}
                                 (:body-map req) (assoc :body (js/JSON.stringify (clj->js (:body-map req)))))]
@@ -4066,48 +4065,29 @@
                    (.then #(let [st (gobj/get % "status")]
                              (apply-http-relay-cooldown! na st % relay-url)
                              (-> (.json %)
-                                 (.then (fn [data] {:status st :ep-used ep-used :data (js->clj data :keywordize-keys true)})))))
-                   (.catch #(do {:status nil :ep-used ep-used :data {:ok false :error (.-message %)}})))))
-           exec-with-ep!
-           (fn [eff-ep]
-             (-> (run-once! eff-ep false)
-                 (.then (fn [{:keys [status ep-used data]}]
-                          (if (and ep-used
-                                   (false? (:ok data))
-                                   (relay/should-fallback-poll-auth-v1?
-                                    {:status status
-                                     :error (:error data)
-                                     :reason (:reason data)
-                                     :auth-v2? (boolean (:auth_v2 data))}))
-                            (do
-                              (inc-ls-diag! na :poll-auth-v1-n1-fallback)
-                              (emit-diagnose-event! na {:reason "poll-auth-v1-n1-fallback" :path (str (or fallback-path ""))})
-                              (-> (run-once! eff-ep true)
-                                  (.then #(resolve (:data %)))))
-                            (resolve data))))))]
-       (if (and (nil? poll-ep) (deref-safe na) (:epoch-sync-pending? @na))
+                                 (.then (fn [data] (resolve (js->clj data :keywordize-keys true)))))))
+                   (.catch #(resolve {:ok false :error (.-message %)})))))]
+       (if (nil? poll-ep)
          (-> (fetch-cold-browser-epoch-async! na relay-url)
              (.then #(exec-with-ep! (when (pos? %) %))))
          (exec-with-ep! poll-ep))))))
 
 (defn poll-relay-envelopes!
   "Polls HTTP relay at `relay-url` for envelopes addressed to `pubkey`. Returns a Promise.
-   Wave 11A: Signs epoch-bound `poll-v2` (`X-Bitecho-Poll-Epoch`) when synced `:poll-epoch > 0`
-   (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry & Rule 5 counter."
+   Strictly signs epoch-bound `poll-v2` (`X-Bitecho-Poll-Epoch`)."
   ([relay-url pubkey privkey] (poll-relay-envelopes! relay-url pubkey privkey nil))
   ([relay-url pubkey privkey opts]
-   (run-relay-poll-v2-with-v1-fallback!
-    relay-url pubkey opts "/relay/v1/poll"
+   (run-relay-poll-v2!
+    relay-url pubkey opts
     #(relay/build-relay-poll-request relay-url %1 privkey %2))))
 
 (defn ack-relay-envelopes!
   "Acknowledges envelopes processed up to `up-to-seq` at `relay-url`. Returns a Promise.
-   Wave 11A: Signs epoch-bound `poll-v2` (`poll_epoch` / `X-Bitecho-Poll-Epoch`) when synced
-   `:poll-epoch > 0` (strictly omitted when unsynced/nil/0), with single-shot narrow N-1 v1 retry."
+   Strictly signs epoch-bound `poll-v2` (`poll_epoch` / `X-Bitecho-Poll-Epoch`)."
   ([relay-url pubkey privkey up-to-seq] (ack-relay-envelopes! relay-url pubkey privkey up-to-seq nil))
   ([relay-url pubkey privkey up-to-seq opts]
-   (run-relay-poll-v2-with-v1-fallback!
-    relay-url pubkey opts "/relay/v1/ack"
+   (run-relay-poll-v2!
+    relay-url pubkey opts
     #(relay/build-relay-ack-request relay-url %1 privkey up-to-seq %2))))
 
 (defn- next-wire-rpc-id!
@@ -5668,82 +5648,57 @@
                               (throw (ex-info "async-sign-required" sig))
                               sig)))
               ts (.now js/Date)]
-          (attach-read-auth-headers! base signer pk m-str path subnet ts ep (str ts "-" (js/Math.random)) false))
+          (attach-read-auth-headers! base signer pk m-str path subnet ep (str ts "-" (js/Math.random))))
         (catch :default _ base))
       base)))
 
 (defn browser-read-auth-fetch-opts-async
   "Async Promise variant of `browser-read-auth-fetch-opts` supporting non-extractable WebCrypto /
    WebAuthn PRF `IAsyncKeyProvider` via `kp/sign-async` as well as synchronous memory keys.
-   Resolves to `fetch` init object with `X-Bitecho-Read-Sig` headers (v2 `X-Bitecho-Read-Epoch`
-   when synced unless `force-v1?`, else legacy v1 `X-Bitecho-Read-Ts`; unsigned when locked)."
+   Resolves to `fetch` init object with strict v2 `X-Bitecho-Read-Epoch` + `X-Bitecho-Read-Sig`
+   headers when synced; unsigned when locked or unsynced."
   ([na method path subnet]
-   (browser-read-auth-fetch-opts-async na method path subnet nil false))
+   (browser-read-auth-fetch-opts-async na method path subnet nil))
   ([na method path subnet provider-override]
-   (browser-read-auth-fetch-opts-async na method path subnet provider-override false))
-  ([na method path subnet provider-override force-v1?]
    (let [m-str (str (or method "GET"))
          base #js {"method" m-str}
          {:keys [pk sk provider locked?]} (resolve-browser-read-auth-context na provider-override)
-         ep (when-not (true? force-v1?) (browser-synced-epoch na))]
-     (if-not (and (ln-shared/non-blank-str? pk) (or sk (and provider (not locked?))))
+         ep (browser-synced-epoch na)]
+     (if-not (and ep (ln-shared/non-blank-str? pk) (or sk (and provider (not locked?))))
        (js/Promise.resolve base)
        (let [ts (.now js/Date)
              nonce (str ts "-" (js/Math.random))]
          (if sk
            (try
-             (js/Promise.resolve (attach-read-auth-headers! base sk pk m-str path subnet ts ep nonce force-v1?))
+             (js/Promise.resolve (attach-read-auth-headers! base sk pk m-str path subnet ep nonce))
              (catch :default _ (js/Promise.resolve base)))
            (let [p (str (or path ""))
                  s (str (or subnet ""))
-                 msg-bytes (if ep
-                             (core-infra/http-read-auth-v2-signing-bytes m-str p s ep nonce)
-                             (core-infra/http-read-auth-signing-bytes m-str p s ts nonce))]
+                 msg-bytes (core-infra/http-read-auth-v2-signing-bytes m-str p s ep nonce)]
              (-> (js/Promise.resolve (kp/sign-async provider msg-bytes))
                  (.then #(if-not (fressian/bytes? %)
                            base
                            (do
                              (gobj/set base "headers"
-                                       (clj->js (if ep
-                                                  (core-infra/format-http-read-auth-v2-headers pk ep nonce %)
-                                                  (core-infra/format-http-read-auth-headers pk ts nonce %))))
+                                       (clj->js (core-infra/format-http-read-auth-v2-headers pk ep nonce %)))
                              base)))
                  (.catch (constantly base))))))))))
 
 (defn browser-read-auth-fetch-async!
-  "Wave 10B-r2: Executes a signed browser `fetch` using v2 `X-Bitecho-Read-Epoch` when synced;
-   if an N-1 Wave 9 relay returns an exact legacy 403 rejection (`should-fallback-http-auth-v1?`),
-   emits counted Rule 5 `:http-auth-v1-n1-fallback` and retries ONCE with legacy v1."
+  "Executes a signed browser `fetch` using strict v2 `X-Bitecho-Read-Epoch` auth (cold-boot
+   fetches epoch from `/statusz?format=json` when unsynced)."
   ([na url method path subnet]
    (browser-read-auth-fetch-async! na url method path subnet nil nil))
   ([na url method path subnet provider-override]
    (browser-read-auth-fetch-async! na url method path subnet provider-override nil))
   ([na url method path subnet provider-override fetch-fn]
    (let [do-fetch! (or fetch-fn js/fetch)
-         ep (browser-synced-epoch na)]
-     (-> (browser-read-auth-fetch-opts-async na method path subnet provider-override false)
-         (.then #(do-fetch! url %))
-         (.then (fn [resp]
-                  (if (and ep resp (= 403 (gobj/get resp "status")))
-                    (let [clone-fn (gobj/get resp "clone")
-                          probe-resp (if (fn? clone-fn) (.call clone-fn resp) resp)
-                          text-fn (when probe-resp (gobj/get probe-resp "text"))]
-                      (if-not (fn? text-fn)
-                        resp
-                        (-> (.call text-fn probe-resp)
-                            (.then (fn [body-str]
-                                     (if (core-infra/should-fallback-http-auth-v1?
-                                          {:kind :read :status 403 :body-str body-str})
-                                       (do
-                                         (inc-ls-diag! na :http-auth-v1-n1-fallback)
-                                         (emit-diagnose-event! na {:reason "http-auth-v1-n1-fallback"
-                                                                   :kind "read"
-                                                                   :path (str (or path ""))})
-                                         (-> (browser-read-auth-fetch-opts-async na method path subnet provider-override true)
-                                             (.then #(do-fetch! url %))))
-                                       resp)))
-                            (.catch (constantly resp)))))
-                    resp)))))))
+         run! #(-> (browser-read-auth-fetch-opts-async na method path subnet provider-override)
+                   (.then (fn [opts] (do-fetch! url opts))))]
+     (if (browser-synced-epoch na)
+       (run!)
+       (-> (fetch-cold-browser-epoch-async! na nil)
+           (.then (fn [_] (run!))))))))
 
 (defn- fetch-cold-browser-epoch-async!
   [na relay-base]
@@ -6868,9 +6823,7 @@
                                          (fail-fetch-unavail!)
                                          (let [blob-ts (.now js/Date)
                                                blob-ep (browser-synced-epoch na)
-                                               blob-auth-bytes (if blob-ep
-                                                                 (core-infra/http-blob-auth-v2-signing-bytes (:blob/cid blob) blob-ep)
-                                                                 (core-infra/http-blob-auth-signing-bytes (:blob/cid blob) blob-ts))]
+                                               blob-auth-bytes (core-infra/http-blob-auth-v2-signing-bytes (:blob/cid blob) (or blob-ep 0))]
                                            (-> (js/Promise.resolve (kp/sign-async provider blob-auth-bytes))
                                                (.then (fn [blob-sig]
                                                         (let [sig-chk (browser/validate-backup-blob-sig blob-sig)]
