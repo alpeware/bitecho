@@ -3059,27 +3059,21 @@
 ;; Authority-Signed Bootstrap Descriptor Verification (delegated to acyclic leaf `bootstrap-codec`)
 ;; =============================================================================
 
-(defn normalize-nodes-for-bootstrap
+(def normalize-nodes-for-bootstrap
   "Delegates to `bitecho.shell.bootstrap-codec/normalize-nodes-for-bootstrap`."
-  [nodes]
-  (boot-codec/normalize-nodes-for-bootstrap nodes))
+  boot-codec/normalize-nodes-for-bootstrap)
 
-(defn canonical-bootstrap-payload
+(def canonical-bootstrap-payload
   "Delegates to `bitecho.shell.bootstrap-codec/canonical-bootstrap-payload`."
-  [descriptor]
-  (boot-codec/canonical-bootstrap-payload descriptor))
+  boot-codec/canonical-bootstrap-payload)
 
-(defn sign-bootstrap-descriptor
+(def sign-bootstrap-descriptor
   "Delegates to `bitecho.shell.bootstrap-codec/sign-bootstrap-descriptor`."
-  [authority-signer descriptor]
-  (boot-codec/sign-bootstrap-descriptor authority-signer descriptor))
+  boot-codec/sign-bootstrap-descriptor)
 
-(defn verify-bootstrap-descriptor
+(def verify-bootstrap-descriptor
   "Delegates to `bitecho.shell.bootstrap-codec/verify-bootstrap-descriptor`."
-  ([expected-authority-pubkey descriptor current-epoch]
-   (boot-codec/verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch nil))
-  ([expected-authority-pubkey descriptor current-epoch opts]
-   (boot-codec/verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch opts)))
+  boot-codec/verify-bootstrap-descriptor)
 
 ;; =============================================================================
 ;; Wave 17A: Finalized Stage Admission Epoch & Live Envelope v2 Policy Resolver

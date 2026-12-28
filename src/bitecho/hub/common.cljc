@@ -100,6 +100,12 @@
   ([state k delta]
    (update-in state [:diagnostics k] (fnil + 0) (long delta))))
 
+(defn effective-chain-epoch
+  "Returns the best-known on-chain epoch from `:epoch` and `[:account :finalized-epoch]`."
+  [state]
+  (max (long (or (:epoch state) 0))
+       (long (or (get-in state [:account :finalized-epoch]) 0))))
+
 (def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
 
 (defn parse-json-str

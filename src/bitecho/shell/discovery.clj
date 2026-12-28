@@ -4,10 +4,13 @@
   (:require [bitecho.config :as config]
             [bitecho.fressian :as fressian]
             [bitecho.shell.bootstrap-codec :as boot-codec]
+            [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
-  (:import [java.net URI]))
+  (:import [java.net URI]
+           [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
+           [java.time Duration]))
 
 (def valid-pubkey-regex
   "Matches either a 64-hex raw public key or an 88-hex SubjectPublicKeyInfo string."
@@ -24,46 +27,28 @@
 (defn format-bootstrap-txt
   "Renders a validated bootstrap descriptor map into canonical bootstrap.txt string format."
   [desc]
-  (let [sb (StringBuilder.)]
-    (.append sb (str "Network: " (name (or (:network desc) :devnet)) "\n"))
-    (when-let [dom (:domain desc)]
-      (.append sb (str "Domain: " dom "\n")))
-    (when-let [auth-pk (:authority-pubkey desc)]
-      (.append sb (str "Authority Pubkey: " auth-pk "\n")))
-    (when-let [ie (:issued-epoch desc)]
-      (.append sb (str "Issued Epoch: " ie "\n")))
-    (when-let [ee (:expires-epoch desc)]
-      (.append sb (str "Expires Epoch: " ee "\n")))
-    (when-let [sig (:signature desc)]
-      (.append sb (str "Authority Signature: " sig "\n")))
-    (when-let [pproof (:principal-proof desc)]
-      (when (map? pproof)
-        (.append sb (str "Authority Principal Proof: "
-                         (fressian/bytes->hex (fressian/encode-wire pproof)) "\n"))))
-    (.append sb (str "Treasury Public Key: " (:treasury-pubkey desc) "\n"))
-    (.append sb (str "Custody Public Key: " (:custody-pubkey desc) "\n"))
-    (when-let [dp (:directory-pubkey desc)]
-      (.append sb (str "Directory Authority Public Key: " dp "\n")))
-    (when-let [ru (:relay-url desc)]
-      (.append sb (str "Relay URL: " ru "\n")))
-    (when (contains? desc :economy-enabled?)
-      (.append sb (str "Economy Enabled: " (boolean (:economy-enabled? desc)) "\n")))
-    (when-let [bf (:burn-floor desc)]
-      (.append sb (str "Burn Floor: " bf "\n")))
-    (when-let [msb (:min-signaling-burn desc)]
-      (.append sb (str "Min Signaling Burn: " msb "\n")))
+  (let [sb (StringBuilder.)
+        app! (fn [lbl v] (when (some? v) (.append sb (str lbl v "\n"))))]
+    (app! "Network: " (name (or (:network desc) :devnet)))
+    (run! (fn [[k lbl]] (app! lbl (get desc k)))
+          {:domain "Domain: " :authority-pubkey "Authority Pubkey: " :issued-epoch "Issued Epoch: "
+           :expires-epoch "Expires Epoch: " :signature "Authority Signature: "})
+    (when (map? (:principal-proof desc))
+      (app! "Authority Principal Proof: " (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
+    (.append sb (str "Treasury Public Key: " (:treasury-pubkey desc) "\nCustody Public Key: " (:custody-pubkey desc) "\n"))
+    (app! "Directory Authority Public Key: " (:directory-pubkey desc))
+    (app! "Relay URL: " (:relay-url desc))
+    (when (contains? desc :economy-enabled?) (app! "Economy Enabled: " (boolean (:economy-enabled? desc))))
+    (app! "Burn Floor: " (:burn-floor desc))
+    (app! "Min Signaling Burn: " (:min-signaling-burn desc))
     (.append sb "\n")
     (doseq [[node-id n] (sort-by #(name (first %)) (:nodes desc))]
-      (.append sb (str "Node: " (name node-id) "\n"))
-      (.append sb (str "Cluster Address: " (:ip n) ":" (:port n) "\n"))
-      (.append sb (str "Agent Ingress: " (:ip n) ":" (:agent-port n) "\n"))
-      (when-let [atp (:agent-tcp-port n)]
-        (.append sb (str "Agent TCP Ingress: " (:ip n) ":" atp "\n")))
-      (when-let [ih (:ingress-host n)]
-        (.append sb (str "Agent HTTPS/Proxy Ingress: " ih ":" (or (:ingress-port n) 443) "\n")))
-      (.append sb (str "Ed25519 Pubkey: " (:pubkey n) "\n"))
-      (.append sb (str "DTLS Fingerprint: " (:fingerprint n) "\n"))
-      (.append sb (str "ICE Credentials: ufrag=" (:ice-ufrag n) " pwd=" (:ice-pwd n) "\n\n")))
+      (.append sb (str "Node: " (name node-id) "\nCluster Address: " (:ip n) ":" (:port n)
+                       "\nAgent Ingress: " (:ip n) ":" (:agent-port n) "\n"))
+      (when-let [atp (:agent-tcp-port n)] (app! "Agent TCP Ingress: " (str (:ip n) ":" atp)))
+      (when-let [ih (:ingress-host n)] (app! "Agent HTTPS/Proxy Ingress: " (str ih ":" (or (:ingress-port n) 443))))
+      (.append sb (str "Ed25519 Pubkey: " (:pubkey n) "\nDTLS Fingerprint: " (:fingerprint n)
+                       "\nICE Credentials: ufrag=" (:ice-ufrag n) " pwd=" (:ice-pwd n) "\n\n")))
     (.toString sb)))
 
 (defn parse-bootstrap-descriptor
@@ -106,38 +91,8 @@
     (throw (ex-info "Unsupported descriptor format: expected EDN map or string"
                     {:error :invalid-descriptor :input str-or-map}))))
 
-(def ^:private recognized-header-prefixes
-  [#"(?i)^Network:"
-   #"(?i)^Domain:"
-   #"(?i)^Authority Pubkey:"
-   #"(?i)^Issued Epoch:"
-   #"(?i)^Expires Epoch:"
-   #"(?i)^Authority Signature:"
-   #"(?i)^Authority Principal Proof:"
-   #"(?i)^Treasury Public Key:"
-   #"(?i)^Custody Public Key:"
-   #"(?i)^Directory Authority Public Key:"
-   #"(?i)^Economy Enabled:"
-   #"(?i)^Burn Floor:"
-   #"(?i)^Min Signaling Burn:"
-   #"(?i)^Relay URL:"
-   #"(?i)^relay[=:]"
-   #"(?i)^Bootstrap Validators:"
-   #"(?i)^Connection Instructions"
-   #"(?i)^Node:"
-   #"(?i)^Cluster Address:"
-   #"(?i)^Agent Ingress:"
-   #"(?i)^Agent TCP Ingress:"
-   #"(?i)^Agent HTTPS/Proxy Ingress:"
-   #"(?i)^HTTP Diagnostics:"
-   #"(?i)^Ed25519 Pubkey:"
-   #"(?i)^DTLS Fingerprint:"
-   #"(?i)^ICE Credentials:"
-   #"(?i)^Generated:"
-   #"(?i)^Agents connect"
-   #"(?i)^\"bitecho\""
-   #"(?i)^All inbound"
-   #"(?i)^Ed25519-signed"])
+(def ^:private recognized-header-pattern
+  #"(?i)^(?:Network:|Domain:|Authority Pubkey:|Issued Epoch:|Expires Epoch:|Authority Signature:|Authority Principal Proof:|Treasury Public Key:|Custody Public Key:|Directory Authority Public Key:|Economy Enabled:|Burn Floor:|Min Signaling Burn:|Relay URL:|relay[=:]|Bootstrap Validators:|Connection Instructions|Node:|Cluster Address:|Agent Ingress:|Agent TCP Ingress:|Agent HTTPS/Proxy Ingress:|HTTP Diagnostics:|Ed25519 Pubkey:|DTLS Fingerprint:|ICE Credentials:|Generated:|Agents connect|\"bitecho\"|All inbound|Ed25519-signed)")
 
 (defn parse-bootstrap-descriptor-with-diagnostics
   "Parses a bootstrap descriptor (EDN or text) with strict validation, returning the
@@ -158,41 +113,22 @@
                           extra (remove known-keys (keys data))]
                       (mapv (fn [k] {:reason :unrecognized-key :key k :value (get data k)}) extra))
                     ;; Text descriptor line diagnostics
-                    (let [lines (str/split-lines str-or-map)]
-                      (loop [rem-lines lines
-                             acc []]
-                        (if (empty? rem-lines)
-                          acc
-                          (let [line (first rem-lines)
-                                tr (str/trim line)]
-                            (cond
-                              (str/blank? tr)
-                              (recur (rest rem-lines) acc)
-
-                              (or (str/starts-with? tr "#")
-                                  (str/starts-with? tr ";")
-                                  (str/starts-with? tr "=")
-                                  (str/starts-with? tr "-"))
-                              (recur (rest rem-lines) acc)
-
-                              ;; Optional keys with format checks
-                              (re-find #"(?i)^turn[=:]" tr)
-                              (let [val (str/trim (subs tr (if (str/includes? tr "=") (inc (str/index-of tr "=")) (inc (str/index-of tr ":")))))]
-                                (if (re-matches #"^turn:[^\s]+:[0-9]+" val)
-                                  (recur (rest rem-lines) acc)
-                                  (recur (rest rem-lines) (conj acc {:reason :malformed-optional :line tr :element :turn}))))
-
-                              (re-find #"(?i)^signal[=:]" tr)
-                              (let [val (str/trim (subs tr (if (str/includes? tr "=") (inc (str/index-of tr "=")) (inc (str/index-of tr ":")))))]
-                                (if (re-matches #"^https?://[^\s]+" val)
-                                  (recur (rest rem-lines) acc)
-                                  (recur (rest rem-lines) (conj acc {:reason :malformed-optional :line tr :element :signal}))))
-
-                              (some #(re-find % tr) recognized-header-prefixes)
-                              (recur (rest rem-lines) acc)
-
-                              :else
-                              (recur (rest rem-lines) (conj acc {:reason :unrecognized-line :line tr})))))))))
+                    (vec
+                     (keep
+                      (fn [line]
+                        (let [tr (str/trim line)]
+                          (when-not (or (str/blank? tr)
+                                        (some #(str/starts-with? tr %) ["#" ";" "=" "-"])
+                                        (re-find recognized-header-pattern tr))
+                            (if-let [[elem pat] (cond
+                                                  (re-find #"(?i)^turn[=:]" tr) [:turn #"^turn:[^\s]+:[0-9]+"]
+                                                  (re-find #"(?i)^signal[=:]" tr) [:signal #"^https?://[^\s]+"]
+                                                  :else nil)]
+                              (let [val (str/trim (subs tr (inc (or (str/index-of tr "=") (str/index-of tr ":")))))]
+                                (when-not (re-matches pat val)
+                                  {:reason :malformed-optional :line tr :element elem}))
+                              {:reason :unrecognized-line :line tr}))))
+                      (str/split-lines str-or-map)))))
                 [])]
     (assoc desc
            :diagnostics diags
@@ -209,44 +145,36 @@
    (let [remote-url? (and (string? source-or-url) (boolean (re-matches #"^https?://.*" source-or-url)))
          desc (if (map? source-or-url)
                 source-or-url
-                (let [content (if remote-url?
-                                (try
-                                  (slurp (.toURL (URI/create source-or-url)))
-                                  (catch Exception e
-                                    (let [fallback-file (io/file "devnet/bootstrap.txt")]
-                                      (if (.exists fallback-file)
-                                        (slurp fallback-file)
-                                        (throw (ex-info (str "Failed to load remote bootstrap descriptor: " (ex-message e))
-                                                        {:error :descriptor-load-failed :url source-or-url}
-                                                        e))))))
-                                (let [f (io/file source-or-url)]
-                                  (if (.exists f)
-                                    (slurp f)
-                                    (throw (ex-info (str "Bootstrap descriptor file not found: " source-or-url)
-                                                    {:error :descriptor-file-not-found :file source-or-url})))))]
-                  (parse-bootstrap-descriptor content)))
-         expected-pk (:expected-authority-pubkey opts)
-         verify-sig? (:verify-signature? opts)
-         current-epoch (:current-epoch opts)
-         req-pqc-id? (boolean (:require-pqc-identity? opts))
-         missing-expected? (if (coll? expected-pk)
-                             (empty? expected-pk)
-                             (str/blank? (str expected-pk)))
-         must-verify? (or (true? verify-sig?)
-                          (true? req-pqc-id?)
-                          (some? expected-pk)
-                          (and (not (false? verify-sig?))
+                (parse-bootstrap-descriptor
+                 (if remote-url?
+                   (try
+                     (slurp (.toURL (URI/create source-or-url)))
+                     (catch Exception e
+                       (let [f (io/file "devnet/bootstrap.txt")]
+                         (if (.exists f)
+                           (slurp f)
+                           (throw (ex-info (str "Failed to load remote bootstrap descriptor: " (ex-message e))
+                                           {:error :descriptor-load-failed :url source-or-url} e))))))
+                   (let [f (io/file source-or-url)]
+                     (if (.exists f)
+                       (slurp f)
+                       (throw (ex-info (str "Bootstrap descriptor file not found: " source-or-url)
+                                       {:error :descriptor-file-not-found :file source-or-url})))))))
+         {:keys [expected-authority-pubkey verify-signature? current-epoch require-pqc-identity?]} opts
+         missing? (if (coll? expected-authority-pubkey)
+                    (empty? expected-authority-pubkey)
+                    (str/blank? (str expected-authority-pubkey)))
+         must-verify? (or (true? verify-signature?) (true? require-pqc-identity?) (some? expected-authority-pubkey)
+                          (and (not (false? verify-signature?))
                                (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
      (when must-verify?
-       (if (and (true? verify-sig?) missing-expected?)
+       (if (and (true? verify-signature?) missing?)
          (throw (ex-info "Missing required expected-authority-pubkey for bootstrap verification"
                          {:type :UntrustedBootstrapDescriptor :error :missing-expected-authority-pubkey :descriptor desc}))
-         (let [auth-pk (or expected-pk
-                           config/default-devnet-bootstrap-authorities)
-               v-res (boot-codec/verify-bootstrap-descriptor
-                      auth-pk desc current-epoch
-                      (cond-> {}
-                        (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? req-pqc-id?)))]
+         (let [v-res (boot-codec/verify-bootstrap-descriptor
+                      (or expected-authority-pubkey config/default-devnet-bootstrap-authorities)
+                      desc current-epoch
+                      (if (contains? opts :require-pqc-identity?) {:require-pqc-identity? (boolean require-pqc-identity?)} {}))]
            (when-not (:ok? v-res)
              (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error v-res))
                              {:type :UntrustedBootstrapDescriptor :error (:error v-res) :descriptor desc}))))))
@@ -268,3 +196,47 @@
                                       {:expected-authority-pubkey expected-authority-pubkey
                                        :verify-signature? true
                                        :current-epoch current-epoch}))))
+
+(defn log-cold-epoch-diag!
+  "Logs a cold-boot `/statusz?format=json` `:fx/diagnose` event to `*err*` as JSON."
+  [diag]
+  (binding [*out* *err*]
+    (println (json/write-str {"event" "diagnose" "reason" (name (:reason diag)) "url" (:url diag) "error" (:error diag)}))))
+
+(defn- cold-epoch-fail!
+  [on-diagnose! reason url err status]
+  (let [d (cond-> {:fx/type :fx/diagnose :reason reason :url url :error err} status (assoc :status status))]
+    ((or on-diagnose! log-cold-epoch-diag!) d)
+    nil))
+
+(defn fetch-cold-jvm-epoch!
+  "Cold-boot safety: fetches synced consensus epoch from `<base>/statusz?format=json`
+   when local state has `synced-epoch == 0`. Emits counted `:fx/diagnose` events
+   (`:cold-epoch-uri-invalid`, `:cold-epoch-fetch-failed`) via `:on-diagnose!` on every failure."
+  ([url-or-base] (fetch-cold-jvm-epoch! url-or-base nil))
+  ([url-or-base {:keys [client state-atom on-diagnose! timeout-ms]}]
+   (let [raw (str url-or-base)
+         t-dur (Duration/ofMillis (long (or timeout-ms 4000)))
+         fail! (fn [reason url err status]
+                 (cold-epoch-fail! on-diagnose! reason url (if (instance? Throwable err) (or (ex-message err) (.getSimpleName (class err))) err) status))
+         base (try
+                (let [u (URI/create raw) s (.getScheme u) h (.getHost u) p (.getPort u)]
+                  (if (and (#{"http" "https"} s) (not (str/blank? h)))
+                    (str s "://" h (when (pos? p) (str ":" p)))
+                    (fail! :cold-epoch-uri-invalid raw "missing-http-scheme-or-host" nil)))
+                (catch Exception e (fail! :cold-epoch-uri-invalid raw e nil)))]
+     (when base
+       (let [u (str base "/statusz?format=json")]
+         (try
+           (let [^HttpClient c (or client (.build (.connectTimeout (HttpClient/newBuilder) t-dur)))
+                 req (.build (.GET (.header (.timeout (HttpRequest/newBuilder (URI/create u)) t-dur) "Accept" "application/json")))
+                 resp (.send c req (HttpResponse$BodyHandlers/ofString))
+                 st (.statusCode resp)]
+             (if (<= 200 st 299)
+               (let [m (json/read-str (.body resp))
+                     ep (long (or (get m "finalized_epoch") (get m "finalized-epoch") (get m "epoch") 0))]
+                 (if (pos? ep)
+                   (do (when state-atom (swap! state-atom assoc :epoch ep)) ep)
+                   (fail! :cold-epoch-fetch-failed u "non-positive-or-missing-epoch" st)))
+               (fail! :cold-epoch-fetch-failed u (str "http-status-" st) st)))
+           (catch Exception e (fail! :cold-epoch-fetch-failed u e nil))))))))

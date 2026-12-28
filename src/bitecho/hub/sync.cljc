@@ -47,12 +47,6 @@
          (assoc state :read-index (read-index/with-source-refs ri-2 state)))
        (assoc state :read-index (read-index/hydrate-read-index state))))))
 
-(defn- effective-chain-epoch
-  "Returns the best-known on-chain epoch from :epoch and [:account :finalized-epoch]."
-  [state]
-  (max (long (or (:epoch state) 0))
-       (long (or (get-in state [:account :finalized-epoch]) 0))))
-
 (defn- check-dac-spend-authorization
   "Checks whether the current state's DAC permits spending `amount` in `required-scopes`.
    Returns {:ok? true :new-dac-spend ...} on success or when no DAC is attached.
@@ -61,7 +55,7 @@
    Tracks cumulative spend per DAC ID under :dac-spend {dac-id {:epoch current-epoch :spent new-spent}}."
   [state amount required-scopes]
   (if-let [dac (:dac state)]
-    (let [curr-epoch (effective-chain-epoch state)
+    (let [curr-epoch (common/effective-chain-epoch state)
           dac-res (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
                                         :current-epoch curr-epoch
                                         :revoked-dac-ids (:revoked-dacs state)
@@ -1376,7 +1370,7 @@
           raw-amount (or (get effective-map "amount") (get effective-map "gross_amount")
                          (:amount effective-map) (:gross-amount effective-map))
           amount (when (some? raw-amount) (common/parse-long-safe raw-amount :invalid))
-          curr-ep (long (effective-chain-epoch state))
+          curr-ep (long (common/effective-chain-epoch state))
           raw-exp (or (get effective-map "expires_epoch") (get effective-map "expires-epoch")
                       (:expires_epoch effective-map) (:expires-epoch effective-map)
                       (get effective-map "timeout_epoch") (:timeout-epoch effective-map))
@@ -1710,7 +1704,7 @@
           raw-tb (or (:take-bps stored)
                      (common/parse-long-safe (or (get effective-map "take_bps") (:take-bps effective-map)) nil))
           take-bps (if (some? raw-tb) raw-tb floor-bps)
-          curr-ep (long (effective-chain-epoch state))
+          curr-ep (long (common/effective-chain-epoch state))
           burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
           replay-mismatch? (and (some? explicit-eid)
                                 (some? (:escrow-id stored))

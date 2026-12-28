@@ -66,12 +66,6 @@
   ([state err] (ok-reply state {"ok" false "error" err}))
   ([state err diag-k] (diag-err-reply state diag-k err nil nil)))
 
-(defn- effective-chain-epoch
-  "Returns the best-known on-chain epoch from `:epoch` and `[:account :finalized-epoch]`."
-  [state]
-  (max (long (or (:epoch state) 0))
-       (long (or (get-in state [:account :finalized-epoch]) 0))))
-
 (defn- effective-network-domain
   "Resolves `{:network-uri ... :network-genesis-cid ...}` for domain-separated Spend-DAC
    signatures via `config/resolve-network-uri`."
@@ -325,7 +319,7 @@
    from a claimed faucet Spend-DAC (`dac-id`, `vault-id`) to `recip-pk`.
    Attaches hex-normalized `:principal-proof` when PQC signer opts are present."
   [state {:keys [dac-id vault-id recip-pk amount nonce holder-priv privkey-bytes opts]}]
-  (let [cur-ep (effective-chain-epoch state)
+  (let [cur-ep (common/effective-chain-epoch state)
         {:keys [network-uri network-genesis-cid]} (effective-network-domain state)
         eff-nonce (str (or nonce
                            (str cur-ep "-" amount "-" (count (or (:used-spend-dac-nonces state) #{})))))
@@ -368,7 +362,7 @@
    Tracks cumulative spend per DAC ID under :dac-spend {dac-id {:epoch current-epoch :spent new-spent}}."
   [state amount required-scopes]
   (if-let [dac (:dac state)]
-    (let [curr-epoch (effective-chain-epoch state)
+    (let [curr-epoch (common/effective-chain-epoch state)
           dac-res (verify-dac dac {:expected-agent-pubkey (:pubkey state)
                                    :current-epoch curr-epoch
                                    :revoked-dac-ids (:revoked-dacs state)
@@ -476,7 +470,7 @@
                            new-state (cond-> (-> state
                                                  (assoc :transfer-seq seq-num
                                                         :pending-transfer-seq (max (long0 state :pending-transfer-seq) seq-num)
-                                                        :pending-transfer-epoch (effective-chain-epoch state)
+                                                        :pending-transfer-epoch (common/effective-chain-epoch state)
                                                         :last-transfer-hash (:transfer-hash res)
                                                         :dac-spend (:new-dac-spend dac-auth))
                                                  (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
@@ -553,7 +547,7 @@
                      (err-reply state "insufficient-balance")
                      :else
                      (let [next-intent-seq (inc (long0 state :intent-seq))
-                           curr-ep (effective-chain-epoch state)
+                           curr-ep (common/effective-chain-epoch state)
                            rid (or (cmd-get cmd-map "receipt_id" :receipt_id)
                                    (str "intent:" payer-id ":" receiver ":" amount ":" curr-ep ":" next-intent-seq))
                            take-amt (burn/calculate-settlement-take amount burn/default-settlement-take-bps)
@@ -592,7 +586,7 @@
            raw-deliv (cmd-get cmd-map "deliverable" :deliverable "preimage" :preimage)
            raw-ph (cmd-get cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash)
            raw-psrc (cmd-get cmd-map "puzzle_source" "puzzle-source" :puzzle_source :puzzle-source)
-           curr-ep (effective-chain-epoch state)
+           curr-ep (common/effective-chain-epoch state)
            raw-expires (cmd-get cmd-map "timeout_epoch" "timeout-epoch" :timeout_epoch :timeout-epoch
                                 "expires_epoch" "expires-epoch" :expires_epoch :expires-epoch)
            expires-epoch (if (some? raw-expires) (common/parse-long-safe raw-expires :invalid) (+ curr-ep 10))
@@ -789,7 +783,7 @@
                                       :payer eff-payer
                                       :deliverable-hash d-hash
                                       :puzzle-hash p-hash
-                                      :epoch (effective-chain-epoch state)
+                                      :epoch (common/effective-chain-epoch state)
                                       :escrow-id escrow-id
                                       :take-bps eff-take-bps}
                                eff-bounty-id (assoc :bounty-id eff-bounty-id))))]
@@ -818,7 +812,7 @@
                (if (and needs-pqc-proof? (not has-mldsa?))
                  (err-reply state "missing-mldsa65-keypair" :release-intent-missing-mldsa65-keypair)
                  (let [base-payload (cond-> {:type :release-intent :escrow-id escrow-id
-                                             :epoch (effective-chain-epoch state) :receipt-id (str "release:" escrow-id)}
+                                             :epoch (common/effective-chain-epoch state) :receipt-id (str "release:" escrow-id)}
                                       eff-bounty-id (assoc :bounty-id eff-bounty-id)
                                       preimage (assoc :preimage preimage)
                                       final-sig (assoc :payer-signature final-sig)
@@ -848,7 +842,7 @@
          (if (and rotated? (not has-mldsa?))
            (err-reply state "missing-mldsa65-keypair" :refund-intent-missing-mldsa65-keypair)
            (let [local-escrow (get-in state [:escrows escrow-id])
-                 current-epoch (long (effective-chain-epoch state))
+                 current-epoch (long (common/effective-chain-epoch state))
                  expires-epoch (when-let [e (cmd-get local-escrow :expires-epoch "expires-epoch" :expires_epoch "expires_epoch")]
                                  (common/parse-long-safe e nil))
                  self-pk (common/normalize-pubkey-hex (:pubkey state))
@@ -930,7 +924,7 @@
                  {"ok" true "submitted_count" (count compacted)}
                  [(common/wrap-agent-event
                    {:type :submit-vouchers :vouchers (mapv #(reduce-kv assoc {} %) compacted)
-                    :epoch (effective-chain-epoch state)}
+                    :epoch (common/effective-chain-epoch state)}
                    (:pubkey state) privkey-bytes nil opts)])))))
 
 (def ^:private default-faucet-spend-dac-cap-ech
@@ -1044,7 +1038,7 @@
          (sign-htlc-and-submit
           state "htlc-lock"
           {:type :htlc-lock :htlc-id hid :payer payer-id :receiver recv :asset-id asset :amount amt
-           :hashlock hl :timelock-epoch tl :pair-role role :epoch (effective-chain-epoch state)
+           :hashlock hl :timelock-epoch tl :pair-role role :epoch (common/effective-chain-epoch state)
            :receipt-id (str "htlc-lock:" hid)}
           {"ok" true "status" "submitted" "htlc_id" hid "payer" payer-id "receiver" recv
            "amount" amt "hashlock" hl "timelock_epoch" tl}
@@ -1066,7 +1060,7 @@
          (sign-htlc-and-submit
           state "htlc-claim"
           {:type :htlc-claim :htlc-id hid :caller caller :preimage pre
-           :epoch (effective-chain-epoch state) :receipt-id (str "htlc-claim:" hid)}
+           :epoch (common/effective-chain-epoch state) :receipt-id (str "htlc-claim:" hid)}
           {"ok" true "status" "submitted" "htlc_id" hid "caller" caller}
           privkey-bytes opts))))))
 
@@ -1081,7 +1075,7 @@
          (err-reply state "missing-htlc-id")
          (sign-htlc-and-submit
           state "htlc-refund"
-          {:type :htlc-refund :htlc-id hid :epoch (effective-chain-epoch state) :receipt-id (str "htlc-refund:" hid)}
+          {:type :htlc-refund :htlc-id hid :epoch (common/effective-chain-epoch state) :receipt-id (str "htlc-refund:" hid)}
           {"ok" true "status" "submitted" "htlc_id" hid}
           privkey-bytes opts))))))
 
@@ -1095,7 +1089,7 @@
   ([state cmd-map privkey-bytes opts]
    (let [vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
          amount (cmd-long cmd-map 0 "amount" :amount "balance" :balance)
-         cur-ep (effective-chain-epoch state)
+         cur-ep (common/effective-chain-epoch state)
          entity-uri (str (or (cmd-get cmd-map "entity_uri" "entity-uri" :entity_uri :entity-uri)
                              (str "bitecho://vault/" vault-id)))
          raw-bucket (or (cmd-get cmd-map "custody_bucket" "custody-bucket" :custody_bucket :custody-bucket) :ecosystem)
@@ -1155,7 +1149,7 @@
          raw-holder (cmd-get cmd-map "holder" "holder_pubkey" :holder :holder-pubkey)
          resolved (when raw-holder (common/resolve-counterparty state raw-holder))
          holder-pk (if (and (map? resolved) (:pubkey resolved)) (:pubkey resolved) raw-holder)
-         cur-ep (effective-chain-epoch state)
+         cur-ep (common/effective-chain-epoch state)
          cap (cmd-long cmd-map default-faucet-spend-dac-cap-ech "cap" :cap "max_amount" "max-amount" :max_amount :max-amount)
          max-bps (cmd-long cmd-map 500 "max_per_epoch_bps" "max-per-epoch-bps" :max_per_epoch_bps :max-per-epoch-bps)
          ttl (cmd-long cmd-map default-faucet-spend-dac-ttl-epochs "ttl_epochs" "ttl-epochs" :ttl_epochs :ttl-epochs)
@@ -1259,7 +1253,7 @@
                               (string? (:vault-id faucet-rec)) (not (str/blank? (:vault-id faucet-rec)))
                               (not= explicit-vault-id (:vault-id faucet-rec)))
          vault-id (if has-explicit-vault? explicit-vault-id (:vault-id faucet-rec))
-         cur-ep (effective-chain-epoch state)
+         cur-ep (common/effective-chain-epoch state)
          raw-recip (or (cmd-get cmd-map "recipient" "receiver" "to" :recipient :receiver :to) (:pubkey state))
          resolved (when raw-recip (common/resolve-counterparty state raw-recip))
          recip-pk (if (and (map? resolved) (:pubkey resolved)) (:pubkey resolved) (str raw-recip))
@@ -1325,7 +1319,7 @@
   ([state cmd-map privkey-bytes opts]
    (let [dac-id (cmd-get cmd-map "dac_id" "dac-id" :dac_id :dac-id)
          vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
-         cur-ep (effective-chain-epoch state)]
+         cur-ep (common/effective-chain-epoch state)]
      (cond
        (or (nil? dac-id) (str/blank? (str dac-id))) (err-reply state "missing-dac-id")
        (and (string? vault-id) (not (str/blank? vault-id)))
@@ -1398,7 +1392,7 @@
             ag? (= :grant-v1 (:bitecho/type attached))
             aid (if ag? (or (:grant/id attached) (grant/grant-id attached))
                     (cmd-get attached :dac-id "dac_id" "dac-id"))
-            opts (cond-> {:finalized-epoch (max (long0 state :finalized-epoch) (effective-chain-epoch state))
+            opts (cond-> {:finalized-epoch (max (long0 state :finalized-epoch) (common/effective-chain-epoch state))
                           :pinned-anchors (:trusted-dac-anchors state)
                           :network-uri network-uri
                           :require-pqc-identity? (boolean (or (:require-pqc-identity? state) (:require-pqc? state)))}

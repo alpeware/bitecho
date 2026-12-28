@@ -36,12 +36,6 @@
 (def ^:private petname-validation-reason
   "Petname must be 1-64 chars matching ^[a-zA-Z0-9._-]+$ (optional leading @) and must not be a hex pubkey or ech1... address.")
 
-(defn- effective-chain-epoch
-  "Returns the best-known on-chain epoch from :epoch and [:account :finalized-epoch]."
-  [state]
-  (max (long (or (:epoch state) 0))
-       (long (or (get-in state [:account :finalized-epoch]) 0))))
-
 ;; =============================================================================
 ;; 1. Directory Proof-of-Possession, Descriptor Validation & Signing
 ;; =============================================================================
@@ -933,7 +927,7 @@
                  (vec (for [hn (:home-set state)]
                         (if (map? hn) (name (or (:node-id hn) (:node hn) "node1")) (name hn))))
                  ["node1" "node2" "node3"])
-            ep (effective-chain-epoch state)
+            ep (common/effective-chain-epoch state)
             norm-kem (:kem-keys kem-res)
             pop-opts (cond-> {:domain norm-domain
                               :nickname norm-nick
@@ -1009,7 +1003,7 @@
                :net-envelopes []
                :stdout-events []}
               (if trusted-pub
-                (let [v-res (verify-directory-descriptor cached trusted-pub (effective-chain-epoch state))]
+                (let [v-res (verify-directory-descriptor cached trusted-pub (common/effective-chain-epoch state))]
                   (if (:ok? v-res)
                     {:state state
                      :response {"ok" true "descriptor" cached}

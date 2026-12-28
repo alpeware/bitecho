@@ -21,6 +21,16 @@
   "Current protocol and release milestone version."
   "0.23.28")
 
+(defn rolling-upgrade-compatible?
+  "Pure predicate checking whether two wire protocol versions are within the
+   rolling-upgrade compatibility window (`<= 1` step difference) and in `[1, 2]`."
+  [v1 v2]
+  (and (integer? v1)
+       (integer? v2)
+       (<= 1 (long v1) 2)
+       (<= 1 (long v2) 2)
+       (<= (let [d (- (long v1) (long v2))] (if (neg? d) (- d) d)) 1)))
+
 (def ratified-theta-star
   "Selected Monte Carlo Tokenomics v2.1 Pareto-optimal parameter vector (`BIP-009` / `P-DEPLOY-9`)."
   {:k-bps 5000

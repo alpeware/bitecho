@@ -5,211 +5,120 @@
             [bitecho.shell.discovery :as discovery]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
-
-(defn- sample-pubkey-hex
-  "Returns an 88-character SubjectPublicKeyInfo hex string for testing."
-  []
-  (basalt/bytes->hex (:public (crypto/generate-keypair))))
-
-(def gen-fingerprint
-  "Generates a valid 32-byte colon-separated uppercase hex fingerprint string."
-  (gen/fmap #(str/join ":" (map (partial format "%02X") %))
-            (gen/vector (gen/choose 0 255) 32)))
-
-(def gen-node-id
-  "Generates test node IDs."
-  (gen/elements [:node1 :node2 :node3 :node4]))
-
-(def gen-ip
-  "Generates valid IP address strings for test descriptors."
-  (gen/elements ["10.0.0.1" "192.168.1.50" "35.212.129.138" "35.206.120.143"]))
+            [clojure.test.check.properties :as prop])
+  (:import [com.sun.net.httpserver HttpHandler HttpServer]
+           [java.net InetSocketAddress]
+           [java.nio.charset StandardCharsets]))
 
 (def gen-descriptor-data
   "Generates valid bootstrap descriptor data maps for testing."
-  (gen/let [node-id gen-node-id
-            ip gen-ip
+  (gen/let [node-id (gen/elements [:node1 :node2 :node3 :node4])
+            ip (gen/elements ["10.0.0.1" "192.168.1.50" "35.212.129.138" "35.206.120.143"])
             port (gen/choose 5000 5009)
             agent-port (gen/choose 5010 5019)
             ingress-host (gen/elements [nil "node1.ingress.bitecho.org" "node2.ingress.bitecho.org"])
             ingress-port (gen/elements [nil 443 8443])
-            ufrag (gen/fmap (partial apply str) (gen/vector gen/char-alphanumeric 8))
-            pwd (gen/fmap (partial apply str) (gen/vector gen/char-alphanumeric 24))
-            fp gen-fingerprint
+            ufrag (gen/fmap #(apply str %) (gen/vector gen/char-alphanumeric 8))
+            pwd (gen/fmap #(apply str %) (gen/vector gen/char-alphanumeric 24))
+            fp (gen/fmap #(str/join ":" (map (partial format "%02X") %)) (gen/vector (gen/choose 0 255) 32))
             include-dir-pk? gen/boolean]
-    (let [pubkey (sample-pubkey-hex)
-          treasury-pk (sample-pubkey-hex)
-          custody-pk (sample-pubkey-hex)
-          dir-pk (when include-dir-pk? (sample-pubkey-hex))]
+    (let [pk #(basalt/bytes->hex (:public (crypto/generate-keypair)))]
       (cond-> {:network :devnet
-               :treasury-pubkey treasury-pk
-               :custody-pubkey custody-pk
-               :nodes {node-id (cond-> {:node-id node-id
-                                        :ip ip
-                                        :port port
-                                        :agent-port agent-port
-                                        :pubkey pubkey
-                                        :fingerprint fp
-                                        :ice-ufrag ufrag
-                                        :ice-pwd pwd}
-                                 ingress-host (assoc :ingress-host ingress-host
-                                                     :ingress-port (or ingress-port 443)))}}
-        dir-pk (assoc :directory-pubkey dir-pk)))))
-
-(defn- descriptor->txt
-  "Renders a descriptor map into bootstrap.txt format."
-  [desc]
-  (let [node (first (vals (:nodes desc)))
-        node-id (name (:node-id node))]
-    (str "Network: " (name (:network desc)) "\n"
-         "Treasury Public Key: " (:treasury-pubkey desc) "\n"
-         "Custody Public Key:  " (:custody-pubkey desc) "\n"
-         (when-let [dp (:directory-pubkey desc)]
-           (str "Directory Authority Public Key: " dp "\n"))
-         "\nBootstrap Validators:\n"
-         "--------------------------------------------------------------------------------\n"
-         "Node: " node-id " (zone-a)\n"
-         "  Cluster Address:   " (:ip node) ":" (:port node) " (UDP DataChannel)\n"
-         "  Agent Ingress:     " (:ip node) ":" (:agent-port node) " (UDP DataChannel)\n"
-         (when-let [ih (:ingress-host node)]
-           (str "  Agent HTTPS/Proxy Ingress: " ih ":" (or (:ingress-port node) 443) " (TCP DataChannel)\n"))
-         "  Ed25519 Pubkey:    " (:pubkey node) "\n"
-         "  DTLS Fingerprint:  " (:fingerprint node) "\n"
-         "  ICE Credentials:   ufrag=" (:ice-ufrag node) " pwd=" (:ice-pwd node) "\n")))
+               :treasury-pubkey (pk)
+               :custody-pubkey (pk)
+               :nodes {node-id (cond-> {:node-id node-id :ip ip :port port :agent-port agent-port
+                                        :pubkey (pk) :fingerprint fp :ice-ufrag ufrag :ice-pwd pwd}
+                                 ingress-host (assoc :ingress-host ingress-host :ingress-port (or ingress-port 443)))}}
+        include-dir-pk? (assoc :directory-pubkey (pk))))))
 
 (defspec ^{:doc "Property: parse-bootstrap-edn and parse-bootstrap-txt produce identical normalized descriptor maps"}
   prop-descriptor-parsers-parity 25
   (prop/for-all [desc-data gen-descriptor-data]
                 (let [edn-str (pr-str desc-data)
-                      txt-str (descriptor->txt desc-data)
-                      parsed-from-edn (discovery/parse-bootstrap-edn edn-str)
-                      parsed-from-txt (discovery/parse-bootstrap-txt txt-str)
-                      parsed-auto-edn (discovery/parse-bootstrap-descriptor edn-str)
-                      parsed-auto-txt (discovery/parse-bootstrap-descriptor txt-str)]
-                  (and (= parsed-from-edn parsed-from-txt)
-                       (= parsed-from-edn parsed-auto-edn)
-                       (= parsed-from-txt parsed-auto-txt)))))
+                      txt-str (discovery/format-bootstrap-txt desc-data)]
+                  (apply = (discovery/parse-bootstrap-edn edn-str)
+                         (discovery/parse-bootstrap-txt txt-str)
+                         (map discovery/parse-bootstrap-descriptor [edn-str txt-str])))))
 
 (deftest test-parse-real-devnet-descriptors
-  (testing "Parses actual devnet/bootstrap.edn cleanly"
-    (let [edn-file (io/file "devnet/bootstrap.edn")]
-      (when (.exists edn-file)
-        (let [parsed (discovery/parse-bootstrap-descriptor (slurp edn-file))]
+  (let [edn-file (io/file "devnet/bootstrap.edn")
+        txt-file (io/file "devnet/bootstrap.txt")]
+    (when (and (.exists edn-file) (.exists txt-file))
+      (let [p-edn (discovery/parse-bootstrap-descriptor (slurp edn-file))
+            p-txt (discovery/parse-bootstrap-descriptor (slurp txt-file))]
+        (is (= p-edn p-txt))
+        (doseq [[parsed node-k exp-ip exp-host] [[p-edn :node1 "35.212.129.138" "node1.ingress.bitecho.org"]
+                                                 [p-txt :node2 "35.206.120.143" "node2.ingress.bitecho.org"]]]
           (is (= :devnet (:network parsed)))
-          (is (string? (:treasury-pubkey parsed)))
-          (is (string? (:custody-pubkey parsed)))
+          (is (every? string? [(:treasury-pubkey parsed) (:custody-pubkey parsed)]))
           (is (= 6 (count (:nodes parsed))))
-          (let [n1 (get-in parsed [:nodes :node1])]
-            (is (= :node1 (:node-id n1)))
-            (is (= "35.212.129.138" (:ip n1)))
-            (is (= 5000 (:port n1)))
-            (is (= 5010 (:agent-port n1)))
-            (is (= "node1.ingress.bitecho.org" (:ingress-host n1)))
-            (is (= 443 (:ingress-port n1)))
-            (is (some? (re-matches #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$" (str (:fingerprint n1))))))))))
+          (let [n (get-in parsed [:nodes node-k])]
+            (is (= [node-k exp-ip 5000 5010 exp-host 443]
+                   [(:node-id n) (:ip n) (:port n) (:agent-port n) (:ingress-host n) (:ingress-port n)]))
+            (is (some? (re-matches #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$" (str (:fingerprint n)))))))))))
 
-  (testing "Parses actual devnet/bootstrap.txt cleanly"
-    (let [txt-file (io/file "devnet/bootstrap.txt")]
-      (when (.exists txt-file)
-        (let [parsed (discovery/parse-bootstrap-descriptor (slurp txt-file))]
-          (is (= :devnet (:network parsed)))
-          (is (string? (:treasury-pubkey parsed)))
-          (is (string? (:custody-pubkey parsed)))
-          (is (= 6 (count (:nodes parsed))))
-          (let [n2 (get-in parsed [:nodes :node2])]
-            (is (= :node2 (:node-id n2)))
-            (is (= "35.206.120.143" (:ip n2)))
-            (is (= 5000 (:port n2)))
-            (is (= 5010 (:agent-port n2)))
-            (is (= "node2.ingress.bitecho.org" (:ingress-host n2)))
-            (is (= 443 (:ingress-port n2)))
-            (is (some? (re-matches #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$" (str (:fingerprint n2))))))))))
-
-  (testing "Parity between devnet/bootstrap.edn and devnet/bootstrap.txt"
-    (let [edn-file (io/file "devnet/bootstrap.edn")
-          txt-file (io/file "devnet/bootstrap.txt")]
-      (when (and (.exists edn-file) (.exists txt-file))
-        (let [p-edn (discovery/parse-bootstrap-descriptor (slurp edn-file))
-              p-txt (discovery/parse-bootstrap-descriptor (slurp txt-file))]
-          (is (= p-edn p-txt)))))))
+(def ^:private sample-pk "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086")
+(def ^:private sample-fp "95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B")
+(def ^:private sample-node {:ip "127.0.0.1" :port 5000 :agent-port 5010 :pubkey sample-pk :fingerprint sample-fp :ice-ufrag "ufrag123" :ice-pwd "pwd123456789012345678901"})
+(def ^:private sample-edn-base {:network :devnet :treasury-pubkey sample-pk :custody-pubkey sample-pk :nodes {:node1 sample-node}})
 
 (deftest test-fail-closed-invalid-descriptor
-  (testing "Rejects descriptor with invalid fingerprint"
-    (let [invalid-edn (pr-str {:network :devnet
-                               :treasury-pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                               :custody-pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                               :nodes {:node1 {:ip "127.0.0.1" :port 5000 :agent-port 5010
-                                               :pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                                               :fingerprint "NOT-A-VALID-FINGERPRINT"
-                                               :ice-ufrag "ufrag123" :ice-pwd "pwd123456789012345678901"}}})]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid.*descriptor"
-                            (discovery/parse-bootstrap-descriptor invalid-edn)))))
-
-  (testing "Rejects descriptor with invalid pubkey"
-    (let [invalid-edn (pr-str {:network :devnet
-                               :treasury-pubkey "short"
-                               :custody-pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                               :nodes {:node1 {:ip "127.0.0.1" :port 5000 :agent-port 5010
-                                               :pubkey "short"
-                                               :fingerprint "95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B"
-                                               :ice-ufrag "ufrag123" :ice-pwd "pwd123456789012345678901"}}})]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid.*descriptor"
-                            (discovery/parse-bootstrap-descriptor invalid-edn))))))
+  (doseq [bad [(assoc-in sample-edn-base [:nodes :node1 :fingerprint] "NOT-A-VALID-FINGERPRINT")
+               (assoc-in (assoc sample-edn-base :treasury-pubkey "short") [:nodes :node1 :pubkey] "short")]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid.*descriptor"
+                          (discovery/parse-bootstrap-descriptor (pr-str bad))))))
 
 (deftest test-fail-closed-invalid-validator-entries
-  (let [valid-base "Network: devnet\nTreasury Public Key: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\nCustody Public Key: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\n\nNode: node1\n  Cluster Address: 127.0.0.1:5000\n  Agent Ingress: 127.0.0.1:5010\n  Ed25519 Pubkey: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\n  DTLS Fingerprint: 95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B\n  ICE Credentials: ufrag=ufrag123 pwd=pwd123456789012345678901\n"]
-    (testing "Fails closed when validator= has invalid format or pubkey"
-      (let [txt (str valid-base "\nvalidator=node2 badpubkey\n")]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap\.txt"
-                              (discovery/parse-bootstrap-descriptor txt)))))
-
-    (testing "Fails closed when a Node: block has invalid pubkey hex"
-      (let [txt (str valid-base "\nNode: node2\n  Cluster Address: 127.0.0.1:5001\n  Agent Ingress: 127.0.0.1:5011\n  Ed25519 Pubkey: NOT-A-PUBKEY\n  DTLS Fingerprint: 95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B\n  ICE Credentials: ufrag=ufrag123 pwd=pwd123456789012345678901\n")]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap\.txt"
-                              (discovery/parse-bootstrap-descriptor txt)))))
-
-    (testing "Fails closed when an EDN validator node entry has invalid pubkey"
-      (let [edn-map {:network :devnet
-                     :treasury-pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                     :custody-pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                     :nodes {:node1 {:ip "127.0.0.1" :port 5000 :agent-port 5010
-                                     :pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
-                                     :fingerprint "95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B"
-                                     :ice-ufrag "ufrag123" :ice-pwd "pwd123456789012345678901"}
-                             :node2 {:ip "127.0.0.1" :port 5001 :agent-port 5011
-                                     :pubkey "invalid-pk"
-                                     :fingerprint "95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B"
-                                     :ice-ufrag "ufrag123" :ice-pwd "pwd123456789012345678901"}}}]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap descriptor"
-                              (discovery/parse-bootstrap-edn edn-map)))))))
+  (let [valid-base (discovery/format-bootstrap-txt sample-edn-base)]
+    (doseq [bad-txt [(str valid-base "\nvalidator=node2 badpubkey\n")
+                     (str valid-base "\nNode: node2\n  Cluster Address: 127.0.0.1:5001\n  Agent Ingress: 127.0.0.1:5011\n  Ed25519 Pubkey: NOT-A-PUBKEY\n  DTLS Fingerprint: " sample-fp "\n  ICE Credentials: ufrag=ufrag123 pwd=pwd123456789012345678901\n")]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap\.txt"
+                            (discovery/parse-bootstrap-descriptor bad-txt))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid validator entry in bootstrap descriptor"
+                          (discovery/parse-bootstrap-edn (assoc-in sample-edn-base [:nodes :node2] (assoc sample-node :port 5001 :agent-port 5011 :pubkey "invalid-pk")))))))
 
 (deftest test-parse-bootstrap-descriptor-with-diagnostics
-  (testing "Collects unrecognized and malformed optional lines with line details and dropped count"
-    (let [txt (str "Network: devnet\n"
-                   "Treasury Public Key: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\n"
-                   "Custody Public Key: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\n"
-                   "Relay URL: https://bitecho.org/relay/v1/\n"
-                   "unknown-opt=42\n"
-                   "turn=bad turn uri\n"
-                   "\n"
-                   "Node: node1\n"
-                   "  Cluster Address: 127.0.0.1:5000\n"
-                   "  Agent Ingress: 127.0.0.1:5010\n"
-                   "  Ed25519 Pubkey: 302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086\n"
-                   "  DTLS Fingerprint: 95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B\n"
-                   "  ICE Credentials: ufrag=ufrag123 pwd=pwd123456789012345678901\n")
-          res (discovery/parse-bootstrap-descriptor-with-diagnostics txt)]
-      (is (= :devnet (:network res)))
-      (is (= "https://bitecho.org" (:relay-url res)))
-      (is (= 2 (:dropped res)))
-      (is (= 2 (count (:diagnostics res))))
-      (let [d1 (first (:diagnostics res))
-            d2 (second (:diagnostics res))]
-        (is (= :unrecognized-line (:reason d1)))
-        (is (= "unknown-opt=42" (:line d1)))
-        (is (= :malformed-optional (:reason d2)))
-        (is (= :turn (:element d2)))
-        (is (= "turn=bad turn uri" (:line d2)))))))
+  (let [res (discovery/parse-bootstrap-descriptor-with-diagnostics
+             (str (discovery/format-bootstrap-txt (assoc sample-edn-base :relay-url "https://bitecho.org/relay/v1/"))
+                  "unknown-opt=42\nturn=bad turn uri\n"))]
+    (is (= [:devnet "https://bitecho.org" 2
+            [{:reason :unrecognized-line :line "unknown-opt=42"}
+             {:reason :malformed-optional :line "turn=bad turn uri" :element :turn}]]
+           [(:network res) (:relay-url res) (:dropped res) (:diagnostics res)]))))
+
+(defspec ^{:doc "Property: fetch-cold-jvm-epoch! emits :cold-epoch-uri-invalid on every malformed URI"}
+  prop-fetch-cold-jvm-epoch-malformed-uri-diagnoses 25
+  (prop/for-all [bad-url (gen/elements [nil "" "   " "not a uri" "ftp://example.org" "http://" "://bad" "http://bad host:99"])]
+                (let [diags (atom [])]
+                  (and (nil? (discovery/fetch-cold-jvm-epoch! bad-url {:on-diagnose! #(swap! diags conj %)}))
+                       (= [[:fx/diagnose :cold-epoch-uri-invalid]] (mapv (juxt :fx/type :reason) @diags))))))
+
+(deftest test-fetch-cold-jvm-epoch-http-and-diagnostics
+  (let [mode (atom :ok)
+        srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        base (str "http://127.0.0.1:" (.getPort (.getAddress srv)) "/relay/v1")
+        call! (fn [opts]
+                (let [diags (atom [])
+                      r (discovery/fetch-cold-jvm-epoch! base (assoc opts :on-diagnose! #(swap! diags conj %)))]
+                  [r (mapv (juxt :fx/type :reason) @diags)]))]
+    (.createContext srv "/statusz"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [[st body] ({:ok [200 "{\"finalized_epoch\":42}"] :zero [200 "{\"finalized_epoch\":0}"]
+                                          :bad-json [200 "{not-json"] :err503 [503 "unavailable"]} @mode)
+                              bs (.getBytes ^String body StandardCharsets/UTF_8)]
+                          (.sendResponseHeaders ex st (long (alength bs)))
+                          (with-open [os (.getResponseBody ex)] (.write os bs))))))
+    (.start srv)
+    (try
+      (let [st (atom {:epoch 0})]
+        (is (= [42 []] (call! {:state-atom st})))
+        (is (= 42 (:epoch @st))))
+      (doseq [m [:zero :bad-json :err503]]
+        (reset! mode m)
+        (is (= [nil [[:fx/diagnose :cold-epoch-fetch-failed]]] (call! {}))))
+      (finally (.stop srv 0)))
+    (is (= [nil [[:fx/diagnose :cold-epoch-fetch-failed]]] (call! {:timeout-ms 1000})))))

@@ -426,30 +426,15 @@
       (when (and (integer? ep) (pos? ep))
         (long ep)))))
 
-(defn- fetch-cold-jvm-epoch!
-  "Cold-boot safety: fetches synced consensus epoch from `<base>/statusz?format=json`
-   when local state has `synced-epoch == 0`."
-  [^HttpClient client state-atom url-or-base]
-  (when-let [base (try
-                    (let [u (URI/create (str url-or-base))
-                          port (.getPort u)]
-                      (when (and (.getScheme u) (.getHost u))
-                        (str (.getScheme u) "://" (.getHost u) (when (pos? port) (str ":" port)))))
-                    (catch Exception _ nil))]
-    (try
-      (let [req (-> (HttpRequest/newBuilder (URI/create (str base "/statusz?format=json")))
-                    (.timeout (Duration/ofMillis 4000))
-                    (.header "Accept" "application/json")
-                    (.GET)
-                    (.build))
-            resp (.send client req (HttpResponse$BodyHandlers/ofString))]
-        (when (<= 200 (.statusCode resp) 299)
-          (let [m (json/read-str (.body resp))
-                ep (long (or (get m "finalized_epoch") (get m "finalized-epoch") (get m "epoch") 0))]
-            (when (pos? ep)
-              (when state-atom (swap! state-atom assoc :epoch ep))
-              ep))))
-      (catch Exception _ nil))))
+(defn- cold-epoch!
+  [client state-atom url]
+  (discovery/fetch-cold-jvm-epoch!
+   url
+   {:client client
+    :state-atom state-atom
+    :on-diagnose! (if (instance? clojure.lang.IAtom state-atom)
+                    #(ln-shared/inc-diag! state-atom (:reason %))
+                    discovery/log-cold-epoch-diag!)}))
 
 (defn- apply-jvm-read-auth-headers
   "Signs strict v2 `X-Bitecho-Read-Epoch` + `X-Bitecho-Read-Sig` headers onto a
@@ -477,7 +462,7 @@
   [^HttpClient client state-atom url rpc-pk rpc-sk path subnet timeout-ms body-handler]
   (let [has-creds? (and (ln-shared/non-blank-str? rpc-pk) (bytes? rpc-sk))
         ep (or (synced-epoch-from-state state-atom)
-               (when has-creds? (fetch-cold-jvm-epoch! client state-atom url)))
+               (when has-creds? (cold-epoch! client state-atom url)))
         bldr (-> (HttpRequest/newBuilder (URI/create url))
                  (.timeout (Duration/ofMillis (long timeout-ms)))
                  (.GET))]
@@ -1076,7 +1061,7 @@
    (try
      (let [client (default-http-client)
            url (str (jvm-artifact-base-url relay-base-url) "/artifact/v1/blob")
-           eff-ep (or (:epoch opts) (fetch-cold-jvm-epoch! client nil url))
+           eff-ep (or (:epoch opts) (cold-epoch! client (:state-atom opts) url))
            eff-opts (cond-> (or opts {}) eff-ep (assoc :epoch eff-ep))
            auth-hdrs (when (and signer pubkey (:blob/cid blob))
                        (core-infra/sign-http-blob-auth signer pubkey (:blob/cid blob) (System/currentTimeMillis) eff-opts))
@@ -1411,7 +1396,7 @@
   (let [sa (:state-atom opts)
         poll-ep (or (:poll-epoch opts) (:poll_epoch opts)
                     (when sa (synced-epoch-from-state sa))
-                    (fetch-cold-jvm-epoch! client sa relay-url))]
+                    (cold-epoch! client sa relay-url))]
     [(cond-> (or opts {}) poll-ep (assoc :poll-epoch poll-ep))
      (merge {:bytes-pred bytes?
              :bytes->hex basalt/bytes->hex

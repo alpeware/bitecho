@@ -48,20 +48,12 @@
                        (= {:public-key bak-pub} (:backup-key decoded))
                        (= "tx-keep" (get-in decoded [:sessions "s1" :tx-key]))
                        (= "rx-keep" (get-in decoded [:sessions "s1" :rx-key]))
-                       (not (contains? decoded :kem-member-keys))
-                       (not (contains? decoded :x25519-priv))
-                       (not (contains? decoded :mlkem768-dk))
-                       (not (contains? decoded :x25519-seed-hex))
-                       (not (contains? decoded :mlkem768-seed-hex))
-                       (not (contains? decoded :keybox-keyring))
-                       (not (contains? decoded :epoch-master-key))
-                       (not (contains? decoded :blobs))
-                       (not (contains? (get-in decoded [:sessions "s1"]) :ephemeral-priv))
-                       (not (contains? (get-in decoded [:sessions "s1"]) :ephemeral-kem-dk))
-                       (not (contains? (get-in decoded [:sessions "s1"]) :ratchet))
-                       (not (contains? (get-in decoded [:sessions "s1"]) :pq-secret-key))
-                       (not (contains? (get-in decoded [:sessions "s1"]) :handshake-state))
-                       (not (contains? (get-in decoded [:sessions "s1"]) :offer-nonce))))))
+                       (not-any? #(contains? decoded %)
+                                 [:kem-member-keys :x25519-priv :mlkem768-dk :x25519-seed-hex
+                                  :mlkem768-seed-hex :keybox-keyring :epoch-master-key :blobs])
+                       (not-any? #(contains? (get-in decoded [:sessions "s1"]) %)
+                                 [:ephemeral-priv :ephemeral-kem-dk :ratchet :pq-secret-key
+                                  :handshake-state :offer-nonce])))))
 
 (defspec ^{:doc "migrate-light-state is idempotent on migrated states and preserves monotonic version/epoch fields."}
   prop-migrate-light-state-idempotent-and-legacy-compat 40
@@ -96,17 +88,12 @@
                          (false? (:ok? fmt-res)))))))
 
 (deftest ^:fast hub-persistence-shim-parity-and-inband-fallback-test
-  (testing "core shims delegate identically to bitecho.hub.persistence"
-    (is (identical? hub-pers/freeze-payload hub-pers/freeze-payload))
-    (is (identical? hub-pers/thaw-payload hub-pers/thaw-payload))
-    (is (identical? hub-pers/sanitize-core-state-for-persistence hub-pers/sanitize-core-state-for-persistence))
-    (is (identical? hub-pers/strip-sensitive-keys hub-pers/strip-sensitive-keys))
-    (is (identical? hub-pers/extract-legacy-inline-blobs hub-pers/extract-legacy-inline-blobs))
-    (is (identical? hub-pers/dedup-light-state-for-persistence hub-pers/dedup-light-state-for-persistence))
-    (is (identical? hub-pers/hydrate-light-state-after-decode hub-pers/hydrate-light-state-after-decode))
-    (is (identical? hub-pers/encode-light-state hub-pers/encode-light-state))
-    (is (identical? hub-pers/decode-light-state hub-pers/decode-light-state))
-    (is (identical? hub-pers/migrate-light-state hub-pers/migrate-light-state))
-    (is (identical? hub-pers/init-light-state hub-pers/init-light-state))
+  (testing "bitecho.hub.persistence exposes all canonical persistence fns"
+    (is (every? fn? [hub-pers/freeze-payload hub-pers/thaw-payload
+                     hub-pers/sanitize-core-state-for-persistence hub-pers/strip-sensitive-keys
+                     hub-pers/extract-legacy-inline-blobs hub-pers/dedup-light-state-for-persistence
+                     hub-pers/hydrate-light-state-after-decode hub-pers/encode-light-state
+                     hub-pers/decode-light-state hub-pers/migrate-light-state
+                     hub-pers/init-light-state hub-pers/rolling-upgrade-compatible?]))
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
     (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"})))))

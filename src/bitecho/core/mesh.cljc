@@ -488,14 +488,9 @@
   "Maximum supported wire protocol version for forward rolling-upgrade compatibility (N+1)."
   2)
 
-(defn rolling-upgrade-compatible?
-  "Pure helper checking whether two wire protocol versions are within the rolling-upgrade compatibility window (<= 1 step difference) and supported."
-  [v1 v2]
-  (and (integer? v1)
-       (integer? v2)
-       (<= min-supported-wire-version (long v1) max-supported-wire-version)
-       (<= min-supported-wire-version (long v2) max-supported-wire-version)
-       (<= (let [d (- (long v1) (long v2))] (if (neg? d) (- d) d)) 1)))
+(def rolling-upgrade-compatible?
+  "Re-export of `bitecho.config/rolling-upgrade-compatible?`."
+  config/rolling-upgrade-compatible?)
 
 (defn valid-agent-envelope-version?
   "Pure helper verifying agent wire protocol envelope version compatibility.

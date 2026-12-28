@@ -14,6 +14,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.index.tracker :as tracker]
+            [bitecho.shell.discovery :as discovery]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -101,15 +102,9 @@
   (if read-auth-identity
     (fn [url-str]
       (let [ep (or (:epoch read-auth-identity)
-                   (try
-                     (let [u (URL. (str url-str))
-                           port (.getPort u)
-                           base (str (.getProtocol u) "://" (.getHost u) (when (pos? port) (str ":" port)))
-                           bs (http-get-bytes! (str base "/statusz?format=json") {"Accept" "application/json"})
-                           m (json/read-str (String. ^bytes bs StandardCharsets/UTF_8))
-                           e (long (or (get m "finalized_epoch") (get m "finalized-epoch") (get m "epoch") 0))]
-                       (when (pos? e) e))
-                     (catch Exception _ nil)))
+                   (discovery/fetch-cold-jvm-epoch!
+                    url-str
+                    {:on-diagnose! (or (:on-diagnose! read-auth-identity) discovery/log-cold-epoch-diag!)}))
             hdrs (build-read-auth-headers (cond-> read-auth-identity ep (assoc :epoch ep)) subnet url-str)]
         (http-get-bytes! url-str hdrs)))
     http-get-bytes!))

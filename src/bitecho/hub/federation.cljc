@@ -188,27 +188,21 @@
 ;; Authority-Signed Bootstrap & Domain Discovery (Milestone 12 - Step 12B)
 ;; -----------------------------------------------------------------------------
 
-(defn normalize-nodes-for-bootstrap
+(def normalize-nodes-for-bootstrap
   "Delegates to canonical `bitecho.core.infra/normalize-nodes-for-bootstrap` (BIP-059-S5 §5.7)."
-  [nodes]
-  (core-infra/normalize-nodes-for-bootstrap nodes))
+  core-infra/normalize-nodes-for-bootstrap)
 
-(defn canonical-bootstrap-payload
+(def canonical-bootstrap-payload
   "Delegates to canonical `bitecho.core.infra/canonical-bootstrap-payload` (BIP-059-S5 §5.7)."
-  [descriptor]
-  (core-infra/canonical-bootstrap-payload descriptor))
+  core-infra/canonical-bootstrap-payload)
 
-(defn sign-bootstrap-descriptor
+(def sign-bootstrap-descriptor
   "Delegates to canonical `bitecho.core.infra/sign-bootstrap-descriptor` (BIP-059-S5 §5.7)."
-  [authority-signer descriptor]
-  (core-infra/sign-bootstrap-descriptor authority-signer descriptor))
+  core-infra/sign-bootstrap-descriptor)
 
-(defn verify-bootstrap-descriptor
+(def verify-bootstrap-descriptor
   "Delegates to canonical `bitecho.core.infra/verify-bootstrap-descriptor` (BIP-059-S5 §5.7)."
-  ([expected-authority-pubkey descriptor current-epoch]
-   (core-infra/verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch nil))
-  ([expected-authority-pubkey descriptor current-epoch opts]
-   (core-infra/verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch opts)))
+  core-infra/verify-bootstrap-descriptor)
 
 (defn- parse-single-node-txt-block-pure
   "Extracts a validator node map from a text block starting with 'Node: <id>' in pure .cljc."

@@ -23,9 +23,6 @@
 
 (def ^:private bytes? fressian/bytes?)
 
-(defn- math-abs [n]
-  (if (neg? n) (- n) n))
-
 (defn freeze-payload
   "Encodes a wire payload using Fressian wire codec (encode-wire)."
   [payload]
@@ -385,14 +382,9 @@
   "Set of reserved wire encoding formats for future milestones (fail-closed if encountered)."
   #{"transit-json" "transit-msgpack" :transit-json :transit-msgpack})
 
-(defn rolling-upgrade-compatible?
-  "Pure predicate checking whether two wire protocol versions are within the rolling-upgrade compatibility window (<= 1 step difference) and supported."
-  [local-version remote-version]
-  (and (integer? local-version)
-       (integer? remote-version)
-       (<= min-supported-wire-version (long local-version) max-supported-wire-version)
-       (<= min-supported-wire-version (long remote-version) max-supported-wire-version)
-       (<= (math-abs (- (long local-version) (long remote-version))) 1)))
+(def rolling-upgrade-compatible?
+  "Re-export of `bitecho.config/rolling-upgrade-compatible?`."
+  config/rolling-upgrade-compatible?)
 
 (defn check-wire-format-compatibility
   "Pure function inspecting a wire payload or message map for wire format compatibility.

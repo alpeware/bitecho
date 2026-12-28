@@ -1781,9 +1781,10 @@
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
                          (select-keys b [:settlement-receipt :diagnose])))
-                (:value (fressian/decode-wire-bounded
-                         raw-bytes
-                         (assoc env2/consensus-wire-decode-opts :allow-backrefs? true :allow-scalar-backrefs-only? true))))]
+                (let [dec (fressian/decode-wire-bounded
+                           raw-bytes
+                           (assoc env2/consensus-wire-decode-opts :allow-backrefs? true :allow-scalar-backrefs-only? true))]
+                  (when (:ok? dec) (:value dec))))]
       (when (and (map? res) (:ok? (validate-rpc-res res))) res))))
 
 (defn try-dispatch-relay-rpc-envelope

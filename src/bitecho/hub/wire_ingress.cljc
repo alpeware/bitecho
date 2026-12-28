@@ -30,14 +30,6 @@
   #?(:clj (Math/abs (long n))
      :cljs (js/Math.abs n)))
 
-(defn- rolling-upgrade-compatible?
-  [local-version remote-version]
-  (and (integer? local-version)
-       (integer? remote-version)
-       (<= hub-common/min-supported-wire-version (long local-version) hub-common/max-supported-wire-version)
-       (<= hub-common/min-supported-wire-version (long remote-version) hub-common/max-supported-wire-version)
-       (<= (math-abs (- (long local-version) (long remote-version))) 1)))
-
 (defn- default-check-wire-version-compatibility
   [msg]
   (if-not (map? msg)
@@ -60,7 +52,7 @@
 
         (and (integer? raw-v)
              (<= hub-common/min-supported-wire-version (long raw-v) hub-common/max-supported-wire-version)
-             (rolling-upgrade-compatible? hub-common/current-wire-version (long raw-v)))
+             (config/rolling-upgrade-compatible? hub-common/current-wire-version (long raw-v)))
         {:ok? true :version (long raw-v) :legacy-unversioned? false}
 
         :else
