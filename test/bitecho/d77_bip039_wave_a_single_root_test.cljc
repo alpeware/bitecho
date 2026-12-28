@@ -88,7 +88,7 @@
                                        next-gen (get-in rt' [:conn :generation])
                                        stale-ev? (and (contains? #{:conn-open :conn-close} (:type ev))
                                                       (< (long (:generation ev)) (long prev-gen)))
-                                       sh-count (count (filter #(= :shutdown-cleanup (:effect %)) effs))
+                                       sh-count (count (filter #(= :shutdown-cleanup (:op %)) effs))
                                        gen-mono? (>= (long next-gen) (long prev-gen))
                                        stale-ok? (if stale-ev?
                                                    (and (= prev-conn (:conn rt'))
@@ -130,13 +130,13 @@
                                                 (= (inc (count (get-in rt [:control :queue])))
                                                    (count (get-in rt' [:control :queue]))))
                                            (and (true? (get-in rt' [:control :processing?]))
-                                                (= 1 (count (filter #(= :process-control-line (:effect %)) effs)))))
+                                                (= 1 (count (filter #(= :process-control-line (:op %)) effs)))))
                                          :control-complete
                                          (if (empty? (get-in rt [:control :queue]))
                                            (and (false? (get-in rt' [:control :processing?]))
                                                 (empty? effs))
                                            (and (true? (get-in rt' [:control :processing?]))
-                                                (= 1 (count (filter #(= :process-control-line (:effect %)) effs)))))
+                                                (= 1 (count (filter #(= :process-control-line (:op %)) effs)))))
                                          true)]
                                    (if (and gen-mono? stale-ok? rpc-idemp-ok? rpc-dup-ok? reopen-ok? ctrl-ok?)
                                      (recur rt' (rest remaining) (+ shutdown-emits sh-count))
@@ -166,7 +166,7 @@
       ;; M1: shape-preserving merge keeps :node and :validator-cursor intact
       (is (= :live-handle (get-in rt1 [:conn :node])))
       (is (= 2 (get-in rt1 [:conn :validator-cursor])))
-      (is (some #(= :dial-transport (:effect %)) eff1))
+      (is (some #(= :dial-transport (:op %)) eff1))
       (is (= :open (get-in rt2 [:conn :phase])))
       (is (= :open (get-in rt3 [:conn :phase])))
       (is (= 1 (get-in rt3 [:diagnostics :ignored-stale])))
@@ -180,6 +180,6 @@
       (is (empty? (get-in rt5 [:rpc :pending])))
       (is (some #(= :rpc-unknown-or-settled (:reason %)) eff6))
       (is (true? (get-in rt7 [:control :shutting-down?])))
-      (is (= 1 (count (filter #(= :shutdown-cleanup (:effect %)) eff7))))
+      (is (= 1 (count (filter #(= :shutdown-cleanup (:op %)) eff7))))
       (is (empty? eff8))
       (is (= true (:shutting_down (light-rt/runtime-atom-summary rt8)))))))

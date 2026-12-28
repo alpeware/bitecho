@@ -3643,7 +3643,7 @@
                                      (vreset! plan-atom p)
                                      (:state p))))
                           (doseq [eff (:effects @plan-atom)]
-                            (when (= :http/fetch-keybox-bundle (:effect eff))
+                            (when (= :http/fetch-keybox-bundle (:op eff))
                               (try (fetch-keybox-bundle-jvm! eff identity state-atom state-file event-out effective-relay-url)
                                    (catch Exception _ nil)))))
                         (catch Exception _ nil))))

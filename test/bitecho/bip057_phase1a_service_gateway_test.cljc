@@ -113,8 +113,8 @@
                        :payload {:x 1}
                        :current-epoch 100
                        :now-ms 1000})]
-      (is (some #(= :dispatch-gateway-service (:effect %)) fx-free))
-      (is (not (some #(= :wal-append-fsync (:effect %)) fx-free)))
+      (is (some #(= :dispatch-gateway-service (:op %)) fx-free))
+      (is (not (some #(= :wal-append-fsync (:op %)) fx-free)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-unverified-sender (:reason %))) fx-nil))
       ;; Deferred :transfer mode rejected fail-closed
       (let [tx-svc (make-test-service prov-hex {:service-id "tx-svc" :price-ech 50 :settlement-mode :transfer})
@@ -152,8 +152,8 @@
 
       ;; 5. Clean reserve -> commit produces dual-signed receipt with 25% burn floor (25 burned, 75 provider credit)
       (let [[st1 fx1] (gw/transition-gateway st0 ev)
-            disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx1))
-            wal-res (first (filter #(= :wal-append-fsync (:effect %)) fx1))
+            disp (first (filter #(= :dispatch-gateway-service (:op %)) fx1))
+            wal-res (first (filter #(= :wal-append-fsync (:op %)) fx1))
             _ (is (some? disp))
             _ (is (= :reserve (get-in wal-res [:record :kind])))
             ;; Concurrent 2nd call on same HWM channel fails closed (Lumen #1: <= 1 active reserve/HWM channel)
@@ -173,7 +173,7 @@
                         :now-ms 10050
                         :current-epoch 500
                         :provider-privkey (:private prov-kp)})
-            send-fx (first (filter #(= :send-gateway-response (:effect %)) fx2))
+            send-fx (first (filter #(= :send-gateway-response (:op %)) fx2))
             rcpt (:settlement-receipt send-fx)]
         (is (some? send-fx))
         (is (= 100 (:actual-charge-ech rcpt)))
@@ -187,7 +187,7 @@
         (is (false? (gw/can-refund-escrow? st2 "ch-1" 505)))
         ;; Idempotent retry returns cached response with 0 extra debit
         (let [[st3 fx-retry] (gw/transition-gateway st2 ev)
-              cached (first (filter #(= :return-cached-gateway-response (:effect %)) fx-retry))]
+              cached (first (filter #(= :return-cached-gateway-response (:op %)) fx-retry))]
           (is (some? cached))
           (is (= {:sum 5} (:result cached)))
           (is (= 100 (get-in st3 [:channel-hwm "ch-1" :spent]))))
@@ -224,7 +224,7 @@
                                                                  :channel-id "ch-m" :seq-n idx :epoch 500
                                                                  :now-ms now-ms :locked-balance cap})
                                          [st1 fx1] (gw/transition-gateway st ev)
-                                         disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx1))]
+                                         disp (first (filter #(= :dispatch-gateway-service (:op %)) fx1))]
                                      (if-not disp
                                        ;; Cap exhausted — verify spent never exceeded cap
                                        (if (> (+ expected-spent 50) cap)
@@ -261,7 +261,7 @@
                                                            :generation (:generation disp)
                                                            :ok? true :result {:late true}
                                                            :now-ms (+ now-ms 70050) :current-epoch 500})]
-                                           (if (and (not (some #(= :send-gateway-response (:effect %)) fx3))
+                                           (if (and (not (some #(= :send-gateway-response (:op %)) fx3))
                                                     (some #(= :rpc-late-commit-dropped (:reason %)) fx3))
                                              (recur st3 (rest remaining) (inc idx) (+ now-ms 70100) expected-spent)
                                              false))
@@ -286,19 +286,19 @@
           ev1 (make-paid-admit-ev {:caller-kp caller-kp :svc svc :op :plugin.echo-calc/eval
                                    :req-id "w-1" :payload {:x 1} :channel-id "ch-w" :seq-n 1 :epoch 500 :now-ms 1000})
           [st1 fx1] (gw/transition-gateway st0 ev1)
-          wal1 (first (filter #(= :wal-append-fsync (:effect %)) fx1))
-          disp1 (first (filter #(= :dispatch-gateway-service (:effect %)) fx1))
+          wal1 (first (filter #(= :wal-append-fsync (:op %)) fx1))
+          disp1 (first (filter #(= :dispatch-gateway-service (:op %)) fx1))
           [st2 fx2] (gw/transition-gateway
                      st1
                      {:type :complete-paid-rpc :lease-id (:lease-id disp1) :generation (:generation disp1)
                       :ok? true :result {:v 1} :now-ms 1050 :current-epoch 500
                       :provider-privkey (:private prov-kp)})
-          wal2 (first (filter #(= :wal-append-fsync (:effect %)) fx2))
+          wal2 (first (filter #(= :wal-append-fsync (:op %)) fx2))
           ;; Start a 2nd reserve that crashes mid-flight before commit
           ev2 (make-paid-admit-ev {:caller-kp caller-kp :svc svc :op :plugin.echo-calc/eval
                                    :req-id "w-2" :payload {:x 2} :channel-id "ch-w" :seq-n 2 :epoch 500 :now-ms 2000})
           [_ fx3] (gw/transition-gateway st2 ev2)
-          wal3 (first (filter #(= :wal-append-fsync (:effect %)) fx3))
+          wal3 (first (filter #(= :wal-append-fsync (:op %)) fx3))
           ;; Replay with torn final line -> boot sweeps active reserve w-2, preserves committed w-1 & channel-hwm, trims torn tail
           lines [(pr-str (:record wal1))
                  (pr-str (:record wal2))
@@ -336,13 +336,13 @@
                                   :req-id "whale-1" :payload {:big true} :channel-id "ch-whale"
                                   :seq-n 1 :epoch 500 :now-ms 1000 :locked-balance max-ech})
           [st1 fx1] (gw/transition-gateway st0 ev)
-          disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx1))
+          disp (first (filter #(= :dispatch-gateway-service (:op %)) fx1))
           [_ fx2] (gw/transition-gateway
                    st1
                    {:type :complete-paid-rpc :lease-id (:lease-id disp) :generation (:generation disp)
                     :ok? true :result {:ok true} :now-ms 1050 :current-epoch 500
                     :provider-privkey (:private prov-kp)})
-          rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:effect %)) fx2)))]
+          rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:op %)) fx2)))]
       (is (= max-ech (:actual-charge-ech rcpt)))
       (is (= max-ech (+ (:burn-ech rcpt) (:provider-credit-ech rcpt))))
       (is (true? (:ok? (gw/verify-settlement-receipt rcpt {:provider-pubkey prov-hex})))))))
@@ -365,8 +365,8 @@
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-channel-id-mismatch (:reason %))) fx-desync))
       ;; 2. Active reserve blocks refund mid-execution
       (let [[st1 fx1] (gw/transition-gateway st0 ev)
-            wal1 (first (filter #(= :wal-append-fsync (:effect %)) fx1))
-            disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx1))]
+            wal1 (first (filter #(= :wal-append-fsync (:op %)) fx1))
+            disp (first (filter #(= :dispatch-gateway-service (:op %)) fx1))]
         (is (false? (gw/can-refund-escrow? st1 "ch-real" 500)))
         ;; 3. Commit -> mark-escrow-settled -> WAL replay preserves settled (unpinned) state!
         (let [[st2 fx2] (gw/transition-gateway
@@ -374,10 +374,10 @@
                          {:type :complete-paid-rpc :lease-id (:lease-id disp) :generation (:generation disp)
                           :ok? true :result {:ok 1} :now-ms 1050 :current-epoch 500
                           :provider-privkey (:private prov-kp)})
-              wal2 (first (filter #(= :wal-append-fsync (:effect %)) fx2))
+              wal2 (first (filter #(= :wal-append-fsync (:op %)) fx2))
               idemp-key (get-in wal2 [:record :idemp-key])
               [st3 fx3] (gw/transition-gateway st2 {:type :mark-escrow-settled :idemp-key idemp-key})
-              wal3 (first (filter #(= :wal-append-fsync (:effect %)) fx3))
+              wal3 (first (filter #(= :wal-append-fsync (:op %)) fx3))
               replayed (gw/replay-wal-lines {:provider-principal prov-hex :provider-privkey (:private prov-kp)}
                                             [(pr-str (:record wal1)) (pr-str (:record wal2)) (pr-str (:record wal3))]
                                             2000)]
@@ -418,13 +418,13 @@
       (let [ev-b (make-paid-admit-ev {:caller-kp caller-kp :svc svc-burn :op :plugin.burn-calc/eval
                                       :req-id "m3-b1" :payload {:b 1} :channel-id "ch-b" :seq-n 1 :epoch 500 :now-ms 1000})
             [stb1 fxb1] (gw/transition-gateway st0 ev-b)
-            dispb (first (filter #(= :dispatch-gateway-service (:effect %)) fxb1))
+            dispb (first (filter #(= :dispatch-gateway-service (:op %)) fxb1))
             [_ fxb2] (gw/transition-gateway
                       stb1
                       {:type :complete-paid-rpc :lease-id (:lease-id dispb) :generation (:generation dispb)
                        :ok? true :result {:ok 1} :now-ms 1050 :current-epoch 500
                        :provider-privkey (:private prov-kp)})
-            rcpt-b (:settlement-receipt (first (filter #(= :send-gateway-response (:effect %)) fxb2)))]
+            rcpt-b (:settlement-receipt (first (filter #(= :send-gateway-response (:op %)) fxb2)))]
         (is (true? (:ok? (gw/verify-settlement-receipt rcpt-b {:provider-pubkey prov-hex}))))
         (is (= :provider-principal-mismatch (:error (gw/verify-settlement-receipt (assoc rcpt-b :provider-principal other-hex) {:provider-pubkey prov-hex}))))
         (is (= :receipt-id-mismatch (:error (gw/verify-settlement-receipt (assoc rcpt-b :receipt-id "deadbeef") {:provider-pubkey prov-hex}))))
@@ -438,7 +438,7 @@
       (let [ev-e (make-paid-admit-ev {:caller-kp caller-kp :svc svc-esc :op :plugin.echo-calc/eval
                                       :req-id "pin-esc" :payload {:p 0} :channel-id "ch-pin" :seq-n 1 :epoch 500 :now-ms 1000})
             [ste1 fxe1] (gw/transition-gateway st0 ev-e)
-            dispe (first (filter #(= :dispatch-gateway-service (:effect %)) fxe1))
+            dispe (first (filter #(= :dispatch-gateway-service (:op %)) fxe1))
             [ste2 _] (gw/transition-gateway
                       ste1
                       {:type :complete-paid-rpc :lease-id (:lease-id dispe) :generation (:generation dispe)
@@ -450,7 +450,7 @@
                                                                :req-id (str "fill-" i) :payload {:i i}
                                                                :channel-id "ch-fill" :seq-n i :epoch 500 :now-ms (+ 2000 (* i 10))})
                                      [a1 f1] (gw/transition-gateway acc ev-i)
-                                     d1 (first (filter #(= :dispatch-gateway-service (:effect %)) f1))
+                                     d1 (first (filter #(= :dispatch-gateway-service (:op %)) f1))
                                      [a2 _] (gw/transition-gateway
                                              a1
                                              {:type :complete-paid-rpc :lease-id (:lease-id d1) :generation (:generation d1)

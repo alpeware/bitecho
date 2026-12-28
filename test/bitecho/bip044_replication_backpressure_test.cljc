@@ -68,7 +68,7 @@
                                     in-fl (count (:in-flight ps))
                                     qd (count (:pending ps))
                                     backoff-until (long (or (:backoff-until-ms ps) 0))
-                                    dispatched (filter #(= :dispatch-peer-replication (:effect %)) es)
+                                    dispatched (filter #(= :dispatch-peer-replication (:op %)) es)
                                     dropped-diags (filter #(and (= :fx/diagnose (:fx/type %))
                                                                 (= :peer-artifact-replicate-queue-full (:reason %)))
                                                           es)

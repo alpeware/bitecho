@@ -317,7 +317,7 @@
                       "nodes" ["ns1"]}
                      (:privkey-bytes agent))
             pop-sent (get-in reg-res [:effects 0 :pop])]
-        (is (= :http/post-directory (get-in reg-res [:effects 0 :effect])))
+        (is (= :http/post-directory (get-in reg-res [:effects 0 :op])))
         (is (map? (get pop-sent "kem_keys")))
         (is (true? (hub-identity/verify-directory-pop pop-sent)))))))
 
@@ -389,7 +389,7 @@
                                          :keybox-keyring kr0
                                          :kem-member-keys member-keys))
                       r-miss (hub-dispatch/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
-                      fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:effect %)) (:effects r-miss)))
+                      fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r-miss)))
                       r-commit (hub-dispatch/commit-keybox-bundle-fetch-outcome
                                 (:state r-miss)
                                 fetch-eff
@@ -1104,7 +1104,7 @@
                 ;; 1. Missing unlocked KEM keys emits counted Rule 5 :diagnose without firing fetch
                 (browser-main/execute-browser-wire-keybox-effects!
                  na-no-keys
-                 [{:effect :http/fetch-keybox-bundle :subnet-id sub :key-epoch 1 :path bundle-path}])
+                 [{:fx/type :fx/send :op :http/fetch-keybox-bundle :subnet-id sub :key-epoch 1 :path bundle-path}])
                 (is (= 0 (count @fetch-log)))
                 (is (= 1 (get-in @na-no-keys [:light-state :diagnostics :keybox-fetch-skipped-no-member-keys])))
                 (is (some #(= "keybox-fetch-skipped-no-member-keys" (:reason %)) @events-atom))
@@ -1376,7 +1376,7 @@
       (is (= 2 (get-in by-sub ["chat/simon-nexus-axiom" :key-epoch])))
       (is (= (sb/keybox-bundle-path "chat/simon-nexus-axiom" 2) (get-in by-sub ["chat/simon-nexus-axiom" :path])))
       (is (= 3 (get-in by-sub ["chat/policy-only" :key-epoch])))
-      (is (every? #(= :http/fetch-keybox-bundle (:effect %)) effs1))
+      (is (every? #(= :http/fetch-keybox-bundle (:op %)) effs1))
       (is (empty? (:effects plan4)))
       (is (pos? (long (or (get-in plan4 [:state :diagnostics :keybox-fetch-rate-limited]) 0))))))
 

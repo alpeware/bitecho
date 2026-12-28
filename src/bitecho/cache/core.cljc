@@ -453,7 +453,7 @@
                         :tier tier
                         :score score
                         :cause evict-cause}
-                  del-eff {:effect :cache-delete :cid cid}]
+                  del-eff {:fx/type :fx/cas :op :cache-delete :cid cid}]
               (recur (rest rem-cands)
                      (dissoc entries cid)
                      (max 0 (- cur-bytes sz))

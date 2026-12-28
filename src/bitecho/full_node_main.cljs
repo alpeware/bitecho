@@ -5160,7 +5160,7 @@
                                                   (inc-diag! err-k)
                                                   (log-diag! err-k :node-id nid :preserve_active true :preserve_lkg true))
                                 :on-applied! (fn [cid]
-                                               (log-diagnostic! {:effect :auto-update-applied :node-id nid :cid cid :restarting true})
+                                               (log-diagnostic! {:fx/type :fx/emit :op :auto-update-applied :node-id nid :cid cid :restarting true})
                                                (when stop-fn! (try (stop-fn!) (catch :default _ nil))))
                                 :on-swap-fail! #(log-diag! :full-update-swap-failed :node-id nid :detail (.-message %))
                                 :dispatch! dispatch!})))
@@ -5292,7 +5292,7 @@
                (when (seq open-peers)
                  (let [nonce (str "ls-" (.now js/Date) "-" (:generation @ledger-sync-atom))
                        effs (state-root/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :start-sync :nonce nonce}))
-                       start-eff (first (filter #(= :send-ledger-sync-request (:effect %)) effs))]
+                       start-eff (first (filter #(= :send-ledger-sync-request (:op %)) effs))]
                    (when start-eff
                      (let [gen (:generation start-eff)
                            req-bytes (fressian/encode-wire {:type :peer-ledger-sync-request
@@ -5305,7 +5305,7 @@
                         (fn []
                           (doseq [ef (state-root/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))]
                             (cond
-                              (= :reconcile-ledger (:effect ef))
+                              (= :reconcile-ledger (:op ef))
                               (doseq [ref (state-root/swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
                                 (when (fx/diagnose? ref)
                                   (log-diagnostic! ref)))

@@ -52,7 +52,7 @@
                                               :req-epoch req-ep
                                               :now-ms now-ms
                                               :req-ts-ms req-ts})]
-                               (and (= :execute-peer-rpc (:effect (first fx)))
+                               (and (= :execute-peer-rpc (:op (first fx)))
                                     (= 1 (get-in st1 [:diagnostics :allowed]))
                                     (= 0 (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback]))
                                     (not-any? #(= :peer-rpc-wallclock-fallback (:reason %)) fx)))))]
@@ -110,7 +110,7 @@
                            :current-epoch 500
                            :now-ms now-ms
                            :req-ts-ms (- now-ms 600000)})]
-      (is (= :execute-peer-rpc (:effect (first fx-ok))))
+      (is (= :execute-peer-rpc (:op (first fx-ok))))
       (is (some #(= :peer-rpc-wallclock-fallback (:reason %)) fx-ok))
       (is (= 1 (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback])))
       (is (= :peer-rpc-stale-timestamp (:reason (first fx-stale))))
@@ -134,7 +134,7 @@
                       st1 {:type :admit-req :req-id "g-ep-exp" :authenticated-sender pk-peer
                            :op :peer-diag :current-epoch 1001 :req-epoch 1001
                            :now-ms now-ms :req-ts-ms now-ms})]
-      (is (= :execute-peer-rpc (:effect (first fx-ok))))
+      (is (= :execute-peer-rpc (:op (first fx-ok))))
       (is (= :peer-rpc-grant-expired (:reason (first fx-exp)))))))
 
 (deftest peer-rpc-frame-builders-and-hub-ops-epoch-wiring-test

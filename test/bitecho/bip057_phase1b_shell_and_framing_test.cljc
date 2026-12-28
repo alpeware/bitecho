@@ -203,7 +203,7 @@
                          :channel-expiry-epoch 2000
                          :faucet-dac? false
                          :payment {:max-price-ech 50 :quote-binding q :caller-auth auth :dac-id "ch-e2e" :voucher-nonce "n-1"}})
-          disp (first (filter #(= :dispatch-gateway-service (:effect %)) gw-fx1))
+          disp (first (filter #(= :dispatch-gateway-service (:op %)) gw-fx1))
           [reg3 p-fx] (plugin-rpc/transition-plugin-registry
                        reg2
                        {:type :admit-invoke
@@ -213,9 +213,9 @@
                         :req-id "e2e-1"
                         :payload payload
                         :now-ms 2001})
-          exec-fx (first (filter #(= :execute-plugin-invoke (:effect %)) p-fx))
+          exec-fx (first (filter #(= :execute-plugin-invoke (:op %)) p-fx))
           [_ live-fx] (gw/transition-gateway gw1 {:type :check-reserve-liveness :lease-id (:lease-id disp) :now-ms 2002})
-          _ (is (some #(= :reserve-alive (:effect %)) live-fx))
+          _ (is (some #(= :reserve-alive (:op %)) live-fx))
           eval-res (sci-plugin/eval-plugin-invocation
                     {:source (:source-str b)
                      :handler-symbol "handle"
@@ -234,7 +234,7 @@
                          :current-epoch 500
                          :claim-deadline-epoch 1900
                          :provider-privkey (:private prov-kp)})
-          send-fx (first (filter #(= :send-gateway-response (:effect %)) gw-fx2))
+          send-fx (first (filter #(= :send-gateway-response (:op %)) gw-fx2))
           rcpt (:settlement-receipt send-fx)]
       (is (true? (:ok? eval-res)))
       (is (= {:sum 42} (:result send-fx)))
@@ -264,10 +264,10 @@
                                           :settlement-mode :escrow
                                           :recipient-principal prov-hex}
                        :now-ms 1000})
-          pins-fx (first (filter #(= :persist-plugin-pins (:effect %)) fx1))
+          pins-fx (first (filter #(= :persist-plugin-pins (:op %)) fx1))
           _ (is (= "echo-calc" (:installed-service-id pins-fx)))
           [reg2 fx2] (plugin-rpc/transition-plugin-registry reg1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
-          pins2 (:pins (first (filter #(= :persist-plugin-pins (:effect %)) fx2)))
+          pins2 (:pins (first (filter #(= :persist-plugin-pins (:op %)) fx2)))
           blobs {(:manifest-cid b) (:manifest-bytes b)
                  (:source-cid b) (:source-bytes b)}
           reloaded (plugin-rpc/reload-durable-pins {:allow-paid-billing? true} pins2 #(get blobs %) 2000)
@@ -357,7 +357,7 @@
                                                 :current-epoch 500 :now-ms 1000 :channel-id "ch-m2"
                                                 :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
                                                 :payment (mk-pay "r-m2-1" 1 {:a 1 :b 2})})
-          disp1 (first (filter #(= :dispatch-gateway-service (:effect %)) fx1))
+          disp1 (first (filter #(= :dispatch-gateway-service (:op %)) fx1))
           [gw2 _] (gw/transition-gateway gw1 {:type :complete-paid-rpc :lease-id (:lease-id disp1)
                                               :generation (:generation disp1) :ok? false
                                               :error :plugin-cached-response :now-ms 1010 :current-epoch 500})
@@ -368,7 +368,7 @@
                                                 :payment (mk-pay "r-m2-2" 2 {:a 3 :b 4})})]
       (is (empty? (:active-reserves gw2)))
       (is (some? gw3))
-      (is (some #(= :dispatch-gateway-service (:effect %)) fx3))))
+      (is (some #(= :dispatch-gateway-service (:op %)) fx3))))
 
   (testing "Lumen H2: resolve-local-channel-meta enforces holder match, revocation, pre-existing :spent, and :escrow-only isolation"
     (let [alice "aa11"
@@ -460,4 +460,4 @@
                                                   :channel-expiry-epoch 2000
                                                   :faucet-dac? false
                                                   :payment json-pay})]
-      (is (some #(= :dispatch-gateway-service (:effect %)) fx-json)))))
+      (is (some #(= :dispatch-gateway-service (:op %)) fx-json)))))

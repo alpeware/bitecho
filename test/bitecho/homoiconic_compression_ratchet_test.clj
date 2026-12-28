@@ -53,21 +53,21 @@
   "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (baseline `main@a12a8ad7`).
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 172
-   :max-total-sexprs 335875
+   :max-namespaces 171
+   :max-total-sexprs 335850
    :max-sexprs-per-cap 9599.5
    :min-cljc-share 0.7870
    :max-ns-sexprs 14900
    :min-live-capabilities 35
-   ;; P4: Per-target shell s-exprs (104,659 total)
-   :max-shell-total-sexprs 104659
-   :max-shell-browser-sexprs 23828
-   :max-shell-node-light-sexprs 26721
+   ;; P4: Per-target shell s-exprs (104,633 total)
+   :max-shell-total-sexprs 104633
+   :max-shell-browser-sexprs 23816
+   :max-shell-node-light-sexprs 26711
    :max-shell-jvm-light-sexprs 8250
    :max-shell-node-full-sexprs 21232
    :max-shell-jvm-full-sexprs 12142
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
-   :max-legacy-effect-maps 246
+   :max-legacy-effect-maps 0
    :max-effect-executors 10
    :max-total-atoms 108
    :max-crypto-atoms 71
@@ -77,20 +77,20 @@
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 17
    :max-duplicate-defn-names 51
-   :max-diag-update-ins 379
+   :max-diag-update-ins 376
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 105
-   :max-reachable-node-light 106
-   :max-reachable-node-full 113
-   :max-reachable-jvm-light 123
+   :max-reachable-browser 104
+   :max-reachable-node-light 105
+   :max-reachable-node-full 112
+   :max-reachable-jvm-light 122
    :max-forbidden-browser 1
    :max-forbidden-node-light 2
    :max-forbidden-node-full 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 366049
+   :max-test-sexprs 366045
    :max-test-prod-sexpr-ratio 1.0999
    :max-historical-test-files 316
    :max-test-slurp-calls 777
@@ -520,10 +520,12 @@
         (walk-ast
          form
          (fn [x]
-           ;; P5: {:effect :...} map literals
+           ;; P5: {:effect :...} map literals (excluding schema field-type specs like `:opt {:effect :map}`)
            (when (and (map? x)
                       (contains? x :effect)
-                      (keyword? (get x :effect)))
+                      (keyword? (get x :effect))
+                      (not (and (= path "src/bitecho/schema.cljc")
+                                (= :map (get x :effect)))))
              (vswap! legacy-effects inc))
            ;; P11: silent (:diagnose|:on-diagnose!) (constantly nil) in map literals
            (when (map? x)

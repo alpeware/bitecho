@@ -159,7 +159,7 @@
             (is (= 0 @ed-calls))
             (is (= :fx/crypto (:fx/type ce)))
             (is (= :sign-and-emit (:op ce)))
-            (is (= :sign-and-emit (:effect ce)))))))))
+            (is (= :sign-and-emit (:op ce)))))))))
 
 ;; =============================================================================
 ;; 2. Generative Property Test: Zero Double-Signing & Exact-Once Counting

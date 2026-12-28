@@ -966,7 +966,7 @@
                               (some? (:node event))
                               (not= (:node event) (:node conn)))]
     (if (or stale-gen? superseded-node?)
-      (let [eff (cond-> {:effect :ignore-stale :generation (or (:generation event) (:generation conn 0))}
+      (let [eff (cond-> {:fx/type :fx/diagnose :op :ignore-stale :code :ignore-stale :severity :info :generation (or (:generation event) (:generation conn 0))}
                   (:peer event) (assoc :peer (:peer event)))]
         [(-> conn
              (update :ignored-stale (fnil inc 0))
@@ -979,7 +979,7 @@
               old-node (:node conn)
               new-node (:node event)
               effects (if (and old-node (not= old-node new-node))
-                        [{:effect :close-node :node old-node :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close-node :node old-node :generation (:generation conn 0)}]
                         [])
               cid (:channel-id event)
               phase (if (= (:type event) :accept-started)
@@ -1005,7 +1005,7 @@
               new-node (or (:node event) old-node)
               cid (if (contains? event :channel-id) (:channel-id event) (:channel-id conn))
               effects (if (and old-node new-node (not= old-node new-node))
-                        [{:effect :close-node :node old-node :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close-node :node old-node :generation (:generation conn 0)}]
                         [])
               open? (some? cid)
               new-conn (assoc conn
@@ -1063,7 +1063,7 @@
               diag-eff (cond-> {:fx/type :fx/diagnose :reason (:type event) :error err}
                          (:peer event) (assoc :peer (:peer event)))
               effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed :ok? false :node nil :channel-id nil :error err :last-error err)
@@ -1074,7 +1074,7 @@
         (:shutdown :reap)
         (let [node-to-close (:node conn)
               effects (if node-to-close
-                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
                         [])
               new-conn (assoc conn
                               :phase :down
@@ -1204,7 +1204,7 @@
         existing (get conns-map sender-hex)
         l0 (fn [m k] (long (or (get m k) 0)))]
     (if (or (nil? anon-conn) (nil? (:node anon-conn)) (#{:down :failed} (:phase anon-conn)))
-      (let [eff {:effect :ignore-stale :generation (l0 anon-conn :generation)}
+      (let [eff {:fx/type :fx/diagnose :op :ignore-stale :code :ignore-stale :severity :info :generation (l0 anon-conn :generation)}
             new-map (cond
                       existing
                       (-> (dissoc conns-map anon-key)
@@ -1218,7 +1218,7 @@
         [new-map [eff]])
       (let [superseded? (and existing (or (nil? (:node existing)) (not= (:node existing) (:node anon-conn))))
             effects (if (and superseded? (:node existing))
-                      [{:effect :close-node :node (:node existing) :generation (:generation existing 0)}]
+                      [{:fx/type :fx/stream :op :close-node :node (:node existing) :generation (:generation existing 0)}]
                       [])
             ord-of #(or (:sent-msg-order %) (vec (conn-sent-msg-ids %)))
             merged-order (vec (distinct (if superseded? (ord-of anon-conn) (into (ord-of existing) (ord-of anon-conn)))))
@@ -1449,7 +1449,7 @@
       (let [next-gen (inc cur-gen)
             nonce (str (or (:nonce event) (str "ledger-sync-" next-gen)))]
         [(assoc sync-st :phase :syncing :generation next-gen :nonce nonce :responses {} :last-error nil)
-         [{:effect :send-ledger-sync-request :generation next-gen :nonce nonce}]])
+         [{:fx/type :fx/send :op :send-ledger-sync-request :generation next-gen :nonce nonce}]])
 
       :response
       (let [resp (:response event)
@@ -1462,7 +1462,7 @@
       (if stale?
         (drop-diag :stale-ledger-sync-complete {:phase phase})
         [(-> sync-st (assoc :phase :idle) (update :reconciled-count (fnil inc 0)))
-         [{:effect :reconcile-ledger :generation cur-gen :nonce (:nonce sync-st) :responses (vec (vals (:responses sync-st)))}]])
+         [{:fx/type :fx/exec :op :reconcile-ledger :generation cur-gen :nonce (:nonce sync-st) :responses (vec (vals (:responses sync-st)))}]])
 
       :sync-error
       (let [err (str (or (:error event) "ledger-sync-error"))]

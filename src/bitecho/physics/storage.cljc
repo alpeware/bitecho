@@ -203,8 +203,8 @@
                 st2 (if (pos? evict-count)
                       (inc-local-diag st1 :archive-entry-evicted evict-count)
                       st1)
-                base-fx [{:effect :fx/cas :op :put :cid norm-cid :size-bytes sz}
-                         {:effect :fx/persist :op :pointer-put :subnet subnet :path path :cid norm-cid}]]
+                base-fx [{:fx/type :fx/cas :op :put :cid norm-cid :size-bytes sz}
+                         {:fx/type :fx/persist :op :pointer-put :subnet subnet :path path :cid norm-cid}]]
             {:ok? true
              :cid norm-cid
              :state st2

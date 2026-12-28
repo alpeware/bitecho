@@ -7,7 +7,6 @@
      injectable platform handlers with fail-closed zero-silent-drop diagnostics."
   (:require [bitecho.fx :as fx]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.shell :as shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj]))
@@ -188,14 +187,14 @@
          :op op}]])))
 
 (defn make-platform-shell
-  "Constructs a concrete `bitecho.shell/IShell` implementation backed by a map of
+  "Constructs a concrete `bitecho.fx/IShell` implementation backed by a map of
    platform effect handlers `{:stream :cas :persist :crypto :timer :telemetry}`,
    delegating execution to canonical `bitecho.shell.kernel-exec/exec-effects!`."
   [handlers]
   (let [hmap (if (map? handlers) handlers {})]
-    (reify shell/IShell
+    (reify fx/IShell
       (exec-effects! [_ effects enqueue-events!]
-        (let [{:keys [valid invalid]} (shell/partition-effects effects)
+        (let [{:keys [valid invalid]} (fx/partition-effects effects)
               enq! (if (fn? enqueue-events!) enqueue-events! (fn [_] nil))
               diag-ev (fn [code d]
                         (cond-> {:op :shell/diagnose :fx/type :fx/diagnose
@@ -369,7 +368,7 @@
       (let [next-diags (into all-diags (filter fx/diagnose? effs))
             action-eff (first (remove fx/diagnose? effs))
             step (fn [ev] (lock-core/transition-lock cur-st (assoc ev :generation (:generation action-eff) :now-ms now-ms)))]
-        (case (:effect action-eff)
+        (case (:op action-eff)
           :fs-create-exclusive
           (let [live-ctrl? (boolean (and ctrl-holder (some? (:pid ctrl-holder))
                                          (not= (:pid ctrl-holder) my-pid) (alive-fn (:pid ctrl-holder))))

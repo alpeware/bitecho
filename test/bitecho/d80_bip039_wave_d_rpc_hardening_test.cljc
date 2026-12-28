@@ -146,7 +146,7 @@
       (is (= "302a...nexus" (get-in decoded-res [:data :pubkey])))
       (is (empty? (:pending st2)))
       (is (= 1 (get-in st2 [:diagnostics :completed])))
-      (is (some #(= :complete-rpc (:effect %)) effs)))))
+      (is (some #(= :complete-rpc (:op %)) effs)))))
 
 #?(:clj
    (deftest bip039-wave-d-m3-loopback-http-rpc-and-l1-jvm-telemetry-test

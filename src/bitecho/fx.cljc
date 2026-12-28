@@ -1,155 +1,99 @@
 (ns bitecho.fx
-  "BIP-059 Phase A Wave S1: Canonical 10-family `:fx/*` execution algebra,
-   idempotent effect normalizer, return-shape lift adapters (`[state' effects]`),
-   `mount` lens combinator, and `IShell` bridge.
+  "BIP-059 / BIP-060: Canonical 10-family `:fx/*` execution algebra, `IShell` protocol,
+   strict idempotent effect normalizer, return-shape lift adapters (`[state' effects]`),
+   and `mount` lens combinator.
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (Rule 2).
    - Zero silent drops: every unknown or malformed effect normalizes to a counted
      `:fx/diagnose` (`:unknown-effect-kind`, Rule 5)."
-  (:require [bitecho.schema :as schema]
-            [clojure.string :as str]))
+  (:require [bitecho.schema :as schema]))
 
 (def effect-families
-  "Canonical BIP-059 10-family `:fx/*` effect budget (single source: `bitecho.schema/effect-families`)."
+  "Canonical BIP-059/060 10-family `:fx/*` effect budget (single source: `bitecho.schema/effect-families`)."
   schema/effect-families)
+
+(def canonical-effect-families
+  "The 6 canonical `:fx/*` effect families permitted across `IShell` boundaries."
+  #{:fx/stream
+    :fx/cas
+    :fx/persist
+    :fx/crypto
+    :fx/timer
+    :fx/telemetry})
 
 (def valid-effect?
   "Returns true iff `fx` conforms to `bitecho.schema/effect-registry`."
   schema/valid-effect?)
 
+(defn ishell-effect?
+  "Returns true iff `effect` is a map whose `:fx/type` belongs to `canonical-effect-families`."
+  [effect]
+  (boolean (and (map? effect)
+                (contains? canonical-effect-families (:fx/type effect)))))
+
 (defn diagnose?
-  "Returns true iff `e` is a canonical `{:fx/type :fx/diagnose ...}` or legacy `{:effect :diagnose ...}` effect."
+  "Returns true iff `e` is a canonical `{:fx/type :fx/diagnose ...}` effect."
   [e]
   (boolean (and (map? e)
-                (or (= :fx/diagnose (:fx/type e))
-                    (= :diagnose (:effect e))))))
+                (= :fx/diagnose (:fx/type e)))))
 
 (defn partition-effects
   "Partitions a sequence of effect maps into `{:valid [...] :invalid [...]}`."
   [effects]
   (reduce
    (fn [acc fx]
-     (if (valid-effect? fx)
+     (if (or (valid-effect? fx) (ishell-effect? fx))
        (update acc :valid conj fx)
        (update acc :invalid conj fx)))
    {:valid [] :invalid []}
    (or effects [])))
 
-(defn- raw-effect-tag
-  [fx]
-  (or (:fx/type fx) (:effect fx) (:type fx) (:kind fx)))
-
-(defn- strip-legacy-tag-keys
-  [fx]
-  (dissoc fx :effect :kind))
+(defprotocol IShell
+  (exec-effects! [shell effects enqueue-events!]
+    "Executes declarative effect maps from the canonical `:fx/*` families and
+     reports async completions/failures strictly as typed Event maps via
+     `(enqueue-events! [event ...])`."))
 
 (defn- normalize-diagnose
   [fx]
-  (assoc (dissoc fx :effect :type :kind :reason :error)
-         :fx/type :fx/diagnose
-         :code (or (:code fx) (:reason fx) (:error fx) :unknown-diagnostic)
-         :severity (or (:severity fx) :error)))
-
-(defn- kw-name-str
-  [k]
-  (cond
-    (keyword? k) (name k)
-    (string? k) k
-    :else ""))
-
-(def ^:private exact-tag->fx-op
-  {:fx/stream-open [:fx/stream :open]
-   :fx/stream-send [:fx/stream :send]
-   :fx/stream-recv [:fx/stream :recv]
-   :fx/stream-close [:fx/stream :close]
-   :stream-open [:fx/stream :open]
-   :open-stream [:fx/stream :open]
-   :stream-send [:fx/stream :send]
-   :stream-recv [:fx/stream :recv]
-   :stream-close [:fx/stream :close]
-   :close-stream [:fx/stream :close]
-   :close-node [:fx/stream :close]
-   :fetch-blob [:fx/cas :get]
-   :blob-get [:fx/cas :get]
-   :get-chunk [:fx/cas :get]
-   :cache-put [:fx/cas :put]
-   :put-cache-blob [:fx/cas :put]
-   :blob-put [:fx/cas :put]
-   :put-chunk [:fx/cas :put]
-   :eager-push [:fx/cas :put]
-   :cas-stat [:fx/cas :stat]
-   :blob-stat [:fx/cas :stat]
-   :cas-delete [:fx/cas :delete]
-   :blob-delete [:fx/cas :delete]
-   :timer-set [:fx/timer :set]
-   :schedule-timer [:fx/timer :set]
-   :set-timer [:fx/timer :set]
-   :timer-cancel [:fx/timer :cancel]
-   :cancel-timer [:fx/timer :cancel]})
+  (let [code (or (:code fx) (:reason fx) (:error fx) :unknown-diagnostic)]
+    (assoc fx
+           :fx/type :fx/diagnose
+           :code code
+           :severity (or (:severity fx) :error))))
 
 (defn normalize-effect
-  "Idempotently normalizes a legacy or canonical effect map into the 10-family
-   BIP-059 `:fx/*` algebra. Non-maps and unrecognized tags never drop silently:
+  "Idempotently normalizes a canonical 10-family `:fx/*` (or `:fx/telemetry` IShell bridge)
+   effect map. Non-maps and unrecognized tags never drop silently:
    they become `{:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}`."
   [fx]
   (if-not (map? fx)
     {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}
-    (let [tag (raw-effect-tag fx)
-          tname (kw-name-str tag)
-          retag (fn [ft op] (assoc (dissoc fx :effect :kind :type) :fx/type ft :op op))]
+    (let [tag (:fx/type fx)]
       (cond
-        (#{:fx/diagnose :diagnose :audit :obs-record} tag)
+        (= :fx/diagnose tag)
         (normalize-diagnose fx)
 
         (effect-families tag)
-        (assoc (strip-legacy-tag-keys fx) :fx/type tag)
+        fx
 
         (= :fx/telemetry tag)
         (if (= :diagnose (:op fx))
           (normalize-diagnose (merge (dissoc fx :fx/type :op :diagnostic)
                                      (when (map? (:diagnostic fx)) (:diagnostic fx))))
-          (assoc (strip-legacy-tag-keys fx)
+          (assoc fx
                  :fx/type :fx/emit
                  :channel (or (:channel fx) (if (= :rpc-reply (:op fx)) :reply :event))))
-
-        (contains? exact-tag->fx-op tag)
-        (let [[ft op] (get exact-tag->fx-op tag)]
-          (if (str/starts-with? (str tag) ":fx/")
-            (assoc (strip-legacy-tag-keys fx) :fx/type ft :op op)
-            (retag ft op)))
-
-        (or (#{:send :broadcast :net-envelope :relay-send :http/replicate-pointer :http/replicate-blob} tag)
-            (str/starts-with? tname "send-"))
-        (retag :fx/send (or (:op fx) tag))
-
-        (or (#{:wal-append :wal-append-fsync :save-root :save-state :save-snapshot} tag)
-            (str/starts-with? tname "persist-"))
-        (retag :fx/persist (or (:op fx) tag))
-
-        (or (#{:crypto-sign :crypto-agree :verify-batch :sign :agree} tag)
-            (str/starts-with? tname "crypto-"))
-        (retag :fx/crypto (or (:op fx) tag))
-
-        (#{:execute-plugin-invoke :execute-mealy-turn :dispatch-gateway-service} tag)
-        (retag :fx/exec (or (:op fx) tag))
-
-        (#{:kexec :swap-bundle :restart-node :apply-update} tag)
-        (retag :fx/host (or (:op fx) tag))
-
-        (#{:emit :emit-event :rpc-reply :stdout :response :telemetry} tag)
-        (assoc (retag :fx/emit (or (:op fx) tag))
-               :channel (or (:channel fx)
-                            (case tag (:rpc-reply :response) :reply :stdout :stdout :event)))
 
         :else
         {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw-tag tag :raw fx}))))
 
 (defn normalize-effects
-  "Normalizes a sequence of legacy/canonical effects into a vector of canonical `:fx/*` maps."
+  "Normalizes a sequence of canonical effects into a vector of canonical `:fx/*` maps."
   [effects]
   (mapv normalize-effect (or effects [])))
 
 (defn to-ishell-effects
-  "Bridges canonical 10-family `:fx/*` effects onto the 6 BIP-048 `bitecho.shell/canonical-effect-families`
+  "Bridges canonical 10-family `:fx/*` effects onto the 6 BIP-048 `canonical-effect-families`
    so existing `IShell` implementations can execute normalized S1 effects with zero behavior change."
   [effects]
   (mapv (fn [raw]

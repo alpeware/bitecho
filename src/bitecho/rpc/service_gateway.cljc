@@ -593,12 +593,13 @@
 
         ;; Free path (:price-ech == 0) requires zero payment & zero WAL
         (zero? (long (:price-ech svc)))
-        [state [{:effect :dispatch-gateway-service
+        [state [{:fx/type :fx/exec
+                 :op :dispatch-gateway-service
                  :free? true
                  :generation (:generation state)
                  :sender sender
                  :service-id sid
-                 :op op
+                 :rpc-op op
                  :req-id req-id
                  :payload (:payload event)
                  :payload-sha256 payload-sha}]]
@@ -613,11 +614,12 @@
             [(-> state
                  (update :replay-hits-count (fnil inc 0))
                  (bump-gw-diag :rpc-idempotent-replay-hit))
-             [{:effect :return-cached-gateway-response
+             [{:fx/type :fx/emit
+               :op :return-cached-gateway-response
                :idempotent-replay? true
                :sender sender
                :service-id sid
-               :op op
+               :rpc-op op
                :req-id req-id
                :result (:response entry)
                :settlement-receipt (:receipt entry)}]]
@@ -785,14 +787,15 @@
                               (assoc-in [:active-by-idemp idemp-key] lease-id)
                               (update :wal-record-count (fnil inc 0)))]
                   [st'
-                   [{:effect :wal-append-fsync :record wal-rec}
-                    {:effect :dispatch-gateway-service
+                   [{:fx/type :fx/persist :op :wal-append-fsync :record wal-rec}
+                    {:fx/type :fx/exec
+                     :op :dispatch-gateway-service
                      :free? false
                      :lease-id lease-id
                      :generation (:generation state)
                      :sender sender
                      :service-id sid
-                     :op op
+                     :rpc-op op
                      :req-id req-id
                      :payload (:payload event)
                      :payload-sha256 payload-sha}]])))))))
@@ -802,7 +805,7 @@
           now-ms (long (or (:now-ms event) 0))
           lease (get-in state [:active-reserves lease-id])]
       (if (and lease (< now-ms (long (:expires-at-ms lease))))
-        [state [{:effect :reserve-alive :lease-id lease-id}]]
+        [state [{:fx/type :fx/emit :op :reserve-alive :lease-id lease-id}]]
         (let [st' (release-lease state lease-id)]
           [(update-in st' [:diagnostics :rpc-reserve-expired] (fnil inc 0))
            [(diag :rpc-reserve-expired {:lease-id lease-id})]])))
@@ -836,9 +839,10 @@
           [(-> (release-lease state lease-id)
                (update :wal-record-count (fnil inc 0))
                (bump-gw-diag :rpc-reserve-released))
-           [{:effect :wal-append-fsync :record {:kind :release :lease-id lease-id :reason (or (:error event) :handler-failed) :now-ms now-ms}}
+           [{:fx/type :fx/persist :op :wal-append-fsync :record {:kind :release :lease-id lease-id :reason (or (:error event) :handler-failed) :now-ms now-ms}}
             (diag :rpc-reserve-released {:lease-id lease-id :error (:error event)})
-            (merge {:effect :send-gateway-error :error err} (select-keys lease [:sender :service-id :op :req-id]))]])
+            (assoc (select-keys lease [:sender :service-id :req-id])
+                   :fx/type :fx/emit :op :send-gateway-error :rpc-op (:op lease) :error err)]])
 
         :else
         (let [reserved (long (:reserved-ech lease))
@@ -863,9 +867,10 @@
             [(-> (release-lease state lease-id)
                  (bump-gw-diag :rpc-missing-provider-key)
                  (update :wal-record-count (fnil inc 0)))
-             [{:effect :wal-append-fsync :record {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms now-ms}}
+             [{:fx/type :fx/persist :op :wal-append-fsync :record {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms now-ms}}
               (diag :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
-              (merge {:effect :send-gateway-error :error :rpc-missing-provider-key} (select-keys lease [:sender :service-id :op :req-id]))]]
+              (assoc (select-keys lease [:sender :service-id :req-id])
+                     :fx/type :fx/emit :op :send-gateway-error :rpc-op (:op lease) :error :rpc-missing-provider-key)]]
             (let [signed-rcpt (sign-settlement-receipt transient-signer rcpt-body)
                   ch-id (:channel-id lease)
                   prior (get-in state [:channel-hwm ch-id])
@@ -883,9 +888,10 @@
                    (assoc-in [:channel-hwm ch-id] new-hwm)
                    (record-committed-receipt (:idemp-key lease) commit-entry)
                    (update :wal-record-count (fnil inc 0)))
-               [{:effect :wal-append-fsync :record wal-rec}
-                (merge {:effect :send-gateway-response :result (:result event) :settlement-receipt signed-rcpt}
-                       (select-keys lease [:sender :service-id :op :req-id]))]])))))
+               [{:fx/type :fx/persist :op :wal-append-fsync :record wal-rec}
+                (assoc (select-keys lease [:sender :service-id :req-id])
+                       :fx/type :fx/emit :op :send-gateway-response :rpc-op (:op lease)
+                       :result (:result event) :settlement-receipt signed-rcpt)]])))))
 
     :release-service-reserves
     (let [sid (norm-str (:service-id event))
@@ -896,7 +902,7 @@
                      (update :wal-record-count (fnil inc 0))
                      (update-in [:diagnostics :rpc-reserve-released] (fnil inc 0)))
                  (conj fx
-                       {:effect :wal-append-fsync :record {:kind :release :lease-id lid :reason reason}}
+                       {:fx/type :fx/persist :op :wal-append-fsync :record {:kind :release :lease-id lid :reason reason}}
                        (diag :rpc-reserve-released {:lease-id lid :service-id sid :reason reason}))])
               [state []]
               matching))
@@ -921,7 +927,7 @@
         [(-> state
              (assoc-in [:committed-receipts k :pinned-unclaimed-escrow?] false)
              (update :wal-record-count (fnil inc 0)))
-         [{:effect :wal-append-fsync :record {:kind :escrow-settled :idemp-key k}}]]
+         [{:fx/type :fx/persist :op :wal-append-fsync :record {:kind :escrow-settled :idemp-key k}}]]
         [state []]))
 
     :prune-expired-channels
@@ -939,7 +945,7 @@
                            [(-> st
                                 (assoc-in [:committed-receipts k :pinned-unclaimed-escrow?] false)
                                 (update :wal-record-count (fnil inc 0)))
-                            (conj fx {:effect :wal-append-fsync :record {:kind :escrow-settled :idemp-key k}})]
+                            (conj fx {:fx/type :fx/persist :op :wal-append-fsync :record {:kind :escrow-settled :idemp-key k}})]
                            [st fx])))
                      [state []]
                      (:committed-receipts state))
@@ -1282,7 +1288,7 @@
    requests carrying a `BIP-057` `:payment` map."
   [gw-state req]
   (let [[gw' fx] (transition-gateway gw-state (assoc req :type :admit-paid-rpc :service-id native-datalog-service-id :op :datalog-query))
-        by-eff #(first (filter (fn [e] (= % (:effect e))) fx))
+        by-eff #(first (filter (fn [e] (= % (:op e))) fx))
         cached (by-eff :return-cached-gateway-response)
         disp (by-eff :dispatch-gateway-service)
         diag-fx (first (filter fx/diagnose? fx))]
@@ -1296,7 +1302,7 @@
    gateway execution."
   [gw-state req]
   (let [[gw' fx] (transition-gateway gw-state (assoc req :type :complete-paid-rpc))
-        by-eff #(first (filter (fn [e] (= % (:effect e))) fx))
+        by-eff #(first (filter (fn [e] (= % (:op e))) fx))
         res-fx (by-eff :send-gateway-response)
         err-fx (by-eff :send-gateway-error)
         diag-fx (first (filter fx/diagnose? fx))]

@@ -190,7 +190,7 @@
       defer?
       (assoc cmd
              :sender pub
-             :crypto-effect {:effect :sign-and-emit
+             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
                              :sender pub
                              :signing-payload {:type frame-type :message-id message-id}
                              :signature-field :signature})

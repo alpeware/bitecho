@@ -187,9 +187,8 @@
   "Pure helper extracting `:wal-append-fsync` records from `effects` and formatting
    EDN lines. Returns `nil` when no WAL effects exist; fails closed on blank `state-dir`."
   [state-dir effects]
-  (let [wal-recs (keep #(when (or (= :wal-append-fsync (:effect %))
-                                  (and (= :fx/persist (:fx/type %))
-                                       (= :wal-append-fsync (:op %))))
+  (let [wal-recs (keep #(when (and (= :fx/persist (:fx/type %))
+                                   (= :wal-append-fsync (:op %)))
                           (:record %))
                        effects)]
     (when (seq wal-recs)
@@ -307,7 +306,7 @@
    (let [effs (step-atom-pair! shell-atom #(core-infra/transition-shell % event))]
      (doseq [eff effs]
        (cond
-         (and (= :close-resources (:effect eff)) close-fn)
+         (and (= :close-resources (:op eff)) close-fn)
          (try (close-fn (:resources eff)) (catch #?(:clj Exception :cljs :default) _ nil))
 
          (and (fx/diagnose? eff) on-diagnose-fn)
@@ -2598,16 +2597,16 @@
             (do
               (when on-ingest-artifact! (on-ingest-artifact! env now-ms))
               (when (and (not replicated?) on-forward-validator!)
-                (doseq [eff (:effects r) :when (= :forward-to-validators (:effect eff))]
+                (doseq [eff (:effects r) :when (= :forward-to-validators (:op eff))]
                   (on-forward-validator! eff)))
               (when on-forward-agent!
-                (doseq [eff (:effects r) :when (= :forward-to-agents (:effect eff))]
+                (doseq [eff (:effects r) :when (= :forward-to-agents (:op eff))]
                   (on-forward-agent! eff)))
               (when (and on-replicate! (relay/should-replicate-to-peers? r {:replicated? replicated?}))
                 (on-replicate!))
               (on-wake-waiters!
                (or (get-in r [:response "recipient"])
-                   (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
+                   (some #(when (= :forward-to-validators (:op %)) (:recipient %)) (:effects r)))
                (boolean (get-in r [:response "broadcast"])))
               (send-json! 200 (:response r)))
             (send-json! (classify-relay-send-error-status (:error r)) (:response r))))))))

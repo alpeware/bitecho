@@ -189,7 +189,7 @@
                                                                                  :error (:error op)}
                                                                           (:status op) (assoc :status (:status op))))
                                 diag-effs (filter #(= :fx/diagnose (:fx/type %)) effs)
-                                close-effs (filter #(= :close-node (:effect %)) effs)]
+                                close-effs (filter #(= :close-node (:op %)) effs)]
                             (and (= (:phase conn) (:phase conn'))
                                  (if was-open?
                                    (and (= :open (:phase conn'))
@@ -213,7 +213,7 @@
                                  (= (:ok? conn) (:ok? conn'))
                                  (= (inc (long (:ignored-stale conn 0))) (:ignored-stale conn'))
                                  (= 1 (count effs))
-                                 (= :ignore-stale (:effect (first effs)))
+                                 (= :ignore-stale (:op (first effs)))
                                  (recur conn' (rest rem))))
 
                           :send-failed

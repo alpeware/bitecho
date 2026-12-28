@@ -214,7 +214,7 @@
                                                      outer-sub)]
                                      (merge rep-payload gossip-env {:p2p-broadcast? true})))
                     cache-eff (when blob
-                                {:effect :cache-put
+                                {:fx/type :fx/cas :op :cache-put
                                  :cid cid
                                  :blob blob
                                  :size-bytes size-bytes
@@ -334,7 +334,7 @@
                              (common/sync-read-index-pointer base-st subnet path :storage pointer))
             eff-mode (or mode (:pointer/mode pointer) :full)
             cache-eff (when blob
-                        {:effect :cache-put
+                        {:fx/type :fx/cas :op :cache-put
                          :cid cid
                          :blob blob
                          :size-bytes (or size-bytes (fressian/count-bytes (:blob/bytes blob)))
@@ -788,9 +788,9 @@
                          (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt)
                          (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
                          (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))
-            cache-effs (cond-> [{:effect :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
+            cache-effs (cond-> [{:fx/type :fx/cas :op :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
                          (and chunked? manifest-blob-cid manifest-blob)
-                         (conj {:effect :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
+                         (conj {:fx/type :fx/cas :op :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
         {:ok? true
          :state next-state
          :response (cond-> {"ok" true
@@ -950,7 +950,7 @@
                                     (update :artifact-tombstones dissoc [subnet path])
                                     (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
                                     (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
-                         :cache-effects [{:effect :cache-put
+                         :cache-effects [{:fx/type :fx/cas :op :cache-put
                                           :cid cid
                                           :blob blob
                                           :size-bytes (fressian/count-bytes bs)
@@ -1488,12 +1488,12 @@
                                  (some? exp-ep) (assoc "expires_epoch" exp-ep)
                                  (some? exp-ms) (assoc "expires_at_ms" exp-ms)
                                  revoked? (assoc "revoked" true))
-                     :effects (cond-> [{:effect :http/replicate-pointer
+                     :effects (cond-> [{:fx/type :fx/send :op :http/replicate-pointer
                                         :verb "capability-publish"
                                         :subnet-id subnet
                                         :path path
                                         :cid cid}]
-                                rep-envelope (conj {:effect :net/send-envelopes
+                                rep-envelope (conj {:fx/type :fx/send :op :net/send-envelopes
                                                     :envelopes [rep-envelope]}))
                      :net-envelopes (if rep-envelope [rep-envelope] [])
                      :stdout-events []}))))))))))

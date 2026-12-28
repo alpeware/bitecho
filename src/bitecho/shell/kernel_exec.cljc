@@ -52,13 +52,16 @@
 
 (defn- resolve-handler [handlers raw-eff norm-eff raw-tag unknown-norm? default-h]
   (let [nt (:fx/type norm-eff)
+        op (:op norm-eff)
         diag? (and (= :fx/diagnose nt) (not unknown-norm?))
-        h-pair (when-not unknown-norm? (get handlers [nt (:op norm-eff)]))
+        h-pair (when-not unknown-norm? (get handlers [nt op]))
+        h-op (when (and (not unknown-norm?) (some? op)) (get handlers op))
         h-raw (get handlers raw-tag)
         h-norm (when-not unknown-norm? (get handlers nt))
         h-legacy-diag (when diag? (get handlers :diagnose))]
     (cond
       (fn? h-pair) [h-pair norm-eff]
+      (fn? h-op) [h-op norm-eff]
       (fn? h-raw) [h-raw (if (and (fx/effect-families raw-tag) (not= :fx/diagnose raw-tag)) norm-eff raw-eff)]
       (fn? h-norm) [h-norm (if (= :fx/diagnose nt) raw-eff norm-eff)]
       (fn? h-legacy-diag) [h-legacy-diag raw-eff]

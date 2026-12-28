@@ -1,5 +1,5 @@
 (ns bitecho.shell.sim
-  "BIP-048 Wave 2: Deterministic `SimShell` implementing `bitecho.shell/IShell`
+  "BIP-048 Wave 2: Deterministic `SimShell` implementing `bitecho.fx/IShell`
    across all 6 canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`, `SC-5`).
    - `<= 1` root atom per `SimShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
@@ -7,8 +7,8 @@
    - Supports `:auto` and `:manual` persist modes for deterministic crash/restart
      and failure-injection testing."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.runtime :as runtime]
-            [bitecho.shell :as shell]))
+            [bitecho.fx :as fx]
+            [bitecho.runtime :as runtime]))
 
 (defn- try-encode-durable
   "SC-4a + L2: Enforces `runtime/sanitize-persist-durable` and catches Fressian
@@ -67,7 +67,7 @@
 
 (defrecord ^{:doc "Deterministic `IShell` implementation for VOPR/Hive and SC-4 fault injection."}
  SimShell [state-atom]
-  shell/IShell
+  fx/IShell
   (exec-effects! [_ effects enqueue-events!]
     (doseq [fx effects]
       (execute-single-effect! state-atom fx enqueue-events!))))

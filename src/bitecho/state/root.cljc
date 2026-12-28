@@ -90,7 +90,7 @@
              order' (conj (filterv #(not= % peer-id) order) peer-id)]
          [{:entries (assoc entries peer-id entry)
            :order order'}
-          [{:effect :close-peer
+          [{:fx/type :fx/stream :op :close-peer
             :peer-id peer-id
             :entry old-entry
             :reason :peer-overwritten}
@@ -107,7 +107,7 @@
                order' (conj (vec (rest order)) peer-id)]
            [{:entries entries'
              :order order'}
-            [{:effect :close-peer
+            [{:fx/type :fx/stream :op :close-peer
               :peer-id evicted-id
               :entry evicted-entry
               :reason :peer-cap-evicted}
@@ -1800,7 +1800,7 @@
        :succeeded-transports succeeded-ids
        :state (update-in state [:diagnostics :control-plane-mirrored-deliveries] (fnil inc 0))
        :effects (mapv (fn [tid]
-                        {:effect :send-transport
+                        {:fx/type :fx/send :op :send-transport
                          :transport tid
                          :envelope envelope})
                       tried-ids)}
@@ -2225,7 +2225,7 @@
   [st epoch transition data]
   (let [obs-seq (long (:next-obs-seq st 1))]
     [(assoc st :next-obs-seq (inc obs-seq))
-     {:effect :obs-record
+     {:fx/type :fx/emit :op :obs-record
       :record {:schema "bitecho-obs-record-v1"
                :node-id (:node-id st)
                :seq obs-seq
@@ -2256,11 +2256,11 @@
                    :pending-update (assoc pending :verified-cid actual-cid))
         [st2 obs-eff] (light-update-obs-record st1 ep :staged {:target-version (:target-version pending)
                                                                :cid actual-cid})]
-    [st2 [(cond-> {:effect :stage-light-bundle
+    [st2 [(cond-> {:fx/type :fx/host :op :stage-light-bundle
                    :cid actual-cid
                    :target-version (:target-version pending)}
             full-bytes (assoc :bytes full-bytes))
-          {:effect :atomic-swap-and-restart-light-node
+          {:fx/type :fx/host :op :atomic-swap-and-restart-light-node
            :cid actual-cid
            :generation next-gen}
           obs-eff]]))
@@ -2370,7 +2370,7 @@
                        :manifest-assembly asm
                        :last-error nil)
                 (record-light-diag :light-update-chunk-manifest-detected))
-        fetch-eff {:effect :fetch-bundle-blob
+        fetch-eff {:fx/type :fx/send :op :fetch-bundle-blob
                    :cid chunk0-cid
                    :url (first urls)
                    :attempt 1
@@ -2436,7 +2436,7 @@
                     (assoc :http-fallback fb'
                            :last-error cause)
                     (record-light-diag :light-update-relay-failover))
-            fetch-eff {:effect :fetch-bundle-blob
+            fetch-eff {:fx/type :fx/send :op :fetch-bundle-blob
                        :cid active-cid
                        :url next-url
                        :attempt 1
@@ -2474,7 +2474,7 @@
                                :manifest-assembly nil
                                :last-error cause)
                         (record-light-diag :light-update-manifest-raw-fallback))
-                fetch-eff {:effect :fetch-bundle-blob
+                fetch-eff {:fx/type :fx/send :op :fetch-bundle-blob
                            :cid target-cid
                            :url (first raw-urls)
                            :attempt 1
@@ -2508,7 +2508,7 @@
                                :manifest-assembly nil
                                :last-error cause)
                         (record-light-diag :light-update-manifest-fallback))
-                fetch-eff {:effect :fetch-bundle-blob
+                fetch-eff {:fx/type :fx/send :op :fetch-bundle-blob
                            :cid man-cid
                            :url (first man-urls)
                            :attempt 1
@@ -2563,7 +2563,7 @@
         (let [crl-opts (when (and (valid-long? (:epoch event)) (pos? ep)) {:current-epoch ep})
               res (apply-deploy-authority-crl state (:crl event) crl-opts)
               next-ptr-eff (when (and (true? (:from-poll? event)) (= :watching (:phase state)))
-                             {:effect :fetch-pointer
+                             {:fx/type :fx/send :op :fetch-pointer
                               :proxy-url (:proxy-url state)
                               :generation cur-gen})]
           (if (:ok? res)
@@ -2572,7 +2572,7 @@
                                  {:crl-seq (:crl-seq (:state res))
                                   :min-config-seq-floor (:min-config-seq-floor (:state res))
                                   :revoked-count (count (:revoked-deploy-authorities (:state res)))})
-                  persist-eff {:effect :persist-updater-policy
+                  persist-eff {:fx/type :fx/persist :op :persist-updater-policy
                                :policy (extract-persisted-updater-policy st1)}]
               [st1 (cond-> [persist-eff obs-eff]
                      next-ptr-eff (conj next-ptr-eff))])
@@ -2599,7 +2599,7 @@
                       (record-light-diag :light-update-crl-fetch-failed))
               [st2 obs-eff] (light-update-obs-record st1 ep :refused {:cause cause :url (:url event)})
               next-ptr-eff (when (and (true? (:from-poll? event)) (= :watching (:phase st2)))
-                             {:effect :fetch-pointer
+                             {:fx/type :fx/send :op :fetch-pointer
                               :proxy-url (:proxy-url st2)
                               :generation cur-gen})]
           [st2 (cond-> [diag obs-eff]
@@ -2616,12 +2616,12 @@
             [st' [diag]])
           (let [crl-url (:crl-url state)]
             (if (non-blank-str? crl-url)
-              [state [{:effect :fetch-crl
+              [state [{:fx/type :fx/send :op :fetch-crl
                        :crl-url crl-url
                        :proxy-url (:proxy-url state)
                        :generation cur-gen
                        :from-poll? true}]]
-              [state [{:effect :fetch-pointer
+              [state [{:fx/type :fx/send :op :fetch-pointer
                        :proxy-url (:proxy-url state)
                        :generation cur-gen}]])))
 
@@ -2721,7 +2721,7 @@
                                                            :target-cid target-cid
                                                            :generation next-gen})
                                               fetch-eff (if mesh-connected?
-                                                          (cond-> {:effect :fetch-bundle-mesh-chunks
+                                                          (cond-> {:fx/type :fx/send :op :fetch-bundle-mesh-chunks
                                                                    :cid target-cid
                                                                    :target-version target-ver
                                                                    :chunk-size-bytes default-mesh-chunk-size-bytes
@@ -2730,7 +2730,7 @@
                                                                    :total-timeout-ms (compute-mesh-fetch-ceiling-ms size-bytes)
                                                                    :generation next-gen}
                                                             (some? effective-seq) (assoc :pointer-seq effective-seq))
-                                                          (cond-> {:effect :fetch-bundle-blob
+                                                          (cond-> {:fx/type :fx/send :op :fetch-bundle-blob
                                                                    :cid init-cid
                                                                    :url (first urls)
                                                                    :attempt 1
@@ -2871,7 +2871,7 @@
                                       (record-light-diag :light-update-manifest-preferred)))
                 [st2 obs-eff] (light-update-obs-record st1 ep :mesh-fallback {:cause cause :cid init-cid})]
             [st2 (cond-> [diag
-                          {:effect :fetch-bundle-blob
+                          {:fx/type :fx/send :op :fetch-bundle-blob
                            :cid init-cid
                            :url (first urls)
                            :attempt 1
@@ -2955,7 +2955,7 @@
                             (record-light-diag :light-update-http-retry))]
                 [st1 [diag-range
                       diag-retry
-                      {:effect :schedule-http-retry
+                      {:fx/type :fx/timer :op :schedule-http-retry
                        :delay-ms delay-ms
                        :generation cur-gen}]])
 
@@ -2977,7 +2977,7 @@
                                    :last-error cause)
                             (record-light-diag :light-update-http-retry))]
                 [st1 [diag-retry
-                      {:effect :schedule-http-retry
+                      {:fx/type :fx/timer :op :schedule-http-retry
                        :delay-ms delay-ms
                        :generation cur-gen}]])
 
@@ -2997,7 +2997,7 @@
                 relay-idx (long (:relay-index fb 0))
                 cur-url (nth urls relay-idx (first urls))
                 range-mode? (= :fetching-https-range (:phase state))]
-            [state [{:effect :fetch-bundle-blob
+            [state [{:fx/type :fx/send :op :fetch-bundle-blob
                      :cid active-cid
                      :url cur-url
                      :attempt (max 1 (long (:attempt fb 1)))
@@ -3093,7 +3093,7 @@
                                         (record-light-diag :light-update-hash-mismatch))]
                             (failover-or-exhaust-http st1 ep cur-gen :light-update-hash-mismatch [diag] {:reset-range? true}))))
                       [(assoc state :http-fallback fb')
-                       [{:effect :fetch-bundle-blob
+                       [{:fx/type :fx/send :op :fetch-bundle-blob
                          :cid target-cid
                          :url cur-url
                          :attempt 1
@@ -3160,7 +3160,7 @@
                                        :manifest-assembly asm'
                                        :http-fallback fb'
                                        :last-error nil)]
-                        [st1 [{:effect :fetch-bundle-blob
+                        [st1 [{:fx/type :fx/send :op :fetch-bundle-blob
                                :cid next-cid
                                :url (first rotated-urls)
                                :attempt 1
@@ -3339,7 +3339,7 @@
                         [st2 obs-eff] (light-update-obs-record st1 ep :rolled-back {:lkg-version lkg-ver
                                                                                     :lkg-cid lkg-cid
                                                                                     :quarantined-cid failed-cid})]
-                    [st2 [{:effect :restore-lkg-light-bundle
+                    [st2 [{:fx/type :fx/host :op :restore-lkg-light-bundle
                            :lkg-version lkg-ver
                            :lkg-cid lkg-cid
                            :quarantined-cid failed-cid}

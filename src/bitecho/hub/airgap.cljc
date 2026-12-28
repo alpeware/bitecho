@@ -474,7 +474,7 @@
     []
     (vec
      (keep (fn [eff]
-             (when (= :anchor-to-parent (:effect eff))
+             (when (= :anchor-to-parent (:op eff))
                (let [parent-sid (str (or (:parent-subnet eff) "global"))
                      payload (common/freeze-payload (merge {:type :anchor-to-parent} eff))
                      burn-amt (max 100 (common/effective-signaling-burn-floor state))]

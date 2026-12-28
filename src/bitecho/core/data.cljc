@@ -450,7 +450,7 @@
   "Purely looks up `cid` in `store`.
    - On hot RAM hit: updates LRU `:last-access` and returns `{:hit? true :blob {...} :store st' :effects []}`.
    - On cold/missing miss: increments `:cache-misses` and emits a pure counted
-     `{:effect :fetch-blob :cid cid :subnet ... :pinned? boolean}` effect for the shell to fulfill."
+     `{:fx/type :fx/cas :op :fetch-blob :cid cid :subnet ... :pinned? boolean}` effect for the shell to fulfill."
   ([store cid]
    (get-blob store cid nil))
   ([store cid opts]
@@ -468,7 +468,7 @@
           :store st'
           :effects []})
        (let [pinned? (boolean (and entry (pos? (long (:pins entry 0)))))
-             eff (cond-> {:effect :fetch-blob
+             eff (cond-> {:fx/type :fx/cas :op :fetch-blob
                           :cid norm-cid
                           :pinned? pinned?}
                    (:subnet opts) (assoc :subnet (:subnet opts)))

@@ -594,7 +594,7 @@
     (cond
       (and (= :fx/diagnose ft) (= :unknown-effect-kind (:code f)) (map? (:raw f))) (:raw f)
       (= :fx/send ft) (assoc (dissoc f :fx/type :op) :type (:op f))
-      (= :fx/diagnose ft) (assoc (dissoc f :fx/type) :type :diagnose :effect :diagnose :reason (or (:reason f) (:code f)))
+      (= :fx/diagnose ft) (assoc (dissoc f :fx/type) :type :diagnose :reason (or (:reason f) (:code f)))
       :else f)))
 
 (def ^:private hub-ns->mount
@@ -610,20 +610,13 @@
 
 (defn- unwrap-mounted-effect
   [f]
-  (let [ft (:fx/type f)
-        op (:op f)]
+  (let [ft (:fx/type f)]
     (cond
       (and (= :fx/diagnose ft) (= :unknown-effect-kind (:code f)) (map? (:raw f)))
       (:raw f)
 
       (= :fx/diagnose ft)
-      (assoc f :effect :diagnose :reason (or (:reason f) (:code f)))
-
-      (= :fx/cas ft)
-      (assoc f :effect (case op :put :cache-put :get :fetch-blob :stat :cas-stat :delete :cas-delete op))
-
-      (= :fx/send ft)
-      (assoc f :effect op)
+      (assoc f :reason (or (:reason f) (:code f)))
 
       :else f)))
 

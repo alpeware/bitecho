@@ -1095,7 +1095,7 @@
                                 :revoked-signers (into (:revoked-signers s) rev-s)
                                 :last-error nil)
                          (update :ratified-targets merge-lkg-targets (:lkg-targets cfg)))]
-              [s' [{:effect :gate-synced :config-cid computed}]])))
+              [s' [{:fx/type :fx/emit :op :gate-synced :config-cid computed}]])))
 
         :gate/apply-config-update
         (if (not= :synced (:phase s))
@@ -1172,7 +1172,7 @@
                                       :last-error nil)
                                (update :consumed-receipts conj rid)
                                (update :ratified-targets merge-lkg-targets (:lkg-targets next-cfg)))]
-                    [s' [{:effect :accept-config-update :config-cid next-cid :seq next-seq}]]))))))
+                    [s' [{:fx/type :fx/emit :op :accept-config-update :config-cid next-cid :seq next-seq}]]))))))
 
         :gate/advance-pointer
         (let [ptr-path (:pointer-path ev)
@@ -1235,7 +1235,7 @@
                                                 (update :consumed-receipts conj rid)
                                                 (assoc :consecutive-unratified-rollbacks 0)))
                              (assoc :last-error nil))]
-                  [s' [{:effect :accept-pointer-move :path ptr-path :seq ptr-seq :target-cid norm-target}]])))))
+                  [s' [{:fx/type :fx/emit :op :accept-pointer-move :path ptr-path :seq ptr-seq :target-cid norm-target}]])))))
 
         :gate/rollback-pointer
         (let [ptr-path (:pointer-path ev)
@@ -1328,6 +1328,6 @@
                                                             :w4-ms-signers (dedup-spki-pubkeys (:w4-ms-signers target-cfg))
                                                             :revoked-signers (vec (sort cur-rev)))))
                              (assoc :last-error nil))]
-                  [s' [{:effect :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]])))))
+                  [s' [{:fx/type :fx/emit :op :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]])))))
 
         (gate-refuse s :unknown-gate-event {:event-type (:type ev)})))))

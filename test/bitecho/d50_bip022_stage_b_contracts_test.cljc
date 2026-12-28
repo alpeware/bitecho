@@ -343,7 +343,7 @@
                                                                        :now-ms next-now
                                                                        :active? true
                                                                        :visibility (:visibility c)})
-                              fetch-effs (filter #(= :fetch-quorum-sync (:effect %)) effs)]
+                              fetch-effs (filter #(= :fetch-quorum-sync (:op %)) effs)]
                           (if (cond
                                 was-secondary? (empty? fetch-effs)
                                 was-in-flight? (and (empty? fetch-effs)
@@ -371,7 +371,7 @@
                               stall-diag (first (filter #(and (= :fx/diagnose (:fx/type %))
                                                               (= :auto-sync-stalled (:reason %)))
                                                         effs))
-                              emit-ev (first (filter #(= :emit-event (:effect %)) effs))]
+                              emit-ev (first (filter #(= :emit-event (:op %)) effs))]
                           (if (and (false? (:in-flight? st'))
                                    (some? emit-ev)
                                    (if should-stall?
@@ -419,7 +419,7 @@
                                                                        :generation cur-gen
                                                                        :now-ms next-now})]
                           (if (or (not= :secondary (:role st))
-                                  (empty? (filter #(= :fetch-quorum-sync (:effect %)) effs)))
+                                  (empty? (filter #(= :fetch-quorum-sync (:op %)) effs)))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))
 
@@ -431,7 +431,7 @@
                           (if (and (= (:role c) (:role st'))
                                    (if (and was-sec? (#{:leader :single} (:role c)))
                                      (and (> (:generation st') cur-gen)
-                                          (some #(= :fetch-quorum-sync (:effect %)) effs))
+                                          (some #(= :fetch-quorum-sync (:op %)) effs))
                                      true))
                             (recur (rest remaining) st' next-now cur-ep)
                             false))))))))
@@ -466,7 +466,7 @@
                                      [st' effs] (sync-core/step-auto-sync st ev)
                                      frozen-ms (- t' 10000)
                                      should-stall? (>= frozen-ms threshold-ms)
-                                     emit-ev (first (filter #(= :emit-event (:effect %)) effs))
+                                     emit-ev (first (filter #(= :emit-event (:op %)) effs))
                                      stall-diag (first (filter #(and (= :fx/diagnose (:fx/type %))
                                                                      (= :auto-sync-stalled (:reason %)))
                                                                effs))
@@ -515,7 +515,7 @@
                                      (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-lock-callback (:reason %))) stale-effs))
                       [st1 eff1] (lock-core/transition-lock st-stale {:type :acquire-requested :now-ms 200})
                       gen1 (:generation st1)
-                      create-req? (some #(= :fs-create-exclusive (:effect %)) eff1)]
+                      create-req? (some #(= :fs-create-exclusive (:op %)) eff1)]
                   (and stale-ok?
                        create-req?
                        (case outcome
@@ -523,10 +523,10 @@
                          (let [[st2 eff2] (lock-core/transition-lock st1 {:type :create-exclusive-ok :generation gen1 :now-ms 210})
                                [st3 eff3] (lock-core/transition-lock st2 {:type :release-requested})]
                            (and (= :single (:role st2))
-                                (some #(= :activate-leader (:effect %)) eff2)
+                                (some #(= :activate-leader (:op %)) eff2)
                                 (= :unlocked (:role st3))
                                 (> (:generation st3) gen1)
-                                (some #(and (= :fs-release-lock (:effect %))
+                                (some #(and (= :fs-release-lock (:op %))
                                             (= self-pid (:expected-pid %))
                                             (= "tok-abcd1234" (:expected-token %)))
                                       eff3)))
@@ -537,9 +537,9 @@
                                                                           :existing-holder {:pid other-pid :token "other" :timestamp-ms 50}
                                                                           :holder-alive? true
                                                                           :now-ms 210})
-                               rej (first (filter #(= :reject-duplicate (:effect %)) eff2))]
+                               rej (first (filter #(= :reject-duplicate (:op %)) eff2))]
                            (and (= :rejected (:role st2))
-                                (not (some #(= :activate-leader (:effect %)) eff2))
+                                (not (some #(= :activate-leader (:op %)) eff2))
                                 (= :duplicate-instance (get-in rej [:error :error]))
                                 (= 1 (get-in st2 [:diagnostics :duplicate-serve-instance-rejected]))
                                 (some #(and (= :fx/diagnose (:fx/type %))
@@ -552,7 +552,7 @@
                                                                           :existing-holder {:pid other-pid :token "dead" :timestamp-ms 50}
                                                                           :holder-alive? false
                                                                           :now-ms 210})
-                               reclaim-eff? (some #(= :fs-reclaim-stale (:effect %)) eff2)
+                               reclaim-eff? (some #(= :fs-reclaim-stale (:op %)) eff2)
                                [st3 eff3] (lock-core/transition-lock st2 {:type :stale-reclaim-ok
                                                                           :generation gen1
                                                                           :stale-pid other-pid
@@ -561,7 +561,7 @@
                                 (= :single (:role st3))
                                 (true? (:reclaimed-stale-lock? st3))
                                 (= 1 (get-in st3 [:diagnostics :stale-serve-lock-reclaimed]))
-                                (some #(= :activate-leader (:effect %)) eff3)
+                                (some #(= :activate-leader (:op %)) eff3)
                                 (some #(and (= :fx/diagnose (:fx/type %)) (= :stale-serve-lock-reclaimed (:reason %))) eff3)))
 
                          :race-then-ok
@@ -576,9 +576,9 @@
                                [st4 eff4] (lock-core/transition-lock st3 {:type :create-exclusive-ok
                                                                           :generation gen1
                                                                           :now-ms 220})]
-                           (and (some #(= :fs-create-exclusive (:effect %)) eff3)
+                           (and (some #(= :fs-create-exclusive (:op %)) eff3)
                                 (= :single (:role st4))
-                                (some #(= :activate-leader (:effect %)) eff4)))
+                                (some #(= :activate-leader (:op %)) eff4)))
 
                          :race-exhausted
                          (let [[st2 _] (lock-core/transition-lock st1 {:type :create-exclusive-exists
@@ -589,8 +589,8 @@
                                [st3 _] (lock-core/transition-lock st2 {:type :stale-reclaim-race :generation gen1 :now-ms 215})
                                [st4 eff4] (lock-core/transition-lock st3 {:type :stale-reclaim-race :generation gen1 :now-ms 220})]
                            (and (= :rejected (:role st4))
-                                (some #(= :reject-duplicate (:effect %)) eff4)
-                                (not (some #(= :activate-leader (:effect %)) eff4)))))))))
+                                (some #(= :reject-duplicate (:op %)) eff4)
+                                (not (some #(= :activate-leader (:op %)) eff4)))))))))
 
 (defspec ^{:doc "Row 10: Browser Web Locks two-phase leader election and automatic handoff preserves mutual exclusion and emits counted :browser-tab-leader-handoff."}
   browser-web-lock-leader-handoff-prop 50
@@ -620,17 +620,17 @@
                                                                       :handoff? true
                                                                       :now-ms 200})]
                   (and (= :leader (:role t1-s2))
-                       (some #(= :activate-leader (:effect %)) t1-e2)
+                       (some #(= :activate-leader (:op %)) t1-e2)
                        (= :secondary (:role t2-s2))
                        (= t1 (:leader-tab-id t2-s2))
-                       (some #(= :enter-secondary (:effect %)) t2-e2)
-                       (not (some #(= :activate-leader (:effect %)) t2-e2))
+                       (some #(= :enter-secondary (:op %)) t2-e2)
+                       (not (some #(= :activate-leader (:op %)) t2-e2))
                        (= :unlocked (:role t1-s3))
                        (= :leader (:role t2-s3))
                        (> (:generation t2-s3) (:generation t2-s2))
                        (= 1 (get-in t2-s3 [:diagnostics :browser-tab-leader-handoff]))
                        (some #(and (= :fx/diagnose (:fx/type %)) (= :browser-tab-leader-handoff (:reason %))) t2-e3)
-                       (some #(= :activate-leader (:effect %)) t2-e3)))))
+                       (some #(= :activate-leader (:op %)) t2-e3)))))
 
 #?(:clj
    (deftest jvm-shell-atomic-serve-lock-and-f-epoch-1-integration-test

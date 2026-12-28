@@ -224,7 +224,7 @@
                                :model "gemini-2.5-pro"
                                :harness :mock
                                :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-          reply (first (filter #(= :mealy-rpc-reply (:effect %)) fxs))]
+          reply (first (filter #(= :mealy-rpc-reply (:op %)) fxs))]
       (is (false? (:ok? reply)))
       (is (= :mealy-rpc-disabled (:error reply)))
       (is (= 1 (get-in st [:diagnostics :denied])))))
@@ -242,7 +242,7 @@
                                :model "gemini-2.5-pro"
                                :harness :mock
                                :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-          reply (first (filter #(= :mealy-rpc-reply (:effect %)) fxs))]
+          reply (first (filter #(= :mealy-rpc-reply (:op %)) fxs))]
       (is (false? (:ok? reply)))
       (is (= :mealy-rpc-subnet-denied (:error reply)))
       (is (= 1 (get-in st [:diagnostics :subnet-denied]))))))
@@ -261,7 +261,7 @@
                               :model "gemini-2.5-pro"
                               :harness :agy
                               :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-          reply (first (filter #(= :mealy-rpc-reply (:effect %)) fxs))]
+          reply (first (filter #(= :mealy-rpc-reply (:op %)) fxs))]
       (is (false? (:ok? reply)))
       (is (= :mealy-unsandboxed-opt-in-required (:error reply)))))
 
@@ -313,7 +313,7 @@
                                :model "gemini-2.5-pro"
                                :harness :mock
                                :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-        launch-reply (first (filter #(= :mealy-rpc-reply (:effect %)) fxs1))]
+        launch-reply (first (filter #(= :mealy-rpc-reply (:op %)) fxs1))]
     (is (true? (:ok? launch-reply)))
     (is (= valid-sid-1 (get-in launch-reply [:result :session-id])))
 
@@ -328,7 +328,7 @@
                         :op op
                         :now-ms 11000
                         :payload {:session-id valid-sid-1 :message "steal"}})
-              r (first (filter #(= :mealy-rpc-reply (:effect %)) fxs))]
+              r (first (filter #(= :mealy-rpc-reply (:op %)) fxs))]
           (is (false? (:ok? r)))
           (is (= :mealy-session-owner-mismatch (:error r)))))
       (let [[_ fxs-list] (mealy-rpc/transition
@@ -340,7 +340,7 @@
                            :op :mealy/list
                            :now-ms 11500
                            :payload {}})
-            r-list (first (filter #(= :mealy-rpc-reply (:effect %)) fxs-list))]
+            r-list (first (filter #(= :mealy-rpc-reply (:op %)) fxs-list))]
         (is (true? (:ok? r-list)))
         (is (empty? (get-in r-list [:result :sessions])))))
 
@@ -354,7 +354,7 @@
                          :op :mealy/chat
                          :now-ms 12000
                          :payload {:session-id valid-sid-1 :message "run check"}})
-            spawn-fx (first (filter #(= :execute-mealy-turn (:effect %)) fxs2))]
+            spawn-fx (first (filter #(= :execute-mealy-turn (:op %)) fxs2))]
         (is (some? spawn-fx))
         ;; Second concurrent chat must fail closed with :mealy-turn-already-in-flight
         (let [[_ fxs-dup] (mealy-rpc/transition
@@ -366,7 +366,7 @@
                             :op :mealy/chat
                             :now-ms 12500
                             :payload {:session-id valid-sid-1 :message "parallel"}})
-              r-dup (first (filter #(= :mealy-rpc-reply (:effect %)) fxs-dup))]
+              r-dup (first (filter #(= :mealy-rpc-reply (:op %)) fxs-dup))]
           (is (false? (:ok? r-dup)))
           (is (= :mealy-turn-already-in-flight (:error r-dup))))
         ;; Complete turn with embedded secret -> redacted in reply and traces
@@ -380,7 +380,7 @@
                            :ok? true
                            :reply "done passphrase=hunter2"
                            :trace {:privkey_hex "deadbeef" :note "token=secret123"}})
-              reply3 (first (filter #(= :mealy-rpc-reply (:effect %)) fxs3))
+              reply3 (first (filter #(= :mealy-rpc-reply (:op %)) fxs3))
               [_ fxs-tr] (mealy-rpc/transition
                           st3
                           {:type :mealy-rpc-request
@@ -390,7 +390,7 @@
                            :op :mealy/traces
                            :now-ms 13500
                            :payload {:session-id valid-sid-1}})
-              r-tr (first (filter #(= :mealy-rpc-reply (:effect %)) fxs-tr))
+              r-tr (first (filter #(= :mealy-rpc-reply (:op %)) fxs-tr))
               traces (get-in r-tr [:result :traces])]
           (is (true? (:ok? reply3)))
           (is (not (str/includes? (str (get-in reply3 [:result :reply])) "hunter2")))
@@ -421,7 +421,7 @@
                     :op :mealy/chat
                     :now-ms 2000
                     :payload {:session-id valid-sid-1 :message (apply str (repeat 100 "x"))}})
-          r (first (filter #(= :mealy-rpc-reply (:effect %)) fxs))]
+          r (first (filter #(= :mealy-rpc-reply (:op %)) fxs))]
       (is (false? (:ok? r)))
       (is (= :mealy-message-too-large (:error r)))))
 
@@ -438,7 +438,7 @@
                               :model "gemini-2.5-pro"
                               :harness :mock
                               :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-          r (first (filter #(= :mealy-rpc-reply (:effect %)) fxs))]
+          r (first (filter #(= :mealy-rpc-reply (:op %)) fxs))]
       (is (false? (:ok? r)))
       (is (= :mealy-invalid-session-id (:error r)))))
 
@@ -467,7 +467,7 @@
                                :model "gemini-2.5-pro"
                                :harness :mock
                                :workspace-dir "/home/simonpure/src/alpeware/hive"}})
-          r2 (first (filter #(= :mealy-rpc-reply (:effect %)) fxs2))]
+          r2 (first (filter #(= :mealy-rpc-reply (:op %)) fxs2))]
       (is (false? (:ok? r2)))
       (is (= :mealy-session-quota-exceeded (:error r2))))))
 

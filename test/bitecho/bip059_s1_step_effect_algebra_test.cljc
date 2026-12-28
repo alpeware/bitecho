@@ -11,7 +11,6 @@
   (:require [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
-            [bitecho.shell :as shell]
             [bitecho.util.bucket :as bucket]
             [bitecho.util.window :as window]
             #?(:clj [clojure.java.io :as io])
@@ -26,63 +25,52 @@
 ;; 1. Effect Algebra Normalization & Conservation Invariants
 ;; =============================================================================
 
-(def ^:private gen-legacy-effect
+(def ^:private gen-canonical-or-unknown-effect
   (gen/one-of
-   [(gen/fmap (fn [r] {:effect :diagnose :reason r})
+   [(gen/fmap (fn [c] {:fx/type :fx/diagnose :code c :severity :error})
               (gen/elements [:bad-sig :rate-limited :stale-gen :invalid-input]))
-    (gen/fmap (fn [c] {:type :diagnose :code c :severity :info})
+    (gen/fmap (fn [c] {:fx/type :fx/diagnose :code c :severity :info})
               (gen/elements [:replayed :cache-hit :unknown-wire-keys]))
-    (gen/fmap (fn [e] {:kind :audit :error e})
-              (gen/elements [:acl-denied :expired-grant]))
-    (gen/fmap (fn [p] {:effect :send-envelope :to p :envelope {:v 1}})
+    (gen/fmap (fn [p] {:fx/type :fx/send :op :send-envelope :to p :envelope {:v 1}})
               (gen/elements ["peer-a" "peer-b" "subnet/dev"]))
-    (gen/return {:effect :fx/stream-open :stream-id "s1"})
-    (gen/return {:effect :fx/stream-send :stream-id "s1" :payload "hi"})
-    (gen/return {:effect :fx/stream-close :stream-id "s1"})
-    (gen/return {:effect :close-node :peer "peer-a"})
-    (gen/return {:effect :fetch-blob :cid "abcd"})
-    (gen/return {:effect :cache-put :cid "abcd" :bytes [1 2]})
-    (gen/return {:effect :wal-append-fsync :record {:k 1}})
-    (gen/return {:effect :crypto-sign :req-id "r1"})
-    (gen/return {:effect :schedule-timer :id "t1" :delay-ms 100})
-    (gen/return {:effect :cancel-timer :id "t1"})
-    (gen/return {:effect :execute-plugin-invoke :service-id "svc/1"})
-    (gen/return {:effect :execute-mealy-turn :session-id "m1"})
-    (gen/return {:effect :swap-bundle :cid "cd8a"})
-    (gen/return {:effect :emit-event :event {:type :ready}})
-    (gen/return {:effect :rpc-reply :payload {:ok true}})
-    (gen/return {:fx/type :fx/telemetry :op :emit-event :event {:x 1}})
-    (gen/return {:effect :totally-unknown-legacy-fx :foo 1})
-    (gen/return :not-a-map)]))
+    (gen/elements
+     [{:fx/type :fx/stream :op :open :stream-id "s1"}
+      {:fx/type :fx/stream :op :send :stream-id "s1" :payload "hi"}
+      {:fx/type :fx/stream :op :close :stream-id "s1"}
+      {:fx/type :fx/cas :op :get :cid "abcd"}
+      {:fx/type :fx/cas :op :put :cid "abcd" :bytes [1 2]}
+      {:fx/type :fx/persist :op :wal-append-fsync :record {:k 1}}
+      {:fx/type :fx/crypto :op :sign :req-id "r1"}
+      {:fx/type :fx/timer :op :set :id "t1" :delay-ms 100}
+      {:fx/type :fx/timer :op :cancel :id "t1"}
+      {:fx/type :fx/exec :op :execute-plugin-invoke :service-id "svc/1"}
+      {:fx/type :fx/exec :op :execute-mealy-turn :session-id "m1"}
+      {:fx/type :fx/host :op :swap-bundle :cid "cd8a"}
+      {:fx/type :fx/emit :op :emit-event :channel :event :event {:type :ready}}
+      {:fx/type :fx/emit :op :rpc-reply :channel :reply :payload {:ok true}}
+      {:fx/type :fx/telemetry :op :emit-event :event {:x 1}}
+      {:fx/type :fx/telemetry :op :diagnose :diagnostic {:code :bad-sig}}
+      {:effect :totally-unknown-legacy-fx :foo 1}
+      {:kind :unknown-legacy-kind :bar 2}
+      :not-a-map])]))
 
-(deftest prop-fx-normalize-idempotent-and-total-test
-  (testing "S1: fx/normalize-effect is total (every output conforms to the 10-family algebra), idempotent, and never silently drops unknown effects"
-    (let [res (tc/quick-check
-               120
-               (prop/for-all [raw-fx (gen/vector gen-legacy-effect 0 25)]
-                             (let [norm1 (fx/normalize-effects raw-fx)
-                                   norm2 (fx/normalize-effects norm1)
-                                   ishell-fx (fx/to-ishell-effects norm1)
-                                   [k-st folded] (kernel/fold-diagnostics (kernel/init-kernel-state) norm1)
-                                   diag (:diagnostics k-st)]
-                               (and (= (count raw-fx) (count norm1))
-                                    (every? fx/valid-effect? norm1)
-                                    (= norm1 norm2)
-                                    (every? shell/valid-effect? ishell-fx)
-                                    (= (count norm1) (count folded))
-                                    (= (long (:dropped diag))
-                                       (reduce + 0 (vals (:causes diag)))))))
-               :seed 20261221)]
-      (is (:pass? res) (pr-str res))))
-  (testing "S1: unknown or non-map effect becomes counted :fx/diagnose :unknown-effect-kind"
-    (let [u1 (fx/normalize-effect {:effect :bogus-op :x 42})
-          u2 (fx/normalize-effect "raw-string")]
-      (is (= :fx/diagnose (:fx/type u1)))
-      (is (= :unknown-effect-kind (:code u1)))
-      (is (= :fx/diagnose (:fx/type u2)))
-      (is (= :unknown-effect-kind (:code u2))))))
+(defspec ^{:doc "BIP-060 W2-B: fx/normalize-effect is strictly closed over canonical 10-family :fx/* (+ :fx/telemetry bridge), idempotent, and fails closed on unknown tags."}
+  prop-fx-normalize-idempotent-and-total-test 120
+  (prop/for-all [raw-fx (gen/vector gen-canonical-or-unknown-effect 0 25)]
+                (let [norm1 (fx/normalize-effects raw-fx)
+                      norm2 (fx/normalize-effects norm1)
+                      ishell-fx (fx/to-ishell-effects norm1)
+                      [k-st folded] (kernel/fold-diagnostics (kernel/init-kernel-state) norm1)
+                      diag (:diagnostics k-st)]
+                  (and (= (count raw-fx) (count norm1))
+                       (every? fx/valid-effect? norm1)
+                       (= norm1 norm2)
+                       (every? fx/ishell-effect? ishell-fx)
+                       (= (count norm1) (count folded))
+                       (= (long (:dropped diag))
+                          (reduce + 0 (vals (:causes diag))))))))
 
-(defspec ^{:doc "BIP-060 W2-A: schema/effect-registry validates all 10 :fx/* families, rejects SC-4a persist secrets, and fx/diagnose? recognizes canonical + legacy diagnose."}
+(defspec ^{:doc "BIP-060 W2-B: schema/effect-registry validates all 10 :fx/* families, rejects SC-4a persist secrets, and fx/diagnose? recognizes canonical :fx/diagnose."}
   prop-schema-effect-registry-and-diagnose-pred 50
   (prop/for-all [fam (gen/elements (vec schema/effect-families))
                  code (gen/elements [:bad-sig :stale-gen :rate-limited :invalid-input])
@@ -97,7 +85,7 @@
                        (= :secret-persist-rejected (:error bad-conf))
                        (false? (schema/valid-effect? bad-persist))
                        (true? (fx/diagnose? {:fx/type :fx/diagnose :code code}))
-                       (true? (fx/diagnose? {:effect :diagnose :reason code}))
+                       (false? (fx/diagnose? {:effect :diagnose :reason code}))
                        (= (= fam :fx/diagnose) (fx/diagnose? eff))))))
 
 (deftest schema-effect-registry-single-source-test
@@ -110,10 +98,17 @@
       (is (string? (:doc spec)) (str "Missing :doc for " k))
       (is (map? (:req spec)) (str "Missing :req for " k))
       (is (map? (:opt spec)) (str "Missing :opt for " k)))
-    (is (false? (schema/valid-effect? {:fx/type :fx/unknown})))
-    (is (false? (schema/valid-effect? :not-a-map)))
-    (is (false? (fx/diagnose? nil)))
-    (is (false? (fx/diagnose? {:fx/type :fx/emit})))))
+    (is (not-any? schema/valid-effect? [{:fx/type :fx/unknown} :not-a-map]))
+    (is (not-any? fx/diagnose? [nil {:fx/type :fx/emit}])))
+  (testing "BIP-060 W2-B: IShell lives in bitecho.fx and normalize-effect is strictly closed over schema/effect-families (+ :fx/telemetry)"
+    (is (and (some? fx/IShell) (fn? fx/exec-effects!) (set? fx/canonical-effect-families)))
+    (doseq [raw [{:effect :send-envelope :to "p1"}
+                 {:effect :wal-append-fsync :seq 1}
+                 {:kind :audit :error :acl-denied}
+                 {:effect :bogus-op :x 42}
+                 "raw-string"]]
+      (let [u (fx/normalize-effect raw)]
+        (is (= [:fx/diagnose :unknown-effect-kind] [(:fx/type u) (:code u)]))))))
 
 ;; =============================================================================
 ;; 2. Return-Shape Lift Adapters & Mount Lens Combinator
@@ -132,9 +127,9 @@
                                    envs (vec (repeat env-n {:type :chat :n counter}))
                                    evts (vec (repeat evt-n {"event" "ping" "n" counter}))
                                    raw (case shape
-                                         :tuple [st [{:effect :diagnose :reason :bad-sig}]]
-                                         :commands {:state st :commands [{:effect :send-envelope :to "p1"}]}
-                                         :effects {:state st :effects [{:effect :wal-append-fsync :seq 1}]}
+                                         :tuple [st [{:fx/type :fx/diagnose :code :bad-sig :severity :error}]]
+                                         :commands {:state st :commands [{:fx/type :fx/send :op :send-envelope :to "p1"}]}
+                                         :effects {:state st :effects [{:fx/type :fx/persist :op :wal-append-fsync :seq 1}]}
                                          :light (cond-> {:state st :net-envelopes envs :stdout-events evts}
                                                   has-resp? (assoc :response {"ok" true})))
                                    [st' out-fx] (fx/lift-result raw)
@@ -150,9 +145,9 @@
   (testing "S1: mount lens preserves untouched siblings, updates only mounted path, normalizes effects, and stamps :scope on diagnostics"
     (let [sub-reducer (fn [slice ev]
                         (if (= :fail (:op ev))
-                          [slice [{:effect :diagnose :reason :sub-failed}]]
+                          [slice [{:fx/type :fx/diagnose :code :sub-failed :severity :error}]]
                           {:state (update slice :n (fnil inc 0))
-                           :effects [{:effect :emit-event :event {:n (inc (or (:n slice) 0))}}]}))
+                           :effects [{:fx/type :fx/emit :op :emit-event :channel :event :event {:n (inc (or (:n slice) 0))}}]}))
           mounted (fx/mount [:durable :counter-slice] sub-reducer {:init-fn (constantly {:n 0})})
           res (tc/quick-check
                80

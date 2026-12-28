@@ -283,7 +283,7 @@
                         :actual-authority pk-auth-a
                         :operator-policy op-pol
                         :now-ms 1000})
-          _ (is (some #(= :persist-plugin-pins (:effect %)) fx1))
+          _ (is (some #(= :persist-plugin-pins (:op %)) fx1))
           [s2 _] (prpc/transition-plugin-registry
                   s1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
           ;; Caller 1 invokes req-1 with payload {:n 10}
@@ -295,7 +295,7 @@
                         :req-id "req-1"
                         :payload {:n 10}
                         :now-ms 1010})
-          _ (is (= :execute-plugin-invoke (:effect (first fx3))))
+          _ (is (= :execute-plugin-invoke (:op (first fx3))))
           ;; Complete req-1 committing :kv-state {:counter 1}
           [s4 fx4] (prpc/transition-plugin-registry
                     s3 {:type :complete-invoke
@@ -311,7 +311,7 @@
                         :alloc-bytes 128
                         :duration-ms 2
                         :now-ms 1012})
-          _ (is (some #(= :send-peer-rpc-res (:effect %)) fx4))
+          _ (is (some #(= :send-peer-rpc-res (:op %)) fx4))
           _ (is (= {:counter 1} (get-in s4 [:plugins "echo-calc" :kv-state])))
           ;; Retry 1: same caller, same op, same req-id, SAME payload -> returns cached response!
           [s5 fx5] (prpc/transition-plugin-registry
@@ -322,7 +322,7 @@
                         :req-id "req-1"
                         :payload {:n 10}
                         :now-ms 1020})
-          cached-fx (first (filter #(= :return-cached-plugin-response (:effect %)) fx5))
+          cached-fx (first (filter #(= :return-cached-plugin-response (:op %)) fx5))
           _ (is (some? cached-fx))
           _ (is (= {:saved 10} (get-in cached-fx [:cached-response :data])))
           ;; Retry 2 (Axiom M1): same caller/service/op/req-id, DIFFERENT payload -> FAIL CLOSED!
@@ -346,7 +346,7 @@
                         :req-id "req-1"
                         :payload {:n 42}
                         :now-ms 1030})]
-      (is (= :execute-plugin-invoke (:effect (first fx7))))
+      (is (= :execute-plugin-invoke (:op (first fx7))))
       (is (= pk-caller-2 (:sender (first fx7))))
       ;; Stale generation completion is ignored with counted :diagnose
       (let [[s8 fx8] (prpc/transition-plugin-registry
@@ -687,7 +687,7 @@
       (is (nil? (get-in s6 [:plugins "echo-calc" :kv-state])))
       (is (nil? (get-in s8 [:plugins "echo-calc" :in-flight])))
       (is (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis))
-      (is (= :execute-plugin-invoke (:effect (first fx-after))))))
+      (is (= :execute-plugin-invoke (:op (first fx-after))))))
 
   (testing "L2: scope-artifact-ro-request rejects .. traversal and empty/omitted :allowed-prefixes"
     (let [r-trav (prpc/scope-artifact-ro-request

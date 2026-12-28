@@ -507,7 +507,7 @@
                                                                  {:repo repo :pointer-path main-path :seq next-seq
                                                                   :rollback-target-cid rb-cid :config-cid genesis-cid :receipt-id rid :simulation? false})}))
                                  [s' fx] (circle/gate-step state ev)
-                                 accepted? (= :accept-pointer-move (:effect (first fx)))
+                                 accepted? (= :accept-pointer-move (:op (first fx)))
                                  step-ok? (and (diagnose-conserved? s')
                                                (<= (:consecutive-unratified-rollbacks s') 1)
                                                ;; Unsynced phase must never accept any pointer move
@@ -574,7 +574,7 @@
                                        :receipt (sign-advance (subvec seats 0 3)
                                                               {:repo repo :pointer-path main-path :seq 1
                                                                :target-cid c1 :config-cid genesis-cid :receipt-id "r1" :simulation? false})})]
-    (is (= :accept-pointer-move (:effect (first fx2))))
+    (is (= :accept-pointer-move (:op (first fx2))))
     (is (= c1 (get-in s2 [:pointers main-path :target-cid])))
 
     (testing "2-of-3 W4_MS rollback to post-compaction .lkg anchor succeeds, and 2nd consecutive rollback hits 1-rollback cap"
@@ -606,7 +606,7 @@
                                            :receipt (sign-rollback (subvec seats 0 2)
                                                                    {:repo repo :pointer-path main-path :seq 1
                                                                     :rollback-target-cid lkg-anchor :config-cid genesis-cid :receipt-id "rb-stale" :simulation? false})})]
-        (is (= :accept-rollback-move (:effect (first fx3))))
+        (is (= :accept-rollback-move (:op (first fx3))))
         (is (= lkg-anchor (get-in s3 [:pointers main-path :target-cid])))
         (is (= 1 (:consecutive-unratified-rollbacks s3)))
         (is (= :rollback-cap-exceeded (:code (first fx4))))
@@ -650,7 +650,7 @@
                                      :receipt (sign-rollback (subvec seats 0 2)
                                                              {:repo repo :pointer-path "notes/scratch" :seq 2
                                                               :rollback-target-cid ung-cid :config-cid genesis-cid :receipt-id "rb-ungated-unratified" :simulation? false})})]
-          (is (= :accept-pointer-move (:effect (first fx-ung))))
+          (is (= :accept-pointer-move (:op (first fx-ung))))
           (is (= 1 (:consecutive-unratified-rollbacks s-ung)))
           (is (= (:ratified-targets s3) (:ratified-targets s-ung)))
           (is (= :rollback-cap-exceeded (:code (first fx-cap))))
@@ -738,7 +738,7 @@
                                                              {:repo repo :pointer-path main-path :seq 2
                                                               :rollback-target-cid lkg-anchor :config-cid (:config-cid rotated-cfg)
                                                               :receipt-id "rb-revoked-sig" :simulation? false})})]
-        (is (= :accept-config-update (:effect (first fx-rot))))
+        (is (= :accept-config-update (:op (first fx-rot))))
         (is (contains? (:revoked-signers s-rot) (:pk revoked-seat)))
         (is (= :stage2-target-cid-mismatch (:code (first fx-forged))))
         (is (= :revoked-signer-reactivation-rejected (:code (first fx-react))))

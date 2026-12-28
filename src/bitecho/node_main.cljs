@@ -4328,7 +4328,7 @@
   (reduce (fn [acc gf]
             (if-not (:ok? acc)
               acc
-              (if (= :wal-append-fsync (:effect gf))
+              (if (= :wal-append-fsync (:op gf))
                 (let [wres (append-gateway-wal-fsync! state-dir (:record gf))]
                   (if (:ok? wres)
                     acc
@@ -4468,7 +4468,7 @@
                                                       routes' (plugin-rpc/prune-cancelled-reply-routes
                                                                (get-in rt [:plugin-rpc :reply-routes]) fx)
                                                       gw0 (or (:service-gateway rt) (service-gw/init-gateway-state {}))
-                                                      inst-svc (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:effect %)) fx)))
+                                                      inst-svc (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx)))
                                                                    svc
                                                                    (first (remove (set (keys (:plugins cur))) (keys (:plugins nxt)))))
                                                       ev-t (:type ev')
@@ -4537,12 +4537,12 @@
                                 (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
                                 (persist-plugin-blob-node! state-dir (:source-cid extra-src) (:source-bytes extra-src)))
                               (when-not diag
-                                (doseq [f fx :when (= :persist-plugin-pins (:effect f))]
+                                (doseq [f fx :when (= :persist-plugin-pins (:op f))]
                                   (persist-plugin-pins-node! state-dir (:pins f))))
                               (if diag
                                 (done-fn {"ok" false "error" (name (:reason diag)) "detail" (:detail diag)})
                                 (done-fn {"ok" true "subcommand" sub
-                                          "service_id" (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:effect %)) fx))) svc)
+                                          "service_id" (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx))) svc)
                                           "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
             (case sub
               "list"
@@ -4692,7 +4692,7 @@
                      (rt-adapter/step-atom-in!
                       runtime-atom [:service-gateway]
                       #(service-gw/transition-gateway (or % (service-gw/init-gateway-state {})) ev)))
-          first-fx (fn [fxs eff] (first (filter (if (= :diagnose eff) fx/diagnose? #(= eff (:effect %))) fxs)))]
+          first-fx (fn [fxs eff] (first (filter (if (= :diagnose eff) fx/diagnose? #(= eff (:op %))) fxs)))]
       (if (= op-kw :plugin/describe)
         (let [fx (rt-adapter/step-atom-in!
                   runtime-atom [:plugin-rpc :registry]
@@ -4803,7 +4803,7 @@
                   ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`, `Axiom L2`)
                   (loop [cur-exec exec-fx initial? true]
                     (when cur-exec
-                      (let [{svc :service-id e-sender :sender e-op :op e-req :req-id e-seq :service-seq
+                      (let [{svc :service-id e-sender :sender e-op :rpc-op e-req :req-id e-seq :service-seq
                              e-gen :generation e-sgen :service-generation e-caps :capabilities} cur-exec
                             rkey [e-sender e-op e-req]
                             rt-snap @runtime-atom
@@ -4925,11 +4925,11 @@
         exec-fx!
         (fn exec-fx! [fxs]
           (doseq [fx fxs]
-            (case (:effect fx)
+            (case (:op fx)
               :mealy-rpc-reply
               (send-reply-fn!
                (cond-> {"cmd" "rpc-respond" "session_id" sid-wire "req_id" (:req-id fx)
-                        "op" (str (namespace (:op fx)) "/" (name (:op fx)))
+                        "op" (str (namespace (:rpc-op fx)) "/" (name (:rpc-op fx)))
                         "ok" (boolean (:ok? fx)) "now_ms" (.now js/Date)}
                  (:ok? fx) (assoc "result" (:result fx))
                  (not (:ok? fx)) (assoc "error" (when (:error fx) (name (:error fx))))))
@@ -5354,7 +5354,7 @@
                        graceful-shutdown!
                        (fn []
                          (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :shutdown}))]
-                           (when (some #(= :shutdown-cleanup (:effect %)) effs)
+                           (when (some #(= :shutdown-cleanup (:op %)) effs)
                              (let [wd (js/setTimeout
                                        (fn []
                                          (try (.write (.-stderr js/process)
@@ -5385,12 +5385,12 @@
                              (.on js/process "SIGTERM" graceful-shutdown!))
                        drain-queue! (fn drain! []
                                       (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-complete}))]
-                                        (when-let [line (some #(when (= :process-control-line (:effect %)) (:line %)) effs)]
+                                        (when-let [line (some #(when (= :process-control-line (:op %)) (:line %)) effs)]
                                           (handle-serve-line! line ctx (fn [_] (drain!))))))
                        enqueue-line! (fn [line]
                                        (when-not (str/blank? line)
                                          (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-enqueue :line line}))]
-                                           (when-let [next-line (some #(when (= :process-control-line (:effect %)) (:line %)) effs)]
+                                           (when-let [next-line (some #(when (= :process-control-line (:op %)) (:line %)) effs)]
                                              (handle-serve-line! next-line ctx (fn [_] (drain-queue!)))))))
                        _ (reset! maint-timer
                                  (js/setInterval
@@ -5417,7 +5417,7 @@
                                        (reset! plan-atom p)
                                        (:state p))))
                             (doseq [eff (:effects @plan-atom)]
-                              (when (= :http/fetch-keybox-bundle (:effect eff))
+                              (when (= :http/fetch-keybox-bundle (:op eff))
                                 (try (fetch-keybox-bundle-node! eff identity state-atom state-file event-out effective-relay-url)
                                      (catch :default _ nil))))))
                         (let [since-mseq (cursor runtime-atom [:control :since-mseq])

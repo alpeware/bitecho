@@ -113,7 +113,7 @@
                                                :now-ms 1000000
                                                :req-ts-ms 1000000})
                                    diag (some #(when (= :fx/diagnose (:fx/type %)) %) fx1)
-                                   exec (some #(when (= :execute-peer-rpc (:effect %)) %) fx1)]
+                                   exec (some #(when (= :execute-peer-rpc (:op %)) %) fx1)]
                                (and (false? (:ok? plan-default))
                                     (= :devops-admin-disabled (:error plan-default))
                                     (false? (:ok? plan-false))
@@ -253,8 +253,8 @@
                                                               :payload payload
                                                               :now-ms t
                                                               :req-ts-ms t})
-                                                  exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx1)
-                                                  cached-fx (some #(when (= :return-cached-devops-response (:effect %)) %) fx1)
+                                                  exec-fx (some #(when (= :execute-peer-rpc (:op %)) %) fx1)
+                                                  cached-fx (some #(when (= :return-cached-devops-response (:op %)) %) fx1)
                                                   diag-fx (some #(when (= :fx/diagnose (:fx/type %)) %) fx1)
                                                   bounded? (and (<= (count (:devops-admin-idempotency st1)) max-cap)
                                                                 (<= (count (:devops-admin-idempotency-order st1)) max-cap))]

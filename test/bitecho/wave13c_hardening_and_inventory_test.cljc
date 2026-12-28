@@ -102,14 +102,14 @@
   (testing "counts genuinely unknown effects, skips passive diagnose, and reports missing state-atom"
     (let [st-a (atom (hub-pers/init-light-state {:pubkey-hex self-pk} {}))
           res1 (ln-shared/dispatch-wire-effects!
-                [{:effect :diagnose :reason :info-only}
+                [{:fx/type :fx/diagnose :code :info-only :reason :info-only}
                  {:fx/type :fx/diagnose :reason :passive}
                  {:effect :http/mystery-effect}
-                 {:effect :http/fetch-keybox-bundle :subnet-id "chat/team" :key-epoch 2}]
+                 {:fx/type :fx/send :op :http/fetch-keybox-bundle :subnet-id "chat/team" :key-epoch 2}]
                 {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] nil)}
                 {:pubkey-hex self-pk} st-a nil nil "https://bitecho.org/relay/v1")
           res-nil (ln-shared/dispatch-wire-effects!
-                   [{:effect :http/fetch-keybox-bundle :subnet-id "chat/team" :key-epoch 2}]
+                   [{:fx/type :fx/send :op :http/fetch-keybox-bundle :subnet-id "chat/team" :key-epoch 2}]
                    {} {:pubkey-hex self-pk} nil nil nil "https://bitecho.org/relay/v1")]
       (is (= 1 (:dispatched res1)))
       (is (= 1 (:unknown-effects res1)))

@@ -9,7 +9,7 @@
    5. Zero `(atom ...)` in `src/bitecho/shell/kernel_exec.cljc` and lossless payload preservation."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.shell :as shell]
+            [bitecho.fx :as fx]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [clojure.test.check.clojure-test :refer [#?(:clj defspec)]
@@ -112,9 +112,7 @@
                       fail? (contains? #{:fail-false :fail-map :fail-throw} barrier-mode)
                       local-fx (vec (for [i (range n-local)] {:fx/type :fx/emit :id i}))
                       send-fx (vec (for [i (range n-sends)]
-                                     (if (contains? #{:fx/send :fx/net} send-kind)
-                                       {:fx/type send-kind :id i}
-                                       {:effect send-kind :id i})))
+                                     {:fx/type :fx/send :op send-kind :id i}))
                       all-fx (into local-fx send-fx)
                       barrier-fn (fn []
                                    (swap! trace conj :barrier)
@@ -175,7 +173,7 @@
           adapter (rt-adapter/make-platform-shell
                    {:stream (fn [fx _] (swap! seen conj (:fx/type fx)))
                     :telemetry (fn [fx _] (swap! seen conj (:fx/type fx)))})
-          summary (shell/exec-effects!
+          summary (fx/exec-effects!
                    adapter
                    [{:fx/type :fx/stream :op :send}
                     {:fx/type :fx/telemetry :op :emit}

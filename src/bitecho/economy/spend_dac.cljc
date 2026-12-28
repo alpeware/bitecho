@@ -236,7 +236,7 @@
                    {:ok? false
                     :error reason
                     :state (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))
-                    :effects [(assoc fx-map :effect :diagnose :type :diagnose :reason reason :dac-id dac-id)]})]
+                    :effects [(assoc fx-map :fx/type :fx/diagnose :code reason :reason reason :severity :error :dac-id dac-id)]})]
     (cond
       (nil? allowance)
       (fail-rev :allowance-not-found {})

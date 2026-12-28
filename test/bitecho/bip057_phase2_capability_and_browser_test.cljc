@@ -127,10 +127,10 @@
                      :now-ms 1000})
           [reg-priv fx-priv] (plugin-rpc/transition-plugin-registry
                               reg1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
-          pins-priv (:pins (first (filter #(= :persist-plugin-pins (:effect %)) fx-priv)))
+          pins-priv (:pins (first (filter #(= :persist-plugin-pins (:op %)) fx-priv)))
           [reg-pub fx-pub] (plugin-rpc/transition-plugin-registry
                             reg1 {:type :enable-plugin :service-id "echo-calc" :advertise? true :now-ms 1002})
-          pins-pub (:pins (first (filter #(= :persist-plugin-pins (:effect %)) fx-pub)))]
+          pins-pub (:pins (first (filter #(= :persist-plugin-pins (:op %)) fx-pub)))]
       (is (false? (boolean (get-in reg-priv [:plugins "echo-calc" :advertise?]))))
       (is (false? (boolean (get-in pins-priv ["echo-calc" :advertise?]))))
       (is (true? (get-in reg-pub [:plugins "echo-calc" :advertise?])))
@@ -358,9 +358,9 @@
           ;; Pure light-core handle-command "service" list & quote (Lumen M2)
           ls-res (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "list" "peer" bob-pk} nil)
           qt-res (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "quote"
-                                                     "peer" bob-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
+                                                       "peer" bob-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
           qt-wrong-peer (hub-dispatch/handle-command core-st {"cmd" "service" "subcommand" "quote"
-                                                            "peer" charlie-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
+                                                              "peer" charlie-pk "service_id" "remote-calc" "op" "plugin.remote-calc/eval"} nil)
           no-adv-cmd (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--no-advertise"])]
       (is (empty? (gw/list-registered-services gw-priv)))
       (is (= 1 (count (gw/list-registered-services gw-priv {:include-private? true}))))
@@ -432,7 +432,7 @@
                                              :quote-binding (:quote remote-q)
                                              :caller-auth ca}})]
         (is (true? (:ok? remote-q)))
-        (is (some #(= :dispatch-gateway-service (:effect %)) admit-fx)))
+        (is (some #(= :dispatch-gateway-service (:op %)) admit-fx)))
       ;; Axiom M1: strip-payment-fields also strips operator-only "all" / :all from bridged app args
       (let [s-all (artifact-browser/strip-payment-fields {"cmd" "service" "all" true "args" {"subcommand" "list" "all" true}})]
         (is (nil? (get s-all "all")))

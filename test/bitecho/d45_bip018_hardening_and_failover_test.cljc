@@ -610,9 +610,9 @@
                                                           (not peer-already-closed?)
                                                           (not peer-already-fin?))
                                                    (and (= :draining (:phase st'))
-                                                        (some #(and (= :end-socket (:effect %)) (= peer (:side %))) effs)
-                                                        (some #(and (= :schedule-drain-timeout (:effect %)) (= peer (:side %))) effs)
-                                                        (not (some #(= :destroy-socket (:effect %)) effs)))
+                                                        (some #(and (= :end-socket (:op %)) (= peer (:side %))) effs)
+                                                        (some #(and (= :schedule-drain-timeout (:op %)) (= peer (:side %))) effs)
+                                                        (not (some #(= :destroy-socket (:op %)) effs)))
                                                    true)]
                            {:st st'
                             :all-effs (into all-effs effs)
@@ -634,7 +634,7 @@
                                                (not (:drain-timer-active? final-st)))
                                           true)
                       timeout-diag-ok? (if (= :draining (:phase st))
-                                         (and (some #(= :destroy-socket (:effect %)) final-effs)
+                                         (and (some #(= :destroy-socket (:op %)) final-effs)
                                               (some #(and (= :fx/diagnose (:fx/type %))
                                                           (= :passthrough-drain-timeout (:reason %)))
                                                     final-effs))

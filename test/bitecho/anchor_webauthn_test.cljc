@@ -265,7 +265,7 @@
       (let [[st4 app-effects] (hub-fed/approve-offer st3 "off-1")]
         (is (= 1 (count (:pending-offers st4))))
         (is (= 1 (:offers-approved st4)))
-        (is (= :accept-offer (:effect (first app-effects))))
+        (is (= :accept-offer (:op (first app-effects))))
         ;; Deny off-2
         (let [[st5 deny-effects] (hub-fed/deny-offer st4 "off-2" "price-too-low")]
           (is (= 0 (count (:pending-offers st5))))
@@ -279,10 +279,10 @@
           anchor-pub (basalt/bytes->hex (:public-key cold-kp))
           agent-pub (basalt/bytes->hex (:public-key hot-kp))
           st0 (hub-dispatch/init-anchor-state {:pubkey anchor-pub}
-                                            {:privkey-bytes (:private-key cold-kp)})
+                                              {:privkey-bytes (:private-key cold-kp)})
           st1 (assoc (hub-fed/register-supervised-agent st0 {:agent-id "agent-worker-1"
-                                                                :hot-pubkey agent-pub
-                                                                :max-spend 5000})
+                                                             :hot-pubkey agent-pub
+                                                             :max-spend 5000})
                      :privkey-bytes (:private-key cold-kp))
           st2 (hub-fed/log-agent-activity st1 "agent-worker-1" {:type :offer-accepted :offer-id "off-abc"})
           dashboard (hub-fed/anchor-dashboard-view st2)]
@@ -296,7 +296,7 @@
         (is (some? (get-in st3 [:supervised-agents "agent-worker-1" :revocation])))
         (is (= 2 (count rev-effects)))
         (is (= :supervised-agent-dac-revoked (:reason (first rev-effects))))
-        (is (= :broadcast-dac-revocation (:effect (second rev-effects)))))))
+        (is (= :broadcast-dac-revocation (:op (second rev-effects)))))))
 
   (testing "Team-call subnet creation and presentation dashboard"
     (let [st0 (hub-dispatch/init-anchor-state {:pubkey "302a300506032b65700321003333333333333333333333333333333333333333333333333333333333333333"})

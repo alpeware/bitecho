@@ -312,6 +312,9 @@
   [state k]
   (update state :diagnostics (fn [d] (assoc (or d {}) k (inc (long (get d k 0)))))))
 
+(defn- deploy-audit-fx [audit-res]
+  {:fx/type :fx/emit :op :audit-record :record (:record audit-res)})
+
 (defn stage-config-pointer
   "Pure function (`P-DEPLOY-1` + Wave 16A): validates authority/2-of-3 quorum/CRL/floor and stages
    pending config for `:activate-at-epoch` without mutating active config mid-epoch.
@@ -416,7 +419,7 @@
              {:ok? true
               :pointer stored-ptr
               :state st'
-              :effects [{:effect :audit-record :record (:record audit-res)}]})))))))
+              :effects [(deploy-audit-fx audit-res)]})))))))
 
 (defn- merge-config-pointer-into-config
   "Merges a staged config pointer's `:domains` and `:policy-theta` parameters into `cfg`."
@@ -462,7 +465,7 @@
                        :burn-floor (long (or (:min-signaling-burn new-cfg) (:burn-floor new-cfg) 100)))
                 (update :staged-config-pointers dissoc target-ep))]
     {:state st' :activated? true :active-config-hash cfg-hash
-     :effects (conj effects {:effect :audit-record :record (:record audit-res)})}))
+     :effects (conj effects (deploy-audit-fx audit-res))}))
 
 (defn apply-epoch-boundary-configs
   "Pure function (`P-DEPLOY-1`): at the exact epoch boundary (`new-epoch == :activate-at-epoch`),
@@ -497,7 +500,7 @@
                          st' (-> (:state audit-res)
                                  (update :staged-config-pointers dissoc missed-ep)
                                  (update-in [:diagnostics :config-activation-missed] (fnil inc 0)))]
-                     [st' (conj effs diag {:effect :audit-record :record (:record audit-res)})]))
+                     [st' (conj effs diag (deploy-audit-fx audit-res))]))
                  [(assoc state :epoch ep) []]
                  missed-eps)]
      (if-not due-ptr
@@ -614,7 +617,7 @@
         {:ok? true
          :staged-code-switch staged
          :state st'
-         :effects [{:effect :audit-record :record (:record audit-res)}]})
+         :effects [(deploy-audit-fx audit-res)]})
       (let [failure-cause (cond
                             (not hash-ok?) :artifact-hash-mismatch
                             (not bip-ok?) :unratified-bip-cid
@@ -644,7 +647,7 @@
          :error :code-verification-failed
          :cause failure-cause
          :state st'
-         :effects [diag {:effect :audit-record :record (:record audit-res)}]}))))
+         :effects [diag (deploy-audit-fx audit-res)]}))))
 
 ;; =============================================================================
 ;; 4. P-DEPLOY-6 & P-DEPLOY-3: Runtime Diversity & Rollout State Machine
@@ -839,7 +842,7 @@
                                           :config-hash target-cfg
                                           :ratified-bip-cid bip-cid}})]
                 [(:state audit-res)
-                 (conj effs {:effect :audit-record :record (:record audit-res)})]))
+                 (conj effs (deploy-audit-fx audit-res))]))
             [rollout-state []]
             nids)))
 
@@ -888,9 +891,9 @@
                              :stage :canary}})
               [st-switched switch-effs] (switch-stage-nodes (:state a3) :canary ep)]
           [st-switched
-           (into [{:effect :audit-record :record (:record a1)}
-                  {:effect :audit-record :record (:record a2)}
-                  {:effect :audit-record :record (:record a3)}]
+           (into [(deploy-audit-fx a1)
+                  (deploy-audit-fx a2)
+                  (deploy-audit-fx a3)]
                  switch-effs)])
 
         :evaluate-gate
@@ -911,10 +914,10 @@
                                      :verdict verdict}})]
               (if (= next-stage :completed)
                 [(:state a-pass)
-                 [{:effect :audit-record :record (:record a-pass)}]]
+                 [(deploy-audit-fx a-pass)]]
                 (let [[st-switched switch-effs] (switch-stage-nodes (:state a-pass) next-stage ep)]
                   [st-switched
-                   (into [{:effect :audit-record :record (:record a-pass)}] switch-effs)])))
+                   (into [(deploy-audit-fx a-pass)] switch-effs)])))
             ;; Mechanical gate failed -> automatic halt & rollback + regression seed capture
             (let [plan (:plan rollout-state)
                   lkg-code (:last-known-good-code-cid plan)
@@ -952,7 +955,7 @@
                         :reason :rollout-gate-failed-auto-rollback
                         :stage cur-stage
                         :cause (:reason verdict)}
-                  reg-eff {:effect :regression-seed-capture
+                  reg-eff {:fx/type :fx/emit :op :regression-seed-capture
                            :seed seed
                            :stage cur-stage
                            :cause (:reason verdict)
@@ -969,8 +972,8 @@
                             (update-in [:diagnostics :rollout-gate-failed-auto-rollback] (fnil inc 0)))]
               [st-rb
                [diag
-                {:effect :audit-record :record (:record a-fail)}
-                {:effect :audit-record :record (:record a-rb)}
+                (deploy-audit-fx a-fail)
+                (deploy-audit-fx a-rb)
                 reg-eff]])))
 
         [rollout-state []]))))
@@ -1035,7 +1038,7 @@
                 deliv (long (:messages-delivered curr-st 0))
                 deliv-ratio (if (pos? bcast) (/ (double deliv) (double bcast)) 1.0)
                 quorum-ok? (>= min-healthy-nodes quorum-thresh)
-                reg-eff (first (filter #(= :regression-seed-capture (:effect %)) all-effs))]
+                reg-eff (first (filter #(= :regression-seed-capture (:op %)) all-effs))]
             {:ok? (and quorum-ok? (= 1.0 deliv-ratio))
              :completed? (= :completed (:phase curr-st))
              :halted? (boolean (:halted? curr-st false))
@@ -1418,7 +1421,7 @@
          :network-generation to-gen
          :active-config-hash cfg-hash
          :state st-reset
-         :effects [{:effect :audit-record :record (:record audit-res)}]}))))
+         :effects [(deploy-audit-fx audit-res)]}))))
 
 (defn reserve-genesis-v2-cell-state
   "BIP-059-CELL-SHADOW §5 (State 2 `:genesis-reserved`): Stamps Snapshot Schema v2,
@@ -1933,7 +1936,7 @@
          :active-code-cid lkg-cid
          :reverted-to-last-known-good? true
          :state st'
-         :effects [diag {:effect :audit-record :record (:record audit-res)}]})
+         :effects [diag (deploy-audit-fx audit-res)]})
       (let [actual-cid (when (and artifact-bytes (bytes? artifact-bytes))
                          (sha256-hex artifact-bytes))
             hash-ok? (or (nil? artifact-bytes)

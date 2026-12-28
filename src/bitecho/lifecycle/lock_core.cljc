@@ -68,7 +68,7 @@
                        :holder-pid existing-pid
                        :last-error "duplicate-instance")
                 (update-in [:diagnostics :duplicate-serve-instance-rejected] (fnil inc 0)))]
-    [st' [diag {:effect :reject-duplicate :error err}]]))
+    [st' [diag {:fx/type :fx/emit :op :reject-duplicate :error err}]]))
 
 (defn transition-lock
   "Pure generation-tagged reducer `(transition-lock lock-state event) -> [new-lock-state effects]`.
@@ -97,11 +97,11 @@
           [st []]
           (let [st' (assoc st :role :acquiring :reclaim-retries 0 :last-error nil)]
             (if (= :web-lock (:mode st'))
-              [st' [{:effect :web-lock-request
+              [st' [{:fx/type :fx/persist :op :web-lock-request
                      :lock-id (:lock-id st')
                      :mode :probe-then-wait
                      :generation cur-gen}]]
-              [st' [{:effect :fs-create-exclusive
+              [st' [{:fx/type :fx/persist :op :fs-create-exclusive
                      :lock-id (:lock-id st')
                      :payload (lock-payload st' (:now-ms event))
                      :generation cur-gen}]])))
@@ -112,7 +112,7 @@
                          :holder-pid (:self-id st)
                          :last-error nil
                          :reclaim-retries 0)]
-          [st' [{:effect :activate-leader :generation cur-gen}]])
+          [st' [{:fx/type :fx/host :op :activate-leader :generation cur-gen}]])
 
         :create-exclusive-exists
         (let [existing (:existing-holder event)
@@ -125,7 +125,7 @@
                   max-r (long (or (:max-reclaim-retries st) default-max-reclaim-retries))]
               (if (< retries max-r)
                 (let [st' (assoc st :reclaim-retries (inc retries))]
-                  [st' [{:effect :fs-reclaim-stale
+                  [st' [{:fx/type :fx/persist :op :fs-reclaim-stale
                          :lock-id (:lock-id st')
                          :expected-stale-pid existing-pid
                          :payload (lock-payload st' (:now-ms event))
@@ -147,7 +147,7 @@
                     :reason :stale-serve-lock-reclaimed
                     :stale-pid stale-pid
                     :new-pid (:self-id st')}]
-          [st' [diag {:effect :activate-leader :generation cur-gen}]])
+          [st' [diag {:fx/type :fx/host :op :activate-leader :generation cur-gen}]])
 
         :stale-reclaim-race
         (let [retries (long (or (:reclaim-retries st) 0))
@@ -162,7 +162,7 @@
                         :retry next-retry
                         :generation cur-gen}]
               [st' [diag
-                    {:effect :fs-create-exclusive
+                    {:fx/type :fx/persist :op :fs-create-exclusive
                      :lock-id (:lock-id st')
                      :payload (lock-payload st' (:now-ms event))
                      :generation cur-gen}]])
@@ -175,8 +175,8 @@
                            :role :leader
                            :leader-tab-id (:self-id st)
                            :last-error nil)]
-            [st' [{:effect :activate-leader :generation cur-gen}
-                  {:effect :broadcast-channel
+            [st' [{:fx/type :fx/host :op :activate-leader :generation cur-gen}
+                  {:fx/type :fx/emit :op :broadcast-channel
                    :channel (:lock-id st')
                    :message {:type "leader-elected"
                              :tab-id (:self-id st')
@@ -185,7 +185,7 @@
                 st' (assoc st
                            :role :secondary
                            :leader-tab-id holder-id)]
-            [st' [{:effect :enter-secondary
+            [st' [{:fx/type :fx/host :op :enter-secondary
                    :generation cur-gen
                    :leader-tab-id holder-id}]]))
 
@@ -204,8 +204,8 @@
                                      :reason :browser-tab-leader-handoff
                                      :tab-id (:self-id st')
                                      :generation next-gen})
-                     true (conj {:effect :activate-leader :generation next-gen})
-                     true (conj {:effect :broadcast-channel
+                     true (conj {:fx/type :fx/host :op :activate-leader :generation next-gen})
+                     true (conj {:fx/type :fx/emit :op :broadcast-channel
                                  :channel (:lock-id st')
                                  :message {:type "leader-elected"
                                            :tab-id (:self-id st')
@@ -222,7 +222,7 @@
                     :type :diagnose
                     :reason :web-locks-unavailable
                     :lock-id (:lock-id st')}]
-          [st' [diag {:effect :activate-leader :generation cur-gen}]])
+          [st' [diag {:fx/type :fx/host :op :activate-leader :generation cur-gen}]])
 
         :broadcast-leader-heartbeat
         (if (= :secondary (:role st))
@@ -239,12 +239,12 @@
                          :leader-tab-id nil)]
           (if was-owner?
             (if (= :web-lock (:mode st))
-              [st' [{:effect :broadcast-channel
+              [st' [{:fx/type :fx/emit :op :broadcast-channel
                      :channel (:lock-id st)
                      :message {:type "leader-released"
                                :tab-id (:self-id st)
                                :generation next-gen}}]]
-              [st' [{:effect :fs-release-lock
+              [st' [{:fx/type :fx/persist :op :fs-release-lock
                      :lock-id (:lock-id st)
                      :expected-pid (:self-id st)
                      :expected-token (:token st)}]])

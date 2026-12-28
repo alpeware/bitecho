@@ -42,7 +42,7 @@
     (if (and (contains? event :generation)
              (some? (:generation event))
              (< (:generation event) (:generation conn 0)))
-      (let [eff {:effect :ignore-stale :generation (:generation event)}]
+      (let [eff {:fx/type :fx/diagnose :op :ignore-stale :code :ignore-stale :severity :info :generation (:generation event)}]
         [(-> conn
              (update :ignored-stale (fnil inc 0))
              (push-diagnostic eff))
@@ -52,7 +52,7 @@
         (let [next-gen (long (or (:generation event) (inc (:generation conn 0))))
               node-to-close (:node conn)
               effects (if node-to-close
-                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
                         [])
               new-conn (assoc conn
                               :generation next-gen
@@ -77,7 +77,7 @@
                                     :error (or (:error fn-info) "listener-disabled")})
                                  failed-nodes)
               effects (cond-> (if (and node-to-close (not= node-to-close (:node event)))
-                                [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                                [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
                                 [])
                         (seq diag-effects) (into diag-effects))
               new-conn (-> (assoc conn
@@ -101,7 +101,7 @@
               node-to-close (or (:node event) (:node conn))
               diag-eff {:fx/type :fx/diagnose :reason :dial-failed :error err}
               effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed
@@ -122,7 +122,7 @@
               node-to-close (:node conn)
               diag-eff {:fx/type :fx/diagnose :reason :on-close :error err}
               effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed
@@ -164,7 +164,7 @@
               node-to-close (:node conn)
               diag-eff {:fx/type :fx/diagnose :reason :send-failed :error err}
               effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        node-to-close (conj {:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)})
                         true (conj diag-eff))
               new-conn (-> conn
                            (assoc :phase :failed
@@ -243,7 +243,7 @@
         :shutdown
         (let [node-to-close (:node conn)
               effects (if node-to-close
-                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [{:fx/type :fx/stream :op :close-node :node node-to-close :generation (:generation conn 0)}]
                         [])
               new-conn (assoc conn
                               :phase :down

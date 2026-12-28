@@ -81,7 +81,7 @@
             wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
             res (relay/reduce-relay st0 {:type :relay-submit :wire-bytes wire-bs :now-ms 1796942000000})]
         (is (true? (:ok? res)) (pr-str res))
-        (is (some #(= :forward-to-validators (:effect %)) (:effects res)))))
+        (is (some #(= :forward-to-validators (:op %)) (:effects res)))))
 
     (testing "Outer wire bytes exceeding Fressian depth bounds fail closed with :diagnose + diagnostics bump"
       (let [bomb-bs (fressian/encode-wire (nested-vec 70))

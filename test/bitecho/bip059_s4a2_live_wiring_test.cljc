@@ -145,7 +145,7 @@
                                 :req-id "req-a-live"
                                 :payload {:x 42}
                                 :now-ms 2000})
-                  exec-a (first (filter #(= :execute-plugin-invoke (:effect %)) fx1))
+                  exec-a (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
                   ;; Churn sibling svc-b through arbitrary lifecycle transitions
                   r2 (reduce
                       (fn [acc op]
@@ -176,8 +176,8 @@
                                 :ok? true
                                 :data {:z 1 :a 2}
                                 :now-ms 2100})
-                  res-fx (first (filter #(= :send-peer-rpc-res (:effect %)) fx3))
-                  audit-fx (first (filter #(= :audit (:effect %)) fx3))]
+                  res-fx (first (filter #(= :send-peer-rpc-res (:op %)) fx3))
+                  audit-fx (first (filter #(= :audit (:op %)) fx3))]
               (and (some? exec-a)
                    (integer? (:service-generation exec-a))
                    (some? res-fx)
@@ -200,7 +200,7 @@
                         :skip-idempotency? true
                         :payload {:b 2 :a 1}
                         :now-ms 1000})
-          ex1 (first (filter #(= :execute-plugin-invoke (:effect %)) fx1))
+          ex1 (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
           ;; Stale :service-generation MUST be rejected leaving live :in-flight untouched!
           [r-stale fx-stale] (prpc/transition-plugin-registry
                               r1 {:type :complete-invoke
@@ -223,7 +223,7 @@
                              :ok? true
                              :data {:y 2 :x 1}
                              :now-ms 1020})
-          audit2 (first (filter #(= :audit (:effect %)) fx2))]
+          audit2 (first (filter #(= :audit (:op %)) fx2))]
       (is (= :stale-generation-ignored (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-stale)))))
       (is (some? (get-in r-stale [:plugins "svc-a" :in-flight])))
       (is (empty? (get-in r2 [:plugins "svc-a" :applied-req-ids])))
@@ -306,18 +306,18 @@
                             :payload {:service "bitecho-infra" :idempotency-key "idem-2"}
                             :now-ms 1050
                             :req-ts-ms 1050})]
-      (is (some #(= :execute-peer-rpc (:effect %)) fx1))
+      (is (some #(= :execute-peer-rpc (:op %)) fx1))
       (is (empty? (:devops-admin-idempotency st1)))
       (is (= 1 (count (:devops-inflight st1))))
-      (is (not-any? #(= :return-cached-devops-response (:effect %)) fx-inf))
+      (is (not-any? #(= :return-cached-devops-response (:op %)) fx-inf))
       (is (some #(= :rpc-request-in-flight (:reason %)) fx-inf))
       (is (= (dissoc st1 :diagnostics) (dissoc st-inf :diagnostics)))
       (is (some #(= :devops-idempotency-ring-full (:reason %)) fx-burst-full))
       (is (empty? (:devops-inflight st2)))
       (is (= 1 (count (:devops-admin-idempotency st2))))
-      (is (some #(= :return-cached-devops-response (:effect %)) fx-hit))
+      (is (some #(= :return-cached-devops-response (:op %)) fx-hit))
       (is (some #(= :rpc-idempotency-payload-mismatch (:reason %)) fx-tamp))
-      (is (not-any? #(= :return-cached-devops-response (:effect %)) fx-tamp))
+      (is (not-any? #(= :return-cached-devops-response (:op %)) fx-tamp))
       (is (some #(= :devops-idempotency-ring-full (:reason %)) fx-full))))
 
   (testing "Axiom 2854 L1: canonical DevOps service descriptor enforces :durable-ring and :require-grant? true"

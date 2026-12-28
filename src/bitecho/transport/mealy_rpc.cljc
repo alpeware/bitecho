@@ -295,8 +295,8 @@
 (defn- reply-effect
   [req-id op ok? payload-or-error]
   (if ok?
-    {:effect :mealy-rpc-reply :req-id req-id :op op :ok? true :result payload-or-error}
-    {:effect :mealy-rpc-reply :req-id req-id :op op :ok? false :error payload-or-error}))
+    {:fx/type :fx/emit :op :mealy-rpc-reply :req-id req-id :rpc-op op :ok? true :result payload-or-error}
+    {:fx/type :fx/emit :op :mealy-rpc-reply :req-id req-id :rpc-op op :ok? false :error payload-or-error}))
 
 (defn- deny
   [st req-id op reason diag-key & [detail]]
@@ -411,7 +411,8 @@
                     (assoc-in [:sessions sid :in-flight-turn-id] turn-id)
                     (assoc-in [:sessions sid :in-flight-req-id] req-id)
                     (update-in [:diagnostics :allowed] (fnil inc 0)))]
-        [st2 [{:effect :execute-mealy-turn
+        [st2 [{:fx/type :fx/exec
+               :op :execute-mealy-turn
                :session-id sid
                :generation (:generation sess)
                :turn-id turn-id
@@ -459,7 +460,7 @@
       (let [st2 (-> st
                     (update :sessions dissoc sid)
                     (update-in [:diagnostics :allowed] (fnil inc 0)))]
-        [st2 [{:effect :kill-mealy-process :session-id sid :generation (:generation sess)}
+        [st2 [{:fx/type :fx/exec :op :kill-mealy-process :session-id sid :generation (:generation sess)}
               (reply-effect req-id :mealy/stop true {:session-id sid :stopped? true})]]))))
 
 (defn- handle-list
@@ -531,7 +532,7 @@
                     (update :sessions #(apply dissoc % exp-ids))
                     (update-in [:diagnostics :reaped] (fnil + 0) (count exp-ids)))
             fxs (mapv (fn [[sid s]]
-                        {:effect :kill-mealy-process :session-id sid :generation (:generation s) :reason :expired})
+                        {:fx/type :fx/exec :op :kill-mealy-process :session-id sid :generation (:generation s) :reason :expired})
                       expired)]
         [st2 fxs]))))
 

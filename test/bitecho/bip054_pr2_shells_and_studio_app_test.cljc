@@ -213,7 +213,7 @@
                        :op :mealy/traces
                        :now-ms 2000
                        :payload {:session-id valid-sid :since-seq "evil" :limit "bad"}})
-          r-tr (first (filter #(= :mealy-rpc-reply (:effect %)) fxs-tr))
+          r-tr (first (filter #(= :mealy-rpc-reply (:op %)) fxs-tr))
           ;; Non-map payload fails closed without throwing
           [_ fxs-bad] (mealy-rpc/transition
                        st1
@@ -224,7 +224,7 @@
                         :op :mealy/chat
                         :now-ms 2500
                         :payload "not-a-map"})
-          r-bad (first (filter #(= :mealy-rpc-reply (:effect %)) fxs-bad))
+          r-bad (first (filter #(= :mealy-rpc-reply (:op %)) fxs-bad))
           ;; Oversized reply capped
           [st2 fxs-c] (mealy-rpc/transition
                        st1
@@ -235,7 +235,7 @@
                         :op :mealy/chat
                         :now-ms 3000
                         :payload {:session-id valid-sid :message "big"}})
-          spawn-fx (first (filter #(= :execute-mealy-turn (:effect %)) fxs-c))
+          spawn-fx (first (filter #(= :execute-mealy-turn (:op %)) fxs-c))
           [_ fxs-done] (mealy-rpc/transition
                         st2
                         {:type :mealy-turn-completed
@@ -246,7 +246,7 @@
                          :ok? true
                          :reply (apply str (repeat 2000 "z"))
                          :trace {:ok true}})
-          r-done (first (filter #(= :mealy-rpc-reply (:effect %)) fxs-done))]
+          r-done (first (filter #(= :mealy-rpc-reply (:op %)) fxs-done))]
       (is (true? (:ok? r-tr)))
       (is (false? (:ok? r-bad)))
       (is (true? (:ok? r-done)))
@@ -311,8 +311,8 @@
                         :member-subnets (hub-ops/verified-member-subnets-for-peer st1 bob-pk)
                         :now-ms 5000
                         :req-ts-ms 5000})]
-        (is (some #(= :execute-peer-rpc (:effect %)) fx-ok))
-        (is (not (some #(= :execute-peer-rpc (:effect %)) fx-no))))))
+        (is (some #(= :execute-peer-rpc (:op %)) fx-ok))
+        (is (not (some #(= :execute-peer-rpc (:op %)) fx-no))))))
 
   (testing "Lumen H2: read-only rpc-responses lookup works end-to-end via cli/parse-cli-command, browser-cli/dispatch-browser-cli, and mcp_bridge"
     (is (contains? mcp-bridge/read-only-ctl-cmds "rpc-responses"))

@@ -668,7 +668,7 @@
                              :op :query :req-id "r-h3-1" :payload {:q 1} :now-ms 1000 :current-epoch 10
                              :payment {:dac-id "esc-h3" :voucher-nonce "r-h3-1" :max-price-ech 40
                                        :quote-binding q :caller-auth ca1}}))
-          lid (get-in (first (filter #(= :dispatch-gateway-service (:effect %)) fx2)) [:lease-id])]
+          lid (get-in (first (filter #(= :dispatch-gateway-service (:op %)) fx2)) [:lease-id])]
       (is (= 100 (:channel-raw-cap meta-h3)))
       (is (= 40 (:channel-spent meta-h3)))
       ;; H3: 100 - max(40, 40) = 60 >= 40 -> ADMITTED! (Previously 60 - 40 = 20 < 40 -> wrongly rejected!)
@@ -797,7 +797,7 @@
                                            :payment {:dac-id "esc-cold" :voucher-nonce rid :max-price-ech 35
                                                      :quote-binding q :caller-auth ca}})))
           [gw2 fxg2] (gw/transition-gateway gw1 (make-gw-ev "g-cold-1" 1 {:a 1}))
-          glid (get-in (first (filter #(= :dispatch-gateway-service (:effect %)) fxg2)) [:lease-id])
+          glid (get-in (first (filter #(= :dispatch-gateway-service (:op %)) fxg2)) [:lease-id])
           [gw3 _] (gw/transition-gateway gw2 {:type :complete-paid-rpc :lease-id glid :generation (:generation gw2)
                                               :now-ms 1100 :current-epoch 10 :ok? true :result {:ok true}
                                               :provider-privkey (:private prov)})

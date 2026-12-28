@@ -97,9 +97,9 @@
           st0 (relay/init-relay-state {:min-signaling-burn 100})
           r1 (relay/reduce-relay st0 {:type :relay-submit :envelope wire-bytes :now-ms 1000})
           r2 (relay/reduce-relay (:state r1) {:type :relay-submit :envelope wire-bytes :now-ms 1001})]
-      (is (some #(= :forward-to-validators (:effect %)) (:effects r1)))
+      (is (some #(= :forward-to-validators (:op %)) (:effects r1)))
       (is (true? (:duplicate? r2)))
-      (is (empty? (filter #(= :forward-to-validators (:effect %)) (:effects r2)))))))
+      (is (empty? (filter #(= :forward-to-validators (:op %)) (:effects r2)))))))
 
 (deftest offer-burn-via-relay-debits-validator-consensus-balance-test
   (testing "session offer burn (>=100 ECH) routed through infra-node relay forwards to validator and debits consensus spendable balance"
@@ -128,7 +128,7 @@
           wire-bytes (fressian/encode-wire gossip-env)
           r-out (relay/reduce-relay relay-st0 {:type :relay-submit :envelope wire-bytes :now-ms 1000000})
           _ (is (true? (:ok? r-out)) (pr-str r-out))
-          fwd-eff (first (filter #(= :forward-to-validators (:effect %)) (:effects r-out)))
+          fwd-eff (first (filter #(= :forward-to-validators (:op %)) (:effects r-out)))
           _ (is (some? fwd-eff) "relay must emit :forward-to-validators for offer burn >= 100")
           ;; 3. Infra-node (no local validator) plans upstream HTTP forward to node1..node3
           plan (relay/plan-upstream-validator-forwards

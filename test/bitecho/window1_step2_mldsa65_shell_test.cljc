@@ -141,7 +141,7 @@
       (is (some? unwrapped))
       (is (= :principal-rotate (:type unwrapped)))
       (is (true? (:ok? relay-res)))
-      (is (some #(= :forward-to-validators (:effect %)) (:effects relay-res)))
+      (is (some #(= :forward-to-validators (:op %)) (:effects relay-res)))
       (is (= (:principal-id bundle)
              (:v1-id (get-in sm-res [:state :rotation-registry :prev->new (get-in bundle [:record :prev-principal-id])]))))))
 

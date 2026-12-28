@@ -15,8 +15,8 @@
             #?(:cljs [bitecho.shell.server-shared :as server-shared])
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
-            [bitecho.shell :as shell]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
@@ -104,7 +104,7 @@
                     :crypto (fn [fx _enq] (swap! seen conj (:fx/type fx)))
                     :timer (fn [fx _enq] (swap! seen conj (:fx/type fx)))
                     :telemetry (fn [fx _enq] (swap! seen conj (:fx/type fx)))})
-          summary (shell/exec-effects!
+          summary (fx/exec-effects!
                    adapter
                    [{:fx/type :fx/stream :op :send}
                     {:fx/type :fx/stream :op :send :fail? true}
@@ -129,7 +129,7 @@
   (testing "IShell adapter diagnoses missing handler cleanly (zero silent drops)"
     (let [enqueued (atom [])
           adapter (rt-adapter/make-platform-shell {:stream (fn [_ _] nil)})
-          summary (shell/exec-effects!
+          summary (fx/exec-effects!
                    adapter
                    [{:fx/type :fx/stream :op :send}
                     {:fx/type :fx/timer :op :schedule :ms 50}]

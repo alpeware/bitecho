@@ -140,7 +140,7 @@
                  :claim-deadline-epoch 1900
                  :provider-privkey (:private prov-kp)})
           wal-lines (mapv #(pr-str (:record %))
-                          (filter #(= :wal-append-fsync (:effect %))
+                          (filter #(= :wal-append-fsync (:op %))
                                   (concat (:effects admit) (:effects comp))))
           gw-restarted (gw/init-native-datalog-gateway-state
                         {:provider-principal prov-pk
@@ -200,7 +200,7 @@
            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"blank or missing state-dir"
                                  (http/append-service-gateway-wal-effects!
                                   ""
-                                  [{:effect :wal-append-fsync :record {:kind :release :lease-id "l1"}}]))))
+                                  [{:fx/type :fx/persist :op :wal-append-fsync :record {:kind :release :lease-id "l1"}}]))))
 
          (testing "Explicit opt-in initializes gateway, persists 0600 fsync WAL, and replays HWM/receipt across restart"
            (let [opt-cfg {:state-dir (.getAbsolutePath tmp-dir)

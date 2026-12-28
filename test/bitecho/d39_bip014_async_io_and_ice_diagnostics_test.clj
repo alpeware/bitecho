@@ -191,7 +191,7 @@
                                            (= (:phase st) (:phase st')))
                                       true)
                           fail-never-prunes? (if (and (= :write-failed (:type ev)) (not stale-cb?))
-                                               (and (not-any? #(= :prune-snapshots (:effect %)) effs)
+                                               (and (not-any? #(= :prune-snapshots (:op %)) effs)
                                                     (some #(and (= :fx/diagnose (:fx/type %))
                                                                 (= :snapshot-write-failed (:reason %)))
                                                           effs))
@@ -324,7 +324,7 @@
           [st6 eff6] (snap/transition-writer st5 {:type :write-succeeded :generation 2 :epoch 102})]
       (is (= :writing (:phase st1)))
       (is (= 1 (:generation st1)))
-      (is (= :write-snapshot (:effect (first eff1))))
+      (is (= :write-snapshot (:op (first eff1))))
       (is (empty? eff2))
       (is (= 1 (:coalesced-count st3)))
       (is (= :snapshot-write-coalesced (:reason (first eff3))))
@@ -334,16 +334,16 @@
       (is (= :stale-snapshot-callback (:reason (first eff4))))
       (is (= 1 (:generation st4)))
       ;; Failed write never prunes, counts failure, and launches pending epoch 102 as gen 2
-      (is (not-any? #(= :prune-snapshots (:effect %)) eff5))
+      (is (not-any? #(= :prune-snapshots (:op %)) eff5))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :snapshot-write-failed (:reason %))) eff5))
-      (is (some #(and (= :write-snapshot (:effect %)) (= 2 (:generation %)) (= 102 (:epoch %))) eff5))
+      (is (some #(and (= :write-snapshot (:op %)) (= 2 (:generation %)) (= 102 (:epoch %))) eff5))
       (is (= 1 (:writes-failed st5)))
       (is (= 2 (:generation st5)))
       ;; Succeeded gen 2 emits prune and returns to idle
       (is (= :idle (:phase st6)))
       (is (= 1 (:writes-succeeded st6)))
       (is (= 102 (:last-written-epoch st6)))
-      (is (some #(and (= :prune-snapshots (:effect %)) (= 102 (:current-epoch %))) eff6)))))
+      (is (some #(and (= :prune-snapshots (:op %)) (= 102 (:current-epoch %))) eff6)))))
 
 (deftest s-d39-4-jvm-persistence-epoch-snapshots-and-retention-test
   (testing "S-D39-4: JVM shell/persistence.clj immutable epoch snapshot save, recovery, legacy fallback, and retention pruning"

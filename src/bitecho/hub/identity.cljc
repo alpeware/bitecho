@@ -967,7 +967,7 @@
                         "domain" norm-domain
                         "uri" (str norm-domain "/" norm-nick)
                         "pop" pop-str-map}
-             :effects [{:effect :http/post-directory
+             :effects [{:fx/type :fx/send :op :http/post-directory
                         :domain norm-domain
                         :nickname norm-nick
                         :uri (str norm-domain "/" norm-nick)

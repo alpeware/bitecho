@@ -35,7 +35,7 @@
                                  [reg' effs] (state-root/admit-bounded-peer
                                               reg pid entry {:max-peers max-peers
                                                              :registry-name :test/peers})
-                                 close-effs (filter #(= :close-peer (:effect %)) effs)
+                                 close-effs (filter #(= :close-peer (:op %)) effs)
                                  diag-effs (filter #(= :fx/diagnose (:fx/type %)) effs)
                                  step-ok? (and (<= (count (:entries reg')) max-peers)
                                                (= (count (:order reg')) (count (:entries reg')))
@@ -68,7 +68,7 @@
     (let [reg {:entries {"p2" {:close-fn :c2} "p3" {:close-fn :c3}}
                :order ["p1-dead" "p2" "p3"]}
           [reg' effs] (state-root/admit-bounded-peer reg "p4" {:close-fn :c4} {:max-peers 2})
-          close-eff (first (filter #(= :close-peer (:effect %)) effs))]
+          close-eff (first (filter #(= :close-peer (:op %)) effs))]
       (is (= 2 (count (:entries reg'))))
       (is (= #{"p3" "p4"} (set (keys (:entries reg')))))
       (is (= ["p3" "p4"] (:order reg')))

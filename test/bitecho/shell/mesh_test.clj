@@ -1095,7 +1095,7 @@
                                                   (some? (:node event))
                                                   (not= (:node event) (:node conn)))
                             stale? (or stale-gen? superseded-node?)
-                            newly-closed (keep (fn [eff] (when (= :close-node (:effect eff)) (:node eff))) effects)
+                            newly-closed (keep (fn [eff] (when (= :close-node (:op eff)) (:node eff))) effects)
                             new-closed (into closed-nodes newly-closed)
                             new-installed (if (and (not stale?)
                                                    (#{:dial-started :accept-started} evt-type)
@@ -1116,8 +1116,10 @@
                                         (= (:channel-id conn) (:channel-id new-conn))
                                         (= (:last-rx-at conn) (:last-rx-at new-conn))
                                         (= (:ignored-stale new-conn) (inc (:ignored-stale conn 0)))
-                                        (= (first effects) {:effect :ignore-stale
-                                                            :generation (or (:generation event) (:generation conn 0))}))
+                                        (= :fx/diagnose (:fx/type (first effects)))
+                                        (= :ignore-stale (:op (first effects)))
+                                        (= (:generation (first effects))
+                                           (or (:generation event) (:generation conn 0))))
                                    true)
 
                 ;; Invariant 3 (Superseded Node Closed Exactly Once)
@@ -1170,7 +1172,7 @@
                       rebound-res (mesh/rebind-agent-conn-sender @conns-atom anon-key-2 sender-pk cid-num now2)
                       [new-conns-map effects] rebound-res
                       _ (doseq [eff effects]
-                          (when (= :close-node (:effect eff))
+                          (when (= :close-node (:op eff))
                             (swap! closed-nodes conj (:node eff))))
                       _ (reset! conns-atom new-conns-map)
                       rebound2 (get @conns-atom sender-pk)]
@@ -1192,8 +1194,8 @@
                               (= true (:ok? after-stale-msg))
                               (= cid-num (:channel-id after-stale-msg))
                               (= 2 (:ignored-stale after-stale-msg))
-                              (= :ignore-stale (:effect (first eff-close)))
-                              (= :ignore-stale (:effect (first eff-msg)))))))))
+                              (= :ignore-stale (:op (first eff-close)))
+                              (= :ignore-stale (:op (first eff-msg)))))))))
 
 (deftest test-http-connz-endpoint
   (testing "GET /connz and GET /statusz return structured EDN diagnostics and counters for peers and agents"

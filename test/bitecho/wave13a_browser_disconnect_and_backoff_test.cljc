@@ -335,8 +335,8 @@
                   (and (true? expects?)
                        (= :closed (get-in st2 [:peers "peer-a" :phase]))
                        (= 1 (long (get-in st2 [:diagnostics :asymmetric-stall-failovers] 0)))
-                       (some #(= :close-p2p-peer (:effect %)) effs2)
-                       (some #(= :downgrade-to-mesh (:effect %)) effs2)
+                       (some #(= :close-p2p-peer (:op %)) effs2)
+                       (some #(= :downgrade-to-mesh (:op %)) effs2)
                        (some #(= :p2p-asymmetric-stall-failover (:reason %)) effs2)))))
 
 ;; =============================================================================

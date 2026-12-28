@@ -121,7 +121,7 @@
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
                 :trusted-deploy-authorities #{pid}})
           [st1 effs1] (deploy/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :generation 1})
-          fetch1 (first (filter #(= :fetch-bundle-blob (:effect %)) effs1))]
+          fetch1 (first (filter #(= :fetch-bundle-blob (:op %)) effs1))]
       (is (= :fetching-https (:phase st1)))
       (is (true? (get-in st1 [:pending-update :fetching-manifest-blob?])))
       (is (= man-cid (:cid fetch1)))
@@ -138,7 +138,7 @@
                                                               :status 404
                                                               :reason :http-404
                                                               :generation (:generation st2)})
-            fb-eff (first (filter #(= :fetch-bundle-blob (:effect %)) effs3))]
+            fb-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs3))]
         (is (= :fetching-https (:phase st3)))
         (is (not (true? (get-in st3 [:pending-update :fetching-manifest-blob?]))))
         (is (= target-cid (:cid fb-eff))))
@@ -159,7 +159,7 @@
             [stm2 effsm2] (deploy/reduce-light-update-tick stm1 {:type :mesh-fetch-failed
                                                                  :reason :mesh-timeout
                                                                  :generation (:generation stm1)})
-            fetch-m (first (filter #(= :fetch-bundle-blob (:effect %)) effsm2))]
+            fetch-m (first (filter #(= :fetch-bundle-blob (:op %)) effsm2))]
         (is (= :fetching-https (:phase stm2)))
         (is (true? (get-in stm2 [:pending-update :fetching-manifest-blob?])))
         (is (= man-cid (:cid fetch-m)))

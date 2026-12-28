@@ -196,7 +196,7 @@
             r100 (relay/reduce-relay st0 {:type :relay-submit :envelope env-100 :now-ms 1002})]
         (is (true? (:ok? r100)))
         (is (= 1 (count (get-in (:state r100) [:broadcasts]))))
-        (is (some #(= :forward-to-validators (:effect %)) (:effects r100)))))
+        (is (some #(= :forward-to-validators (:op %)) (:effects r100)))))
 
     (testing "Relay still admits 0-burn :p2p-broadcast on designated zero-burn subnets (for admitted speakers) and 0-burn 1:1 P2P envelopes"
       (let [st-admitted (assoc st0 :subnet-policies

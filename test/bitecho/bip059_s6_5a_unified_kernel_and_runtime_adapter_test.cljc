@@ -343,7 +343,7 @@
 
        (testing "Browser SCI-free invariant preserved"
          (is (not (str/includes? adapter-src "sci.core")))
-         (is (not (str/includes? (slurp "src/bitecho/shell.cljc") "sci.core"))))
+         (is (not (str/includes? (slurp "src/bitecho/fx.cljc") "sci.core"))))
 
        (testing "Metrics Ratchet: DIAG_UPDATE_IN <= 425 and ATOMS (grep) <= 109"
          (let [diag-count (reduce + 0 (map #(count (re-seq #"update-in[^\n]*:diagnostics" (slurp %))) src-files))

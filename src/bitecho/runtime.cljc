@@ -5,9 +5,9 @@
      `request-durable-vote`, `handle-persist-completion`, `dispatch-runtime-event`).
    - Thin single-root-atom host loop (`create-runtime`, `enqueue-events!`, `<= 1` atom).
    - 0 wall-clock calls, 0 unseeded rand (`SC-1`, `SC-5`)."
-  (:require [bitecho.kernel :as kernel]
+  (:require [bitecho.fx :as fx]
+            [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
-            [bitecho.shell :as shell]
             [clojure.string :as str]))
 
 (def ^:private ephemeral-only-keys
@@ -342,7 +342,7 @@
 
 (defn create-runtime
   "Creates a runtime instance with a single `{:durable ... :ephemeral ...}` root atom
-   bound to `shell` (implementing `bitecho.shell/IShell`)."
+   bound to `shell` (implementing `bitecho.fx/IShell`)."
   [initial-durable shell-impl]
   {:state-atom (atom (init-runtime-state initial-durable))
    :shell shell-impl})
@@ -358,7 +358,7 @@
               (if (compare-and-set! (:state-atom rt) old-st state)
                 effects
                 (recur @(:state-atom rt)))))
-          {:keys [valid invalid]} (shell/partition-effects dispatched-fx)
+          {:keys [valid invalid]} (fx/partition-effects dispatched-fx)
           invalid-diag-fx (when (seq invalid)
                             (let [diags (mapv (fn [bad]
                                                 {:fx/type :fx/diagnose
@@ -375,5 +375,5 @@
                                     diags)))
           all-valid (into valid (or invalid-diag-fx []))]
       (when (and (seq all-valid) (:shell rt))
-        (shell/exec-effects! (:shell rt) all-valid #(enqueue-events! rt %)))
+        (fx/exec-effects! (:shell rt) all-valid #(enqueue-events! rt %)))
       dispatched-fx)))

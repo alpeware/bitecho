@@ -280,7 +280,7 @@
           (= old-cfg (:final-cluster-config-hash sim-res))
           (every? #(= old-code (:active-code-cid %)) (vals (:final-nodes sim-res)))
           (every? #(= old-cfg (:active-config-hash %)) (vals (:final-nodes sim-res)))
-          (some #(= :regression-seed-capture (:effect %)) (:effects sim-res))))))
+          (some #(= :regression-seed-capture (:op %)) (:effects sim-res))))))
 
 (defspec ^{:doc "BIP-009 Prop 6 (P-DEPLOY-5, P-DEPLOY-8): Every deployment transition appends a signed hash-chained audit record, and reconstruct-cluster-history-from-audit-trail reconstructs exact node state at any query epoch."}
   prop-every-deploy-step-emits-audit-record 50
@@ -428,7 +428,7 @@
                    {:seed 20261119
                     :fault-schedule {:fault-type :byzantine-wrong-code-hash
                                      :stage :canary}})
-          reg-eff (first (filter #(= :regression-seed-capture (:effect %)) (:effects sim-res)))]
+          reg-eff (first (filter #(= :regression-seed-capture (:op %)) (:effects sim-res)))]
       (is (true? (:halted? sim-res)))
       (is (true? (:rolled-back? sim-res)))
       (is (true? (:quorum-preserved? sim-res)))

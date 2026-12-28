@@ -139,7 +139,7 @@
                                                        :now-ms (+ t0 (* idx 100))})]
                                   {:state st'
                                    :actions (conj actions (:action dec))
-                                   :records (into records (filter #(= :obs-record (:effect %)) effs))}))
+                                   :records (into records (filter #(= :obs-record (:op %)) effs))}))
                               {:state st-auth :actions [] :records []}
                               (range 6))
           ;; 3. While banned, authenticated peer traffic STILL passes (fail-open)
@@ -265,7 +265,7 @@
                                    {:type :pointer-seen
                                     :pointer ptr
                                     :epoch 100})
-                      fetch-eff (first (filter #(= :fetch-bundle-blob (:effect %)) effs1))
+                      fetch-eff (first (filter #(= :fetch-bundle-blob (:op %)) effs1))
           ;; Blob fetched
                       [st2 effs2] (deploy/reduce-light-update-tick
                                    st1
@@ -298,7 +298,7 @@
                              (and (= :rolled-back (:phase st3))
                                   (= v-cur (:current-version st3))
                                   (= cur-cid (:current-cid st3))
-                                  (some #(= :restore-lkg-light-bundle (:effect %)) effs3)))))))))
+                                  (some #(= :restore-lkg-light-bundle (:op %)) effs3)))))))))
 
 ;; =============================================================================
 ;; 2. Deterministic Proof Scenarios (S-D38-1 through S-D38-9 + Rule 6)
@@ -438,7 +438,7 @@
                                            :now-ms (+ 1000 (* i 50))})]
                       {:state st'
                        :actions (conj actions (:action dec))
-                       :obs-count (+ obs-count (count (filter #(= :obs-record (:effect %)) effs)))}))
+                       :obs-count (+ obs-count (count (filter #(= :obs-record (:op %)) effs)))}))
                   {:state st0 :actions [] :obs-count 0}
                   (range 20))
           ;; Legitimate validator traffic unaffected
@@ -642,14 +642,14 @@
           st-pin0 (deploy/init-light-updater-state (assoc base-opts :pinned-version "0.23.15"))
           [st-pin1 effs-pin1] (deploy/reduce-light-update-tick st-pin0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})]
       ;; Proxy propagated
-      (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:effect %)) effs1)))))
+      (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:op %)) effs1)))))
       ;; Happy path transitions
       (is (= "0.23.16" (:current-version st3)))
       (is (= v16-cid (:current-cid st3)))
-      (is (some #(= :stage-light-bundle (:effect %)) effs2))
-      (is (some #(= :obs-record (:effect %)) effs1))
-      (is (some #(= :obs-record (:effect %)) effs2))
-      (is (some #(= :obs-record (:effect %)) effs3))
+      (is (some #(= :stage-light-bundle (:op %)) effs2))
+      (is (some #(= :obs-record (:op %)) effs1))
+      (is (some #(= :obs-record (:op %)) effs2))
+      (is (some #(= :obs-record (:op %)) effs3))
       ;; CID mismatch refused
       (is (= "0.23.15" (:current-version st-bad)))
       (is (some #(= :light-update-hash-mismatch (:reason %)) effs-bad))
@@ -657,12 +657,12 @@
       (is (= :rolled-back (:phase st-rb)))
       (is (= "0.23.15" (:current-version st-rb)))
       (is (= v15-cid (:current-cid st-rb)))
-      (is (some #(= :restore-lkg-light-bundle (:effect %)) effs-rb))
+      (is (some #(= :restore-lkg-light-bundle (:op %)) effs-rb))
       ;; Pinned node stays put
       (is (= "0.23.15" (:current-version st-pin1)))
       (is (= :watching (:phase st-pin1)))
-      (is (not (some #(= :fetch-bundle-blob (:effect %)) effs-pin1)))
-      (is (some #(= :obs-record (:effect %)) effs-pin1)))))
+      (is (not (some #(= :fetch-bundle-blob (:op %)) effs-pin1)))
+      (is (some #(= :obs-record (:op %)) effs-pin1)))))
 
 (deftest s-d38-10-rule6-cocommit-flags-and-bip013-receipt-test
   (testing "Rule 6: Co-committed version bump (0.23.16), ops scripts, CLI flags, and BIP-013 8-gate receipt"

@@ -270,7 +270,7 @@
 
 (defn- forbidden-effect?
   [eff]
-  (let [k (or (:effect eff) (:type eff))]
+  (let [k (or (:op eff) (:effect eff) (:type eff))]
     (contains? forbidden-proposal-effects k)))
 
 (defn commit-executor-outcome
@@ -305,7 +305,7 @@
                   :type :diagnose
                   :reason :store-write-denied
                   :behavior-cid (:behavior-cid outcome)
-                  :detail (str "forbidden-proposal-effect:" (pr-str (or (:effect bad) (:type bad))))}
+                  :detail (str "forbidden-proposal-effect:" (pr-str (or (:op bad) (:effect bad) (:type bad))))}
             st' (update-in state [:diagnostics :store-write-denied] (fnil inc 0))]
         {:state st'
          :committed? false

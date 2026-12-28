@@ -1,5 +1,5 @@
 (ns bitecho.shell.node
-  "BIP-048 Wave 2: Unified `NodeShell` implementing `bitecho.shell/IShell` across
+  "BIP-048 Wave 2: Unified `NodeShell` implementing `bitecho.fx/IShell` across
    all 6 canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`, `SC-6`).
    - `<= 1` root atom per `NodeShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
@@ -10,8 +10,8 @@
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
-            [bitecho.shell :as shell]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
@@ -294,7 +294,7 @@
 
 (defrecord ^{:doc "Node.js `IShell` implementation with exclusive `wx` + write-loop + `fs.fsyncSync` + `fs.renameSync` + parent-dir fsync persistence."}
  NodeShell [state-atom]
-  shell/IShell
+  fx/IShell
   (exec-effects! [_ effects enqueue-events!]
     (doseq [fx effects]
       (execute-node-effect! state-atom fx enqueue-events!))))
@@ -350,7 +350,7 @@
                          (assoc durable-map :voted-epochs (:voted-epochs-floor st-after))
                          durable-map)
         outcome (volatile! {:ok? false :error :persist-no-outcome})]
-    (shell/exec-effects!
+    (fx/exec-effects!
      node-shell
      [{:fx/type :fx/persist
        :op :save-root

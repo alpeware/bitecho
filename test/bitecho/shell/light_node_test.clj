@@ -1030,7 +1030,7 @@
                             new-installed (if (and (= evt-type :dial-ok) (not stale?))
                                             (conj installed-nodes mock-node)
                                             installed-nodes)
-                            newly-closed (keep (fn [eff] (when (= :close-node (:effect eff)) (:node eff))) effects)
+                            newly-closed (keep (fn [eff] (when (= :close-node (:op eff)) (:node eff))) effects)
                             new-closed (into closed-nodes newly-closed)
 
                 ;; Invariant 1 (Liveness Agreement)

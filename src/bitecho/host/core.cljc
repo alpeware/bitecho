@@ -482,6 +482,9 @@
 ;; 4. P-HOST-3 & P-HOST-4: Host Rollback & kexec Transition Reducers
 ;; =============================================================================
 
+(defn- host-audit-fx [audit-res]
+  {:fx/type :fx/emit :op :audit-record :record (:record audit-res)})
+
 (defn init-host-state
   "Initializes single-authority generation-tagged host lifecycle state (`Rule 4`)."
   [{:keys [node-id arch os-id kernel-version pubkey balance epoch ips
@@ -533,7 +536,7 @@
               st' (assoc host-state
                          :pre-update-rootfs-snapshot snap-id
                          :active-rootfs-snapshot snap-id)]
-          [st' [{:effect :create-btrfs-snapshot
+          [st' [{:fx/type :fx/host :op :create-btrfs-snapshot
                  :subvolume "@rootfs"
                  :snapshot-id snap-id
                  :state-subvolume (:state-subvolume host-state)}]])
@@ -542,7 +545,7 @@
         (let [st' (assoc host-state
                          :phase :updating
                          :pending-packages-cid (:target-packages-cid event))]
-          [st' [{:effect :apply-binpkgs
+          [st' [{:fx/type :fx/host :op :apply-binpkgs
                  :packages-cid (:target-packages-cid event)}]])
 
         (:gate-failed :host-update-failed)
@@ -568,11 +571,11 @@
                       (dissoc :pending-packages-cid)
                       (update :generation inc)
                       (update-in [:diagnostics :host-update-rolled-back] (fnil inc 0)))]
-          [st' [{:effect :restore-rootfs-snapshot
+          [st' [{:fx/type :fx/host :op :restore-rootfs-snapshot
                  :snapshot-id snap-id
                  :rollback-state-subvolume? false}
                 diag
-                {:effect :audit-record :record (:record audit-res)}]])
+                (host-audit-fx audit-res)]])
 
         :stage3-pivot-abort
         (let [snap-id (or (:pre-migration-snapshot event)
@@ -598,11 +601,11 @@
                              :last-error reason)
                       (update :generation inc)
                       (update-in [:diagnostics :stage3-pivot-aborted-rollback] (fnil inc 0)))]
-          [st' [{:effect :restore-pre-migration-snapshot
+          [st' [{:fx/type :fx/host :op :restore-pre-migration-snapshot
                  :snapshot-id snap-id
                  :rollback-state-subvolume? false}
                 diag
-                {:effect :audit-record :record (:record audit-res)}]])
+                (host-audit-fx audit-res)]])
 
         :stage3-live-migrate
         (let [target-os (str (or (:target-os event) "gentoo-2.18-hardened-openrc"))
@@ -624,7 +627,7 @@
                              :phase :steady
                              :last-error nil)
                       (update :generation inc))]
-          [st' [{:effect :audit-record :record (:record audit-res)}]])
+          [st' [(host-audit-fx audit-res)]])
 
         [host-state []]))))
 
@@ -656,10 +659,10 @@
                          :stage-gate-tripped? false
                          :phase :steady
                          :last-error nil)]
-          [st' [{:effect :kexec-reboot
+          [st' [{:fx/type :fx/host :op :kexec-reboot
                  :kernel-version kernel-version
                  :downtime-ms dt}
-                {:effect :audit-record :record (:record audit-res)}]])
+                (host-audit-fx audit-res)]])
         (let [fails (inc (long (:kexec-consecutive-failures host-state 0)))
               tripped? (>= fails 2)
               fallback-diag {:fx/type :fx/diagnose
@@ -693,10 +696,10 @@
                       (update-in [:diagnostics :kexec-fallback-cold-reboot] (fnil inc 0))
                       (cond-> tripped?
                         (update-in [:diagnostics :kexec-consecutive-failures-gate-tripped] (fnil inc 0))))]
-          [st' (cond-> [{:effect :cold-reboot :kernel-version kernel-version}
+          [st' (cond-> [{:fx/type :fx/host :op :cold-reboot :kernel-version kernel-version}
                         fallback-diag]
                  gate-diag (conj gate-diag)
-                 true (conj {:effect :audit-record :record (:record audit-res)}))])))))
+                 true (conj (host-audit-fx audit-res)))])))))
 
 ;; =============================================================================
 ;; 5. P-HOST-6: Unified Dynamic Rolling Upgrade Pure Reducer
@@ -806,14 +809,14 @@
                        :last-error cause)
                 (update :generation inc)
                 (update-in [:diagnostics :unified-rollout-combined-rollback] (fnil inc 0)))
-        effs (cond-> [{:effect :revert-config-pointer :pointer (:pointer lkg)}
-                      {:effect :restore-rootfs-snapshot
+        effs (cond-> [{:fx/type :fx/host :op :revert-config-pointer :pointer (:pointer lkg)}
+                      {:fx/type :fx/host :op :restore-rootfs-snapshot
                        :snapshot-id snap-id
                        :rollback-state-subvolume? false}]
                restore-node-bundle?
-               (conj {:effect :restore-lkg-node-bundle :code-cid (:code-cid lkg)})
+               (conj {:fx/type :fx/host :op :restore-lkg-node-bundle :code-cid (:code-cid lkg)})
                true
-               (conj diag {:effect :audit-record :record (:record audit-res)}))]
+               (conj diag (host-audit-fx audit-res)))]
     [st' effs]))
 
 (defn reduce-unified-rollout-tick
@@ -860,7 +863,7 @@
                   st' (-> (:state audit-res)
                           (assoc :last-error (:cause v))
                           (update-in [:diagnostics :unified-pointer-verification-failed] (fnil inc 0)))]
-              [st' [diag {:effect :audit-record :record (:record audit-res)}]])
+              [st' [diag (host-audit-fx audit-res)]])
             (let [snap-id (str "rootfs-pre-seq-" (:seq (:pointer v)))
                   lkg (assoc (:last-known-good watcher-state) :rootfs-snapshot snap-id)
                   pending {:pointer (:pointer v)
@@ -872,11 +875,11 @@
                              :phase :applying-host
                              :last-known-good lkg
                              :pending-rollout pending)]
-              [st' [{:effect :take-rootfs-snapshot
+              [st' [{:fx/type :fx/host :op :take-rootfs-snapshot
                      :subvolume "@rootfs"
                      :snapshot-id snap-id
                      :state-subvolume (:state-subvolume watcher-state)}
-                    {:effect :apply-host-binpkgs
+                    {:fx/type :fx/host :op :apply-host-binpkgs
                      :host-target (:host-target v)
                      :binhost-channel (binhost-channel-path (:arch watcher-state))}]])))
 
@@ -890,12 +893,12 @@
                   st' (assoc watcher-state
                              :phase :applying-node
                              :current-host-target (:host-target pending))]
-              [st' [{:effect :swap-full-node-bundle
+              [st' [{:fx/type :fx/host :op :swap-full-node-bundle
                      :code-cid (:code-cid pending)}
                     (if reboot?
-                      {:effect :kexec-reboot
+                      {:fx/type :fx/host :op :kexec-reboot
                        :kernel-version (get-in pending [:host-target :kernel-version])}
-                      {:effect :exit-75-respawn
+                      {:fx/type :fx/host :op :exit-75-respawn
                        :node-id (:node-id watcher-state)})]])
             (execute-combined-rollback
              watcher-state
@@ -938,7 +941,7 @@
                              :last-known-good new-lkg
                              :pending-rollout nil
                              :last-error nil)]
-              [st' [{:effect :audit-record :record (:record audit-res)}]])
+              [st' [(host-audit-fx audit-res)]])
             (execute-combined-rollback
              watcher-state
              ep

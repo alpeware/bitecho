@@ -580,7 +580,7 @@
                     (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr))
                     (assoc-in [:storage-chains [subnet path]] next-chain)
                     (hub-common/sync-read-index-pointer state subnet path :storage ptr))
-         :cache-effects [{:effect :cache-put
+         :cache-effects [{:fx/type :fx/cas :op :cache-put
                           :cid cid
                           :blob blob
                           :size-bytes sz
@@ -626,7 +626,7 @@
       {:state (cond-> state
                 valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
        :cache-effects (if valid-blob?
-                        [{:effect :cache-put
+                        [{:fx/type :fx/cas :op :cache-put
                           :cid (:blob/cid blob)
                           :blob blob
                           :size-bytes (fressian/count-bytes (:blob/bytes blob))
@@ -672,7 +672,7 @@
                     (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
                     (hub-common/sync-read-index-pointer state subnet path :artifact ptr))
          :cache-effects (if valid-blob?
-                          [{:effect :cache-put
+                          [{:fx/type :fx/cas :op :cache-put
                             :cid (:blob/cid blob)
                             :blob blob
                             :size-bytes (fressian/count-bytes (:blob/bytes blob))

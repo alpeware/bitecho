@@ -1,5 +1,5 @@
 (ns bitecho.shell.jvm
-  "BIP-048 Wave 2: `JvmShell` implementing `bitecho.shell/IShell` across all 6
+  "BIP-048 Wave 2: `JvmShell` implementing `bitecho.fx/IShell` across all 6
    canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`).
    - `<= 1` root atom per `JvmShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
@@ -9,8 +9,8 @@
      `Files/move` (`ATOMIC_MOVE`, `REPLACE_EXISTING`), and fsyncs the parent
      directory (`M2`) before delivering `:persist/saved`."
   (:require [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
-            [bitecho.shell :as shell]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.nio ByteBuffer]
@@ -183,7 +183,7 @@
 
 (defrecord ^{:doc "JVM `IShell` implementation with atomic `FileChannel.force` + `ATOMIC_MOVE` + parent-dir fsync persistence."}
  JvmShell [state-atom]
-  shell/IShell
+  fx/IShell
   (exec-effects! [_ effects enqueue-events!]
     (doseq [fx effects]
       (execute-jvm-effect! state-atom fx enqueue-events!))))

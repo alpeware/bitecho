@@ -1533,7 +1533,7 @@
                               :agent-id agent-id
                               :dac-id dac-id
                               :revocation-reason rev-reason}]
-                      revocation (conj {:effect :broadcast-dac-revocation
+                      revocation (conj {:fx/type :fx/send :op :broadcast-dac-revocation
                                         :agent-id agent-id
                                         :dac-id dac-id
                                         :revocation revocation}))]

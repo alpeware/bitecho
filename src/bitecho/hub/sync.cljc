@@ -1645,7 +1645,7 @@
                                                   (if (namespace bounty-cap-type)
                                                     (str (namespace bounty-cap-type) "/" (name bounty-cap-type))
                                                     (name bounty-cap-type))))
-                               :effects [{:effect :http/replicate-pointer
+                               :effects [{:fx/type :fx/send :op :http/replicate-pointer
                                           :verb (or (get effective-map "cmd") "bounty-create")
                                           :subnet-id subnet
                                           :path cap-path
@@ -1894,7 +1894,7 @@
                                       "capability_path" cap-path
                                       "capability_seq" (:pointer/seq ref-cap-ptr)))
                    :effects (if refreshed-cap
-                              [{:effect :http/replicate-pointer
+                              [{:fx/type :fx/send :op :http/replicate-pointer
                                 :verb "bounty-settle"
                                 :subnet-id subnet
                                 :path cap-path

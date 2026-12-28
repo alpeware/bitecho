@@ -304,12 +304,12 @@
         (is (true? (get-in r-chk [:response "ok"])) (pr-str (:response r-chk)))
         (is (= "checkout" (get-in r-chk [:response "op"])))
         (is (= 1 (get-in r-chk [:response "files_count"])))
-        (is (some #(= :vcs-materialize-checkout (:effect %)) (:effects r-chk)))
+        (is (some #(= :vcs-materialize-checkout (:op %)) (:effects r-chk)))
         (is (true? (get-in r-git [:response "ok"])) (pr-str (:response r-git)))
         (is (= "export-git" (get-in r-git [:response "op"])))
         (is (string? (get-in r-git [:response "stream"])))
         (is (str/includes? (get-in r-git [:response "stream"]) "README.md"))
-        (is (some #(= :vcs-export-git (:effect %)) (:effects r-git)))))
+        (is (some #(= :vcs-export-git (:op %)) (:effects r-git)))))
 
     (testing "Fail-closed error paths emit counted diagnostics (Rule 5)"
       (let [r-bad-sub (hub-dispatch/handle-command

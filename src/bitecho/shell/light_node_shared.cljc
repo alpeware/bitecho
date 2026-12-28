@@ -38,7 +38,6 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell :as shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
@@ -615,7 +614,7 @@
                                                        :generation cur-gen
                                                        :now-ms (now-fn)
                                                        :active? true})
-        should-fetch? (boolean (some #(= :fetch-quorum-sync (:effect %)) tick-effs))]
+        should-fetch? (boolean (some #(= :fetch-quorum-sync (:op %)) tick-effs))]
     (when-let [fd-fn (:check-fd-pressure! io)]
       (fd-fn state-atom event-out))
     (reset! sync-atom tick-st)
@@ -701,7 +700,7 @@
                     ((:apply-conn-event! io) conn-atom {:type :auto-sync-failed :error error} conn-opts)
                     (sync-conn-diag! io state-atom conn-atom))
                   (doseq [eff effects]
-                    (when (and (= :emit-event (:effect eff)) event-out)
+                    (when (and (= :emit-event (:op eff)) event-out)
                       (event-out (:event eff))))
                   (when on-done (on-done res))
                   res)))]
@@ -4353,7 +4352,7 @@
         [diags sh-fx] ((juxt filter remove) fx-diag? emitted)]
     (enq! diags)
     (when (seq sh-fx)
-      (shell/exec-effects!
+      (fx/exec-effects!
        (rt-adapter/make-platform-shell
         (merge {:stream noop2 :persist noop2 :telemetry noop2} handlers))
        sh-fx enq!))))
@@ -4644,7 +4643,7 @@
         op (:op lc-ev)
         [nlc lfx] (cond
                     (nil? lc-ev) [(assoc blc :generation ng) []]
-                    (and (some #(= :ignore-stale (:effect %)) cfx) (#{:dial-start :reconnect :persist-start} op))
+                    (and (some #(= :ignore-stale (:op %)) cfx) (#{:dial-start :reconnect :persist-start} op))
                     [(-> blc (assoc :generation ng) (update :ignored-stale inc0) (update :dropped inc0))
                      [{:fx/type :fx/diagnose :code :stale-generation-ignored :op op :expected-generation cg :actual-generation (:generation ev)}]]
                     :else
@@ -4654,7 +4653,7 @@
                        (mapv #(if (= [:fx/stream :dial] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
         lds (filter fx-diag? lfx)
         fc (reduce conn-core/push-diagnostic (assoc nc :shell-lifecycle nlc) lds)]
-    [(if (and (seq lds) (some #(or (fx/diagnose? %) (= :ignore-stale (:effect %))) cfx))
+    [(if (and (seq lds) (some #(or (fx/diagnose? %) (= :ignore-stale (:op %))) cfx))
        (assoc fc :last-diagnostic (:last-diagnostic nc))
        fc)
      [cfx lfx]]))
@@ -5780,7 +5779,7 @@
         rpc-io (cond-> {:send-http-rpc! (:send-http-rpc! io)}
                  (fn? (:emit-diagnose! io)) (assoc :emit-diagnose! (:emit-diagnose! io)))
         raw-diag! (make-diag-recorder state-atom (:emit-diagnose! io))
-        diag! (fn [reason m] (raw-diag! (assoc m :effect :diagnose :type :diagnose :reason reason)))
+        diag! (fn [reason m] (raw-diag! (assoc m :fx/type :fx/diagnose :code reason :reason reason :severity :error)))
         conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb
                                           (or (kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency))]
     {:id-map id-map :sub-str sub-str :base-url base-url :owner-pk owner-pk :can-rpc? can-rpc?

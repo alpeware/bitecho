@@ -255,8 +255,8 @@
           (is (false? (:ok? r)) (str "Stranger spoke on private subnet: " priv-sub))
           (is (= :subnet-speak-denied (:error r)) (pr-str r))
           (is (= 0 (count (get-in (:state r) [:broadcasts]))))
-          (is (not (some #(= :forward-to-agents (:effect %)) (:effects r))))
-          (is (not (some #(= :forward-to-validators (:effect %)) (:effects r))))
+          (is (not (some #(= :forward-to-agents (:op %)) (:effects r))))
+          (is (not (some #(= :forward-to-validators (:op %)) (:effects r))))
           (is (= 1 (long (get-in (:state r) [:diagnostics :subnet-speak-denied] 0)))))))
 
     (testing "Positive control 1: stranger CAN still speak on public lobby bitecho.org/welcome-01"

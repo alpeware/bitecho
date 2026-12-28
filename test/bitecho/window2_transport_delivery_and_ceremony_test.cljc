@@ -110,8 +110,8 @@
          res (relay/reduce-relay st0 {:type :relay-submit
                                       :envelope env
                                       :now-ms (+ 1797000000000 trial)})
-         agent-effs (filterv #(= :forward-to-agents (:effect %)) (:effects res))
-         val-effs (filterv #(= :forward-to-validators (:effect %)) (:effects res))]
+         agent-effs (filterv #(= :forward-to-agents (:op %)) (:effects res))
+         val-effs (filterv #(= :forward-to-validators (:op %)) (:effects res))]
      (and (true? (:ok? res))
           (= 1 (count agent-effs))
           (if (#{:paid-broadcast :channel-offer :channel-accept} mode)
@@ -139,7 +139,7 @@
                (make-broadcast-env alice "chat/simon-nexus-axiom" 0 (str "team-" trial))
                (make-dm-env alice bob-pk :sealed-message (str "sess-p-" trial) (str "secret-" trial)))
          res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms (+ 1797000000000 trial)})
-         eff (first (filter #(= :forward-to-agents (:effect %)) (:effects res)))
+         eff (first (filter #(= :forward-to-agents (:op %)) (:effects res)))
          conns {(:principal-id alice) {:channel-id 1 :sent-msg-ids #{}}
                 bob-pk {:channel-id 2 :sent-msg-ids #{}}
                 carol-pk {:channel-id 3 :sent-msg-ids #{}}
@@ -178,8 +178,8 @@
                                        :from-validator? true
                                        :now-ms 1797000001000})]
       (is (true? (:ok? res)))
-      (is (empty? (filter #(= :forward-to-agents (:effect %)) (:effects res))))
-      (is (empty? (filter #(= :forward-to-validators (:effect %)) (:effects res)))))))
+      (is (empty? (filter #(= :forward-to-agents (:op %)) (:effects res))))
+      (is (empty? (filter #(= :forward-to-validators (:op %)) (:effects res)))))))
 
 #?(:clj
    (deftest test-jvm-agent-forward-delivers-same-set-as-http-poll-without-dupes
@@ -193,8 +193,8 @@
              dm-env (make-dm-env alice simon-pk :sealed-message "sess-simon-w2" "Direct DM to Simon")
              b-res (relay/reduce-relay st0 {:type :relay-submit :envelope bcast-env :now-ms 1797000002000})
              d-res (relay/reduce-relay (:state b-res) {:type :relay-submit :envelope dm-env :now-ms 1797000002001})
-             b-eff (first (filter #(= :forward-to-agents (:effect %)) (:effects b-res)))
-             d-eff (first (filter #(= :forward-to-agents (:effect %)) (:effects d-res)))
+             b-eff (first (filter #(= :forward-to-agents (:op %)) (:effects b-res)))
+             d-eff (first (filter #(= :forward-to-agents (:op %)) (:effects d-res)))
              delivered-to-simon (atom [])
              bridge-hits (atom 0)
              agent-conns (atom {simon-pk {:generation 1

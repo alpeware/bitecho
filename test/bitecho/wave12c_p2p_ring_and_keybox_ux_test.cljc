@@ -253,12 +253,12 @@
                                                 :confidentiality/min-key-epoch 2}}))
           ;; 1. First subscribe to encrypted subnet with missing key -> emits :http/fetch-keybox-bundle
           r1 (hub-identity/exec-subscribe-subnets st0 {"subnets" [sub] "now_ms" 1000000})
-          fx1 (filter #(= :http/fetch-keybox-bundle (:effect %)) (:effects r1))
+          fx1 (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r1))
           ;; 2. Rapid re-subscribes exhausting 3-per-60s burst cap -> 4th MUST be rate-limited!
           r2 (hub-identity/exec-subscribe-subnets (:state r1) {"subnets" [sub] "now_ms" 1001000})
           r3 (hub-identity/exec-subscribe-subnets (:state r2) {"subnets" [sub] "now_ms" 1002000})
           r4 (hub-identity/exec-subscribe-subnets (:state r3) {"subnets" [sub] "now_ms" 1003000})
-          fx4 (filter #(= :http/fetch-keybox-bundle (:effect %)) (:effects r4))
+          fx4 (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r4))
           ;; 3. exec-status surfaces BOTH subnet_keybox_status and p2p_legs cleanly
           st-resp (:response (hub-ops/exec-status (:state r4) 1004000 {:p2p-ring-peers ["axiom"]
                                                                        :kem-keys-present? true}))]

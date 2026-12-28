@@ -354,7 +354,7 @@
                                         (= (:current-code-cid st2) (:code-cid lkg-before))
                                         (= (:current-host-target st2) (:host-target lkg-before))
                                         (= (:state-subvolume st2) "@bitecho-state")
-                                        (some #(= :restore-rootfs-snapshot (:effect %)) effs2)
+                                        (some #(= :restore-rootfs-snapshot (:op %)) effs2)
                                         (some #(= :unified-rollout-combined-rollback (:reason %)) effs2))))
 
                           :advance-fail-at-node
@@ -385,8 +385,8 @@
                                         (= (:current-code-cid st3) (:code-cid lkg-before))
                                         (= (:current-host-target st3) (:host-target lkg-before))
                                         (= (:state-subvolume st3) "@bitecho-state")
-                                        (some #(= :restore-rootfs-snapshot (:effect %)) effs3)
-                                        (some #(= :restore-lkg-node-bundle (:effect %)) effs3)
+                                        (some #(= :restore-rootfs-snapshot (:op %)) effs3)
+                                        (some #(= :restore-lkg-node-bundle (:op %)) effs3)
                                         (some #(= :unified-rollout-combined-rollback (:reason %)) effs3))))
 
                           :valid-advance-and-succeed
@@ -414,13 +414,13 @@
                             (recur (rest rem)
                                    st3
                                    (inc next-seq)
-                                   (and (some #(= :take-rootfs-snapshot (:effect %)) effs1)
-                                        (some #(= :apply-host-binpkgs (:effect %)) effs1)
-                                        (some #(= :swap-full-node-bundle (:effect %)) effs2)
+                                   (and (some #(= :take-rootfs-snapshot (:op %)) effs1)
+                                        (some #(= :apply-host-binpkgs (:op %)) effs1)
+                                        (some #(= :swap-full-node-bundle (:op %)) effs2)
                                         (= :watching (:phase st3))
                                         (= new-code-cid (:current-code-cid st3))
                                         (= (:system-merkle-root new-manifest) (:current-merkle-root st3))
-                                        (some #(= :audit-record (:effect %)) effs3)))))))))))
+                                        (some #(= :audit-record (:op %)) effs3)))))))))))
 
 ;; =============================================================================
 ;; 2. Deterministic Proof Scenarios S-D37-1 through S-D37-7
@@ -541,7 +541,7 @@
           [h3 effs3] (host/reduce-host-update h2 {:type :gate-failed
                                                   :epoch 34331
                                                   :reason :post-update-health-check-failed})]
-      (is (some #(= :create-btrfs-snapshot (:effect %)) effs1))
+      (is (some #(= :create-btrfs-snapshot (:op %)) effs1))
       (is (= :rolled-back (:phase h3)))
       (is (= "rootfs-snap-ep-34329" (:active-rootfs-snapshot h3)))
       ;; @bitecho-state and node identity are NEVER rolled back
@@ -550,7 +550,7 @@
       (is (= 500000 (:balance h3)))
       (is (= 34329 (:state-epoch h3)))
       (is (= #{:home-a :home-b} (:home-sets h3)))
-      (is (some #(and (= :restore-rootfs-snapshot (:effect %))
+      (is (some #(and (= :restore-rootfs-snapshot (:op %))
                       (= "rootfs-snap-ep-34329" (:snapshot-id %))
                       (false? (:rollback-state-subvolume? %)))
                 effs3))
@@ -605,7 +605,7 @@
              (:bootstrap-descriptors migrated)))
       (is (= #{:subnet-alpha :subnet-beta} (:home-sets migrated)))
       (is (= "@bitecho-state" (:state-subvolume migrated)))
-      (is (some #(= :audit-record (:effect %)) mig-effs)))))
+      (is (some #(= :audit-record (:op %)) mig-effs)))))
 
 (deftest s-d37-5-root-hash-attestation-and-divergence-localization-test
   (testing "S-D37-5: External verifier recomputes Merkle root from published manifest alone, verifies per-layer proof, localizes single-package divergence to :os-subtree"
@@ -675,10 +675,10 @@
                                  :downtime-ms 46000})]
       (is (= "6.6.62-gentoo" (:kernel-version h-ok)))
       (is (= 0 (:kexec-consecutive-failures h-ok)))
-      (is (some #(= :kexec-reboot (:effect %)) effs-ok))
+      (is (some #(= :kexec-reboot (:op %)) effs-ok))
       (is (= 1 (:kexec-consecutive-failures h-fail1)))
       (is (not (true? (:stage-gate-tripped? h-fail1))))
-      (is (some #(= :cold-reboot (:effect %)) effs-fail1))
+      (is (some #(= :cold-reboot (:op %)) effs-fail1))
       (is (some #(= :kexec-fallback-cold-reboot (:reason %)) effs-fail1))
       (is (= 2 (:kexec-consecutive-failures h-fail2)))
       (is (true? (:stage-gate-tripped? h-fail2)))
@@ -796,16 +796,16 @@
                                :expected-manifest v15-manifest})]
       ;; Happy path assertions
       (is (= :applying-host (:phase w1)))
-      (is (some #(= :take-rootfs-snapshot (:effect %)) effs1))
-      (is (some #(= :apply-host-binpkgs (:effect %)) effs1))
+      (is (some #(= :take-rootfs-snapshot (:op %)) effs1))
+      (is (some #(= :apply-host-binpkgs (:op %)) effs1))
       (is (= :applying-node (:phase w2)))
-      (is (some #(= :swap-full-node-bundle (:effect %)) effs2))
-      (is (some #(= :exit-75-respawn (:effect %)) effs2))
+      (is (some #(= :swap-full-node-bundle (:op %)) effs2))
+      (is (some #(= :exit-75-respawn (:op %)) effs2))
       (is (= :watching (:phase w3)))
       (is (= v15-cid (:current-code-cid w3)))
       (is (= (:system-merkle-root v15-manifest) (:current-merkle-root w3)))
       (is (= 2 (get-in w3 [:current-pointer :seq])))
-      (is (some #(= :audit-record (:effect %)) effs3))
+      (is (some #(= :audit-record (:op %)) effs3))
       (is (true? (:chain-valid? (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail w3) 58))))
       ;; Combined rollback assertions (host + node consistent on v14, @bitecho-state untouched)
       (is (= :rolled-back (:phase w-rb-final)))
@@ -813,8 +813,8 @@
       (is (= v14-host (:current-host-target w-rb-final)))
       (is (= (:system-merkle-root v14-manifest) (:current-merkle-root w-rb-final)))
       (is (= "@bitecho-state" (:state-subvolume w-rb-final)))
-      (is (some #(= :restore-rootfs-snapshot (:effect %)) effs-rb))
-      (is (some #(= :restore-lkg-node-bundle (:effect %)) effs-rb))
+      (is (some #(= :restore-rootfs-snapshot (:op %)) effs-rb))
+      (is (some #(= :restore-lkg-node-bundle (:op %)) effs-rb))
       (is (some #(= :unified-rollout-combined-rollback (:reason %)) effs-rb))
       (is (true? (:chain-valid? (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail w-rb-final) 58))))
       ;; Tampered artifact rejection assertions

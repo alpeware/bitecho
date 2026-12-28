@@ -191,7 +191,8 @@
                       sent-votes (atom 0)
                       diags (atom [])
                       vote-cmds (vec (for [i (range n-votes)]
-                                       {:type :send-vote
+                                       {:fx/type :fx/send
+                                        :op :send-vote
                                         :vote {:epoch epoch :block-hash (str "blk-" i)}
                                         :peers ["p1"]}))
                       lifted-fx (fx/normalize-effects vote-cmds)

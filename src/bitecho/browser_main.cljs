@@ -2106,7 +2106,7 @@
    `https://bitecho.org`, and emits a counted Rule 5 `:diagnose`
    `:keybox-fetch-skipped-no-member-keys` when unlocked KEM member keys remain absent."
   [node-atom effs]
-  (let [keybox-effs (filterv #(= :http/fetch-keybox-bundle (:effect %)) effs)]
+  (let [keybox-effs (filterv #(= :http/fetch-keybox-bundle (:op %)) effs)]
     (when (and node-atom @node-atom (seq keybox-effs))
       (let [_ (when-not (map? (:kem-member-keys @node-atom))
                 (hydrate-browser-kem-member-keys! node-atom))
@@ -3084,7 +3084,7 @@
           (.call add-fn js/window "online" online-fn)))
       (swap! browser-runtime-atom update :auto-sync assoc :vis-fn vis-fn :online-fn online-fn)
       (kernel-exec/exec-effects!
-       [{:effect :reschedule-timer
+       [{:fx/type :fx/timer :op :reschedule-timer
          :interval-ms (sync-core/effective-interval-ms st0)
          :generation gen}]
        (browser-auto-sync-handlers node-atom)))))
@@ -3097,7 +3097,7 @@
                    node-atom
                    {:type :role-change
                     :generation (get-in @node-atom [:auto-sync :generation] 1)
-                    :role (if (= :activate-leader (:effect eff)) :leader :secondary)})
+                    :role (if (= :activate-leader (:op eff)) :leader :secondary)})
                   (notify-ui-listeners!)))]
     {:diagnose #(when (deref-safe node-atom) (inc-ls-diag! node-atom (or (:reason %) :tab-lock-diagnostic)))
      :broadcast-channel #(when-let [ch (get-in @browser-runtime-atom [:tab-lock :channel])]

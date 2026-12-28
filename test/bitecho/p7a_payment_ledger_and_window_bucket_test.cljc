@@ -293,7 +293,7 @@
                       (reduce
                        (fn [[s ok?] i]
                          (let [[s' fx] (peer-rpc/reduce-peer-rpc-server s (make-ev (str "r-" i) now-ms))]
-                           [s' (and ok? (= :execute-peer-rpc (:effect (first fx))))]))
+                           [s' (and ok? (= :execute-peer-rpc (:op (first fx))))]))
                        [st0 true]
                        (range max-pm))
                       ;; 2. Replay of "r-0" must be rejected by util.window with :peer-rpc-replay-detected
@@ -306,7 +306,7 @@
                        (= 0 (get-in st-burst [:diagnostics :peer-rpc-wallclock-fallback]))
                        (= :peer-rpc-replay-detected (:reason (first fx-rep)))
                        (= :peer-rpc-rate-limited (:reason (first fx-rl)))
-                       (= :execute-peer-rpc (:effect (first fx-after)))
+                       (= :execute-peer-rpc (:op (first fx-after)))
                        (= 0 (get-in st-refill [:diagnostics :peer-rpc-wallclock-fallback]))
                        (<= (count (get-in st-refill [:seen-window :seen-map])) 64)
                        (<= (count (get-in st-refill [:rate-bucket :tokens])) 16)))))

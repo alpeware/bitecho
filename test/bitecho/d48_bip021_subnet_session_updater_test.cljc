@@ -498,10 +498,10 @@
           [s2 e2] (browser/transition-auto-sync s1 {:type :timeout :generation 1})
           [_s3 e3] (browser/transition-auto-sync s2 {:type :visibility-change :generation 1 :visibility :visible :prev-visibility :hidden})]
       (is (true? (:auto-sync-in-flight? s1)))
-      (is (some #(= :run-auto-sync (:effect %)) e1))
+      (is (some #(= :run-auto-sync (:op %)) e1))
       (is (false? (:auto-sync-in-flight? s2)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-sync-timeout (:reason %))) e2))
-      (is (some #(= :run-auto-sync (:effect %)) e3)
+      (is (some #(= :run-auto-sync (:op %)) e3)
           "hidden -> visible must trigger an immediate catch-up sync"))))
 
 ;; =============================================================================
@@ -519,20 +519,20 @@
                        st2 {:type :drain-progress :side :backend :elapsed-ms 30001 :generation 1})]
       (is (= :draining (:phase st1))
           "Clean :socket-close with peer-fin? true must route through :draining (no premature RST)")
-      (is (some #(and (= :end-socket (:effect %)) (= :backend (:side %))) effs1))
-      (is (some #(and (= :schedule-drain-timeout (:effect %)) (= 5000 (:timeout-ms %)) (= "p1" (:pair-id %))) effs1))
-      (is (not-any? #(= :destroy-socket (:effect %)) effs1))
+      (is (some #(and (= :end-socket (:op %)) (= :backend (:side %))) effs1))
+      (is (some #(and (= :schedule-drain-timeout (:op %)) (= 5000 (:timeout-ms %)) (= "p1" (:pair-id %))) effs1))
+      (is (not-any? #(= :destroy-socket (:op %)) effs1))
 
       ;; Progress resets inactivity timer
       (is (= :draining (:phase st2)))
-      (is (some #(= :cancel-drain-timeout (:effect %)) effs2))
-      (is (some #(= :schedule-drain-timeout (:effect %)) effs2))
+      (is (some #(= :cancel-drain-timeout (:op %)) effs2))
+      (is (some #(= :schedule-drain-timeout (:op %)) effs2))
 
       ;; Exceeding 30000ms hard ceiling force-closes with counted :passthrough-drain-timeout
       (is (= :closed (:phase st3)))
-      (is (some #(= :cancel-drain-timeout (:effect %)) effs3))
+      (is (some #(= :cancel-drain-timeout (:op %)) effs3))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :passthrough-drain-timeout (:reason %))) effs3))
-      (is (some #(= :destroy-socket (:effect %)) effs3))))
+      (is (some #(= :destroy-socket (:op %)) effs3))))
 
   (testing "Global max-draining-pairs cap evicts oldest with counted :passthrough-drain-cap-evicted"
     (let [res (core-infra/enforce-draining-pair-cap ["p1" "p2" "p3"] "p4" 3)]
@@ -597,7 +597,7 @@
                                                             :pointer ptr
                                                             :mesh-connected? true
                                                             :generation 1})
-          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:effect %)) effs1))
+          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
           ;; 2. Poll tick while :fetching-mesh MUST be suppressed (zero generation livelock!)
           [st1-poll effs1-poll] (deploy/reduce-light-update-tick st1 {:type :poll-tick :generation (:generation st1)})
           ;; 3. Mesh fetch fails (e.g. probe timeout / :mesh-cid-mismatch) -> counted fallback to :fetching-https
@@ -633,11 +633,11 @@
       (is (= :fetching-https (:phase st2)))
       (is (= 1 (get-in st2 [:diagnostics :auto-update-mesh-fallback])))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :auto-update-mesh-fallback (:reason %))) effs2))
-      (is (some #(= :fetch-bundle-blob (:effect %)) effs2))
+      (is (some #(= :fetch-bundle-blob (:op %)) effs2))
 
       ;; LKG rollback + CID quarantine
       (is (contains? (:quarantined-cids st4) target-cid))
-      (is (some #(= :restore-lkg-light-bundle (:effect %)) effs4))
+      (is (some #(= :restore-lkg-light-bundle (:op %)) effs4))
       (is (= :watching (:phase st5)))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-quarantined-cid (:reason %))) effs5))))
 
@@ -664,7 +664,7 @@
                                                             :pointer ptr
                                                             :mesh-connected? true
                                                             :generation 1})
-          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:effect %)) effs1))
+          mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
           ;; Execute pure multi-chunk request/serve/reassemble loop over mock mesh peer
           loop-res (loop [asm (deploy/init-mesh-chunk-assembly (:cid mesh-eff) (:chunk-size-bytes mesh-eff))
                           req (deploy/build-mesh-chunk-request (:cid mesh-eff) 0 (:chunk-size-bytes mesh-eff) "req-0")
@@ -683,10 +683,10 @@
       (is (= 3 (:chunks-served loop-res)) "400+ KiB blob must be fetched in 3 chunks <= 192 KiB each")
       (is (= target-cid (deploy/sha256-hex (:bytes loop-res))))
       (is (zero? @https-calls) "Gate 5(a): 0 HTTPS requests when mesh peer serves the blob")
-      (is (not-any? #(= :fetch-bundle-blob (:effect %)) effs1))
+      (is (not-any? #(= :fetch-bundle-blob (:op %)) effs1))
       (is (= :health-checking (:phase st2)))
-      (is (some #(= :stage-light-bundle (:effect %)) effs2))
-      (is (some #(= :atomic-swap-and-restart-light-node (:effect %)) effs2))))
+      (is (some #(= :stage-light-bundle (:op %)) effs2))
+      (is (some #(= :atomic-swap-and-restart-light-node (:op %)) effs2))))
 
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
     (let [payload (fressian/utf8->bytes "real-bundle-content")
@@ -765,13 +765,13 @@
       (is (= bad-cid (:last-rollback-cid st-rb)))
       (is (= 1 (:rollback-count st-rb)))
       (is (contains? (:quarantined-cids st-rb) bad-cid))
-      (is (some #(= :restore-lkg-light-bundle (:effect %)) effs-rb))
-      (is (some #(= :fetch-pointer (:effect %)) effs-poll) "Post-rollback :poll-tick must emit :fetch-pointer, never :update-poll-suppressed")
+      (is (some #(= :restore-lkg-light-bundle (:op %)) effs-rb))
+      (is (some #(= :fetch-pointer (:op %)) effs-poll) "Post-rollback :poll-tick must emit :fetch-pointer, never :update-poll-suppressed")
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :light-update-quarantined-cid (:reason %))) effs-q))
       (is (= :fetching-https (:phase st-b1)))
-      (is (some #(= :fetch-bundle-blob (:effect %)) effs-b1))
+      (is (some #(= :fetch-bundle-blob (:op %)) effs-b1))
       (is (= :health-checking (:phase st-b2)))
-      (is (some #(= :atomic-swap-and-restart-light-node (:effect %)) effs-b2))
+      (is (some #(= :atomic-swap-and-restart-light-node (:op %)) effs-b2))
       (is (= :watching (:phase st-b3)))
       (is (= good-cid (:current-cid st-b3)))
       (is (= "0.23.23" (:current-version st-b3))))))

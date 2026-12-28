@@ -664,7 +664,7 @@
       (is (false? (:ok? rollback-blocked)))
       (is (true? (:halt-crash-loop? rollback-blocked)))
       (is (= :mode-b-lkg-rollback-blocked (get-in rollback-blocked [:effects 0 :code])))
-      (is (not (some #(= :restore-lkg-light-bundle (:effect %)) deploy-fx)))))
+      (is (not (some #(= :restore-lkg-light-bundle (:op %)) deploy-fx)))))
 
   (testing "Cross-runtime pre-W2 hydrate-startup-state compatibility and storage-rpc-datalog-query! envelope roundtrip"
     (let [kp-client (make-kp)

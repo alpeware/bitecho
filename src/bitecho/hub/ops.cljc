@@ -697,17 +697,17 @@
   "Pure declarative shell-effect planner (`BIP-037` Wave 2 #1 & #2)."
   [state eff-verb _cmd-map res]
   (let [base-effs (vec (or (:effects res) []))
-        has-eff? (fn [k] (boolean (some #(= k (:effect %)) base-effs)))
+        has-eff? (fn [k] (boolean (some #(= k (:op %)) base-effs)))
         envs (vec (or (:net-envelopes res) []))
         pub-art (when (and (contains? #{"anchor-subnet" "capability-publish"} eff-verb)
                            (true? (get-in res [:response "ok"])))
                   (hub-storage/extract-publishable-pointer-artifact (or (:state res) state) eff-verb res))]
     (cond-> base-effs
       (and (seq envs) (not (has-eff? :net/send-envelopes)))
-      (conj {:effect :net/send-envelopes :envelopes envs})
+      (conj {:fx/type :fx/send :op :net/send-envelopes :envelopes envs})
 
       (and pub-art (not (has-eff? :http/replicate-pointer)))
-      (conj {:effect :http/replicate-pointer
+      (conj {:fx/type :fx/send :op :http/replicate-pointer
              :verb eff-verb
              :artifact pub-art}))))
 
@@ -1281,7 +1281,7 @@
                          (and commit-ptr? (pos? (long (or burn 0))) (some? (get-in next-state [:account :spendable])))
                          (update-in [:account :spendable] #(max 0 (- (long %) (long burn)))))
             cache-effs (mapv (fn [b]
-                               {:effect :put-cache-blob
+                               {:fx/type :fx/cas :op :put-cache-blob
                                 :cid (:blob/cid b)
                                 :bytes (:blob/bytes b)})
                              all-blobs)
@@ -1352,7 +1352,7 @@
                                        "files_count" (count (:files plan))
                                        "total_bytes" (:total-bytes plan)
                                        "_vcs_plan" plan}
-                            :effects [{:effect :vcs-materialize-checkout
+                            :effects [{:fx/type :fx/exec :op :vcs-materialize-checkout
                                        :plan plan
                                        :dest-dir out-dir}]
                             :net-envelopes []
@@ -1370,7 +1370,7 @@
                                        "out" out
                                        "total_bytes" (:total-bytes exp)
                                        "stream" (:stream exp)}
-                            :effects [{:effect :vcs-export-git
+                            :effects [{:fx/type :fx/exec :op :vcs-export-git
                                        :out out
                                        :stream (:stream exp)}]
                             :net-envelopes []
@@ -1882,7 +1882,7 @@
 
 (defn- execute-builtin-peer-rpc
   [state frame auth-fx]
-  (let [op (:op auth-fx)
+  (let [op (:rpc-op auth-fx)
         snap (build-peer-rpc-snapshot state)]
     (cond
       (= op :ping) {:ok? true :result {:pong true :epoch (:epoch snap) :pubkey (:pubkey state)}}
@@ -2015,8 +2015,8 @@
                       :require-pqc? (boolean (or (opt-st :require-pqc?) (opt-st :require-pqc-identity?)))}
             [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server rpc-st admit-ev)
             state1 (assoc state :peer-rpc-state rpc-st')
-            exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx)
-            cached-fx (some #(when (= :return-cached-devops-response (:effect %)) %) fx)
+            exec-fx (some #(when (= :execute-peer-rpc (:op %)) %) fx)
+            cached-fx (some #(when (= :return-cached-devops-response (:op %)) %) fx)
             diag-fx (first (filter fx/diagnose? fx))
             ack-v (if ack-env [ack-env] [])
             base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
@@ -2028,14 +2028,14 @@
           cached-fx
           (let [cached (:cached-response cached-fx)
                 ok? (boolean (and (map? cached) (:ok? cached)))
-                resp (respond (cond-> {"op" (:op cached-fx) "ok" ok? :skip-devops-record? true}
+                resp (respond (cond-> {"op" (:rpc-op cached-fx) "ok" ok? :skip-devops-record? true}
                                 (and ok? (map? cached)) (assoc "result" (:result cached))
                                 (not ok?) (assoc "error" (or (when (map? cached) (:error cached))
                                                              :devops-admin-idempotency-replay))))]
             {:state (:state resp)
              :net-envelopes (into ack-v (:net-envelopes resp))
              :stdout-events [(assoc base-ev "event" "peer-rpc-devops-cached-replay"
-                                    "op" (format-peer-rpc-op-str (:op cached-fx))
+                                    "op" (format-peer-rpc-op-str (:rpc-op cached-fx))
                                     "idempotency_key" (:idempotency-key cached-fx) "duplicate" true)]})
 
           (not exec-fx)
@@ -2053,11 +2053,11 @@
               (let [state2 (if (and (:devops-plan exec-fx) (:idempotency-key exec-fx))
                              (update state1 :peer-rpc-devops-inflight
                                      append-bounded-rpc-map
-                                     [(peer-rpc/normalize-pubkey sender) (:op exec-fx) (:req-id frame)]
+                                     [(peer-rpc/normalize-pubkey sender) (:rpc-op exec-fx) (:req-id frame)]
                                      (:idempotency-key exec-fx) 256)
                              state1)
                     req-evt (into (cond-> (assoc base-ev "event" "peer-rpc-exec-request"
-                                                 "op" (format-peer-rpc-op-str (:op exec-fx))
+                                                 "op" (format-peer-rpc-op-str (:rpc-op exec-fx))
                                                  "member_subnets" verified-subnets)
                                     (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
                                     (some? (:payload frame)) (assoc "payload" (:payload frame))
@@ -2069,7 +2069,7 @@
                                          [exec-fx :devops-plan "devops_plan"] [exec-fx :idempotency-key "idempotency_key"]
                                          [exec-fx :bounds "bounds"]]))]
                 {:state state2 :net-envelopes ack-v :stdout-events [req-evt]})
-              (let [resp (respond {"op" (:op exec-fx) "ok" (boolean (:ok? exec-res))
+              (let [resp (respond {"op" (:rpc-op exec-fx) "ok" (boolean (:ok? exec-res))
                                    "result" (:result exec-res) "error" (:error exec-res)
                                    "truncated" (:truncated? exec-res) "duration_ms" (:duration-ms exec-res)})]
                 {:state (:state resp)

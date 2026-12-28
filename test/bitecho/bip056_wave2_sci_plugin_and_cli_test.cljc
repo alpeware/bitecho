@@ -246,7 +246,7 @@
                      :handler-symbol "handle"
                      :ctx {:sender (:sender exec-fx)
                            :service-id (:service-id exec-fx)
-                           :op (:op exec-fx)
+                           :op (:rpc-op exec-fx)
                            :req-id (:req-id exec-fx)
                            :service-seq (:service-seq exec-fx)
                            :ts-ms 1010
@@ -262,7 +262,7 @@
                                :generation (:generation exec-fx)
                                :now-ms 1015}
                               eval-res))
-          res-fx (first (filter #(= :send-peer-rpc-res (:effect %)) fx4))
+          res-fx (first (filter #(= :send-peer-rpc-res (:op %)) fx4))
           ;; Upgrade to v2 and rollback to v1 (.lkg)
           [r5 _] (prpc/transition-plugin-registry
                   r4 {:type :install-plugin
@@ -332,7 +332,7 @@
       (is (= 1 (get-in st-deny [:diagnostics :denied])))
       (is (= :peer-rpc-op-denied (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-unauth)))))
       (is (= 1 (get-in st-unauth [:diagnostics :denied])))
-      (is (= :execute-peer-rpc (:effect (first fx-allow)))))))
+      (is (= :execute-peer-rpc (:op (first fx-allow)))))))
 
 (deftest lumen-wave2-r1-regressions-test
   (testing "M1: peer-rpc lets plugin-op? bypass global [sender req-id] replay so plugin_rpc scoped idempotency is authoritative"
@@ -357,9 +357,9 @@
                         :authenticated-sender pk-caller
                         :op :plugin.svc-b/eval
                         :now-ms 1010})]
-      (is (= :execute-peer-rpc (:effect (first fx1))))
-      (is (= :execute-peer-rpc (:effect (first fx2))))
-      (is (= :execute-peer-rpc (:effect (first fx3))))))
+      (is (= :execute-peer-rpc (:op (first fx1))))
+      (is (= :execute-peer-rpc (:op (first fx2))))
+      (is (= :execute-peer-rpc (:op (first fx3))))))
 
   (testing "L1: __enter__, __exit__, and allowed-core-symbols are rejected as defn names and binding params"
     (let [r1 (prpc/validate-plugin-source "(defn __enter__ [] nil) (defn handle [ctx p] {:ok? true})")
@@ -393,7 +393,7 @@
                    :operator-policy op-pol
                    :now-ms 1000})
           [_ fx-en] (prpc/transition-plugin-registry r1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
-          pins (:pins (first (filter #(= :persist-plugin-pins (:effect %)) fx-en)))
+          pins (:pins (first (filter #(= :persist-plugin-pins (:op %)) fx-en)))
           blobs {(:manifest-cid b1) (:manifest-bytes b1)
                  (:source-cid b1) (:source-bytes b1)}
           reloaded (prpc/reload-durable-pins {:allow-describe? true} pins blobs 2000)
@@ -431,9 +431,10 @@
     (let [r0 {[pk-caller :plugin.echo-calc/eval "q-1"] {:session-id "s1" :op-str "plugin.echo-calc/eval"}
               [pk-caller :plugin.echo-calc/eval "q-2"] {:session-id "s2" :op-str "plugin.echo-calc/eval"}}
           r1 (prpc/prune-cancelled-reply-routes
-              r0 [{:effect :send-peer-rpc-res
+              r0 [{:fx/type :fx/emit
+                   :op :send-peer-rpc-res
                    :sender pk-caller
-                   :op :plugin.echo-calc/eval
+                   :rpc-op :plugin.echo-calc/eval
                    :req-id "q-1"
                    :response {:ok? false :error :plugin-cancelled-by-lifecycle}}])
           p-off (light-args/parse-light-node-args ["serve" "--state-dir" "/tmp/x"] {})

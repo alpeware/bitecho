@@ -148,7 +148,7 @@
           priv (:private kp)
           ;; 1. Deferred signing from light-node.core (no private key inside reducer)
           deferred-env (hub-sync/build-chain-state-query-envelope pub-hex :defer-crypto {:epoch 7 :nonce "n-7"})
-          _ (is (= :sign-and-emit (get-in deferred-env [:crypto-effect :effect])))
+          _ (is (= :sign-and-emit (get-in deferred-env [:crypto-effect :op])))
           _ (is (nil? (:signature deferred-env)))
           ;; Fulfill :sign-and-emit at the shell boundary
           signed-env (crypto/sign-and-emit boundary (assoc deferred-env :private-key priv))
@@ -186,17 +186,17 @@
 
           ;; 1. Directory PoP
           pop-map (hub-identity/create-directory-pop priv {:domain "bitecho.org"
-                                                         :nickname "alice"
-                                                         :pubkey pub-hex
-                                                         :epoch 10})
+                                                           :nickname "alice"
+                                                           :pubkey pub-hex
+                                                           :epoch 10})
           _ (is (some? pop-map))
           _ (is (true? (hub-identity/verify-directory-pop pop-map)))
 
           ;; 2. Directory Attestation Descriptor
           desc (hub-identity/sign-directory-descriptor dir-priv dir-pub-hex pop-map
-                                                     {:issued-epoch 10
-                                                      :expires-epoch 25
-                                                      :mailbox "mb-alice"})
+                                                       {:issued-epoch 10
+                                                        :expires-epoch 25
+                                                        :mailbox "mb-alice"})
           _ (is (some? desc))
           desc-res (hub-identity/verify-directory-descriptor desc dir-pub-hex 15)
           _ (is (true? (:ok? desc-res)))
@@ -204,46 +204,46 @@
 
           ;; 3. DAC creation and verification
           dac (hub-econ/create-dac anc-priv {:anchor-pubkey anc-pub-hex
-                                               :agent-pubkey pub-hex
-                                               :issued-epoch 10
-                                               :expires-epoch 30
-                                               :max-spend-per-epoch 1000
-                                               :scopes ["transfer" "lock-intent" "offer"]})
+                                             :agent-pubkey pub-hex
+                                             :issued-epoch 10
+                                             :expires-epoch 30
+                                             :max-spend-per-epoch 1000
+                                             :scopes ["transfer" "lock-intent" "offer"]})
           _ (is (some? dac))
           dac-res (hub-econ/verify-dac dac {:expected-agent-pubkey pub-hex
-                                              :current-epoch 15
-                                              :required-scope "transfer"})
+                                            :current-epoch 15
+                                            :required-scope "transfer"})
           _ (is (true? (:ok? dac-res)))
           _ (is (true? (:valid? dac-res)))
 
           ;; 4. hub-dispatch/handle-command execution
           st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex
-                                                :fingerprint "fp-alice"
-                                                :ice-creds {:u "u" :p "p"}}
-                                               {:epoch 10})
+                                              :fingerprint "fp-alice"
+                                              :ice-creds {:u "u" :p "p"}}
+                                             {:epoch 10})
                   (assoc :account {:balance 5000 :spendable 5000 :seq 0}))
 
           ;; 4a. directory-register
           reg-res (hub-dispatch/handle-command st0 {"cmd" "directory-register"
-                                                  "nickname" "alice"
-                                                  "domain" "bitecho.org"} priv)
+                                                    "nickname" "alice"
+                                                    "domain" "bitecho.org"} priv)
           _ (is (= true (get-in reg-res [:response "ok"])))
           _ (is (= "alice" (get-in reg-res [:response "nickname"])))
 
           ;; 4b. transfer
           tf-res (hub-dispatch/handle-command st0 {"cmd" "transfer"
-                                                 "receiver" peer-pub-hex
-                                                 "amount" 250} priv)
+                                                   "receiver" peer-pub-hex
+                                                   "amount" 250} priv)
           _ (is (= true (get-in tf-res [:response "ok"])))
           _ (is (pos? (count (:net-envelopes tf-res))))
 
           ;; 4c. lock-intent
           d-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "secret-deliverable")))
           lock-res (hub-dispatch/handle-command st0 {"cmd" "lock-intent"
-                                                   "receiver" peer-pub-hex
-                                                   "amount" 300
-                                                   "deliverable_hash" d-hash
-                                                   "expires_epoch" 25} priv)
+                                                     "receiver" peer-pub-hex
+                                                     "amount" 300
+                                                     "deliverable_hash" d-hash
+                                                     "expires_epoch" 25} priv)
           _ (is (= true (get-in lock-res [:response "ok"])))
           eid (get-in lock-res [:response "escrow_id"])
           _ (is (string? eid))
@@ -251,21 +251,21 @@
 
           ;; 4d. release-intent
           rel-res (hub-dispatch/handle-command st-locked {"cmd" "release-intent"
-                                                        "escrow_id" eid} priv)
+                                                          "escrow_id" eid} priv)
           _ (is (= true (get-in rel-res [:response "ok"])))
           _ (is (= "release-submitted" (get-in rel-res [:response "status"])))
 
           ;; 4e. refund-intent (after expires_epoch 25)
           ref-res (hub-dispatch/handle-command (assoc st-locked :epoch 26) {"cmd" "refund-intent"
-                                                                          "escrow_id" eid} priv)
+                                                                            "escrow_id" eid} priv)
           _ (is (= true (get-in ref-res [:response "ok"])))
           _ (is (= "refund-submitted" (get-in ref-res [:response "status"])))
 
           ;; 4f. rendezvous-offer
           rdv-res (hub-dispatch/handle-command st0 {"cmd" "rendezvous-offer"
-                                                  "callee" peer-pub-hex
-                                                  "burn" 150
-                                                  "topic" "chat"} priv)
+                                                    "callee" peer-pub-hex
+                                                    "burn" 150
+                                                    "topic" "chat"} priv)
           _ (is (= true (get-in rdv-res [:response "ok"])))
           _ (is (= 1 (count (:net-envelopes rdv-res))))
 
@@ -286,9 +286,9 @@
                                 (:private (nth val-kps i))))
                              (range 3))
           q-res (hub-sync/verify-chain-state-quorum signed-snaps
-                                                      {:expected-pubkey pub-hex
-                                                       :trusted-validators (set val-pubs)
-                                                       :min-finalized-epoch 5})]
+                                                    {:expected-pubkey pub-hex
+                                                     :trusted-validators (set val-pubs)
+                                                     :min-finalized-epoch 5})]
       (is (true? (:ok? q-res)))
       (is (= 3 (:quorum-count q-res))))))
 
@@ -447,9 +447,9 @@
                 (let [kp (crypto/generate-keypair)
                       pub-hex (basalt/bytes->hex (:public kp))
                       base-st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex
-                                                                :fingerprint "AA:BB:CC"}
-                                                               {:epoch epoch
-                                                                :autonomous? autonomous?})
+                                                              :fingerprint "AA:BB:CC"}
+                                                             {:epoch epoch
+                                                              :autonomous? autonomous?})
                                   (assoc :account {:balance bal :spendable bal :seq 3 :finalized-epoch epoch})
                                   (assoc-in [:local-accounting :burned-ech] burned)
                                   (assoc-in [:sessions session-id] {:session-id session-id
@@ -553,7 +553,7 @@
          (is (empty? eff1))
          (is (= :open (:phase c2)))
          (is (= 1 (:ignored-stale c3)))
-         (is (= :ignore-stale (:effect (first eff3))))
+         (is (= :ignore-stale (:op (first eff3))))
          (is (= :serve (:mode parsed-serve)))
          (is (= :connect (:transport parsed-serve)))
          (is (= "http://127.0.0.1:8888" (:proxy parsed-serve)))

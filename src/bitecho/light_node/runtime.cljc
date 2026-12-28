@@ -697,7 +697,7 @@
                                         :transport tr
                                         :target target
                                         :last-error nil})]
-        [rt' [{:effect :dial-transport :generation next-gen :transport tr :target target}]])
+        [rt' [{:fx/type :fx/stream :op :dial-transport :generation next-gen :transport tr :target target}]])
 
       :conn-open
       (let [ev-gen (long (or (:generation event) 0))
@@ -735,7 +735,7 @@
             [(-> rt
                  (assoc-in [:conn :phase] :closed)
                  (assoc-in [:conn :last-error] reason))
-             [{:effect :close-node :generation cur-gen :reason reason}]])))
+             [{:fx/type :fx/stream :op :close-node :generation cur-gen :reason reason}]])))
 
       :rpc-register
       (let [req-id (str (:req-id event))
@@ -777,7 +777,7 @@
           [(-> rt
                (assoc-in [:control :queue] (vec (rest q)))
                (assoc-in [:control :processing?] true))
-           [{:effect :process-control-line :line (first q)}]]))
+           [{:fx/type :fx/exec :op :process-control-line :line (first q)}]]))
 
       :control-complete
       (let [q (vec (get-in rt [:control :queue] []))]
@@ -786,13 +786,13 @@
           [(-> rt
                (assoc-in [:control :queue] (vec (rest q)))
                (assoc-in [:control :processing?] true))
-           [{:effect :process-control-line :line (first q)}]]))
+           [{:fx/type :fx/exec :op :process-control-line :line (first q)}]]))
 
       :shutdown
       (if (true? (get-in rt [:control :shutting-down?]))
         [rt []]
         [(assoc-in rt [:control :shutting-down?] true)
-         [{:effect :shutdown-cleanup :generation cur-gen}]])
+         [{:fx/type :fx/host :op :shutdown-cleanup :generation cur-gen}]])
 
       ;; Unrecognized event -> counted :diagnose (Rule 5)
       [rt [{:fx/type :fx/diagnose :reason :unknown-runtime-event :event-type etype}]])))

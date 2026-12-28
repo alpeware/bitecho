@@ -2818,7 +2818,7 @@
 
             :else
             [(assoc st :visibility vis :auto-sync-in-flight? true)
-             [{:effect :run-auto-sync
+             [{:fx/type :fx/exec :op :run-auto-sync
                :generation cur-gen
                :timeout-ms auto-sync-fetch-timeout-ms}]]))
 
@@ -2828,16 +2828,16 @@
               resume? (and (= prev-vis :hidden) (= vis :visible))]
           (if (and resume? (not (:auto-sync-in-flight? st)))
             [(assoc st :visibility vis :auto-sync-in-flight? true)
-             [{:effect :reschedule-auto-sync :interval-ms (auto-sync-interval-ms vis) :generation cur-gen}
-              {:effect :run-auto-sync :generation cur-gen :timeout-ms auto-sync-fetch-timeout-ms :reason :visibility-resume}]]
+             [{:fx/type :fx/timer :op :reschedule-auto-sync :interval-ms (auto-sync-interval-ms vis) :generation cur-gen}
+              {:fx/type :fx/exec :op :run-auto-sync :generation cur-gen :timeout-ms auto-sync-fetch-timeout-ms :reason :visibility-resume}]]
             [(assoc st :visibility vis)
-             [{:effect :reschedule-auto-sync :interval-ms (auto-sync-interval-ms vis) :generation cur-gen}]]))
+             [{:fx/type :fx/timer :op :reschedule-auto-sync :interval-ms (auto-sync-interval-ms vis) :generation cur-gen}]]))
 
         :online
         (if (:auto-sync-in-flight? st)
           [st []]
           [(assoc st :auto-sync-in-flight? true)
-           [{:effect :run-auto-sync :generation cur-gen :timeout-ms auto-sync-fetch-timeout-ms :reason :network-online}]])
+           [{:fx/type :fx/exec :op :run-auto-sync :generation cur-gen :timeout-ms auto-sync-fetch-timeout-ms :reason :network-online}]])
 
         :complete
         [(assoc st :auto-sync-in-flight? false :last-error (:error event)) []]
@@ -2853,7 +2853,7 @@
 
         :stop
         [(assoc st :generation (inc cur-gen) :auto-sync-in-flight? false)
-         [{:effect :cancel-auto-sync-timer :generation cur-gen}]]
+         [{:fx/type :fx/timer :op :cancel-auto-sync-timer :generation cur-gen}]]
 
         [st []]))))
 
@@ -3604,13 +3604,15 @@
         now-ms (long0 (:now-ms event))
         pid (:peer-pk event)
         sid (:session-id event)
-        ev-gen (:generation event)]
+        ev-gen (:generation event)
+        stale-drop (fn [prev]
+                     [(update-in st0 [:diagnostics :ignored-stale] inc0)
+                      [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]])]
     (case ev-type
       :p2p-open
       (let [prev (get-in st0 [:peers pid])]
         (if (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+          (stale-drop prev)
           (let [next-gen (max (long (or ev-gen 1)) (long0 (:generation prev)))]
             [(assoc-in st0 [:peers pid]
                        {:peer-pk pid
@@ -3630,8 +3632,7 @@
             expects-ack? (not (false? (:expects-ack? event)))]
         (cond
           (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+          (stale-drop prev)
 
           (not= :open (:phase prev))
           [st0 []]
@@ -3652,8 +3653,7 @@
       (let [prev (get-in st0 [:peers pid])]
         (cond
           (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+          (stale-drop prev)
 
           (nil? prev)
           [st0 []]
@@ -3671,8 +3671,7 @@
             ice-s (str/lower-case (str (or (:state event) "")))]
         (cond
           (p2p-stale-event? prev ev-gen)
-          [(update-in st0 [:diagnostics :ignored-stale] inc0)
-           [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+          (stale-drop prev)
 
           (nil? prev)
           [st0 []]
@@ -3684,8 +3683,8 @@
               [(-> st0
                    (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
                    (update-in [:diagnostics :ice-failovers] inc0))
-               [{:effect :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
-                {:effect :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
+               [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
+                {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
                 {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
 
           (= "disconnected" ice-s)
@@ -3724,8 +3723,8 @@
                       (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
                       (update-in [:diagnostics :asymmetric-stall-failovers] inc0))
                   (into acc-effs
-                        [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
-                         {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
+                        [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
+                         {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
                          {:fx/type :fx/diagnose :reason :p2p-asymmetric-stall-failover :peer-pk pk :session-id (:session-id p)}])]
 
                  ice-timed-out?
@@ -3733,8 +3732,8 @@
                       (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
                       (update-in [:diagnostics :ice-failovers] inc0))
                   (into acc-effs
-                        [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
-                         {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
+                        [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
+                         {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
                          {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pk :session-id (:session-id p) :ice-state "disconnected"}])]
 
                  :else
@@ -3759,8 +3758,8 @@
                   (assoc-in [:peers pk] p')
                   (update-in [:diagnostics :reconnect-teardowns] inc0))
               (into acc-effs
-                    [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
-                     {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
+                    [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
+                     {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
                      {:fx/type :fx/diagnose :reason :p2p-reconnect-teardown :peer-pk pk :session-id (:session-id p)}])]
              [(assoc-in acc-st [:peers pk] p') acc-effs])))
        [st0 []]

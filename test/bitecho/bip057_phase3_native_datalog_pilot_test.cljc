@@ -395,7 +395,7 @@
          (is (true? (:ok? ok-res)))
          (is (= 500 (get-in ok-res [:settlement-receipt :epoch])))
          (is (= 100 (get-in ok-res [:settlement-receipt :actual-charge-ech])))
-         (is (some #(= :wal-append-fsync (:effect %)) @wal-log))
+         (is (some #(= :wal-append-fsync (:op %)) @wal-log))
          (is (false? (get-in exp-http [:rpc-res :ok?])))
          (is (= :rpc-quote-expired (get-in exp-http [:rpc-res :error])))
          (is (= 402 (:status exp-http)))

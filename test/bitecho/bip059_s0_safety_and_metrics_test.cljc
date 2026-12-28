@@ -330,7 +330,7 @@
                                 :caller-auth caller-auth
                                 :dac-id "dac-gw-s0"
                                 :voucher-nonce "n-1"}})
-          disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx2))]
+          disp (first (filter #(= :dispatch-gateway-service (:op %)) fx2))]
       (is (not (contains? gw0 :provider-privkey)) "init-gateway-state must never store :provider-privkey")
       (is (not (contains? gw0-legacy-arg :provider-privkey)) "even if passed :provider-privkey, init-gateway-state must strip it and store only :signing-configured? true")
       (is (true? (:signing-configured? gw0-legacy-arg)))
@@ -363,7 +363,7 @@
               :current-epoch 100
               :now-ms 1005
               :provider-sign-fn sign-fn})
-            send-fx (first (filter #(= :send-gateway-response (:effect %)) fx3))
+            send-fx (first (filter #(= :send-gateway-response (:op %)) fx3))
             rcpt (:settlement-receipt send-fx)]
         (is (not (contains? gw3 :provider-privkey)))
         (is (some? rcpt))

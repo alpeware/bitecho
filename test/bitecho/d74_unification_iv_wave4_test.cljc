@@ -29,9 +29,9 @@
   (let [kp (crypto/generate-keypair seed)
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
         st (hub-pers/init-light-state {:pubkey pub-hex}
-                                        {:subnet-id "bitecho.org/lab-01"
-                                         :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
-                                         :epoch 10})]
+                                      {:subnet-id "bitecho.org/lab-01"
+                                       :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
+                                       :epoch 10})]
     {:pubkey pub-hex :privkey (:private kp) :state st}))
 
 ;; =============================================================================
@@ -50,7 +50,7 @@
                                (and (= :open (:phase c1))
                                     (true? (:ok? c1))
                                     (= 1 (:ignored-stale c1))
-                                    (= :ignore-stale (:effect (first effs)))))))]
+                                    (= :ignore-stale (:op (first effs)))))))]
       (is (:pass? res) (pr-str res)))))
 
 ;; =============================================================================
@@ -74,17 +74,17 @@
   (testing "protocols verb returns schema_version, verbs, command_specs, wire_versions, and capabilities"
     (let [{:keys [state privkey]} (make-node "w4-b5")
           pub-res (hub-dispatch/handle-command state
-                                             {"cmd" "capability-publish"
-                                              "subnet_id" "bitecho.org/lab-01"
-                                              "capability_id" "introspect-cap-1"
-                                              "capability_type" "storage/blob-pinning"
-                                              "price_echo" 5
-                                              "burn_floor" 1
-                                              "seq" 1}
-                                             privkey)
-          proto-res (hub-dispatch/handle-command (:state pub-res)
-                                               (cli/build-cmd-map "protocols" ["--subnet-id" "bitecho.org/lab-01"])
+                                               {"cmd" "capability-publish"
+                                                "subnet_id" "bitecho.org/lab-01"
+                                                "capability_id" "introspect-cap-1"
+                                                "capability_type" "storage/blob-pinning"
+                                                "price_echo" 5
+                                                "burn_floor" 1
+                                                "seq" 1}
                                                privkey)
+          proto-res (hub-dispatch/handle-command (:state pub-res)
+                                                 (cli/build-cmd-map "protocols" ["--subnet-id" "bitecho.org/lab-01"])
+                                                 privkey)
           resp (:response proto-res)]
       (is (true? (get resp "ok")))
       (is (= "bitecho.protocols/v1" (get resp "schema_version")))
@@ -303,9 +303,9 @@
                                    wire (:wire-map cs)
                        ;; Cold light-node with empty :directory-cache trusting srv-pub
                                    cold-st (hub-pers/init-light-state {:pubkey (:pubkey agent)}
-                                                                        {:subnet-id "devnet.bitecho.org"
-                                                                         :epoch chain-ep
-                                                                         :trusted-directory-pubkey srv-pub})
+                                                                      {:subnet-id "devnet.bitecho.org"
+                                                                       :epoch chain-ep
+                                                                       :trusted-directory-pubkey srv-pub})
                                    lookup-ok (hub-dispatch/handle-command
                                               cold-st
                                               {"cmd" "directory-lookup"
@@ -349,12 +349,12 @@
     (is (= 3 (count config/default-trusted-directory-pubkeys)))
     (let [agent (make-node "optb-default-agent")
           st-default (hub-pers/init-light-state {:pubkey (:pubkey agent)}
-                                                  {:subnet-id "devnet.bitecho.org"
-                                                   :epoch 100})
-          st-empty (hub-pers/init-light-state {:pubkey (:pubkey agent)}
                                                 {:subnet-id "devnet.bitecho.org"
-                                                 :epoch 100
-                                                 :trusted-directory-pubkeys #{}})]
+                                                 :epoch 100})
+          st-empty (hub-pers/init-light-state {:pubkey (:pubkey agent)}
+                                              {:subnet-id "devnet.bitecho.org"
+                                               :epoch 100
+                                               :trusted-directory-pubkeys #{}})]
       (is (= config/default-trusted-directory-pubkeys (:trusted-directory-pubkeys st-default)))
       (is (= #{} (:trusted-directory-pubkeys st-empty)))))
   (testing "Generative (Rule 1): multi-authority trusted-directory-pubkeys set admits any configured authority, rejects outsiders/empty/expired, and supports legacy state upgrade"
@@ -382,16 +382,16 @@
                                    cs-out (hub-identity/countersign-directory-pop (:private outsider-kp) outsider-pub pop-map chain-ep)
                        ;; Node-owned multi-authority config
                                    st-multi (hub-pers/init-light-state {:pubkey (:pubkey agent)}
-                                                                         {:subnet-id "devnet.bitecho.org"
-                                                                          :epoch chain-ep
-                                                                          :trusted-directory-pubkeys (set pubs)})
+                                                                       {:subnet-id "devnet.bitecho.org"
+                                                                        :epoch chain-ep
+                                                                        :trusted-directory-pubkeys (set pubs)})
                        ;; Default flagless cold lookup -> ok:true
                                    l-ok (hub-dispatch/handle-command st-multi
-                                                                   {"cmd" "directory-lookup"
-                                                                    "domain" "bitecho.org"
-                                                                    "nickname" nick
-                                                                    "descriptor" (:wire-map cs-ok)}
-                                                                   (:privkey agent))
+                                                                     {"cmd" "directory-lookup"
+                                                                      "domain" "bitecho.org"
+                                                                      "nickname" nick
+                                                                      "descriptor" (:wire-map cs-ok)}
+                                                                     (:privkey agent))
                        ;; Default flagless register commit -> ok:true, verified:true
                                    reg-ok (hub-identity/commit-directory-register-outcome
                                            st-multi
@@ -399,19 +399,19 @@
                                            {:ok? true :status 200 :descriptor (:wire-map cs-ok)})
                        ;; Outsider authority -> fail closed untrusted-directory-authority
                                    l-out (hub-dispatch/handle-command st-multi
-                                                                    {"cmd" "directory-lookup"
-                                                                     "domain" "bitecho.org"
-                                                                     "nickname" nick
-                                                                     "descriptor" (:wire-map cs-out)}
-                                                                    (:privkey agent))
-                       ;; Node with empty :trusted-directory-pubkeys #{} -> fail closed
-                                   st-empty (assoc st-multi :trusted-directory-pubkeys #{})
-                                   l-empty (hub-dispatch/handle-command st-empty
                                                                       {"cmd" "directory-lookup"
                                                                        "domain" "bitecho.org"
                                                                        "nickname" nick
-                                                                       "descriptor" (:wire-map cs-ok)}
+                                                                       "descriptor" (:wire-map cs-out)}
                                                                       (:privkey agent))
+                       ;; Node with empty :trusted-directory-pubkeys #{} -> fail closed
+                                   st-empty (assoc st-multi :trusted-directory-pubkeys #{})
+                                   l-empty (hub-dispatch/handle-command st-empty
+                                                                        {"cmd" "directory-lookup"
+                                                                         "domain" "bitecho.org"
+                                                                         "nickname" nick
+                                                                         "descriptor" (:wire-map cs-ok)}
+                                                                        (:privkey agent))
                        ;; Expired descriptor rejection (Axiom seq 1255 L3)
                                    v-exp (hub-identity/verify-directory-descriptor
                                           (:wire-map cs-ok)

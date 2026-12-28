@@ -141,7 +141,7 @@
                                         a k ev
                                         (fn [effs _]
                                           (doseq [e effs]
-                                            (when (= :close-node (:effect e))
+                                            (when (= :close-node (:op e))
                                               (swap! closed-nodes conj (:node e)))))
                                         {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
                        :on-diagnostics! (fn [effs]

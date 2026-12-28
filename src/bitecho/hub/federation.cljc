@@ -42,7 +42,7 @@
   "Propagates any child-to-parent :anchor-to-parent effects across registered subnets in `mux`."
   [mux effects now-ms]
   (reduce (fn [{:keys [mux effs]} eff]
-            (if (= :anchor-to-parent (:effect eff))
+            (if (= :anchor-to-parent (:op eff))
               (let [parent-id (str (:parent-subnet eff))
                     parent-inst (get-in mux [:subnets parent-id])]
                 (if-not (and parent-inst (:bitecho.subnet/unified? parent-inst))
@@ -709,7 +709,7 @@
             new-state (-> state
                           (assoc :pending-offers new-pending)
                           (update :offers-approved (fnil inc 0)))
-            effect {:effect :accept-offer
+            effect {:fx/type :fx/emit :op :accept-offer
                     :offer-id offer-id
                     :peer-id (:peer-id matching)
                     :accepted-at (or (:epoch state) 0)

@@ -967,11 +967,12 @@
                                                   :deadline-ms (+ now tout)})
                         (update-in [:diagnostics :sent] (fnil inc 0))
                         (update-in [:diagnostics route-key] (fnil inc 0)))]
-            [st' [{:effect :transmit-rpc
+            [st' [{:fx/type :fx/send
+                   :op :transmit-rpc
                    :route (or route :wire)
                    :gen cur-gen
                    :req-id rid
-                   :op op}]])))
+                   :rpc-op op}]])))
 
       :recv-res
       (let [raw-gen (:gen event)
@@ -1007,9 +1008,10 @@
                 st' (-> st
                         (update :pending dissoc rid)
                         (update-in [:diagnostics :completed] (fnil inc 0)))]
-            [st' [{:effect :complete-rpc
+            [st' [{:fx/type :fx/emit
+                   :op :complete-rpc
                    :req-id rid
-                   :op (:op entry)
+                   :rpc-op (:op entry)
                    :gen cur-gen
                    :res res}]])))
 
@@ -1022,9 +1024,10 @@
                 st' (-> (reduce (fn [s rid] (update s :pending dissoc rid)) st expired-ids)
                         (update-in [:diagnostics :timed-out] (fnil + 0) (count expired-ids)))
                 effs (vec (mapcat (fn [[rid entry]]
-                                    [{:effect :complete-rpc
+                                    [{:fx/type :fx/emit
+                                      :op :complete-rpc
                                       :req-id rid
-                                      :op (:op entry)
+                                      :rpc-op (:op entry)
                                       :gen (:gen entry)
                                       :res (make-rpc-res rid false {} :rpc-timeout)}
                                      {:fx/type :fx/diagnose
@@ -1043,9 +1046,10 @@
                     (assoc :generation next-gen :pending {})
                     (update-in [:diagnostics :reset-failed] (fnil + 0) (count pending-entries)))
             effs (vec (mapcat (fn [[rid entry]]
-                                [{:effect :complete-rpc
+                                [{:fx/type :fx/emit
+                                  :op :complete-rpc
                                   :req-id rid
-                                  :op (:op entry)
+                                  :rpc-op (:op entry)
                                   :gen cur-gen
                                   :res (make-rpc-res rid false {} reason)}
                                  {:fx/type :fx/diagnose

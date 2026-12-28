@@ -204,7 +204,7 @@
       (= ev-type :start)
       (let [next-gen (inc cur-gen)]
         [(assoc state :phase :starting :generation next-gen :last-error nil)
-         [{:effect :emit :event :dns-shell-starting :generation next-gen}]])
+         [{:fx/type :fx/emit :op :emit :event :dns-shell-starting :generation next-gen}]])
 
       (and (integer? ev-gen) (< (long ev-gen) cur-gen))
       [(-> state
@@ -219,7 +219,7 @@
 
       (= ev-type :opened)
       [(assoc state :phase :open :last-error nil)
-       [{:effect :emit :event :dns-shell-open :generation cur-gen}]]
+       [{:fx/type :fx/emit :op :emit :event :dns-shell-open :generation cur-gen}]]
 
       (= ev-type :dial-failed)
       [(-> state
@@ -242,7 +242,7 @@
 
       (= ev-type :stop)
       [(assoc state :phase :stopped)
-       [{:effect :close-node :generation cur-gen}]]
+       [{:fx/type :fx/stream :op :close-node :generation cur-gen}]]
 
       :else
       [(update state :dropped (fnil inc 0))

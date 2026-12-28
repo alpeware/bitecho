@@ -1889,7 +1889,7 @@
                                  :effects [diag]})
 
                               validator-only?
-                              (let [eff {:effect :forward-to-validators
+                              (let [eff {:fx/type :fx/send :op :forward-to-validators
                                          :envelope decoded
                                          :wire-bytes wire-bytes
                                          :envelope-id envelope-id
@@ -1996,12 +1996,12 @@
                                                    (update-in [:diagnostics :submitted] inc0)
                                                    (update-in [:diagnostics :broadcast] inc0)
                                                    (cond-> (pos? total-evicted) (update-in [:diagnostics :evicted] (fnil + 0) total-evicted)))
-                                        eff {:effect :forward-to-validators
+                                        eff {:fx/type :fx/send :op :forward-to-validators
                                              :envelope decoded
                                              :wire-bytes wire-bytes
                                              :envelope-id envelope-id
                                              :broadcast? true}
-                                        agent-eff {:effect :forward-to-agents
+                                        agent-eff {:fx/type :fx/send :op :forward-to-agents
                                                    :envelope decoded
                                                    :wire-bytes wire-bytes
                                                    :envelope-id envelope-id
@@ -2068,14 +2068,14 @@
                                                (update-in [:diagnostics :delivered] inc0)
                                                (cond-> inboxes-full? (update-in [:diagnostics :evicted-recipient-inboxes] inc0))
                                                (cond-> (pos? evicted-count) (update-in [:diagnostics :evicted] (fnil + 0) evicted-count)))
-                                    eff {:effect :forward-to-validators
+                                    eff {:fx/type :fx/send :op :forward-to-validators
                                          :envelope decoded
                                          :wire-bytes wire-bytes
                                          :envelope-id envelope-id
                                          :recipient recipient
                                          :sender sender
                                          :broadcast? false}
-                                    agent-eff {:effect :forward-to-agents
+                                    agent-eff {:fx/type :fx/send :op :forward-to-agents
                                                :envelope decoded
                                                :wire-bytes wire-bytes
                                                :envelope-id envelope-id

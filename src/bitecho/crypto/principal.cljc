@@ -1356,7 +1356,7 @@
   ([reason detail]
    {:ok? false
     :error reason
-    :effects [(assoc detail :effect :diagnose :reason reason)]}))
+    :effects [(assoc detail :fx/type :fx/diagnose :code reason :reason reason :severity :error)]}))
 
 (defn desc-valid-cid-64?
   "Returns true iff `s` is a 64-char hex CID string."

@@ -100,7 +100,7 @@
         ev (build-auto-sync-event {:ok? false :synced? false :stalled? stalled?
                                    :stall-duration-ms frozen-ms
                                    :finalized-epoch (:last-finalized-epoch st') :error err})]
-    [st' (cond-> [diag] stall-diag (conj stall-diag) true (conj {:effect :emit-event :event ev}))]))
+    [st' (cond-> [diag] stall-diag (conj stall-diag) true (conj {:fx/type :fx/emit :op :emit-event :event ev}))]))
 
 (defn step-auto-sync
   "Pure generation-tagged reducer `(step-auto-sync sync-state event) -> [new-sync-state effects]`.
@@ -134,14 +134,14 @@
           (cond
             (or (not (:enabled? st-vis)) (not active?))
             [st-vis (if (:enabled? st-vis)
-                      [{:effect :reschedule-timer
+                      [{:fx/type :fx/timer :op :reschedule-timer
                         :interval-ms (effective-interval-ms st-vis)
                         :generation cur-gen}]
                       [])]
 
             (= :secondary (:role st-vis))
             ;; Row 10 secondary-tab quiescence: never fire fetch-quorum-sync while non-leader
-            [st-vis [{:effect :reschedule-timer
+            [st-vis [{:fx/type :fx/timer :op :reschedule-timer
                       :interval-ms (effective-interval-ms st-vis)
                       :generation cur-gen}]]
 
@@ -152,7 +152,7 @@
                         :reason :auto-sync-tick-skipped-in-flight
                         :generation cur-gen}]
               [st' [diag
-                    {:effect :reschedule-timer
+                    {:fx/type :fx/timer :op :reschedule-timer
                      :interval-ms (effective-interval-ms st')
                      :generation cur-gen}]])
 
@@ -160,11 +160,11 @@
             (let [st' (assoc st-vis
                              :in-flight? true
                              :active-fetch-gen cur-gen)]
-              [st' [{:effect :fetch-quorum-sync
+              [st' [{:fx/type :fx/send :op :fetch-quorum-sync
                      :generation cur-gen
                      :timeout-ms (long (or (:fetch-timeout-ms st') default-fetch-timeout-ms))
                      :reason :periodic-tick}
-                    {:effect :reschedule-timer
+                    {:fx/type :fx/timer :op :reschedule-timer
                      :interval-ms (effective-interval-ms st')
                      :generation cur-gen}]])))
 
@@ -204,7 +204,7 @@
                                              :finalized-epoch fin
                                              :balance bal
                                              :spendable spend})]
-              [st' [{:effect :emit-event :event ev}]])
+              [st' [{:fx/type :fx/emit :op :emit-event :event ev}]])
             (let [anchor-ms (long (or prev-adv-ms now))
                   frozen-ms (max 0 (- now anchor-ms))]
               (if (and (pos? fin) (>= frozen-ms threshold-ms))
@@ -239,7 +239,7 @@
                                                  :balance bal
                                                  :spendable spend
                                                  :error "auto-sync-stalled"})]
-                  [st' [diag {:effect :emit-event :event ev}]])
+                  [st' [diag {:fx/type :fx/emit :op :emit-event :event ev}]])
                 (let [st' (assoc st
                                  :network-generation eff-net-gen
                                  :in-flight? false
@@ -257,7 +257,7 @@
                                                  :finalized-epoch fin
                                                  :balance bal
                                                  :spendable spend})]
-                  [st' [{:effect :emit-event :event ev}]])))))
+                  [st' [{:fx/type :fx/emit :op :emit-event :event ev}]])))))
 
         :fetch-error
         (step-fetch-failure st cur-gen (long (or (:now-ms event) 0))
@@ -279,15 +279,15 @@
                            (not (:in-flight? st-vis)))]
           (if resume?
             (let [st' (assoc st-vis :in-flight? true :active-fetch-gen cur-gen)]
-              [st' [{:effect :fetch-quorum-sync
+              [st' [{:fx/type :fx/send :op :fetch-quorum-sync
                      :generation cur-gen
                      :timeout-ms (long (or (:fetch-timeout-ms st') default-fetch-timeout-ms))
                      :reason :visibility-resume}
-                    {:effect :reschedule-timer
+                    {:fx/type :fx/timer :op :reschedule-timer
                      :interval-ms (effective-interval-ms st')
                      :generation cur-gen}]])
             [st-vis (if (:enabled? st-vis)
-                      [{:effect :reschedule-timer
+                      [{:fx/type :fx/timer :op :reschedule-timer
                         :interval-ms (effective-interval-ms st-vis)
                         :generation cur-gen}]
                       [])]))
@@ -297,11 +297,11 @@
                  (not= :secondary (:role st))
                  (not (:in-flight? st)))
           (let [st' (assoc st :in-flight? true :active-fetch-gen cur-gen)]
-            [st' [{:effect :fetch-quorum-sync
+            [st' [{:fx/type :fx/send :op :fetch-quorum-sync
                    :generation cur-gen
                    :timeout-ms (long (or (:fetch-timeout-ms st') default-fetch-timeout-ms))
                    :reason :online-resume}
-                  {:effect :reschedule-timer
+                  {:fx/type :fx/timer :op :reschedule-timer
                    :interval-ms (effective-interval-ms st')
                    :generation cur-gen}]])
           [st []])
@@ -319,11 +319,11 @@
                                  :active-fetch-gen nil)]
               (if (:enabled? st-base)
                 (let [st' (assoc st-base :in-flight? true :active-fetch-gen next-gen)]
-                  [st' [{:effect :fetch-quorum-sync
+                  [st' [{:fx/type :fx/send :op :fetch-quorum-sync
                          :generation next-gen
                          :timeout-ms (long (or (:fetch-timeout-ms st') default-fetch-timeout-ms))
                          :reason :leader-promotion}
-                        {:effect :reschedule-timer
+                        {:fx/type :fx/timer :op :reschedule-timer
                          :interval-ms (effective-interval-ms st')
                          :generation next-gen}]])
                 [st-base []]))
@@ -335,7 +335,7 @@
                              :generation next-gen
                              :in-flight? false
                              :active-fetch-gen nil)]
-              [st' [{:effect :cancel-timer :generation next-gen}]])
+              [st' [{:fx/type :fx/timer :op :cancel-timer :generation next-gen}]])
 
             :else
             [(assoc st :role next-role) []]))
@@ -347,7 +347,7 @@
                          :enabled? false
                          :in-flight? false
                          :active-fetch-gen nil)]
-          [st' [{:effect :cancel-timer :generation next-gen}]])
+          [st' [{:fx/type :fx/timer :op :cancel-timer :generation next-gen}]])
 
         ;; Unknown event -> zero silent failures (Rule 5)
         (let [st' (update-in st [:diagnostics :ignored-stale] (fnil inc 0))

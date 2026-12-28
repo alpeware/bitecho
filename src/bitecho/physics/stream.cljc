@@ -73,7 +73,7 @@
           {:ok? true
            :generation next-gen
            :state st'
-           :effects [{:effect :fx/stream-open :genesis-cid genesis-cid :stream-id stream-id
+           :effects [{:fx/type :fx/stream :op :open :genesis-cid genesis-cid :stream-id stream-id
                       :transport transport :generation next-gen}]}))
 
       (:send :recv)
@@ -125,7 +125,8 @@
                  :padded-bucket-bytes (:padded-bucket-bytes m)
                  :padded-wire-bytes pw
                  :state st'
-                 :effects [{:effect (if (= :send type) :fx/stream-send :fx/stream-recv)
+                 :effects [{:fx/type :fx/stream
+                            :op type
                             :genesis-cid genesis-cid
                             :stream-id stream-id
                             :transport (:transport cur)
@@ -161,7 +162,7 @@
             {:ok? true
              :generation cur-gen
              :state st'
-             :effects [{:effect :fx/stream-close :genesis-cid genesis-cid :stream-id stream-id
+             :effects [{:fx/type :fx/stream :op :close :genesis-cid genesis-cid :stream-id stream-id
                         :generation cur-gen}]})))
 
       {:ok? false

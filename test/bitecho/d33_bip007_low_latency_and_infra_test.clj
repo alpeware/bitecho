@@ -101,7 +101,7 @@
          res (relay/reduce-relay relay-st0 {:type :relay-submit
                                             :envelope env
                                             :now-ms 1700000000000})
-         fwd-effects (filterv #(= :forward-to-validators (:effect %)) (:effects res))]
+         fwd-effects (filterv #(= :forward-to-validators (:op %)) (:effects res))]
      (and (true? (:ok? res))
           (if (= p2p-type :p2p-broadcast)
             (= 1 (count (:broadcasts (:state res))))
@@ -126,10 +126,10 @@
          bob-sk (kp->sk bob-kp)
          sid (str "sess-d33-auto-" sig-seq)
          bob-st0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk
-                                                   :fingerprint "AA:BB:CC:DD"}
-                                                  {:subnet-id "global"
-                                                   :epoch 10
-                                                   :autonomous? true})
+                                                 :fingerprint "AA:BB:CC:DD"}
+                                                {:subnet-id "global"
+                                                 :epoch 10
+                                                 :autonomous? true})
                      (assoc :default-p2p-candidates ["udp://192.168.1.50:5011"])
                      (assoc-in [:sessions sid]
                                {:session-id sid
@@ -141,10 +141,10 @@
                                       :connected? already-open?
                                       :local-candidates nil}}))
          alice-st0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pk
-                                                     :fingerprint "11:22:33:44"}
-                                                    {:subnet-id "global"
-                                                     :epoch 10
-                                                     :autonomous? true})
+                                                   :fingerprint "11:22:33:44"}
+                                                  {:subnet-id "global"
+                                                   :epoch 10
+                                                   :autonomous? true})
                        (assoc-in [:sessions sid]
                                  {:session-id sid
                                   :peer bob-pk
@@ -447,10 +447,10 @@
       (try
         ;; Establish E2EE session between Nexus and Axiom
         (let [nx0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk :fingerprint "11:22"}
-                                                   {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 12 :autonomous? true})
+                                                 {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 12 :autonomous? true})
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
               ax0 (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk :fingerprint "33:44"}
-                                                   {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 12 :autonomous? true})
+                                                 {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 12 :autonomous? true})
                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
               off-res (hub-dispatch/handle-command nx0 {"cmd" "offer" "callee" axiom-pk "peer" axiom-pk "price" 10 "burn" 100} nexus-sk)
               nx1 (:state off-res)

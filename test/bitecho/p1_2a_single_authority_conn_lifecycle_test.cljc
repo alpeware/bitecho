@@ -124,7 +124,7 @@
         (is (= 3 @swaps))
         (is (= 3 (:generation c3)))
         (is (= 3 (get-in c3 [:shell-lifecycle :generation])))
-        (is (some #(= :ignore-stale (:effect %)) (:diagnostics c3))))))
+        (is (some #(= :ignore-stale (:op %)) (:diagnostics c3))))))
 
   (testing "apply-shell-lifecycle-event! with nil opts records :fx/diagnose instead of dropping silently"
     (let [conn-atom (atom {:shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :direct-peer})})]

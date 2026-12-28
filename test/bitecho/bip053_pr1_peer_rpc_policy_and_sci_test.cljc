@@ -128,13 +128,13 @@
                      {:type :admit-req :req-id "r4" :authenticated-sender pk-nexus
                       :op :peer-diag :now-ms (+ t0 4000) :req-ts-ms (+ t0 4000)})
           replay-audit (second fx2)]
-      (is (= :execute-peer-rpc (:effect (first fx1))))
+      (is (= :execute-peer-rpc (:op (first fx1))))
       (is (= :peer-rpc-replay-detected (:reason (first fx2))))
-      (is (= :audit (:effect replay-audit)))
+      (is (= :audit (:op replay-audit)))
       (is (string? (get-in replay-audit [:record :expr-sha256])))
       (is (not (str/includes? (str (get-in replay-audit [:record :expr-preview])) "super-secret-xyz")))
       (is (= :peer-rpc-stale-timestamp (:reason (first fx3))))
-      (is (= :execute-peer-rpc (:effect (first fx4))))
+      (is (= :execute-peer-rpc (:op (first fx4))))
       (is (= :peer-rpc-rate-limited (:reason (first fx5))))
       (is (= 2 (get-in st5 [:diagnostics :allowed])))
       (is (= 2 (get-in st5 [:diagnostics :replayed])))
@@ -156,7 +156,7 @@
           [_ fx-rev] (peer-rpc/reduce-peer-rpc-server
                       st2 {:type :admit-req :req-id "g3" :authenticated-sender pk-nexus
                            :op :sci-eval :now-ms (+ t0 6000)})]
-      (is (= :execute-peer-rpc (:effect (first fx-ok))))
+      (is (= :execute-peer-rpc (:op (first fx-ok))))
       (is (= :peer-rpc-grant-expired (:reason (first fx-exp))))
       (is (= :peer-rpc-op-denied (:reason (first fx-rev)))))))
 
@@ -280,12 +280,12 @@
                    :app-origin "https://app.bitecho.org"
                    :capability-scope "diag:read"}
           [_ fx-stale] (peer-rpc/reduce-peer-rpc-server st0 (assoc base-ev :req-id "r-stale" :req-ts-ms 1))
-          stale-audit (some #(when (= :audit (:effect %)) (:record %)) fx-stale)
+          stale-audit (some #(when (= :audit (:op %)) (:record %)) fx-stale)
           [st1 _] (peer-rpc/reduce-peer-rpc-server st0 (assoc base-ev :req-id "r-ok" :req-ts-ms 1000000))
           [_ fx-rep] (peer-rpc/reduce-peer-rpc-server st1 (assoc base-ev :req-id "r-ok" :req-ts-ms 1000000))
-          rep-audit (some #(when (= :audit (:effect %)) (:record %)) fx-rep)
+          rep-audit (some #(when (= :audit (:op %)) (:record %)) fx-rep)
           [_ fx-rl] (peer-rpc/reduce-peer-rpc-server st1 (assoc base-ev :req-id "r-rl" :req-ts-ms 1000000))
-          rl-audit (some #(when (= :audit (:effect %)) (:record %)) fx-rl)]
+          rl-audit (some #(when (= :audit (:op %)) (:record %)) fx-rl)]
       (doseq [rec [stale-audit rep-audit rl-audit]]
         (is (= "https://app.bitecho.org" (:app-origin rec)))
         (is (= "diag:read" (:capability-scope rec))))))

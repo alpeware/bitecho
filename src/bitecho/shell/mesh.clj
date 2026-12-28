@@ -240,7 +240,7 @@
    when a stale or reaped agent RPC is rejected (BIP-033 Item 11 / Gate 5b)."
   [agent-conns conn-key event-type generation]
   (when agent-conns
-    (let [eff {:effect :ignore-stale
+    (let [eff {:fx/type :fx/diagnose :op :ignore-stale
                :reason :stale-agent-rpc
                :conn-key conn-key
                :event-type event-type
@@ -1024,7 +1024,7 @@
                           (do
                             (default-mesh-conn-diagnose!
                              (or (:diagnose u-res)
-                                 {:fx/type :fx/diagnose :type :diagnose :reason (or (:error u-res) :wire-malformed)}))
+                                 {:fx/type :fx/diagnose :reason (or (:error u-res) :wire-malformed)}))
                             nil))))
      :on-ice-evict-diag! #(log-mesh-error (str "peer-ice-pwds evicted: " (pr-str %)) nil)
      :on-ignored-stale-rpc! (fn [ck evt-type gen]

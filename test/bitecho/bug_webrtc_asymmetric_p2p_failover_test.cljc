@@ -41,14 +41,14 @@
                   {:st st'
                    :now-ms next-now
                    :ok? (and ok?
-                             (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close-p2p-peer :downgrade-to-mesh} (:effect %))) effs))})
+                             (every? #(or (= :fx/diagnose (:fx/type %)) (contains? #{:close-p2p-peer :downgrade-to-mesh} (:op %))) effs))})
 
                 :reconnect-teardown
                 (let [open-before (count (filter #(= :open (:phase %)) (vals (:peers st))))
                       [st' effs] (browser/transition-p2p-liveness st {:type :reconnect-teardown :now-ms now-ms})
                       open-after (count (filter #(= :open (:phase %)) (vals (:peers st'))))
-                      close-effs (count (filter #(= :close-p2p-peer (:effect %)) effs))
-                      down-effs (count (filter #(= :downgrade-to-mesh (:effect %)) effs))]
+                      close-effs (count (filter #(= :close-p2p-peer (:op %)) effs))
+                      down-effs (count (filter #(= :downgrade-to-mesh (:op %)) effs))]
                   {:st st'
                    :now-ms (+ now-ms 100)
                    :ok? (and ok?
@@ -107,8 +107,8 @@
       (is (empty? effs3))
       (is (= :closed (get-in s4 [:peers "peer-vector" :phase])))
       (is (= 1 (get-in s4 [:diagnostics :asymmetric-stall-failovers])))
-      (is (some #(= :close-p2p-peer (:effect %)) effs4))
-      (is (some #(and (= :downgrade-to-mesh (:effect %)) (= "sess-1" (:session-id %))) effs4))
+      (is (some #(= :close-p2p-peer (:op %)) effs4))
+      (is (some #(and (= :downgrade-to-mesh (:op %)) (= "sess-1" (:session-id %))) effs4))
       (is (some #(and (= :fx/diagnose (:fx/type %)) (= :p2p-asymmetric-stall-failover (:reason %))) effs4))))
 
   (testing "Inbound :p2p-rx clears unacked stall timer so healthy traffic never false-triggers failover"
@@ -152,7 +152,7 @@
           [s5 _] (browser/transition-p2p-liveness s4 {:type :p2p-tx :peer-pk "peer-x" :session-id "sess-2" :generation gen-redial :now-ms 4000})
           [s6 stall-effs] (browser/transition-p2p-liveness s5 {:type :tick :now-ms 20000})]
       (is (= 1 gen1))
-      (is (some #(= :close-p2p-peer (:effect %)) td-effs))
+      (is (some #(= :close-p2p-peer (:op %)) td-effs))
       (is (= 3 gen-redial) "Post-teardown re-dial must advance past bumped liveness generation (2 -> 3)")
       (is (empty? open-effs))
       (is (= :open (get-in s3 [:peers "peer-x" :phase])))
@@ -160,7 +160,7 @@
       (is (= 1 (get-in s4 [:diagnostics :ignored-stale])))
       (is (= :closed (get-in s6 [:peers "peer-x" :phase])))
       (is (= 1 (get-in s6 [:diagnostics :asymmetric-stall-failovers])))
-      (is (some #(and (= :downgrade-to-mesh (:effect %)) (= "sess-2" (:session-id %))) stall-effs)))))
+      (is (some #(and (= :downgrade-to-mesh (:op %)) (= "sess-2" (:session-id %))) stall-effs)))))
 
 #?(:clj
    (deftest test-browser-main-wires-p2p-liveness-and-reconnect-teardown

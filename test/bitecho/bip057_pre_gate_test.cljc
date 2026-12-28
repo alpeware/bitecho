@@ -508,16 +508,16 @@
                           :require-pqc-identity? true
                           :payment {:dac-id "dac-hh3a-1" :seq 1 :max-price-ech 5
                                     :quote-binding quote-map :caller-auth caller-auth}})
-          disp (first (filter #(= :dispatch-gateway-service (:effect %)) afx))
+          disp (first (filter #(= :dispatch-gateway-service (:op %)) afx))
           proof-fn #(some-> (principal/sign-principal-proof p-signer % prov) :proof service-gw/hex-normalize-proof)
           [_ cfx] (service-gw/transition-gateway
                    gw2 {:type :complete-paid-rpc
                         :lease-id (:lease-id disp) :generation (:generation disp)
                         :ok? true :result {:total 6} :now-ms 1100 :current-epoch 10
                         :provider-proof-fn proof-fn})
-          wal-rec (:record (first (filter #(= :wal-append-fsync (:effect %)) cfx)))
+          wal-rec (:record (first (filter #(= :wal-append-fsync (:op %)) cfx)))
           wal-str (pr-str wal-rec)
-          rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:effect %)) cfx)))]
+          rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:op %)) cfx)))]
       (is (some? disp) (pr-str afx))
       (is (map? (:provider-principal-proof rcpt)))
       (is (not (str/includes? wal-str "#object")) wal-str)

@@ -205,7 +205,7 @@
                                (range peer-count))]
                   (and (map? (:disco c0))
                        (= 1 (:ignored-stale c2))
-                       (some #(= :ignore-stale (:effect %)) stale-effs)
+                       (some #(= :ignore-stale (:op %)) stale-effs)
                        (<= (count (get-in c-final [:disco :hwm])) 4)))))
 
 ;; =============================================================================

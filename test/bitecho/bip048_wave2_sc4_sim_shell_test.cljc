@@ -8,9 +8,9 @@
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
-            [bitecho.shell :as shell]
             #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
             #?(:clj [bitecho.shell.jvm :as jvm-shell])
             #?(:cljs [bitecho.shell.node :as node-shell])
@@ -29,11 +29,11 @@
 (deftest ishell-six-canonical-effect-families-test
   (testing "SC-1/Wave 2: canonical-effect-families defines exactly the 6 BIP-048 :fx/* families and rejects unknown families fail-closed"
     (is (= #{:fx/stream :fx/cas :fx/persist :fx/crypto :fx/timer :fx/telemetry}
-           shell/canonical-effect-families))
-    (is (true? (shell/valid-effect? {:fx/type :fx/persist :op :save-root :seq 1 :durable {}})))
-    (is (true? (shell/valid-effect? {:fx/type :fx/stream :op :send :stream-id "s1" :payload {}})))
-    (is (false? (shell/valid-effect? {:fx/type :fx/unknown-verb :op :bogus})))
-    (let [{:keys [valid invalid]} (shell/partition-effects
+           fx/canonical-effect-families))
+    (is (true? (fx/ishell-effect? {:fx/type :fx/persist :op :save-root :seq 1 :durable {}})))
+    (is (true? (fx/ishell-effect? {:fx/type :fx/stream :op :send :stream-id "s1" :payload {}})))
+    (is (false? (fx/ishell-effect? {:fx/type :fx/unknown-verb :op :bogus})))
+    (let [{:keys [valid invalid]} (fx/partition-effects
                                    [{:fx/type :fx/timer :op :schedule :id "t1" :delay-ms 10}
                                     {:fx/type :fx/bogus :op :bad}])]
       (is (= 1 (count valid)))
@@ -186,7 +186,7 @@
     (let [sh (sim/create-sim-shell {:persist-mode :auto})
           rt (runtime/create-runtime {:epoch 1 :voted-epochs #{}} sh)
           enq-events (atom [])]
-      (shell/exec-effects!
+      (fx/exec-effects!
        sh
        [{:fx/type :fx/persist
          :op :save-root
@@ -235,7 +235,7 @@
     (let [sh (sim/create-sim-shell {:persist-mode :auto})
           enq (atom [])]
       ;; Unencodable function value inside durable triggers fressian encode error
-      (shell/exec-effects!
+      (fx/exec-effects!
        sh
        [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:bad-fn (fn [] nil)}}]
        #(swap! enq into %))
@@ -260,7 +260,7 @@
        ;; M1: nil :state-file MUST fail closed with :missing-state-file (never silent :persist/saved)
        (let [nil-sh (jvm-shell/create-jvm-shell {})
              nil-enq (atom [])]
-         (shell/exec-effects!
+         (fx/exec-effects!
           nil-sh
           [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
           #(swap! nil-enq into %))
@@ -274,7 +274,7 @@
            ;; L3: forbidden secret key fails closed without creating disk file
            (let [sec-sh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath secret-file)})
                  sec-enq (atom [])]
-             (shell/exec-effects!
+             (fx/exec-effects!
               sec-sh
               [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
               #(swap! sec-enq into %))
@@ -284,7 +284,7 @@
            ;; L3: unwritable target directory fails closed with :persist-io-failed
            (let [bad-sh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath tmp-dir)})
                  bad-enq (atom [])]
-             (shell/exec-effects!
+             (fx/exec-effects!
               bad-sh
               [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
               #(swap! bad-enq into %))
@@ -337,7 +337,7 @@
            ;; Nil :state-file fails closed
            (let [nil-sh (node-shell/create-node-shell {})
                  nil-enq (atom [])]
-             (shell/exec-effects!
+             (fx/exec-effects!
               nil-sh
               [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
               #(swap! nil-enq into %))
@@ -347,7 +347,7 @@
            ;; Secret key rejected fail-closed without writing file
            (let [sec-sh (node-shell/create-node-shell {:state-file secret-file})
                  sec-enq (atom [])]
-             (shell/exec-effects!
+             (fx/exec-effects!
               sec-sh
               [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
               #(swap! sec-enq into %))
@@ -357,7 +357,7 @@
            ;; Allow-memory-only opt-in succeeds without :state-file
            (let [mem-sh (node-shell/create-node-shell {:allow-memory-only? true})
                  mem-enq (atom [])]
-             (shell/exec-effects!
+             (fx/exec-effects!
               mem-sh
               [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
               #(swap! mem-enq into %))
@@ -365,7 +365,7 @@
            ;; Unwritable target directory fails closed with :persist-io-failed
            (let [bad-sh (node-shell/create-node-shell {:state-file tmp-dir})
                  bad-enq (atom [])]
-             (shell/exec-effects!
+             (fx/exec-effects!
               bad-sh
               [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
               #(swap! bad-enq into %))
@@ -453,7 +453,7 @@
        ;; Nil :storage-key fails closed
        (let [nil-sh (browser-shell/create-browser-shell {})
              nil-enq (atom [])]
-         (shell/exec-effects!
+         (fx/exec-effects!
           nil-sh
           [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
           #(swap! nil-enq into %))
@@ -466,7 +466,7 @@
              sec-sh (browser-shell/create-browser-shell {:storage-key "bitecho-browser-state-v1"
                                                          :persist-adapter adapter})
              sec-enq (atom [])]
-         (shell/exec-effects!
+         (fx/exec-effects!
           sec-sh
           [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
           #(swap! sec-enq into %))
@@ -478,7 +478,7 @@
                                                          :persist-adapter {:save! (fn [_ _] (throw (js/Error. "quota-exceeded")))
                                                                            :load (fn [_] nil)}})
              bad-enq (atom [])]
-         (shell/exec-effects!
+         (fx/exec-effects!
           bad-sh
           [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
           #(swap! bad-enq into %))
@@ -523,7 +523,7 @@
                               :load (fn [_] nil)}
                bsh (browser-shell/create-browser-shell {:storage-key "bitecho.test.async"
                                                         :persist-adapter async-adapter})]
-           (shell/exec-effects!
+           (fx/exec-effects!
             bsh
             [{:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 10 :voted-epochs #{10}}}]
             (fn [evs] (swap! events into evs)))
@@ -543,7 +543,7 @@
                events (atom [])]
            (is (= "bitecho.sc4.durable.echp1testprincipal" (:storage-key @(:state-atom bsh))))
            (is (= #{100 101} (:voted-epochs-floor @(:state-atom bsh))))
-           (shell/exec-effects!
+           (fx/exec-effects!
             bsh
             [{:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 102 :voted-epochs #{102}}}]
             (fn [evs] (swap! events into evs)))
@@ -551,7 +551,7 @@
            (let [loaded (browser-shell/load-durable-state bsh)]
              (is (= #{100 101 102} (:voted-epochs loaded))))
            (let [huge (set (range 1 1200))]
-             (shell/exec-effects!
+             (fx/exec-effects!
               bsh
               [{:fx/type :fx/persist :gen 1 :seq 2 :durable {:epoch 1199 :voted-epochs huge}}]
               (fn [_] nil))
@@ -566,7 +566,7 @@
                     {:allow-memory-only? true
                      :on-stream-send (fn [_] (throw (js/Error. "stream-hook-boom")))
                      :on-telemetry (fn [_] (throw (js/Error. "telemetry-hook-boom")))})]
-           (shell/exec-effects!
+           (fx/exec-effects!
             bsh
             [{:fx/type :fx/stream :stream-id "s1" :payload {:a 1}}
              {:fx/type :fx/telemetry :level :info :cause :probe}
@@ -601,7 +601,7 @@
            (is (= 2 (count (filter #(= :browser-shell-load-durable-failed (:cause %))
                                    (:telemetry @(:state-atom bsh-rep)))))))
          (let [bsh-cas (browser-shell/create-browser-shell {:allow-memory-only? true})]
-           (shell/exec-effects!
+           (fx/exec-effects!
             bsh-cas
             (mapv (fn [i] {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" i) :bytes [i]})
                   (range 258))
@@ -862,7 +862,7 @@
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test
      (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc, shell/sim.cljc, shell/jvm.clj, shell/node.cljs, and shell/browser_shell.cljs each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
-       (let [shell-src (slurp "src/bitecho/shell.cljc")
+       (let [shell-src (slurp "src/bitecho/fx.cljc")
              rt-src (slurp "src/bitecho/runtime.cljc")
              sim-src (slurp "src/bitecho/shell/sim.cljc")
              jvm-src (slurp "src/bitecho/shell/jvm.clj")

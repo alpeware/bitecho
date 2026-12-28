@@ -47,7 +47,7 @@
                    (update :caretaker/audit conj {:event :stop :reason reason}))]
        {:ok? true
         :caretaker ct'
-        :effects [{:effect :caretaker/stop
+        :effects [{:fx/type :fx/host :op :caretaker/stop
                    :caretaker-id (:caretaker/id ct)
                    :reason reason}]}))))
 
@@ -93,7 +93,7 @@
   "Evaluates a single request `{:verb :subnet-id :cost-ech :epoch}` against `ct`.
    Fails closed with typed Rule-5 failure reasons (`:caretaker-stopped`, `:caretaker-expired`,
    `:capability-denied`, `:caretaker-budget-exceeded`). On last permitted call, automatically
-   emits `{:effect :caretaker/stop :reason :caretaker-exhausted}` and transitions to `:stopped`."
+   emits `{:fx/type :fx/host :op :caretaker/stop :reason :caretaker-exhausted}` and transitions to `:stopped`."
   [ct {:keys [verb subnet-id cost-ech epoch]}]
   (let [v (str (or verb ""))
         sub (when (some? subnet-id) (str subnet-id))

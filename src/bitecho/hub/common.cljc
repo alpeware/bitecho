@@ -410,7 +410,7 @@
        (let [base (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
                            :subnet-id sub-id :agent-pubkey pubkey :event clean}
                     effective-dac (assoc :dac effective-dac))]
-         (assoc base :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit :effect :sign-and-emit
+         (assoc base :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
                                      :sender pubkey :signature-field :signature :envelope base
                                      :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]}))
 
