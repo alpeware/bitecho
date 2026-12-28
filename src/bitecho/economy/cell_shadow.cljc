@@ -11,7 +11,9 @@
      gross delta `d`), custody-burn isolation (`BIP-026 B2`), bounded pruning (`>= 168` epoch
      replay safety), and non-blocking saturation latching in `:shadow-read-only`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
@@ -586,29 +588,9 @@
 
 (defn- err-msg-str [e] #?(:clj (.getMessage ^Throwable e) :cljs (str e)))
 
-(defn- schema-v3?
-  [s]
-  (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
+(def consensus-requires-cutover? "Re-export of `bitecho.config.flags/consensus-requires-cutover?`." flags/consensus-requires-cutover?)
 
-(defn consensus-requires-cutover?
-  "Returns true iff consensus/snapshot state carries Schema v3+ or non-empty Cell tables."
-  [state]
-  (boolean (and (map? state)
-                (or (schema-v3? state) (seq (:cells state)) (seq (:rev-by-origin state)) (seq (:cell-nullifiers state))))))
-
-(defn resolve-cell-mode
-  "Single-authority Cell lifecycle mode resolver across `state`."
-  [state]
-  (let [m (when (map? state) (or (cfg-val state nil :cell-shadow-mode nil) (get-in state [:cell-shadow :mode])))]
-    (cond
-      (contains? valid-modes m) m
-      (not (map? state)) :disabled
-      (or (schema-v3? state)
-          (and (consensus-requires-cutover? state)
-               (not (some #(seq (get-in state %))
-                          [[:escrows] [:bounty-escrows] [:vaults] [:rollup-ledger :escrows] [:durable :bridge/htlc :htlcs]]))))
-      :active-cutover
-      :else :disabled)))
+(def resolve-cell-mode "Re-export of `bitecho.config.flags/resolve-cell-mode`." flags/resolve-cell-mode)
 
 (defn active-cutover?
   "Returns true iff `state` is operating in `:active-cutover` mode."
@@ -695,17 +677,7 @@
 (defn- cells-of [s] (or (:cells s) (get-in s [:cell-shadow :cells]) {}))
 (defn- live-kind? [c ok] (and (map? c) (= :live (:status c)) (= ok (:origin-kind c))))
 
-(defn cell-by-origin
-  "Returns the `:live` Cell for `[origin-kind origin-id]` from `state-or-sh`, or nil."
-  [s ok oid]
-  (when (and (map? s) (some? oid))
-    (let [id (str oid)
-          cs (cells-of s)
-          bo (or (:by-origin s) (get-in s [:cell-shadow :by-origin]))
-          hit (when (map? bo) (get cs (get bo [ok id])))]
-      (if (and (live-kind? hit ok) (= id (:origin-id hit)))
-        hit
-        (some #(when (and (live-kind? % ok) (= id (:origin-id %))) %) (vals cs))))))
+(def cell-by-origin "Re-export of `bitecho.config.flags/cell-by-origin`." flags/cell-by-origin)
 
 (defn live-origin-ids
   "Returns the set of `:live` `:origin-id` strings for `origin-kind` in `state-or-sh`."
@@ -779,27 +751,9 @@
        :hashlock (:hashlock m) :timelock-epoch (:expires-epoch c)
        :pair-role (or (:pair-role m) :initiator) :status (if (= :live (:status c)) :locked (:status c))})))
 
-(defn project-voucher-channel-from-cell
-  "Projects a legacy rollup escrow channel map from a `:voucher-channel` Cell."
-  [c]
-  (when (and (map? c) (= :voucher-channel (:origin-kind c)))
-    (let [m (or (:meta c) {}) rem-a (long (or (:amount c) 0)) cap (long (or (:cap m) rem-a))]
-      (assoc-some {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
-                   :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
-                   :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
-                   :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
-                   :refunded? (not= :live (:status c))}
-                  :genesis-cid (:genesis-cid m)))))
+(def project-voucher-channel-from-cell "Re-export of `bitecho.config.flags/project-voucher-channel-from-cell`." flags/project-voucher-channel-from-cell)
 
-(defn resolve-voucher-channel
-  "Resolves a rollup escrow channel entry from `:cells` when `:active-cutover`, else legacy maps."
-  [st ch-id]
-  (when (and (map? st) (non-blank? ch-id))
-    (if (active-cutover? st)
-      (or (some-> (cell-by-origin st :voucher-channel ch-id) project-voucher-channel-from-cell)
-          (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id)))
-      (let [m (or (:escrow-channels st) (get-in st [:rollup-ledger :escrows]))]
-        (when (map? m) (get m ch-id))))))
+(def resolve-voucher-channel "Re-export of `bitecho.config.flags/resolve-voucher-channel`." flags/resolve-voucher-channel)
 
 ;; =============================================================================
 ;; Gate G-C2b-2: Direct Consensus-Cell Reducers (Zero Legacy Map Writes)
@@ -810,15 +764,7 @@
   [st ok]
   (reduce-kv (fn [n _ c] (if (live-kind? c ok) (inc n) n)) 0 (cells-of st)))
 
-(defn sum-live-echo-cells
-  "Returns the total `:amount` of `:live` `:ECHO` Cells in `state` matching `origin-kind`."
-  ([st] (sum-live-echo-cells st nil))
-  ([st ok]
-   (reduce-kv (fn [acc _ c]
-                (if (and (map? c) (= :live (:status c)) (= :ECHO (or (:asset-id c) :ECHO))
-                         (or (nil? ok) (= ok (:origin-kind c))))
-                  (+ acc (long (or (:amount c) 0))) acc))
-              0 (cells-of st))))
+(def sum-live-echo-cells "Re-export of `bitecho.economy.account/sum-live-echo-cells`." account/sum-live-echo-cells)
 
 (defn project-htlcs-from-cells
   "Projects `{htlc-id htlc-map}` for all `:live` `:htlc` Cells in `state`."

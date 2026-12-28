@@ -54,20 +54,20 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 172
-   :max-total-sexprs 335880
+   :max-total-sexprs 335875
    :max-sexprs-per-cap 9599.5
    :min-cljc-share 0.7870
    :max-ns-sexprs 14900
    :min-live-capabilities 35
-   ;; P4: Per-target shell s-exprs (104,653 total = 92,178 per-target + 12,475 other-shells)
-   :max-shell-total-sexprs 104700
-   :max-shell-browser-sexprs 23830
-   :max-shell-node-light-sexprs 26724
+   ;; P4: Per-target shell s-exprs (104,659 total)
+   :max-shell-total-sexprs 104659
+   :max-shell-browser-sexprs 23828
+   :max-shell-node-light-sexprs 26721
    :max-shell-jvm-light-sexprs 8250
    :max-shell-node-full-sexprs 21232
    :max-shell-jvm-full-sexprs 12142
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
-   :max-legacy-effect-maps 1187
+   :max-legacy-effect-maps 1186
    :max-effect-executors 10
    :max-total-atoms 108
    :max-crypto-atoms 71
@@ -81,12 +81,12 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 118
-   :max-reachable-node-light 118
+   :max-reachable-browser 105
+   :max-reachable-node-light 106
    :max-reachable-node-full 113
    :max-reachable-jvm-light 123
-   :max-forbidden-browser 8
-   :max-forbidden-node-light 8
+   :max-forbidden-browser 1
+   :max-forbidden-node-light 2
    :max-forbidden-node-full 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430

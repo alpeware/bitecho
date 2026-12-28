@@ -12,7 +12,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as core-data]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -20,6 +19,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as phys-receipt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
@@ -2062,7 +2062,7 @@
                             (contains? rpc-ctx :envelope-v2-read?))
                        (assoc :envelope-v2-read? (boolean (:envelope-v2-read? rpc-ctx))))
          u-res (when (some? raw-input)
-                 (core-mesh/unwrap-authenticated-agent-event-detailed raw-input unwrap-opts))
+                 (env2/unwrap-authenticated-agent-event-detailed raw-input unwrap-opts))
          inner (when (:ok? u-res) (:event u-res))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        (cond-> {:handled? false}

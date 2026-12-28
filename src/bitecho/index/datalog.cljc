@@ -11,7 +11,6 @@
    - Monotonic invalidation parity: every overwrite, tombstone, revocation, or subnet
      update retracts prior entity datoms before asserting the new state."
   (:require [bitecho.core.storage :as storage]
-            [bitecho.economy.cell-shadow :as cell-shadow]
             [clojure.set :as set]
             [clojure.string :as str]
             [datalog.btree :as btree]
@@ -525,8 +524,12 @@
                           (let [[sub bid] (split-k k entry :bounty/subnet)
                                 esc? (if (contains? entry :escrowed?)
                                        (boolean (:escrowed? entry))
-                                       (boolean (or (cell-shadow/get-bounty state [sub bid])
-                                                    (cell-shadow/get-bounty state bid))))]
+                                       (boolean
+                                        (or (get (:bounty-escrows state) [sub bid])
+                                            (get (:bounty-escrows state) bid)
+                                            (some #(and (= :bounty-escrow (:origin-kind %)) (= :live (:status %))
+                                                        (#{(str [sub bid]) (str bid)} (:origin-id %)))
+                                                  (vals (or (:cells state) (get-in state [:cell-shadow :cells])))))))]
                             (upsert-bounty ri sub bid (assoc entry :escrowed? esc?)))))
           ;; 10. Governance BIPs (BIP-034 PR 3, supports both [subnet id] and bare id keys)
           ri10 (reduce-m ri9 (get-in state [:governance :bips])

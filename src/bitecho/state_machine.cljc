@@ -26,6 +26,8 @@
             [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.kernel :as kernel]
             [bitecho.murmur.core :as murmur]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
@@ -5689,3 +5691,76 @@
          :refund-rollup-escrow (apply-refund-rollup-escrow state event)
          :transition-physics-receipt-policy (apply-transition-physics-receipt-policy state event)
          {:state state :commands []})))))
+
+;; =============================================================================
+;; Kernel `:chain/*` Verb Registration (Inverted from `bitecho.kernel` in BIP-060 Wave 1B)
+;; =============================================================================
+
+(def ^:private trusted-chain-ingress
+  "Vector 2175 Condition 2: Explicit trusted validator/system ingress channels permitted to invoke `:chain/event` and `:chain/tx`."
+  #{:wire :timer :boot :internal :rpc})
+
+(def ^:private trusted-consensus-chain-ingress
+  "Lumen 926 L1: Narrowed consensus ingress set excluding `:rpc` for `:chain/{tick,propose,vote}`."
+  #{:wire :timer :boot :internal})
+
+(def mount-chain
+  "Slice P1-A: Mounts `handle-event` at `[:durable :chain]` via
+   `bitecho.fx/mount` + `bitecho.fx/lift-commands-result`."
+  (fx/mount [:durable :chain]
+            (fn [chain-st event]
+              (fx/lift-commands-result (handle-event chain-st (:sm-event event))))
+            {:init-fn (fn [] (init-state [] ""))}))
+
+(defn- apply-chain-event
+  ([state event sm-event]
+   (apply-chain-event state event sm-event trusted-chain-ingress))
+  ([state event sm-event allowed-ingress]
+   (if-not (contains? allowed-ingress (:ingress event))
+     [state [{:fx/type :fx/diagnose
+              :code :chain-untrusted-ingress
+              :op (:op event)
+              :ingress (:ingress event)}]]
+     (mount-chain state {:sm-event sm-event}))))
+
+(defmethod kernel/apply-verb :chain/event
+  [state event]
+  (apply-chain-event state event (:event event)))
+
+(defmethod kernel/apply-verb :chain/tick
+  [state event]
+  (apply-chain-event
+   state
+   event
+   (cond-> (assoc (or (:event event) {}) :type :tick)
+     (and (some? (:rng event)) (nil? (:rng (:event event))))
+     (assoc :rng (:rng event)))
+   trusted-consensus-chain-ingress))
+
+(defmethod kernel/apply-verb :chain/propose
+  [state event]
+  (apply-chain-event
+   state
+   event
+   (cond-> (assoc (or (:event event) {}) :type :receive-propose)
+     (some? (:block event)) (assoc :block (:block event))
+     (some? (:sender event)) (assoc :sender (:sender event)))
+   trusted-consensus-chain-ingress))
+
+(defmethod kernel/apply-verb :chain/vote
+  [state event]
+  (apply-chain-event
+   state
+   event
+   (cond-> (assoc (or (:event event) {}) :type :receive-vote)
+     (some? (:vote event)) (assoc :vote (:vote event))
+     (some? (:sender event)) (assoc :sender (:sender event)))
+   trusted-consensus-chain-ingress))
+
+(defmethod kernel/apply-verb :chain/tx
+  [state event]
+  (let [ev (or (:event event) {})]
+    (apply-chain-event
+     state
+     event
+     (if (:type ev) ev (assoc ev :type :receive-receipt)))))

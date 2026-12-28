@@ -17,12 +17,12 @@
        `:escrow`), boot-time active reserve sweep, torn-tail truncation vs interior-corruption halt,
        and escrow refund guard (`can-refund-escrow?`)."
   (:require
-   [bitecho.core.storage :as core-storage]
+   [bitecho.config.flags :as flags]
    [bitecho.crypto :as crypto]
    [bitecho.crypto.pqc :as pqc]
    [bitecho.crypto.principal :as principal]
-   [bitecho.economy.cell-shadow :as cell-shadow]
    [bitecho.fressian :as fressian]
+   [bitecho.hub.common :as hub-common]
    [bitecho.physics.receipt :as receipt]
    [bitecho.rpc.registry :as registry]
    [bitecho.storage.chunk-constants :as chunk-const]
@@ -92,11 +92,7 @@
   [(bump-gw-diag state reason)
    [(diag reason extra)]])
 
-(defn- norm-str
-  [v]
-  (when (some? v)
-    (let [s (str/trim (str v))]
-      (when-not (str/blank? s) s))))
+(def ^:private norm-str hub-common/svc-norm-str)
 
 (defn safe-ech-int?
   "True iff `x` is a non-negative integer within `[0, max-safe-integer]`."
@@ -114,41 +110,11 @@
   [payload]
   (registry/canonical-payload-sha256 payload))
 
-(defn compute-local-service-spec-hash
-  "BIP-057 §4.2 (`Axiom L1`): Canonical Phase 1 `local-service-spec-hash`."
-  [{:keys [service-id version manifest-cid ops settlement-mode recipient-principal]}]
-  (crypto/sha256-hex
-   (fressian/encode-canonical
-    ["bitecho-rpc-local-spec-v1"
-     {:service-id (str service-id)
-      :version (long (or version 1))
-      :manifest-cid (chunk-const/normalize-cid64 manifest-cid)
-      :ops (vec (sort (map str (or ops []))))
-      :settlement-mode settlement-mode
-      :recipient-principal (rpc/canonical-principal-str recipient-principal)}])))
+(def compute-local-service-spec-hash "Re-export of `bitecho.hub.common/compute-local-service-spec-hash`." hub-common/compute-local-service-spec-hash)
 
-(defn make-quote
-  "Constructs a canonical `bitecho.rpc.quote/v1` map."
-  [{:keys [service-id op manifest-cid descriptor-hash pricing-model max-price-ech
-           settlement-mode recipient-principal quoted-epoch quote-expires-epoch]}]
-  {:schema quote-schema
-   :service-id (str service-id)
-   :op op
-   :manifest-cid (chunk-const/normalize-cid64 manifest-cid)
-   :descriptor-hash (chunk-const/normalize-cid64 descriptor-hash)
-   :pricing-model (or pricing-model :flat)
-   :max-price-ech (long (or max-price-ech 0))
-   :settlement-mode settlement-mode
-   :recipient-principal (when recipient-principal (rpc/canonical-principal-str recipient-principal))
-   :quoted-epoch (long (or quoted-epoch 0))
-   :quote-expires-epoch (long (or quote-expires-epoch 0))})
+(def make-quote "Re-export of `bitecho.hub.common/make-quote`." hub-common/make-quote)
 
-(defn compute-quote-hash
-  "Canonical SHA-256 hex digest of a `bitecho.rpc.quote/v1` map."
-  [quote-map]
-  (crypto/sha256-hex
-   (fressian/encode-canonical
-    ["bitecho-rpc-quote-v1" (make-quote quote-map)])))
+(def compute-quote-hash "Re-export of `bitecho.hub.common/compute-quote-hash`." hub-common/compute-quote-hash)
 
 (defn canonical-caller-auth-payload
   "Canonical signing payload for `:caller-auth` binding `[req-id payload-sha256]` (`Axiom M1`)."
@@ -1086,13 +1052,7 @@
   [k]
   (if (string? k) (keyword (str/replace (str/replace (str/trim k) #"^:+" "") "_" "-")) k))
 
-(defn- norm-enum-kw
-  [v]
-  (cond
-    (keyword? v) v
-    (string? v) (let [s (str/replace (str/trim v) #"^:+" "")]
-                  (when-not (str/blank? s)
-                    (apply keyword (str/split s #"/" 2))))))
+(def ^:private norm-enum-kw hub-common/svc-norm-enum-kw)
 
 (defn- norm-map
   [m]
@@ -1126,13 +1086,7 @@
                                                          (map? (:principal-proof c))
                                                          (update :principal-proof normalize-proof-map)))))))
 
-(defn- canonical-principal-key
-  "Normalizes 88-hex Ed25519 SPKI, 64-hex raw Ed25519, ech1, and echp1 principals to a canonical lowercase form."
-  [v]
-  (when-let [s (norm-str v)]
-    (or (principal/canonical-raw32-hex s)
-        (principal/canonical-principal-id s {:allow-v0? true})
-        (str/lower-case s))))
+(def ^:private canonical-principal-key hub-common/svc-canonical-principal)
 
 (defn resolve-local-channel-meta
   "BIP-057 Phase 1b/2 (`Axiom L2`, `Lumen H2/L3`, `Prism L2`): Derives `:channel-cap`,
@@ -1152,7 +1106,7 @@
                            (and ch-id (sequential? %)) (some (fn [e] (when (= (:dac-id e) ch-id) e)) %))
          faucet-entry (find-entry (:faucet-spend-dacs core-st))
          spend-entry (find-entry (:spend-dacs core-st))
-         escrow-entry (cell-shadow/resolve-voucher-channel core-st ch-id)
+         escrow-entry (flags/resolve-voucher-channel core-st ch-id)
          dac-entry (or spend-entry faucet-entry)
          revoked-set (set (or (:revoked-dacs core-st) #{}))
          dac-revoked? (or (true? (:revoked? dac-entry))
@@ -1233,9 +1187,7 @@
                                 (:manifest-cid s) (assoc :manifest-cid (:manifest-cid s))
                                 (:recipient-principal s) (assoc :recipient-principal (:recipient-principal s))))))})
 
-(def max-quote-ttl-epochs
-  "BIP-057 Phase 2 (`Axiom L2`, `Lumen L1`): Canonical upper bound for dry-run quote TTL (epochs)."
-  120)
+(def max-quote-ttl-epochs "Re-export of `bitecho.hub.common/max-quote-ttl-epochs`." hub-common/max-quote-ttl-epochs)
 
 (defn list-registered-services
   "BIP-057 Phase 2 (`Lumen H2`): Purely lists registered gateway services for `ctl service list`.
@@ -1287,119 +1239,9 @@
          :quote q
          :quote-hash (compute-quote-hash q)}))))
 
-(defn resolve-remote-rpc-services
-  "BIP-057 Phase 2 (`Lumen H2/H_r2_1`, `Axiom L2`): Purely resolves verified `:capability/rpc-service`
-   descriptors from `core-st` (`:capabilities` + `:capability-blobs`/`:blobs`), verifying each
-   descriptor fail-closed via `core-storage/unpack-capability-descriptor` (including `<= 192 KiB`
-   cap & 3-way authority binding).
-   - Computes `:descriptor-hash` via `(or (:descriptor-hash s) (compute-local-service-spec-hash s))`
-     so remote quotes match provider `admit-paid-rpc` verbatim, preserving `:capability-cid (:cid unp)`.
-   - Dedupes by `[canonical-provider service-id]` keeping the highest `:seq` descriptor."
-  ([core-st]
-   (resolve-remote-rpc-services core-st nil))
-  ([core-st {:keys [peer subnet-id]}]
-   (let [peer-canon (canonical-principal-key peer)
-         sub-filter (norm-str subnet-id)
-         caps-map (or (:capabilities core-st) {})
-         blobs-map (merge (or (:blobs core-st) {}) (or (:capability-blobs core-st) {}))
-         raw-entries
-         (->> caps-map
-              (keep (fn [[k ptr]]
-                      (let [ptr-map (if (and (map? ptr) (:pointer ptr)) (:pointer ptr) ptr)
-                            sub-k (if (vector? k) (first k) (:pointer/subnet ptr-map))
-                            path-k (if (vector? k) (second k) (:pointer/path ptr-map))
-                            cid (:pointer/target ptr-map)
-                            blob (when cid (get blobs-map cid))]
-                        (when (and (map? ptr-map) (map? blob)
-                                   (or (nil? sub-filter) (= sub-filter (str sub-k))))
-                          (let [unp (core-storage/unpack-capability-descriptor
-                                     {:blob blob :pointer ptr-map :expected-path path-k})]
-                            (when (and (:ok? unp)
-                                       (= :capability/rpc-service (get-in unp [:capability :capability/type])))
-                              (let [prov (:capability/provider (:capability unp))
-                                    prov-canon (canonical-principal-key prov)
-                                    seq-num (long (or (:seq unp) (:pointer/seq ptr-map) 0))]
-                                (when (or (nil? peer-canon) (= peer-canon prov-canon))
-                                  (let [svcs (get-in unp [:capability :capability/metadata :rpc-services])]
-                                    (keep (fn [s]
-                                            (let [ops-raw (:ops s)
-                                                  ops-norm (when (and (sequential? ops-raw) (seq ops-raw))
-                                                             (let [ks (mapv norm-enum-kw ops-raw)]
-                                                               (when (every? keyword? ks) ks)))
-                                                  ver (:version s)
-                                                  ver-ok? (and (integer? ver) (pos? (long ver)))
-                                                  raw-dh (:descriptor-hash s)
-                                                  dh-ok? (or (nil? raw-dh)
-                                                             (and (string? raw-dh)
-                                                                  (boolean (re-matches #"[0-9a-fA-F]{64}" raw-dh))))]
-                                              (when (and (map? s)
-                                                         (string? (:service-id s))
-                                                         (not (str/blank? (:service-id s)))
-                                                         ver-ok?
-                                                         ops-norm
-                                                         dh-ok?
-                                                         (safe-ech-int? (or (:price-ech s) 0)))
-                                                (let [s-norm (assoc s :ops ops-norm :version (long ver))
-                                                      dhash (or raw-dh
-                                                                (compute-local-service-spec-hash s-norm))]
-                                                  (assoc s-norm
-                                                         :provider prov
-                                                         :provider-canon prov-canon
-                                                         :subnet-id (str sub-k)
-                                                         :descriptor-hash dhash
-                                                         :capability-cid (:cid unp)
-                                                         :descriptor-seq seq-num
-                                                         :advertise? true)))))
-                                          (or svcs [])))))))))))
-              (apply concat))
-         deduped (reduce (fn [acc item]
-                           (let [dk [(:provider-canon item) (:service-id item)]
-                                 prev (get acc dk)]
-                             (if (or (nil? prev)
-                                     (> (long (:descriptor-seq item)) (long (:descriptor-seq prev))))
-                               (assoc acc dk item)
-                               acc)))
-                         {}
-                         raw-entries)]
-     (->> (vals deduped)
-          (mapv #(dissoc % :provider-canon))
-          (sort-by #(vector (str (:provider %)) (str (:service-id %))))
-          vec))))
+(def resolve-remote-rpc-services "Re-export of `bitecho.hub.common/resolve-remote-rpc-services`." hub-common/resolve-remote-rpc-services)
 
-(defn dry-run-quote-remote-service
-  "BIP-057 Phase 2 (`Lumen H2`): Purely computes a canonical `:bitecho.rpc.quote/v1` dry-run quote
-   from a peer's verified `:capability/rpc-service` descriptor in `core-st`. NEVER falls back to
-   local `:service-gateway`."
-  [core-st {:keys [peer service-id op subnet-id current-epoch ttl-epochs]}]
-  (let [sid (norm-str service-id)
-        op-kw (norm-enum-kw op)
-        cur-ep (long (or current-epoch 0))
-        ttl (max 1 (min max-quote-ttl-epochs (long (or ttl-epochs max-quote-ttl-epochs))))
-        remote-svcs (resolve-remote-rpc-services core-st {:peer peer :subnet-id subnet-id})
-        svc (first (filter #(= sid (:service-id %)) remote-svcs))]
-    (cond
-      (nil? svc)
-      {:ok? false :error :rpc-service-not-registered :service-id sid :peer peer}
-
-      (not (some #(= % op-kw) (:ops svc)))
-      {:ok? false :error :rpc-op-not-registered :service-id sid :op op-kw :peer peer}
-
-      :else
-      (let [q (make-quote {:service-id sid
-                           :op op-kw
-                           :manifest-cid (:manifest-cid svc)
-                           :descriptor-hash (:descriptor-hash svc)
-                           :pricing-model (or (:pricing-model svc) :flat)
-                           :max-price-ech (long (or (:price-ech svc) 0))
-                           :settlement-mode (or (:settlement-mode svc) :burn)
-                           :recipient-principal (:recipient-principal svc)
-                           :quoted-epoch cur-ep
-                           :quote-expires-epoch (+ cur-ep ttl)})]
-        {:ok? true
-         :peer (:provider svc)
-         :subnet-id (:subnet-id svc)
-         :quote q
-         :quote-hash (compute-quote-hash q)}))))
+(def dry-run-quote-remote-service "Re-export of `bitecho.hub.common/dry-run-quote-remote-service`." hub-common/dry-run-quote-remote-service)
 
 ;; =============================================================================
 ;; 8. Phase 3 Pilot: Native `:datalog-query` Mode B (`100 ECH`/read) Convergence
@@ -1556,37 +1398,6 @@
         reg-diags (filterv #(= :diagnose (:effect %)) reg-fx)]
     (assoc st' :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))))
 
-(defn- kw-str [x] (if (keyword? x) (subs (str x) 1) (str x)))
+(def format-service-wire "Re-export of `bitecho.hub.common/format-service-wire`." hub-common/format-service-wire)
 
-(defn- pick-wire-keys
-  [m ks]
-  (reduce #(assoc %1 (str/replace (name %2) "-" "_") (get m %2)) {} ks))
-
-(defn format-service-wire
-  "Formats a service descriptor map into canonical JSON/wire string-keyed map."
-  ([s] (format-service-wire s nil))
-  ([s {:keys [advertise-override]}]
-   (cond-> (merge (pick-wire-keys s [:service-id :version :manifest-cid :price-ech :recipient-principal :descriptor-hash])
-                  {"ops" (mapv kw-str (:ops s))
-                   "pricing_model" (name (or (:pricing-model s) :flat))
-                   "settlement_mode" (name (or (:settlement-mode s) :burn))
-                   "advertise" (if (some? advertise-override) advertise-override (boolean (:advertise? s)))})
-     (:provider s) (assoc "provider" (:provider s))
-     (:subnet-id s) (assoc "subnet_id" (:subnet-id s)))))
-
-(defn format-quote-response-wire
-  "Formats a `dry-run-quote-*` result into canonical JSON/wire response map."
-  [q-res sid]
-  (if (:ok? q-res)
-    (let [q (:quote q-res)]
-      (cond-> {"ok" true
-               "quote_hash" (:quote-hash q-res)
-               "quote" (merge (pick-wire-keys q [:service-id :manifest-cid :descriptor-hash :max-price-ech
-                                                 :recipient-principal :quoted-epoch :quote-expires-epoch])
-                              {"schema" (kw-str (:schema q))
-                               "op" (kw-str (:op q))
-                               "pricing_model" (name (:pricing-model q))
-                               "settlement_mode" (name (:settlement-mode q))})}
-        (:peer q-res) (assoc "peer" (:peer q-res))
-        (:subnet-id q-res) (assoc "subnet_id" (:subnet-id q-res))))
-    {"ok" false "error" (name (or (:error q-res) :rpc-quote-failed)) "service_id" sid}))
+(def format-quote-response-wire "Re-export of `bitecho.hub.common/format-quote-response-wire`." hub-common/format-quote-response-wire)

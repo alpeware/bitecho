@@ -17,7 +17,6 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
@@ -36,6 +35,7 @@
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -2326,7 +2326,7 @@
     (reset! conn-atom new-conn)
     #?(:cljs
        (let [dc (:channel new-conn)
-             wire-bytes (core-mesh/encode-agent-envelope-wire env)]
+             wire-bytes (env2/encode-agent-envelope-wire env)]
          (if (and dc (= (.-readyState dc) "open"))
            (try
              (.send dc wire-bytes)
@@ -3441,7 +3441,7 @@
 
 (defn sign-wire-rpc-envelope
   "Wraps a canonical `:rpc-req` map in an ML-DSA-65 signed Envelope v2 (`:v 2`)
-   accepted by `core-mesh/unwrap-authenticated-agent-event` on full-node DataChannel/UDP listeners.
+   accepted by `env2/unwrap-authenticated-agent-event` on full-node DataChannel/UDP listeners.
    Returns `nil` fail-closed when `pubkey-hex` or `privkey`/signer is missing."
   ([rpc-req pubkey-hex privkey]
    (sign-wire-rpc-envelope rpc-req pubkey-hex privkey nil))
@@ -3462,8 +3462,8 @@
                                  :signer-pk (:public-key dkp)
                                  :signer-sk (:private-key dkp)
                                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))
-           wres (core-mesh/wrap-agent-event-detailed clean pubkey-hex privkey nil
-                                                     (assoc (or opts {}) :mldsa65-signer pqc-signer :envelope-v2-emit? true))]
+           wres (env2/wrap-agent-event-detailed clean pubkey-hex privkey nil
+                                                (assoc (or opts {}) :mldsa65-signer pqc-signer :envelope-v2-emit? true))]
        (when (and (:ok? wres) (map? (:envelope wres)))
          (:envelope wres))))))
 

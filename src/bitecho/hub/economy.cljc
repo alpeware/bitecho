@@ -5,7 +5,6 @@
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
    - Mounted into `bitecho.kernel` at `[:durable :hub/economy]` via `bitecho.fx/mount`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.executor :as executor]
@@ -328,7 +327,7 @@
         {:keys [network-uri network-genesis-cid]} (effective-network-domain state)
         eff-nonce (str (or nonce
                            (str cur-ep "-" amount "-" (count (or (:used-spend-dac-nonces state) #{})))))
-        tuple (vault/dac-spend-signing-tuple
+        tuple (account/dac-spend-signing-tuple
                {:network-uri network-uri
                 :network-genesis-cid network-genesis-cid
                 :dac-id (str dac-id)
@@ -965,8 +964,8 @@
   "D4: Pure `/ctl` handler inspecting local/chartered `bitecho.circles.vault` state
    and exact 7-bucket conservation."
   [state _cmd-map]
-  (let [vst (or (:vault-state state) (vault/init-vaults-state {}))
-        cons-chk (vault/verify-7-bucket-conservation vst)
+  (let [vst (or (:vault-state state) (account/init-vaults-state {}))
+        cons-chk (account/verify-7-bucket-conservation vst)
         vaults-map (into {}
                          (map (fn [[vid v]]
                                 [(str vid)
@@ -1086,7 +1085,7 @@
 
 (defn exec-vault-create
   "BIP-038 Gate 3 + Gate G-A (`S-GC-1`): Pure `/ctl` handler creating a persistent consensus vault
-   (`:vault-create`). Signs `vault/vault-create-signing-tuple` with ML-DSA-65 `:principal-proof`
+   (`:vault-create`). Signs `account/vault-create-signing-tuple` with ML-DSA-65 `:principal-proof`
    (`:context :tx`) for rotated `echp1...` principals (or classical Ed25519 `:signature` for
    unrotated accounts) and emits a consensus `:vault-create` envelope to validators."
   ([state cmd-map privkey-bytes]
@@ -1112,13 +1111,13 @@
                          (crypto/sha256-hex (fressian/utf8->bytes (str "vault:" vault-id ":" payer-pk))))]
      (cond
        (or (not (string? vault-id)) (str/blank? vault-id)) (err-reply state "missing-vault-id")
-       (< amount vault/default-min-vault-balance-ech)
-       (ok-reply state {"ok" false "error" "vault-below-min-balance" "min_balance" vault/default-min-vault-balance-ech})
+       (< amount account/default-min-vault-balance-ech)
+       (ok-reply state {"ok" false "error" "vault-below-min-balance" "min_balance" account/default-min-vault-balance-ech})
        (and rotated? (not has-mldsa?)) (err-reply state "missing-mldsa65-keypair" :vault-create-missing-mldsa65-keypair)
        (and (not rotated?) (nil? privkey-bytes)) (err-reply state "missing-privkey")
        :else
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
-             tuple (vault/vault-create-signing-tuple
+             tuple (account/vault-create-signing-tuple
                     {:network-uri network-uri :network-genesis-cid network-genesis-cid
                      :vault-id (str vault-id) :entity-uri entity-uri :custody-bucket custody-bucket
                      :puzzle-hash puzzle-hash :payer payer-pk :balance amount :created-epoch cur-ep})
@@ -1166,7 +1165,7 @@
 
        (and (string? vault-id) (not (str/blank? vault-id)))
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
-             tuple (vault/dac-issue-signing-tuple
+             tuple (account/dac-issue-signing-tuple
                     {:network-uri network-uri :network-genesis-cid network-genesis-cid
                      :dac-id (str dac-id) :vault-id (str vault-id) :holder-pubkey (str holder-pk)
                      :max-per-epoch-bps max-bps :issued-epoch cur-ep :expires-epoch exp-ep})
@@ -1329,8 +1328,8 @@
        (or (nil? dac-id) (str/blank? (str dac-id))) (err-reply state "missing-dac-id")
        (and (string? vault-id) (not (str/blank? vault-id)))
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
-             tuple (vault/dac-revoke-signing-tuple {:network-uri network-uri :network-genesis-cid network-genesis-cid
-                                                    :dac-id (str dac-id) :vault-id (str vault-id)})
+             tuple (account/dac-revoke-signing-tuple {:network-uri network-uri :network-genesis-cid network-genesis-cid
+                                                      :dac-id (str dac-id) :vault-id (str vault-id)})
              pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
              payload (cond-> {:type :vault-spend-dac-revoke :dac-id (str dac-id) :vault-id (str vault-id)
                               :signer-pubkey (:pubkey state)

@@ -13,6 +13,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
+            [bitecho.kernel :as kernel]
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
@@ -414,3 +415,41 @@
    Atomic: Cell failure preserves pre-credit state."
   [state params]
   (run-htlc-consume state :sender refund-htlc :refund params))
+
+;; =============================================================================
+;; Kernel Verb Registration (Inverted from `bitecho.kernel` in BIP-060 Wave 1B)
+;; =============================================================================
+
+(defn- apply-kernel-htlc
+  [state event auth-k op-fn ok-ev-type ok-ev-fn]
+  (if (and auth-k (not (kernel/bridge-principal-authorized? state event (get event auth-k))))
+    [state [{:fx/type :fx/diagnose
+             :code :bridge-unauthorized-principal
+             :op (:op event)}]]
+    (let [cfg (get-in state [:durable :bridge/config])
+          eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
+          htlc-ledger (or (get-in state [:durable :bridge/htlc]) (init-htlc-ledger))
+          res (op-fn htlc-ledger (assoc event :current-epoch eff-epoch))]
+      (if (:ok? res)
+        [(assoc-in state [:durable :bridge/htlc] (:ledger res))
+         [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event (assoc (ok-ev-fn event res) :type ok-ev-type)}]]
+        [state [{:fx/type :fx/diagnose
+                 :code (:error res)
+                 :detail (dissoc res :ok? :error)}]]))))
+
+(defmethod kernel/apply-verb :bridge/htlc-lock
+  [state event]
+  (apply-kernel-htlc state event :sender lock-htlc :bridge/htlc-locked
+                     (fn [ev _] {:htlc-id (:htlc-id ev) :amount (:amount ev)})))
+
+(defmethod kernel/apply-verb :bridge/htlc-claim
+  [state event]
+  (apply-kernel-htlc state event :caller claim-htlc :bridge/htlc-claimed
+                     (fn [_ res] {:htlc-id (:htlc-id res) :amount (:amount res)})))
+
+(defmethod kernel/apply-verb :bridge/htlc-refund
+  [state event]
+  (apply-kernel-htlc state event nil refund-htlc :bridge/htlc-refunded
+                     (fn [_ res] {:htlc-id (:htlc-id res) :amount (:amount res)})))

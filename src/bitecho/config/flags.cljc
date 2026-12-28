@@ -575,3 +575,67 @@
                :envelope-v2-emit? false :envelope-v2-pin-enforce? false}
               (assoc resolved :envelope-v2-pin-enforce? enf?
                      :pin-status (if enf? :enforcing :disabled)))))))))
+
+(def valid-cell-modes
+  "Ratified 4-state default-OFF Cell-Shadow lifecycle modes."
+  #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
+
+(defn- cell-schema-v3?
+  [s]
+  (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
+
+(defn consensus-requires-cutover?
+  "Returns true iff consensus/snapshot state carries Schema v3+ or non-empty Cell tables."
+  [state]
+  (boolean (and (map? state)
+                (or (cell-schema-v3? state) (seq (:cells state)) (seq (:rev-by-origin state)) (seq (:cell-nullifiers state))))))
+
+(defn resolve-cell-mode
+  "Single-authority Cell lifecycle mode resolver across `state`."
+  [state]
+  (let [m (when (map? state)
+            (or (:cell-shadow-mode state)
+                (get-in state [:config :cell-shadow-mode])
+                (get-in state [:cell-shadow :mode])))]
+    (cond
+      (contains? valid-cell-modes m) m
+      (not (map? state)) :disabled
+      (or (cell-schema-v3? state)
+          (and (consensus-requires-cutover? state)
+               (not (some #(seq (get-in state %))
+                          [[:escrows] [:bounty-escrows] [:vaults] [:rollup-ledger :escrows] [:durable :bridge/htlc :htlcs]]))))
+      :active-cutover
+      :else :disabled)))
+
+(defn project-voucher-channel-from-cell
+  "Projects a legacy rollup escrow channel map from a `:voucher-channel` Cell."
+  [c]
+  (when (and (map? c) (= :voucher-channel (:origin-kind c)))
+    (let [m (or (:meta c) {}) rem-a (long (or (:amount c) 0)) cap (long (or (:cap m) rem-a))
+          base {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
+                :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
+                :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
+                :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
+                :refunded? (not= :live (:status c))}]
+      (if-some [gc (:genesis-cid m)] (assoc base :genesis-cid gc) base))))
+
+(defn cell-by-origin
+  "Returns the `:live` Cell for `[origin-kind origin-id]` from `state-or-sh`, or nil."
+  [s ok oid]
+  (when (and (map? s) (some? oid))
+    (let [id (str oid)
+          cs (or (:cells s) (get-in s [:cell-shadow :cells]) {})
+          bo (or (:by-origin s) (get-in s [:cell-shadow :by-origin]))
+          hit (when (map? bo) (get cs (get bo [ok id])))
+          live? #(and (map? %) (= :live (:status %)) (= ok (:origin-kind %)) (= id (:origin-id %)))]
+      (if (live? hit) hit (some #(when (live? %) %) (vals cs))))))
+
+(defn resolve-voucher-channel
+  "Resolves a rollup escrow channel entry from `:cells` when `:active-cutover`, else legacy maps."
+  [st ch-id]
+  (when (and (map? st) (string? ch-id) (not (str/blank? ch-id)))
+    (if (= :active-cutover (resolve-cell-mode st))
+      (or (some-> (cell-by-origin st :voucher-channel ch-id) project-voucher-channel-from-cell)
+          (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id)))
+      (let [m (or (:escrow-channels st) (get-in st [:rollup-ledger :escrows]))]
+        (when (map? m) (get m ch-id))))))

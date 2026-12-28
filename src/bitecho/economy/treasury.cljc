@@ -38,20 +38,9 @@
    (26,280 1-hour epochs = 94,608,000,000 ms)."
   (* default-bootstrap-sunset-epoch default-epoch-length-ms))
 
-(defn default-bootstrap-sunset-epoch-for-length
-  "Computes the epoch-duration-aware 3-year bootstrap sunset epoch count for `epoch-length-ms`:
-     max(1, ceil(26280 * 3600000 / epoch-length-ms))
-   Preserves >= 3 years wall-clock duration across any epoch length:
-     - 3,600,000 ms (1h)  -> 26,280
-     -    10,000 ms (10s) -> 9,460,800
-     -    12,000 ms (12s) -> 7,884,000
-   Falls back to `default-bootstrap-sunset-epoch` (26,280) when `epoch-length-ms` is nil or non-positive."
-  [epoch-length-ms]
-  (if (and (number? epoch-length-ms) (pos? epoch-length-ms))
-    (let [len-ms (max 1 (long epoch-length-ms))
-          num default-bootstrap-sunset-duration-ms]
-      (max 1 (long (quot (+ num (dec len-ms)) len-ms))))
-    default-bootstrap-sunset-epoch))
+(def default-bootstrap-sunset-epoch-for-length
+  "Re-export of `bitecho.economy.account/default-bootstrap-sunset-epoch-for-length`."
+  account/default-bootstrap-sunset-epoch-for-length)
 
 (defn effective-bootstrap-sunset-epoch
   "Resolves the effective `:bootstrap-sunset-epoch`.

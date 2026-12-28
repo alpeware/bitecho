@@ -10,7 +10,6 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
@@ -19,7 +18,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -35,6 +33,7 @@
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.identity-shared :as id-shared]
@@ -745,7 +744,7 @@
           relay-url envelope opts
           {:bytes-pred fressian/bytes?
            :bytes->hex fressian/bytes->hex
-           :encode-map core-mesh/encode-agent-envelope-wire
+           :encode-map env2/encode-agent-envelope-wire
            :post-json! (fn [spec timeout-ms on-res]
                          (http-post-json!
                           (:url spec) (js/JSON.stringify (clj->js (:body-map spec))) timeout-ms
@@ -2519,7 +2518,7 @@
 (defn- wrap-v2-detailed-or-diag!
   [req pk priv sa ident opts]
   (let [r (hub-dispatch/wrap-agent-event-with-opts
-           core-mesh/wrap-agent-event-detailed req pk priv nil
+           env2/wrap-agent-event-detailed req pk priv nil
            (ln-shared/build-outbound-env2-opts sa ident opts opts))]
     (when-not (:ok? r)
       (let [d (or (:diagnose r) {:effect :diagnose :type :diagnose :reason (or (:error r) :env2-sign-failed)})]
@@ -2605,7 +2604,7 @@
               (let [final-res (transport-rpc/make-rpc-res (:req-id req) false {} (or (:error w-res) :env2-sign-failed))]
                 (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
                 (cb final-res))
-              (let [wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w-res))
+              (let [wire-bytes (env2/encode-agent-envelope-wire (:envelope w-res))
                     body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
                 (http-post-json!
                  endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
@@ -3958,7 +3957,7 @@
 (declare verify-node-boot-trusted-root!)
 
 (defn- start-light-node-auto-updater!
-  "P-UPD-1 / D40.1: Runs the generation-tagged `deploy/reduce-light-update-tick` polling loop
+  "P-UPD-1 / D40.1: Runs the generation-tagged `state-root/reduce-light-update-tick` polling loop
    for Node.js light nodes (`serve` mode). Verifies pointer signature + monotonic version +
    SHA-256 == CID, runs async pre-swap `--version` health check, atomically swaps bundle (with
    `.lkg` rollback backup), emits structured JSONL events, and exits cleanly (`0`) for
@@ -3993,7 +3992,7 @@
            policy-path (when (non-blank-str? state-dir)
                          (.join node-path state-dir "updater-policy.edn"))
            persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
-                           (deploy/parse-persisted-updater-policy-str
+                           (state-root/parse-persisted-updater-policy-str
                             (try (.readFileSync node-fs policy-path "utf8") (catch :default _ "{:unclosed"))))
            read-cur-epoch (fn []
                             (let [ep (get-in @light-runtime-telemetry-atom [:sync :finalized-epoch])]
@@ -4005,7 +4004,7 @@
                      :last-check-ms (.now js/Date)
                      :last-error nil
                      :disabled-reason nil})
-           init-cfg (deploy/build-updater-init-config-from-opts
+           init-cfg (state-root/build-updater-init-config-from-opts
                      opts
                      (cond-> {:node-id (or (:peer-id identity) "light-node")
                               :artifact-role :light-node
@@ -4019,7 +4018,7 @@
                        (not (contains? opts :prefer-manifest-first?))
                        (assoc :prefer-manifest-first? true)))
            _ (swap! process-runtime-atom assoc :updater
-                    {:state (deploy/init-light-updater-state init-cfg)
+                    {:state (state-root/init-light-updater-state init-cfg)
                      :staged-bytes nil
                      :staged-path nil
                      :stage-write-promise nil
@@ -4077,7 +4076,7 @@
             :fetch-mesh-chunks! (fn [eff dispatch!]
                                   (let [gen (:generation eff)
                                         cid (:cid eff)
-                                        chunk-bytes (or (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
+                                        chunk-bytes (or (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
                                         probe-ms (or (:probe-timeout-ms eff) 3000)
                                         chunk-ms (or (:chunk-timeout-ms eff) 5000)
                                         total-ms (or (:total-timeout-ms eff) 15000)
@@ -4085,7 +4084,7 @@
                                     (if-not (fn? send-fn)
                                       (dispatch! {:type :mesh-fetch-failed :cid cid :reason :mesh-disconnected :generation gen})
                                       (let [req-id (str "mesh-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (.now js/Date))
-                                            asm-atom (make-io-cell (deploy/init-mesh-chunk-assembly cid chunk-bytes))
+                                            asm-atom (make-io-cell (state-root/init-mesh-chunk-assembly cid chunk-bytes))
                                             settled? (make-io-cell false)
                                             chunk-timer (make-io-cell nil)
                                             total-timer (make-io-cell nil)
@@ -4106,7 +4105,7 @@
                                                                       (fail! :mesh-chunk-timeout))
                                                                    timeout-ms))
                                                           (try
-                                                            (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
+                                                            (let [req (state-root/build-mesh-chunk-request cid offset length req-id)
                                                                   pk-hex (or (:pubkey-hex identity) (:pubkey identity))
                                                                   w-res (wrap-v2-detailed-or-diag! req pk-hex (:privkey-bytes identity) (:state-atom opts) identity opts)]
                                                               (if (:ok? w-res)
@@ -4115,7 +4114,7 @@
                                                             (catch :default _ (fail! :mesh-send-failed))))
                                             on-chunk-res (fn [res]
                                                            (when (and (not @settled?) (= req-id (:req-id res)))
-                                                             (let [step (deploy/reduce-mesh-chunk-response @asm-atom res)]
+                                                             (let [step (state-root/reduce-mesh-chunk-response @asm-atom res)]
                                                                (cond
                                                                  (not (:ok? step)) (fail! (or (:error step) :mesh-chunk-error))
                                                                  (:done? step)
@@ -4175,9 +4174,9 @@
             :on-obs-record! (fn [eff]
                               (emit-json-line! {"event" "auto-update-obs" "transition" (name (or (get-in eff [:record :data :transition]) :unknown))} events-out))}
            dispatch! (fn dispatch! [ev]
-                       (let [effs (state-root/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
+                       (let [effs (state-root/swap-transition! updater-atom #(state-root/reduce-light-update-tick % ev))]
                          (doseq [eff effs]
-                           (deploy/dispatch-updater-effect! eff updater-io dispatch!))))
+                           (state-root/dispatch-updater-effect! eff updater-io dispatch!))))
            t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 15000)
            iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
        (fn []
@@ -5279,7 +5278,7 @@
                                             (try
                                               (let [w-res (wrap-v2-detailed-or-diag! req pk-hex (:privkey-bytes identity) state-atom identity opts)]
                                                 (if (:ok? w-res)
-                                                  (send-fn (core-mesh/encode-agent-envelope-wire (:envelope w-res)))
+                                                  (send-fn (env2/encode-agent-envelope-wire (:envelope w-res)))
                                                   (when (cas! settled false true)
                                                     (js/clearTimeout t)
                                                     (swap! process-runtime-atom update :rpc-wire-callbacks dissoc rid)

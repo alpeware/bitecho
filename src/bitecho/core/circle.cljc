@@ -21,29 +21,7 @@
   "X.509 SPKI DER hex prefix for raw 32-byte Ed25519 public keys."
   principal/ed25519-spki-prefix-hex)
 
-(defn normalize-spki-pubkey
-  "Canonicalizes an Ed25519 public key (64-char raw hex or 88-char SPKI DER hex,
-   in any case, or raw bytes) to lowercase 88-char SPKI DER hex. Returns nil if invalid."
-  [pk]
-  (let [raw-s (cond
-                (string? pk) (str/lower-case (str/trim pk))
-                (fressian/bytes? pk) (str/lower-case (basalt/bytes->hex pk))
-                :else nil)]
-    (when (string? raw-s)
-      (cond
-        (str/starts-with? raw-s "echp1")
-        (when (:ok? (bech32m/bech32m->principal raw-s)) raw-s)
-
-        (and (= 88 (count raw-s))
-             (str/starts-with? raw-s spki-ed25519-prefix)
-             (re-matches #"[0-9a-f]{88}" raw-s))
-        raw-s
-
-        (and (= 64 (count raw-s))
-             (re-matches #"[0-9a-f]{64}" raw-s))
-        (str spki-ed25519-prefix raw-s)
-
-        :else nil))))
+(def normalize-spki-pubkey "Re-export of `bitecho.crypto.principal/normalize-spki-pubkey`." principal/normalize-spki-pubkey)
 
 (defn valid-spki-pubkey?
   "Returns true iff pk is a canonical lowercase 88-char SPKI DER Ed25519 hex string
@@ -56,15 +34,7 @@
            (and (str/starts-with? pk "echp1")
                 (true? (:ok? (bech32m/bech32m->principal pk)))))))
 
-(defn dedup-spki-pubkeys
-  "Canonicalizes and deduplicates a collection of Ed25519 pubkeys into a deterministically
-   sorted vector of 88-char SPKI DER hex strings, eliminating 64-vs-88 duplicate-signer bypass."
-  [pubkeys]
-  (->> pubkeys
-       (keep normalize-spki-pubkey)
-       distinct
-       sort
-       vec))
+(def dedup-spki-pubkeys "Re-export of `bitecho.crypto.principal/dedup-spki-pubkeys`." principal/dedup-spki-pubkeys)
 
 (defn pubkey-cid
   "Computes the 64-char lowercase SHA-256 CID of a canonical 88-char SPKI DER pubkey."
@@ -72,17 +42,9 @@
   (when-let [spki (normalize-spki-pubkey pk)]
     (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes spki))))))
 
-(defn- valid-cid-64?
-  [s]
-  (and (string? s) (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim s))))))
+(def ^:private valid-cid-64? principal/desc-valid-cid-64?)
 
-(defn- diag-fail
-  ([reason]
-   (diag-fail reason {}))
-  ([reason detail]
-   {:ok? false
-    :error reason
-    :effects [(merge {:effect :diagnose :reason reason} detail)]}))
+(def ^:private diag-fail principal/desc-diag-fail)
 
 ;; =============================================================================
 ;; 2. Grow-Only Advisory Twin Registry (Blocker 6, INV-C5)
@@ -136,10 +98,7 @@
   "Minimum timelock window (168 epochs) for lost-key recovery."
   168)
 
-(defn descriptor-cid
-  "Computes the 64-char SHA-256 CID of a canonical Fressian-encoded descriptor."
-  [descriptor]
-  (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical descriptor)))))
+(def descriptor-cid "Re-export of `bitecho.crypto.principal/descriptor-cid`." principal/descriptor-cid)
 
 (defn descriptor-signing-tuple
   "Domain-separated canonical signing tuple for `:directory/entity-descriptor` v2:
@@ -251,15 +210,7 @@
                            {:context context :skip-context-wrap? true
                             :allow-v0? (boolean allow-v0?) :pqc-only? (not (boolean allow-v0?))}))))
 
-(defn- circle-quorum-count
-  [pks tuple sigs twins ctx]
-  (let [pqc? (boolean (:require-pqc-identity? ctx))]
-    (long (or (:verified-count
-               (principal/verify-threshold
-                pks tuple sigs 1
-                {:context :dac :skip-context-wrap? true :allow-v0? (not pqc?) :pqc-only? pqc?
-                 :advisory-twins twins :rotation-registry (:rotation-registry ctx)}))
-              0))))
+(def ^:private circle-quorum-count principal/quorum-threshold-count)
 
 (defn- valid-hierarchy-and-containment?
   [desc]
@@ -762,13 +713,7 @@
 ;; 6. In-Band `:root/validator-set-descriptor` & Cold-Root Recovery (Blocker 4)
 ;; =============================================================================
 
-(defn validator-set-signing-tuple
-  "Returns the domain-separated canonical signing tuple for `:root/validator-set-descriptor` v2."
-  [desc]
-  ["bitecho-validator-set-v2"
-   (str (:network-uri desc))
-   (str/lower-case (str (:network-genesis-cid desc)))
-   (dissoc desc :root-signatures)])
+(def validator-set-signing-tuple "Re-export of `bitecho.crypto.principal/validator-set-signing-tuple`." principal/validator-set-signing-tuple)
 
 (defn create-validator-set-descriptor
   "Creates and Root-signs a `:root/validator-set-descriptor` v2."
@@ -803,99 +748,11 @@
                    root-signers)]
     (assoc base :root-signatures sigs)))
 
-(defn verify-equivocation-proof?
-  "Verifies a fast-ejection equivocation proof: two distinct conflicting signed votes/proposals
-   by the same validator pubkey in the same epoch. Delegates signature verification to canonical
-   `bitecho.crypto.principal/verify-equivocation` (`Slice P2-B`)."
-  ([proof] (verify-equivocation-proof? proof {}))
-  ([proof opts]
-   (let [pk (normalize-spki-pubkey (:validator-pubkey proof))
-         ep (:epoch proof)
-         m1 (:message-1 proof)
-         s1 (:sig-1 proof)
-         m2 (:message-2 proof)
-         s2 (:sig-2 proof)]
-     (boolean
-      (and pk
-           (integer? ep)
-           (some? m1) (some? m2)
-           (or (string? s1) (map? s1))
-           (or (string? s2) (map? s2))
-           (:ok? (principal/verify-equivocation pk m1 s1 m2 s2 opts)))))))
+(def verify-equivocation-proof? "Re-export of `bitecho.crypto.principal/verify-equivocation-proof?`." principal/verify-equivocation-proof?)
 
-(def min-validator-activation-lead-epochs
-  "Minimum activation lead time in epochs for normal scheduled validator-set rotations
-   to preserve Streamlet 3-chain finality (BIP-026 §1.2 P2.2, B4)."
-  3)
+(def min-validator-activation-lead-epochs "Re-export of `bitecho.crypto.principal/min-validator-activation-lead-epochs`." principal/min-validator-activation-lead-epochs)
 
-(defn verify-validator-set-descriptor
-  "Verifies a `:root/validator-set-descriptor` v2:
-   - Network URI & genesis CID match
-   - BIP-016 discipline (`:retention-policy` + `:storage-accounting`)
-   - Root Association multisig quorum (excluding advisory twins)
-   - Activation lead time (`(- epoch-effective epoch-finalized) >= (max 3 configured-lead-epochs)`,
-     `epoch-effective >= not-before-epoch`) OR fast equivocation ejection
-     (`epoch-effective >= epoch-finalized + 1`, remaining >= 4) (BIP-026 §1.2 P2.2, B4)."
-  [desc ctx]
-  (let [root-ms (:root-owner-multisig ctx)
-        root-pks (dedup-spki-pubkeys (:pubkeys root-ms))
-        root-th (long (or (:threshold root-ms) 1))
-        twin-set (or (:advisory-twin-pubkeys ctx) #{})
-        configured-lead (long (or (:lead-epochs ctx) 6))
-        effective-lead (max min-validator-activation-lead-epochs configured-lead)
-        comm-pks (dedup-spki-pubkeys (map :pubkey (:committee desc)))
-        ep-fin (long (or (:epoch-finalized desc) 0))
-        ep-nb (long (or (:not-before-epoch desc) 0))
-        ep-eff (long (or (:epoch-effective desc) 0))
-        equiv-ok? (and (some? (:equivocation-proof desc))
-                       (verify-equivocation-proof? (:equivocation-proof desc)))
-        min-eff (if equiv-ok?
-                  (inc ep-fin)
-                  (max ep-nb (+ ep-fin effective-lead)))
-        tuple (validator-set-signing-tuple desc)
-        valid-sigs (circle-quorum-count root-pks tuple (:root-signatures desc) twin-set ctx)
-        disc (mem-const/validate-pointer-discipline (assoc desc :owner-multisig root-ms))]
-    (cond
-      (not= :root/validator-set-descriptor (:bitecho/type desc))
-      (diag-fail :invalid-validator-descriptor-type)
-
-      ;; F9: Validator-set rotation is a constitutional act requiring valid 64-char hex :consent-round-cid
-      (not (valid-cid-64? (:consent-round-cid desc)))
-      (diag-fail :missing-or-invalid-consent-round-cid)
-
-      (and (:network-uri ctx) (not= (str (:network-uri ctx)) (str (:network-uri desc))))
-      (diag-fail :network-uri-mismatch)
-
-      (and (:network-genesis-cid ctx)
-           (not= (str/lower-case (str (:network-genesis-cid ctx)))
-                 (str/lower-case (str (:network-genesis-cid desc)))))
-      (diag-fail :network-genesis-cid-mismatch)
-
-      (not (:ok? disc))
-      (diag-fail (:code disc) (:detail disc))
-
-      (or (empty? comm-pks) (and equiv-ok? (< (count comm-pks) 4)))
-      (diag-fail :insufficient-validator-committee-size {:size (count comm-pks)})
-
-      (and (not equiv-ok?) (< (- ep-eff ep-fin) effective-lead))
-      (diag-fail :validator-rotation-lead-too-short
-                 {:epoch-effective ep-eff
-                  :epoch-finalized ep-fin
-                  :lead-epochs effective-lead
-                  :min-lead min-validator-activation-lead-epochs})
-
-      (< ep-eff min-eff)
-      (diag-fail :validator-activation-lead-violated {:epoch-effective ep-eff :min-effective min-eff})
-
-      (< valid-sigs root-th)
-      (diag-fail :insufficient-root-signatures {:valid valid-sigs :required root-th})
-
-      :else
-      {:ok? true
-       :cid (descriptor-cid desc)
-       :committee comm-pks
-       :epoch-effective ep-eff
-       :quorum-threshold (long (:quorum-threshold desc))})))
+(def verify-validator-set-descriptor "Re-export of `bitecho.crypto.principal/verify-validator-set-descriptor`." principal/verify-validator-set-descriptor)
 
 (defn cold-root-recovery-signing-tuple
   "Returns the domain-separated canonical signing tuple for `:cold-root-recovery` bundles."

@@ -6,7 +6,6 @@
    - Zero edits to `state_machine.cljc` or `streamlet/core.cljc` (`100% KEEP-NATIVE`).
    - All `:fx/diagnose` rejections carry `:phase`, `:generation`, `:last-error`, `:dropped`."
   (:require [bitecho.cap.witness :as witness]
-            [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
@@ -193,12 +192,12 @@
 
 (defn- norm-pubkey
   [pk]
-  (or (circle/normalize-spki-pubkey pk)
+  (or (principal/normalize-spki-pubkey pk)
       (normalize-hex pk)))
 
 (defn- resolve-active-validator-committee
   "Starts from `C_0` (`:genesis-validator-committee`) and verifies any rotated
-   `:committee-chain` descriptors via `circle/verify-validator-set-descriptor`,
+   `:committee-chain` descriptors via `principal/verify-validator-set-descriptor`,
    gating each descriptor's `:epoch-effective <= qc-epoch` (`Axiom L2`)."
   [anchors committee-chain root-ctx qc-epoch]
   (let [raw-c0 (:genesis-validator-committee anchors)
@@ -211,7 +210,7 @@
        (fn [acc desc]
          (if-not (:ok? acc)
            (reduced acc)
-           (let [res (circle/verify-validator-set-descriptor desc (or root-ctx {}))
+           (let [res (principal/verify-validator-set-descriptor desc (or root-ctx {}))
                  ep-eff (when (:ok? res) (long (or (:epoch-effective res) 0)))
                  prev-eff (long (or (:last-effective acc) 0))]
              (cond
@@ -379,7 +378,7 @@
    2. Pinned `:trusted-witness-committee` (never proof-supplied signers -> `:untrusted-witness-committee`)
    3. Rolling-upgrade-safe `bitecho-subnet-merkle-witness-v1` `>= 2-of-3` witness signature
    4. Pointer `:pointer/subnet`, `:pointer/proof`, canonical `mp` pointer match, `SHA-256(blob) == target`, Fressian decode, & `data/verify-merkle-proof`
-   5. Validator-only `:chain-state-qc` `>= 2/3` quorum (network/subnet domain-bound & chained via `circle/verify-validator-set-descriptor`)
+   5. Validator-only `:chain-state-qc` `>= 2/3` quorum (network/subnet domain-bound & chained via `principal/verify-validator-set-descriptor`)
    6. Two-sided `[qc-epoch - max-staleness, qc-epoch + max-future-drift]` witness epoch window
    7. Durable `(leader-term, seq, release-generation)` replay floor via `state.root/check-floor-release-generation` + equal-head matching-CID vs `:remote-pointer-equivocation`
    8. Local pure re-evaluation of query `:where` predicates bound strictly to decoded blobs (`:mode-b-proof-invalid`)."

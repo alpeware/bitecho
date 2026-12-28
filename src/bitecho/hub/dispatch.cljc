@@ -4,7 +4,6 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -21,7 +20,7 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.correlate :as rpc-correlate]
-            [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.rpc.envelope-v2 :as env2]
             [clojure.string :as str]))
 
 (defn- now-utc-ms []
@@ -45,7 +44,7 @@
 ;; -----------------------------------------------------------------------------
 
 (defn wrap-agent-event-with-opts
-  "Threads Envelope v2 opts into `wrap-fn` (`core-mesh/wrap-agent-event` or `hub-common/wrap-agent-event`).
+  "Threads Envelope v2 opts into `wrap-fn` (`env2/wrap-agent-event` or `hub-common/wrap-agent-event`).
    Safety Gate 0B (N4): unconditionally enforces `:envelope-v2-emit? true`."
   ([wrap-fn event pubkey privkey]
    (wrap-agent-event-with-opts wrap-fn event pubkey privkey nil nil))
@@ -74,7 +73,7 @@
       (and (= 2 (:v decoded))
            (= :bitecho.env2/agent-event (get-in decoded [:body :op]))
            (= :p2p-link-bind (get-in decoded [:body :payload :event :type])))
-      (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true})
+      (let [u-res (env2/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true})
             u (:event u-res)
             ok? (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))]
         (cond-> {:v2? true :valid-v2? ok? :event (when ok? u) :effects (:effects u-res)}
@@ -135,7 +134,7 @@
 
 (defn build-principal-rotate-envelope
   "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record.
-   Slice P6-A (`N9`): unconditionally delegates to `core-mesh/wrap-agent-event-detailed` with
+   Slice P6-A (`N9`): unconditionally delegates to `env2/wrap-agent-event-detailed` with
    `:envelope-v2-emit? true` (no retired v1 fallback), returning `{:ok? true :envelope ...}` or
    fail-closed `{:ok? false :envelope nil :error ... :diagnose ...}`."
   ([sender-pub-hex sender-priv-bytes subnet-id record]
@@ -144,7 +143,7 @@
    (let [ev {:type :principal-rotate
              :subnet-id (str (or subnet-id "devnet.bitecho.org"))
              :record record}]
-     (core-mesh/wrap-agent-event-detailed
+     (env2/wrap-agent-event-detailed
       ev sender-pub-hex sender-priv-bytes nil
       (assoc (when (map? opts) opts) :envelope-v2-emit? true)))))
 
@@ -705,14 +704,14 @@
                            sub-filter (cmd-get effective-map "subnet_id" "subnet-id" :subnet-id)
                            cur-ep (long (or (:finalized-epoch state) (:epoch state) 0))]
                        (case sub
-                         "list" (let [svcs (service-gw/resolve-remote-rpc-services state {:peer peer :subnet-id sub-filter})]
+                         "list" (let [svcs (hub-common/resolve-remote-rpc-services state {:peer peer :subnet-id sub-filter})]
                                   (plain-res state {"ok" true "count" (count svcs)
-                                                    "services" (mapv #(service-gw/format-service-wire % {:advertise-override true}) svcs)}))
+                                                    "services" (mapv #(hub-common/format-service-wire % {:advertise-override true}) svcs)}))
                          "quote" (plain-res state
-                                            (service-gw/format-quote-response-wire
-                                             (service-gw/dry-run-quote-remote-service
+                                            (hub-common/format-quote-response-wire
+                                             (hub-common/dry-run-quote-remote-service
                                               state {:peer peer :service-id sid :op op :subnet-id sub-filter
-                                                     :current-epoch cur-ep :ttl-epochs service-gw/max-quote-ttl-epochs})
+                                                     :current-epoch cur-ep :ttl-epochs hub-common/max-quote-ttl-epochs})
                                              sid))
                          (plain-res state {"ok" false "error" "unknown-service-subcommand" "subcommand" sub})))
                      ("bounty-create" "bounty-publish")
@@ -874,7 +873,7 @@
         signer (when (:ok? kp)
                  {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)
                   :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))})]
-    (handle-command st cmd priv (cond-> {:envelope-v2-emit? true :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
+    (handle-command st cmd priv (cond-> {:envelope-v2-emit? true :envelope-v2-encoder env2/wrap-agent-event-detailed}
                                   signer (assoc :mldsa65-signer signer)))))
 
 (defn- demo-fed-opts []

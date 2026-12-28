@@ -6,7 +6,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -18,6 +17,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.rpc.envelope-v2 :as env2]
             [clojure.string :as str]))
 
 (def ^:private bytes? hub-common/bytes?)
@@ -233,7 +233,7 @@
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
          verify-v2 (fn [candidate raw-orig]
-                     (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed (or raw-orig candidate) eff-opts)
+                     (let [u-res (env2/unwrap-authenticated-agent-event-detailed (or raw-orig candidate) eff-opts)
                            u (:event u-res)]
                        (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
                          (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]

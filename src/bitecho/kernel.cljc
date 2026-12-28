@@ -5,7 +5,6 @@
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
   (:require [bitecho.bridge.fx :as bridge-fx]
-            [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
@@ -22,7 +21,6 @@
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
-            [bitecho.state-machine :as sm]
             [clojure.string :as str]))
 
 (def async-completion-ops
@@ -336,7 +334,7 @@
            :req-id (:req-id event)
            :error (:error event)}]])
 
-(defn- bridge-principal-authorized?
+(defn bridge-principal-authorized?
   "Enforces authenticated principal binding (`Axiom M1`) whenever `:authenticated-principal`
    is stamped on the event or `[:durable :bridge/config :require-authenticated-principal?]` is true."
   [state event expected-principal]
@@ -351,19 +349,19 @@
       require-auth? false
       :else true)))
 
-(defmethod apply-verb :bridge/escrow-lock
-  [state event]
+(defn- apply-bridge-escrow
+  [state event op-fn ok-ev-type]
   (if-not (bridge-principal-authorized? state event (:maker event))
     [state [{:fx/type :fx/diagnose
              :code :bridge-unauthorized-principal
-             :op :bridge/escrow-lock}]]
+             :op (:op event)}]]
     (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
-          res (bridge-fx/lock-maker-escrow fx-ledger event)]
+          res (op-fn fx-ledger event)]
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/fx] (:ledger res))
          [{:fx/type :fx/telemetry
            :op :emit-event
-           :event {:type :bridge/escrow-locked
+           :event {:type ok-ev-type
                    :maker (:maker event)
                    :asset-id (:asset-id event)
                    :amount (:amount event)}}]]
@@ -371,25 +369,13 @@
                  :code (:error res)
                  :detail (dissoc res :ok? :error)}]]))))
 
+(defmethod apply-verb :bridge/escrow-lock
+  [state event]
+  (apply-bridge-escrow state event bridge-fx/lock-maker-escrow :bridge/escrow-locked))
+
 (defmethod apply-verb :bridge/escrow-unlock
   [state event]
-  (if-not (bridge-principal-authorized? state event (:maker event))
-    [state [{:fx/type :fx/diagnose
-             :code :bridge-unauthorized-principal
-             :op :bridge/escrow-unlock}]]
-    (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
-          res (bridge-fx/unlock-maker-escrow fx-ledger event)]
-      (if (:ok? res)
-        [(assoc-in state [:durable :bridge/fx] (:ledger res))
-         [{:fx/type :fx/telemetry
-           :op :emit-event
-           :event {:type :bridge/escrow-unlocked
-                   :maker (:maker event)
-                   :asset-id (:asset-id event)
-                   :amount (:amount event)}}]]
-        [state [{:fx/type :fx/diagnose
-                 :code (:error res)
-                 :detail (dissoc res :ok? :error)}]]))))
+  (apply-bridge-escrow state event bridge-fx/unlock-maker-escrow :bridge/escrow-unlocked))
 
 (defmethod apply-verb :bridge/swap
   [state event]
@@ -437,65 +423,6 @@
                  [{:fx/type :fx/diagnose
                    :code (:error res)
                    :detail (dissoc res :ok? :error)}])]))))
-
-(defmethod apply-verb :bridge/htlc-lock
-  [state event]
-  (if-not (bridge-principal-authorized? state event (:sender event))
-    [state [{:fx/type :fx/diagnose
-             :code :bridge-unauthorized-principal
-             :op :bridge/htlc-lock}]]
-    (let [cfg (get-in state [:durable :bridge/config])
-          eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
-          htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
-          res (bridge-htlc/lock-htlc htlc-ledger (assoc event :current-epoch eff-epoch))]
-      (if (:ok? res)
-        [(assoc-in state [:durable :bridge/htlc] (:ledger res))
-         [{:fx/type :fx/telemetry
-           :op :emit-event
-           :event {:type :bridge/htlc-locked
-                   :htlc-id (:htlc-id event)
-                   :amount (:amount event)}}]]
-        [state [{:fx/type :fx/diagnose
-                 :code (:error res)
-                 :detail (dissoc res :ok? :error)}]]))))
-
-(defmethod apply-verb :bridge/htlc-claim
-  [state event]
-  (if-not (bridge-principal-authorized? state event (:caller event))
-    [state [{:fx/type :fx/diagnose
-             :code :bridge-unauthorized-principal
-             :op :bridge/htlc-claim}]]
-    (let [cfg (get-in state [:durable :bridge/config])
-          eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
-          htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
-          res (bridge-htlc/claim-htlc htlc-ledger (assoc event :current-epoch eff-epoch))]
-      (if (:ok? res)
-        [(assoc-in state [:durable :bridge/htlc] (:ledger res))
-         [{:fx/type :fx/telemetry
-           :op :emit-event
-           :event {:type :bridge/htlc-claimed
-                   :htlc-id (:htlc-id res)
-                   :amount (:amount res)}}]]
-        [state [{:fx/type :fx/diagnose
-                 :code (:error res)
-                 :detail (dissoc res :ok? :error)}]]))))
-
-(defmethod apply-verb :bridge/htlc-refund
-  [state event]
-  (let [cfg (get-in state [:durable :bridge/config])
-        eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
-        htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
-        res (bridge-htlc/refund-htlc htlc-ledger (assoc event :current-epoch eff-epoch))]
-    (if (:ok? res)
-      [(assoc-in state [:durable :bridge/htlc] (:ledger res))
-       [{:fx/type :fx/telemetry
-         :op :emit-event
-         :event {:type :bridge/htlc-refunded
-                 :htlc-id (:htlc-id res)
-                 :amount (:amount res)}}]]
-      [state [{:fx/type :fx/diagnose
-               :code (:error res)
-               :detail (dissoc res :ok? :error)}]])))
 
 (defn- apply-hub-exec
   [state event mount-fn diag-code]
@@ -659,75 +586,6 @@
 (def ^:const zero-genesis-cid
   "Fallback 64-hex genesis CID when a state map has not yet bound `:genesis-anchor-cid`."
   "0000000000000000000000000000000000000000000000000000000000000000")
-
-(def ^:private trusted-chain-ingress
-  "Vector 2175 Condition 2: Explicit trusted validator/system ingress channels permitted to invoke `:chain/event` and `:chain/tx`."
-  #{:wire :timer :boot :internal :rpc})
-
-(def ^:private trusted-consensus-chain-ingress
-  "Lumen 926 L1: Narrowed consensus ingress set excluding `:rpc` for `:chain/{tick,propose,vote}`."
-  #{:wire :timer :boot :internal})
-
-(def mount-chain
-  "Slice P1-A: Mounts `bitecho.state-machine/handle-event` at `[:durable :chain]` via
-   `bitecho.fx/mount` + `bitecho.fx/lift-commands-result` with zero edits to `state_machine.cljc`."
-  (fx/mount [:durable :chain]
-            (fn [chain-st event]
-              (fx/lift-commands-result (sm/handle-event chain-st (:sm-event event))))
-            {:init-fn (fn [] (sm/init-state [] ""))}))
-
-(defn- apply-chain-event
-  ([state event sm-event]
-   (apply-chain-event state event sm-event trusted-chain-ingress))
-  ([state event sm-event allowed-ingress]
-   (if-not (contains? allowed-ingress (:ingress event))
-     [state [{:fx/type :fx/diagnose
-              :code :chain-untrusted-ingress
-              :op (:op event)
-              :ingress (:ingress event)}]]
-     (mount-chain state {:sm-event sm-event}))))
-
-(defmethod apply-verb :chain/event
-  [state event]
-  (apply-chain-event state event (:event event)))
-
-(defmethod apply-verb :chain/tick
-  [state event]
-  (apply-chain-event
-   state
-   event
-   (cond-> (assoc (or (:event event) {}) :type :tick)
-     (and (some? (:rng event)) (nil? (:rng (:event event))))
-     (assoc :rng (:rng event)))
-   trusted-consensus-chain-ingress))
-
-(defmethod apply-verb :chain/propose
-  [state event]
-  (apply-chain-event
-   state
-   event
-   (cond-> (assoc (or (:event event) {}) :type :receive-propose)
-     (some? (:block event)) (assoc :block (:block event))
-     (some? (:sender event)) (assoc :sender (:sender event)))
-   trusted-consensus-chain-ingress))
-
-(defmethod apply-verb :chain/vote
-  [state event]
-  (apply-chain-event
-   state
-   event
-   (cond-> (assoc (or (:event event) {}) :type :receive-vote)
-     (some? (:vote event)) (assoc :vote (:vote event))
-     (some? (:sender event)) (assoc :sender (:sender event)))
-   trusted-consensus-chain-ingress))
-
-(defmethod apply-verb :chain/tx
-  [state event]
-  (let [ev (or (:event event) {})]
-    (apply-chain-event
-     state
-     event
-     (if (:type ev) ev (assoc ev :type :receive-receipt)))))
 
 (defn chain-fx->command
   "Reconstructs a `state-machine` command map from a normalized `:chain/event` `:fx/*` effect."
@@ -1040,6 +898,21 @@
                    (update-in [:diagnostics :causes code] (fnil inc 0)))]
     [pconn' [fx]]))
 
+(defn- persist-callback-error
+  [pconn event cur-gen]
+  (let [ev-gen (:generation event)
+        ev-seq (:seq event)
+        inflight (:in-flight pconn)]
+    (cond
+      (not (integer? ev-gen))
+      (persist-diag pconn :missing-generation {:op (:op event)})
+
+      (< (long ev-gen) cur-gen)
+      (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
+
+      (or (not (integer? ev-seq)) (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
+      (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)}))))
+
 (defn transition-persist
   "Pure `SC-4b` persist reducer `(transition-persist pconn event) -> [pconn' effects]`:
    - `<= 1` persist in flight at any time; concurrent `:persist/request` coalesces into `:queued`.
@@ -1080,21 +953,9 @@
                []]))))
 
       :persist/saved
-      (let [ev-gen (:generation event)
-            ev-seq (:seq event)
-            inflight (:in-flight pconn)]
-        (cond
-          (not (integer? ev-gen))
-          (persist-diag pconn :missing-generation {:op op})
-
-          (< (long ev-gen) cur-gen)
-          (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
-
-          (or (not (integer? ev-seq)) (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
-          (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)})
-
-          :else
-          (let [c-seq (long (:seq inflight))
+      (or (persist-callback-error pconn event cur-gen)
+          (let [inflight (:in-flight pconn)
+                c-seq (long (:seq inflight))
                 released (filterv #(<= (long (:seq %)) c-seq) (:pending-sends pconn))
                 remaining (filterv #(> (long (:seq %)) c-seq) (:pending-sends pconn))
                 q (:queued pconn)
@@ -1115,23 +976,10 @@
                             :gen cur-gen
                             :seq (:seq q)
                             :durable (:durable q)}))]
-            [base fx])))
+            [base fx]))
 
       :persist/failed
-      (let [ev-gen (:generation event)
-            ev-seq (:seq event)
-            inflight (:in-flight pconn)]
-        (cond
-          (not (integer? ev-gen))
-          (persist-diag pconn :missing-generation {:op op})
-
-          (< (long ev-gen) cur-gen)
-          (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
-
-          (or (not (integer? ev-seq)) (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
-          (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)})
-
-          :else
+      (or (persist-callback-error pconn event cur-gen)
           (let [next-gen (inc cur-gen)
                 rolled (-> pconn
                            (assoc :gen next-gen
@@ -1139,6 +987,6 @@
                                   :in-flight nil
                                   :queued nil
                                   :pending-sends []))]
-            (persist-diag rolled :persist-failed {:failed-seq ev-seq :error (:error event)}))))
+            (persist-diag rolled :persist-failed {:failed-seq (:seq event) :error (:error event)})))
 
       (persist-diag pconn :unknown-persist-event {:op op}))))

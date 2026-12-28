@@ -10,7 +10,6 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
             [bitecho.core.wave-c :as wave-c]
@@ -20,7 +19,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -41,6 +39,7 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -1682,11 +1681,11 @@
      (hydrate-browser-live-mldsa65! node-atom))
    (let [node (when node-atom @node-atom)
          res (browser/upgrade-browser-outbound-envelope
-              node env (when peer-id {:peer-id peer-id}) core-mesh/wrap-agent-event-detailed)]
+              node env (when peer-id {:peer-id peer-id}) env2/wrap-agent-event-detailed)]
      (when (and node-atom (:counter-k res))
        (swap! node-atom browser/bump-browser-env2-counter (:counter-k res)))
      (if-let [out-env (:envelope res)]
-       (core-mesh/encode-agent-envelope-wire out-env)
+       (env2/encode-agent-envelope-wire out-env)
        (do
          (when (and node-atom (:diagnose res))
            (emit-browser-event! node-atom (assoc (:diagnose res) :timestamp-ms (.now js/Date))))
@@ -4735,7 +4734,7 @@
 
 (defn start-browser-auto-updater!
   "P-UPD-1 / D40.2: Starts a browser pointer-driven self-update watcher backed by pure
-   `deploy/reduce-light-update-tick` (`:artifact-role :browser`). Verifies pointer authority,
+   `state-root/reduce-light-update-tick` (`:artifact-role :browser`). Verifies pointer authority,
    monotonic version, and SHA-256 == CID via async `js/fetch`, invoking `onUpdateReady` and
    optionally reloading the window when `autoReload` is true."
   [js-opts]
@@ -4748,7 +4747,7 @@
         policy-storage-key "bitecho:updater-policy:v1"
         persisted-pol (when-let [raw (safe-local-storage-get policy-storage-key)]
                         (try
-                          (or (deploy/parse-persisted-updater-policy (edn/read-string raw))
+                          (or (state-root/parse-persisted-updater-policy (edn/read-string raw))
                               {:corrupt-fields [:unparseable]})
                           (catch :default _ {:corrupt-fields [:read-error]})))
         get-epoch-fn (when (and js-opts (fn? (.-getCurrentEpoch js-opts))) (.-getCurrentEpoch js-opts))
@@ -4802,7 +4801,7 @@
                          [:deployGraceUntilEpoch :deploy-grace-until-epoch identity]
                          [:maxConfigSeqFloorJump :max-config-seq-floor-jump identity]
                          [:minConfigSeqFloor :min-config-seq-floor identity]])
-        st0 (cond-> (deploy/init-light-updater-state opt-cfg)
+        st0 (cond-> (state-root/init-light-updater-state opt-cfg)
               (:ok? boot-tr)
               (assoc :active-trusted-root (:manifest boot-tr)
                      :verified-trust-root-digest (:digest boot-tr)
@@ -4885,8 +4884,8 @@
                        (.reload (.-location js/window)))))))}
             dispatch!
             (fn dispatch! [ev]
-              (doseq [eff (rt-adapter/step-atom-in! browser-runtime-atom [:updater] #(deploy/reduce-light-update-tick % ev))]
-                (deploy/dispatch-updater-effect! eff updater-io dispatch!)))
+              (doseq [eff (rt-adapter/step-atom-in! browser-runtime-atom [:updater] #(state-root/reduce-light-update-tick % ev))]
+                (state-root/dispatch-updater-effect! eff updater-io dispatch!)))
             t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 5000)
             iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
         (fn []

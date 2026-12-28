@@ -8,13 +8,19 @@
      `ShellDtlsAttestation` isolation (`:chain/consensus` internal-only).
    - Pure Sans-IO: `0` atoms, `0` wall-clock, `0` `pr-str`, `0` SCI/Edamame, `0` direct `:diagnostics` updates."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.burn :as burn]
+            [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
+            [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -2023,3 +2029,534 @@
        :id id})
 
     {:ok? false :id id :error :unknown-s5-golden-vector-kind}))
+
+;; =============================================================================
+;; 11. Light/Browser-Shared Agent Envelope Wrap/Unwrap & DTLS Fingerprint Helpers
+;;     (Extracted from `bitecho.core.mesh` in BIP-060 Wave 1B)
+;; =============================================================================
+
+(def ^:private fingerprint-pattern
+  #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")
+
+(defn normalize-fingerprint
+  "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs.
+   Strips optional case-insensitive 'SHA-256:' prefix and surrounding whitespace.
+   Throws ex-info if input is nil, blank, or does not match the 32-byte hex pattern."
+  [fp]
+  (when (or (nil? fp) (str/blank? (str fp)))
+    (throw (ex-info "Invalid fingerprint: cannot be nil or blank" {:fingerprint fp})))
+  (let [trimmed (str/trim (str fp))
+        stripped (if (str/starts-with? (str/lower-case trimmed) "sha-256:")
+                   (str/trim (subs trimmed 8))
+                   trimmed)
+        upper (str/upper-case stripped)]
+    (if (re-matches fingerprint-pattern upper)
+      upper
+      (throw (ex-info "Invalid fingerprint format" {:fingerprint fp :normalized upper})))))
+
+(def allowed-agent-events
+  "Set of event types permitted from external agent connections on the agent ingress port."
+  #{:receive-gossip
+    :receive-summary
+    :receive-pull-request
+    :register-home-set
+    :receive-offer-header
+    :on-deliver
+    :submit-vouchers
+    :signaling-burn
+    :settle-intent
+    :lock-intent
+    :release-intent
+    :refund-intent
+    :reconfigure-membership
+    :principal-rotate
+    :p2p-link-bind
+    :query-chain-state
+    :artifact-blob-chunk-req
+    :rpc-req
+    :vault-create
+    :vault-spend-dac-issue
+    :vault-spend-dac-spend
+    :vault-spend-dac-revoke
+    :bounty-create
+    :bounty-settle
+    :htlc-lock
+    :htlc-claim
+    :htlc-refund
+    :channel-offer
+    :channel-accept
+    :channel-close
+    :p2p-offer
+    :p2p-answer
+    :p2p-hub-relay
+    :p2p-ping
+    :p2p-pong
+    :sealed-message
+    :session-ack
+    :rendezvous-offer-header
+    :rendezvous-ack-voucher
+    :rendezvous-reveal
+    :receive-ack-voucher
+    :receive-reveal})
+
+(defn encode-agent-envelope-wire
+  "Encodes an outbound Envelope v2 (`:v 2`) agent envelope to canonical zero-backref Fressian
+   bytes via `canonical-envelope-v2-bytes`, or non-agent maps via `fressian/encode-wire`."
+  [env]
+  (if (and (map? env) (= 2 (:v env)))
+    (canonical-envelope-v2-bytes env)
+    (fressian/encode-wire env)))
+
+(defn wrap-agent-event-detailed
+  "Pure Gate G-A (Wave 49b) outbound Envelope v2 wrapper returning
+   `{:ok? true :envelope <v2-map> :wire-version :v2 :family <kw>}` on success, or
+   `{:ok? false :envelope nil :wire-version nil :error <kw> :reason <kw> :diagnose <map>}`
+   fail-closed when PQC signer is missing or signing fails (NEVER falls back to `:v 1`)."
+  [event _agent-pubkey-hex _agent-privkey-bytes & [dac opts]]
+  (let [opts-m (if (map? opts) opts {})
+        ev (if (and (some? dac) (map? event) (nil? (:dac event)))
+             (assoc event :dac dac)
+             event)
+        signer (or (:mldsa65-signer opts-m) (:signer opts-m))
+        res (maybe-wrap-outbound-envelope-v2 ev signer opts-m)]
+    (if (and (:ok? res) (= :v2 (:wire-version res)))
+      {:ok? true :envelope (:envelope res) :wire-version :v2 :family (:family res)}
+      {:ok? false :envelope nil :wire-version nil
+       :error (:error res) :reason (:reason res) :diagnose (:diagnose res)})))
+
+(defn- make-event-rng []
+  #?(:clj (java.util.Random.)
+     :cljs (crypto/make-random)))
+
+(defn- seq->bytes [coll]
+  #?(:clj (byte-array (map unchecked-byte coll))
+     :cljs (let [v (vec coll)
+                 n (count v)
+                 u8 (js/Uint8Array. n)]
+             (dotimes [i n]
+               (aset u8 i (bit-and (int (nth v i)) 0xff)))
+             u8)))
+
+(defn- verify-v2-event-principal-proof?
+  "Verifies an ML-DSA-65 `:principal-proof` (`:context :tx`, `:allow-v0? false`) attached
+   to a rotated `echp1...` payer/maintainer event (`:settle-intent`, `:lock-intent`,
+   `:bounty-create`, `:bounty-settle`). Strips `:envelope-version` wire metadata before hashing."
+  [event payer opts]
+  (let [pproof (or (:principal-proof event) (get event "principal_proof"))]
+    (boolean
+     (and (string? payer)
+          (str/starts-with? (str/lower-case payer) "echp1")
+          (map? pproof)
+          (let [unsigned-ev (reduce-kv assoc (sorted-map)
+                                       (fressian/strip-untrusted-crypto-tags
+                                        (dissoc event :sender :sender-pubkey-bytes :rng
+                                                :signature "signature" :principal-proof "principal_proof"
+                                                :protocol-version :dac
+                                                :envelope-version "envelope-version" "envelope_version")))
+                ev-bytes (fressian/encode-canonical unsigned-ev)
+                dsa-prov (or (when (map? opts) (:dsa-provider opts)) (pqc/default-mldsa65-provider))]
+            (true? (:ok? (principal/verify-principal-proof
+                          payer ev-bytes pproof dsa-prov
+                          {:context :tx :allow-v0? false}))))))))
+
+(defn- verify-v2-on-deliver-transfer-sender
+  "Verifies inner `:transfer` `:principal-proof` (including `0x04` `:multisig-mldsa65`) on
+   `:on-deliver` events. Returns `{:ok? true :sender <effective-sender>}` or `{:ok? false}`."
+  [v1-msg verified-sender opts]
+  (let [raw-p (:payload v1-msg)
+        payload (cond
+                  (fressian/bytes? raw-p) raw-p
+                  (sequential? raw-p) (seq->bytes raw-p)
+                  :else nil)
+        decoded (when (fressian/bytes? payload)
+                  (or (try (let [v (fressian/decode-wire payload)]
+                             (when (or (map? v) (record? v)) v))
+                           (catch #?(:clj Exception :cljs :default) _ nil))
+                      (try (let [v (fressian/decode payload)]
+                             (when (or (map? v) (record? v)) v))
+                           (catch #?(:clj Exception :cljs :default) _ nil))
+                      (try (when-let [p-str (try (fressian/bytes->utf8 payload)
+                                                 (catch #?(:clj Exception :cljs :default) _ nil))]
+                             (edn/read-string {:default tagged-literal
+                                               :readers {'bitecho.economy.account.Transfer account/map->Transfer
+                                                         'bitecho.economy.account.AccountState account/map->AccountState}}
+                                              p-str))
+                           (catch #?(:clj Exception :cljs :default) _ nil))))
+        raw-tx (when (map? decoded) (:transfer decoded))
+        tx (when raw-tx
+             (cond
+               (tagged-literal? raw-tx) (:form raw-tx)
+               (map? raw-tx) (reduce-kv assoc {} raw-tx)
+               :else nil))
+        tx-sender (when (map? tx) (:sender tx))
+        pproof (when (map? tx) (or (:principal-proof tx) (get tx "principal_proof")))]
+    (cond
+      (not (map? tx))
+      {:ok? true :sender verified-sender}
+
+      (and (string? tx-sender) (str/starts-with? (str/lower-case (str/trim tx-sender)) "echp1"))
+      (if (map? pproof)
+        (let [unsigned-tx (reduce-kv assoc (sorted-map)
+                                     (dissoc tx :signature :principal-proof "principal_proof"
+                                             :envelope-version "envelope-version" "envelope_version"))
+              tx-bytes (fressian/encode-canonical unsigned-tx)
+              prov (or (when (map? opts) (:dsa-provider opts)) (pqc/default-mldsa65-provider))
+              vres (principal/verify-principal-proof tx-sender tx-bytes pproof prov {:context :tx :allow-v0? false})]
+          (if (:ok? vres)
+            {:ok? true :sender (:principal-id vres)}
+            {:ok? false}))
+        {:ok? false})
+
+      (string? tx-sender)
+      (if (and (map? opts) (:require-pqc-identity? opts))
+        {:ok? false}
+        (let [sig (:signature tx)
+              tx-sig-bytes (cond
+                             (fressian/bytes? sig) sig
+                             (and (sequential? sig) (seq sig)) (seq->bytes sig)
+                             (and (string? sig) (not (str/blank? sig)))
+                             (if (re-matches #"^[0-9a-fA-F]+$" sig)
+                               (basalt/hex->bytes sig)
+                               (fressian/utf8->bytes sig))
+                             :else nil)
+              tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
+              unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
+          (if (and tx-pk-bytes tx-sig-bytes (crypto/verify-canonical tx-pk-bytes unsigned-tx tx-sig-bytes))
+            {:ok? true :sender tx-sender}
+            {:ok? false})))
+
+      :else
+      {:ok? true :sender verified-sender})))
+
+(defn- canon-agent-principal-id
+  [s]
+  (when (string? s)
+    (principal/canonical-principal-id s {:allow-v0? true})))
+
+(defn- echp1-str?
+  [s]
+  (and (string? s) (str/starts-with? (str/lower-case s) "echp1")))
+
+(defn- v1-actor-proof-ok?
+  [base-event actor opts default-non-v1]
+  (if (echp1-str? actor)
+    (verify-v2-event-principal-proof? base-event actor opts)
+    default-non-v1))
+
+(defn- valid-optional-bounty-id?
+  [ev]
+  (or (not (contains? ev :bounty-id))
+      (let [bid (:bounty-id ev)]
+        (and (string? bid) (not (str/blank? bid)) (not (re-find #"[\|\r\n]" bid))))))
+
+(defn- validate-v2-agent-event
+  "Enforces per-event semantic, DAC, & PQC `:principal-proof` invariants on a verified `:v 2`
+   unwrapped agent event before returning it to the mesh/state-machine."
+  [v1-msg verified-sender opts]
+  (let [ev-type (:type v1-msg)
+        protocol-ver (long (or (:protocol-version v1-msg) 1))
+        base-event (assoc v1-msg :protocol-version protocol-ver)
+        envelope-dac (:dac base-event)
+        effective-epoch (or (when (map? opts) (:current-epoch opts)) (:epoch base-event))
+        dac-ok? (if (nil? envelope-dac)
+                  true
+                  (and (integer? effective-epoch)
+                       (let [dac-opts {:current-epoch effective-epoch
+                                       :required-scope (when (map? opts) (:required-scope opts))
+                                       :revoked-dac-ids (when (map? opts) (:revoked-dacs opts))
+                                       :rotation-registry (when (map? opts) (:rotation-registry opts))}]
+                         (boolean
+                          (or (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey verified-sender)))
+                              (when-let [alt-pk (or (:payer base-event) (:maintainer-pubkey base-event))]
+                                (and (string? alt-pk)
+                                     (not (str/starts-with? (str/lower-case alt-pk) "echp1"))
+                                     (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey alt-pk))))))))))
+        finalize (fn [ev eff-sender]
+                   (-> ev
+                       (dissoc :sender-pubkey-bytes :rng)
+                       (assoc :sender eff-sender
+                              :envelope-version 2
+                              :rng (make-event-rng))))]
+    (when dac-ok?
+      (case ev-type
+        :settle-intent
+        (let [payer (:payer base-event)
+              eff-payer (or payer verified-sender)
+              receiver (:receiver base-event)
+              amount (:amount base-event)]
+          (when (and (v1-actor-proof-ok? base-event payer opts true)
+                     (string? receiver)
+                     (not (str/blank? receiver))
+                     (not= eff-payer receiver)
+                     (integer? amount)
+                     (pos? amount))
+            (finalize (assoc base-event :payer eff-payer) verified-sender)))
+
+        :lock-intent
+        (let [payer (:payer base-event)
+              v1-payer? (echp1-str? payer)
+              eff-payer (or payer verified-sender)
+              receiver (:receiver base-event)
+              amount (:amount base-event)
+              deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
+              expires-epoch (:expires-epoch base-event)
+              created-epoch (or (:created-epoch base-event) (:epoch base-event))
+              take-bps-ok? (or (not (contains? base-event :take-bps))
+                               (let [tb (:take-bps base-event)]
+                                 (and (integer? tb)
+                                      (<= 1 (long tb) burn/max-settlement-take-bps))))]
+          (when (and (v1-actor-proof-ok? base-event payer opts true)
+                     (valid-optional-bounty-id? base-event)
+                     take-bps-ok?
+                     (string? receiver)
+                     (not (str/blank? receiver))
+                     (not= eff-payer receiver)
+                     (integer? amount)
+                     (pos? amount)
+                     (string? deliverable-hash)
+                     (escrow/valid-deliverable-hash? deliverable-hash)
+                     (integer? expires-epoch)
+                     (or (not v1-payer?) (integer? (:created-epoch base-event)))
+                     (if (some? created-epoch)
+                       (and (integer? created-epoch) (> expires-epoch created-epoch))
+                       (pos? expires-epoch)))
+            (cond-> (finalize (assoc base-event :payer eff-payer) verified-sender)
+              (and (not v1-payer?) (nil? (:created-epoch base-event)) (some? created-epoch))
+              (assoc :created-epoch created-epoch))))
+
+        :release-intent
+        (let [escrow-id (:escrow-id base-event)
+              preimage (:preimage base-event)
+              payer-sig (:payer-signature base-event)]
+          (when (and (string? escrow-id)
+                     (not (str/blank? escrow-id))
+                     (valid-optional-bounty-id? base-event)
+                     (or (nil? preimage) (string? preimage))
+                     (or (nil? payer-sig) (string? payer-sig)))
+            (finalize base-event verified-sender)))
+
+        :refund-intent
+        (let [escrow-id (:escrow-id base-event)]
+          (when (and (string? escrow-id) (not (str/blank? escrow-id)))
+            (finalize base-event verified-sender)))
+
+        :bounty-create
+        (let [bounty-id (:bounty-id base-event)
+              m-pub (or (:maintainer-pubkey base-event) (:payer base-event) verified-sender)
+              m-canon (canon-agent-principal-id m-pub)
+              gross (long (or (:gross-amount base-event) (:amount base-event) 0))]
+          (when (and (v1-actor-proof-ok? base-event m-canon opts (some? m-canon))
+                     (string? bounty-id) (not (str/blank? bounty-id)) (pos? gross))
+            (finalize (assoc base-event :maintainer-pubkey m-pub) verified-sender)))
+
+        :bounty-settle
+        (let [reg (when (map? opts) (:rotation-registry opts))
+              bounty-id (:bounty-id base-event)
+              m-pub (or (:maintainer-pubkey base-event) verified-sender)
+              m-canon (canon-agent-principal-id m-pub)
+              b-pub (:builder-pubkey base-event)
+              a-pub (:auditor-pubkey base-event)
+              claim (:claim base-event)
+              role-aliases (fn [& ids]
+                             (reduce (fn [acc id]
+                                       (if-let [als (principal/identity-alias-set id reg)]
+                                         (into acc als)
+                                         acc))
+                                     #{}
+                                     ids))
+              m-als (when m-canon
+                      (role-aliases m-canon verified-sender (get-in claim [:maintainer :pubkey])))
+              b-als (when (principal/identity-alias-set b-pub reg)
+                      (role-aliases b-pub (get-in claim [:builder :pubkey])))
+              a-als (when (principal/identity-alias-set a-pub reg)
+                      (role-aliases a-pub (get-in claim [:auditor :pubkey])))]
+          (when (and (v1-actor-proof-ok? base-event m-canon opts (some? m-canon))
+                     (string? bounty-id)
+                     (not (str/blank? bounty-id))
+                     (principal/identity-aliases-disjoint? b-als a-als)
+                     (principal/identity-aliases-disjoint? m-als b-als)
+                     (principal/identity-aliases-disjoint? m-als a-als)
+                     (map? claim))
+            (finalize (assoc base-event :maintainer-pubkey m-pub) verified-sender)))
+
+        (:htlc-lock :htlc-claim :htlc-refund)
+        (let [hid (:htlc-id base-event)
+              actor (case ev-type :htlc-lock (:payer base-event) :htlc-claim (:caller base-event) nil)
+              auth? (or (= :htlc-refund ev-type) (v1-actor-proof-ok? base-event actor opts true))
+              eff-actor (or actor verified-sender)]
+          (when (and auth? (string? hid) (not (str/blank? hid)))
+            (finalize (cond-> base-event
+                        (= :htlc-lock ev-type) (assoc :payer eff-actor)
+                        (= :htlc-claim ev-type) (assoc :caller eff-actor))
+                      verified-sender)))
+
+        :query-chain-state
+        (let [q-pk (or (:pubkey base-event) verified-sender)
+              trimmed (when (string? q-pk) (str/trim q-pk))
+              norm (when (and (string? trimmed) (not (str/blank? trimmed)))
+                     (principal/normalize-principal trimmed {:allow-v0? true}))]
+          (when (and (:ok? norm) (not= :bech32m-v0 (:format norm)))
+            (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
+
+        :signaling-burn
+        (let [amt (or (:burn base-event) (:burn-amount base-event))]
+          (when (or (nil? amt) (and (integer? amt) (pos? amt)))
+            (finalize base-event verified-sender)))
+
+        :reconfigure-membership
+        (let [raw-rcpt (or (:receipt base-event) base-event)
+              vals-coll (:validators raw-rcpt)
+              mesh-coll (:mesh-nodes raw-rcpt)
+              sig (:signature raw-rcpt)]
+          (when (and (coll? vals-coll) (seq vals-coll) (some? mesh-coll)
+                     (string? sig) (not (str/blank? sig)))
+            (finalize base-event verified-sender)))
+
+        :principal-rotate
+        (let [rec (:record base-event)]
+          (when (and (map? rec)
+                     (string? (:prev-principal-id rec))
+                     (string? (:new-principal-id rec))
+                     (map? (:prev-proof rec))
+                     (map? (:new-proof rec)))
+            (finalize base-event verified-sender)))
+
+        :artifact-blob-chunk-req
+        (let [req-cid (:cid base-event)
+              req-off (long (or (:offset base-event) 0))
+              req-len (long (or (:length base-event) 196608))]
+          (when (and (string? req-cid)
+                     (re-matches #"^[0-9a-fA-F]{64}$" (str/trim req-cid))
+                     (>= req-off 0)
+                     (pos? req-len)
+                     (<= req-len 262144))
+            (-> base-event
+                (dissoc :sender-pubkey-bytes :rng)
+                (assoc :sender verified-sender
+                       :envelope-version 2
+                       :cid (str/lower-case (str/trim req-cid))
+                       :offset req-off
+                       :length req-len))))
+
+        :register-home-set
+        (let [raw-candidates (or (:candidates base-event) [])
+              candidates (mapv (fn [c]
+                                 (if (contains? c :node-id)
+                                   (assoc c :node-id (rendezvous/normalize-home-node (:node-id c)))
+                                   c))
+                               raw-candidates)]
+          (finalize (assoc base-event :candidates candidates) verified-sender))
+
+        :on-deliver
+        (let [od-res (verify-v2-on-deliver-transfer-sender base-event verified-sender opts)]
+          (when (:ok? od-res)
+            (finalize base-event (:sender od-res))))
+
+        :submit-vouchers
+        (let [vouchers (:vouchers base-event)
+              norm-vouchers (when (and (sequential? vouchers) (seq vouchers))
+                              (mapv (fn [v]
+                                      (let [hn (rendezvous/normalize-home-node (:home-node v))]
+                                        (when (and (string? hn) (not (str/blank? hn)))
+                                          (assoc v :home-node hn))))
+                                    vouchers))]
+          (when (and (sequential? norm-vouchers)
+                     (seq norm-vouchers)
+                     (every? some? norm-vouchers)
+                     (every? (fn [v]
+                               (let [ack (if (record? v)
+                                           v
+                                           (try (rendezvous/map->DeliveryAck v)
+                                                (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                 (and ack (rendezvous/verify-delivery-ack ack))))
+                             norm-vouchers))
+            (finalize (assoc base-event :vouchers norm-vouchers) verified-sender)))
+
+        (let [eff-sender (if (and (= :p2p-link-bind ev-type) (string? (:sender base-event)))
+                           (:sender base-event)
+                           verified-sender)]
+          (finalize base-event eff-sender))))))
+
+(defn- project-v2-agent-event
+  "Projects a verified `:v 2` Envelope into an agent event map (preserving Axiom L2 `:session/msg` `:kind` allowlist)."
+  [env verified-sender]
+  (when (and (map? env) (= 2 (:v env)) (map? (:body env)))
+    (let [body (:body env)
+          sender (or verified-sender (:from env))
+          ep (or (:epoch body) (:epoch env))]
+      (case (:t env)
+        :rpc/call
+        (if (= :bitecho.env2/agent-event (:op body))
+          (let [inner (get-in body [:payload :event])]
+            (when (and (map? inner) (contains? v2-generic-agent-event-types (:type inner)))
+              (cond-> (assoc inner :envelope-version 2)
+                (and (string? sender) (or (not= :p2p-link-bind (:type inner)) (nil? (:sender inner)))) (assoc :sender sender)
+                (and (nil? (:subnet-id inner)) (:subnet env)) (assoc :subnet-id (:subnet env)))))
+          (let [base (internal-call->v1-req (assoc body :t :rpc/call))]
+            (cond-> (assoc base :envelope-version 2)
+              (string? sender) (assoc :sender sender)
+              (and (nil? (:ts-ms base)) (:ts-ms env)) (assoc :ts-ms (:ts-ms env))
+              (:epoch env) (assoc :epoch (:epoch env))
+              (:subnet env) (assoc :subnet-id (:subnet env)))))
+
+        :gossip/msg
+        (cond-> (if (= :receive-gossip (:kind body))
+                  {:type :receive-gossip :subnet-id (:subnet body) :message (:body body) :envelope-version 2}
+                  (merge (select-keys body [:msg-id :seq :body :key-epoch :suite-id :burn-amount])
+                         {:type :broadcast :subnet-id (:subnet body) :envelope-version 2}))
+          (string? sender) (assoc :sender sender :from sender)
+          ep (assoc :epoch ep))
+
+        :session/msg
+        (let [k (:kind body)]
+          (cond-> (merge (select-keys body [:session-id :counter :ciphertext :kem-ct :suite-id])
+                         {:type (if (contains? valid-session-msg-kinds k) k :session-msg)
+                          :envelope-version 2})
+            (string? sender) (assoc :sender sender)))
+
+        nil))))
+
+(defn unwrap-authenticated-agent-event-detailed
+  "Unwraps and verifies an authenticated `:v 2` agent envelope in a single bounded pass
+   through `decode-inbound-wire-v1-or-v2` (`:agent-only? true`).
+   Returns `{:ok? true :event ev :envelope env :verified-sender s :wire-version :v2 :effects [...]}`
+   or `{:ok? false :error err :wire-version v :diagnose d :effects [...]}` (Rule 5)."
+  ([raw-msg] (unwrap-authenticated-agent-event-detailed raw-msg nil))
+  ([raw-msg opts]
+   (let [fail-u (fn [err ver in-effs extra]
+                  (let [d (or (when-not extra (first (filter #(= :diagnose (or (:effect %) (:type %))) in-effs)))
+                              (merge {:effect :diagnose :type :diagnose :reason err} extra))]
+                    {:ok? false :error err :wire-version ver :diagnose d
+                     :effects (if (and (seq in-effs) (not extra)) in-effs (conj (vec in-effs) d))}))]
+     (try
+       (let [m? (map? opts)
+             inbound (decode-inbound-wire-v1-or-v2
+                      raw-msg
+                      {:envelope-v2-read? (if (and m? (contains? opts :envelope-v2-read?)) (boolean (:envelope-v2-read? opts)) true)
+                       :agent-only? true
+                       :net-uri (or (when m? (or (:net-uri opts) (:network-uri opts))) default-net-uri)
+                       :channel (when m? (:channel opts))
+                       :allow-v0? (boolean (when m? (:allow-v0? opts)))
+                       :dsa-provider (when m? (:dsa-provider opts))})
+             in-effs (vec (:effects inbound))
+             in-ver (case (:wire-version inbound) (2 :v2) :v2 (1 :v1) :v1 (when (= :env2-v1-wire-retired (:error inbound)) :v1))
+             env (when (and (:ok? inbound) (= 2 (:wire-version inbound))) (:envelope inbound))
+             proj-ev (when (map? env) (project-v2-agent-event env (:verified-sender inbound)))]
+         (if-not (map? proj-ev)
+           (fail-u (or (:error inbound) :wire-malformed) in-ver in-effs nil)
+           (let [ev-type (:type proj-ev)]
+             (if-not (contains? allowed-agent-events ev-type)
+               (fail-u :disallowed-agent-event :v2 in-effs {:event-type ev-type})
+               (if-let [ev (validate-v2-agent-event proj-ev (:verified-sender inbound) opts)]
+                 {:ok? true :event ev :envelope env
+                  :verified-sender (:verified-sender inbound) :wire-version :v2 :effects in-effs}
+                 (fail-u :invalid-agent-event :v2 in-effs {:event-type ev-type}))))))
+       (catch #?(:clj Exception :cljs :default) e
+         (fail-u :unwrap-agent-event-exception nil []
+                 {:error #?(:clj (or (.getMessage e) (str e)) :cljs (or (.-message e) (str e)))}))))))
+
+(defn unwrap-authenticated-agent-event
+  "Compatibility shim delegating to `unwrap-authenticated-agent-event-detailed`.
+   Returns sanitized event with bound `:sender` and `:envelope-version 2` if valid, or `nil`."
+  [raw-msg & [opts]]
+  (:event (unwrap-authenticated-agent-event-detailed raw-msg opts)))

@@ -15,8 +15,6 @@
    - Deterministic injected PRNG (`:rng`) and explicit clock (`now-ms` / `epoch`) for Monte Carlo CRN."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cbor :as cbor]
-            [bitecho.circles.vault :as vault]
-            [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
@@ -127,7 +125,7 @@
   "Encodes a canonical 88-char Ed25519 SPKI hex public key into a CBOR COSE_Key map
    (OKP kty=1, alg=-8 EdDSA, crv=6 Ed25519, -2=raw 32-byte x)."
   [hw-spki]
-  (when-let [norm (circle/normalize-spki-pubkey hw-spki)]
+  (when-let [norm (principal/normalize-spki-pubkey hw-spki)]
     (let [raw-hex (if (str/starts-with? norm ed25519-spki-prefix-hex)
                     (subs norm (count ed25519-spki-prefix-hex))
                     norm)
@@ -882,13 +880,13 @@
 
 (defn- valid-claimant-pubkey?
   [pk]
-  (boolean (circle/normalize-spki-pubkey pk)))
+  (boolean (principal/normalize-spki-pubkey pk)))
 
 (defn hardware-uniqueness-nullifier
   "Derives a hardware-scoped uniqueness commitment from attested AAGUID + hardware attestation
    public key + network URI, preventing 1-YubiKey unlimited `credentialId` farming."
   [net-uri aaguid hw-pubkey]
-  (let [spki (or (circle/normalize-spki-pubkey hw-pubkey) (str hw-pubkey))]
+  (let [spki (or (principal/normalize-spki-pubkey hw-pubkey) (str hw-pubkey))]
     (str/lower-case
      (basalt/bytes->hex
       (crypto/sha256
@@ -903,8 +901,8 @@
    `credentialPublicKey`, `attStmt.sig` over `authData || expectedClientDataHash`, FIDO2
    assertion, and optional claimant PoP (omitted in blinded voucher mode) (F1 / F1-R / F10)."
   [{:keys [hw-privkey hw-pubkey claimant-privkey claimant-pubkey voucher-commitment nonce network-uri aaguid fmt cred-id cred-hash] :as _opts}]
-  (let [hw-spki (circle/normalize-spki-pubkey hw-pubkey)
-        cl-spki (when claimant-pubkey (circle/normalize-spki-pubkey claimant-pubkey))
+  (let [hw-spki (principal/normalize-spki-pubkey hw-pubkey)
+        cl-spki (when claimant-pubkey (principal/normalize-spki-pubkey claimant-pubkey))
         eff-fmt (or fmt "packed")
         eff-aaguid (or aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a")
         cred-id-bs (or (coerce-bytes cred-id)
@@ -1022,7 +1020,7 @@
             att-sig (coerce-bytes (:sig parsed))
             auth-data-bs (:auth-data-bytes parsed)
             blinded? (and (string? voucher-commitment) (not (str/blank? voucher-commitment)))
-            cl-spki (when claimant-pubkey (circle/normalize-spki-pubkey claimant-pubkey))
+            cl-spki (when claimant-pubkey (principal/normalize-spki-pubkey claimant-pubkey))
             subject-comm (if blinded?
                            (str/lower-case (str/trim voucher-commitment))
                            (or cl-spki ""))
@@ -1031,7 +1029,7 @@
             supplied-cdh-hex (when (string? (:client-data-hash-hex attestation))
                                (str/lower-case (str/trim (:client-data-hash-hex attestation))))
             supplied-hw-pk (when-let [raw-hw (:hw-pubkey attestation)]
-                             (or (circle/normalize-spki-pubkey raw-hw)
+                             (or (principal/normalize-spki-pubkey raw-hw)
                                  (str/lower-case (str/trim (str raw-hw)))))
             supplied-cred-hash (when (and (string? cred-hash) (not (str/blank? cred-hash)))
                                  (str/lower-case (str/trim cred-hash)))
@@ -1134,7 +1132,7 @@
                         (str/lower-case (str/trim (:voucher-commitment claim-req))))
          blinded? (some? voucher-comm)
          claimant-pk (when-not blinded?
-                       (circle/normalize-spki-pubkey (:claimant-pubkey claim-req)))
+                       (principal/normalize-spki-pubkey (:claimant-pubkey claim-req)))
          raw-epoch (:epoch claim-req)
          epoch (long (or raw-epoch 0))
          drip-amount (long (or (:drip-amount-ech state) bip058-faucet-default-claim-ech))
@@ -1213,7 +1211,7 @@
                  hw-nullifier (:hardware-nullifier att-res)
                  nullifier-path (str "faucet/" net-uri "/nullifiers/" hw-nullifier)
                  next-seq (inc (long (or (:claim-seq state) 0)))
-                 treasury-pk (circle/normalize-spki-pubkey (:treasury-pubkey state))
+                 treasury-pk (principal/normalize-spki-pubkey (:treasury-pubkey state))
                  treasury-sk (:treasury-privkey state)
                  ;; Unlinkable nullifier record: NEVER contains :claimant or :credential-id-hash (F10)
                  nullifier-record {:bitecho/type       :faucet/hardware-nullifier
@@ -1347,7 +1345,7 @@
 (defn blind-voucher-commitment
   "Computes an unlinkable blinded commitment `sha256([\"bitecho-blind-voucher-v1\" blinding-secret claimant-spki])`."
   [blinding-secret claimant-pubkey]
-  (let [cl-spki (circle/normalize-spki-pubkey claimant-pubkey)]
+  (let [cl-spki (principal/normalize-spki-pubkey claimant-pubkey)]
     (str/lower-case
      (basalt/bytes->hex
       (crypto/sha256
@@ -1381,7 +1379,7 @@
                      (update :earmarked-voucher-balance (fnil + 0) amt))
           :effects []}))))
   ([treasury-privkey treasury-pubkey network-uri network-genesis-cid commitment amount epoch]
-   (let [t-spki (circle/normalize-spki-pubkey treasury-pubkey)
+   (let [t-spki (principal/normalize-spki-pubkey treasury-pubkey)
          base {:bitecho/type :faucet/blinded-voucher
                :issuer-pubkey t-spki
                :network-uri (str network-uri)
@@ -1403,9 +1401,9 @@
    `:earmarked-voucher-balance` (crediting `[:ledger claimant-spki :balance]`) without ever
    linking `:claimant` to `:credential-id-hash`, `:aaguid`, or `:hardware-nullifier` (`F10`)."
   [state voucher blinding-secret claimant-pubkey current-epoch]
-  (let [cl-spki (circle/normalize-spki-pubkey claimant-pubkey)
-        issuer (circle/normalize-spki-pubkey (:issuer-pubkey voucher))
-        expected-issuer (circle/normalize-spki-pubkey (:treasury-pubkey state))
+  (let [cl-spki (principal/normalize-spki-pubkey claimant-pubkey)
+        issuer (principal/normalize-spki-pubkey (:issuer-pubkey voucher))
+        expected-issuer (principal/normalize-spki-pubkey (:treasury-pubkey state))
         commitment (:commitment voucher)
         amt (long (or (:amount voucher) 0))
         earmarked (long (or (:earmarked-voucher-balance state) 0))
@@ -1620,7 +1618,7 @@
   ["bitecho-faucet-spend-dac-pop-v1"
    (str network-uri)
    (str nonce)
-   (or (circle/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))])
+   (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))])
 
 (defn sign-holder-spend-dac-pop
   "Signs the canonical holder proof-of-possession tuple with `holder-privkey`."
@@ -1647,7 +1645,7 @@
         net-uri (if (and (string? network-uri) (not (str/blank? network-uri)))
                   (str/trim network-uri)
                   "devnet.bitecho.org")
-        norm-pk (circle/normalize-spki-pubkey holder-pubkey)
+        norm-pk (principal/normalize-spki-pubkey holder-pubkey)
         clean-nonce (when (and (string? nonce) (not (str/blank? nonce)))
                       (str/trim nonce))
         clean-invite (when (and (string? invite-code) (not (str/blank? invite-code)))
@@ -1699,9 +1697,9 @@
          net-uri (or (:network-uri req) (:network-uri state) "devnet.bitecho.org")
          gen-cid (or (:network-genesis-cid state) "")
          vault-id (:faucet-vault-id state)
-         treasury-pk (circle/normalize-spki-pubkey (:treasury-pubkey state))
+         treasury-pk (principal/normalize-spki-pubkey (:treasury-pubkey state))
          treasury-sk (:treasury-privkey state)
-         holder-pk (circle/normalize-spki-pubkey (:holder-pubkey req))
+         holder-pk (principal/normalize-spki-pubkey (:holder-pubkey req))
          pop-sig (:holder-pop-sig req)
          raw-ep (:epoch req)
          cur-ep (long (or raw-ep 0))
@@ -1853,7 +1851,7 @@
                                           (fressian/encode-canonical
                                            ["bitecho-faucet-vdac-id-v1" net-uri vault-id holder-pk next-seq]))))
                                        0 16))
-                     tuple (vault/dac-issue-signing-tuple
+                     tuple (account/dac-issue-signing-tuple
                             {:network-uri net-uri
                              :network-genesis-cid gen-cid
                              :dac-id dac-id

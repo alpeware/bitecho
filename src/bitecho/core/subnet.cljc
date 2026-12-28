@@ -22,7 +22,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
-            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
@@ -626,7 +625,8 @@
                      :leader-election le-state
                      :burned-ech 0
                      :physics-receipt-policy (receipt/init-physics-receipt-policy (or (:physics-receipt-policy opts) {}))
-                     :rollup-ledger (or (:rollup-ledger opts) (rollup/init-rollup-ledger))
+                     :rollup-ledger (or (:rollup-ledger opts)
+                                        {:escrows {} :channels {} :operator-credits {} :subnet-credits {} :burned-by-asset {}})
                      :anchoring-creds (or (:anchoring-creds opts) (:subnet/anchoring policy))
                      :anchoring-state {:last-anchor-seq 0
                                        :last-child-epoch 0

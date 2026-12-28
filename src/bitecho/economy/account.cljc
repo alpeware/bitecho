@@ -3,6 +3,7 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -182,3 +183,154 @@
           l))
       ledger
       allocations))))
+
+;; =============================================================================
+;; Pure Vault Signing-Tuple & 7-Bucket Conservation Helpers
+;; (Extracted from `bitecho.circles.vault` in BIP-060 Wave 1B)
+;; =============================================================================
+
+(def default-min-vault-balance-ech
+  "Default minimum balance dust floor (1,000 ECHO) for TTL-exempt persistent vaults."
+  1000)
+
+(defn vault-long0
+  "Coerces `x` or `(get m k)` to long with default 0 (or `d`)."
+  ([x] (long (or x 0)))
+  ([m k] (long (or (get m k) 0)))
+  ([m k d] (long (or (get m k) d))))
+
+(defn default-bootstrap-sunset-epoch-for-length
+  "Computes epoch-duration-aware 3-year bootstrap sunset epoch count for `epoch-length-ms`."
+  [epoch-length-ms]
+  (if (and (number? epoch-length-ms) (pos? epoch-length-ms))
+    (let [len-ms (max 1 (long epoch-length-ms))]
+      (max 1 (long (quot (+ 94608000000 (dec len-ms)) len-ms))))
+    26280))
+
+(defn- effective-vault-bootstrap-sunset-epoch
+  [explicit-sunset epoch-length-ms]
+  (if (and (number? explicit-sunset) (pos? explicit-sunset))
+    (long explicit-sunset)
+    (default-bootstrap-sunset-epoch-for-length epoch-length-ms)))
+
+(defn init-vaults-state
+  "Initializes pure Sans-IO persistent vaults & 7-bucket conservation state."
+  ([] (init-vaults-state {}))
+  ([opts]
+   {:network-uri            (or (:network-uri opts) "devnet.bitecho.org")
+    :network-genesis-cid    (or (:network-genesis-cid opts) "")
+    :max-vaults             (vault-long0 opts :max-vaults 4096)
+    :min-vault-balance-ech  (vault-long0 opts :min-vault-balance-ech default-min-vault-balance-ech)
+    :settlement-take-bps    (vault-long0 opts :settlement-take-bps 50)
+    :advisory-twin-pubkeys  (set (or (:advisory-twin-pubkeys opts) #{}))
+    :max-attestation-lag    (vault-long0 opts :max-attestation-lag 10)
+    :bootstrap-sunset-epoch (effective-vault-bootstrap-sunset-epoch
+                             (:bootstrap-sunset-epoch opts)
+                             (or (:epoch-length-ms opts)
+                                 (:tick-interval-ms opts)
+                                 (get-in opts [:config :epoch-length-ms])
+                                 (get-in opts [:config :tick-interval-ms])))
+    :genesis-custody-supply (vault-long0 opts :genesis-custody-supply)
+    :total-minted           (vault-long0 opts :total-minted)
+    :root-unallocated       (vault-long0 opts :root-unallocated)
+    :total-burned           (vault-long0 opts :total-burned)
+    :sunset-custody-burned  (vault-long0 opts :sunset-custody-burned)
+    :ledger                 (or (:ledger opts) {})
+    :escrows                (or (:escrows opts) {})
+    :bounty-escrows         (or (:bounty-escrows opts) {})
+    :vaults                 (or (:vaults opts) {})
+    :chartered-vaults       (set (or (:chartered-vaults opts) #{}))
+    :vault-spend-dacs       (or (:vault-spend-dacs opts) {})
+    :diagnostics            (or (:diagnostics opts) {})}))
+
+(defn- vault-tuple-prefix
+  [tag network-uri network-genesis-cid]
+  [tag (str network-uri) (str/lower-case (str network-genesis-cid))])
+
+(defn vault-create-signing-tuple
+  "Returns the domain-separated Canonical Fressian tuple for `:vault-create` authorization (BIP-026 §1.1 P1.4, B1):
+   [\"bitecho-vault-create-v1\" network-uri network-genesis-cid vault-id entity-uri custody-bucket puzzle-hash payer balance created-epoch]."
+  [{:keys [network-uri network-genesis-cid vault-id entity-uri custody-bucket puzzle-hash payer balance created-epoch]}]
+  (into (vault-tuple-prefix "bitecho-vault-create-v1" network-uri network-genesis-cid)
+        [(str vault-id)
+         (str entity-uri)
+         custody-bucket
+         (str/lower-case (str/trim (str puzzle-hash)))
+         (when payer (or (principal/normalize-spki-pubkey payer) (str payer)))
+         (vault-long0 balance)
+         (vault-long0 created-epoch)]))
+
+(defn dac-issue-signing-tuple
+  "Domain-separated Canonical Fressian tuple for `:vault-spend-dac-issue` authorization (BIP-026 B1)."
+  [{:keys [network-uri network-genesis-cid dac-id vault-id holder-pubkey max-per-epoch-bps issued-epoch expires-epoch]}]
+  (into (vault-tuple-prefix "bitecho-vault-dac-issue-v1" network-uri network-genesis-cid)
+        [(str dac-id)
+         (str vault-id)
+         (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))
+         (long (or max-per-epoch-bps 500))
+         (vault-long0 issued-epoch)
+         (vault-long0 expires-epoch)]))
+
+(defn dac-revoke-signing-tuple
+  "Domain-separated Canonical Fressian tuple for `:vault-spend-dac-revoke` authorization (BIP-026 B1)."
+  [{:keys [network-uri network-genesis-cid dac-id vault-id]}]
+  (into (vault-tuple-prefix "bitecho-vault-dac-revoke-v1" network-uri network-genesis-cid)
+        [(str dac-id) (str vault-id)]))
+
+(defn dac-spend-signing-tuple
+  "Domain-separated Canonical Fressian tuple for `:vault-spend-dac-spend` authorization (BIP-026 B1)."
+  [{:keys [network-uri network-genesis-cid dac-id vault-id receiver amount epoch nonce]}]
+  (cond-> (into (vault-tuple-prefix "bitecho-vault-dac-spend-v1" network-uri network-genesis-cid)
+                [(str dac-id)
+                 (str vault-id)
+                 (or (principal/normalize-spki-pubkey receiver) (str receiver))
+                 (vault-long0 amount)
+                 (vault-long0 epoch)])
+    (and (some? nonce) (not (str/blank? (str nonce)))) (conj (str nonce))))
+
+(defn sum-live-echo-cells
+  "Returns the total `:amount` of `:live` `:ECHO` Cells in `st` matching `ok` (or all if nil)."
+  ([st] (sum-live-echo-cells st nil))
+  ([st ok]
+   (reduce-kv (fn [acc _ c]
+                (if (and (map? c) (= :live (:status c)) (= :ECHO (or (:asset-id c) :ECHO))
+                         (or (nil? ok) (= ok (:origin-kind c))))
+                  (+ acc (long (or (:amount c) 0)))
+                  acc))
+              0
+              (or (:cells st) (get-in st [:cell-shadow :cells]) {}))))
+
+(defn sum-vault-buckets
+  "Sums all 9 conservation buckets across legacy maps or active-cutover consensus Cells."
+  [state]
+  (let [cut? (= :active-cutover (flags/resolve-cell-mode state))
+        sc #(sum-live-echo-cells state %)
+        sum-k (fn [m f] (reduce + 0 (keep (fn [[_ v]] (f v)) m)))
+        sum-bal #(sum-k % (fn [v] (vault-long0 (or (:balance v) (:amount v)))))]
+    {:liquid (sum-bal (:ledger state))
+     :escrows (if cut? (sc :escrow) (sum-k (:escrows state) #(when (= :locked (:status %)) (vault-long0 % :amount))))
+     :bounties (if cut? (sc :bounty-escrow)
+                   (sum-k (:bounty-escrows state)
+                          #(when (#{:open :locked} (:status %)) (vault-long0 (or (:gross-amount %) (:reward-amount %) (:amount %))))))
+     :vaults (if cut? (sc :vault) (sum-bal (:vaults state)))
+     :rollup-escrows (if cut? (sc :voucher-channel)
+                         (sum-k (get-in state [:rollup-ledger :escrows])
+                                #(when (and (map? %) (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO)))
+                                   (max 0 (- (vault-long0 % :cap) (vault-long0 % :spent))))))
+     :htlcs (if cut? (sc :htlc)
+                (sum-k (get-in state [:durable :bridge/htlc :htlcs])
+                       #(when (and (map? %) (= :locked (:status %)) (= :ECHO (or (:asset-id %) :ECHO))) (vault-long0 % :amount))))
+     :root-unallocated (vault-long0 state :root-unallocated)
+     :total-burned (vault-long0 state :total-burned)
+     :sunset-custody-burned (vault-long0 state :sunset-custody-burned)}))
+
+(defn verify-7-bucket-conservation
+  "Enforces the full 7-bucket 42B `INV-C1` conservation law."
+  [state]
+  (let [b (dissoc (sum-vault-buckets state) :rollup-escrows :htlcs)
+        lhs (reduce + 0 (vals b))
+        rhs (+ (vault-long0 state :genesis-custody-supply) (vault-long0 state :total-minted))]
+    (cond
+      (> rhs 42000000000) {:ok? false :error :supply-cap-exceeded :lhs lhs :rhs rhs}
+      (not= lhs rhs) {:ok? false :error :conservation-law-violated :lhs lhs :rhs rhs :buckets b}
+      :else {:ok? true :total-supply rhs})))

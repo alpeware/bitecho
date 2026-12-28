@@ -4,10 +4,12 @@
    signing key material (`:ed25519`, `:hybrid-ed25519-mldsa65`, `:mldsa65`, `:multisig-mldsa65`),
    consolidating identity parsing, SPKI stripping, self-certifying proof verification,
    and rotation-continuity records."
-  (:require [bitecho.bech32m :as bech32m]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.memento.constants :as mem-const]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -1270,3 +1272,172 @@
                        :severity :error
                        :verified cnt
                        :required th}]}))))))
+
+;; =============================================================================
+;; 8. SPKI Normalization & Validator-Set Descriptor Verification
+;;    (Extracted from `bitecho.core.circle` in BIP-060 Wave 1B)
+;; =============================================================================
+
+(defn normalize-spki-pubkey
+  "Canonicalizes an Ed25519 public key (64-char raw hex or 88-char SPKI DER hex,
+   in any case, or raw bytes) to lowercase 88-char SPKI DER hex. Returns nil if invalid."
+  [pk]
+  (let [raw-s (cond
+                (string? pk) (str/lower-case (str/trim pk))
+                (fressian/bytes? pk) (str/lower-case (basalt/bytes->hex pk))
+                :else nil)]
+    (when (string? raw-s)
+      (cond
+        (str/starts-with? raw-s "echp1")
+        (when (:ok? (bech32m/bech32m->principal raw-s)) raw-s)
+
+        (and (= 88 (count raw-s))
+             (str/starts-with? raw-s ed25519-spki-prefix-hex)
+             (re-matches #"[0-9a-f]{88}" raw-s))
+        raw-s
+
+        (and (= 64 (count raw-s))
+             (re-matches #"[0-9a-f]{64}" raw-s))
+        (str ed25519-spki-prefix-hex raw-s)
+
+        :else nil))))
+
+(defn dedup-spki-pubkeys
+  "Canonicalizes and deduplicates a collection of Ed25519 pubkeys into a deterministically
+   sorted vector of 88-char SPKI DER hex strings, eliminating 64-vs-88 duplicate-signer bypass."
+  [pubkeys]
+  (->> pubkeys
+       (keep normalize-spki-pubkey)
+       distinct
+       sort
+       vec))
+
+(defn descriptor-cid
+  "Computes the 64-char SHA-256 CID of a canonical Fressian-encoded descriptor."
+  [descriptor]
+  (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical descriptor)))))
+
+(defn validator-set-signing-tuple
+  "Returns the domain-separated canonical signing tuple for `:root/validator-set-descriptor` v2."
+  [desc]
+  ["bitecho-validator-set-v2"
+   (str (:network-uri desc))
+   (str/lower-case (str (:network-genesis-cid desc)))
+   (dissoc desc :root-signatures)])
+
+(defn verify-equivocation-proof?
+  "Verifies a fast-ejection equivocation proof: two distinct conflicting signed votes/proposals
+   by the same validator pubkey in the same epoch. Delegates signature verification to canonical
+   `verify-equivocation` (`Slice P2-B`)."
+  ([proof] (verify-equivocation-proof? proof {}))
+  ([proof opts]
+   (let [pk (normalize-spki-pubkey (:validator-pubkey proof))
+         ep (:epoch proof)
+         m1 (:message-1 proof)
+         s1 (:sig-1 proof)
+         m2 (:message-2 proof)
+         s2 (:sig-2 proof)]
+     (boolean
+      (and pk
+           (integer? ep)
+           (some? m1) (some? m2)
+           (or (string? s1) (map? s1))
+           (or (string? s2) (map? s2))
+           (:ok? (verify-equivocation pk m1 s1 m2 s2 opts)))))))
+
+(def min-validator-activation-lead-epochs
+  "Minimum activation lead time in epochs for normal scheduled validator-set rotations
+   to preserve Streamlet 3-chain finality (BIP-026 §1.2 P2.2, B4)."
+  3)
+
+(defn desc-diag-fail
+  "Returns a canonical `{:ok? false :error reason :effects [...]}` failure map."
+  ([reason] (desc-diag-fail reason {}))
+  ([reason detail]
+   {:ok? false
+    :error reason
+    :effects [(assoc detail :effect :diagnose :reason reason)]}))
+
+(defn desc-valid-cid-64?
+  "Returns true iff `s` is a 64-char hex CID string."
+  [s]
+  (and (string? s) (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim s))))))
+
+(defn quorum-threshold-count
+  "Returns the verified threshold signer count for `pks`, `tuple`, `sigs`, `twins`, `ctx`."
+  [pks tuple sigs twins ctx]
+  (let [pqc? (boolean (:require-pqc-identity? ctx))]
+    (long (or (:verified-count
+               (verify-threshold
+                pks tuple sigs 1
+                {:context :dac :skip-context-wrap? true :allow-v0? (not pqc?) :pqc-only? pqc?
+                 :advisory-twins twins :rotation-registry (:rotation-registry ctx)}))
+              0))))
+
+(defn verify-validator-set-descriptor
+  "Verifies a `:root/validator-set-descriptor` v2:
+   - Network URI & genesis CID match
+   - BIP-016 discipline (`:retention-policy` + `:storage-accounting`)
+   - Root Association multisig quorum (excluding advisory twins)
+   - Activation lead time (`(- epoch-effective epoch-finalized) >= (max 3 configured-lead-epochs)`,
+     `epoch-effective >= not-before-epoch`) OR fast equivocation ejection
+     (`epoch-effective >= epoch-finalized + 1`, remaining >= 4) (BIP-026 §1.2 P2.2, B4)."
+  [desc ctx]
+  (let [root-ms (:root-owner-multisig ctx)
+        root-pks (dedup-spki-pubkeys (:pubkeys root-ms))
+        root-th (long (or (:threshold root-ms) 1))
+        twin-set (or (:advisory-twin-pubkeys ctx) #{})
+        configured-lead (long (or (:lead-epochs ctx) 6))
+        effective-lead (max min-validator-activation-lead-epochs configured-lead)
+        comm-pks (dedup-spki-pubkeys (map :pubkey (:committee desc)))
+        ep-fin (long (or (:epoch-finalized desc) 0))
+        ep-nb (long (or (:not-before-epoch desc) 0))
+        ep-eff (long (or (:epoch-effective desc) 0))
+        equiv-ok? (and (some? (:equivocation-proof desc))
+                       (verify-equivocation-proof? (:equivocation-proof desc)))
+        min-eff (if equiv-ok?
+                  (inc ep-fin)
+                  (max ep-nb (+ ep-fin effective-lead)))
+        tuple (validator-set-signing-tuple desc)
+        valid-sigs (quorum-threshold-count root-pks tuple (:root-signatures desc) twin-set ctx)
+        disc (mem-const/validate-pointer-discipline (assoc desc :owner-multisig root-ms))]
+    (cond
+      (not= :root/validator-set-descriptor (:bitecho/type desc))
+      (desc-diag-fail :invalid-validator-descriptor-type)
+
+      (not (desc-valid-cid-64? (:consent-round-cid desc)))
+      (desc-diag-fail :missing-or-invalid-consent-round-cid)
+
+      (and (:network-uri ctx) (not= (str (:network-uri ctx)) (str (:network-uri desc))))
+      (desc-diag-fail :network-uri-mismatch)
+
+      (and (:network-genesis-cid ctx)
+           (not= (str/lower-case (str (:network-genesis-cid ctx)))
+                 (str/lower-case (str (:network-genesis-cid desc)))))
+      (desc-diag-fail :network-genesis-cid-mismatch)
+
+      (not (:ok? disc))
+      (desc-diag-fail (:code disc) (:detail disc))
+
+      (or (empty? comm-pks) (and equiv-ok? (< (count comm-pks) 4)))
+      (desc-diag-fail :insufficient-validator-committee-size {:size (count comm-pks)})
+
+      (and (not equiv-ok?) (< (- ep-eff ep-fin) effective-lead))
+      (desc-diag-fail :validator-rotation-lead-too-short
+                      {:epoch-effective ep-eff
+                       :epoch-finalized ep-fin
+                       :lead-epochs effective-lead
+                       :min-lead min-validator-activation-lead-epochs})
+
+      (< ep-eff min-eff)
+      (desc-diag-fail :validator-activation-lead-violated {:epoch-effective ep-eff :min-effective min-eff})
+
+      (< valid-sigs root-th)
+      (desc-diag-fail :insufficient-root-signatures {:valid valid-sigs :required root-th})
+
+      :else
+      {:ok? true
+       :cid (descriptor-cid desc)
+       :committee comm-pks
+       :epoch-effective ep-eff
+       :quorum-threshold (long (:quorum-threshold desc))})))

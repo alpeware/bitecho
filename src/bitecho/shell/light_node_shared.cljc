@@ -11,7 +11,6 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
@@ -21,7 +20,6 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -38,6 +36,7 @@
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell :as shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
@@ -182,7 +181,7 @@
 (declare storage-rpc-datalog-query!)
 
 (defn identity->mldsa65-signer
-  "Wave 30B + Gate G-A: Builds a canonical `:mldsa65` signer map for `core-mesh/wrap-agent-event-detailed`
+  "Wave 30B + Gate G-A: Builds a canonical `:mldsa65` signer map for `env2/wrap-agent-event-detailed`
    from `ident` (honoring live `:live-mldsa65-atom` rotations). For unrotated cold-boot unlocked
    identities (no rotated `echp1` `:principal-id`), deterministically derives an ephemeral ML-DSA-65
    transport signer matching browser `hydrate-browser-live-mldsa65!` so zero-flag cold-boot CLI
@@ -379,7 +378,7 @@
                      (first cand-keys))
          ep (or (opt :epoch) (kget st :finalized-epoch :epoch))]
      (into (cond-> {:envelope-v2-emit? emit?
-                    :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
+                    :envelope-v2-encoder env2/wrap-agent-event-detailed}
              signer (assoc :mldsa65-signer signer)
              base-env2-state (assoc :env2-state base-env2-state)
              peer-id (assoc :peer-id peer-id)
@@ -861,7 +860,7 @@
                                                 (fn [env err]
                                                   (swap! state-atom
                                                          (fn [st]
-                                                           (:state (deploy/route-control-plane-envelope
+                                                           (:state (state-root/route-control-plane-envelope
                                                                     (assoc st :connected? false :connection-error err)
                                                                     env
                                                                     (light-rt/build-control-plane-failure-channels relay-url))))))
@@ -2827,11 +2826,11 @@
 
       :else
       (let [wrap-opts (resolve-light-node-env2-wrap-opts opts)
-            wrapped (core-mesh/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)]
+            wrapped (env2/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)]
         (if (and (:ok? wrapped) (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
           {:ok? true
            :rpc-req rpc-req
-           :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
+           :wire-bytes (env2/encode-agent-envelope-wire (:envelope wrapped))
            :wire-version :v2}
           {:ok? false
            :error (or (kget wrapped :error :reason) :env2-sign-failed)
@@ -3706,7 +3705,7 @@
                         (light-rt/encode-outbound-v2-wire
                          env (:bytes-pred io)
                          (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
-                         core-mesh/wrap-agent-event-detailed core-mesh/encode-agent-envelope-wire opts)
+                         env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts)
                         (catch #?(:clj Throwable :cljs :default) t
                           (let [err (str "encode-failed: " (or (ex-message t) (str t)))]
                             (when-let [ca (:conn-atom opts)]
@@ -3737,7 +3736,7 @@
            query-env (hub-sync/build-chain-state-query-envelope
                       signer-pk privkey-bytes
                       (assoc (or env2-wrap {}) :nonce nonce :target-pubkey pubkey))
-           frozen (core-mesh/encode-agent-envelope-wire query-env)]
+           frozen (env2/encode-agent-envelope-wire query-env)]
        (try
          ((:api-send! io) client-node frozen cid)
          (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
@@ -3764,10 +3763,10 @@
        (let [cid (event-channel-id evt)
              signer-pk (identity-pubkey identity)
              wrap-opts (or (:env2-wrap-opts io) (resolve-light-node-env2-wrap-opts identity))
-             wrapped (core-mesh/wrap-agent-event-detailed req signer-pk (:privkey-bytes identity) nil wrap-opts)
+             wrapped (env2/wrap-agent-event-detailed req signer-pk (:privkey-bytes identity) nil wrap-opts)
              _ (when (and (:diagnose wrapped) (fn? (:emit-diagnose! io)))
                  ((:emit-diagnose! io) (:diagnose wrapped)))
-             frozen (core-mesh/encode-agent-envelope-wire (:envelope wrapped))]
+             frozen (env2/encode-agent-envelope-wire (:envelope wrapped))]
          (try
            ((:api-send! io) client-node frozen cid)
            (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
@@ -3828,7 +3827,7 @@
                                         #(light-rt/encode-outbound-v2-wire
                                           env (:bytes-pred io)
                                           (or (:mldsa65-signer opts) (identity->mldsa65-signer identity))
-                                          core-mesh/wrap-agent-event-detailed core-mesh/encode-agent-envelope-wire opts))]
+                                          env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts))]
                            (if (nil? payload)
                              false
                              (try ((:api-send! io) peer-node payload (int (or (:peer-cid @ingress-peer-state) 0))) true
@@ -3877,7 +3876,7 @@
                 (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
                       bind-info (hub-dispatch/unwrap-p2p-link-bind-frame decoded)
                       v2-res (when (and (not bind-info) (map? decoded) (= 2 (:v decoded)))
-                               (core-mesh/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true}))
+                               (env2/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true}))
                       _ (when (and (map? v2-res) (not (:ok? v2-res)) state-atom)
                           (let [err (:error v2-res)]
                             (swap! state-atom
@@ -4209,7 +4208,7 @@
     (when (some (fn [node]
                   (let [raw-fp (:fingerprint node)]
                     (not (and (string? raw-fp)
-                              (try (boolean (core-mesh/normalize-fingerprint raw-fp))
+                              (try (boolean (env2/normalize-fingerprint raw-fp))
                                    (catch #?(:clj Exception :cljs :default) _ false))))))
                 nodes)
       {:ok? false :error "bad-fingerprint"})))
@@ -5253,7 +5252,7 @@
                   (map? envelope) (try (let [signer (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
                                              eff-env (if signer
                                                        (light-rt/upgrade-outbound-agent-envelope-v2
-                                                        envelope signer core-mesh/wrap-agent-event-detailed opts)
+                                                        envelope signer env2/wrap-agent-event-detailed opts)
                                                        envelope)]
                                          ((:bytes->hex io) ((:encode-map io) eff-env)))
                                        (catch #?(:clj Exception :cljs :default) _ nil))
@@ -5559,7 +5558,7 @@
                                            env bytes-pred
                                            (or (:mldsa65-signer eff-ctx)
                                                (identity->mldsa65-signer (or (:identity dial-info) {:privkey-bytes privkey-bytes})))
-                                           core-mesh/wrap-agent-event-detailed core-mesh/encode-agent-envelope-wire eff-ctx))]
+                                           env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire eff-ctx))]
                          (try (api-send! client-node payload cid) true
                               (catch #?(:clj Throwable :cljs :default) _ false))
                          false)

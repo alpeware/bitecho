@@ -41,7 +41,7 @@
   ([] (base-state {}))
   ([overrides]
    (merge (hub-pers/init-light-state {:pubkey-hex alice-pub-hex}
-                                       {:subnet-id "devnet.bitecho.org"})
+                                     {:subnet-id "devnet.bitecho.org"})
           {:epoch 500
            :epoch-initialized? true}
           overrides)))
@@ -246,7 +246,7 @@
          (is (nil? (re-find #"\(atom\s" src)) "0 atoms in hub/wire_ingress.cljc")
          (is (nil? (re-find #"System/currentTimeMillis|js/Date" src)) "0 wall-clock calls")
          (is (nil? (re-find #"clojure\.java\.io|java\.io|\bslurp\b|\bspit\b" src)) "0 I/O")
-         (is (nil? (re-find #"bitecho\.light-node\.core|bitecho\.kernel|bitecho\.shell\.|bitecho\.rpc\." src))
-             "0 circular/shell/rpc requires")
+         (is (nil? (re-find #"bitecho\.light-node\.core|bitecho\.kernel|bitecho\.shell\.|bitecho\.core\.mesh|bitecho\.rpc\.(?!envelope-v2)" src))
+             "0 circular/shell/mesh/rpc-server requires")
          (is (nil? (re-find #"update-in\s+[^\n]*\[:diagnostics" src))
              "0 inline update-in [:diagnostics ...] (use hub-common/bump-diag)")))))
