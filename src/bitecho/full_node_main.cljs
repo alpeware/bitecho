@@ -4243,23 +4243,11 @@
 (defn- send-net-out-cmd!
   [ctx cmd]
   (try
-    (let [{:keys [identity peer-conns agent-conns]} ctx
+    (let [{:keys [identity agent-conns]} ctx
           targets (core-mesh/extract-command-target-hexes cmd)
-          sender-hex (:pubkey-hex identity)
-          evt (core-mesh/command->network-event cmd sender-hex)
+          evt (core-mesh/command->network-event cmd (:pubkey-hex identity))
           frozen (fressian/encode-wire evt)]
-      (doseq [target targets]
-        (when-let [conn (or (when peer-conns (get @peer-conns target))
-                            (when agent-conns (get @agent-conns target)))]
-          (when-let [cid (core-mesh/conn-channel-id conn)]
-            (try
-              (when-let [node (:node conn)]
-                (api/send! node frozen cid))
-              (catch :default e
-                (let [target-conns (if (and peer-conns (get @peer-conns target)) peer-conns agent-conns)]
-                  (when target-conns
-                    (apply-mesh-conn-event! target-conns target
-                                            {:type :send-failed :peer target :error (or (.-message e) "send-failed")}))))))))
+      (mesh-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!)
       (when (and (or (= (:type cmd) :send-gossip)
                      (= (:type evt) :receive-gossip))
                  agent-conns)

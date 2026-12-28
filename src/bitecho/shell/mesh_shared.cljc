@@ -238,6 +238,52 @@
             (when on-reconnect-error!
               (on-reconnect-error! pid e))))))))
 
+(defn decode-peer-mesh-frame
+  "Decodes an inbound DTLS peer-mesh frame: canonical `:v 2` first (`:enforce-dtls-attestation? true`),
+   with N-1 rolling-upgrade fallback to strict bounded Fressian ONLY when `dtls-attestation` is a
+   genuine `ShellDtlsAttestation` (authenticated DTLS peer link, never relay/agent ingress)."
+  [payload {:keys [envelope-v2-read? net-uri dtls-attestation]}]
+  (let [dec-res (env2/decode-inbound-wire-v1-or-v2
+                 payload
+                 {:envelope-v2-read? (if (some? envelope-v2-read?) envelope-v2-read? true)
+                  :net-uri (or net-uri env2/default-net-uri)
+                  :enforce-dtls-attestation? true
+                  :dtls-attestation dtls-attestation})
+        v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
+        msg (if v2?
+              (:envelope dec-res)
+              (when (and (env2/dtls-attestation? dtls-attestation)
+                         (#{:env2-v1-wire-retired :wire-size-exceeded :env2-forbidden-wire-backref} (:error dec-res)))
+                (let [v (:value (fressian/decode-wire-bounded
+                                 payload
+                                 (assoc fressian/default-bounded-decode-opts
+                                        :class :cas-chunk
+                                        :max-raw-bytes fressian/max-wire-decompressed-bytes
+                                        :max-decompressed-bytes fressian/max-wire-decompressed-bytes
+                                        :allow-backrefs? true)))]
+                  (when (and (map? v) (not (env2/envelope-v2-candidate-map? v)))
+                    (env2/strip-forged-dtls-attestation v)))))]
+    {:v2? v2? :msg msg :dec-res dec-res}))
+
+(defn deliver-net-out-targets!
+  "Delivers an outbound network event across DataChannel `peer-conns` (wrapped in canonical
+   `:v 2 :t :chain/consensus` with 0 extra PQC CPU) and `agent-conns` (raw Fressian)."
+  [{:keys [peer-conns agent-conns config]} targets evt frozen apply-event!]
+  (let [net-uri (get config :network-uri env2/default-net-uri)
+        peer-frozen (delay (env2/encode-dtls-consensus-v2 evt {:net-uri net-uri}))]
+    (doseq [target targets]
+      (let [pconn (when peer-conns (get @peer-conns target))
+            conn (or pconn (when agent-conns (get @agent-conns target)))]
+        (when-let [cid (when conn (core-mesh/conn-channel-id conn))]
+          (try
+            (when-let [node (:node conn)]
+              (api/send! node (if pconn @peer-frozen frozen) cid))
+            (catch #?(:clj Exception :cljs :default) e
+              (let [tconns (if pconn peer-conns agent-conns)]
+                (when tconns
+                  (apply-event! tconns target
+                                {:type :send-failed :peer target :error (ex-msg-or e "send-failed")}))))))))))
+
 (defn init-datachannel-peer!
   "Shared DataChannel peer dialer using single-authority lifecycle transitions and platform `io` hooks."
   [ctx pid peer-cfg
@@ -315,19 +361,12 @@
                      (let [dtls-att (env2/make-dtls-attestation
                                      {:peer-fp peer-fp :peer-pubkey peer-hex :generation next-gen
                                       :term (get-in (get-state-map) [:consensus :view] 0)})
-                           dec-res (env2/decode-inbound-wire-v1-or-v2
-                                    (:payload evt)
-                                    {:envelope-v2-read? (get-in ctx [:config :envelope-v2-read?] true)
-                                     :net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
-                                     :enforce-dtls-attestation? true
-                                     :dtls-attestation dtls-att})
-                           v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
-                           msg (if v2?
-                                 (:envelope dec-res)
-                                 (when (#{:env2-v1-wire-retired :wire-size-exceeded :env2-forbidden-wire-backref} (:error dec-res))
-                                   (let [v (:value (fressian/decode-wire-bounded (:payload evt) (assoc fressian/default-bounded-decode-opts :max-raw-bytes fressian/max-wire-decompressed-bytes :allow-backrefs? true)))]
-                                     (when (and (map? v) (not (env2/envelope-v2-candidate-map? v)))
-                                       (env2/strip-forged-dtls-attestation v)))))]
+                           {:keys [v2? msg dec-res]}
+                           (decode-peer-mesh-frame
+                            (:payload evt)
+                            {:envelope-v2-read? (get-in ctx [:config :envelope-v2-read?] true)
+                             :net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
+                             :dtls-attestation dtls-att})]
                        (cond
                          (not (map? msg))
                          (apply-event! peer-conns peer-hex
@@ -347,11 +386,16 @@
                                            (dispatch-peer-event! peer-hex ev)
                                            (when (= :receive-gossip (:type ev))
                                              (forward-gossip! agent-conns (fressian/encode-wire ev) nil)))
-                             :chain/consensus (dispatch-peer-event!
-                                               peer-hex
-                                               (cond-> (assoc body :type (:kind body) :envelope-version 2)
-                                                 (env2/dtls-attestation? (:dtls-attestation msg))
-                                                 (assoc :dtls-attestation (:dtls-attestation msg))))
+                             :chain/consensus (let [ev (if (map? (:payload body))
+                                                         (assoc (:payload body) :envelope-version 2)
+                                                         (assoc body :type (:kind body) :envelope-version 2))]
+                                                (dispatch-peer-event!
+                                                 peer-hex
+                                                 (cond-> ev
+                                                   (env2/dtls-attestation? (:dtls-attestation msg))
+                                                   (assoc :dtls-attestation (:dtls-attestation msg))))
+                                                (when (= :receive-gossip (:type ev))
+                                                  (forward-gossip! agent-conns (fressian/encode-wire ev) nil)))
                              :rpc/call (dispatch-peer-event!
                                         peer-hex
                                         (if (= :bitecho.env2/agent-event (:op body))
@@ -488,17 +532,10 @@
                                        (when (and (map? v) (= (:node v) agent-node))
                                          [k v]))
                                      @agent-conns)))
-                fallback-cell (when-not agent-conns
-                                (server-shared/make-io-cell
-                                 {:conn-key init-key :node-gen init-gen :first-frame-seen? false}))
-                read-key (fn []
-                           (if agent-conns
-                             (or (first (find-entry)) init-key)
-                             (:conn-key @fallback-cell)))
-                read-gen (fn []
-                           (if agent-conns
-                             (long (or (:generation (second (find-entry))) init-gen))
-                             (:node-gen @fallback-cell)))
+                fallback-cell (server-shared/make-io-cell
+                               {:conn-key init-key :node-gen init-gen :first-frame-seen? false})
+                read-key #(or (first (find-entry)) (:conn-key @fallback-cell))
+                read-gen #(long (or (:generation (second (find-entry))) (:node-gen @fallback-cell)))
                 conn-key #?(:clj (reify clojure.lang.IDeref (deref [_] (read-key)))
                             :cljs (reify IDeref (-deref [_] (read-key))))
                 node-gen #?(:clj (reify clojure.lang.IDeref (deref [_] (read-gen)))
@@ -522,7 +559,7 @@
                     (fn [evt]
                       (let [cid (server-shared/extract-dc-channel-id evt)
                             entry (find-entry)
-                            cur-key (if agent-conns (or (first entry) init-key) (:conn-key @fallback-cell))
+                            cur-key (or (first entry) (:conn-key @fallback-cell))
                             active? (or (nil? agent-conns) (some? entry))]
                         (if-not active?
                           (when (and agent-conns (contains? @agent-conns cur-key))
@@ -571,6 +608,7 @@
                                           (if agent-conns
                                             (let [rebound (rebind-sender! agent-conns old-key sender cid (now!))]
                                               (when (= agent-node (:node rebound))
+                                                (swap! fallback-cell assoc :conn-key sender)
                                                 (when on-auth-rebound! (on-auth-rebound! old-key))
                                                 (when replay-gossip! (replay-gossip! sender))))
                                             (do

@@ -202,7 +202,7 @@
      :session/msg     (e [:session-id :counter :ciphertext]
                          [:kem-ct :sender :ratchet-pub :suite-id :aad :kind]
                          :session (:wire/max-offer-epoch-skew p) ms :ratchet-counter 2048 240 :session-or-offer 6)
-     :chain/consensus (e [:epoch :view :kind :block-cid] [:qc :voter :sig :ancestors :txs]
+     :chain/consensus (e [:epoch :view :kind :block-cid] [:qc :voter :sig :ancestors :txs :payload]
                          :consensus (:validator-quorum/inband-max-epoch-skew p) (:pointer/acme-skew-ms p)
                          :epoch-view 1024 600 :dtls-attested 2 #{:dtls-attestation})
      :cas/chunk       (e [:cid :offset :bytes] [:total-bytes :length :eof? :media-type :req-id]
@@ -355,45 +355,43 @@
 (defn- validate-cap-map
   "Validates optional signed outer `:cap` capability advertisement map (Lumen L4)."
   [cap]
-  (let [allowed #{:min-v :max-v :families :suites :epoch}]
+  (let [allowed #{:min-v :max-v :families :suites :epoch}
+        inv {:ok? false :error :env2-invalid-cap}]
     (cond
       (nil? cap) {:ok? true}
-      (not (map? cap)) {:ok? false :error :env2-invalid-cap}
-      (some #(not (contains? allowed %)) (keys cap)) {:ok? false :error :env2-invalid-cap}
-      (and (contains? cap :min-v) (not (schema/pos-int-val? (:min-v cap)))) {:ok? false :error :env2-invalid-cap}
-      (and (contains? cap :max-v) (not (schema/pos-int-val? (:max-v cap)))) {:ok? false :error :env2-invalid-cap}
-      (and (contains? cap :min-v) (contains? cap :max-v) (> (long (:min-v cap)) (long (:max-v cap))))
-      {:ok? false :error :env2-invalid-cap}
-      (and (contains? cap :epoch) (not (schema/nat-int-val? (:epoch cap)))) {:ok? false :error :env2-invalid-cap}
+      (not (map? cap)) inv
+      (some #(not (contains? allowed %)) (keys cap)) inv
+      (and (contains? cap :min-v) (not (schema/pos-int-val? (:min-v cap)))) inv
+      (and (contains? cap :max-v) (not (schema/pos-int-val? (:max-v cap)))) inv
+      (and (contains? cap :min-v) (contains? cap :max-v) (> (long (:min-v cap)) (long (:max-v cap)))) inv
+      (and (contains? cap :epoch) (not (schema/nat-int-val? (:epoch cap)))) inv
       (and (contains? cap :families)
            (or (not (set? (:families cap)))
                (> (count (:families cap)) 16)
                (not (every? #(contains? envelope-v2-type-table %) (:families cap)))))
-      {:ok? false :error :env2-invalid-cap}
+      inv
       (and (contains? cap :suites)
            (or (not (set? (:suites cap)))
                (> (count (:suites cap)) 16)
                (not (every? #(or (keyword? %) (string? %)) (:suites cap)))))
-      {:ok? false :error :env2-invalid-cap}
+      inv
       :else {:ok? true})))
 
 (defn- validate-ext-map
   [ext]
-  (cond
-    (nil? ext) {:ok? true}
-    (not (map? ext)) {:ok? false :error :env2-invalid-ext}
-    (> (count ext) max-ext-keys) {:ok? false :error :env2-invalid-ext}
-    (> (value-depth ext 0 max-ext-depth) max-ext-depth) {:ok? false :error :env2-invalid-ext}
-    :else
-    (let [crit (:crit ext)]
-      (cond
-        (nil? crit) {:ok? true}
-        (not (set? crit)) {:ok? false :error :env2-invalid-ext}
-        (not (every? keyword? crit)) {:ok? false :error :env2-invalid-ext}
-        (some #(not (contains? supported-critical-ext-keys %)) crit)
-        {:ok? false :error :env2-unsupported-critical-ext
-         :unsupported (vec (remove supported-critical-ext-keys crit))}
-        :else {:ok? true}))))
+  (let [inv {:ok? false :error :env2-invalid-ext}]
+    (cond
+      (nil? ext) {:ok? true}
+      (or (not (map? ext)) (> (count ext) max-ext-keys) (> (value-depth ext 0 max-ext-depth) max-ext-depth)) inv
+      :else
+      (let [crit (:crit ext)]
+        (cond
+          (nil? crit) {:ok? true}
+          (or (not (set? crit)) (not (every? keyword? crit))) inv
+          (some #(not (contains? supported-critical-ext-keys %)) crit)
+          {:ok? false :error :env2-unsupported-critical-ext
+           :unsupported (vec (remove supported-critical-ext-keys crit))}
+          :else {:ok? true})))))
 
 (defn- body-byte-len
   [x]
@@ -1018,17 +1016,41 @@
             (recur rest-stack next-nodes payload-bytes)))))))
 
 (defn cas-chunk-wire-budget-envelope?
-  "Wave 41 M1: Returns true when a `:v 2` envelope map is eligible for the `:cas-chunk`
-   (`262,144 B`) wire budget: `:t :cas/chunk`, `:t :rpc/call` carrying `:blob-put-chunk` /
-   `:blob-put`, or `:t :rpc/reply` carrying `:blob-get-chunk` / `:blob-get`. All other
-   `:v 2` envelopes remain strictly capped at `:standard` (`65,536 B`)."
+  "Wave 41 M1 + W3-C: Returns true when a `:v 2` envelope map is eligible for the `:cas-chunk`
+   (`262,144 B`) wire budget: `:t :cas/chunk`, `:t :chain/consensus` (224 KiB Streamlet proposals),
+   `:t :rpc/call` carrying `:blob-put-chunk` / `:blob-put`, or `:t :rpc/reply` carrying
+   `:blob-get-chunk` / `:blob-get`. All other `:v 2` envelopes remain capped at `:standard` (`65,536 B`)."
   [env]
   (when (map? env)
     (let [t (get env :t)
           op (when (map? (get env :body)) (get-in env [:body :op]))]
       (or (= :cas/chunk t)
+          (= :chain/consensus t)
           (and (= :rpc/call t) (contains? #{:blob-put-chunk :blob-put} op))
           (and (= :rpc/reply t) (contains? #{:blob-get-chunk :blob-get} op))))))
+
+(defn wrap-dtls-consensus-v2
+  "Wraps a Plane 2 DTLS peer-mesh consensus/gossip map in an unsigned `:v 2 :t :chain/consensus`
+   envelope (`:admission :dtls-attested`, 0 extra PQC CPU). Preserves already-`:v 2` envelopes."
+  ([msg] (wrap-dtls-consensus-v2 msg {}))
+  ([msg {:keys [net-uri to-id id]}]
+   (if (and (map? msg) (= 2 (:v msg)))
+     msg
+     (let [kind (or (:type msg) :consensus)
+           ep (long (or (:epoch msg) (get-in msg [:block :epoch]) (get-in msg [:vote :epoch]) 0))
+           bcid (str (or (:block-cid msg) (get-in msg [:block :hash]) (get-in msg [:vote :block-hash]) ""))]
+       {:v 2
+        :t :chain/consensus
+        :id (str (or id (str "dtls-" (name kind) "-" ep "-" (subs bcid 0 (min 12 (count bcid))))))
+        :net (if (canonical-net-uri? net-uri) net-uri default-net-uri)
+        :to {:kind :validator :id (if (and (string? to-id) (not (str/blank? to-id))) to-id "peers")}
+        :body {:epoch ep :view (long (or (:view msg) ep)) :kind kind :block-cid bcid :payload msg}}))))
+
+(defn encode-dtls-consensus-v2
+  "Wraps `msg` via `wrap-dtls-consensus-v2` and encodes to canonical Fressian wire bytes."
+  ([msg] (encode-dtls-consensus-v2 msg {}))
+  ([msg opts]
+   (fressian/encode-wire (strip-wire-only-fields (wrap-dtls-consensus-v2 msg opts)))))
 
 (defn decode-inbound-wire-v1-or-v2
   "Pure single-entry strict Envelope v2 inbound adapter (`BIP-060 Wave 3A`):
@@ -1191,16 +1213,13 @@
    `env2_pin_enforce`, `env2_tx`, `env2_rx`). Defaults unconditionally to `true` at `t=0`."
   [cfg]
   (let [m (if (map? cfg) cfg {})
-        read? (if (contains? m :envelope-v2-read?) (boolean (:envelope-v2-read? m)) true)
-        emit? (if (contains? m :envelope-v2-emit?) (boolean (:envelope-v2-emit? m)) true)
-        pin-enf? (if (contains? m :envelope-v2-pin-enforce?) (boolean (:envelope-v2-pin-enforce? m)) true)
-        tx (if (schema/nat-int-val? (:env2-tx m)) (long (:env2-tx m)) 0)
-        rx (if (schema/nat-int-val? (:env2-rx m)) (long (:env2-rx m)) 0)]
-    {:env2_read read?
-     :env2_emit emit?
-     :env2_pin_enforce pin-enf?
-     :env2_tx tx
-     :env2_rx rx}))
+        b #(if (contains? m %) (boolean (get m %)) true)
+        n #(if (schema/nat-int-val? (get m %)) (long (get m %)) 0)]
+    {:env2_read (b :envelope-v2-read?)
+     :env2_emit (b :envelope-v2-emit?)
+     :env2_pin_enforce (b :envelope-v2-pin-enforce?)
+     :env2_tx (n :env2-tx)
+     :env2_rx (n :env2-rx)}))
 
 ;; =============================================================================
 ;; 5. Pure Single-Authority Two-Tier `peer-wire-caps` Reducer (Zero New Atoms)

@@ -184,25 +184,10 @@
 
 (defn- serve-disk-blob-chunk-req
   [state-dir unwrapped]
-  (let [req-cid (str (:cid unwrapped))
-        req-id (:req-id unwrapped)
-        r (read-disk-blob-chunk-positional state-dir req-cid (:offset unwrapped) (:length unwrapped))]
-    (if (:ok? r)
-      (cond-> {:type :artifact-blob-chunk-res
-               :ok? true
-               :cid req-cid
-               :offset (:offset r)
-               :length (:length r)
-               :total-bytes (:total-bytes r)
-               :eof? (:eof? r)
-               :bytes (:bytes r)}
-        req-id (assoc :req-id req-id))
-      (cond-> {:type :artifact-blob-chunk-res
-               :ok? false
-               :error (:error r)
-               :cid req-cid}
-        (:total-bytes r) (assoc :total-bytes (:total-bytes r))
-        req-id (assoc :req-id req-id)))))
+  (let [req-cid (str (:cid unwrapped))]
+    (server-shared/build-disk-blob-chunk-res
+     req-cid (:req-id unwrapped)
+     (read-disk-blob-chunk-positional state-dir req-cid (:offset unwrapped) (:length unwrapped)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Mesh Protocol, Connection SM & Initialization Aliases (-> core/mesh.cljc)
@@ -687,7 +672,6 @@
                               :else
                               [404 "not found\n"])
               resp-bytes (.getBytes ^String body StandardCharsets/UTF_8)]
-          (.getResponseHeaders ^HttpExchange exchange)
           (.set (.getResponseHeaders ^HttpExchange exchange) "Content-Type" "text/plain; charset=utf-8")
           (.sendResponseHeaders ^HttpExchange exchange status (alength resp-bytes))
           (with-open [os (.getResponseBody ^HttpExchange exchange)]
@@ -701,11 +685,8 @@
           host (str (get http-cfg :host "127.0.0.1"))
           server (HttpServer/create (InetSocketAddress. ^String host port) 0)
           handler (make-http-handler ctx total-peers fallback-state)]
-      (.createContext server "/healthz" handler)
-      (.createContext server "/statusz" handler)
-      (.createContext server "/connz" handler)
-      (.createContext server "/burnsz" handler)
-      (.createContext server "/accountz" handler)
+      (doseq [p ["/healthz" "/statusz" "/connz" "/burnsz" "/accountz"]]
+        (.createContext server p handler))
       (.setExecutor server (Executors/newVirtualThreadPerTaskExecutor))
       (.start server)
       server)))
@@ -735,19 +716,20 @@
                              :selector nil
                              :loop-future nil
                              :remote-addr nil
-                             :callbacks nil})]
+                             :callbacks nil})
+         cur #(server-shared/make-atom-cursor dc-root-atom [%])]
      {:opts opts
       :cert-data cert-data
       :ice-creds local-ice
       :local-sdp-params local-sdp-params
-      :running (server-shared/make-atom-cursor dc-root-atom [:running])
-      :state-atom (server-shared/make-atom-cursor dc-root-atom [:state-atom])
-      :channel (server-shared/make-atom-cursor dc-root-atom [:channel])
-      :selector (server-shared/make-atom-cursor dc-root-atom [:selector])
-      :loop-future (server-shared/make-atom-cursor dc-root-atom [:loop-future])
-      :remote-addr (server-shared/make-atom-cursor dc-root-atom [:remote-addr])
+      :running (cur :running)
+      :state-atom (cur :state-atom)
+      :channel (cur :channel)
+      :selector (cur :selector)
+      :loop-future (cur :loop-future)
+      :remote-addr (cur :remote-addr)
       :shared-channel? false
-      :callbacks (server-shared/make-atom-cursor dc-root-atom [:callbacks])})))
+      :callbacks (cur :callbacks)})))
 
 (defn send-peer-keepalives!
   "Sends a keepalive frame to each connected peer DataChannel."
@@ -857,7 +839,7 @@
 (defn- start-net-out-loop!
   "Consumes net-out commands, transforms them to peer events, and delivers to targets."
   [ctx]
-  (let [{:keys [shell-node identity transport peer-conns in-mem-bus agent-conns]} ctx]
+  (let [{:keys [shell-node identity transport in-mem-bus agent-conns]} ctx]
     (async/go-loop []
       (when-let [cmd (async/<! (:net-out shell-node))]
         (try
@@ -865,26 +847,15 @@
                 sender-hex (:pubkey-hex identity)
                 evt (command->network-event cmd sender-hex)
                 frozen (fressian/encode-wire evt)]
-            (doseq [target targets]
-              (if (= transport :in-memory)
+            (if (= transport :in-memory)
+              (doseq [target targets]
                 (when-let [peer-entry (get-in @in-mem-bus [:in-memory-bus target])]
                   (let [thawed (assoc (fressian/decode-wire frozen)
                                       :sender sender-hex
                                       :sender-pubkey-bytes (get-in identity [:keypair :public])
                                       :rng (java.util.Random.))]
-                    (async/put! (:network-in peer-entry) thawed)))
-                (when-let [conn (or (get @peer-conns target)
-                                    (when agent-conns (get @agent-conns target)))]
-                  (when-let [cid (conn-channel-id conn)]
-                    (try
-                      (when-let [node (:node conn)]
-                        (api/send! node frozen cid))
-                      (catch Exception e
-                        (let [target-conns (if (get @peer-conns target) peer-conns agent-conns)]
-                          (when target-conns
-                            (apply-mesh-conn-event! target-conns target
-                                                    {:type :send-failed :peer target :error (or (.getMessage e) "send-failed")})))
-                        nil))))))
+                    (async/put! (:network-in peer-entry) thawed))))
+              (mesh-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!))
             (when (and (or (= (:type cmd) :send-gossip)
                            (= (:type evt) :receive-gossip))
                        agent-conns)
@@ -905,14 +876,11 @@
                        (or (when-let [sa (:state-atom shell-node)] @sa)
                            (when shell-node (query-node-state shell-node 500))))
       :on-dial-invalid! (fn [reason p detail]
-                          (case reason
-                            :invalid-peer-fingerprint
-                            (log-mesh-error (format "Invalid peer fingerprint for %s" p)
-                                            (ex-info "Invalid peer fingerprint" {:peer p :fingerprint detail}))
-                            :missing-ice-credentials
-                            (log-mesh-error (format "Missing ICE credentials for peer %s" p)
-                                            (ex-info "Missing ICE credentials" (assoc detail :peer p)))
-                            nil))
+                          (when-let [[msg data] (case reason
+                                                  :invalid-peer-fingerprint ["Invalid peer fingerprint" {:peer p :fingerprint detail}]
+                                                  :missing-ice-credentials ["Missing ICE credentials" (assoc detail :peer p)]
+                                                  nil)]
+                            (log-mesh-error (str msg " for " p) (ex-info msg data))))
       :on-init-error! (fn [reason p e]
                         (if (= reason :peer-mesh-chunk-send-failed)
                           (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e)
@@ -920,14 +888,14 @@
       :on-ledger-sync-response! (fn [ls-atom msg]
                                   (server-shared/apply-ledger-sync-response! ls-atom msg nil))
       :handle-chunk-req! (fn [node ch-id msg]
-                           (let [res-map (if-let [sdir (or (:state-dir shell-node)
-                                                           (get-in shell-node [:config :state-dir]))]
-                                           (serve-disk-blob-chunk-req sdir msg)
-                                           (deploy/serve-mesh-blob-chunk nil msg))]
-                             (try
-                               (api/send! node (fressian/encode-wire res-map) ch-id)
-                               (catch Exception e
-                                 (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e)))))
+                           (try
+                             (api/send! node (fressian/encode-wire
+                                              (if-let [sdir (or (:state-dir shell-node) (get-in shell-node [:config :state-dir]))]
+                                                (serve-disk-blob-chunk-req sdir msg)
+                                                (deploy/serve-mesh-blob-chunk nil msg)))
+                                        ch-id)
+                             (catch Exception e
+                               (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e))))
       :on-chunk-res! (fn [msg]
                        (when-let [req-id (:req-id msg)]
                          (when-let [^LinkedBlockingQueue q (get-in @jvm-mesh-runtime-atom [:peer-mesh-chunk-handlers req-id])]
@@ -1307,12 +1275,13 @@
                                :ledger-sync (core-mesh/init-ledger-sync-state)
                                :cas-retry (state-root/init-cas-retry-window)
                                :state-root nil})
-         peer-conns (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
-         agent-conns (server-shared/make-atom-cursor mesh-root-atom [:agent-conns])
-         peer-ice-pwds (server-shared/make-atom-cursor mesh-root-atom [:peer-ice-pwds])
-         peer-snapshot-waiters (server-shared/make-atom-cursor mesh-root-atom [:peer-snapshot-waiters])
-         ledger-sync-atom (server-shared/make-atom-cursor mesh-root-atom [:ledger-sync])
-         cas-retry-atom (server-shared/make-atom-cursor mesh-root-atom [:cas-retry])
+         cur #(server-shared/make-atom-cursor mesh-root-atom [%])
+         peer-conns (cur :peer-conns)
+         agent-conns (cur :agent-conns)
+         peer-ice-pwds (cur :peer-ice-pwds)
+         peer-snapshot-waiters (cur :peer-snapshot-waiters)
+         ledger-sync-atom (cur :ledger-sync)
+         cas-retry-atom (cur :cas-retry)
          state-root-atom (server-shared/init-atom-cursor!
                           mesh-root-atom
                           [:state-root]
@@ -1321,31 +1290,28 @@
                                   (state-root/register-persistence-sanitizer
                                    (state-root/init-state-root {:node-id node-id :runtime :jvm-mesh})
                                    persistence/strip-unserializable-state)
-                                  [{:registry/name :shell/mesh-agent-conns
-                                    :registry/bound {:max-entries state-root/default-max-agent-conns :max-bytes nil :eviction :oldest-idle}
-                                    :registry/reaper {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
-                                    :registry/destroy! (fn [conn] (when-let [n (:node conn)] (safe-close-dc! n)))}
-                                   {:registry/name :shell/mesh-peer-ice-pwds
-                                    :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
-                                    :registry/reaper {:on-insert-evict true}
-                                    :registry/destroy! (fn [x]
-                                                         (when-let [u (if (map? x) (:ufrag x) x)]
-                                                           (record-mesh-cas-swap!
-                                                            cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
-                                                            #(server-shared/dissoc-peer-ice-pwd % u))))}
-                                   {:registry/name :shell/mesh-peer-snapshot-waiters
-                                    :registry/bound {:max-entries 256 :max-bytes nil :eviction :timeout}
-                                    :registry/reaper {:on-shutdown true}
-                                    :registry/destroy! (fn [p] (when p (try (deliver p nil) (catch Exception _ nil))))}
-                                   {:registry/name :shell/mesh-chunk-handlers
-                                    :registry/bound {:max-entries state-root/default-max-chunk-handlers :max-bytes nil :eviction :timeout}
-                                    :registry/reaper {:timeout-ms 15000}
-                                    :registry/destroy! (fn [k] (swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc k))}]))
+                                  (let [reg (fn [nm mx ev rp d]
+                                              {:registry/name nm :registry/bound {:max-entries mx :max-bytes nil :eviction ev}
+                                               :registry/reaper rp :registry/destroy! d})]
+                                    [(reg :shell/mesh-agent-conns state-root/default-max-agent-conns :oldest-idle
+                                          {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
+                                          (fn [conn] (when-let [n (:node conn)] (safe-close-dc! n))))
+                                     (reg :shell/mesh-peer-ice-pwds 512 :fifo {:on-insert-evict true}
+                                          (fn [x]
+                                            (when-let [u (if (map? x) (:ufrag x) x)]
+                                              (record-mesh-cas-swap!
+                                               cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
+                                               #(server-shared/dissoc-peer-ice-pwd % u)))))
+                                     (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
+                                          (fn [p] (when p (try (deliver p nil) (catch Exception _ nil)))))
+                                     (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
+                                          (fn [k] (swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc k)))])))
          cluster-cfg (get config :cluster {})
          nodes-cfg (get cluster-cfg :nodes {})
          sorted-ids (vec (sort-by name (keys nodes-cfg)))
          node-idx (into {} (map-indexed (fn [i k] [k i]) sorted-ids))
          ctx {:node-id node-id
+              :config config
               :identity identity
               :transport transport
               :shell-node shell-node
@@ -1378,20 +1344,10 @@
                                            ctx
                                            (count (disj (set (keys nodes-cfg)) node-id))
                                            initial-state)
-           node-map {:node-id node-id
-                     :identity identity
-                     :transport transport
-                     :shell-node shell-node
-                     :state-root-atom state-root-atom
-                     :cas-retry-atom cas-retry-atom
-                     :state-atom (:state-atom shell-node)
-                     :peer-conns peer-conns
-                     :agent-conns agent-conns
-                     :peer-ice-pwds peer-ice-pwds
-                     :peer-snapshot-waiters peer-snapshot-waiters
-                     :http-server http-server
-                     :ticker-executor ticker
-                     :agent-listener agent-listener
-                     :agent-tcp-listener agent-tcp-listener
-                     :config config}]
+           node-map (merge (dissoc ctx :ledger-sync-atom :in-mem-bus :node-idx :nodes-cfg)
+                           {:state-atom (:state-atom shell-node)
+                            :http-server http-server
+                            :ticker-executor ticker
+                            :agent-listener agent-listener
+                            :agent-tcp-listener agent-tcp-listener})]
        (assoc node-map :stop! #(stop-mesh-node! node-map))))))

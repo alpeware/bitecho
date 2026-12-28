@@ -6,6 +6,7 @@
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.persistence :as persistence]
@@ -1001,7 +1002,7 @@
             (is (> (mesh/conn-last-rx-at c) t1))
             (is (nil? (async/poll! network-in)))))
 
-        ;; Test on-message with regular event puts to network-in
+        ;; Test on-message with regular event puts to network-in (N-1 raw Fressian compat on DTLS)
         (let [t2 (mesh/conn-last-rx-at (get @peer-conns peer-pk))]
           (Thread/sleep 2)
           (on-msg {:payload (fressian/encode-wire {:type :receive-gossip :data "hello"})})
@@ -1011,6 +1012,13 @@
               (is (some? received))
               (is (= :receive-gossip (:type received)))
               (is (= "hello" (:data received))))))
+
+        ;; Test on-message with W3-C canonical :v 2 :t :chain/consensus dispatches with DTLS attestation
+        (on-msg {:payload (env2/encode-dtls-consensus-v2 {:type :receive-propose :block {:epoch 42 :hash "abc"}})})
+        (let [v2-ev (async/poll! network-in)]
+          (is (= [:receive-propose 42 2 true]
+                 [(:type v2-ev) (get-in v2-ev [:block :epoch]) (:envelope-version v2-ev)
+                  (env2/dtls-attestation? (:dtls-attestation v2-ev))])))
 
         ;; Test malformed frame increments dropped count (Rule 5: Zero Silent Failures)
         (let [d0 (:dropped (get @peer-conns peer-pk))]
