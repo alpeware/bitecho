@@ -25,6 +25,7 @@
    [bitecho.fressian :as fressian]
    [bitecho.physics.receipt :as receipt]
    [bitecho.rpc.registry :as registry]
+   [bitecho.storage.chunk-constants :as chunk-const]
    [bitecho.transport.rpc :as rpc]
    [clojure.edn :as edn]
    [clojure.string :as str]
@@ -91,12 +92,6 @@
   [(bump-gw-diag state reason)
    [(diag reason extra)]])
 
-(defn- norm-cid64
-  [v]
-  (when (some? v)
-    (let [s (str/lower-case (str/trim (str v)))]
-      (when (re-matches #"[0-9a-f]{64}" s) s))))
-
 (defn- norm-str
   [v]
   (when (some? v)
@@ -127,7 +122,7 @@
     ["bitecho-rpc-local-spec-v1"
      {:service-id (str service-id)
       :version (long (or version 1))
-      :manifest-cid (norm-cid64 manifest-cid)
+      :manifest-cid (chunk-const/normalize-cid64 manifest-cid)
       :ops (vec (sort (map str (or ops []))))
       :settlement-mode settlement-mode
       :recipient-principal (rpc/canonical-principal-str recipient-principal)}])))
@@ -139,8 +134,8 @@
   {:schema quote-schema
    :service-id (str service-id)
    :op op
-   :manifest-cid (norm-cid64 manifest-cid)
-   :descriptor-hash (norm-cid64 descriptor-hash)
+   :manifest-cid (chunk-const/normalize-cid64 manifest-cid)
+   :descriptor-hash (chunk-const/normalize-cid64 descriptor-hash)
    :pricing-model (or pricing-model :flat)
    :max-price-ech (long (or max-price-ech 0))
    :settlement-mode settlement-mode
@@ -165,9 +160,9 @@
     :settlement-mode settlement-mode
     :max-price-ech (long (or max-price-ech 0))
     :seq (long (or seq 0))
-    :quote-hash (norm-cid64 quote-hash)
+    :quote-hash (chunk-const/normalize-cid64 quote-hash)
     :req-id (str req-id)
-    :payload-sha256 (norm-cid64 payload-sha256)}])
+    :payload-sha256 (chunk-const/normalize-cid64 payload-sha256)}])
 
 (def ^:private principal-proof-context
   "Domain-separated principal proof context for BIP-057 caller-auth and settlement receipts."
@@ -290,9 +285,9 @@
             (not (principals-match? (:recipient-principal caller-auth) recipient-principal rotation-registry))
             (not= (:settlement-mode caller-auth) settlement-mode)
             (not= (long auth-max) (long max-price-ech))
-            (not= (norm-cid64 (:quote-hash caller-auth)) (norm-cid64 quote-hash))
+            (not= (chunk-const/normalize-cid64 (:quote-hash caller-auth)) (chunk-const/normalize-cid64 quote-hash))
             (not= (str (:req-id caller-auth)) (str req-id))
-            (not= (norm-cid64 (:payload-sha256 caller-auth)) (norm-cid64 payload-sha256)))
+            (not= (chunk-const/normalize-cid64 (:payload-sha256 caller-auth)) (chunk-const/normalize-cid64 payload-sha256)))
         {:ok? false :error :rpc-caller-auth-mismatch}
 
         has-proof?
@@ -719,8 +714,8 @@
 
             (or (not= (str (:service-id q)) sid)
                 (not= (:op q) op)
-                (not= (norm-cid64 (:manifest-cid q)) (norm-cid64 (:manifest-cid svc)))
-                (not= (norm-cid64 (:descriptor-hash q)) (norm-cid64 (:descriptor-hash svc)))
+                (not= (chunk-const/normalize-cid64 (:manifest-cid q)) (chunk-const/normalize-cid64 (:manifest-cid svc)))
+                (not= (chunk-const/normalize-cid64 (:descriptor-hash q)) (chunk-const/normalize-cid64 (:descriptor-hash svc)))
                 (not= (:settlement-mode q) mode)
                 (not= (when (:recipient-principal q) (rpc/canonical-principal-str (:recipient-principal q)))
                       (:recipient-principal svc))

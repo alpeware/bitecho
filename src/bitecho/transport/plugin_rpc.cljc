@@ -23,6 +23,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.set :as set]
             [clojure.string :as str]
@@ -113,15 +114,6 @@
 (defn- utf8-byte-len
   [s]
   (fressian/count-bytes (utf8-bytes s)))
-
-(defn- valid-cid64?
-  [s]
-  (boolean (and (string? s) (re-matches #"^[0-9a-fA-F]{64}$" s))))
-
-(defn- norm-cid64
-  [s]
-  (when (valid-cid64? s)
-    (str/lower-case s)))
 
 (defn- norm-pk
   [pk]
@@ -663,7 +655,7 @@
    - Fail-closed billing guard (`:price-ech > 0` -> `:plugin-billing-not-wired`).
    - Static safe-reader + acyclic AST validation of `source-bytes`."
   [manifest-bytes {:keys [expected-manifest-cid source-bytes expected-authority actual-authority allow-paid-billing?]}]
-  (let [exp-mcid (norm-cid64 expected-manifest-cid)
+  (let [exp-mcid (chunk-const/normalize-cid64 expected-manifest-cid)
         exp-auth (norm-pk expected-authority)
         act-auth (norm-pk actual-authority)]
     (cond
@@ -695,7 +687,7 @@
                 req-caps (set (or (:requested-capabilities m) #{:cap/none}))
                 unsupported (set/difference req-caps supported-capabilities)
                 price (or (:price-ech m) 0)
-                src-cid (norm-cid64 (:source-cid m))
+                src-cid (chunk-const/normalize-cid64 (:source-cid m))
                 actual-scid (crypto/sha256-hex source-bytes)
                 handler-sym (or (:handler-symbol m) "handle")]
             (cond
@@ -883,7 +875,7 @@
         caller-subs (set (or caller-authorized-subnets #{}))
         eff-subs (set/intersection op-subs caller-subs)
         prefixes (vec (or (:allowed-prefixes operator-artifact-policy) []))
-        has-cid? (some? (norm-cid64 cid))
+        has-cid? (some? (chunk-const/normalize-cid64 cid))
         has-path? (and (string? path) (not (str/blank? path)))]
     (cond
       (or (and has-cid? has-path?) (and (not has-cid?) (not has-path?)))
@@ -901,7 +893,7 @@
       :else
       {:ok? true
        :subnet subnet
-       :cid (when has-cid? (norm-cid64 cid))
+       :cid (when has-cid? (chunk-const/normalize-cid64 cid))
        :path (when has-path? path)
        :max-bytes (peer-rpc/clamp-long max-bytes 256 max-artifact-ro-bytes max-artifact-ro-bytes)
        :timeout-ms (peer-rpc/clamp-long timeout-ms 100 max-artifact-ro-timeout-ms max-artifact-ro-timeout-ms)})))
@@ -984,7 +976,7 @@
   ([pointer expected-manifest-cid expected-subnet expected-path]
    (verify-signed-pointer-for-plugin-install pointer expected-manifest-cid expected-subnet expected-path nil))
   ([pointer expected-manifest-cid expected-subnet expected-path opts]
-   (let [exp-cid (norm-cid64 expected-manifest-cid)
+   (let [exp-cid (chunk-const/normalize-cid64 expected-manifest-cid)
          req-pqc? (boolean (or (:require-pqc-identity? opts) (:require-pqc? opts)))
          cur-ep (or (:current-epoch opts) (:now-epoch opts))
          rot-reg (:rotation-registry opts)
@@ -993,7 +985,7 @@
                      req-pqc? (assoc :require-pqc-identity? true)
                      (some? cur-ep) (assoc :current-epoch cur-ep)))
          vptr (when (map? pointer) (if ptr-ctx (data/verify-pointer pointer ptr-ctx) (data/verify-pointer pointer)))
-         target (norm-cid64 (:pointer/target pointer))
+         target (chunk-const/normalize-cid64 (:pointer/target pointer))
          actual-auth (norm-pk (:pointer/authority pointer))
          rot-chk (when (and (map? rot-reg) actual-auth)
                    (principal/check-dual-identity-write rot-reg actual-auth))
@@ -1545,8 +1537,8 @@
         diags-of #(filterv (fn [f] (= :diagnose (:effect f))) %)]
     (reduce-kv
      (fn [{:keys [registry sources diagnostics]} svc pin]
-       (let [mcid (norm-cid64 (:manifest-cid pin))
-             scid (norm-cid64 (:source-cid pin))
+       (let [mcid (chunk-const/normalize-cid64 (:manifest-cid pin))
+             scid (chunk-const/normalize-cid64 (:source-cid pin))
              auth (norm-pk (:authority pin))
              sbytes (when scid (blob-lookup-fn scid))
              [reg1 fx1] (transition-plugin-registry

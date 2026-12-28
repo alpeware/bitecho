@@ -403,8 +403,7 @@
 (defn valid-cid?
   "Returns true if `cid` is a valid 64-char lowercase hex SHA-256 CID."
   [cid]
-  (and (string? cid)
-       (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim cid))))))
+  (chunk-const/cid64? cid))
 
 (defn- url-decode-safe
   [s]
@@ -2372,23 +2371,15 @@
    (some #(public-web-artifact-path? (:subnet %) (:path %))
          (matching-hosted-pointers-for-cid inst cid))))
 
-(def ^:private config-pointer-public-manifest-keys
-  [:light-node-manifest-cid :full-node-manifest-cid :jvm-jar-manifest-cid
-   :browser-manifest-cid :chunk-manifest-cid :manifest-cid])
-
 (def ^:private config-pointer-public-asset-keys
   (into [:code-target-cid :light-node-cid :full-node-cid :jvm-jar-cid :browser-cid]
-        config-pointer-public-manifest-keys))
+        chunk-const/manifest-cid-keys))
 
 (defn- extract-cids-for-keys
   [m ks]
   (if-not (map? m)
     #{}
-    (into #{}
-          (keep (fn [k]
-                  (let [ncid (normalize-cid (get m k))]
-                    (when (valid-cid? ncid) ncid))))
-          ks)))
+    (into #{} (keep #(chunk-const/normalize-cid64 (get m %))) ks)))
 
 (defn extract-config-pointer-public-cids
   "Pure helper (`lumen-0198` + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL`) extracting normalized
@@ -2406,12 +2397,9 @@
     #{}
     (try
       (if-let [parsed (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes raw-str))]
-        (let [chunks (get-in parsed [:manifest "chunks"])]
-          (into #{}
-                (keep (fn [c]
-                        (let [ncid (normalize-cid (or (get c "cid") (:cid c)))]
-                          (when (valid-cid? ncid) ncid))))
-                chunks))
+        (into #{}
+              (keep #(chunk-const/normalize-cid64 (or (get % "cid") (:cid %))))
+              (get-in parsed [:manifest "chunks"]))
         #{})
       (catch #?(:clj Exception :cljs :default) _
         #{}))))
@@ -2505,7 +2493,7 @@
                                (let [m (edn/read-string raw)]
                                  (when (map? m)
                                    {:cids (extract-config-pointer-public-cids m)
-                                    :manifest-cids (extract-cids-for-keys m config-pointer-public-manifest-keys)}))))
+                                    :manifest-cids (extract-cids-for-keys m chunk-const/manifest-cid-keys)}))))
                            (catch #?(:clj Exception :cljs :default) _
                              nil))]
                      (if (some? parsed-entry)

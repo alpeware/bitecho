@@ -98,29 +98,28 @@
   "Escapes a string per RFC 8785 / RFC 8259 JSON string rules."
   [^String s]
   (let [sb #?(:clj (StringBuilder. "\"") :cljs (js/Array "\""))
+        emit! (fn [v] #?(:clj (.append sb v) :cljs (.push sb v)))
         n (count s)]
     (loop [i 0]
       (if (< i n)
         (let [ch (.charAt s i)
               code #?(:clj (int ch) :cljs (.charCodeAt s i))]
-          (cond
-            (= code 0x22) #?(:clj (.append sb "\\\"") :cljs (.push sb "\\\""))
-            (= code 0x5c) #?(:clj (.append sb "\\\\") :cljs (.push sb "\\\\"))
-            (= code 0x08) #?(:clj (.append sb "\\b") :cljs (.push sb "\\b"))
-            (= code 0x0c) #?(:clj (.append sb "\\f") :cljs (.push sb "\\f"))
-            (= code 0x0a) #?(:clj (.append sb "\\n") :cljs (.push sb "\\n"))
-            (= code 0x0d) #?(:clj (.append sb "\\r") :cljs (.push sb "\\r"))
-            (= code 0x09) #?(:clj (.append sb "\\t") :cljs (.push sb "\\t"))
-            (< code 0x20)
-            (let [hex #?(:clj (format "\\u%04x" code)
-                         :cljs (let [h (.toString code 16)]
-                                 (str "\\u" (subs "0000" (count h)) h)))]
-              #?(:clj (.append sb hex) :cljs (.push sb hex)))
-            :else
-            #?(:clj (.append sb ch) :cljs (.push sb ch)))
+          (emit! (case code
+                   0x22 "\\\""
+                   0x5c "\\\\"
+                   0x08 "\\b"
+                   0x0c "\\f"
+                   0x0a "\\n"
+                   0x0d "\\r"
+                   0x09 "\\t"
+                   (if (< code 0x20)
+                     #?(:clj (format "\\u%04x" code)
+                        :cljs (let [h (.toString code 16)]
+                                (str "\\u" (subs "0000" (count h)) h)))
+                     ch)))
           (recur (inc i)))
         (do
-          #?(:clj (.append sb "\"") :cljs (.push sb "\""))
+          (emit! "\"")
           #?(:clj (.toString sb) :cljs (.join sb "")))))))
 
 (defn- jcs-key-str
@@ -189,46 +188,40 @@
   [s]
   (boolean (and (string? s) (pos? (count s)) (even? (count s)) (re-matches #"^[0-9a-f]+$" s))))
 
+(defn- first-some-key
+  [m ks]
+  (some #(let [v (get m %)] (when (some? v) v)) ks))
+
+(def ^:private manifest-key-specs
+  [["version" :version]
+   ["artifact_name" :artifact-name]
+   ["content_type" :content-type]
+   ["chunk_size" :chunk-size :chunk_size]
+   ["total_bytes" :total-bytes :total_bytes]
+   ["total_sha256" :total-sha256 :total_sha256]
+   ["state_owner" :state-owner :state_owner]])
+
+(defn- map-chunk-entry
+  [ch ki kc ks]
+  (if (map? ch)
+    {ki (or (get ch "index") (:index ch))
+     kc (or (get ch "cid") (:cid ch))
+     ks (or (get ch "size") (:size ch))}
+    ch))
+
 (defn- normalize-manifest-keys
   [m]
-  (if-not (map? m)
-    nil
-    (let [get-f (fn [k-str k-kw]
-                  (cond
-                    (contains? m k-str) (get m k-str)
-                    (contains? m k-kw) (get m k-kw)
-                    :else nil))
-          raw-ret (or (get-f "retention_policy" :retention-policy)
-                      (get m :retention_policy))
-          norm-ret (when (map? raw-ret)
-                     (let [ge (or (get raw-ret "grace_epochs")
-                                  (:grace-epochs raw-ret)
-                                  (:grace_epochs raw-ret))]
-                       (cond-> {}
-                         (some? ge) (assoc "grace_epochs" ge))))
-          raw-chunks (get-f "chunks" :chunks)
-          norm-chunks (when (sequential? raw-chunks)
-                        (mapv (fn [ch]
-                                (if (map? ch)
-                                  {"index" (or (get ch "index") (:index ch))
-                                   "cid" (or (get ch "cid") (:cid ch))
-                                   "size" (or (get ch "size") (:size ch))}
-                                  ch))
-                              raw-chunks))]
-      (cond-> {}
-        (some? (get-f "version" :version)) (assoc "version" (get-f "version" :version))
-        (some? (get-f "artifact_name" :artifact-name)) (assoc "artifact_name" (get-f "artifact_name" :artifact-name))
-        (some? (get-f "content_type" :content-type)) (assoc "content_type" (get-f "content_type" :content-type))
-        (some? (or (get-f "chunk_size" :chunk-size) (:chunk_size m)))
-        (assoc "chunk_size" (or (get-f "chunk_size" :chunk-size) (:chunk_size m)))
-        (some? (or (get-f "total_bytes" :total-bytes) (:total_bytes m)))
-        (assoc "total_bytes" (or (get-f "total_bytes" :total-bytes) (:total_bytes m)))
-        (some? (or (get-f "total_sha256" :total-sha256) (:total_sha256 m)))
-        (assoc "total_sha256" (or (get-f "total_sha256" :total-sha256) (:total_sha256 m)))
-        (some? (or (get-f "state_owner" :state-owner) (:state_owner m)))
-        (assoc "state_owner" (or (get-f "state_owner" :state-owner) (:state_owner m)))
-        (some? norm-ret) (assoc "retention_policy" norm-ret)
-        (some? norm-chunks) (assoc "chunks" norm-chunks)))))
+  (when (map? m)
+    (let [raw-ret (first-some-key m ["retention_policy" :retention-policy :retention_policy])
+          ge (when (map? raw-ret) (first-some-key raw-ret ["grace_epochs" :grace-epochs :grace_epochs]))
+          raw-chunks (first-some-key m ["chunks" :chunks])]
+      (cond-> (reduce (fn [acc [sk & ks]]
+                        (let [v (first-some-key m (cons sk ks))]
+                          (if (some? v) (assoc acc sk v) acc)))
+                      {}
+                      manifest-key-specs)
+        (map? raw-ret) (assoc "retention_policy" (cond-> {} (some? ge) (assoc "grace_epochs" ge)))
+        (sequential? raw-chunks) (assoc "chunks" (mapv #(map-chunk-entry % "index" "cid" "size") raw-chunks))))))
 
 (defn- fail-manifest
   [kind reason & [extra]]
@@ -679,3 +672,121 @@
         :prev-seq prev-seq
         :path clean-path
         :effects []}))))
+
+;; =============================================================================
+;; 9. Canonical CID-64, Manifest Key Registry & `:bitecho/tree-v1` Adapter (P4-B)
+;; =============================================================================
+
+(defn normalize-cid64
+  "Normalizes a 64-char hex SHA-256 CID string (upper/lower, optional surrounding
+   whitespace) to lowercase 64-hex. Returns `nil` for nil, non-strings, wrong length,
+   or non-hex input."
+  [v]
+  (when (string? v)
+    (let [s (str/lower-case (str/trim v))]
+      (when (re-matches #"[0-9a-f]{64}" s) s))))
+
+(defn cid64?
+  "True iff `v` is a string whose trimmed value is a valid 64-char hex SHA-256 CID."
+  [v]
+  (boolean (normalize-cid64 v)))
+
+(def manifest-cid-keys
+  "Canonical ordered list of manifest CID keys across config pointers and deploy artifacts."
+  [:light-node-manifest-cid :full-node-manifest-cid
+   :jvm-jar-manifest-cid :browser-manifest-cid :chunk-manifest-cid :manifest-cid])
+
+(def role-manifest-cid-keys
+  "Canonical map from deploy artifact role keyword to its role-specific manifest CID key."
+  {:light-node :light-node-manifest-cid
+   :full-node :full-node-manifest-cid
+   :jvm-jar :jvm-jar-manifest-cid
+   :browser :browser-manifest-cid})
+
+(defn- norm-non-blank-lower
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (str/lower-case (str/trim s))))
+
+(defn extract-manifest-cids
+  "Extracts `{k normalized-val}` for present `manifest-cid-keys` in map `m`."
+  [m]
+  (if-not (map? m)
+    {}
+    (into {}
+          (keep (fn [k]
+                  (when-let [v (get m k)]
+                    [k (or (norm-non-blank-lower v) (str v))])))
+          manifest-cid-keys)))
+
+(defn resolve-role-manifest-cid
+  "Selects the optional role-specific BIP-017a chunk manifest CID from `pointer-map`
+   (`:artifacts` before top-level, falling back to `:chunk-manifest-cid` / `:manifest-cid`).
+   Returns normalized lowercase 64-hex or `nil` (fail-closed)."
+  [pointer-map artifact-role]
+  (when (map? pointer-map)
+    (let [rk (get role-manifest-cid-keys (keyword (or artifact-role :light-node)) :chunk-manifest-cid)
+          arts (:artifacts pointer-map)]
+      (normalize-cid64
+       (some norm-non-blank-lower
+             [(get arts rk) (get pointer-map rk)
+              (get arts :chunk-manifest-cid) (:chunk-manifest-cid pointer-map)
+              (get arts :manifest-cid) (:manifest-cid pointer-map)])))))
+
+(def tree-v1-schema
+  "Canonical schema keyword for unified content-addressed blob tree manifests (`BIP-059 P4-B`)."
+  :bitecho/tree-v1)
+
+(defn- project-manifest-fields
+  [src init-map from-idx to-idx]
+  (reduce (fn [acc spec]
+            (let [fk (nth spec from-idx)]
+              (if (contains? src fk) (assoc acc (nth spec to-idx) (get src fk)) acc)))
+          init-map
+          manifest-key-specs))
+
+(defn chunk-manifest-v1->tree-v1
+  "Losslessly projects a BIP-017a chunk manifest v1 map into a canonical `:bitecho/tree-v1` map."
+  [raw-manifest]
+  (when-let [m (normalize-manifest-keys raw-manifest)]
+    (let [ret (get m "retention_policy")
+          chunks (get m "chunks")]
+      (cond-> (project-manifest-fields m {:schema tree-v1-schema} 0 1)
+        (map? ret) (assoc :retention-policy {:grace-epochs (get ret "grace_epochs")})
+        (sequential? chunks) (assoc :leaves (mapv #(map-chunk-entry % :index :cid :size) chunks))))))
+
+(defn tree-v1->chunk-manifest-v1
+  "Losslessly projects a `:bitecho/tree-v1` map back into a canonical BIP-017a v1
+   string-keyed chunk manifest map. Returns `nil` for non-`:bitecho/tree-v1` inputs."
+  [tree]
+  (when (and (map? tree) (= tree-v1-schema (:schema tree)))
+    (let [ret (:retention-policy tree)
+          leaves (:leaves tree)]
+      (cond-> (project-manifest-fields tree {} 1 0)
+        (map? ret) (assoc "retention_policy" {"grace_epochs" (:grace-epochs ret)})
+        (sequential? leaves) (assoc "chunks" (mapv #(map-chunk-entry % "index" "cid" "size") leaves))))))
+
+(defn validate-tree-v1
+  "Purely validates a `:bitecho/tree-v1` map fail-closed, delegating structural and
+   accounting invariants to `validate-manifest`."
+  ([tree] (validate-tree-v1 tree {}))
+  ([tree opts]
+   (cond
+     (not (map? tree))
+     (fail-manifest :invalid-manifest "tree-must-be-map")
+
+     (not= tree-v1-schema (:schema tree))
+     (fail-manifest :invalid-manifest "invalid-tree-schema" {:schema (:schema tree)})
+
+     :else
+     (let [res (validate-manifest (tree-v1->chunk-manifest-v1 tree) opts)]
+       (if (:ok? res)
+         (assoc res :tree (chunk-manifest-v1->tree-v1 (:manifest res)))
+         res)))))
+
+(defn tree-v1-cid
+  "Computes the BIP-017a manifest CID for a `:bitecho/tree-v1` map by delegating
+   to `manifest-cid`, preserving 100% of BIP-017a wire bytes and CIDs."
+  [tree]
+  (when-let [m (tree-v1->chunk-manifest-v1 tree)]
+    (manifest-cid m)))

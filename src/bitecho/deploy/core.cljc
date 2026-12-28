@@ -53,9 +53,7 @@
   (when (non-blank-str? s)
     (str/lower-case (str/trim s))))
 
-(defn- valid-cid-64?
-  [s]
-  (boolean (and (string? s) (re-matches #"[0-9a-f]{64}" s))))
+(def ^:private valid-cid-64? chunk-const/cid64?)
 
 (defn sha256-hex
   "Computes lowercase 64-char SHA-256 hex digest over bytes, UTF-8 string, or canonical Fressian EDN."
@@ -271,14 +269,11 @@
 ;; 2. P-DEPLOY-1: Config-as-Pointers with Atomic Epoch-Boundary Activation
 ;; =============================================================================
 
-(def ^:private manifest-cid-keys
-  [:light-node-manifest-cid :full-node-manifest-cid
-   :jvm-jar-manifest-cid :browser-manifest-cid :chunk-manifest-cid :manifest-cid])
+(def ^:private manifest-cid-keys chunk-const/manifest-cid-keys)
 
 (defn- norm-cid-val [v] (or (normalize-hex v) (str v)))
 
-(defn- extract-manifest-cids [m]
-  (into {} (keep (fn [k] (when-let [v (get m k)] [k (norm-cid-val v)])) manifest-cid-keys)))
+(def ^:private extract-manifest-cids chunk-const/extract-manifest-cids)
 
 (defn- manifest-cids-consistent?
   "G-E (`E1` / `Nexus 2745`): Ensures top-level `:*manifest-cid` values match signed `:artifacts`."
@@ -2532,10 +2527,6 @@
   {:light-node :light-node-cid :full-node :full-node-cid
    :jvm-jar :jvm-jar-cid :browser :browser-cid})
 
-(def ^:private role-manifest-cid-keys
-  {:light-node :light-node-manifest-cid :full-node :full-node-manifest-cid
-   :jvm-jar :jvm-jar-manifest-cid :browser :browser-manifest-cid})
-
 (defn resolve-bundle-target-cid
   "Selects the role-specific artifact CID (`:light-node-cid`, `:full-node-cid`, `:jvm-jar-cid`,
    `:browser-cid`) from a signed pointer map, falling back to `:code-target-cid` and `:target-cid`."
@@ -2550,13 +2541,7 @@
    pointer map, falling back to `:chunk-manifest-cid` / `:manifest-cid`.
    Returns a normalized 64-hex string or `nil`; never overrides the signed final `:target-cid`."
   [pointer-map artifact-role]
-  (when (map? pointer-map)
-    (let [rk (get role-manifest-cid-keys (keyword (or artifact-role :light-node)) :chunk-manifest-cid)
-          arts (:artifacts pointer-map)
-          cand (some normalize-hex [(get arts rk) (get pointer-map rk) (get arts :chunk-manifest-cid)
-                                    (:chunk-manifest-cid pointer-map) (get arts :manifest-cid)
-                                    (:manifest-cid pointer-map)])]
-      (when (valid-cid-64? cand) cand))))
+  (chunk-const/resolve-role-manifest-cid pointer-map artifact-role))
 
 (def default-update-relay-origins
   "Default ordered multi-relay origins for BIP-022 Stage D.1 HTTP fallback failover."

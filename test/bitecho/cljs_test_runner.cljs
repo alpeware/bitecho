@@ -187,6 +187,7 @@
             [bitecho.p1c-persistent-kernel-and-chain-live-test]
             [bitecho.p2a-grant-revocation-persistence-test]
             [bitecho.p2b-trust-verifier-cutover-test]
+            [bitecho.p4-b-blob-manifest-cid-unification-test]
             [bitecho.p5a-record-and-mode-resolver-test]
             [bitecho.p5b-cell-single-authority-and-storage-cleanup-test]
             [bitecho.p6-2a-type-table-hop-and-msgid-test]
@@ -546,6 +547,7 @@
                'bitecho.p1-2a-single-authority-conn-lifecycle-test
                'bitecho.p1-2b-n8-and-architectural-ratchets-test
                'bitecho.p6-2a-type-table-hop-and-msgid-test
+               'bitecho.p4-b-blob-manifest-cid-unification-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
