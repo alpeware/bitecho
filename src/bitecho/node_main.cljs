@@ -3368,54 +3368,57 @@
                      state-atom url nil timeout-ms nil {:pk id-pk :sk id-sk :method "GET" :path path :subnet sub} cb))]
     (ln-shared/handle-artifact-get-chunked!
      cmd-map state-atom identity relay-url
-     {:url-encode js/encodeURIComponent
+     {:send-http-rpc! node-http-rpc-sender!
+      :url-encode js/encodeURIComponent
       :http-get! http-get!
       :bytes->utf8 #(.toString (.from js/Buffer %) "utf8")
       :parse-json-bytes #(js->clj (js/JSON.parse (.toString (.from js/Buffer %) "utf8")))
       :fetch-and-assemble!
-      (fn [{:keys [base-url sub-str chunks expected-sha max-conc out-file]} on-assembled!]
+      (fn [{:keys [chunks expected-sha max-conc out-file fetch-blob!]} on-assembled!]
         (let [total-chunks (count chunks)
               results-arr (js/Array. total-chunks)
               finish! (fn []
                         (let [hasher (.createHash node-crypto "sha256")
                               tmp-out (when out-file (str out-file ".tmp." (.now js/Date)))
-                              fd-box #js {:fd nil}]
+                              fd-box #js {:fd nil}
+                              cleanup! (fn [del?]
+                                         (when-let [fd (.-fd fd-box)]
+                                           (try (.closeSync node-fs fd) (catch :default _ nil))
+                                           (set! (.-fd fd-box) nil))
+                                         (when (and del? tmp-out) (try (.unlinkSync node-fs tmp-out) (catch :default _ nil))))]
                           (try
                             (when tmp-out (set! (.-fd fd-box) (.openSync node-fs tmp-out "w")))
                             (dotimes [i total-chunks]
                               (let [buf (aget results-arr i)]
                                 (.update hasher buf)
                                 (when-let [fd (.-fd fd-box)] (.writeSync node-fs fd buf))))
-                            (when-let [fd (.-fd fd-box)] (.closeSync node-fs fd) (set! (.-fd fd-box) nil))
+                            (cleanup! false)
                             (let [got-sha (.digest hasher "hex")]
                               (if (not= got-sha expected-sha)
-                                (do (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
-                                    (on-assembled! {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)}))
-                                (do (when tmp-out (.renameSync node-fs tmp-out out-file))
-                                    (on-assembled! {:ok? true :got-sha got-sha}))))
+                                (do (cleanup! true) (on-assembled! {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)}))
+                                (do (when tmp-out (.renameSync node-fs tmp-out out-file)) (on-assembled! {:ok? true :got-sha got-sha}))))
                             (catch :default e
-                              (when-let [fd (.-fd fd-box)] (try (.closeSync node-fs fd) (catch :default _ nil)))
-                              (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
+                              (cleanup! true)
                               (on-assembled! {:ok? false :error "assemble-failed" :detail (.-message e)})))))]
           (letfn [(fetch-one! [idx attempt on-ok! on-fail! cancelled?]
                     (let [ch (nth chunks idx)
                           cid (get ch "cid")
-                          exp-sz (long (get ch "size"))
-                          c-path (str "/artifact/v1/blob/" cid)]
-                      (http-get!
-                       (str base-url c-path "?subnet=" (js/encodeURIComponent sub-str)) c-path sub-str 30000
-                       (fn [{:keys [status bytes error]}]
-                         (let [got-cid (when (and (= 200 status) bytes)
+                          exp-sz (long (get ch "size"))]
+                      (fetch-blob!
+                       cid
+                       (fn [{:keys [ok? status bytes error]}]
+                         (let [got-cid (when (and ok? bytes)
                                          (.digest (.update (.createHash node-crypto "sha256") bytes) "hex"))
-                               ok? (and (= 200 status) bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
+                               valid? (and ok? bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
                            (cond
                              (cancelled?) (on-ok!)
-                             ok? (do (aset results-arr idx bytes) (on-ok!))
-                             (< attempt chunk-const/default-max-retries-per-chunk)
+                             valid? (do (aset results-arr idx bytes) (on-ok!))
+                             (and (not (contains? #{401 402 403} status))
+                                  (< attempt chunk-const/default-max-retries-per-chunk))
                              (js/setTimeout #(fetch-one! idx (inc attempt) on-ok! on-fail! cancelled?) (* 250 (inc attempt)))
                              :else (on-fail! #(on-assembled! {:ok? false :error "chunk-fetch-failed"
                                                               :detail (or error (str "http-" status "-cid-" got-cid))
-                                                              :extra {"chunk_index" idx "chunk_cid" cid}}))))))))]
+                                                              :extra {"chunk_index" idx "chunk_cid" cid "status" status}}))))))))]
             (run-bounded-workers! total-chunks max-conc #(fetch-one! %1 0 %2 %3 %4) finish!))))}
      on-done)))
 

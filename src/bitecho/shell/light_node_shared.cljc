@@ -2193,38 +2193,31 @@
 
     :else nil))
 
+(defn off-lock-ctl-cmd?
+  "Pure predicate: returns true when `cmd-or-map` targets a long-running chunked
+   artifact verb that must execute off the daemon `cmd-lock`."
+  [cmd-or-map]
+  (contains? #{"artifact-put-chunked" "artifact-get-chunked"}
+             (str (if (map? cmd-or-map) (kget cmd-or-map "cmd" :cmd) cmd-or-map))))
+
 (defn compute-ctl-timeout-ms
   "Pure timeout calculator for `run-ctl!` requests."
   [subverb cmd-map]
-  (let [eff-verb (if (contains? #{"wait" "wait-event"} (kget cmd-map "cmd" :cmd))
-                   (kget cmd-map "cmd" :cmd)
-                   subverb)
-        block? (boolean (kget cmd-map "block" :block "until_event" "until-event" :until-event))
+  (let [cmd-v (kget cmd-map "cmd" :cmd)
+        wait-set #{"wait" "wait-event"}
+        eff-verb (if (contains? wait-set cmd-v) cmd-v subverb)
         raw-timeout (kget cmd-map "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
-        wait? (or (contains? #{"wait" "wait-event"} subverb)
-                  (contains? #{"wait" "wait-event"} eff-verb))
-        explicit-ms (when-not wait?
-                      (parse-optional-timeout-ms raw-timeout))]
+        wait? (or (contains? wait-set subverb) (contains? wait-set eff-verb))
+        explicit-ms (when-not wait? (parse-optional-timeout-ms raw-timeout))
+        with-exp (fn [base] (if explicit-ms (max base (+ 1000 explicit-ms)) base))]
     (cond
-      wait?
-      (if block?
-        (* 365 24 3600 1000)
-        (+ 5000 (max 0 (long (or raw-timeout 30000)))))
-
-      (contains? #{"put" "artifact-put" "get" "artifact-get"} subverb)
-      (if (some? explicit-ms)
-        (max 60000 (+ 1000 explicit-ms))
-        60000)
-
-      (contains? #{"export-state" "import-state"} subverb)
-      (if (some? explicit-ms)
-        (max 30000 (+ 1000 explicit-ms))
-        30000)
-
-      :else
-      (if (some? explicit-ms)
-        (+ 1000 explicit-ms)
-        10000))))
+      wait? (if (kget cmd-map "block" :block "until_event" "until-event" :until-event)
+              (* 365 24 3600 1000)
+              (+ 5000 (max 0 (long (or raw-timeout 30000)))))
+      (contains? #{"put" "artifact-put" "get" "artifact-get" "artifact-put-chunked" "artifact-get-chunked"} eff-verb)
+      (with-exp (cli/compute-ctl-request-timeout-ms eff-verb cmd-map))
+      (contains? #{"export-state" "import-state"} subverb) (with-exp 30000)
+      :else (if explicit-ms (+ 1000 explicit-ms) 10000))))
 
 (defn compute-ctl-wait-server-timeout-ms
   "Pure server-side timeout calculator for `/ctl` `wait` / `wait-event` handlers
@@ -5962,43 +5955,51 @@
     (true? (:ephemeral-keystore? opts)) (assoc :ephemeral-keystore? true)
     (:kdf-iterations opts) (assoc :kdf-iterations (:kdf-iterations opts))))
 
-(defn handle-artifact-put-chunked!
-  "CPS-capable cross-platform BIP-044 / BIP-017a `artifact-put-chunked` orchestrator
-   shared across Node.js and JVM light-node shells."
-  [cmd-map state-atom id-map relay-url io on-done]
-  (let [file-path (kget cmd-map "file" :file)
+(defn- chunked-artifact-ctx
+  [cmd-map state-atom identity relay-url io fail-reason on-done]
+  (let [id-map (if (map? identity) identity {})
         sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
-        path-str (kget cmd-map "path" :path)
-        req-chunk (kget cmd-map "chunk_size" :chunk-size)
-        req-conc (or (kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency)
-        grace-epochs (or (kget cmd-map "grace_epochs" :grace-epochs) chunk-const/min-grace-epochs)
-        max-bytes (kget cmd-map "max_bytes" :max-bytes)
-        req-seq (kget cmd-map "seq" :seq)
         art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
         base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
-        owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (:pubkey-hex id-map) "")))
+        owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (:pubkey-hex id-map) (:pubkey id-map) "")))
         rpc-sk (:privkey-bytes id-map)
-        bytes-pred (or (:bytes-pred io) some?)
-        can-rpc? (and (non-blank-str? owner-pk) (bytes-pred rpc-sk))
-        voucher (kget cmd-map "voucher" :voucher)
-        spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)
+        can-rpc? (and (non-blank-str? owner-pk) ((or (:bytes-pred io) some?) rpc-sk) (fn? (:send-http-rpc! io)))
         rpc-opts (when can-rpc?
                    (merge {:pubkey-hex owner-pk :privkey-bytes rpc-sk :relay-url base-url
                            :relay-only? true :wire-available? false
                            :state-snapshot (select-keys @state-atom env2-snapshot-keys)}
                           (build-outbound-env2-opts @state-atom id-map (:conn-opts io) {:relay-url base-url})))
-        rpc-io {:send-http-rpc! (:send-http-rpc! io)}
-        fail! (fn [err detail & [extra]]
-                (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))
-        finfo (when (and (some? file-path) (not (str/blank? (str file-path))))
-                ((:file-info io) (str file-path)))]
+        rpc-io (cond-> {:send-http-rpc! (:send-http-rpc! io)}
+                 (fn? (:emit-diagnose! io)) (assoc :emit-diagnose! (:emit-diagnose! io)))
+        raw-diag! (make-diag-recorder state-atom (:emit-diagnose! io))
+        diag! (fn [reason m] (raw-diag! (assoc m :effect :diagnose :type :diagnose :reason reason)))
+        conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb
+                                          (or (kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency))]
+    {:id-map id-map :sub-str sub-str :base-url base-url :owner-pk owner-pk :can-rpc? can-rpc?
+     :voucher (kget cmd-map "voucher" :voucher) :spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)
+     :rpc-opts rpc-opts :rpc-io rpc-io :diag! diag! :conc-clamp conc-clamp
+     :max-conc (max 1 (long (:value conc-clamp)))
+     :fail! (fn [err detail & [extra]]
+              (diag! fail-reason (merge {:error err :detail detail} (when (map? extra) extra)))
+              (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))}))
+
+(defn handle-artifact-put-chunked!
+  "CPS-capable cross-platform BIP-044 / BIP-017a `artifact-put-chunked` orchestrator
+   shared across Node.js and JVM light-node shells."
+  [cmd-map state-atom id-map relay-url io on-done]
+  (let [{:keys [sub-str base-url owner-pk can-rpc? voucher spend-dac-id
+                rpc-opts rpc-io diag! conc-clamp max-conc fail!]}
+        (chunked-artifact-ctx cmd-map state-atom id-map relay-url io :chunked-put-failed on-done)
+        file-path (kget cmd-map "file" :file)
+        path-str (kget cmd-map "path" :path)
+        req-chunk (kget cmd-map "chunk_size" :chunk-size)
+        grace-epochs (or (kget cmd-map "grace_epochs" :grace-epochs) chunk-const/min-grace-epochs)
+        max-bytes (kget cmd-map "max_bytes" :max-bytes)
+        req-seq (kget cmd-map "seq" :seq)
+        finfo (when (non-blank-str? file-path) ((:file-info io) (str file-path)))]
     (cond
-      (not (:exists? finfo))
-      (fail! "missing-file" (str "file-not-found:" file-path))
-
-      (nil? base-url)
-      (fail! "no-relay-configured" "missing-relay-url")
-
+      (not (:exists? finfo)) (fail! "missing-file" (str "file-not-found:" file-path))
+      (nil? base-url) (fail! "no-relay-configured" "missing-relay-url")
       :else
       (let [total-bytes (long (:total-bytes finfo))
             plan (if can-rpc?
@@ -6007,9 +6008,7 @@
         (if-not (:ok? plan)
           (fail! (name (:error plan)) (:reason plan)
                  (when-let [f (:format-plan-diags io)] {"diagnostics" (f (:effects plan))}))
-          (let [conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
-                max-conc (max 1 (long (:value conc-clamp)))
-                slices (:slices plan)
+          (let [slices (:slices plan)
                 eff-cs (:chunk-size plan)
                 all-diags (into (vec (:effects plan)) (:effects conc-clamp))
                 upload-chunk-rpc!
@@ -6017,37 +6016,38 @@
                   (let [u8 ((or (:compact-bytes io) identity) raw-bytes)]
                     (letfn [(attempt! [n]
                               (storage-rpc-put-chunk!
-                               state-atom
-                               {:cid expected-cid :bytes u8 :media-type content-type
-                                :subnet sub-str :voucher voucher :spend-dac-id spend-dac-id}
+                               state-atom {:cid expected-cid :bytes u8 :media-type content-type :subnet sub-str :voucher voucher :spend-dac-id spend-dac-id}
                                rpc-opts rpc-io
                                (fn [res]
-                                 (cond
-                                   (:ok? res) (cb {:ok? true :cid expected-cid :transport (:transport res)})
-                                   (storage-rpc-payment-or-enforce-error? res)
-                                   (cb {:ok? false :status (:status res)
-                                        :error (name (or (kget res :rpc-error :error) :storage-rpc-failed))})
-                                   (< n max-retries)
-                                   ((:schedule-retry! io) (core-infra/compute-retry-after-delay-ms nil n)
-                                                          #(attempt! (inc n)))
-                                   :else
-                                   (cb {:ok? false :status (:status res)
-                                        :error (name (or (kget res :rpc-error :error) :chunk-upload-failed))})))))]
+                                 (let [fail-ch! (fn [def-err]
+                                                  (let [en (name (or (kget res :rpc-error :error) def-err))]
+                                                    (diag! :chunked-put-chunk-failed {:cid expected-cid :attempt n :status (:status res) :error en})
+                                                    (cb {:ok? false :status (:status res) :error en})))]
+                                   (cond
+                                     (:ok? res) (do (diag! :chunked-put-chunk-ok {:cid expected-cid :attempt n :transport (:transport res)})
+                                                    (cb {:ok? true :cid expected-cid :transport (:transport res)}))
+                                     (storage-rpc-payment-or-enforce-error? res) (fail-ch! :storage-rpc-failed)
+                                     (< n max-retries) (let [ms (core-infra/compute-retry-after-delay-ms nil n)]
+                                                         (diag! :chunked-put-chunk-retry {:cid expected-cid :attempt (inc n) :max-retries max-retries :delay-ms ms :status (:status res)})
+                                                         ((:schedule-retry! io) ms #(attempt! (inc n))))
+                                     :else (fail-ch! :chunk-upload-failed))))))]
                       (attempt! 0))))
                 upload-one! (fn [raw-bytes content-type expected-cid cb]
                               (if can-rpc?
                                 (upload-chunk-rpc! raw-bytes content-type expected-cid chunk-const/default-max-retries-per-chunk cb)
                                 ((:upload-legacy-blob! io) base-url raw-bytes content-type expected-cid
-                                                           chunk-const/default-max-retries-per-chunk owner-pk cb)))]
+                                                           chunk-const/default-max-retries-per-chunk owner-pk
+                                                           (fn [lres]
+                                                             (diag! (if (:ok? lres) :chunked-put-chunk-ok :chunked-put-chunk-failed)
+                                                                    {:cid expected-cid :status (:status lres) :transport :legacy-http})
+                                                             (cb lres)))))]
             ((:upload-chunks! io)
              {:file-path (str file-path) :slices slices :max-conc max-conc :upload-one! upload-one!}
              (fn [up-res]
                (if-not (:ok? up-res)
                  (fail! (:error up-res) (:detail up-res) (:extra up-res))
                  (let [total-sha256 (:total-sha256 up-res)
-                       art-name (if (non-blank-str? path-str)
-                                  ((:basename io) path-str)
-                                  (:basename finfo))
+                       art-name (if (non-blank-str? path-str) ((:basename io) path-str) (:basename finfo))
                        built (chunk-const/build-chunk-manifest
                               {:artifact-name art-name :content-type "application/octet-stream"
                                :chunk-size eff-cs :total-bytes total-bytes :total-sha256 total-sha256
@@ -6068,7 +6068,8 @@
                           (if-not (:ok? mres)
                             (fail! "manifest-blob-upload-failed" (:error mres))
                             (if-not (non-blank-str? path-str)
-                              (on-done {:response base-resp})
+                              (do (diag! :chunked-put-ok {:cid blob-cid :manifest-cid mcid :chunks-count (count slices) :total-bytes total-bytes})
+                                  (on-done {:response base-resp}))
                               (let [seq-res ((or (:resolve-pointer-seq io) chunk-const/resolve-chunked-pointer-seq) @state-atom sub-str path-str req-seq)]
                                 (if-not (:ok? seq-res)
                                   (fail! (name (:error seq-res)) (:reason seq-res)
@@ -6090,15 +6091,11 @@
                                             (fn [{:keys [ok? transport status detail]}]
                                               (if ok?
                                                 (do
-                                                  (swap! state-atom
-                                                         (fn [st]
-                                                           (-> st
-                                                               (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
-                                                               (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
-                                                  (on-done {:response (cond-> (assoc base-resp
-                                                                                     "path" clean-path
-                                                                                     "seq" seq-num
-                                                                                     "confirmed_replicas" [base-url])
+                                                  (swap! state-atom #(-> %
+                                                                         (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
+                                                                         (assoc-in [:artifact-pointers [sub-str clean-path]] ptr)))
+                                                  (diag! :chunked-put-ok {:cid blob-cid :manifest-cid mcid :path clean-path :seq seq-num :transport transport})
+                                                  (on-done {:response (cond-> (assoc base-resp "path" clean-path "seq" seq-num "confirmed_replicas" [base-url])
                                                                         transport (assoc "transport" (name transport)))}))
                                                 (fail! (if (and (:distinguish-ptr-reject? io) (contains? #{401 403} status))
                                                          "artifact-pointer-upload-rejected"
@@ -6118,79 +6115,89 @@
 
 (defn handle-artifact-get-chunked!
   "CPS-capable cross-platform BIP-044 / BIP-017a `artifact-get-chunked` orchestrator
-   shared across Node.js and JVM light-node shells."
-  [cmd-map state-atom _identity relay-url io on-done]
-  (let [raw-cid (kget cmd-map "cid" :cid)
-        sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
+   shared across Node.js and JVM light-node shells. Routes pointer, manifest, and chunk
+   downloads through authenticated Storage-RPC when available (zero legacy HTTP 402 fallback)."
+  [cmd-map state-atom identity relay-url io on-done]
+  (let [{:keys [sub-str base-url can-rpc? voucher spend-dac-id rpc-opts rpc-io diag! max-conc fail!]}
+        (chunked-artifact-ctx cmd-map state-atom identity relay-url io :chunked-get-failed on-done)
+        raw-cid (kget cmd-map "cid" :cid)
         path-str (kget cmd-map "path" :path)
         out-file (kget cmd-map "out_file" :out-file "out")
-        req-conc (or (kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency)
         max-bytes (kget cmd-map "max_bytes" :max-bytes)
-        art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
-        base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
-        fail! (fn [err detail & [extra]]
-                (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))
+        fetch-blob!
+        (fn [cid cb]
+          (let [fail-b! (fn [st err]
+                          (diag! :chunked-get-blob-failed {:cid cid :status st :error err})
+                          (cb {:ok? false :status (or st 0) :error err}))]
+            (if can-rpc?
+              (storage-rpc-get-blob!
+               state-atom {:cid cid :subnet sub-str :voucher voucher :spend-dac-id spend-dac-id} rpc-opts rpc-io
+               (fn [bres]
+                 (if (:ok? bres)
+                   (cb {:ok? true :status 200 :bytes (:bytes bres) :transport (:transport bres)})
+                   (fail-b! (:status bres) (name (or (kget bres :rpc-error :error) :blob-fetch-failed))))))
+              (let [b-path (str "/artifact/v1/blob/" cid)]
+                ((:http-get! io)
+                 (str base-url b-path "?subnet=" ((:url-encode io) sub-str)) b-path sub-str 30000
+                 (fn [{:keys [status bytes error]}]
+                   (if (and (nil? error) (= 200 status) (some? bytes))
+                     (cb {:ok? true :status 200 :bytes bytes})
+                     (fail-b! status (or error (str "http-" status))))))))))
         fetch-manifest!
         (fn [manifest-blob-cid]
-          (let [m-path (str "/artifact/v1/blob/" manifest-blob-cid)]
-            ((:http-get! io)
-             (str base-url m-path "?subnet=" ((:url-encode io) sub-str))
-             m-path sub-str 30000
-             (fn [{:keys [status bytes error]}]
-               (if (or error (not= 200 status) (nil? bytes))
-                 (fail! "manifest-fetch-failed" (or error (str "http-" status)))
-                 (let [parsed (try-nil #((:parse-json-bytes io) bytes))
-                       val-res (chunk-const/validate-manifest
-                                parsed (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
-                   (if-not (:ok? val-res)
-                     (fail! (name (:error val-res)) (:reason val-res))
-                     (let [manifest (:manifest val-res)
-                           chunks (get manifest "chunks")
-                           expected-sha (get manifest "total_sha256")
-                           total-bytes (long (get manifest "total_bytes"))
-                           conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
-                           max-conc (max 1 (long (:value conc-clamp)))
-                           write-out? (non-blank-str? out-file)]
-                       ((:fetch-and-assemble! io)
-                        {:base-url base-url :sub-str sub-str :chunks chunks :expected-sha expected-sha
-                         :total-bytes total-bytes :max-conc max-conc :out-file (when write-out? out-file)}
-                        (fn [ares]
-                          (if-not (:ok? ares)
-                            (fail! (:error ares) (:detail ares) (:extra ares))
-                            (on-done {:response (cond-> {"ok" true "cid" manifest-blob-cid
-                                                         "manifest_cid" (:manifest-cid val-res)
-                                                         "total_bytes" total-bytes
-                                                         "total_sha256" (:got-sha ares)
-                                                         "chunks_count" (count chunks)}
-                                                  write-out? (assoc "out_file" out-file))}))))))))))))]
+          (fetch-blob!
+           manifest-blob-cid
+           (fn [{:keys [ok? status bytes error transport]}]
+             (if-not (and ok? (some? bytes))
+               (fail! "manifest-fetch-failed" (or error (str "http-" status)) (when (some? status) {"status" status}))
+               (let [parsed (try-nil #((:parse-json-bytes io) bytes))
+                     val-res (chunk-const/validate-manifest parsed (when (some? max-bytes) {:max-bytes max-bytes}))]
+                 (if-not (:ok? val-res)
+                   (fail! (name (:error val-res)) (:reason val-res))
+                   (let [manifest (:manifest val-res)
+                         chunks (get manifest "chunks")
+                         total-bytes (long (get manifest "total_bytes"))
+                         write-out? (non-blank-str? out-file)]
+                     ((:fetch-and-assemble! io)
+                      {:base-url base-url :sub-str sub-str :chunks chunks :expected-sha (get manifest "total_sha256")
+                       :total-bytes total-bytes :max-conc max-conc :out-file (when write-out? out-file) :fetch-blob! fetch-blob!}
+                      (fn [ares]
+                        (if-not (:ok? ares)
+                          (fail! (:error ares) (:detail ares) (:extra ares))
+                          (do (diag! :chunked-get-ok {:cid manifest-blob-cid :manifest-cid (:manifest-cid val-res) :total-bytes total-bytes :chunks-count (count chunks) :transport transport})
+                              (on-done {:response (cond-> {"ok" true "cid" manifest-blob-cid "manifest_cid" (:manifest-cid val-res)
+                                                           "total_bytes" total-bytes "total_sha256" (:got-sha ares) "chunks_count" (count chunks)}
+                                                    write-out? (assoc "out_file" out-file)
+                                                    transport (assoc "transport" (name transport)))}))))))))))))]
     (cond
-      (nil? base-url)
-      (fail! "no-relay-configured" "missing-relay-url")
-
-      (and (some? raw-cid) (not (str/blank? (str raw-cid)))
-           (some? path-str) (not (str/blank? (str path-str))))
-      (fail! "conflicting-artifact-targets" "Pass either --cid <cid> or --path <path>, not both.")
-
-      (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid)))
-      (fetch-manifest! (str/lower-case (str/trim raw-cid)))
-
+      (nil? base-url) (fail! "no-relay-configured" "missing-relay-url")
+      (and (non-blank-str? raw-cid) (non-blank-str? path-str)) (fail! "conflicting-artifact-targets" "Pass either --cid <cid> or --path <path>, not both.")
+      (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid))) (fetch-manifest! (str/lower-case (str/trim raw-cid)))
       (non-blank-str? path-str)
-      ((:http-get! io)
-       (str base-url "/artifact/v1/pointer?subnet=" ((:url-encode io) sub-str)
-            "&path=" ((:url-encode io) (str path-str)))
-       "/artifact/v1/pointer" sub-str 15000
-       (fn [{:keys [status bytes error]}]
-         (if (or error (not= 200 status) (nil? bytes))
-           (fail! (or (:pointer-lookup-err io) "pointer-lookup-failed") (or error (str "http-" status)))
-           (let [parsed (try-nil #(edn/read-string ((:bytes->utf8 io) bytes)))
-                 target-cid (or (:cid parsed) (get-in parsed [:pointer :pointer/target]))]
-             (if (and (string? target-cid) (re-matches #"^[0-9a-fA-F]{64}$" target-cid))
-               (fetch-manifest! (str/lower-case target-cid))
-               (fail! "pointer-not-found" (str sub-str "/" path-str)))))))
-
-      :else
-      (fail! (or (:missing-target-err io) "missing-cid-or-path")
-             (or (:missing-target-detail io) "provide --cid or --path")))))
+      (let [on-target! (fn [target-cid]
+                         (if (and (string? target-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim target-cid)))
+                           (fetch-manifest! (str/lower-case (str/trim target-cid)))
+                           (fail! "pointer-not-found" (str sub-str "/" path-str))))]
+        (if can-rpc?
+          (storage-rpc-pointer-get!
+           state-atom {:subnet sub-str :path (str path-str) :voucher voucher :spend-dac-id spend-dac-id} rpc-opts rpc-io
+           (fn [pres]
+             (if-not (:ok? pres)
+               (fail! (or (:pointer-lookup-err io) "pointer-lookup-failed")
+                      (name (or (kget pres :rpc-error :error) :pointer-lookup-failed))
+                      (when (some? (:status pres)) {"status" (:status pres)}))
+               (let [raw-ptr (or (get-in pres [:data :pointer]) (:data pres))]
+                 (on-target! (or (kget raw-ptr :cid :pointer/target "target" "cid")
+                                 (get-in raw-ptr [:pointer :pointer/target])))))))
+          ((:http-get! io)
+           (str base-url "/artifact/v1/pointer?subnet=" ((:url-encode io) sub-str) "&path=" ((:url-encode io) (str path-str)))
+           "/artifact/v1/pointer" sub-str 15000
+           (fn [{:keys [status bytes error]}]
+             (if (or error (not= 200 status) (nil? bytes))
+               (fail! (or (:pointer-lookup-err io) "pointer-lookup-failed") (or error (str "http-" status)))
+               (let [parsed (try-nil #(edn/read-string ((:bytes->utf8 io) bytes)))]
+                 (on-target! (or (:cid parsed) (get-in parsed [:pointer :pointer/target])))))))))
+      :else (fail! (or (:missing-target-err io) "missing-cid-or-path") (or (:missing-target-detail io) "provide --cid or --path")))))
 
 ;; =============================================================================
 ;; Wave 28B: Cross-Runtime Pointer Read-Through, Replication & Stage-C Helpers

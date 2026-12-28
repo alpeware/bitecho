@@ -479,16 +479,22 @@
               :else
               (recur (rest toks)))))))))
 
+(defn- parse-ctl-long
+  [v default-val]
+  (cond
+    (number? v) (long v)
+    (string? v) (try
+                  #?(:clj (Long/parseLong (str/trim v))
+                     :cljs (let [n (js/parseInt (str/trim v) 10)]
+                             (if (js/isNaN n) default-val (long n))))
+                  (catch #?(:clj Exception :cljs :default) _ default-val))
+    :else default-val))
+
 (defn- extract-long-flag
   [tokens flag default-val]
-  (let [v (extract-flag-value tokens flag nil)]
-    (if (nil? v)
-      default-val
-      (try
-        #?(:clj (Long/parseLong (str v))
-           :cljs (let [n (js/parseInt (str v) 10)]
-                   (if (js/isNaN n) default-val n)))
-        (catch #?(:clj Exception :cljs :default) _ default-val)))))
+  (if-let [v (extract-flag-value tokens flag nil)]
+    (parse-ctl-long (str v) default-val)
+    default-val))
 
 (defn- explicit-bool-flag
   "Returns `true`, `false`, or `nil` (absent) for boolean `flag` in `tokens`.
@@ -873,7 +879,7 @@
 
 (defn- pick-verb
   [tokens rules default-verb]
-  (or (some (fn [[rule v]] (when (match-flag-rule tokens rule) v)) rules)
+  (or (some (fn [[rule v]] (when (match-flag-rule tokens rule) v)) (partition 2 rules))
       default-verb))
 
 (defn- parse-directory-nick-dom
@@ -1005,7 +1011,15 @@
   [verb tokens]
   (let [clean-tokens (vec (if (and (seq tokens) (= (first tokens) verb))
                             (rest tokens)
-                            tokens))]
+                            tokens))
+        fv (fn [& fs] (some #(extract-flag-value clean-tokens % nil) fs))
+        ef (fn [specs] (extract-cmd-fields clean-tokens {"cmd" verb} specs))
+        now-flag (fn [] (or (extract-long-flag clean-tokens "--now-ms" nil)
+                            (extract-long-flag clean-tokens "--now" nil)
+                            #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
+        desugar! (fn [rules def-v]
+                   (assoc (build-cmd-map-inner (pick-verb clean-tokens rules def-v) clean-tokens)
+                          "canonical_cmd" verb))]
     (case verb
       "status"   (assoc-relay-pool-flags {"cmd" "status"} clean-tokens)
       "identity" {"cmd" "identity"}
@@ -1013,30 +1027,24 @@
       "help"     {"cmd" "help"}
       "inbox"
       (if-let [dv (pick-verb clean-tokens
-                             [["--hex" "import"]
-                              [#{"--payload" "--json" "--file"} "import-poll"]
-                              [[#{"--up-to-seq" "--ack-seq" "--up-to-broadcast-seq"} "--offline"] "export-ack"]
-                              [#{"--up-to-seq" "--ack-seq" "--up-to-broadcast-seq"} "ack"]
-                              [#{"--since-seq" "--since-relay-seq" "--since-broadcast-seq"} "export-poll"]]
+                             ["--hex" "import"
+                              #{"--payload" "--json" "--file"} "import-poll"
+                              [#{"--up-to-seq" "--ack-seq" "--up-to-broadcast-seq"} "--offline"] "export-ack"
+                              #{"--up-to-seq" "--ack-seq" "--up-to-broadcast-seq"} "ack"
+                              #{"--since-seq" "--since-relay-seq" "--since-broadcast-seq"} "export-poll"]
                              nil)]
         (assoc (build-cmd-map-inner dv clean-tokens) "canonical_cmd" "inbox")
         (extract-cmd-fields clean-tokens {"cmd" "inbox"}
                             [["subnet_id" :str "--subnet-id" "--subnet"] ["peek" :bool "--peek"]]))
 
       "subscribe-subnets"
-      (let [subnets-raw (or (extract-flag-value clean-tokens "--subnets" nil)
-                            (extract-flag-value clean-tokens "--subscribe-subnets" nil)
-                            (extract-flag-value clean-tokens "--subnet-id" nil)
-                            (extract-flag-value clean-tokens "--subnet" nil))
-            subnets (if subnets-raw
-                      (mapv str/trim (str/split subnets-raw #","))
-                      [])]
+      (let [subnets-raw (fv "--subnets" "--subscribe-subnets" "--subnet-id" "--subnet")]
         {"cmd" "subscribe-subnets"
-         "subnets" subnets})
+         "subnets" (if subnets-raw (mapv str/trim (str/split subnets-raw #",")) [])})
 
       "offer"
-      (let [to-val (extract-flag-value clean-tokens "--to" nil)
-            callee (or (some #(extract-flag-value clean-tokens % nil) ["--callee" "--peer"]) to-val)]
+      (let [to-val (fv "--to")
+            callee (or (fv "--callee" "--peer") to-val)]
         (cond-> (extract-cmd-fields
                  clean-tokens {"cmd" "offer" "callee" callee
                                "price" (extract-long-flag clean-tokens "--price" 0)
@@ -1046,7 +1054,7 @@
           to-val (assoc "to" to-val)))
 
       ("accept" "close")
-      {"cmd" verb "session_id" (some #(extract-flag-value clean-tokens % nil) ["--session-id" "--session"])}
+      {"cmd" verb "session_id" (fv "--session-id" "--session")}
 
       "send"
       (cond
@@ -1061,10 +1069,10 @@
         (assoc (build-cmd-map-inner "broadcast" clean-tokens) "canonical_cmd" "send")
 
         :else
-        (let [to (some #(extract-flag-value clean-tokens % nil) ["--to" "--peer"])
-              sid (or (some #(extract-flag-value clean-tokens % nil) ["--session-id" "--session"]) to)
-              t (extract-flag-value clean-tokens "--text" nil)
-              msg (extract-flag-value clean-tokens "--message" nil)]
+        (let [to (fv "--to" "--peer")
+              sid (or (fv "--session-id" "--session") to)
+              t (fv "--text")
+              msg (fv "--message")]
           (cond-> (extract-cmd-fields
                    clean-tokens {"cmd" "send" "session_id" sid "burn" (extract-long-flag clean-tokens "--burn" 500)}
                    [["payload_hex" :str "--payload-hex"] ["min_balance" :long "--min-balance"]])
@@ -1073,7 +1081,7 @@
             msg (assoc "message" msg "text" (or t msg)))))
 
       "transfer"
-      (let [recv (some #(extract-flag-value clean-tokens % nil) ["--receiver" "--recipient" "--to"])]
+      (let [recv (fv "--receiver" "--recipient" "--to")]
         (extract-cmd-fields
          clean-tokens {"cmd" "transfer" "receiver" recv "recipient" recv "to" recv
                        "amount" (extract-long-flag clean-tokens "--amount" 0)
@@ -1087,7 +1095,7 @@
          (= verb "account") (conj ["sync" :ebool "--sync"])))
 
       "settle-intent"
-      (let [recv (some #(extract-flag-value clean-tokens % nil) ["--receiver" "--recipient" "--to"])]
+      (let [recv (fv "--receiver" "--recipient" "--to")]
         {"cmd" "settle-intent" "receiver" recv "recipient" recv "to" recv
          "amount" (extract-long-flag clean-tokens "--amount" 0)})
 
@@ -1098,10 +1106,7 @@
       (build-release-intent-cmd-map clean-tokens)
 
       "unsubscribe-subnets"
-      (let [raw (or (extract-flag-value clean-tokens "--subscribe-subnets" nil)
-                    (extract-flag-value clean-tokens "--subnets" nil)
-                    (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
+      (let [raw (fv "--subscribe-subnets" "--subnets" "--subnet-id" "--subnet")
             subs (when (and (string? raw) (not (str/blank? raw)))
                    (vec (remove str/blank? (map str/trim (str/split raw #",")))))]
         (cond-> {"cmd" "unsubscribe-subnets"}
@@ -1111,17 +1116,13 @@
       (build-datalog-query-cmd-map clean-tokens)
 
       ("rpc" "repl")
-      (extract-cmd-fields
-       clean-tokens {"cmd" verb}
-       (cond-> [["session_id" :str "--session-id" "--session"] ["peer" :str "--peer" "--to"]
-                ["expr" :str "--expr"] ["req_id" :str "--req-id"]]
-         (= verb "rpc") (into [["op" :str "--op"] ["payload" :str "--payload"]])))
+      (ef (cond-> [["session_id" :str "--session-id" "--session"] ["peer" :str "--peer" "--to"]
+                   ["expr" :str "--expr"] ["req_id" :str "--req-id"]]
+            (= verb "rpc") (into [["op" :str "--op"] ["payload" :str "--payload"]])))
 
       "rpc-policy"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "rpc-policy"}
-       [["peer" :str "--peer"] ["allow" :str "--allow"] ["tier" :str "--tier"]
-        ["ttl_ms" :str "--ttl-ms"] ["revoke" :bool "--revoke"]])
+      (ef [["peer" :str "--peer"] ["allow" :str "--allow"] ["tier" :str "--tier"]
+           ["ttl_ms" :str "--ttl-ms"] ["revoke" :bool "--revoke"]])
 
       "rpc-respond"
       (extract-cmd-fields
@@ -1130,13 +1131,13 @@
         ["op" :str "--op"] ["result" :str "--payload"]])
 
       "rpc-responses"
-      (extract-cmd-fields clean-tokens {"cmd" "rpc-responses"} [["req_id" :str "--req-id"]])
+      (ef [["req_id" :str "--req-id"]])
 
       "refund-intent"
-      (extract-cmd-fields clean-tokens {"cmd" "refund-intent"} [[["escrow_id" "intent_id"] :str "--intent-id" "--escrow-id"]])
+      (ef [[["escrow_id" "intent_id"] :str "--intent-id" "--escrow-id"]])
 
       "escrows"
-      (extract-cmd-fields clean-tokens {"cmd" "escrows"} [["sync" :ebool "--sync"]])
+      (ef [["sync" :ebool "--sync"]])
 
       "submit-vouchers" {"cmd" "submit-vouchers"}
       "query-chain-state" {"cmd" "query-chain-state"}
@@ -1170,7 +1171,7 @@
 
       "rendezvous-offer"
       (extract-cmd-fields
-       clean-tokens {"cmd" "rendezvous-offer" "callee" (some #(extract-flag-value clean-tokens % nil) ["--callee" "--to"])}
+       clean-tokens {"cmd" "rendezvous-offer" "callee" (fv "--callee" "--to")}
        [["burn" :long "--burn"] ["topic" :str "--topic"] ["home_node" :str "--home-node"]
         ["text" :str "--text"] ["min_balance" :long "--min-balance"]])
 
@@ -1178,7 +1179,7 @@
       (extract-cmd-fields clean-tokens {"cmd" "rendezvous-accept"} [["offer_hash" :str "--offer-hash"] ["from" :str "--from"]])
 
       ("p2p-offer" "p2p-answer")
-      (let [cands (some #(extract-flag-value clean-tokens % nil) ["--candidates" "--endpoint"])]
+      (let [cands (fv "--candidates" "--endpoint")]
         (cond-> (extract-cmd-fields
                  clean-tokens {"cmd" verb}
                  [["session_id" :str "--session-id" "--session"] [["to" "peer"] :str "--to" "--peer" "--callee"]
@@ -1186,8 +1187,8 @@
           cands (assoc "candidates" (vec (remove str/blank? (map str/trim (str/split cands #",")))))))
 
       "p2p-channel-state"
-      (let [sid (some #(extract-flag-value clean-tokens % nil) ["--session-id" "--session"])
-            conn-raw (extract-flag-value clean-tokens "--connected" nil)
+      (let [sid (fv "--session-id" "--session")
+            conn-raw (fv "--connected")
             conn? (if (some? conn-raw)
                     (not= (str/lower-case (str/trim (str conn-raw))) "false")
                     (has-flag? clean-tokens "--connected"))]
@@ -1195,8 +1196,8 @@
                             [["transport" :str "--transport"] ["error" :str "--error"]]))
 
       ("petname-set" "petname-remove" "petname-resolve")
-      (let [pn (some #(extract-flag-value clean-tokens % nil) ["--petname" "--name" "--nickname"])
-            pk (extract-flag-value clean-tokens "--pubkey" nil)]
+      (let [pn (fv "--petname" "--name" "--nickname")
+            pk (fv "--pubkey")]
         (cond-> {"cmd" verb "petname" pn "pubkey" pk}
           (= verb "petname-set") (assoc "overwrite" (has-flag? clean-tokens "--overwrite"))))
 
@@ -1263,22 +1264,19 @@
 
       "export-poll"
       (extract-cmd-fields
-       clean-tokens {"cmd" "export-poll"
-                     "now_ms" (or (extract-long-flag clean-tokens "--now-ms" nil)
-                                  (extract-long-flag clean-tokens "--now" nil)
-                                  #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))}
+       clean-tokens {"cmd" "export-poll" "now_ms" (now-flag)}
        [["since_seq" :long "--since-seq" "--since-relay-seq"] ["since_broadcast_seq" :long "--since-broadcast-seq"]])
 
       ("import-poll" "import" "import-envelope")
-      (let [f (extract-flag-value clean-tokens "--file" nil)
+      (let [f (fv "--file")
             pos-arg (first (remove #(str/starts-with? (str %) "-") clean-tokens))
             poll? (= verb "import-poll")
-            v (or (some #(extract-flag-value clean-tokens % nil) (if poll? ["--json" "--payload"] ["--hex"])) f pos-arg)]
+            v (or (if poll? (fv "--json" "--payload") (fv "--hex")) f pos-arg)]
         (cond-> {"cmd" verb (if poll? "file_content" "hex") (or v "")}
           f (assoc "file" f)))
 
       "export-offer"
-      (let [to (some #(extract-flag-value clean-tokens % nil) ["--to" "--callee"])]
+      (let [to (fv "--to" "--callee")]
         (cond-> (extract-cmd-fields
                  clean-tokens {"cmd" "export-offer" "callee" to
                                "price" (extract-long-flag clean-tokens "--price" 0)
@@ -1287,31 +1285,28 @@
           to (assoc "to" to)))
 
       "export-state"
-      (extract-cmd-fields clean-tokens {"cmd" "export-state"} [["out" :str "--out"]])
+      (ef [["out" :str "--out"]])
 
       "import-state"
-      (extract-cmd-fields clean-tokens {"cmd" "import-state"}
-                          [["state_hex" :str "--state-hex"] ["sha256" :str "--sha256"] ["in" :str "--in" "--file"]])
+      (ef [["state_hex" :str "--state-hex"] ["sha256" :str "--sha256"] ["in" :str "--in" "--file"]])
 
       "faucet-claim"
-      (extract-cmd-fields clean-tokens {"cmd" "faucet-claim"}
-                          [["faucet_url" :str "--faucet-url"] ["invite_code" :str "--invite-code"]
-                           ["subnet_id" :str "--subnet-id" "--subnet"]])
+      (ef [["faucet_url" :str "--faucet-url"] ["invite_code" :str "--invite-code"]
+           ["subnet_id" :str "--subnet-id" "--subnet"]])
 
       "statusz"
       (build-statusz-cmd-map clean-tokens)
 
       "export-reveal"
-      (extract-cmd-fields clean-tokens {"cmd" "export-reveal"} [["offer_hash" :str "--offer-hash"] ["from" :str "--from"]])
+      (ef [["offer_hash" :str "--offer-hash"] ["from" :str "--from"]])
 
       ("export-p2p-offer" "export-p2p-answer")
-      (extract-cmd-fields clean-tokens {"cmd" verb}
-                          [[["session_id" "to"] :str "--session-id" "--session" "--to" "--peer"]
-                           ["candidates" :str "--candidates"] ["burn" :long "--burn"]])
+      (ef [[["session_id" "to"] :str "--session-id" "--session" "--to" "--peer"]
+           ["candidates" :str "--candidates"] ["burn" :long "--burn"]])
 
       "export-send"
-      (let [to (some #(extract-flag-value clean-tokens % nil) ["--to" "--peer" "--session-id" "--session"])
-            msg (some #(extract-flag-value clean-tokens % nil) ["--message" "--text"])]
+      (let [to (fv "--to" "--peer" "--session-id" "--session")
+            msg (fv "--message" "--text")]
         (cond-> {"cmd" "export-send" "to" to "message" msg "burn" (extract-long-flag clean-tokens "--burn" 500)}
           to (assoc "session_id" to)))
 
@@ -1319,20 +1314,15 @@
       (extract-cmd-fields
        clean-tokens
        (cond-> {"cmd" verb}
-         (= verb "export-ack") (assoc "now_ms" (or (extract-long-flag clean-tokens "--now-ms" nil)
-                                                   (extract-long-flag clean-tokens "--now" nil)
-                                                   #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))))
+         (= verb "export-ack") (assoc "now_ms" (now-flag)))
        [[["up_to_seq" "ack_seq"] :long "--up-to-seq" "--seq" "--ack-seq"]
         [["up_to_broadcast_seq" "ack_broadcast_seq"] :long "--up-to-broadcast-seq" "--broadcast-seq" "--ack-broadcast-seq"]
         [["to" "session_id"] :str "--to" "--peer" "--session-id" "--session"]])
 
       "storage-put"
-      (let [slot (or (extract-flag-value clean-tokens "--slot-id" nil)
-                     (extract-flag-value clean-tokens "--slot" nil)
-                     "default")
-            data (extract-flag-value clean-tokens "--data" nil)
-            text (or (extract-flag-value clean-tokens "--text" nil)
-                     (extract-flag-value clean-tokens "--message" nil))]
+      (let [slot (or (fv "--slot-id" "--slot") "default")
+            data (fv "--data")
+            text (fv "--text" "--message")]
         (cond-> (extract-cmd-fields
                  clean-tokens {"cmd" "storage-put" "slot" slot "slot_id" slot}
                  [["subnet_id" :str "--subnet-id" "--subnet"]
@@ -1344,9 +1334,7 @@
           (and (nil? data) (some? text)) (assoc "text" text "data" text)))
 
       "storage-get"
-      (let [slot (or (extract-flag-value clean-tokens "--slot-id" nil)
-                     (extract-flag-value clean-tokens "--slot" nil)
-                     "default")]
+      (let [slot (or (fv "--slot-id" "--slot") "default")]
         (extract-cmd-fields
          clean-tokens {"cmd" "storage-get" "slot" slot "slot_id" slot}
          [["subnet_id" :str "--subnet-id" "--subnet"]
@@ -1354,90 +1342,63 @@
           ["out_file" :str "--out-file"] ["sync" :ebool "--sync"]]))
 
       "storage-list"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "storage-list"}
-       [["subnet_id" :str "--subnet-id" "--subnet"] ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
+      (ef [["subnet_id" :str "--subnet-id" "--subnet"] ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
 
       "capability-publish"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "capability-publish"}
-       [["subnet_id" :str "--subnet-id" "--subnet"]
-        ["capability_id" :str "--capability-id" "--cap-id"]
-        ["capability_type" :str "--capability-type" "--type"]
-        ["capability_path" :str "--capability-path" "--path"]
-        ["capability_terms" :str "--capability-terms" "--terms"]
-        ["price_echo" :long "--price-echo" "--price"]
-        ["burn_floor" :long "--burn-floor"] ["burn" :long "--burn"]
-        ["target_cid" :str "--target-cid"] ["seq" :long "--seq"] ["metadata" :str "--metadata"]])
+      (ef [["subnet_id" :str "--subnet-id" "--subnet"]
+           ["capability_id" :str "--capability-id" "--cap-id"]
+           ["capability_type" :str "--capability-type" "--type"]
+           ["capability_path" :str "--capability-path" "--path"]
+           ["capability_terms" :str "--capability-terms" "--terms"]
+           ["price_echo" :long "--price-echo" "--price"]
+           ["burn_floor" :long "--burn-floor"] ["burn" :long "--burn"]
+           ["target_cid" :str "--target-cid"] ["seq" :long "--seq"] ["metadata" :str "--metadata"]])
 
       "capability-resolve"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "capability-resolve"}
-       [["subnet_id" :str "--subnet-id" "--subnet"]
-        ["capability_id" :str "--capability-id" "--cap-id"]
-        ["authority" :str "--authority" "--pubkey"] ["path" :str "--path"]
-        [["min_seq" "min_expected_seq"] :long "--min-seq" "--min-expected-seq"] ["sync" :ebool "--sync"]])
+      (ef [["subnet_id" :str "--subnet-id" "--subnet"]
+           ["capability_id" :str "--capability-id" "--cap-id"]
+           ["authority" :str "--authority" "--pubkey"] ["path" :str "--path"]
+           [["min_seq" "min_expected_seq"] :long "--min-seq" "--min-expected-seq"] ["sync" :ebool "--sync"]])
 
       "capability-list"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "capability-list"}
-       [["subnet_id" :str "--subnet-id" "--subnet"]
-        ["capability_type" :str "--capability-type" "--type"]
-        ["authority" :str "--authority" "--pubkey"]
-        ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
+      (ef [["subnet_id" :str "--subnet-id" "--subnet"]
+           ["capability_type" :str "--capability-type" "--type"]
+           ["authority" :str "--authority" "--pubkey"]
+           ["sync" :ebool "--sync"] ["local_only" :ebool "--local-only"]])
 
       "puzzle-hash"
-      (extract-cmd-fields clean-tokens {"cmd" "puzzle-hash"} [["puzzle_source" :str "--puzzle-source"]])
+      (ef [["puzzle_source" :str "--puzzle-source"]])
 
       "puzzle-eval"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "puzzle-eval"}
-       [["puzzle_source" :str "--puzzle-source"] ["solution" :str "--solution"] ["amount" :long "--amount"]
-        ["receiver" :str "--receiver" "--recipient" "--to"] ["payer" :str "--payer"]
-        ["deliverable_hash" :str "--deliverable-hash"] ["puzzle_hash" :str "--puzzle-hash"]
-        ["timeout_epoch" :long "--timeout-epoch" "--expires-epoch"] ["epoch" :long "--epoch"]
-        ["intent_id" :str "--intent-id" "--escrow-id"] ["subnet_id" :str "--subnet-id" "--subnet"]])
+      (ef [["puzzle_source" :str "--puzzle-source"] ["solution" :str "--solution"] ["amount" :long "--amount"]
+           ["receiver" :str "--receiver" "--recipient" "--to"] ["payer" :str "--payer"]
+           ["deliverable_hash" :str "--deliverable-hash"] ["puzzle_hash" :str "--puzzle-hash"]
+           ["timeout_epoch" :long "--timeout-epoch" "--expires-epoch"] ["epoch" :long "--epoch"]
+           ["intent_id" :str "--intent-id" "--escrow-id"] ["subnet_id" :str "--subnet-id" "--subnet"]])
 
       "bip-submit"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "bip-submit"}
-       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["title" :str "--title"]
-        ["spec_edn" :str "--spec-edn"] ["spec_file" :str "--spec-file"]
-        ["policy_edn" :str "--policy-edn"] ["defspec_vars" :str "--defspec-vars"]
-        ["oracle_receipts_edn" :str "--oracle-receipts-edn"] ["activate_at_epoch" :long "--activate-at-epoch"]
-        [["invariant-diff-edn" "invariant_diff_edn"] :str "--invariant-diff-edn" "--invariant-diff"]
-        [["jurisdiction-map" "jurisdiction_map"] :str "--jurisdiction-map" "--jurisdiction"]
-        [["human-anchor-sunset" "human_anchor_sunset"] :long "--human-anchor-sunset" "--sunset"]
-        ["burn" :long "--burn"]])
+      (ef [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["title" :str "--title"]
+           ["spec_edn" :str "--spec-edn"] ["spec_file" :str "--spec-file"]
+           ["policy_edn" :str "--policy-edn"] ["defspec_vars" :str "--defspec-vars"]
+           ["oracle_receipts_edn" :str "--oracle-receipts-edn"] ["activate_at_epoch" :long "--activate-at-epoch"]
+           [["invariant-diff-edn" "invariant_diff_edn"] :str "--invariant-diff-edn" "--invariant-diff"]
+           [["jurisdiction-map" "jurisdiction_map"] :str "--jurisdiction-map" "--jurisdiction"]
+           [["human-anchor-sunset" "human_anchor_sunset"] :long "--human-anchor-sunset" "--sunset"]
+           ["burn" :long "--burn"]])
 
-      "bip-consent"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "bip-consent"}
-       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["circle" :str "--circle"]
-        ["weight" :long "--weight"] ["comment" :str "--comment"] ["burn" :long "--burn"]])
-
-      "bip-object"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "bip-object"}
-       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["circle" :str "--circle"]
-        ["counterexample_edn" :str "--counterexample-edn"] ["weight" :long "--weight"] ["burn" :long "--burn"]])
+      ("bip-consent" "bip-object")
+      (ef (cond-> [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["circle" :str "--circle"]
+                   ["weight" :long "--weight"] ["comment" :str "--comment"] ["burn" :long "--burn"]]
+            (= verb "bip-object") (conj ["counterexample_edn" :str "--counterexample-edn"])))
 
       "bip-status"
-      (extract-cmd-fields
-       clean-tokens {"cmd" "bip-status"}
-       [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["sync" :ebool "--sync"]])
+      (ef [["subnet_id" :str "--subnet-id" "--subnet"] ["bip_id" :str "--bip-id"] ["sync" :ebool "--sync"]])
 
-      "bounties"
-      (build-bounty-list-cmd-map clean-tokens "bounties")
+      ("bounties" "bounty-list")
+      (build-bounty-list-cmd-map clean-tokens verb)
 
-      "bounty-list"
-      (build-bounty-list-cmd-map clean-tokens "bounty-list")
-
-      "bounty-create"
-      (build-bounty-create-cmd-map clean-tokens "bounty-create")
-
-      "bounty-publish"
-      (build-bounty-create-cmd-map clean-tokens "bounty-publish")
+      ("bounty-create" "bounty-publish")
+      (build-bounty-create-cmd-map clean-tokens verb)
 
       "bounty-settle"
       (build-bounty-settle-cmd-map clean-tokens)
@@ -1511,43 +1472,40 @@
       ;; Canonical 12 Verbs Flag-Driven Desugaring (BIP-005 / Milestone D31)
       ;; -----------------------------------------------------------------------
       "put"
-      (assoc (build-cmd-map-inner
-              (pick-verb clean-tokens
-                         [[["--bip-id" "--circle" "--counterexample-edn"] "bip-object"]
-                          [["--bip-id" "--circle"] "bip-consent"]
-                          ["--bip-id" "bip-submit"]
-                          [#{"--capability-id" "--cap-id"} "capability-publish"]
-                          [#{"--slot-id" "--slot"} "storage-put"]
-                          [["--petname" "--remove"] "petname-remove"]
-                          ["--petname" "petname-set"]
-                          [#{"--nickname" "--name"} "directory-register"]
-                          [#{"--child-subnet" "--parent-subnet" "--child-epoch"} "anchor-subnet"]
-                          [["--spend-dac" "--revoke"] "spend-dac-revoke"]
-                          ["--spend-dac" "spend-dac-issue"]
-                          [#{"--revocation" "--revocation-file"} "dac-revoke"]
-                          [["--dac" "--revoke"] "dac-revoke"]
-                          [#{"--dac-file" "--dac" "--attach"} "dac-attach"]
-                          [#{"--tombstone" "--revoke"} "artifact-revoke"]]
-                         "artifact-put")
-              clean-tokens)
-             "canonical_cmd" "put")
+      (desugar!
+       [["--bip-id" "--circle" "--counterexample-edn"] "bip-object"
+        ["--bip-id" "--circle"] "bip-consent"
+        "--bip-id" "bip-submit"
+        #{"--capability-id" "--cap-id"} "capability-publish"
+        #{"--slot-id" "--slot"} "storage-put"
+        ["--petname" "--remove"] "petname-remove"
+        "--petname" "petname-set"
+        #{"--nickname" "--name"} "directory-register"
+        #{"--child-subnet" "--parent-subnet" "--child-epoch"} "anchor-subnet"
+        ["--spend-dac" "--revoke"] "spend-dac-revoke"
+        "--spend-dac" "spend-dac-issue"
+        #{"--revocation" "--revocation-file"} "dac-revoke"
+        ["--dac" "--revoke"] "dac-revoke"
+        #{"--dac-file" "--dac" "--attach"} "dac-attach"
+        #{"--tombstone" "--revoke"} "artifact-revoke"]
+       "artifact-put")
 
       "get"
       (let [domain-verb
             (pick-verb clean-tokens
-                       [["--bip-id" "bip-status"]
-                        [#{"--capability-id" "--cap-id"} "capability-resolve"]
-                        [#{"--slot-id" "--slot"} "storage-get"]
-                        ["--petname" "petname-resolve"]
-                        [[#{"--nickname" "--name"} "--verify"] "directory-verify"]
-                        [#{"--nickname" "--name"} "directory-lookup"]
-                        [#{"--child-subnet" "--parent-subnet"} "verify-subnet-anchor"]
-                        ["--head-cid" "telemetry-reconstruct"]
-                        [#{"--path" "--cid"} "artifact-get"]
-                        [#{"--sync" "--balance" "--account"} "account"]
-                        ["--identity" "identity"]
-                        ["--chain-state" "query-chain-state"]
-                        ["--domain" "unsupported-cli-flag"]]
+                       ["--bip-id" "bip-status"
+                        #{"--capability-id" "--cap-id"} "capability-resolve"
+                        #{"--slot-id" "--slot"} "storage-get"
+                        "--petname" "petname-resolve"
+                        [#{"--nickname" "--name"} "--verify"] "directory-verify"
+                        #{"--nickname" "--name"} "directory-lookup"
+                        #{"--child-subnet" "--parent-subnet"} "verify-subnet-anchor"
+                        "--head-cid" "telemetry-reconstruct"
+                        #{"--path" "--cid"} "artifact-get"
+                        #{"--sync" "--balance" "--account"} "account"
+                        "--identity" "identity"
+                        "--chain-state" "query-chain-state"
+                        "--domain" "unsupported-cli-flag"]
                        "status")]
         (cond-> (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "get")
           (= "unsupported-cli-flag" domain-verb)
@@ -1555,59 +1513,47 @@
                  "hint" "Directory lookup uses 'get --name <domain/nickname>' (or 'get --nickname <n> --domain <d>'); '--domain' alone is not valid for 'get'.")))
 
       "list"
-      (assoc (build-cmd-map-inner
-              (pick-verb clean-tokens
-                         [[#{"--subnets" "--subscribe-subnets"} "subscribe-subnets"]
-                          [#{"--capability-type" "--capabilities"} "capability-list"]
-                          ["--bounties" "bounties"] ["--escrows" "escrows"]
-                          [#{"--dacs" "--spend-dacs"} "spend-dac-list"]
-                          ["--petnames" "petname-list"] ["--slots" "storage-list"]
-                          ["--discover" "discover"]]
-                         "artifact-list")
-              clean-tokens)
-             "canonical_cmd" "list")
+      (desugar!
+       [#{"--subnets" "--subscribe-subnets"} "subscribe-subnets"
+        #{"--capability-type" "--capabilities"} "capability-list"
+        "--bounties" "bounties" "--escrows" "escrows"
+        #{"--dacs" "--spend-dacs"} "spend-dac-list"
+        "--petnames" "petname-list" "--slots" "storage-list"
+        "--discover" "discover"]
+       "artifact-list")
 
       "lock"
-      (assoc (build-cmd-map-inner
-              (pick-verb clean-tokens [[#{"--vault" "--vault-id"} "vault-create"] ["--bounty-id" "bounty-create"]] "lock-intent")
-              clean-tokens)
-             "canonical_cmd" "lock")
+      (desugar! [#{"--vault" "--vault-id"} "vault-create" "--bounty-id" "bounty-create"] "lock-intent")
 
       "spend"
-      (assoc (build-cmd-map-inner
-              (pick-verb clean-tokens
-                         [["--bounty-id" "bounty-settle"] ["--refund" "refund-intent"]
-                          ["--eval-only" "puzzle-eval"] ["--hash-only" "puzzle-hash"]
-                          ["--vouchers" "submit-vouchers"] [#{"--spend-dac" "--dac-id"} "spend-dac-spend"]
-                          [#{"--escrow-id" "--intent-id" "--preimage" "--solution"} "release-intent"]]
-                         "settle-intent")
-              clean-tokens)
-             "canonical_cmd" "spend")
+      (desugar!
+       ["--bounty-id" "bounty-settle" "--refund" "refund-intent"
+        "--eval-only" "puzzle-eval" "--hash-only" "puzzle-hash"
+        "--vouchers" "submit-vouchers" #{"--spend-dac" "--dac-id"} "spend-dac-spend"
+        #{"--escrow-id" "--intent-id" "--preimage" "--solution"} "release-intent"]
+       "settle-intent")
 
       "connect"
-      (assoc (build-cmd-map-inner
-              (pick-verb clean-tokens
-                         [["--connected" "p2p-channel-state"]
-                          [[#{"--candidates" "--endpoint"} "--answer"] "p2p-answer"]
-                          [#{"--candidates" "--endpoint"} "p2p-offer"]
-                          [["--leave" #{"--subnet" "--subnet-id" "--subnets"}] "unsubscribe-subnets"]
-                          [#{"--subnet" "--subnet-id" "--subnets"} "subscribe-subnets"]
-                          ["--close" "close"] [#{"--session-id" "--session"} "accept"]
-                          ["--nodes" "register-home-set"] ["--offer-hash" "rendezvous-accept"]
-                          [#{"--allowlist" "--min-burn" "--auto-accept"} "rendezvous-policy"]
-                          ["--topic" "rendezvous-offer"] ["--offline" "export-offer"]]
-                         "offer")
-              clean-tokens)
-             "canonical_cmd" "connect")
+      (desugar!
+       ["--connected" "p2p-channel-state"
+        [#{"--candidates" "--endpoint"} "--answer"] "p2p-answer"
+        #{"--candidates" "--endpoint"} "p2p-offer"
+        ["--leave" #{"--subnet" "--subnet-id" "--subnets"}] "unsubscribe-subnets"
+        #{"--subnet" "--subnet-id" "--subnets"} "subscribe-subnets"
+        "--close" "close" #{"--session-id" "--session"} "accept"
+        "--nodes" "register-home-set" "--offer-hash" "rendezvous-accept"
+        #{"--allowlist" "--min-burn" "--auto-accept"} "rendezvous-policy"
+        "--topic" "rendezvous-offer" "--offline" "export-offer"]
+       "offer")
 
       "query"
       (let [domain-verb
             (pick-verb clean-tokens
-                       [[#{"--datalog" "--query"} "datalog-query"] ["--puzzle-hash" "puzzle-hash"]
-                        ["--puzzle-eval" "puzzle-eval"] ["--discover" "discover"]
-                        ["--protocols" "protocols"] ["--chain-state" "query-chain-state"]
-                        ["--verify-name" "directory-verify"] ["--verify-anchor" "verify-subnet-anchor"]
-                        [#{"--capability" "--capability-id"} "capability-resolve"] ["--help" "help"]]
+                       [#{"--datalog" "--query"} "datalog-query" "--puzzle-hash" "puzzle-hash"
+                        "--puzzle-eval" "puzzle-eval" "--discover" "discover"
+                        "--protocols" "protocols" "--chain-state" "query-chain-state"
+                        "--verify-name" "directory-verify" "--verify-anchor" "verify-subnet-anchor"
+                        #{"--capability" "--capability-id"} "capability-resolve" "--help" "help"]
                        "datalog-query")
             [src-fl dst-fl] (case domain-verb
                               "puzzle-hash" ["--puzzle-hash" "--puzzle-source"]
@@ -1713,6 +1659,17 @@
              "canonical_cmd" (get-in legacy-verb-desugar-table [verb :canonical]))
       res)))
 
+(defn- match-key-rules
+  [m rules default-cmd]
+  (loop [r rules]
+    (if (empty? r)
+      default-cmd
+      (let [k (first r)
+            cmd (second r)]
+        (if (if (string? k) (get m k) (some #(get m %) k))
+          cmd
+          (recur (nnext r)))))))
+
 (defn desugar-cli-cmd-map
   "Pure desugaring transformation (`F-U1`): maps any command map (using one of the 12
    canonical verbs, 68 legacy verbs, or 8 runner aliases) to a normalized command map
@@ -1722,103 +1679,54 @@
         raw-verb (str/lower-case (str/trim (str (or (get m "cmd") (get m "verb") "get"))))
         table-entry (get all-desugar-tables raw-verb)]
     (cond
-      (some? (get m "canonical_cmd"))
-      m
-
-      table-entry
-      (assoc m
-             "cmd" (:domain-cmd table-entry)
-             "canonical_cmd" (:canonical table-entry))
-
+      (some? (get m "canonical_cmd")) m
+      table-entry (assoc m "cmd" (:domain-cmd table-entry) "canonical_cmd" (:canonical table-entry))
       (contains? canonical-cli-verbs-set raw-verb)
       (let [inferred-domain
             (case raw-verb
-              "put"      (cond
-                           (and (get m "bip_id") (get m "circle") (get m "counterexample_edn")) "bip-object"
-                           (and (get m "bip_id") (get m "circle")) "bip-consent"
-                           (get m "bip_id") "bip-submit"
-                           (get m "capability_id") "capability-publish"
-                           (or (get m "slot") (get m "slot_id")) "storage-put"
-                           (and (get m "petname") (get m "remove")) "petname-remove"
-                           (get m "petname") "petname-set"
-                           (or (get m "nickname") (get m "name")) "directory-register"
-                           (get m "parent_subnet") "anchor-subnet"
-                           (or (get m "tombstone") (get m "revoke")) "artifact-revoke"
-                           :else "artifact-put")
-              "get"      (cond
-                           (get m "bip_id") "bip-status"
-                           (get m "capability_id") "capability-resolve"
-                           (or (get m "slot") (get m "slot_id")) "storage-get"
-                           (get m "petname") "petname-resolve"
-                           (and (or (get m "nickname") (get m "name")) (get m "verify")) "directory-verify"
-                           (or (get m "nickname") (get m "name")) "directory-lookup"
-                           (get m "parent_subnet") "verify-subnet-anchor"
-                           (get m "head_cid") "telemetry-reconstruct"
-                           (or (get m "path") (get m "cid")) "artifact-get"
-                           (or (get m "sync") (get m "balance")) "account"
-                           (get m "identity") "identity"
-                           (get m "domain") "unsupported-cli-flag"
-                           :else "status")
-              "list"     (cond
-                           (get m "subnets") "subscribe-subnets"
-                           (get m "capability_type") "capability-list"
-                           (get m "bounties") "bounties"
-                           (get m "escrows") "escrows"
-                           (get m "petnames") "petname-list"
-                           (get m "slots") "storage-list"
-                           :else "artifact-list")
-              "lock"     (cond
-                           (or (get m "vault") (get m "vault_id")) "vault-create"
-                           (get m "bounty_id") "bounty-create"
-                           :else "lock-intent")
-              "spend"    (cond
-                           (get m "bounty_id") "bounty-settle"
-                           (get m "refund") "refund-intent"
-                           (get m "eval_only") "puzzle-eval"
-                           (get m "hash_only") "puzzle-hash"
-                           (or (get m "escrow_id") (get m "intent_id")) "release-intent"
-                           :else "settle-intent")
-              "connect"  (cond
-                           (some? (get m "connected")) "p2p-channel-state"
-                           (and (get m "candidates") (get m "answer")) "p2p-answer"
-                           (get m "candidates") "p2p-offer"
-                           (get m "close") "close"
-                           (get m "session_id") "accept"
-                           (get m "home_nodes") "register-home-set"
-                           (get m "offer_hash") "rendezvous-accept"
-                           (or (get m "allowlist") (get m "min_burn")) "rendezvous-policy"
-                           :else "offer")
-              "send"     (cond
-                           (get m "retransmit") "retransmit-outbox"
-                           (get m "offline") "export-send"
-                           (and (get m "subnet_id") (not (get m "to")) (not (get m "session_id"))) "broadcast"
-                           :else "send")
-              "inbox"    (cond
-                           (get m "hex") "import"
-                           (get m "file_content") "import-poll"
-                           (get m "up_to_seq") "ack"
-                           (get m "since_seq") "export-poll"
-                           :else "inbox")
-              "transfer" "transfer"
-              "wait"     "wait"
-              "query"    (cond
-                           (or (get m "datalog") (get m "query")) "datalog-query"
-                           (get m "puzzle_hash") "puzzle-hash"
-                           (get m "puzzle_eval") "puzzle-eval"
-                           (get m "discover") "discover"
-                           (get m "protocols") "protocols"
-                           (get m "chain_state") "query-chain-state"
-                           (get m "verify_name") "directory-verify"
-                           (get m "verify_anchor") "verify-subnet-anchor"
-                           (or (get m "capability") (get m "capability_id")) "capability-resolve"
-                           (get m "help") "help"
-                           :else "datalog-query")
-              "serve"    "serve"
-              "ctl"      "ctl"
+              "put" (cond
+                      (and (get m "bip_id") (get m "circle") (get m "counterexample_edn")) "bip-object"
+                      (and (get m "bip_id") (get m "circle")) "bip-consent"
+                      (and (get m "petname") (get m "remove")) "petname-remove"
+                      :else (match-key-rules m ["bip_id" "bip-submit" "capability_id" "capability-publish"
+                                                #{"slot" "slot_id"} "storage-put" "petname" "petname-set"
+                                                #{"nickname" "name"} "directory-register" "parent_subnet" "anchor-subnet"
+                                                #{"tombstone" "revoke"} "artifact-revoke"] "artifact-put"))
+              "get" (if (and (or (get m "nickname") (get m "name")) (get m "verify"))
+                      "directory-verify"
+                      (match-key-rules m ["bip_id" "bip-status" "capability_id" "capability-resolve"
+                                          #{"slot" "slot_id"} "storage-get" "petname" "petname-resolve"
+                                          #{"nickname" "name"} "directory-lookup" "parent_subnet" "verify-subnet-anchor"
+                                          "head_cid" "telemetry-reconstruct" #{"path" "cid"} "artifact-get"
+                                          #{"sync" "balance"} "account" "identity" "identity"
+                                          "domain" "unsupported-cli-flag"] "status"))
+              "list" (match-key-rules m ["subnets" "subscribe-subnets" "capability_type" "capability-list"
+                                         "bounties" "bounties" "escrows" "escrows"
+                                         "petnames" "petname-list" "slots" "storage-list"] "artifact-list")
+              "lock" (match-key-rules m [#{"vault" "vault_id"} "vault-create" "bounty_id" "bounty-create"] "lock-intent")
+              "spend" (match-key-rules m ["bounty_id" "bounty-settle" "refund" "refund-intent"
+                                          "eval_only" "puzzle-eval" "hash_only" "puzzle-hash"
+                                          #{"escrow_id" "intent_id"} "release-intent"] "settle-intent")
+              "connect" (cond
+                          (some? (get m "connected")) "p2p-channel-state"
+                          (and (get m "candidates") (get m "answer")) "p2p-answer"
+                          :else (match-key-rules m ["candidates" "p2p-offer" "close" "close" "session_id" "accept"
+                                                    "home_nodes" "register-home-set" "offer_hash" "rendezvous-accept"
+                                                    #{"allowlist" "min_burn"} "rendezvous-policy"] "offer"))
+              "send" (cond
+                       (get m "retransmit") "retransmit-outbox"
+                       (get m "offline") "export-send"
+                       (and (get m "subnet_id") (not (get m "to")) (not (get m "session_id"))) "broadcast"
+                       :else "send")
+              "inbox" (match-key-rules m ["hex" "import" "file_content" "import-poll"
+                                          "up_to_seq" "ack" "since_seq" "export-poll"] "inbox")
+              "query" (match-key-rules m [#{"datalog" "query"} "datalog-query" "puzzle_hash" "puzzle-hash"
+                                          "puzzle_eval" "puzzle-eval" "discover" "discover"
+                                          "protocols" "protocols" "chain_state" "query-chain-state"
+                                          "verify_name" "directory-verify" "verify_anchor" "verify-subnet-anchor"
+                                          #{"capability" "capability_id"} "capability-resolve" "help" "help"] "datalog-query")
               raw-verb)]
-        (cond-> (assoc m
-                       "cmd" inferred-domain
-                       "canonical_cmd" raw-verb)
+        (cond-> (assoc m "cmd" inferred-domain "canonical_cmd" raw-verb)
           (and (= "get" raw-verb) (= "unsupported-cli-flag" inferred-domain))
           (assoc "unsupported_flag" "--domain"
                  "hint" "Directory lookup uses 'get --name <domain/nickname>' (or 'get --nickname <n> --domain <d>'); '--domain' alone is not valid for 'get'.")))
@@ -2326,51 +2234,50 @@
 ;; BIP-027 Wave B (S6.2): Pure ctl timeout & wait-open ground-truth helpers
 ;; =============================================================================
 
-(defn- parse-ctl-long
-  [v default-val]
-  (cond
-    (number? v) (long v)
-    (string? v) (try
-                  #?(:clj (Long/parseLong (str/trim v))
-                     :cljs (let [n (js/parseInt (str/trim v) 10)]
-                             (if (js/isNaN n) default-val (long n))))
-                  (catch #?(:clj Exception :cljs :default) _ default-val))
-    :else default-val))
+(defn- estimate-artifact-ctl-timeout-ms
+  "Pure bounded timeout estimator (ms) for artifact / chunked-artifact ctl verbs."
+  [chunked? cmd-map]
+  (let [g (fn [& ks] (some #(get cmd-map %) ks))
+        raw-chunks (parse-ctl-long (g "chunks_count" "chunk_count" :chunks-count :chunk-count) nil)
+        raw-bytes (or (parse-ctl-long (g "total_bytes" "payload_bytes" "file_bytes" "size_bytes"
+                                         :total-bytes :payload-bytes :file-bytes :size-bytes) nil)
+                      (when-let [h (g "data_hex" "hex")] (when (string? h) (quot (count h) 2)))
+                      (when-let [s (g "data" "text")] (when (string? s) (count s))))
+        chunk-sz (max 1 (long (or (parse-ctl-long (g "chunk_size" :chunk-size) nil) 196608)))
+        est-chunks (cond
+                     (and raw-chunks (pos? raw-chunks)) raw-chunks
+                     (and raw-bytes (pos? raw-bytes)) (quot (+ raw-bytes (dec chunk-sz)) chunk-sz))]
+    (cond
+      est-chunks (if (and (not chunked?) (<= est-chunks 1))
+                   60000
+                   (long (min 1800000 (max 60000 (+ 60000 (* est-chunks 5000))))))
+      chunked? 300000
+      :else 60000)))
 
 (defn compute-ctl-request-timeout-ms
   "Pure helper computing the HTTP control-client timeout (ms) for a `ctl` subverb
    and command map (BIP-027 S6.2). Ensures `--wait-open-ms` on `offer`/`connect`/
    `rendezvous-offer` never triggers a premature 10s `control-request-timeout`."
   [subverb cmd-map]
-  (let [v (str (or subverb (get cmd-map "cmd") (:cmd cmd-map) ""))
-        block? (boolean (or (get cmd-map "block") (get cmd-map :block)
-                            (get cmd-map "until_event") (get cmd-map "until-event")))
-        wait-open-ms (long (or (parse-ctl-long (or (get cmd-map "wait_open_ms")
-                                                   (get cmd-map "wait-open-ms")
-                                                   (:wait-open-ms cmd-map)
-                                                   (:wait_open_ms cmd-map))
-                                               nil)
-                               0))]
+  (let [g (fn [& ks] (some #(get cmd-map %) ks))
+        v (str (or subverb (g "cmd" :cmd) ""))
+        wait-open-ms (long (or (parse-ctl-long (g "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms) nil) 0))]
     (cond
       (contains? #{"wait" "wait-event"} v)
-      (if block?
+      (if (g "block" :block "until_event" "until-event")
         0
-        (+ 5000 (max 0 (long (or (parse-ctl-long (or (get cmd-map "timeout_ms")
-                                                     (get cmd-map "timeout-ms")
-                                                     (:timeout_ms cmd-map)
-                                                     (:timeout-ms cmd-map))
-                                                 nil)
-                                 30000)))))
+        (+ 5000 (max 0 (long (or (parse-ctl-long (g "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms) nil) 30000)))))
 
-      (and (contains? #{"offer" "connect" "rendezvous-offer"} v)
-           (pos? wait-open-ms))
+      (and (contains? #{"offer" "connect" "rendezvous-offer"} v) (pos? wait-open-ms))
       (+ 5000 (max 10000 wait-open-ms))
 
-      (contains? #{"put" "artifact-put"} v)
-      60000
+      (contains? #{"artifact-put-chunked" "artifact-get-chunked"} v)
+      (estimate-artifact-ctl-timeout-ms true cmd-map)
 
-      :else
-      10000)))
+      (contains? #{"put" "artifact-put" "get" "artifact-get"} v)
+      (estimate-artifact-ctl-timeout-ms false cmd-map)
+
+      :else 10000)))
 
 (defn evaluate-wait-open-outcome
   "Pure helper mapping the ground-truth session state at wait-open completion to
@@ -2443,27 +2350,18 @@
          m3 (-> m1 (read-opt-file "dac" "dac_file") (read-opt-file "revocation" "revocation_file"))
          art-relay (or (get m3 "relay_url") (get m3 "relay-url") (:relay-url m3) default-relay-url)
          sub-id (or (get m3 "subnet_id") (get m3 "subnet-id") (:subnet-id m3))
-         local-only? (boolean (or (true? (get m3 "local_only"))
-                                  (true? (get m3 "local-only"))
-                                  (true? (:local-only m3))
-                                  (true? (:local-only? m3))))]
+         local-only? (some #(true? (get m3 %)) ["local_only" "local-only" :local-only :local-only?])]
      (if (and fetch-relay-pointer-seq
               (not local-only?)
               (contains? #{"artifact-put" "artifact-revoke"} eff-verb)
               (nil? (get m3 "seq"))
               (nil? (:seq m3))
-              (string? art-relay)
-              (not (str/blank? art-relay)))
+              (cli-non-blank-str? art-relay))
        (let [ptr-path (or (get m3 "path") (:path m3))
              r-seq (if (cli-non-blank-str? sub-id)
-                     #?(:clj (try
-                               (fetch-relay-pointer-seq art-relay ptr-path sub-id)
-                               (catch clojure.lang.ArityException _
-                                 (fetch-relay-pointer-seq art-relay ptr-path)))
-                        :cljs (try
-                                (fetch-relay-pointer-seq art-relay ptr-path sub-id)
-                                (catch :default _
-                                  (fetch-relay-pointer-seq art-relay ptr-path))))
+                     (try (fetch-relay-pointer-seq art-relay ptr-path sub-id)
+                          (catch #?(:clj clojure.lang.ArityException :cljs :default) _
+                            (fetch-relay-pointer-seq art-relay ptr-path)))
                      (fetch-relay-pointer-seq art-relay ptr-path))]
          (if (and (integer? r-seq) (>= (long r-seq) 0))
            (let [prev-rem (let [v (or (get m3 "min_remote_seq") (:min-remote-seq m3))]

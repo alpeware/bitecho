@@ -2543,17 +2543,24 @@
         out (volatile! nil)]
     (ln-shared/handle-artifact-get-chunked!
      cmd-map state-atom identity relay-url
-     {:url-encode #(java.net.URLEncoder/encode (str %) "UTF-8")
+     {:bytes-pred bytes?
+      :send-http-rpc! jvm-http-rpc-sender!
+      :url-encode #(java.net.URLEncoder/encode (str %) "UTF-8")
       :http-get! http-get!
       :bytes->utf8 #(String. ^bytes % StandardCharsets/UTF_8)
       :parse-json-bytes #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))
       :pointer-lookup-err "pointer-not-found"
       :missing-target-err "pointer-not-found"
       :fetch-and-assemble!
-      (fn [{:keys [base-url sub-str chunks expected-sha out-file]} on-assembled!]
+      (fn [{:keys [chunks expected-sha out-file fetch-blob!]} on-assembled!]
         (let [md (java.security.MessageDigest/getInstance "SHA-256")
               tmp-file (when out-file (io/file (str out-file ".tmp." (System/currentTimeMillis))))
-              fos-ref (volatile! nil)]
+              fos-ref (volatile! nil)
+              cleanup! (fn [del?]
+                         (when-let [^java.io.FileOutputStream fos @fos-ref]
+                           (try (.close fos) (catch Exception _ nil))
+                           (vreset! fos-ref nil))
+                         (when (and del? tmp-file) (try (.delete tmp-file) (catch Exception _ nil))))]
           (on-assembled!
            (try
              (when tmp-file (vreset! fos-ref (java.io.FileOutputStream. tmp-file)))
@@ -2561,30 +2568,25 @@
                          (when (seq rem)
                            (let [ch (first rem)
                                  cid (get ch "cid")
-                                 exp-sz (long (get ch "size"))
-                                 c-path (str "/artifact/v1/blob/" cid)
-                                 c-url (str base-url c-path "?subnet=" (java.net.URLEncoder/encode sub-str "UTF-8"))
-                                 {:keys [status bytes]} (call-sync-cb! #(http-get! c-url c-path sub-str 30000 %))
-                                 got-cid (when (and (= 200 status) bytes) (fressian/bytes->hex (crypto/sha256 bytes)))]
-                             (if (and (= 200 status) bytes (= (alength ^bytes bytes) exp-sz) (= got-cid cid))
+                                 {:keys [ok? status bytes error]} (call-sync-cb! #(fetch-blob! cid %))]
+                             (if (and ok? bytes (= (alength ^bytes bytes) (long (get ch "size")))
+                                      (= (fressian/bytes->hex (crypto/sha256 bytes)) cid))
                                (do (.update md ^bytes bytes)
                                    (when-let [^java.io.FileOutputStream fos @fos-ref] (.write fos ^bytes bytes))
                                    (recur (rest rem)))
-                               {:error "chunk-fetch-failed" :extra {"chunk_cid" cid "status" status}}))))]
-               (when-let [^java.io.FileOutputStream fos @fos-ref] (.close fos) (vreset! fos-ref nil))
+                               {:ok? false :error "chunk-fetch-failed" :detail error :extra {"chunk_cid" cid "status" status}}))))]
+               (cleanup! (boolean err))
                (if err
-                 (do (when tmp-file (.delete tmp-file)) {:ok? false :error (:error err) :extra (:extra err)})
+                 err
                  (let [got-sha (fressian/bytes->hex (.digest md))]
                    (if (not= got-sha expected-sha)
-                     (do (when tmp-file (.delete tmp-file))
-                         {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)})
+                     (do (cleanup! true) {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)})
                      (do (when tmp-file
                            (Files/move (.toPath tmp-file) (.toPath (io/file out-file))
                                        (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))
                          {:ok? true :got-sha got-sha})))))
              (catch Exception e
-               (when-let [^java.io.FileOutputStream fos @fos-ref] (try (.close fos) (catch Exception _ nil)))
-               (when tmp-file (try (.delete tmp-file) (catch Exception _ nil)))
+               (cleanup! true)
                {:ok? false :error "assemble-failed" :detail (.getMessage e)})))))}
      #(vreset! out %))
     @out))
@@ -2972,7 +2974,8 @@
                                 (send-resp! exchange 400 {"ok" false "error" "malformed-command"})
                                 (let [ctl-t0 (System/currentTimeMillis)
                                       cmd-lock (or (:cmd-lock ctx) (:serve-cmd-lock ctx) (Object.))
-                                      res (if (contains? #{"wait" "wait-event"} (get cmd-map "cmd"))
+                                      res (cond
+                                            (contains? #{"wait" "wait-event"} (get cmd-map "cmd"))
                                             (ln-shared/run-ctl-wait-sync!
                                              cmd-map state-atom
                                              {:try-pop-ready! (fn [wait-req]
@@ -2982,6 +2985,11 @@
                                               :exec-cmd! (fn [cm] (locking cmd-lock (handle-serve-line! cm ctx)))
                                               :daemon-running? (when-let [dr (:daemon-running? ctx)] #(deref dr))
                                               :sleep! #(Thread/sleep (long %))})
+
+                                            (ln-shared/off-lock-ctl-cmd? cmd-map)
+                                            (handle-serve-line! cmd-map ctx)
+
+                                            :else
                                             (let [raw-res (locking cmd-lock (handle-serve-line! cmd-map ctx))
                                                   sid (when (map? raw-res) (or (get raw-res "session_id") (:session-id raw-res)))
                                                   explicit-wait (or (get cmd-map "wait_open_ms") (get cmd-map "wait-open-ms") (:wait-open-ms cmd-map))
@@ -3594,7 +3602,12 @@
                              (let [{:keys [lines next-offset]} (try (read-new-cmd-file-lines! cmd-file offset)
                                                                     (catch Exception _ {:lines [] :next-offset offset}))]
                                (doseq [line lines]
-                                 (locking serve-cmd-lock (binding [*out* *err*] (handle-serve-line! line ctx))))
+                                 (let [parsed-cmd (try (json/read-str line) (catch Exception _ nil))]
+                                   (if (ln-shared/off-lock-ctl-cmd? parsed-cmd)
+                                     (start-daemon-thread!
+                                      "bitecho-light-node-chunked-cmd"
+                                      #(binding [*out* *err*] (handle-serve-line! parsed-cmd ctx)))
+                                     (locking serve-cmd-lock (binding [*out* *err*] (handle-serve-line! line ctx))))))
                                (try (Thread/sleep 50) (catch InterruptedException _ (reset! daemon-running? false)))
                                (recur next-offset))))))))
                 effective-relay-url (when-not (:no-poll? opts)

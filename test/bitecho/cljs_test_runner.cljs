@@ -83,6 +83,7 @@
             [bitecho.bug-jvm-ctl-put-relay-send-failed-test]
             [bitecho.bug-offer-consensus-burn-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
+            [bitecho.chunked-artifact-put-get-fix-test]
             [bitecho.cold-start-keybox-hydration-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
@@ -516,6 +517,7 @@
                'bitecho.option-b-genesis-reset-test
                'bitecho.safety-gate-0a-cell-hardening-test
                'bitecho.s2-epoch-anchored-freshness-test
+               'bitecho.chunked-artifact-put-get-fix-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
