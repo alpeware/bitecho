@@ -253,14 +253,12 @@
         msg (if v2?
               (:envelope dec-res)
               (when (and (env2/dtls-attestation? dtls-attestation)
-                         (#{:env2-v1-wire-retired :wire-size-exceeded :env2-forbidden-wire-backref} (:error dec-res)))
+                         (#{:env2-v1-wire-retired :wire-size-exceeded :env2-forbidden-wire-backref
+                            :wire-nodes-exceeded :wire-collection-exceeded :wire-depth-exceeded}
+                          (:error dec-res)))
                 (let [v (:value (fressian/decode-wire-bounded
                                  payload
-                                 (assoc fressian/default-bounded-decode-opts
-                                        :class :cas-chunk
-                                        :max-raw-bytes fressian/max-wire-decompressed-bytes
-                                        :max-decompressed-bytes fressian/max-wire-decompressed-bytes
-                                        :allow-backrefs? true)))]
+                                 (assoc env2/consensus-wire-decode-opts :allow-backrefs? true)))]
                   (when (and (map? v) (not (env2/envelope-v2-candidate-map? v)))
                     (env2/strip-forged-dtls-attestation v)))))]
     {:v2? v2? :msg msg :dec-res dec-res}))

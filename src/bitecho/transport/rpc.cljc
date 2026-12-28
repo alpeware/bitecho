@@ -1787,20 +1787,18 @@
                     (select-keys rpc-res [:data :error :settlement-receipt :diagnose]))}))))
 
 (defn decode-rpc-res-wire
-  "BIP-060 W3-B: Decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes (or bounded N-1 `:rpc-res`)."
+  "BIP-060 W3-B/D: Decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes (or bounded N-1 `:rpc-res`)."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [{:keys [ok? envelope]} (env2/decode-envelope-v2-wire raw-bytes {:class :cas-chunk})]
-      (if (and ok? (= :rpc/reply (:t envelope)))
-        (let [b (:body envelope)
-              res (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (get b :data {}) (:error b))
-                         (select-keys b [:settlement-receipt :diagnose]))]
-          (when (:ok? (validate-rpc-res res)) res))
-        (let [{v :value raw-ok? :ok?} (fressian/decode-wire-bounded
-                                       raw-bytes
-                                       (assoc fressian/default-bounded-decode-opts
-                                              :class :cas-chunk :allow-backrefs? true :allow-scalar-backrefs-only? true))]
-          (when (and raw-ok? (map? v) (:ok? (validate-rpc-res v))) v))))))
+    (let [{:keys [ok? envelope]} (env2/decode-envelope-v2-wire raw-bytes env2/consensus-wire-decode-opts)
+          res (if (and ok? (= :rpc/reply (:t envelope)))
+                (let [b (:body envelope)]
+                  (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
+                         (select-keys b [:settlement-receipt :diagnose])))
+                (:value (fressian/decode-wire-bounded
+                         raw-bytes
+                         (assoc env2/consensus-wire-decode-opts :allow-backrefs? true :allow-scalar-backrefs-only? true))))]
+      (when (and (map? res) (:ok? (validate-rpc-res res))) res))))
 
 (defn try-dispatch-relay-rpc-envelope
   "BIP-039 Wave E (Gate 3) + BIP-059-S5-1b r2 Dual-Read: Pure Sans-IO interceptor for signed

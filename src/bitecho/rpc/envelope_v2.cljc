@@ -1052,6 +1052,12 @@
   ([msg opts]
    (fressian/encode-wire (strip-wire-only-fields (wrap-dtls-consensus-v2 msg opts)))))
 
+(def consensus-wire-decode-opts
+  "Bounded decode options for DTLS-attested consensus frames and large RPC chunk replies."
+  {:class :cas-chunk :max-raw-bytes fressian/max-wire-decompressed-bytes
+   :max-decompressed-bytes fressian/max-wire-decompressed-bytes
+   :max-depth 64 :max-nodes 131072 :max-collection-len 65536 :allow-backrefs? false})
+
 (defn decode-inbound-wire-v1-or-v2
   "Pure single-entry strict Envelope v2 inbound adapter (`BIP-060 Wave 3A`):
    - Accepts raw Fressian bytes (PREFERRED for all wire ingress callers) OR a pre-decoded map.
@@ -1080,34 +1086,23 @@
          (if (fressian/bytes? raw-or-map)
            (let [raw-len (fressian/count-bytes raw-or-map)
                  std-max (:standard fressian/wire-class-max-bytes)
-                 dec-res (fressian/decode-wire-bounded raw-or-map {:class :cas-chunk :allow-backrefs? false})]
+                 dec-res (fressian/decode-wire-bounded
+                          raw-or-map
+                          (if (dtls-attestation? dtls-attestation)
+                            consensus-wire-decode-opts
+                            {:class :cas-chunk :allow-backrefs? false}))]
              (if-not (:ok? dec-res)
                dec-res
-               (let [val (:value dec-res)
-                     stats (:stats dec-res)]
+               (let [{val :value stats :stats} dec-res
+                     decomp (long (or (:decompressed-bytes stats) 0))]
                  (cond
-                   (not (map? val))
-                   {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
-
-                   (polyglot-map? val)
-                   {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
-
-                   (not= 2 (get val :v))
-                   v1-retired
-
-                   (and (not (cas-chunk-wire-budget-envelope? val))
-                        (or (> raw-len std-max)
-                            (> (long (or (:decompressed-bytes stats) 0)) std-max)))
-                   {:ok? false
-                    :error :wire-size-exceeded
-                    :effects [(diag-fx :wire-size-exceeded {:size (max raw-len (long (or (:decompressed-bytes stats) 0)))
-                                                            :max std-max})]}
-
-                   :else
-                   (let [v-res (validate-envelope-v2 val {:from-wire? true})]
-                     (if (:ok? v-res)
-                       {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats stats}
-                       v-res))))))
+                   (not (map? val)) {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
+                   (polyglot-map? val) {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
+                   (not= 2 (get val :v)) v1-retired
+                   (and (not (cas-chunk-wire-budget-envelope? val)) (or (> raw-len std-max) (> decomp std-max)))
+                   {:ok? false :error :wire-size-exceeded :effects [(diag-fx :wire-size-exceeded {:size (max raw-len decomp) :max std-max})]}
+                   :else (let [v-res (validate-envelope-v2 val {:from-wire? true})]
+                           (if (:ok? v-res) {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats stats} v-res))))))
            (cond
              (not (map? raw-or-map))
              {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}

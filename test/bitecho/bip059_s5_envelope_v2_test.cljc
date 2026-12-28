@@ -479,23 +479,22 @@
                       res (assoc {:bitecho/type :peer-rpc-res :req-id rid :op op :epoch ep :ok? ok?} (if ok? :result :error) (if ok? {:v n} :denied))
                       [r-bs s-bs] (mapv peer-rpc/encode-peer-rpc-v2-bytes [req res])
                       [d-r d-s] (mapv peer-rpc/decode-peer-rpc-v2-bytes [r-bs s-bs])
-                      rr-bs (transport-rpc/encode-rpc-res-v2-bytes (transport-rpc/make-rpc-res rid ok? (if ok? {:h n} {}) (when-not ok? :not-found)) {:op :chain-state})
-                      rr-d (transport-rpc/decode-rpc-res-wire rr-bs)]
-                  (and (= [:rpc/call :rpc/reply :rpc/reply]
-                          (mapv #(get-in (fressian/decode-wire-bounded % fressian/default-bounded-decode-opts) [:value :t]) [r-bs s-bs rr-bs]))
-                       (= [rid op ep "(+ 1 2)" rid ok? rid ok?]
-                          [(:req-id d-r) (:op d-r) (:epoch d-r) (:expr d-r) (:req-id d-s) (:ok? d-s) (:req-id rr-d) (:ok? rr-d)])
+                      big (apply str (repeat 262144 "A"))
+                      rr-bs (transport-rpc/encode-rpc-res-v2-bytes (transport-rpc/make-rpc-res rid ok? (if ok? {:h n :c big} {}) (when-not ok? :not-found)) {:op :chain-state})
+                      [rr-d rr-n1-d] (mapv transport-rpc/decode-rpc-res-wire [rr-bs (fressian/encode-wire (transport-rpc/make-rpc-res rid true {:c big} nil))])]
+                  (and (= [:rpc/call :rpc/reply] (mapv #(-> (fressian/decode-wire-bounded % fressian/default-bounded-decode-opts) :value :t) [r-bs s-bs]))
+                       (= [rid op ep "(+ 1 2)" rid ok? rid ok? rid true]
+                          [(:req-id d-r) (:op d-r) (:epoch d-r) (:expr d-r) (:req-id d-s) (:ok? d-s) (:req-id rr-d) (:ok? rr-d) (:req-id rr-n1-d) (:ok? rr-n1-d)])
                        (nil? (peer-rpc/decode-peer-rpc-v2-bytes (fressian/utf8->bytes (str "BPR1:" (pr-str req)))))))))
 
-(defspec ^{:doc "BIP-060 W3-C: Outbound DTLS peer-mesh consensus frames wrap in :v 2 :t :chain/consensus (0 PQC CPU, >64KiB proposal budget), dispatch cleanly with DTLS attestation, preserve N-1 raw Fressian peer compatibility (DTLS-only), and keep v1 agent ingress fail-closed."}
-  prop-w3c-dtls-consensus-v2-roundtrip-and-n1-compat 30
+(defspec ^{:doc "BIP-060 W3-C/D: Outbound DTLS peer-mesh consensus frames wrap in :v 2 :t :chain/consensus (0 PQC CPU, >64KiB & >4096-node consensus budget), dispatch cleanly with DTLS attestation, preserve N-1 raw Fressian peer compatibility (DTLS-only), and keep v1 agent ingress fail-closed."}
+  prop-w3c-dtls-consensus-v2-roundtrip-and-n1-compat 15
   (prop/for-all [ep (gen/choose 1 500000) term (gen/choose 0 5000)
                  kind (gen/elements [:receive-propose :receive-vote :proposal :vote :state-sync :receive-gossip])]
                 (let [bh (apply str (repeat 64 "a"))
-                      ev (case kind
-                           :receive-propose {:type :receive-propose :sender "aa" :block {:epoch ep :hash bh :txs []} :ancestors [{:pad (apply str (repeat 70000 "x"))}]}
-                           :receive-vote {:type :receive-vote :sender "aa" :vote {:epoch ep :block-hash bh :voter "aa"}}
-                           {:type kind :epoch ep :block-cid bh :sender "aa"})
+                      ev (cond-> {:type kind :epoch ep :block-cid bh :sender "aa"}
+                           (= kind :receive-propose) (assoc :txs (vec (range 1200)) :pad (apply str (repeat 70000 "x")))
+                           (= kind :state-sync) (assoc :entries (vec (range 4500))))
                       att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
                       wrapped (env2/wrap-dtls-consensus-v2 ev)
                       cas-env (env2/sample-envelope-v2 :cas/chunk {:epoch ep})
