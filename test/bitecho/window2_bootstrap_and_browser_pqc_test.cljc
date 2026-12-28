@@ -13,6 +13,7 @@
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as cc]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -21,13 +22,9 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- det-bytes-32
-  [label]
-  (crypto/sha256 (fressian/utf8->bytes label)))
-
 (defn- make-mldsa65-signer
   [label]
-  (let [kp (pqc/mldsa65-keygen-deterministic (det-bytes-32 (str "w2-b1-" label)))
+  (let [kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "w2-b1-" label)))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
     {:label label
      :pk (:public-key kp)
@@ -40,7 +37,7 @@
     {:label label
      :priv (:private kp)
      :pub (:public kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub-hex (basalt/bytes->hex (:public kp))}))
 
 (defn- make-0x04-multisig
   [threshold signers]

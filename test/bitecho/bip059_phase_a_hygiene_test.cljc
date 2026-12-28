@@ -172,7 +172,7 @@
 (deftest prop-browser-backup-self-signed-voucher-provisioning-test
   (testing "T0-1: ensure-self-signed-storage-voucher provisions valid Spend DAC on empty :spend-dacs for backup read & write ops"
     (let [kp (crypto/generate-keypair "t01-browser-backup-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           priv (:private kp)
           res
           (tc/quick-check

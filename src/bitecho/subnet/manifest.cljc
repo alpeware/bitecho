@@ -54,12 +54,6 @@
   "Permitted subnet consensus modes (`Axiom 1B L2`)."
   #{nil :none :streamlet-bft})
 
-(defn- normalize-asset-id
-  [asset-id]
-  (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
-    [(str/lower-case (first asset-id)) (second asset-id)]
-    asset-id))
-
 (defn validate-split-policy
   "Validates a paid subnet's `:split-bps` map (`{:burn-bps :operator-bps :subnet-bps}`)
    and `:treasury-principal` fail-closed by delegating to `bitecho.physics.receipt/validate-split-policy`
@@ -165,8 +159,8 @@
        (and (= :overlay mode)
             (map? carrier-policy)
             (some? (:asset-id carrier-policy))
-            (not= (normalize-asset-id asset-id)
-                  (normalize-asset-id (:asset-id carrier-policy))))
+            (not= (schema/normalize-asset-id asset-id)
+                  (schema/normalize-asset-id (:asset-id carrier-policy))))
        {:ok? false :error :invalid-carrier-asset-override}
 
        (and (= :overlay mode)

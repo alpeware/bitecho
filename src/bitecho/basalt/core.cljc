@@ -19,22 +19,7 @@
 (def ^{:doc "Checks byte equality between two byte arrays."} byte-array-equals? fressian/byte-array-equals?)
 (def ^{:doc "Lexicographical unsigned comparison of two byte arrays."} byte-array-compare fressian/byte-array-compare)
 
-(defn concat-bytes
-  "Concatenates two byte arrays."
-  [a b]
-  (let [len-a (count-bytes a)
-        len-b (count-bytes b)
-        total-len (+ len-a len-b)]
-    #?(:clj
-       (let [res (byte-array total-len)]
-         (System/arraycopy ^bytes a 0 res 0 len-a)
-         (System/arraycopy ^bytes b 0 res len-a len-b)
-         res)
-       :cljs
-       (let [res (js/Uint8Array. total-len)]
-         (.set res a 0)
-         (.set res b len-a)
-         res))))
+(def concat-bytes "Re-export of `fressian/concat-bytes`." fressian/concat-bytes)
 
 (defn make-peer
   "Creates a Peer record given IP, port, and a public key byte array.

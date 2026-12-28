@@ -20,29 +20,6 @@
   #?(:clj  (bit-and (long (aget ^bytes buf (int idx))) 0xff)
      :cljs (bit-and (aget buf idx) 0xff)))
 
-(defn- u16
-  [buf ^long idx]
-  (bit-or (bit-shift-left (u8 buf idx) 8)
-          (u8 buf (inc idx))))
-
-(defn- u32
-  [buf ^long idx]
-  (let [hi (u16 buf idx)
-        lo (u16 buf (+ idx 2))]
-    (+ (* (long hi) 65536) (long lo))))
-
-(defn- vec->bytes
-  [coll]
-  #?(:clj  (byte-array (map unchecked-byte coll))
-     :cljs (js/Uint8Array. (clj->js (map #(bit-and % 0xff) coll)))))
-
-(defn- slice-bytes
-  [buf ^long start ^long len]
-  (let [out (transient [])]
-    (dotimes [i len]
-      (conj! out (u8 buf (+ start i))))
-    (vec->bytes (persistent! out))))
-
 (defn- parse-int-radix
   [s radix]
   #?(:clj  (try (Integer/parseInt s (int radix)) (catch Exception _ nil))
@@ -231,7 +208,7 @@
                 label-end (+ offset 1 label-len)]
             (when (> label-end len)
               (throw (ex-info "DNS label length exceeds packet boundary" {:type :dns/formerr})))
-            (let [label-str (fressian/bytes->utf8 (slice-bytes buf (inc offset) label-len))]
+            (let [label-str (fressian/bytes->utf8 (fressian/slice-bytes-len buf (inc offset) label-len))]
               (recur label-end
                      (conj labels label-str)
                      next-offset
@@ -268,17 +245,17 @@
           (throw (ex-info "SOA record truncated" {:type :dns/formerr})))
         {:mname mname
          :rname rname
-         :serial (u32 buf off2)
-         :refresh (u32 buf (+ off2 4))
-         :retry (u32 buf (+ off2 8))
-         :expire (u32 buf (+ off2 12))
-         :minimum (u32 buf (+ off2 16))})
+         :serial (fressian/read-u32-be buf off2)
+         :refresh (fressian/read-u32-be buf (+ off2 4))
+         :retry (fressian/read-u32-be buf (+ off2 8))
+         :expire (fressian/read-u32-be buf (+ off2 12))
+         :minimum (fressian/read-u32-be buf (+ off2 16))})
 
       :MX
       (do
         (when (< rdlength 3)
           (throw (ex-info "MX record too short" {:type :dns/formerr})))
-        {:preference (u16 buf rdata-start)
+        {:preference (fressian/read-u16-be buf rdata-start)
          :exchange (first (read-domain-name buf (+ rdata-start 2)))})
 
       :TXT
@@ -291,7 +268,7 @@
             (when (> next-pos rdata-end)
               (throw (ex-info "TXT chunk exceeds RDATA bounds" {:type :dns/formerr})))
             (recur next-pos
-                   (conj txt-vec (fressian/bytes->utf8 (slice-bytes buf (inc pos) c-len)))))))
+                   (conj txt-vec (fressian/bytes->utf8 (fressian/slice-bytes-len buf (inc pos) c-len)))))))
 
       :CAA
       (do
@@ -303,17 +280,17 @@
           (when (> tag-end rdata-end)
             (throw (ex-info "CAA tag exceeds RDATA length" {:type :dns/formerr})))
           {:flags flags
-           :tag (fressian/bytes->utf8 (slice-bytes buf (+ rdata-start 2) tag-len))
-           :value (fressian/bytes->utf8 (slice-bytes buf tag-end (- rdata-end tag-end)))}))
+           :tag (fressian/bytes->utf8 (fressian/slice-bytes-len buf (+ rdata-start 2) tag-len))
+           :value (fressian/bytes->utf8 (fressian/slice-bytes-len buf tag-end (- rdata-end tag-end)))}))
 
-      (slice-bytes buf rdata-start rdlength))))
+      (fressian/slice-bytes-len buf rdata-start rdlength))))
 
 (defn decode-packet
   "Decodes an RFC 1035 binary DNS packet (`byte[]` or `Uint8Array`) into a Clojure map.
    Throws `ex-info` with `{:type :dns/formerr}` on malformed input."
   [buf]
   (let [len (if (bytes? buf) (fressian/count-bytes buf) 0)
-        id (when (>= len 2) (u16 buf 0))]
+        id (when (>= len 2) (fressian/read-u16-be buf 0))]
     (when (< len 12)
       (throw (ex-info "Packet too short for DNS header (min 12 bytes)"
                       (cond-> {:type :dns/formerr}
@@ -330,10 +307,10 @@
             z (bit-shift-right (bit-and b3 0x70) 4)
             rcode-val (bit-and b3 0x0f)
             rcode (get int->rcode rcode-val rcode-val)
-            qdcount (u16 buf 4)
-            ancount (u16 buf 6)
-            nscount (u16 buf 8)
-            arcount (u16 buf 10)]
+            qdcount (fressian/read-u16-be buf 4)
+            ancount (fressian/read-u16-be buf 6)
+            nscount (fressian/read-u16-be buf 8)
+            arcount (fressian/read-u16-be buf 10)]
         (loop [i 0
                offset 12
                questions []]
@@ -347,10 +324,10 @@
                                   (let [[nm next-off] (read-domain-name buf cur-offset)]
                                     (when (> (+ next-off 10) len)
                                       (throw (ex-info "RR header truncated" {:type :dns/formerr})))
-                                    (let [t-int (u16 buf next-off)
-                                          c-int (u16 buf (+ next-off 2))
-                                          ttl (u32 buf (+ next-off 4))
-                                          rdlen (u16 buf (+ next-off 8))
+                                    (let [t-int (fressian/read-u16-be buf next-off)
+                                          c-int (fressian/read-u16-be buf (+ next-off 2))
+                                          ttl (fressian/read-u32-be buf (+ next-off 4))
+                                          rdlen (fressian/read-u16-be buf (+ next-off 8))
                                           rd-start (+ next-off 10)
                                           rd-end (+ rd-start rdlen)]
                                       (when (> rd-end len)
@@ -387,8 +364,8 @@
             (let [[qname next-off] (read-domain-name buf offset)]
               (when (> (+ next-off 4) len)
                 (throw (ex-info "Question truncated" {:type :dns/formerr})))
-              (let [qtype-int (u16 buf next-off)
-                    qclass-int (u16 buf (+ next-off 2))]
+              (let [qtype-int (fressian/read-u16-be buf next-off)
+                    qclass-int (fressian/read-u16-be buf (+ next-off 2))]
                 (recur (inc i)
                        (+ next-off 4)
                        (conj questions {:qname qname
@@ -498,7 +475,7 @@
                                  a acc]
                             (if (< off total)
                               (let [sz (min 255 (- total off))
-                                    slice (slice-bytes bs off sz)]
+                                    slice (fressian/slice-bytes-len bs off sz)]
                                 (recur (+ off sz) (-> a (conj sz) (append-bytes slice))))
                               a))))
                       []
@@ -579,12 +556,12 @@
    (let [max-bytes (long (or (:max-bytes opts) 65535))
          raw-vec (encode-packet-vec pkt)]
      (if (<= (count raw-vec) max-bytes)
-       (vec->bytes raw-vec)
-       (vec->bytes (encode-packet-vec (assoc pkt
-                                             :tc? true
-                                             :answers []
-                                             :authority []
-                                             :additional [])))))))
+       (fressian/to-byte-array raw-vec)
+       (fressian/to-byte-array (encode-packet-vec (assoc pkt
+                                                         :tc? true
+                                                         :answers []
+                                                         :authority []
+                                                         :additional [])))))))
 
 ;; =============================================================================
 ;; 3. Authoritative Subnet-Backed Zone Resolver (UNIFICATION.md §4 & Gap G8)
@@ -1304,27 +1281,27 @@
       (let [sid-len (u8 buf 43)
             cs-offset (+ 44 sid-len)]
         (when (<= (+ cs-offset 2) len)
-          (let [cs-len (u16 buf cs-offset)
+          (let [cs-len (fressian/read-u16-be buf cs-offset)
                 comp-offset (+ cs-offset 2 cs-len)]
             (when (<= (+ comp-offset 1) len)
               (let [comp-len (u8 buf comp-offset)
                     exts-offset (+ comp-offset 1 comp-len)]
                 (when (<= (+ exts-offset 2) len)
-                  (let [exts-len (u16 buf exts-offset)
+                  (let [exts-len (fressian/read-u16-be buf exts-offset)
                         exts-end (min len (+ exts-offset 2 exts-len))]
                     (loop [curr (+ exts-offset 2)]
                       (when (<= (+ curr 4) exts-end)
-                        (let [ext-type (u16 buf curr)
-                              ext-len (u16 buf (+ curr 2))
+                        (let [ext-type (fressian/read-u16-be buf curr)
+                              ext-len (fressian/read-u16-be buf (+ curr 2))
                               ext-data-start (+ curr 4)
                               ext-data-end (+ ext-data-start ext-len)]
                           (if (zero? ext-type)
                             (when (<= (+ ext-data-start 5) (min len ext-data-end))
                               (when (zero? (u8 buf (+ ext-data-start 2)))
-                                (let [name-len (u16 buf (+ ext-data-start 3))
+                                (let [name-len (fressian/read-u16-be buf (+ ext-data-start 3))
                                       name-start (+ ext-data-start 5)]
                                   (when (<= (+ name-start name-len) (min len ext-data-end))
-                                    (str/lower-case (fressian/bytes->utf8 (slice-bytes buf name-start name-len)))))))
+                                    (str/lower-case (fressian/bytes->utf8 (fressian/slice-bytes-len buf name-start name-len)))))))
                             (recur ext-data-end)))))))))))))
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
@@ -1339,18 +1316,18 @@
                (= (u8 buf 7) 0x12)
                (= (u8 buf 8) 0xa4)
                (= (u8 buf 9) 0x42))
-      (let [stun-msg-len (u16 buf 4)
+      (let [stun-msg-len (fressian/read-u16-be buf 4)
             stun-end (min len (+ 22 stun-msg-len))]
         (loop [curr 22]
           (when (<= (+ curr 4) stun-end)
-            (let [attr-type (u16 buf curr)
-                  attr-len (u16 buf (+ curr 2))
+            (let [attr-type (fressian/read-u16-be buf curr)
+                  attr-len (fressian/read-u16-be buf (+ curr 2))
                   attr-val-start (+ curr 4)
                   attr-val-end (+ attr-val-start attr-len)
                   padded-next (+ attr-val-start (bit-and (+ attr-len 3) (bit-not 3)))]
               (if (= attr-type 0x0006)
                 (when (<= attr-val-end stun-end)
-                  (let [uname (fressian/bytes->utf8 (slice-bytes buf attr-val-start attr-len))]
+                  (let [uname (fressian/bytes->utf8 (fressian/slice-bytes-len buf attr-val-start attr-len))]
                     (when-let [target-ufrag (first (str/split uname #":" 2))]
                       (when-not (str/blank? target-ufrag)
                         (str/lower-case (str/trim target-ufrag))))))
@@ -1371,7 +1348,7 @@
              (= (u8 buf 5) 67) ;; 'C'
              (= (u8 buf 6) 84) ;; 'T'
              (= (u8 buf 7) 32)) ;; ' '
-    (let [s (fressian/bytes->utf8 (slice-bytes buf 0 (min len 512)))
+    (let [s (fressian/bytes->utf8 (fressian/slice-bytes-len buf 0 (min len 512)))
           first-line (first (str/split s #"\r?\n" 2))]
       (when-let [[_ host port-s] (re-matches #"(?i)^CONNECT\s+\[?([a-z0-9._:-]+)\]?:(\d{1,5})\s+HTTP/1\.[01]$" (str/trim (or first-line "")))]
         (let [p (parse-int-radix port-s 10)]

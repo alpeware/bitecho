@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.observability.core :as obs]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:const HARD-MAX-RELAY-HOPS
@@ -36,7 +37,6 @@
     :unauthenticated-ingress})
 
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
 (defn- inc-ctr [st k] (update-in st [:counters k] inc0))
 (defn- pol-long [p k d] (long (get p k d)))
 
@@ -139,8 +139,8 @@
    Ignores stale generations (`gen < current`) with a counted `:stale-defense-policy-ignored`
    `:diagnose` effect."
   [defense-state {:keys [generation policy]}]
-  (let [cur-gen (long0 (:policy-generation defense-state))
-        req-gen (long0 generation)]
+  (let [cur-gen (schema/long0 (:policy-generation defense-state))
+        req-gen (schema/long0 generation)]
     (if (< req-gen cur-gen)
       [(update-in defense-state [:diagnostics :stale-defense-policy-ignored] inc0)
        [{:fx/type :fx/diagnose
@@ -201,14 +201,14 @@
       (tie-breaking by lowest `:strikes`, then key string) to prevent ban amnesia."
   [sources now-ms]
   (when (seq sources)
-    (let [non-banned (filter (fn [[_ v]] (<= (long0 (:ban-until-ms v)) now-ms)) sources)]
+    (let [non-banned (filter (fn [[_ v]] (<= (schema/long0 (:ban-until-ms v)) now-ms)) sources)]
       (if (seq non-banned)
         (first (min-entry-by
-                (fn [[k v]] [(long0 (:last-refill-ms v)) (pr-str k)])
+                (fn [[k v]] [(schema/long0 (:last-refill-ms v)) (pr-str k)])
                 non-banned))
         (first (min-entry-by
-                (fn [[k v]] [(long0 (:ban-until-ms v))
-                             (long0 (:strikes v))
+                (fn [[k v]] [(schema/long0 (:ban-until-ms v))
+                             (schema/long0 (:strikes v))
                              (pr-str k)])
                 sources))))))
 
@@ -224,9 +224,9 @@
 (defn- entry-fresh-or-banned?
   "Returns true iff `v` is actively banned (`ban-until-ms > now-ms`) OR fresh within `win-ms`."
   [v now-ms win-ms]
-  (let [ban-u (long0 (:ban-until-ms v))
-        last-ts (max (long0 (:last-refill-ms v))
-                     (long0 (:dtls-connect-last-refill-ms v)))]
+  (let [ban-u (schema/long0 (:ban-until-ms v))
+        last-ts (max (schema/long0 (:last-refill-ms v))
+                     (schema/long0 (:dtls-connect-last-refill-ms v)))]
     (or (> ban-u now-ms)
         (< (- now-ms last-ts) win-ms))))
 
@@ -316,8 +316,8 @@
     (fn [sources win-ms]
       (when-let [stale (seq (filter (fn [[_ v]] (not (entry-fresh-or-banned? v now-ms win-ms))) sources))]
         (first (min-entry-by
-                (fn [[k v]] [(max (long0 (:last-refill-ms v))
-                                  (long0 (:dtls-connect-last-refill-ms v)))
+                (fn [[k v]] [(max (schema/long0 (:last-refill-ms v))
+                                  (schema/long0 (:dtls-connect-last-refill-ms v)))
                              (pr-str k)])
                 stale)))))))
 
@@ -373,12 +373,12 @@
    - Emits rate-capped `P-OBS-1` telemetry records (hashed source IDs only) and counted `:diagnose`."
   [defense-state req-event]
   (let [policy (:policy defense-state default-defense-policy)
-        now-ms (long0 (:now-ms req-event))
+        now-ms (schema/long0 (:now-ms req-event))
         effective-class (normalize-traffic-class (:traffic-class req-event))
         source-hash (obs/hash-source-id (:source-id req-event) (:hmac-salt policy))
         bucket-key [effective-class source-hash]
         route (:route req-event)
-        byte-len (max 0 (long0 (:byte-len req-event)))]
+        byte-len (max 0 (schema/long0 (:byte-len req-event)))]
     (cond
       (not (true? (:enabled? policy)))
       [defense-state {:action :allow :exempt? false :traffic-class effective-class :source-hash source-hash} []]
@@ -568,12 +568,12 @@
         shed-pct (pol-long policy :unanchored-shed-utilization-pct 80)
         shed-legs (max 1 (long (Math/floor (/ (* (double max-legs) (double shed-pct)) 100.0))))
         max-bps (max 1 (pol-long policy :global-relay-bytes-per-sec 4194304))
-        win-start (long0 (:global-relay-window-start-ms defense-state))
+        win-start (schema/long0 (:global-relay-window-start-ms defense-state))
         reset-win? (or (zero? win-start) (>= (- now-ms win-start) 1000))
-        bytes-so-far (if reset-win? 0 (long0 (:global-relay-bytes-in-window defense-state)))
+        bytes-so-far (if reset-win? 0 (schema/long0 (:global-relay-bytes-in-window defense-state)))
         next-bytes (+ bytes-so-far (max 0 (long raw-bytes-len)))
         unanchored? (= effective-class :zero-burn-relay-unanchored)
-        legs (long0 active-relay-legs)
+        legs (schema/long0 active-relay-legs)
         shed? (or (and unanchored? (>= legs shed-legs))
                   (> legs max-legs)
                   (and unanchored? (> next-bytes (long (* 0.8 (double max-bps)))))
@@ -609,9 +609,9 @@
   [defense-state {:keys [raw-bytes-len transport-ip source-ip traffic-class authenticated?
                          active-relay-legs now-ms decode-fn verify-sig-fn self-pubkey route]}]
   (let [policy (:policy defense-state default-defense-policy)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         effective-class (normalize-traffic-class traffic-class)
-        raw-len (max 0 (long0 raw-bytes-len))
+        raw-len (max 0 (schema/long0 raw-bytes-len))
         max-frame (max-frame-bytes-for-class policy effective-class)
         src-ip (str (or transport-ip source-ip "unknown-transport"))
         eff-route (or route "/p2p-hub-relay")]
@@ -674,7 +674,7 @@
                   (let [sender-pk (normalize-pk (:sender msg))
                         target-pk (normalize-pk (:target-pubkey msg))
                         self-pk (normalize-pk self-pubkey)
-                        hop-count (long0 (:hop-count msg))
+                        hop-count (schema/long0 (:hop-count msg))
                         max-hops (effective-max-relay-hops policy)
                         loop-or-hop? (or (> hop-count max-hops)
                                          (neg? hop-count)
@@ -749,12 +749,12 @@
   ([defense-state {:keys [relay-legs-active now-ms]}]
    (let [policy (:policy defense-state default-defense-policy)
          sources (or (:sources defense-state) {})
-         now (long0 now-ms)
+         now (schema/long0 now-ms)
          max-src (pol-long policy :max-tracked-sources 4096)
          max-legs (max 1 (pol-long policy :max-concurrent-relay-legs 128))
-         legs (long0 relay-legs-active)
+         legs (schema/long0 relay-legs-active)
          active-bans (count (filter (fn [[_ v]]
-                                      (let [b (long0 (:ban-until-ms v))]
+                                      (let [b (schema/long0 (:ban-until-ms v))]
                                         (and (pos? b) (or (zero? now) (> b now)))))
                                     sources))
          shed-pct (pol-long policy :unanchored-shed-utilization-pct 80)
@@ -771,7 +771,7 @@
                         pressure)
          c (or (:counters defense-state) {})]
      {:enabled (boolean (:enabled? policy true))
-      :policy-generation (long0 (:policy-generation defense-state))
+      :policy-generation (schema/long0 (:policy-generation defense-state))
       :tracked-sources (count sources)
       :max-tracked-sources max-src
       :source-table-utilization-pct src-pct
@@ -783,7 +783,7 @@
                                              (not= :nominal eff-pressure)))
                :enforce (boolean (or (:pre-auth-cookie-enforce? policy)
                                      (:pre-auth-cookie-force? policy)))
-               :backoff_ms (long0 (:pressure-backoff-ms defense-state))
+               :backoff_ms (schema/long0 (:pressure-backoff-ms defense-state))
                :pre_auth_challenged (long (:pre-auth-challenged c 0))
                :pre_auth_verified (long (:pre-auth-verified c 0))
                :pre_auth_rejected (long (:pre-auth-rejected c 0))
@@ -859,7 +859,7 @@
    Returns `[new-defense-state decision effects]`."
   [defense-state {:keys [transport-ip source-hash route now-ms]}]
   (let [policy (:policy defense-state default-defense-policy)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         eff-route (or route "/dtls/agent-connect")
         sh (resolve-dtls-source-hash policy {:source-hash source-hash :transport-ip transport-ip})
         effective-class :zero-burn-relay-unanchored
@@ -985,7 +985,7 @@
    Returns `[new-defense-state decision effects]`."
   [defense-state {:keys [source-hash transport-ip now-ms route]}]
   (let [policy (:policy defense-state default-defense-policy)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         eff-route (or route "/dtls/agent-idle-reap")
         sh (resolve-dtls-source-hash policy {:source-hash source-hash :transport-ip transport-ip})
         effective-class :zero-burn-relay-unanchored
@@ -1070,7 +1070,7 @@
    Returns `[new-defense-state decision effects]`."
   [defense-state {:keys [source-hash transport-ip now-ms]}]
   (let [policy (:policy defense-state default-defense-policy)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         win-ms (max 1 (pol-long policy :window-ms 60000))
         sh (resolve-dtls-source-hash policy {:source-hash source-hash :transport-ip transport-ip})
         bucket-key [:zero-burn-relay-unanchored sh]
@@ -1078,9 +1078,9 @@
         min-credit (min 2.0 (double dtls-cap))
         credit-cap (max 1 (pol-long policy :dtls-auth-credit-cap-per-window 4))]
     (if-let [src (get-in defense-state [:sources bucket-key])]
-      (let [c-win-start (long0 (:auth-credit-window-start-ms src))
+      (let [c-win-start (schema/long0 (:auth-credit-window-start-ms src))
             c-win-expired? (or (zero? c-win-start) (>= (- now c-win-start) win-ms))
-            credits-used (if c-win-expired? 0 (long0 (:auth-credits-in-window src)))
+            credits-used (if c-win-expired? 0 (schema/long0 (:auth-credits-in-window src)))
             eff-c-win-start (if c-win-expired? now c-win-start)]
         (if (>= credits-used credit-cap)
           (let [st' (-> defense-state
@@ -1146,10 +1146,10 @@
   [defense-state {:keys [transport-ip raw-bytes-len authenticated? first-frame-auth-probe? route now-ms]}]
   (let [policy (:policy defense-state default-defense-policy)
         ip (extract-transport-ip transport-ip)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         auth? (boolean authenticated?)
         effective-class (if auth? :zero-burn-relay-authenticated :zero-burn-relay-unanchored)
-        raw-len (max 0 (long0 raw-bytes-len))
+        raw-len (max 0 (schema/long0 raw-bytes-len))
         max-frame (max-frame-bytes-for-class policy effective-class)
         eff-route (or route "/dtls/agent-frame")]
     (if (> raw-len max-frame)
@@ -1229,7 +1229,7 @@
    Always returns a counted `:diagnose` effect (Rule 5: Zero Silent Failures)."
   [defense-state {:keys [transport-ip authenticated? route now-ms]}]
   (let [ip (extract-transport-ip transport-ip)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         auth? (boolean authenticated?)
         effective-class (if auth? :zero-burn-relay-authenticated :zero-burn-relay-unanchored)
         eff-route (or route "/dtls/agent-frame")
@@ -1390,8 +1390,8 @@
              now (long (or (:now-ms diag) (:ts diag) 0))
              entries (or (:entries st) {})
              prev (get entries skey)
-             last-emit (when prev (long0 (:last-emit-ms prev)))
-             prior-suppressed (if prev (long0 (:suppressed prev)) 0)]
+             last-emit (when prev (schema/long0 (:last-emit-ms prev)))
+             prior-suppressed (if prev (schema/long0 (:suppressed prev)) 0)]
          (if (and prev (< (- now last-emit) win-ms))
            (let [st' (-> st
                          (assoc-in [:entries skey] {:last-emit-ms last-emit
@@ -1404,7 +1404,7 @@
                  (if (or (contains? entries skey) (< (count entries) cap))
                    entries
                    (let [oldest-k (first (min-entry-by
-                                          (fn [[k v]] [(long0 (:last-emit-ms v)) (pr-str k)])
+                                          (fn [[k v]] [(schema/long0 (:last-emit-ms v)) (pr-str k)])
                                           entries))]
                      (dissoc entries oldest-k)))
                  diag-out (cond-> (dissoc diag :now-ms)
@@ -1456,7 +1456,7 @@
    (compute-pre-auth-cookie secret transport-ip now-ms window-ms nil))
   ([secret transport-ip now-ms window-ms ch1-hash-hex]
    (let [win (max 1000 (long (or window-ms default-pre-auth-cookie-window-ms)))
-         bucket (quot (max 0 (long0 now-ms)) win)]
+         bucket (quot (max 0 (schema/long0 now-ms)) win)]
      (compute-cookie-for-bucket secret transport-ip bucket ch1-hash-hex))))
 
 (defn verify-pre-auth-cookie
@@ -1470,7 +1470,7 @@
    (let [c (when (string? cookie) (str/lower-case (str/trim cookie)))]
      (if (and c (= 32 (count c)))
        (let [win (max 1000 (long (or window-ms default-pre-auth-cookie-window-ms)))
-             bucket (quot (max 0 (long0 now-ms)) win)
+             bucket (quot (max 0 (schema/long0 now-ms)) win)
              cur-c (compute-cookie-for-bucket secret transport-ip bucket ch1-hash-hex)
              prev-c (when (pos? bucket)
                       (compute-cookie-for-bucket secret transport-ip (dec bucket) ch1-hash-hex))]
@@ -1483,7 +1483,7 @@
    FD utilization, and source-table saturation signals (Wave 14B `Prism 183 L2`)."
   [policy {:keys [relay-legs-active event-loop-lag-ms fd-utilization-pct source-table-utilization-pct]}]
   (let [max-legs (max 1 (pol-long policy :max-concurrent-relay-legs 128))
-        legs (max 0 (long0 relay-legs-active))
+        legs (max 0 (schema/long0 relay-legs-active))
         leg-pct (* 100.0 (/ (double legs) (double max-legs)))
         shed-pct (double (:unanchored-shed-utilization-pct policy 80))
         lag-ms (double (or event-loop-lag-ms 0.0))
@@ -1518,10 +1518,10 @@
    Returns `[new-defense-state pressure-map effects]`."
   [defense-state {:keys [now-ms] :as signals}]
   (let [policy (:policy defense-state default-defense-policy)
-        now (long0 now-ms)
+        now (schema/long0 now-ms)
         hold-ms (max 0 (long (:pressure-hold-ms policy default-pressure-hold-ms)))
         prev-tier (or (:pressure-state defense-state) :nominal)
-        prev-ts (long0 (:pressure-updated-ms defense-state))
+        prev-ts (schema/long0 (:pressure-updated-ms defense-state))
         max-src (max 1 (pol-long policy :max-tracked-sources 4096))
         auto-src-pct (* 100.0 (/ (double (count (or (:sources defense-state) {}))) (double max-src)))
         eff-signals (if (contains? signals :source-table-utilization-pct)
@@ -1587,7 +1587,7 @@
     (if-not require-cookie?
       [defense-state {:action :allow :cookie-required? false :enforced? enforce?} []]
       (let [ip (extract-transport-ip transport-ip)
-            now (long0 now-ms)
+            now (schema/long0 now-ms)
             raw-secret (or (:cookie-secret policy) (:hmac-secret policy))
             secret (when (and (string? raw-secret) (not (str/blank? raw-secret))) raw-secret)
             win (long (:pre-auth-cookie-window-ms policy default-pre-auth-cookie-window-ms))]

@@ -160,9 +160,14 @@
                (pure-cljs-sha256 ba)))))
 
 (defn sha256-hex
-  "Computes SHA-256 and returns a 64-character lowercase hex string."
+  "Computes SHA-256 and returns a 64-character lowercase hex string.
+   Accepts a byte array, UTF-8 string, or any canonical-Fressian-encodable value."
   [input]
-  (fressian/bytes->hex (sha256 input)))
+  (let [ba (cond
+             (fressian/bytes? input) input
+             (string? input) (fressian/utf8->bytes input)
+             :else (fressian/encode-canonical input))]
+    (fressian/bytes->hex (sha256 ba))))
 
 ;; =============================================================================
 ;; Portable Seeded PRNG Protocol (IRandom) & SplitMix64
@@ -386,6 +391,14 @@
        (next-bytes rng ba)
        ba)
      (random-bytes n))))
+
+(defn generate-random-ice-creds
+  "Generates cryptographically random ICE credentials `{:ufrag <8-hex> :pwd <24-hex>}`."
+  ([] (generate-random-ice-creds nil nil))
+  ([_node-id] (generate-random-ice-creds nil nil))
+  ([_node-id _fingerprint]
+   {:ufrag (fressian/bytes->hex (random-bytes 4))
+    :pwd (fressian/bytes->hex (random-bytes 12))}))
 
 ;; =============================================================================
 ;; Pure Synchronous SHA-512 & RFC 8032 Ed25519 (Browser + CLJS Fallback)

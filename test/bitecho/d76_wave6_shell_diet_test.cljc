@@ -12,14 +12,13 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.sync.core :as sync-core]
-            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
 (defn- make-id [seed]
   (let [kp (crypto/generate-keypair seed)
-        pk (str/lower-case (fressian/bytes->hex (:public kp)))]
+        pk (fressian/bytes->hex (:public kp))]
     {:pubkey-hex pk :pubkey pk :privkey-bytes (:private kp)}))
 
 (deftest prop-wave6-args-parsing-invariants-test

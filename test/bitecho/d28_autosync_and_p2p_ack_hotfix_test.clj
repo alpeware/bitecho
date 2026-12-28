@@ -33,12 +33,6 @@
 (defn- test-keypair []
   (crypto/generate-keypair))
 
-(defn- kp->pk-hex [kp]
-  (basalt/bytes->hex (or (:public kp) (:public-key kp))))
-
-(defn- kp->sk [kp]
-  (or (:private kp) (:private-key kp)))
-
 ;; -----------------------------------------------------------------------------
 ;; 1. F-D28-1: Preserve Dynamic Validator Set Across Restarts
 ;; -----------------------------------------------------------------------------
@@ -46,7 +40,7 @@
 (deftest test-f-d28-1-preserve-dynamic-validators-across-restarts
   (testing "rebind-restored-state and build-initial-node-state preserve 6-validator on-chain set when config.edn only lists 3 validators"
     (let [kps (vec (repeatedly 6 test-keypair))
-          pks (vec (sort (map kp->pk-hex kps)))
+          pks (vec (sort (map env2-h/kp->pk-hex kps)))
           three-pks (vec (take 3 pks))
           all-six-mesh (into {} (map (fn [pk] [pk 1.0]) pks))
           loaded-state {:epoch 500
@@ -92,11 +86,11 @@
   (prop/for-all [msg-count (gen/choose 2 6)
                  max-tracked (gen/choose 3 10)]
                 (let [sender-kp (test-keypair)
-                      sender-pk (kp->pk-hex sender-kp)
+                      sender-pk (env2-h/kp->pk-hex sender-kp)
                       node-a-kp (test-keypair)
                       node-b-kp (test-keypair)
-                      node-a-pk (kp->pk-hex node-a-kp)
-                      node-b-pk (kp->pk-hex node-b-kp)
+                      node-a-pk (env2-h/kp->pk-hex node-a-kp)
+                      node-b-pk (env2-h/kp->pk-hex node-b-kp)
                       cfg (assoc config/default-config
                                  :gossip-ttl-epochs 10
                                  :max-tracked-receipts max-tracked
@@ -108,7 +102,7 @@
                                    (let [bs (.getBytes (str "zombie-prop-msg-" i) "UTF-8")
                                          mid (basalt/bytes->hex (crypto/sha256 bs))]
                                      {:id mid
-                                      :sieve (sieve/wrap-message bs (kp->sk sender-kp) (:public sender-kp) 100)}))
+                                      :sieve (sieve/wrap-message bs (env2-h/kp->sk sender-kp) (:public sender-kp) 100)}))
                                  (range msg-count))
                       ;; Both nodes receive all messages at epoch 0
                       st-a1 (reduce (fn [s m] (:state (sm/handle-event s {:type :receive-gossip :message (:sieve m)})))
@@ -142,11 +136,11 @@
 (deftest test-f-d28-2-three-node-lagging-peer-zombie-gossip-e2e
   (testing "3-node, 14-epoch in-memory E2E scenario with 1-epoch lagging peer (node3): epoch 0..2 gossip expires and never resurrects, and validator chain-state snapshot remains non-empty and valid"
     (let [kps (vec (repeatedly 3 test-keypair))
-          pubs (vec (sort (map kp->pk-hex kps)))
-          kp-by-pub (into {} (map (fn [kp] [(kp->pk-hex kp) kp]) kps))
+          pubs (vec (sort (map env2-h/kp->pk-hex kps)))
+          kp-by-pub (into {} (map (fn [kp] [(env2-h/kp->pk-hex kp) kp]) kps))
           peers-map (into {} (map (fn [pk] [pk (:public (get kp-by-pub pk))]) pubs))
           sender-kp (test-keypair)
-          sender-pk (kp->pk-hex sender-kp)
+          sender-pk (env2-h/kp->pk-hex sender-kp)
           cfg (assoc config/default-config
                      :gossip-ttl-epochs 10
                      :validators pubs
@@ -166,7 +160,7 @@
                                    :validators pubs
                                    :peers-map peers-map
                                    :node-pubkey pk
-                                   :node-private-key (kp->sk kp)
+                                   :node-private-key (env2-h/kp->sk kp)
                                    :keypair kp))))
           init-nodes [(make-node 0) (make-node 1) (make-node 2)]
           ;; Create 3 signed gossip messages injected at epochs 0, 1, 2
@@ -175,7 +169,7 @@
                                    mid (basalt/bytes->hex (crypto/sha256 bs))]
                                {:epoch ep
                                 :id mid
-                                :sieve (sieve/wrap-message bs (kp->sk sender-kp) (:public sender-kp) 100)}))
+                                :sieve (sieve/wrap-message bs (env2-h/kp->sk sender-kp) (:public sender-kp) 100)}))
                            (range 3))
           exchange-contagion-step
           (fn [nodes]
@@ -256,9 +250,9 @@
 (deftest test-f-d28-3-lock-free-query-chain-state-and-no-empty-signing
   (testing "make-agent-connection-handler serves :query-chain-state directly from @(:state-atom shell-node) without blocking on events-in, and never signs an empty {} state"
     (let [val-kp (test-keypair)
-          val-pk (kp->pk-hex val-kp)
+          val-pk (env2-h/kp->pk-hex val-kp)
           agent-kp (test-keypair)
-          agent-pk (kp->pk-hex agent-kp)
+          agent-pk (env2-h/kp->pk-hex agent-kp)
           validator-id {:pubkey-hex val-pk :keypair val-kp}
           populated-state {:epoch 42
                            :last-executed-finalized-epoch 41
@@ -266,8 +260,8 @@
           sent-payloads (atom [])
           fake-agent-node {:state-atom (atom {})}
           query-env (hub-sync/build-chain-state-query-envelope
-                     agent-pk (kp->sk agent-kp)
-                     (assoc (env2-h/v2-cmd-opts (kp->sk agent-kp)) :nonce "nonce-fast-1"))
+                     agent-pk (env2-h/kp->sk agent-kp)
+                     (assoc (env2-h/v2-cmd-opts (env2-h/kp->sk agent-kp)) :nonce "nonce-fast-1"))
           signed-wire (fressian/encode-wire query-env)]
       (with-redefs [api/set-callbacks! (fn [_node cbs] cbs)
                     api/send! (fn [_node payload _cid]
@@ -302,9 +296,9 @@
 (deftest test-f-d28-4-direct-leg-session-ack-and-outbox-fallback
   (testing "build-session-ack-envelope tags :p2p-direct? true and 0 burn when session P2P leg is connected, and 100 burn when disconnected"
     (let [alice-kp (test-keypair)
-          alice-pk (kp->pk-hex alice-kp)
+          alice-pk (env2-h/kp->pk-hex alice-kp)
           bob-kp (test-keypair)
-          bob-pk (kp->pk-hex bob-kp)
+          bob-pk (env2-h/kp->pk-hex bob-kp)
           sid "sess-direct-ack-1"
           state-open {:pubkey alice-pk
                       :subnet-id "devnet.bitecho.org"
@@ -314,8 +308,8 @@
                                       :epoch 50
                                       :p2p {:connected? true :phase :open}}}}
           state-closed (assoc-in state-open [:sessions sid :p2p :connected?] false)
-          ack-open (hub-msg/build-session-ack-envelope state-open sid bob-pk 1 1 [1] (kp->sk alice-kp))
-          ack-closed (hub-msg/build-session-ack-envelope state-closed sid bob-pk 1 1 [1] (kp->sk alice-kp))]
+          ack-open (hub-msg/build-session-ack-envelope state-open sid bob-pk 1 1 [1] (env2-h/kp->sk alice-kp))
+          ack-closed (hub-msg/build-session-ack-envelope state-closed sid bob-pk 1 1 [1] (env2-h/kp->sk alice-kp))]
       (is (true? (:p2p-direct? ack-open)))
       (is (= bob-pk (:p2p-peer ack-open)))
       (is (= sid (:p2p-session-id ack-open)))
@@ -325,9 +319,9 @@
 
   (testing "retransmit-unacked-outbox strips :p2p-direct? and re-wraps 0-burn envelope with burn floor when P2P disconnects"
     (let [alice-kp (test-keypair)
-          alice-pk (kp->pk-hex alice-kp)
+          alice-pk (env2-h/kp->pk-hex alice-kp)
           bob-kp (test-keypair)
-          bob-pk (kp->pk-hex bob-kp)
+          bob-pk (env2-h/kp->pk-hex bob-kp)
           sid "sess-fallback-1"
           msg-payload {:protocol-version 1
                        :wire-format "fressian-v1"
@@ -339,7 +333,7 @@
                        :seq 1
                        :epoch 50}
           zero-burn-env (-> (#'hub-common/build-gossip-envelope
-                             alice-pk (kp->sk alice-kp) (#'hub-pers/freeze-payload msg-payload) 0 "devnet.bitecho.org")
+                             alice-pk (env2-h/kp->sk alice-kp) (#'hub-pers/freeze-payload msg-payload) 0 "devnet.bitecho.org")
                             (assoc :p2p-direct? true
                                    :p2p-peer bob-pk
                                    :p2p-session-id sid))
@@ -357,7 +351,7 @@
                                                           :msg-payload msg-payload
                                                           :gossip-env zero-burn-env}}
                                               :outbox-order [1]}}}
-          retrans (hub-dispatch/retransmit-unacked-outbox state-disconnected sid 1000 0 (kp->sk alice-kp))
+          retrans (hub-dispatch/retransmit-unacked-outbox state-disconnected sid 1000 0 (env2-h/kp->sk alice-kp))
           env (first (:net-envelopes retrans))]
       (is (= 1 (:count retrans)))
       (is (map? env))
@@ -369,7 +363,7 @@
 (deftest test-f-d28-4-relay-watermark-reset-on-restart
   (testing "relay/reduce-relay resets effective since-seq and since-broadcast-seq to 0 and emits counted :relay-watermark-reset diagnostic when client cursor exceeds restarted relay high-water mark"
     (let [client-kp (test-keypair)
-          client-pk (kp->pk-hex client-kp)
+          client-pk (env2-h/kp->pk-hex client-kp)
           now-ms 1700000000000
           restarted-state (-> (relay/init-relay-state)
                               (assoc-in [:inboxes client-pk] [{:relay-seq 1
@@ -384,7 +378,7 @@
                                      :next-broadcast-seq 1))
           ;; Client polls with stale pre-restart cursors since-seq=50, since-broadcast-seq=90
           nonce "poll-watermark-reset-1"
-          sig-hex (relay/sign-poll-request (kp->sk client-kp)
+          sig-hex (relay/sign-poll-request (env2-h/kp->sk client-kp)
                                            {:pubkey client-pk
                                             :since-seq 50
                                             :timestamp-ms now-ms

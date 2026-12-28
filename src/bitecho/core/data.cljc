@@ -484,16 +484,9 @@
 
 (def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
 
-(defn- normalize-hex
-  [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
-
-(defn- normalize-pubkey-hex
-  "Normalizes 88-char X.509 SPKI-DER Ed25519 hex and 64-char raw Ed25519 hex identically."
-  [s]
-  (or (principal/canonical-raw32-hex s)
-      (normalize-hex s)))
+(def ^:private normalize-pubkey-hex
+  #(or (principal/canonical-raw32-hex %)
+       (schema/normalize-hex %)))
 
 (defn canonical-pointer-map
   "Produces the canonical Pointer map (without `:pointer/sig`) used for deterministic Fressian signing.
@@ -501,11 +494,11 @@
    `:delta` (`swap!`) pointers include `:pointer/mode :delta`, `:pointer/prev-cid`,
    `:pointer/anchor-cid`, and `:pointer/chain-depth`."
   [pointer]
-  (let [auth (normalize-hex (:pointer/authority pointer))
+  (let [auth (schema/normalize-hex (:pointer/authority pointer))
         sub (str (:pointer/subnet pointer))
         path (str (:pointer/path pointer))
         seq-num (long (:pointer/seq pointer 0))
-        target (when-let [t (:pointer/target pointer)] (normalize-hex t))
+        target (when-let [t (:pointer/target pointer)] (schema/normalize-hex t))
         proof (or (:pointer/proof pointer) {:proof/type :self})
         raw-mode (:pointer/mode pointer)
         delta? (or (= raw-mode :delta) (= (str raw-mode) "delta"))]
@@ -517,8 +510,8 @@
              :pointer/proof proof}
       delta?
       (assoc :pointer/mode :delta
-             :pointer/prev-cid (normalize-hex (:pointer/prev-cid pointer))
-             :pointer/anchor-cid (normalize-hex (:pointer/anchor-cid pointer))
+             :pointer/prev-cid (schema/normalize-hex (:pointer/prev-cid pointer))
+             :pointer/anchor-cid (schema/normalize-hex (:pointer/anchor-cid pointer))
              :pointer/chain-depth (long (or (:pointer/chain-depth pointer) 0)))
       (some? (:pointer/leader-term pointer))
       (assoc :pointer/leader-term (long (:pointer/leader-term pointer)))
@@ -555,10 +548,10 @@
   ([agent-privkey agent-pubkey authority-pubkey subnet path target-cid]
    (create-pop-proof agent-privkey agent-pubkey authority-pubkey subnet path target-cid nil))
   ([agent-privkey agent-pubkey authority-pubkey subnet path target-cid opts]
-   (let [norm-agent (normalize-hex agent-pubkey)
-         norm-auth (normalize-hex authority-pubkey)
-         norm-prev (normalize-hex (:prev-pubkey opts))
-         norm-target (normalize-hex target-cid)
+   (let [norm-agent (schema/normalize-hex agent-pubkey)
+         norm-auth (schema/normalize-hex authority-pubkey)
+         norm-prev (schema/normalize-hex (:prev-pubkey opts))
+         norm-target (schema/normalize-hex target-cid)
          tuple ["bitecho-pointer-pop-v1"
                 norm-auth
                 (str subnet)
@@ -580,7 +573,7 @@
   "Returns true iff `s` is a checksum-verified v1 `echp1...` Principal ID or a legacy v0 64/88-hex Ed25519 key."
   [s]
   (boolean
-   (when-let [h (normalize-hex s)]
+   (when-let [h (schema/normalize-hex s)]
      (cond
        (str/starts-with? h "echp1") (:ok? (bech32m/bech32m->principal h))
        (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) (re-matches #"[0-9a-f]{88}" h)
@@ -599,7 +592,7 @@
   ([signer-maps subnet path seq-num target-cid owner-threshold owner-pubkeys]
    (create-directory-entity-proof signer-maps subnet path seq-num target-cid owner-threshold owner-pubkeys nil))
   ([signer-maps subnet path seq-num target-cid owner-threshold owner-pubkeys opts]
-   (let [norm-target (normalize-hex target-cid)
+   (let [norm-target (schema/normalize-hex target-cid)
          canon-owners (->> owner-pubkeys (keep normalize-spki-hex) distinct sort vec)
          tuple ["bitecho-pointer-directory-entity-v2"
                 (str subnet)
@@ -627,7 +620,7 @@
 (defn create-quorum-proof
   "Constructs a threshold `:quorum` proof signed by a collection of `{:pubkey :privkey}` signers."
   [signer-maps subnet path seq-num target-cid]
-  (let [norm-target (normalize-hex target-cid)
+  (let [norm-target (schema/normalize-hex target-cid)
         tuple ["bitecho-pointer-quorum-v1" (str subnet) (str path) (long seq-num) (or norm-target "tombstone")]
         sigs (into {}
                    (map (fn [{:keys [pubkey privkey]}]
@@ -648,8 +641,8 @@
    `bitecho-dac-v1|<anchor-pk>|<agent-pk>|<issued-epoch>|<expires-epoch>|<max-spend>|<sorted-scopes-csv>`."
   [dac]
   (when (map? dac)
-    (let [anchor-pk (normalize-hex (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
-          agent-pk (normalize-hex (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
+    (let [anchor-pk (schema/normalize-hex (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
+          agent-pk (schema/normalize-hex (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
           iss-ep (long (or (:issued-epoch dac) (get dac "issued_epoch") 0))
           exp-ep (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))
           max-spend (long (or (:max-spend-per-epoch dac) (get dac "max_spend_per_epoch") 0))
@@ -688,7 +681,7 @@
   "Checks whether `:pointer/authority` (and proof) is authorized for `:pointer/path` under `ctx`."
   [pointer ctx]
   (let [path (:pointer/path pointer)
-        auth (normalize-hex (:pointer/authority pointer))
+        auth (schema/normalize-hex (:pointer/authority pointer))
         proof (:pointer/proof pointer)
         path-acl (:path-acl ctx)]
     (if (empty? path-acl)
@@ -707,7 +700,7 @@
                 match-id? #(or (= %1 %2) (principal/principal-equal? %1 %2 rot-reg))]
             (case ptype
               :pubkey
-              (if (match-id? auth (normalize-hex (:pubkey p-entry)))
+              (if (match-id? auth (schema/normalize-hex (:pubkey p-entry)))
                 {:ok? true :principal-type :pubkey}
                 {:ok? false :error :unauthorized-pointer-authority})
 
@@ -724,8 +717,8 @@
 
               :leader
               (let [raw-leaders (:leader-pubkeys ctx)
-                    leaders (set (map normalize-hex (or raw-leaders #{})))
-                    curr-leader (normalize-hex (:current-leader ctx))
+                    leaders (set (map schema/normalize-hex (or raw-leaders #{})))
+                    curr-leader (schema/normalize-hex (:current-leader ctx))
                     term (:pointer/leader-term pointer)]
                 (cond
                   (empty? leaders)
@@ -750,7 +743,7 @@
 
               :allowlist
               (let [explicit-signers (or (:signers p-entry) (:pubkeys p-entry))
-                    allowed (set (map normalize-hex (or explicit-signers #{})))
+                    allowed (set (map schema/normalize-hex (or explicit-signers #{})))
                     allowed-spki (set (keep normalize-spki-hex allowed))
                     norm-auth-spki (normalize-spki-hex auth)]
                 (cond
@@ -771,7 +764,7 @@
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :anchor-authority-or-dac
-              (let [anchors (set (map normalize-hex
+              (let [anchors (set (map schema/normalize-hex
                                       (into (set (or (:trust-anchors ctx) #{}))
                                             (or (:signers p-entry) #{}))))
                     anchors-spki (set (keep normalize-spki-hex anchors))
@@ -851,8 +844,8 @@
               :governance
               (let [gov (or (:governance p-entry) (:governance ctx) {})
                     gtype (:governance/type gov)
-                    cold-pk (normalize-hex (:cold-pubkey gov))
-                    anchors (set (map normalize-hex (or (:signers gov) (:signers p-entry) #{})))
+                    cold-pk (schema/normalize-hex (:cold-pubkey gov))
+                    anchors (set (map schema/normalize-hex (or (:signers gov) (:signers p-entry) #{})))
                     threshold (long (or (:threshold gov) 2))]
                 (case gtype
                   :cold-key
@@ -893,7 +886,7 @@
   [pointer acl-res ctx]
   (let [proof (or (:pointer/proof pointer) {})
         ptype (:proof/type proof)
-        target (normalize-hex (:pointer/target pointer))
+        target (schema/normalize-hex (:pointer/target pointer))
         path (str (:pointer/path pointer))
         dir-path? (str/starts-with? path "dir/")
         legacy-flat-dir? (and dir-path?
@@ -984,12 +977,12 @@
             {:ok? true}))
 
         :pop
-        (let [agent-pub (normalize-hex (:agent-pubkey proof))
+        (let [agent-pub (schema/normalize-hex (:agent-pubkey proof))
               pop-sig (:pop-sig proof)
-              prev-pub (normalize-hex (:prev-pubkey proof))
+              prev-pub (schema/normalize-hex (:prev-pubkey proof))
               rot-sig (:rotation-sig proof)
               tuple ["bitecho-pointer-pop-v1"
-                     (normalize-hex (:pointer/authority pointer))
+                     (schema/normalize-hex (:pointer/authority pointer))
                      (str (:pointer/subnet pointer))
                      (str (:pointer/path pointer))
                      target
@@ -1154,7 +1147,7 @@
 
         :anchor
         (let [child-sid (:child-subnet proof)
-              m-root (normalize-hex (:merkle-root proof))
+              m-root (schema/normalize-hex (:merkle-root proof))
               child-ep (:child-epoch proof)
               path (str (:pointer/path pointer))
               expected-path (str "anchor/" child-sid)]
@@ -1184,10 +1177,10 @@
                                (= :subnet-state-root (:bitecho/type decoded))
                                (= (str child-sid) (str (:child-subnet decoded)))
                                (= (str (:pointer/subnet pointer)) (str (:parent-subnet decoded)))
-                               (= m-root (normalize-hex (:merkle-root decoded)))
+                               (= m-root (schema/normalize-hex (:merkle-root decoded)))
                                (= (long child-ep) (long (:child-epoch decoded -1)))
                                (= (long (:pointer/seq pointer)) (long (:anchor-seq decoded -1)))
-                               (= (normalize-hex (:prev-anchor-cid proof)) (normalize-hex (:prev-anchor-cid decoded))))
+                               (= (schema/normalize-hex (:prev-anchor-cid proof)) (schema/normalize-hex (:prev-anchor-cid decoded))))
                     {:ok? false :error :anchor-blob-mismatch}
                     {:ok? true}))))))
 
@@ -1435,18 +1428,18 @@
                                      (let [proof-res (verify-pointer-proof canon acl-res ctx)]
                                        (if-not (:ok? proof-res)
                                          proof-res
-                                         (let [ipk (when (not= :hybrid-ed25519-mldsa65 sig-alg) (normalize-hex (:pointer/mldsa65-pk pointer)))
-                                               isig (when ipk (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
+                                         (let [ipk (when (not= :hybrid-ed25519-mldsa65 sig-alg) (schema/normalize-hex (:pointer/mldsa65-pk pointer)))
+                                               isig (when ipk (schema/normalize-hex (:pointer/mldsa65-pk-sig pointer)))
                                                ibind? (and ipk isig (= (* 2 pqc/mldsa65-pk-bytes) (count ipk)) (= 128 (count isig))
                                                            (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 ipk) isig)))]
                                            {:ok? true
                                             :principal-type (:principal-type acl-res)
-                                            :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
+                                            :pointer (cond-> (assoc canon :pointer/sig (schema/normalize-hex sig))
                                                        (= :hybrid-ed25519-mldsa65 sig-alg)
                                                        (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
-                                                              :pointer/mldsa65-sig (normalize-hex (:pointer/mldsa65-sig pointer))
-                                                              :pointer/mldsa65-pk (normalize-hex (:pointer/mldsa65-pk pointer))
-                                                              :pointer/mldsa65-pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
+                                                              :pointer/mldsa65-sig (schema/normalize-hex (:pointer/mldsa65-sig pointer))
+                                                              :pointer/mldsa65-pk (schema/normalize-hex (:pointer/mldsa65-pk pointer))
+                                                              :pointer/mldsa65-pk-sig (schema/normalize-hex (:pointer/mldsa65-pk-sig pointer)))
                                                        ibind? (assoc :pointer/mldsa65-pk ipk :pointer/mldsa65-pk-sig isig))})))))))))))]
                  (cond-> ver-res
                    (and (:ok? ver-res) wc-fallback?) (assoc :wallclock-fallback? true)))))))))))
@@ -1466,7 +1459,7 @@
   ([pointer verified-sender rot-reg]
    (boolean
     (when (and (map? pointer) (string? verified-sender) (not (str/blank? verified-sender)))
-      (let [auth (normalize-hex (:pointer/authority pointer))
+      (let [auth (schema/normalize-hex (:pointer/authority pointer))
             ptype (get-in pointer [:pointer/proof :proof/type])
             norm64 (when (and auth (not (str/starts-with? auth "echp1")))
                      (principal/canonical-raw32-hex auth))
@@ -1474,11 +1467,11 @@
             rotated? (and (map? p2n) (seq p2n)
                           (or (not (:ok? (principal/check-dual-identity-write rot-reg auth)))
                               (contains? p2n auth) (contains? p2n norm64)
-                              (some #(let [k (normalize-hex (key %))]
+                              (some #(let [k (schema/normalize-hex (key %))]
                                        (or (= k auth) (= k norm64) (= (kp/normalize-pubkey-hex k) norm64)))
                                     p2n)))
-            dsa-pk (normalize-hex (:pointer/mldsa65-pk pointer))
-            pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer))]
+            dsa-pk (schema/normalize-hex (:pointer/mldsa65-pk pointer))
+            pk-sig (schema/normalize-hex (:pointer/mldsa65-pk-sig pointer))]
         (when (and norm64 (not rotated?)
                    (not (contains? #{:quorum :directory-entity} ptype))
                    (not (map? (:pointer/principal-proof pointer)))
@@ -1706,7 +1699,7 @@
    `sha256(0x00 || fressian([\"bitecho-merkle-leaf-v1\" (canonical-pointer-map ptr) sig]))`."
   [pointer]
   (let [canon (canonical-pointer-map pointer)
-        sig (normalize-hex (:pointer/sig pointer))
+        sig (schema/normalize-hex (:pointer/sig pointer))
         encoded (fressian/encode-canonical ["bitecho-merkle-leaf-v1" canon sig])
         prefixed (prefix-bytes 0 encoded)]
     (compute-cid prefixed)))
@@ -1715,8 +1708,8 @@
   "Computes RFC 6962 branch hash (0x01 prefix) for two sibling hashes:
    `sha256(0x01 || fressian([\"bitecho-merkle-branch-v1\" left right]))`."
   [left-hash right-hash]
-  (let [l (normalize-hex left-hash)
-        r (normalize-hex right-hash)
+  (let [l (schema/normalize-hex left-hash)
+        r (schema/normalize-hex right-hash)
         encoded (fressian/encode-canonical ["bitecho-merkle-branch-v1" l r])
         prefixed (prefix-bytes 1 encoded)]
     (compute-cid prefixed)))
@@ -1845,7 +1838,7 @@
                 (<= 0 (:leaf-index proof))
                 (< (:leaf-index proof) (:leaf-count proof))
                 (string? (:root proof))
-                (re-matches #"[0-9a-f]{64}" (normalize-hex (:root proof)))
+                (re-matches #"[0-9a-f]{64}" (schema/normalize-hex (:root proof)))
                 (sequential? (:steps proof)))
      {:ok? false :error :malformed-merkle-proof}
      (let [ptr (:pointer proof)
@@ -1856,14 +1849,14 @@
        (if-not (and (string? auth) (string? sig) (crypto/verify-canonical auth payload sig))
          {:ok? false :error :invalid-pointer-signature}
          (let [actual-leaf (merkle-leaf-hash ptr)
-               proof-leaf (normalize-hex (:leaf-hash proof))]
+               proof-leaf (schema/normalize-hex (:leaf-hash proof))]
            (if-not (= actual-leaf proof-leaf)
              {:ok? false :error :leaf-hash-mismatch}
              (let [fold-res
                    (reduce (fn [acc step]
                              (if-not (:ok? acc)
                                (reduced acc)
-                               (let [h (normalize-hex (:hash step))
+                               (let [h (schema/normalize-hex (:hash step))
                                      pos (:position step)]
                                  (if-not (and h (re-matches #"[0-9a-f]{64}" h) (contains? #{:left :right} pos))
                                    (reduced {:ok? false :error :invalid-merkle-step})
@@ -1877,13 +1870,13 @@
                (if-not (:ok? fold-res)
                  fold-res
                  (let [computed-root (:hash fold-res)
-                       proof-root (normalize-hex (:root proof))]
+                       proof-root (schema/normalize-hex (:root proof))]
                    (cond
                      (not= computed-root proof-root)
                      {:ok? false :error :root-mismatch :computed-root computed-root}
 
                      (and (some? expected-root)
-                          (not= computed-root (normalize-hex expected-root)))
+                          (not= computed-root (schema/normalize-hex expected-root)))
                      {:ok? false :error :expected-root-mismatch :computed-root computed-root}
 
                      :else

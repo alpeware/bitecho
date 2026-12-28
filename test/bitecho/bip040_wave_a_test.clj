@@ -14,19 +14,13 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- make-kp
-  [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:pub (str/lower-case (fressian/bytes->hex (:public kp)))
-     :priv (:private kp)}))
 
 ;; =============================================================================
 ;; A1: Unified Pure `data/verify-dac` Equivalence & Invariants
@@ -37,9 +31,9 @@
   (prop/for-all [iss (gen/choose 100 200)
                  mode (gen/elements [:valid :never-expires :expired :future-skew-ok :future-skew-bad
                                      :self-signed :wrong-agent :revoked :bad-dac-id :bad-sig])]
-                (let [anchor (make-kp (str "a1-anchor-" iss "-" (name mode)))
-                      agent (make-kp (str "a1-agent-" iss "-" (name mode)))
-                      other (make-kp (str "a1-other-" iss "-" (name mode)))
+                (let [anchor (env2-h/make-kp-pub-priv (str "a1-anchor-" iss "-" (name mode)))
+                      agent (env2-h/make-kp-pub-priv (str "a1-agent-" iss "-" (name mode)))
+                      other (env2-h/make-kp-pub-priv (str "a1-other-" iss "-" (name mode)))
                       exp (case mode
                             :never-expires 0
                             :expired (+ iss 5)
@@ -51,8 +45,8 @@
                                (+ iss 10))
                       raw-dac (if (= mode :self-signed)
                                 (let [cstr (str "bitecho-dac-v1|" (:pub anchor) "|" (:pub anchor) "|" iss "|" exp "|0|anchor")
-                                      cid (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes cstr))))
-                                      sig (str/lower-case (fressian/bytes->hex (crypto/sign (:priv anchor) (fressian/utf8->bytes cstr))))]
+                                      cid (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes cstr)))
+                                      sig (fressian/bytes->hex (crypto/sign (:priv anchor) (fressian/utf8->bytes cstr)))]
                                   {:bitecho/type :dac
                                    :dac-id cid
                                    :anchor-pubkey (:pub anchor)
@@ -63,12 +57,12 @@
                                    :scopes ["anchor"]
                                    :signature sig})
                                 (hub-econ/create-dac (:priv anchor)
-                                               {:anchor-pubkey (:pub anchor)
-                                                :agent-pubkey (:pub agent)
-                                                :issued-epoch iss
-                                                :expires-epoch exp
-                                                :max-spend-per-epoch 0
-                                                :scopes ["anchor"]}))
+                                                     {:anchor-pubkey (:pub anchor)
+                                                      :agent-pubkey (:pub agent)
+                                                      :issued-epoch iss
+                                                      :expires-epoch exp
+                                                      :max-spend-per-epoch 0
+                                                      :scopes ["anchor"]}))
                       dac (case mode
                             :bad-dac-id (assoc raw-dac :dac-id "dac-custom-non-canonical")
                             :bad-sig (assoc raw-dac :signature "0000deadbeef")
@@ -96,15 +90,15 @@
 
 (deftest both-dac-minters-produce-canonical-dac-id-test
   (testing "BIP-040 Wave A1: create-dac and sign-dac-pointer both emit canonical sha256 dac_id and pass unified data/verify-dac"
-    (let [anchor (make-kp "minter-anchor")
-          agent (make-kp "minter-agent")
+    (let [anchor (env2-h/make-kp-pub-priv "minter-anchor")
+          agent (env2-h/make-kp-pub-priv "minter-agent")
           d1 (hub-econ/create-dac (:priv anchor)
-                            {:anchor-pubkey (:pub anchor)
-                             :agent-pubkey (:pub agent)
-                             :issued-epoch 10
-                             :expires-epoch 100
-                             :max-spend-per-epoch 500
-                             :scopes ["anchor"]})
+                                  {:anchor-pubkey (:pub anchor)
+                                   :agent-pubkey (:pub agent)
+                                   :issued-epoch 10
+                                   :expires-epoch 100
+                                   :max-spend-per-epoch 500
+                                   :scopes ["anchor"]})
           {:keys [blob pointer dac]} (subnet/sign-dac-pointer (:priv anchor) (:pub anchor) (:pub agent)
                                                               ["anchor"]
                                                               {:subnet "bitecho.org/infra"
@@ -127,7 +121,7 @@
   prop-acl-fail-closed-no-silent-widening 40
   (prop/for-all [ptype (gen/elements [:allowlist :quorum :governance :leader])
                  idx (gen/choose 1 100)]
-                (let [auth (make-kp (str "acl-auth-" idx))
+                (let [auth (env2-h/make-kp-pub-priv (str "acl-auth-" idx))
                       ptr (data/sign-pointer
                            (:priv auth)
                            (cond-> {:pointer/subnet "bitecho.org/test"
@@ -152,8 +146,8 @@
 
 (deftest allowlist-pubkeys-strictly-bound-test
   (testing "BIP-040 Wave A2: :allowlist honors :pubkeys and rejects trust-anchor strangers (light_node/core.cljc:7032 fix)"
-    (let [allowed-kp (make-kp "allow-pk-1")
-          stranger-kp (make-kp "stranger-pk-2")
+    (let [allowed-kp (env2-h/make-kp-pub-priv "allow-pk-1")
+          stranger-kp (env2-h/make-kp-pub-priv "stranger-pk-2")
           cid (data/compute-cid (fressian/utf8->bytes "anchor-blob"))
           p-ok (data/sign-pointer (:priv allowed-kp)
                                   {:pointer/subnet "bitecho.org/test"
@@ -183,7 +177,7 @@
 
 (deftest wave-a-default-infra-policy-and-inventory-test
   (testing "BIP-040 Wave A0/A2/A3: default-infra-policy has zero signer-less :allowlist rules and bip-040-wave-a-inventory.edn documents all 7 signer sets"
-    (let [anchor (make-kp "infra-anchor")
+    (let [anchor (env2-h/make-kp-pub-priv "infra-anchor")
           pol (core-infra/default-infra-policy {:trust-anchors #{(:pub anchor)}})
           signerless-allowlist (filter (fn [rule]
                                          (let [p (:principal rule)]

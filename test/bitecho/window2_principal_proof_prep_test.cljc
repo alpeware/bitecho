@@ -18,19 +18,16 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
-            [bitecho.fressian :as fressian]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
+            [bitecho.fressian :as fressian]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- det-bytes-32
-  [label]
-  (crypto/sha256 (fressian/utf8->bytes label)))
 
 (defn- make-ed25519-signer
   [label]
@@ -42,7 +39,7 @@
 
 (defn- make-mldsa65-signer
   [label]
-  (let [seed (det-bytes-32 (str "w2-mldsa65-" label))
+  (let [seed (env2-h/det-bytes-32 (str "w2-mldsa65-" label))
         kp (pqc/mldsa65-keygen-deterministic seed)
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
     {:label label
@@ -88,8 +85,8 @@
         m3 (make-mldsa65-signer "c3")
         ms {:threshold 2
             :pubkeys (vec (sort [(:principal-id m1) (:principal-id m2) (:principal-id m3)]))}
-        gen-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "w2-genesis")))
-        purpose-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "w2-purpose")))
+        gen-cid (basalt/bytes->hex (env2-h/det-bytes-32 "w2-genesis"))
+        purpose-cid (basalt/bytes->hex (env2-h/det-bytes-32 "w2-purpose"))
         ret-pol {:max-entries 100
                  :max-bytes 1048576
                  :rotate-every-entries 50
@@ -148,8 +145,8 @@
         (is (false? (:ok? (circle/verify-entity-descriptor bad-desc ctx))))))
 
     (testing "Classical Ed25519 entity descriptor fails closed when :require-pqc-identity? true"
-      (let [ed1 (crypto/pure-ed25519-keypair (det-bytes-32 "w2-ed1"))
-            ed1-pk (str/lower-case (basalt/bytes->hex (:public ed1)))
+      (let [ed1 (crypto/pure-ed25519-keypair (env2-h/det-bytes-32 "w2-ed1"))
+            ed1-pk (basalt/bytes->hex (:public ed1))
             ed-desc (circle/create-entity-descriptor
                      {:network-uri "devnet.bitecho.org"
                       :network-genesis-cid gen-cid
@@ -177,8 +174,8 @@
         holder (make-mldsa65-signer "dac-holder")
         receiver (make-mldsa65-signer "dac-receiver")
         ms04 (make-0x04-multisig 2 [m1 m2 m3])
-        puzzle-hash (str/lower-case (basalt/bytes->hex (det-bytes-32 "w2-vault-puzzle")))
-        gen-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "w2-genesis")))
+        puzzle-hash (basalt/bytes->hex (env2-h/det-bytes-32 "w2-vault-puzzle"))
+        gen-cid (basalt/bytes->hex (env2-h/det-bytes-32 "w2-genesis"))
         base-state {:network-uri "devnet.bitecho.org"
                     :network-genesis-cid gen-cid
                     :require-pqc-identity? true
@@ -286,7 +283,7 @@
 (deftest test-faucet-mldsa65-voucher-and-require-pqc-identity
   (let [issuer (make-mldsa65-signer "faucet-issuer")
         claimant (make-mldsa65-signer "faucet-claimant")
-        gen-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "w2-faucet-genesis")))
+        gen-cid (basalt/bytes->hex (env2-h/det-bytes-32 "w2-faucet-genesis"))
         nonce "w2-nonce-1"
         commitment (faucet/blind-voucher-commitment nonce (:principal-id claimant))
         voucher-base {:bitecho/type :faucet/blinded-voucher
@@ -327,7 +324,7 @@
                       s2 (make-mldsa65-signer (str "d2-" seq-num))
                       s3 (make-mldsa65-signer (str "d3-" seq-num))
                       ms04 (make-0x04-multisig 2 [s1 s2 s3])
-                      target-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 (str "blob-" seq-num))))
+                      target-cid (basalt/bytes->hex (env2-h/det-bytes-32 (str "blob-" seq-num)))
                       ;; 0x03 single ML-DSA-65 pointer
                       base03 {:pointer/subnet "bitecho.org/dev"
                               :pointer/path "releases/window2.edn"
@@ -346,8 +343,8 @@
                       ptr04 (assoc base04 :pointer/principal-proof (sign-0x04-multisig ms04 [s1 s3] :pointer (crypto/canonical-signing-bytes payload04)))
                       tampered04 (assoc-in ptr04 [:pointer/principal-proof :member-proofs 0 :sig] (crypto/random-bytes 3309))
                       ;; Classical Ed25519 pointer rejected under :require-pqc-identity? true
-                      ed-kp (crypto/pure-ed25519-keypair (det-bytes-32 (str "d-ed-" seq-num)))
-                      ed-pk (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+                      ed-kp (crypto/pure-ed25519-keypair (env2-h/det-bytes-32 (str "d-ed-" seq-num)))
+                      ed-pk (basalt/bytes->hex (:public ed-kp))
                       ptr-ed (data/sign-pointer (:private ed-kp)
                                                 {:pointer/subnet "bitecho.org/dev"
                                                  :pointer/path "releases/window2.edn"
@@ -378,10 +375,10 @@
         s3 (make-mldsa65-signer "r2-s3")
         outsider (make-mldsa65-signer "r2-out")
         ms04 (make-0x04-multisig 2 [s1 s2 s3])
-        ed-kp (crypto/pure-ed25519-keypair (det-bytes-32 "r2-ed-v1"))
+        ed-kp (crypto/pure-ed25519-keypair (env2-h/det-bytes-32 "r2-ed-v1"))
         v1-ed-pid (:principal-id (principal/derive-principal-id :ed25519 (:public ed-kp)))
-        target-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r2-blob")))
-        gen-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r2-gen")))]
+        target-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r2-blob"))
+        gen-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r2-gen"))]
     (testing "H1: core/data rejects :pointer/sig-alg mismatch (v1 0x01 :ed25519 labeled :mldsa65) and does not falsely pin nil=nil on echp1 trusted-mldsa65-pubkeys"
       (let [base-ed {:pointer/subnet "bitecho.org/dev"
                      :pointer/path "releases/h1.edn"
@@ -452,7 +449,7 @@
         (is (true? (:require-pqc-identity? ctx)))))
 
     (testing "M1: payer-funded echp1 vault owner can issue/revoke DACs even when :root-principal-id is set to a different ID"
-      (let [p-hash (str/lower-case (basalt/bytes->hex (det-bytes-32 "m1-puzzle")))
+      (let [p-hash (basalt/bytes->hex (env2-h/det-bytes-32 "m1-puzzle"))
             st0 {:network-uri "devnet.bitecho.org"
                  :network-genesis-cid gen-cid
                  :require-pqc-identity? true
@@ -503,8 +500,8 @@
         ms04 (make-0x04-multisig 2 [s1 s2 s3])
         ed1 (make-ed25519-signer "r3-ed1")
         ed2 (make-ed25519-signer "r3-ed2")
-        gen-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r3-genesis")))
-        p-hash (str/lower-case (basalt/bytes->hex (det-bytes-32 "r3-puzzle")))]
+        gen-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-genesis"))
+        p-hash (basalt/bytes->hex (env2-h/det-bytes-32 "r3-puzzle"))]
 
     (testing "MED-1: single 0x03 root proof cannot create root vault or issue spend-DAC under :require-pqc-identity?; 0x04 2-of-3 succeeds"
       (let [st-03-root {:network-uri "devnet.bitecho.org"
@@ -573,7 +570,7 @@
         (is (true? (:ok? res-compat)))))
 
     (testing "MED-3a: circle/verify-consent-round accepts echp1 :principal-proof and rejects Ed25519 when :require-pqc-identity? true"
-      (let [prop-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r3-prop")))
+      (let [prop-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-prop"))
             t-s1 (circle/consent-ballot-signing-tuple prop-cid (:principal-id s1) :consent)
             t-s2 (circle/consent-ballot-signing-tuple prop-cid (:principal-id s2) :consent)
             pqc-round {:proposal-cid prop-cid
@@ -592,7 +589,7 @@
         (is (true? (:ok? (circle/verify-consent-round ed-round {:require-pqc-identity? false}))))))
 
     (testing "MED-2: state_machine consensus :dissolve-circle receipt validation forwards [:config :require-pqc-identity?]"
-      (let [prop-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r3-dissolve")))
+      (let [prop-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-dissolve"))
             ed-round {:proposal-cid prop-cid
                       :lead-link-pubkey (:pub-hex ed1)
                       :quorum-size 1
@@ -616,7 +613,7 @@
         (is (true? (faucet/verify-claimant-pop (:pub-hex ed1) ed-tuple ed-sig {:require-pqc-identity? false})))))
 
     (testing "MED-3c: data/verify-pointer :directory-entity and :quorum accept echp1 :principal-proof and reject Ed25519 under :require-pqc-identity?"
-      (let [target-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r3-target")))
+      (let [target-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-target"))
             base-dir {:pointer/subnet "bitecho.org/dev"
                       :pointer/path "dir/org-a"
                       :pointer/seq 1
@@ -685,7 +682,7 @@
 
     (testing "MED-3e: app-release/verify-release-quorum-envelope accepts echp1 :principal-proof and rejects Ed25519 under :require-pqc-identity?"
       (let [rel {:release/version "0.23.29"
-                 :release/app-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "r3-app")))
+                 :release/app-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-app"))
                  :release/created-at 1796960000000}
             rcid (app-release/release-cid rel)
             payload (app-release/release-envelope-signing-payload rcid)
@@ -762,7 +759,7 @@
             root-1of1-upper (str/upper-case (:principal-id root-1of1))
             root-upper (str/upper-case (:principal-id root-ms-0x04))
             tuple ["bitecho-vault-create-v2" "v-case" "devnet.bitecho.org/root" :cold-storage
-                   (str/lower-case (basalt/bytes->hex (det-bytes-32 "puzzle-case"))) 100]
+                   (basalt/bytes->hex (env2-h/det-bytes-32 "puzzle-case")) 100]
             bypass-1of1-proof (sign-0x04-multisig root-1of1 [s1] :tx (crypto/canonical-signing-bytes tuple))
             root-0x04-proof (sign-0x04-multisig root-ms-0x04 [s1 s2] :tx (crypto/canonical-signing-bytes tuple))
             st-1of1 {:root-principal-id root-1of1-upper
@@ -771,7 +768,7 @@
             v-1of1-lower {:vault-id "v-case-1of1"
                           :entity-uri "devnet.bitecho.org/root"
                           :custody-bucket :cold-storage
-                          :puzzle-hash (str/lower-case (basalt/bytes->hex (det-bytes-32 "puzzle-case")))
+                          :puzzle-hash (basalt/bytes->hex (env2-h/det-bytes-32 "puzzle-case"))
                           :balance 100
                           :vault-seq 1
                           :status :active
@@ -818,7 +815,7 @@
 
     (testing "Axiom LOW-2: verify-circle-sig defaults to fail-closed (:allow-v0? false) when opts omitted"
       (let [tuple ["bitecho-circle-low2-test" "msg"]
-            ed-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:priv ed1) tuple)))
+            ed-sig (basalt/bytes->hex (crypto/sign-canonical (:priv ed1) tuple))
             pqc-proof (sign-mldsa65 s1 :dac (crypto/canonical-signing-bytes tuple))]
         (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {})))
         (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig nil)))

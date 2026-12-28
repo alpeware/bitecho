@@ -14,15 +14,13 @@
             [bitecho.crypto :as crypto]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- kp->pk-hex [kp]
-  (str/lower-case (basalt/bytes->hex (:public kp))))
 
 (defspec ^{:doc ":statusz is a canonical Tier 1 free RPC op that validates cleanly without a voucher even when paid reads are enabled."}
   prop-statusz-is-tier1-free-rpc-op 30
@@ -81,27 +79,27 @@
 (defn- make-signed-chain-state-snapshots
   [val-kps pubkey nonce epoch balance]
   (mapv (fn [kp]
-          (let [vpk (kp->pk-hex kp)
+          (let [vpk (env2-h/kp->pk-hex kp)
                 snap {:validator-pubkey vpk
                       :epoch epoch
                       :finalized-epoch epoch
                       :pubkey pubkey
                       :nonce nonce
                       :account {:balance balance :spendable balance :seq 1 :deps []}}
-                sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private kp) snap)))]
+                sig (basalt/bytes->hex (crypto/sign-canonical (:private kp) snap))]
             (assoc snap :sig sig)))
         val-kps))
 
 (deftest test-maybe-sync-account-state-wire-first-then-http-fallback
   (testing "maybe-sync-account-state! tries wire quorum FIRST even with :relay-url set, falls back to HTTP with counted :chain-state-http-fallback on wire failure, and honors :relay-only?"
     (let [holder-kp (crypto/generate-keypair "wf-holder")
-          holder-pk (kp->pk-hex holder-kp)
+          holder-pk (env2-h/kp->pk-hex holder-kp)
           val-kps (mapv #(crypto/generate-keypair (str "wf-val-" %)) (range 4))
           bootstrap {:nodes (mapv (fn [i kp]
                                     {:node-id (str "node" (inc i))
                                      :host "127.0.0.1"
                                      :port (+ 5010 i)
-                                     :pubkey (kp->pk-hex kp)})
+                                     :pubkey (env2-h/kp->pk-hex kp)})
                                   (range 4) val-kps)
                      :relay-url "https://ns1.bitecho.org/relay/v1"}
           ;; 1. Wire succeeds -> ZERO HTTP calls even with :relay-url present!

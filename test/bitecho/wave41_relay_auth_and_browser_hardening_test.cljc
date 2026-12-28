@@ -28,22 +28,17 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- utf8-bytes
-  [s]
-  #?(:clj (.getBytes (str s) "UTF-8")
-     :cljs (.encode (js/TextEncoder.) (str s))))
-
 (defn- make-incompressible-bytes
   "Deterministic pseudo-random bytes of length `n` that defeat LZ4/BTEC compression."
   [seed n]
-  (let [seed-bytes (utf8-bytes (str "w41-seed-" seed))
+  (let [seed-bytes (fressian/utf8->bytes (str "w41-seed-" seed))
         out #?(:clj (byte-array n)
                :cljs (js/Uint8Array. n))]
     (loop [pos 0
            blk 0]
       (if (>= pos n)
         out
-        (let [h (crypto/sha256 (utf8-bytes (str seed ":" blk ":" (fressian/count-bytes seed-bytes))))
+        (let [h (crypto/sha256 (fressian/utf8->bytes (str seed ":" blk ":" (fressian/count-bytes seed-bytes))))
               hlen (fressian/count-bytes h)
               take-n (min hlen (- n pos))]
           (dotimes [i take-n]
@@ -53,7 +48,7 @@
 
 (defn- make-ed-creds
   [tag]
-  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (utf8-bytes tag)))]
+  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes tag)))]
     {:pubkey-hex (fressian/bytes->hex (:public kp))
      :privkey-bytes (:private kp)}))
 
@@ -258,7 +253,7 @@
   (prop/for-all [sz (gen/elements [16 1024 32000 64000 65000 65536 96000 128000 180000 196608])
                  seed gen/nat]
                 (let [{:keys [pubkey-hex privkey-bytes]} (make-ed-creds (str "prop-" seed))
-                      ml (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes (str "w41-ml-" seed))))
+                      ml (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "w41-ml-" seed))))
                       ml-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key ml)))
                       ml-signer {:signer-alg :mldsa65
                                  :signer-pk (:public-key ml)

@@ -45,14 +45,6 @@
   [prefix]
   (.toFile (Files/createTempDirectory prefix (make-array java.nio.file.attribute.FileAttribute 0))))
 
-(defn- delete-tree!
-  [^java.io.File f]
-  (when (and f (.exists f))
-    (when (.isDirectory f)
-      (doseq [c (.listFiles f)]
-        (delete-tree! c)))
-    (.delete f)))
-
 ;; =============================================================================
 ;; SCEN-B8 (S1.1–S1.5): HTTP /relay/v1/send wrap-agent-event Forwarding,
 ;; Pending-Lock Awareness, Same-Block Ordering, Snapshot Preservation,
@@ -125,7 +117,7 @@
         (finally
           (http/stop-http-servers! srv)
           (async/close! net-in)
-          (delete-tree! sd))))))
+          (env2-h/delete-dir-recursively! sd))))))
 
 (deftest scen-b8-s1-2-to-s1-5-state-machine-and-light-node-test
   (testing "B8-b: pending-lock awareness in handle-release-intent & same-block lock-before-release ordering"
@@ -355,7 +347,7 @@
               (is (= (:hex agent) (get body-map "pubkey"))))))
         (finally
           (http/stop-http-servers! srv)
-          (delete-tree! sd))))))
+          (env2-h/delete-dir-recursively! sd))))))
 
 ;; =============================================================================
 ;; SCEN-B10 (S2, S3, S4, S5.2, S5.3): verify-subnet-anchor, artifact-get Read-Through,
@@ -446,7 +438,7 @@
               "S3: tampered blob MUST increment :remote-blob-cid-mismatch diagnostic"))
         (finally
           (.stop mock-srv 0)
-          (delete-tree! sd))))))
+          (env2-h/delete-dir-recursively! sd))))))
 
 (deftest scen-b10-s4-no-global-defaults-and-artifact-put-quorum-honesty-test
   (testing "B10-c (S4.1): CLI omits hardcoded \"global\" default on storage-put, storage-get, capability-publish, capability-resolve"
@@ -607,7 +599,7 @@
                   "F-WS3-3: JVM build-light-runtime-ctx MUST hydrate :cache-index-bytes from <state-dir>/cache/index.fressian")))
           (finally
             (swap! jvm-light/jvm-light-runtime-atom assoc :telemetry prev-tm)
-            (delete-tree! sd))))
+            (env2-h/delete-dir-recursively! sd))))
       (is (and (str/includes? node-src "\"index.fressian\"")
                (str/includes? node-src "disk-idx-bytes"))
           "F-WS3-3: node_main.cljs build-light-runtime-ctx MUST stat <state-dir>/cache/index.fressian for :cache-index-bytes")))
@@ -717,7 +709,7 @@
           (is (= 302 (:response/status resp-chat)))
           (is (= "/app/" (get-in resp-chat [:response/headers "Location"]))))
         (finally
-          (delete-tree! sd))))))
+          (env2-h/delete-dir-recursively! sd))))))
 
 ;; =============================================================================
 ;; Rule 1 Generative Properties (clojure.test.check)

@@ -137,15 +137,6 @@
                       :dropped 1}
                      detail)]}))
 
-(defn- slice-bytes
-  [bs start end]
-  (let [n (- end start)
-        out #?(:clj (byte-array n)
-               :cljs (js/Uint8Array. n))]
-    #?(:clj (System/arraycopy ^bytes bs (int start) out 0 (int n))
-       :cljs (.set out (.subarray bs start end) 0))
-    out))
-
 (defn- snapshot-aad
   [norm-sub key-epoch ep-fin prev-cid]
   (fressian/encode-canonical
@@ -215,8 +206,8 @@
                   (let [wrap-salt (crypto/random-bytes 16)
                         prk (sealed/hkdf-extract wrap-salt (:shared-secret comb))
                         kn (sealed/hkdf-expand prk (fressian/utf8->bytes "bitecho-snap-dek-v1") 44)
-                        w-key (slice-bytes kn 0 32)
-                        w-nonce (slice-bytes kn 32 44)
+                        w-key (fressian/slice-bytes kn 0 32)
+                        w-nonce (fressian/slice-bytes kn 32 44)
                         wrapped-dek (sealed/chacha-poly-seal w-key w-nonce snap-dek aad)
                         envelope {:schema archive-schema-version
                                   :retention-policy :retention/archive
@@ -281,8 +272,8 @@
                  (when (and (:ok? dec-res) (:ok? comb))
                    (let [prk (sealed/hkdf-extract (:wrap-salt wd) (:shared-secret comb))
                          kn (sealed/hkdf-expand prk (fressian/utf8->bytes "bitecho-snap-dek-v1") 44)
-                         w-key (slice-bytes kn 0 32)
-                         w-nonce (slice-bytes kn 32 44)]
+                         w-key (fressian/slice-bytes kn 0 32)
+                         w-nonce (fressian/slice-bytes kn 32 44)]
                      (sealed/chacha-poly-open w-key w-nonce (:wrapped-key wd) aad))))
 
                :else nil)

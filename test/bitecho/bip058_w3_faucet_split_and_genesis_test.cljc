@@ -6,32 +6,28 @@
    - Paid-RPC `25% burn / 0% validator / <=75% operator` (`25/0`) split conservation & fail-closed
      validator-diversion guard (`:paid-rpc-validator-diversion-forbidden` + counted `:diagnose`).
    - Canonical `config/bip058-testnet-genesis-defaults` & `docs/bips/BIP-058.md` invariants."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+  (:require [bitecho.config :as config]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.service-gateway :as service-gw]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
-
-(defn- kp->pk-hex
-  [kp]
-  (str/lower-case (basalt/bytes->hex (:public kp))))
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.string :as str])))
 
 (defn- valid-direct-claim!
   [state seed now-ms epoch-opt]
   (let [net-uri (:network-uri state)
         hw-kp (crypto/generate-keypair (str "w3-hw-" seed))
         cl-kp (crypto/generate-keypair (str "w3-cl-" seed))
-        hw-pk (kp->pk-hex hw-kp)
-        cl-pk (kp->pk-hex cl-kp)
+        hw-pk (env2-h/kp->pk-hex hw-kp)
+        cl-pk (env2-h/kp->pk-hex cl-kp)
         ch-res (faucet/issue-faucet-challenge state {:network-uri net-uri :nonce (str "n-" seed)} now-ms)
         nonce (get-in ch-res [:challenge :nonce])
         att-bundle (faucet/build-test-hardware-attestation
@@ -55,8 +51,8 @@
   (let [net-uri (:network-uri state)
         hw-kp (crypto/generate-keypair (str "w3-bhw-" seed))
         cl-kp (crypto/generate-keypair (str "w3-bcl-" seed))
-        hw-pk (kp->pk-hex hw-kp)
-        cl-pk (kp->pk-hex cl-kp)
+        hw-pk (env2-h/kp->pk-hex hw-kp)
+        cl-pk (env2-h/kp->pk-hex cl-kp)
         vcomm (faucet/blind-voucher-commitment (str "secret-" seed) cl-pk)
         ch-res (faucet/issue-faucet-challenge state {:network-uri net-uri :nonce (str "bn-" seed)} now-ms)
         nonce (get-in ch-res [:challenge :nonce])
@@ -79,7 +75,7 @@
   [state seed now-ms epoch-opt cap-opt]
   (let [net-uri (:network-uri state)
         holder-kp (crypto/generate-keypair (str "w3-sd-holder-" seed))
-        holder-pk (kp->pk-hex holder-kp)
+        holder-pk (env2-h/kp->pk-hex holder-kp)
         inv-code (str "W3-INV-" seed)
         reg-res (faucet/register-faucet-invite state {:invite-code inv-code})
         ch-res (faucet/issue-faucet-challenge (:state reg-res) {:network-uri net-uri :nonce (str "sdn-" seed)} now-ms)
@@ -139,7 +135,7 @@
 
   (testing "Liquid drip (direct & blinded): daily cap enforces fail-closed at epoch 23 and resets at exact epoch 24"
     (let [t-kp (crypto/generate-keypair "w3-roll-treasury")
-          t-pk (kp->pk-hex t-kp)
+          t-pk (env2-h/kp->pk-hex t-kp)
           st0 (faucet/init-faucet-state {:network-uri "testnet.bitecho.org"
                                          :network-genesis-cid "1111"
                                          :treasury-pubkey t-pk
@@ -172,7 +168,7 @@
 
   (testing "Liquid drip fallback now-ms rollover boundary (epoch absent): rejects at 86399999ms, resets at 86400000ms"
     (let [t-kp (crypto/generate-keypair "w3-ms-treasury")
-          t-pk (kp->pk-hex t-kp)
+          t-pk (env2-h/kp->pk-hex t-kp)
           st0 (faucet/init-faucet-state {:network-uri "testnet.bitecho.org"
                                          :treasury-pubkey t-pk
                                          :treasury-privkey (:private t-kp)
@@ -194,7 +190,7 @@
 
   (testing "Spend-DAC faucet claim: enforces daily cap at epoch 23, resets at epoch 24, tracks total-issued-ech"
     (let [t-kp (crypto/generate-keypair "w3-sd-treasury")
-          t-pk (kp->pk-hex t-kp)
+          t-pk (env2-h/kp->pk-hex t-kp)
           st0 (faucet/init-faucet-state {:network-uri "testnet.bitecho.org"
                                          :network-genesis-cid "2222"
                                          :spend-dac-endpoint-enabled? true
@@ -225,7 +221,7 @@
 
   (testing "Enforcing BIP-058 [10k..50k] bounds fail-closed on liquid and Spend-DAC claims"
     (let [t-kp (crypto/generate-keypair "w3-bounds-treasury")
-          t-pk (kp->pk-hex t-kp)
+          t-pk (env2-h/kp->pk-hex t-kp)
           st-low (faucet/init-faucet-state {:network-uri "testnet.bitecho.org"
                                             :treasury-pubkey t-pk
                                             :treasury-privkey (:private t-kp)
@@ -293,7 +289,7 @@
                                  (gen/choose 0 240))
                       6 14)]
                 (let [t-kp (crypto/generate-keypair "w3-prop-treasury")
-                      t-pk (kp->pk-hex t-kp)
+                      t-pk (env2-h/kp->pk-hex t-kp)
                       claim-amt 25000
                       daily-cap (* daily-cap-mult claim-amt)
                       st0 (faucet/init-faucet-state
@@ -414,7 +410,7 @@
 (deftest service-gateway-rejects-validator-diversion-20-5-fail-closed-test
   (testing "service-gateway :register-service rejects 20/5 validator diversion with counted :diagnose"
     (let [prov-kp (crypto/generate-keypair "w3-gw-prov")
-          prov-pk (kp->pk-hex prov-kp)
+          prov-pk (env2-h/kp->pk-hex prov-kp)
           gw0 (service-gw/init-gateway-state {:provider-principal prov-pk
                                               :provider-privkey (:private prov-kp)})
           [gw1 fx1] (service-gw/transition-gateway

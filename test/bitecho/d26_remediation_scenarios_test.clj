@@ -23,18 +23,11 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
-  (:import [java.io File]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
-
-(defn- make-tmp-dir! ^File []
-  (let [p (Files/createTempDirectory "bitecho-d26-test-" (into-array FileAttribute []))]
-    (.toFile p)))
 
 ;; =============================================================================
 ;; Scenario S16: Accountz Fallback Removal & Fail-Closed Diagnostics
@@ -43,7 +36,7 @@
 
 (deftest test-scenario-s16-accountz-fallback-removal-and-fail-closed
   (testing "maybe-sync-account-state! fails closed without calling :8080 when (:accountz-fetcher opts) is nil"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           pubkey (or (:pubkey-hex id) (:pubkey id))
           privkey-bytes (:privkey-bytes id)
@@ -61,7 +54,7 @@
           ":chain-state-sync-failed diagnostic must be incremented")))
 
   (testing "maybe-sync-account-state! invokes (:accountz-fetcher opts) when explicitly provided"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           pubkey (or (:pubkey-hex id) (:pubkey id))
           privkey-bytes (:privkey-bytes id)
@@ -88,7 +81,7 @@
 
 (deftest test-scenario-s17-second-p2p-answer-preserves-open-state
   (testing "exec-p2p-answer preserves phase :open and connected? true when channel is already open"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           peer-kp (crypto/generate-keypair)
           peer-pub (basalt/bytes->hex (:public peer-kp))
@@ -123,7 +116,7 @@
             ":duplicate-p2p-answer-ignored diagnostic must be incremented"))))
 
   (testing "exec-p2p-answer allows force_dial true to re-dial even if already open"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           peer-kp (crypto/generate-keypair)
           peer-pub (basalt/bytes->hex (:public peer-kp))
@@ -210,7 +203,7 @@
           "Must match legacy unbound sealed/offer-hash during rolling upgrade")))
 
   (testing "handle-wire-offer rejects foreign :network-uri fail-closed"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
           caller-kp (crypto/generate-keypair)
@@ -278,7 +271,7 @@
           (is (true? (:ok? gate-res)) (str "BIP-000 admission gates must pass: " (:missing-gates gate-res)))))))
 
   (testing "exec-bip-submit has zero fabricated passing defaults and admits BIP-000 with explicit spec"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 10000)
@@ -316,7 +309,7 @@
                           "burn" 100}
                          (:privkey-bytes id))
             rep-env (first (:net-envelopes consent-res))
-            peer-dir (make-tmp-dir!)
+            peer-dir (env2-h/make-tmp-dir!)
             peer-id (shell/load-or-create-light-identity! (str peer-dir) {:ephemeral-keystore? true})
             peer-st0 (-> (hub-pers/init-light-state peer-id {:subnet-id "devnet.bitecho.org"})
                          (hub-dispatch/handle-wire-payload (fressian/encode-wire (first (:net-envelopes res-charter))) (:privkey-bytes peer-id))
@@ -384,7 +377,7 @@
     (is (contains? (set cli/known-command-flags) "--min-balance")))
 
   (testing "handle-command enforces --min-balance pre-transition guard on burn commands"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 150)
@@ -408,7 +401,7 @@
         (is (some #(= "budget-floor-reached" (get % "event")) events)))))
 
   (testing "handle-command allows burn command when spendable minus burn >= min-balance"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           id (shell/load-or-create-light-identity! (str tmp-dir) {:ephemeral-keystore? true})
           st (-> (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
                  (assoc-in [:account :balance] 250)
@@ -455,9 +448,9 @@
           hw-kp (crypto/generate-keypair)
           cl1-kp (crypto/generate-keypair)
           cl2-kp (crypto/generate-keypair)
-          hw-pk (str/lower-case (basalt/bytes->hex (:public hw-kp)))
-          cl1-pk (str/lower-case (basalt/bytes->hex (:public cl1-kp)))
-          cl2-pk (str/lower-case (basalt/bytes->hex (:public cl2-kp)))
+          hw-pk (basalt/bytes->hex (:public hw-kp))
+          cl1-pk (basalt/bytes->hex (:public cl1-kp))
+          cl2-pk (basalt/bytes->hex (:public cl2-kp))
           cred-bytes (fressian/utf8->bytes "cred-hash-unique-001")
           st (faucet/init-faucet-state {:network-uri "devnet.bitecho.org"
                                         :treasury-privkey (:private treasury-kp)

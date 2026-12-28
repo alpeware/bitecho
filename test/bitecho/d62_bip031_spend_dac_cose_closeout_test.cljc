@@ -46,7 +46,7 @@
                 spki (.getEncoded (.getPublic kp))
                 priv (.getPrivate kp)]
             {:spki-bytes spki
-             :spki-hex (str/lower-case (basalt/bytes->hex spki))
+             :spki-hex (basalt/bytes->hex spki)
              :sign-fn (fn [msg-bytes]
                         (let [s (Signature/getInstance "SHA256withECDSA")]
                           (.initSign s priv)
@@ -59,7 +59,7 @@
                  spki-buf (.export pub #js {:type "spki" :format "der"})
                  spki (js/Uint8Array. spki-buf)]
              {:spki-bytes spki
-              :spki-hex (str/lower-case (basalt/bytes->hex spki))
+              :spki-hex (basalt/bytes->hex spki)
               :sign-fn (fn [msg-bytes]
                          (let [sig-buf (.sign nc "sha256" (js/Buffer.from msg-bytes) priv)]
                            (js/Uint8Array. sig-buf)))})))
@@ -73,9 +73,9 @@
     (let [issuer-kp (crypto/generate-keypair)
           holder-kp (crypto/generate-keypair)
           recip-kp (crypto/generate-keypair)
-          issuer-pk (str/lower-case (basalt/bytes->hex (or (:public-key issuer-kp) (:pubkey issuer-kp))))
-          holder-pk (str/lower-case (basalt/bytes->hex (or (:public-key holder-kp) (:pubkey holder-kp))))
-          recip-pk (str/lower-case (basalt/bytes->hex (or (:public-key recip-kp) (:pubkey recip-kp))))
+          issuer-pk (basalt/bytes->hex (or (:public-key issuer-kp) (:pubkey issuer-kp)))
+          holder-pk (basalt/bytes->hex (or (:public-key holder-kp) (:pubkey holder-kp)))
+          recip-pk (basalt/bytes->hex (or (:public-key recip-kp) (:pubkey recip-kp)))
           issuer-sk (or (:private-key issuer-kp) (:privkey issuer-kp))
           holder-sk (or (:private-key holder-kp) (:privkey holder-kp))
           res (tc/quick-check
@@ -153,8 +153,8 @@
           parsed (faucet/parse-cose-public-key cose-bs)
           assertion-tuple ["bitecho-faucet-assertion-v1" "devnet.bitecho.org" "nonce-p256" "cred-hash-1"]
           msg-bytes (fressian/encode-canonical assertion-tuple)
-          valid-sig-hex (str/lower-case (basalt/bytes->hex ((:sign-fn ec-kp) msg-bytes)))
-          bad-sig-hex (str/lower-case (basalt/bytes->hex ((:sign-fn ec-kp) (fressian/encode-canonical ["tampered"]))))]
+          valid-sig-hex (basalt/bytes->hex ((:sign-fn ec-kp) msg-bytes))
+          bad-sig-hex (basalt/bytes->hex ((:sign-fn ec-kp) (fressian/encode-canonical ["tampered"])))]
       (is (:ok? parsed))
       (is (= :ec2-p256 (:key-type parsed)))
       (is (= (:spki-hex ec-kp) (:spki-hex parsed)))
@@ -184,8 +184,8 @@
       ;; Configured :allowed-origins accepts exact match and rejects mismatch
       (let [ok-res (faucet/verify-webauthn-client-data-json good-json expected-cdh {:allowed-origins #{"https://bitecho.org"}})]
         (is (true? (:ok? ok-res)))
-        (is (= (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes good-json))))
-               (str/lower-case (basalt/bytes->hex (:client-data-hash ok-res))))))
+        (is (= (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes good-json)))
+               (basalt/bytes->hex (:client-data-hash ok-res)))))
       (is (false? (:ok? (faucet/verify-webauthn-client-data-json bad-origin-json expected-cdh {:allowed-origins #{"https://bitecho.org"}}))))
       (is (false? (:ok? (faucet/verify-webauthn-client-data-json bad-type-json expected-cdh {:allowed-origins #{"https://bitecho.org"}})))))
 
@@ -233,7 +233,7 @@
 (deftest test-x5c-fail-closed-and-validity-window
   (testing "BIP-031 §3.3: Malformed X.509 DER fails closed (never falls back to unverified leaf SPKI)"
     (let [hw-kp (crypto/generate-keypair)
-          hw-spki (str/lower-case (basalt/bytes->hex (or (:public-key hw-kp) (:pubkey hw-kp))))
+          hw-spki (basalt/bytes->hex (or (:public-key hw-kp) (:pubkey hw-kp)))
           hw-sk (or (:private-key hw-kp) (:privkey hw-kp))
           bad-root (fressian/utf8->bytes "not-a-valid-x509-der-root")
           bad-leaf (fressian/utf8->bytes "not-a-valid-x509-der-leaf")
@@ -254,9 +254,9 @@
           res (faucet/verify-hardware-attestation
                spend-dac/default-faucet-attestation-roots
                #{root-fp}
-               {:attestation {:attestation-object-hex (str/lower-case (basalt/bytes->hex att-obj))
+               {:attestation {:attestation-object-hex (basalt/bytes->hex att-obj)
                               :hw-pubkey hw-spki
-                              :assertion-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical hw-sk ["x"])))}
+                              :assertion-sig (basalt/bytes->hex (crypto/sign-canonical hw-sk ["x"]))}
                 :network-uri "devnet.bitecho.org"
                 :nonce "n1"})]
       (is (false? (:ok? res))))))

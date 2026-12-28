@@ -20,14 +20,13 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [clojure.set :as set]
-            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
 (defn- make-node [seed]
   (let [kp (crypto/generate-keypair seed)
-        pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub-hex (fressian/bytes->hex (:public kp))
         st (hub-pers/init-light-state {:pubkey pub-hex}
                                       {:subnet-id "bitecho.org/lab-01"
                                        :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
@@ -227,10 +226,10 @@
                (prop/for-all [seed (gen/choose 1 500)
                               nick gen-nick]
                              (let [kp (crypto/generate-keypair (str "ns1-dir-node-" seed))
-                                   pk (str/lower-case (fressian/bytes->hex (:public kp)))
+                                   pk (fressian/bytes->hex (:public kp))
                                    sk (:private kp)
                                    ephem (crypto/generate-keypair (str "dir-authority-ephem-" seed))
-                                   ephem-pk (str/lower-case (fressian/bytes->hex (:public ephem)))
+                                   ephem-pk (fressian/bytes->hex (:public ephem))
                                    pol (core-infra/default-infra-policy {:trust-anchors #{pk} :threshold 1})
                                    inst0 (:instance (subnet/init-subnet-instance pol {:node-id :ns1 :all-nodes #{:ns1}}))
                        ;; Both :peer-identity (JVM/Node parity) and :node-privkey/:default-sender fallback shapes
@@ -288,10 +287,10 @@
                               chain-ep (gen/choose 100 250000)]
                              (let [agent (make-node (str "agent-dir-" seed))
                                    srv-kp (crypto/generate-keypair (str "srv-dir-" seed))
-                                   srv-pub (str/lower-case (fressian/bytes->hex (:public srv-kp)))
+                                   srv-pub (fressian/bytes->hex (:public srv-kp))
                                    srv-priv (:private srv-kp)
                                    wrong-kp (crypto/generate-keypair (str "wrong-dir-" seed))
-                                   wrong-pub (str/lower-case (fressian/bytes->hex (:public wrong-kp)))
+                                   wrong-pub (fressian/bytes->hex (:public wrong-kp))
                                    pop-map (hub-identity/create-directory-pop
                                             (:privkey agent)
                                             {:domain "bitecho.org"
@@ -365,11 +364,11 @@
                               chain-ep (gen/choose 100 250000)]
                              (let [agent (make-node (str "optb-agent-" seed))
                                    kps (mapv #(crypto/generate-keypair (str "optb-relay-" seed "-" %)) [0 1 2])
-                                   pubs (mapv #(str/lower-case (fressian/bytes->hex (:public %))) kps)
+                                   pubs (mapv #(fressian/bytes->hex (:public %)) kps)
                                    chosen-kp (nth kps idx)
                                    chosen-pub (nth pubs idx)
                                    outsider-kp (crypto/generate-keypair (str "optb-outsider-" seed))
-                                   outsider-pub (str/lower-case (fressian/bytes->hex (:public outsider-kp)))
+                                   outsider-pub (fressian/bytes->hex (:public outsider-kp))
                                    nick (str "optb-nick-" seed)
                                    pop-map (hub-identity/create-directory-pop
                                             (:privkey agent)

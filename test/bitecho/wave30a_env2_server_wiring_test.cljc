@@ -22,7 +22,7 @@
     (crypto/pure-ed25519-keypair seed)))
 
 (defonce ^:private test-ed-pub-hex
-  (str/lower-case (basalt/bytes->hex (:public test-ed-kp))))
+  (basalt/bytes->hex (:public test-ed-kp)))
 
 (defonce ^:private test-ed-priv-bytes
   (:private test-ed-kp))

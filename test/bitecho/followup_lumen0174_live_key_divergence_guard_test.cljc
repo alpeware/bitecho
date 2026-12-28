@@ -19,7 +19,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.shell.browser :as browser]
-            [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:cljs [bitecho.browser-main :as browser-main])
@@ -31,7 +30,7 @@
   [label]
   (let [seed (crypto/sha256 (fressian/utf8->bytes (str "lumen0174|" label)))
         res (pqc/mldsa65-keygen-deterministic seed)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public-key res)))
+        pk-hex (basalt/bytes->hex (:public-key res))
         pid (:principal-id (principal/derive-principal-id :mldsa65 pk-hex))]
     {:seed seed
      :principal-id pid
@@ -43,7 +42,7 @@
         k2 (deterministic-dsa-pair "rotated-prf")
         ed-seed (crypto/sha256 (fressian/utf8->bytes "lumen0174|ed"))
         ed-kp (crypto/generate-keypair ed-seed)
-        ed-hex (str/lower-case (basalt/bytes->hex (:public-key ed-kp)))
+        ed-hex (basalt/bytes->hex (:public-key ed-kp))
         hyb-pid (:principal-id (principal/derive-principal-id
                                 :hybrid-ed25519-mldsa65
                                 {:ed25519-pk ed-hex
@@ -106,7 +105,7 @@
 (deftest rotated-echp1-broadcast-no-ed25519-downgrade-test
   (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "lumen0174|bcast-ed"))
         ed-kp (crypto/generate-keypair ed-seed)
-        ed-hex (str/lower-case (basalt/bytes->hex (:public-key ed-kp)))
+        ed-hex (basalt/bytes->hex (:public-key ed-kp))
         ed-priv (:private-key ed-kp)
         k1 (deterministic-dsa-pair "bcast-pqc")
         sub "chat/simon-nexus-axiom"
@@ -177,14 +176,14 @@
    (deftest browser-hydrate-live-mldsa65-divergence-guard-test
      (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "lumen0174|cljs-ed"))
            ed-kp (crypto/pure-ed25519-keypair ed-seed)
-           ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+           ed-spki-hex (basalt/bytes->hex (:public ed-kp))
            prf-out (crypto/sha256 (fressian/utf8->bytes "lumen0174|yubikey-prf"))
            prf-derived (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out})
            prf-pid (:principal-id prf-derived)
            seed-v2-kp (let [provider (kp/make-memory-key-provider ed-seed :webauthn-prf-non-extractable)
                             dsa-seed (kp/derive-domain-key provider "bitecho-bip047-mldsa65-seed-v2")]
                         (pqc/mldsa65-keygen-deterministic dsa-seed))
-           seed-v2-pk-hex (str/lower-case (basalt/bytes->hex (:public-key seed-v2-kp)))
+           seed-v2-pk-hex (basalt/bytes->hex (:public-key seed-v2-kp))
            seed-v2-pid (:principal-id (principal/derive-principal-id :mldsa65 seed-v2-pk-hex))]
        (is (not= prf-pid seed-v2-pid) "Test fixture must use distinct WebAuthn PRF and HKDF seed-v2 principals")
 
@@ -270,7 +269,7 @@
      (async done
             (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "lumen0174|cljs-v1-ed"))
                   ed-kp (crypto/pure-ed25519-keypair ed-seed)
-                  ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+                  ed-spki-hex (basalt/bytes->hex (:public ed-kp))
                   prf-out (crypto/sha256 (fressian/utf8->bytes "lumen0174|cljs-v1-prf"))
                   prf-pid (:principal-id (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out}))
                   st0 (assoc (hub-pers/init-light-state {:pubkey ed-spki-hex

@@ -8,13 +8,11 @@
      `data/verify-pointer` + `record/apply-record` roundtrip, and `clojure.test.check`
      roundtrip & ordering invariants (omitted `:leader-term` never beats a higher term).
    - Purity & SCI-split checks (`core/record.cljc` remains crypto-free)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
+  (:require [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
-            [bitecho.crypto :as crypto]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -24,21 +22,8 @@
 (def ^:private cid-b (apply str (repeat 64 "b")))
 (def ^:private subnet-id "bitecho.org/dev")
 
-(defn- kp-from-seed
-  [b]
-  (let [seed #?(:clj (let [bs (byte-array 32)]
-                       (dotimes [i 32] (aset bs i (unchecked-byte (mod (+ b (* i 17)) 256))))
-                       bs)
-                :cljs (let [bs (js/Uint8Array. 32)]
-                        (dotimes [i 32] (aset bs i (mod (+ b (* i 17)) 256)))
-                        bs))
-        kp (crypto/generate-keypair seed)]
-    {:public (:public kp)
-     :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
-
 (deftest sign-record-pointer-retention-exclusion-and-verify-test
-  (let [kp (kp-from-seed 19)]
+  (let [kp (env2-h/kp-from-seed 19)]
     (testing "Prism 147: :pointer/retention-policy is NEVER injected into v1 signed canonical bytes"
       (let [base {:pointer/authority (:pub-hex kp)
                   :pointer/subnet subnet-id
@@ -91,7 +76,7 @@
       (is (= :retention/latest (rc/effective-retention-policy nil :invalid-policy))))))
 
 (deftest pointer-record-put-roundtrip-and-validation-test
-  (let [kp (kp-from-seed 29)]
+  (let [kp (env2-h/kp-from-seed 29)]
     (testing ":full, :delta, and tombstone roundtrip losslessly between :pointer/* and :record/put"
       (let [full-ptr {:pointer/authority (:pub-hex kp)
                       :pointer/subnet subnet-id
@@ -175,7 +160,7 @@
                                               :prev-cid "short" :anchor-cid cid-a :chain-depth 1})))))))
 
 (deftest prop-record-codec-roundtrip-and-term-ordering-test
-  (let [kp (kp-from-seed 37)]
+  (let [kp (env2-h/kp-from-seed 37)]
     (testing "test.check: sign-record-pointer -> verify -> apply-record & omitted leader-term never beats higher term"
       (let [res (tc/quick-check
                  30

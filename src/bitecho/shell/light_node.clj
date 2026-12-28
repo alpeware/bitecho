@@ -27,6 +27,7 @@
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.jvm :as jvm-shell]
@@ -66,8 +67,6 @@
 
 (declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
-(defn- err-msg [^Throwable e] (or (.getMessage e) (str e)))
 (def ^:private non-blank-str? ln-shared/non-blank-str?)
 (defn- parse-json-safe [s] (try (json/read-str s) (catch Exception _ nil)))
 (defn- slurp-json-safe [f] (try (json/read-str (slurp f)) (catch Exception _ nil)))
@@ -112,11 +111,11 @@
   (let [send-fn (when conn-atom (:send-fn @conn-atom))]
     (if-not (fn? send-fn)
       {:ok? false :reason :mesh-disconnected}
-      (let [gen (long (or (:generation eff) 1))
-            chunk-bytes (long (or (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes))
-            probe-ms (long (or (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms))
-            chunk-ms (long (or (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms))
-            total-ms (long (or (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0)))
+      (let [gen (schema/long0 (:generation eff) 1)
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms)
+            total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
             req-id (str "jvm-mesh-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (System/currentTimeMillis))
             q (LinkedBlockingQueue.)
             deadline-ms (+ (System/currentTimeMillis) total-ms)
@@ -306,8 +305,7 @@
   ([save-ms state-bytes] (record-state-save-latency! save-ms state-bytes nil))
   ([save-ms state-bytes state-atom]
    (let [tm (:telemetry @jvm-light-runtime-atom)
-         warn-ms (long (or (get-in tm [:warn-thresholds :state-save-ms])
-                           (:state-save-ms status-core/default-latency-thresholds)))
+         warn-ms (schema/long0 (get-in tm [:warn-thresholds :state-save-ms]) (:state-save-ms status-core/default-latency-thresholds))
          [next-ring effs] (status-core/record-latency-sample
                            (:state-save-ms tm)
                            save-ms
@@ -317,7 +315,7 @@
      (swap! jvm-light-runtime-atom
             update :telemetry
             (fn [m]
-              (cond-> (assoc m :state-save-ms next-ring :state-bytes (long0 state-bytes))
+              (cond-> (assoc m :state-save-ms next-ring :state-bytes (schema/long0 state-bytes))
                 (seq effs) (update-in [:diagnostics :state-save-slow] inc0))))
      (when (and state-atom (seq effs))
        (ln-shared/inc-diag! state-atom :state-save-slow))
@@ -396,8 +394,8 @@
                :binary-sha256 @process-binary-sha256})
              :runtime-root {:runtime :jvm
                             :phase (or (:conn-phase tm) :idle)
-                            :generation (long (or (:conn-generation tm) 1))
-                            :pending_rpc_count (long0 (:pending-rpc-count tm))}))))
+                            :generation (schema/long0 (:conn-generation tm) 1)
+                            :pending_rpc_count (schema/long0 (:pending-rpc-count tm))}))))
 
 (declare write-cache-blob!)
 
@@ -623,7 +621,7 @@
                                          (step-writer! (if ok?
                                                          {:type :write-succeeded :generation generation :epoch epoch}
                                                          {:type :write-failed :generation generation :epoch epoch :error :io-error})))))))}))]
-      (run-writer! (step-writer! {:type :request-write :epoch (long0 (:epoch state)) :payload state}))
+      (run-writer! (step-writer! {:type :request-write :epoch (schema/long0 (:epoch state)) :payload state}))
       true)))
 
 (declare apply-conn-event!)
@@ -701,7 +699,7 @@
                                 (when state-atom (ln-shared/inc-diag! state-atom r)))})]
        (swap! jvm-light-runtime-atom assoc-in [:telemetry :cache-index] (:cache-index ev-res))
        (when state-atom
-         (swap! state-atom cache/prune-inline-hot-blobs (long0 (:max-hot-blobs opts))))
+         (swap! state-atom cache/prune-inline-hot-blobs (schema/long0 (:max-hot-blobs opts))))
        {:ok? true :evicted (:evicted ev-res) :cache-index (:cache-index ev-res) :effects (:effects ev-res)}))))
 
 (def hydrate-cache-blob!
@@ -1638,7 +1636,7 @@
    and blob bytes from each relay URL in `relay-urls` (bounded `timeout-ms`) for ingestion into
    `discover-peer-transports!`."
   [relay-urls peer-pk timeout-ms]
-  (let [t-ms (long (or timeout-ms 1500))
+  (let [t-ms (schema/long0 timeout-ms 1500)
         norm-path (str "capability/" peer-pk "/transport")
         q-sub (java.net.URLEncoder/encode "bitecho.org/infra" "UTF-8")
         q-path (java.net.URLEncoder/encode norm-path "UTF-8")]
@@ -1760,8 +1758,8 @@
 (defn attempt-proactive-reconnect!
   "Attempts reconnect-fn up to max-attempts times with bounded exponential backoff until successful or exhausted."
   [reconnect-fn opts]
-  (let [max-attempts (long (or (:reconnect-max-attempts opts) 3))
-        backoff-ms (long0 (:reconnect-backoff-ms opts))]
+  (let [max-attempts (schema/long0 (:reconnect-max-attempts opts) 3)
+        backoff-ms (schema/long0 (:reconnect-backoff-ms opts))]
     (loop [attempt 0]
       (let [res (reconnect-fn)]
         (if (or (:ok? res) (>= (inc attempt) max-attempts))
@@ -1824,7 +1822,7 @@
             (configure-udp-receive-buffer! client-node)
             (api/set-max-message-size! client-node)))
       (Thread/interrupted)
-      (let [res (try (deref connected? (long (or (:timeout-ms opts) 8000)) :timeout)
+      (let [res (try (deref connected? (schema/long0 (:timeout-ms opts) 8000) :timeout)
                      (catch InterruptedException _ :connect-failed))]
         (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!)))))
 
@@ -2218,7 +2216,7 @@
             :on-udp-error! (fn [^Exception e]
                              (when state-atom
                                (record-conn-diagnostic! state-atom :udp-listen-failed
-                                                        (sanitize-p2p-diagnostic-info {:port udp-port :error (err-msg e)}))))
+                                                        (sanitize-p2p-diagnostic-info {:port udp-port :error (schema/err-msg e)}))))
             :close! api/close!}))))))
 
 (def probe-stun-srflx!
@@ -2228,7 +2226,7 @@
     ([stun-servers opts cb]
      (let [state-atom (:state-atom opts)
            rng (SecureRandom.)
-           eff-opts (assoc opts :timeout-ms (int (max 50 (long (or (:timeout-ms opts) 1500)))))
+           eff-opts (assoc opts :timeout-ms (int (max 50 (schema/long0 (:timeout-ms opts) 1500))))
            out (volatile! nil)]
        (ln-shared/probe-stun-srflx!
         stun-servers eff-opts
@@ -2834,7 +2832,7 @@
   (try
     (let [req (-> (HttpRequest/newBuilder)
                   (.uri (URI/create (str "http://127.0.0.1:" port "/ctl")))
-                  (.timeout (Duration/ofMillis (max 1000 (long (or timeout-ms 10000)))))
+                  (.timeout (Duration/ofMillis (max 1000 (schema/long0 timeout-ms 10000))))
                   (.header "Authorization" (str "Bearer " token))
                   (.header "Content-Type" "application/json")
                   (.POST (HttpRequest$BodyPublishers/ofString (json/write-str payload-map) StandardCharsets/UTF_8))
@@ -2938,7 +2936,7 @@
                                                   sid (when (map? raw-res) (or (get raw-res "session_id") (:session-id raw-res)))
                                                   explicit-wait (or (get cmd-map "wait_open_ms") (get cmd-map "wait-open-ms") (:wait-open-ms cmd-map))
                                                   live-net? (and (:conn-atom ctx) (connection-live? @(:conn-atom ctx) @state-atom))
-                                                  wait-ms (long (or explicit-wait (if live-net? 3000 0)))]
+                                                  wait-ms (schema/long0 explicit-wait (if live-net? 3000 0))]
                                               (if (and (= (get cmd-map "cmd") "offer") (true? (get raw-res "ok")) (string? sid))
                                                 (do
                                                   (when (and (pos? wait-ms) live-net?)
@@ -3128,10 +3126,10 @@
      (let [dir (io/file (or state-dir "."))]
        (ln-shared/acquire-serve-lock!
         state-dir
-        {:current-pid (long (or current-pid (current-jvm-pid)))
+        {:current-pid (schema/long0 current-pid (current-jvm-pid))
          :token (or token (generate-lock-token))
          :pid-alive-fn (or pid-alive-fn default-pid-alive?)
-         :timestamp-ms (long (or timestamp-ms (System/currentTimeMillis)))
+         :timestamp-ms (schema/long0 timestamp-ms (System/currentTimeMillis))
          :runtime "jvm"
          :duplicate-error "already-running"
          :include-fallback-diag? true
@@ -3218,8 +3216,8 @@
         _ (do (.clear env-map)
               (doseq [[k v] scrubbed] (.put env-map ^String k ^String v)))
         proc (.start pb)
-        max-bytes (int (min 65536 (max 1 (long (or (:max-bytes plan) 65536)))))
-        timeout-ms (long (or (:timeout-ms plan) 10000))
+        max-bytes (int (min 65536 (max 1 (schema/long0 (:max-bytes plan) 65536))))
+        timeout-ms (schema/long0 (:timeout-ms plan) 10000)
         baos (ByteArrayOutputStream.)
         is (.getInputStream proc)
         close-is! #(try (.close is) (catch Exception _))
@@ -3424,7 +3422,7 @@
                                  (stun-proto/extract-bootstrap-stun-servers bootstrap))
                 default-cands (stun-proto/build-light-node-p2p-candidates
                                {:mdns-host mdns-host :lan-ip lan-ip :udp-port udp-port :tcp-port tcp-port})
-                sync-interval-ms (max 1000 (long (or (:sync-interval-ms opts) sync-core/default-sync-interval-ms)))
+                sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) sync-core/default-sync-interval-ms))
                 sync-atom (server-shared/init-atom-cursor!
                            serve-root-atom [:sync]
                            (sync-core/init-sync-state {:interval-ms sync-interval-ms
@@ -3560,8 +3558,8 @@
                     (start-daemon-thread!
                      "bitecho-light-node-relay-poll"
                      (fn []
-                       (loop [since-mseq (long0 (:relay-since-seq @state-atom))
-                              since-bseq (long0 (:relay-since-broadcast-seq @state-atom))
+                       (loop [since-mseq (schema/long0 (:relay-since-seq @state-atom))
+                              since-bseq (schema/long0 (:relay-since-broadcast-seq @state-atom))
                               consec-errs 0]
                          (when @daemon-running?
                            (let [subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))

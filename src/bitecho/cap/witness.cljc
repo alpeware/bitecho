@@ -113,18 +113,11 @@
                  (recur (inc i))
                  false)))))))
 
-(defn- normalize-hex
-  [x]
-  (cond
-    (string? x) (str/lower-case (str/trim x))
-    (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
-    :else nil))
-
 (defn normalize-witness-pubkey
   "Normalizes an Ed25519 (raw 32 B / SPKI 44 B) or ML-DSA-65 (raw 1952 B / SPKI 1974 B)
    public key to lowercase SPKI hex. Returns `nil` for invalid encodings."
   [pk]
-  (when-let [s (normalize-hex pk)]
+  (when-let [s (schema/normalize-hex pk)]
     (let [len (count s)]
       (cond
         (and (= 88 len)
@@ -283,7 +276,7 @@
   [cand]
   (let [bp (:bond-proof cand)
         norm-pk (or (normalize-witness-pubkey (:pubkey cand))
-                    (normalize-hex (:pubkey cand)))]
+                    (schema/normalize-hex (:pubkey cand)))]
     ["bitecho-witness-candidate-v1"
      (str (:network-uri cand))
      norm-pk
@@ -408,7 +401,7 @@
                  (= norm-pk (normalize-witness-pubkey (:payer esc)))
                  (= canonical-witness-slash-sink (normalize-witness-pubkey (:receiver esc)))
                  (not= norm-pk canonical-witness-slash-sink)
-                 (= (normalize-hex (:puzzle-hash esc)) (slash-puzzle-cid))
+                 (= (schema/normalize-hex (:puzzle-hash esc)) (slash-puzzle-cid))
                  (integer? (:amount esc))
                  (>= (long (:amount esc)) min-bond)
                  (>= (long (:amount esc)) (long (or (:amount bp) 0)))
@@ -476,7 +469,7 @@
     (let [raw-digest (or (:qc-hash final-qc)
                          (:state-root final-qc)
                          (crypto/sha256-hex (fressian/encode-canonical final-qc)))]
-      (normalize-hex raw-digest))))
+      (schema/normalize-hex raw-digest))))
 
 (defn compute-election-seed
   "Computes ungrindable validator-QC-anchored sortition seed (`Nexus N1`):
@@ -489,8 +482,8 @@
       (str network-uri)
       (str subnet-id)
       (long final-qc-epoch)
-      (normalize-hex qc-hash)
-      (normalize-hex genesis-cid)]))))
+      (schema/normalize-hex qc-hash)
+      (schema/normalize-hex genesis-cid)]))))
 
 (defn compute-witness-ticket
   "Computes delimiter-free canonical sortition score (`Vector L2`):
@@ -500,8 +493,8 @@
    (crypto/sha256-hex
     (fressian/encode-canonical
      ["bitecho-witness-ticket-v1"
-      (normalize-hex seed)
-      (or (normalize-witness-pubkey pubkey) (normalize-hex pubkey))
+      (schema/normalize-hex seed)
+      (or (normalize-witness-pubkey pubkey) (schema/normalize-hex pubkey))
       (str operator-id)
       (str controller-prefix)]))))
 
@@ -576,12 +569,12 @@
   [desc]
   ["bitecho-witness-committee-v1"
    (str (:network-uri desc))
-   (normalize-hex (:network-genesis-cid desc))
+   (schema/normalize-hex (:network-genesis-cid desc))
    (str (:subnet-id desc))
    (:rotation-kind desc)
    (long (or (:committee-epoch desc) 0))
-   (when-let [p (:prev-descriptor-cid desc)] (normalize-hex p))
-   (normalize-hex (:candidate-pool-cid desc))
+   (when-let [p (:prev-descriptor-cid desc)] (schema/normalize-hex p))
+   (schema/normalize-hex (:candidate-pool-cid desc))
    (committee-descriptor-core desc)])
 
 (defn compute-descriptor-cid
@@ -703,17 +696,17 @@
             (witness-fail :untrusted-witness-committee :descriptor {:rotation-kind rkind})
 
             (or (not= (str net-uri) (str (:network-uri desc)))
-                (not= (normalize-hex gen-cid) (normalize-hex (:network-genesis-cid desc)))
+                (not= (schema/normalize-hex gen-cid) (schema/normalize-hex (:network-genesis-cid desc)))
                 (not (schema/non-blank-string? sub-id)))
             (witness-fail :untrusted-witness-committee :descriptor {:subnet-id sub-id})
 
             (and (some? (:descriptor-cid desc))
-                 (not= (normalize-hex (:descriptor-cid desc)) computed-cid))
+                 (not= (schema/normalize-hex (:descriptor-cid desc)) computed-cid))
             (witness-fail :untrusted-witness-committee :descriptor {:reason :descriptor-cid-mismatch})
 
             (or (< c-ep 1)
                 (and prev-desc (or (<= c-ep (long (:committee-epoch prev-desc)))
-                                   (not= (normalize-hex (:prev-descriptor-cid desc)) prev-cid)
+                                   (not= (schema/normalize-hex (:prev-descriptor-cid desc)) prev-cid)
                                    (not= (str (:subnet-id prev-desc)) (str sub-id))))
                 (and (nil? prev-desc) (some? (:prev-descriptor-cid desc)))
                 (< min-ke exp-min-ke))
@@ -765,7 +758,7 @@
                   (witness-fail :untrusted-witness-committee :descriptor {:reason :ejection-threshold-mismatch})
 
                   (or (not= [bad-pk] (mapv normalize-witness-pubkey (:ejected-members desc)))
-                      (not= (normalize-hex (:election-seed desc)) (normalize-hex (:election-seed prev-desc))))
+                      (not= (schema/normalize-hex (:election-seed desc)) (schema/normalize-hex (:election-seed prev-desc))))
                   (witness-fail :untrusted-witness-committee :descriptor {:reason :ejection-seed-or-members-mismatch})
 
                   :else
@@ -804,7 +797,7 @@
                              :desired-k (long (:desired-k eff-pol))
                              :min-k (long (:min-k eff-pol))})]
                 (cond
-                  (not= (normalize-hex (:candidate-pool-cid desc)) derived-pool-cid)
+                  (not= (schema/normalize-hex (:candidate-pool-cid desc)) derived-pool-cid)
                   (witness-fail :witness-pool-cid-mismatch :descriptor
                                 {:expected derived-pool-cid :actual (:candidate-pool-cid desc)})
 
@@ -814,7 +807,7 @@
                   (or (not= (mapv canonical-candidate-summary (:committee desc))
                             (mapv canonical-candidate-summary (:committee el-res)))
                       (not= q-thresh (:quorum-threshold el-res))
-                      (not= (normalize-hex (:election-seed desc)) (:election-seed el-res)))
+                      (not= (schema/normalize-hex (:election-seed desc)) (:election-seed el-res)))
                   (witness-fail :untrusted-witness-committee :descriptor {:reason :committee-derivation-mismatch})
 
                   :else
@@ -879,7 +872,7 @@
       (not (:ok? ra)) ra
       (not (:ok? rb)) rb
       (or (not= (str (:subnet-id desc-a)) (str (:subnet-id desc-b)))
-          (not= (normalize-hex (:prev-descriptor-cid desc-a)) (normalize-hex (:prev-descriptor-cid desc-b)))
+          (not= (schema/normalize-hex (:prev-descriptor-cid desc-a)) (schema/normalize-hex (:prev-descriptor-cid desc-b)))
           (not= (long (:committee-epoch desc-a)) (long (:committee-epoch desc-b))))
       (witness-fail :untrusted-witness-committee :fork-choice {:reason :non-conflicting-scope})
 
@@ -935,7 +928,7 @@
    (check-witness-cadence seen-buckets subnet-id witness-epoch merkle-root 64))
   ([seen-buckets subnet-id witness-epoch merkle-root interval-epochs]
    (let [bucket [subnet-id (witness-bucket-id witness-epoch interval-epochs)]
-         mroot (normalize-hex merkle-root)
+         mroot (schema/normalize-hex merkle-root)
          existing (get seen-buckets bucket)]
      (cond
        (nil? existing)
@@ -971,7 +964,7 @@
              (let [tuple ["bitecho-subnet-merkle-witness-v1"
                           (str subnet-id)
                           w-ep
-                          (normalize-hex merkle-root)]
+                          (schema/normalize-hex merkle-root)]
                    comm-pks (mapv :pubkey (:committee desc))
                    res (principal/verify-threshold comm-pks tuple sigs q-thresh (witness-th-opts opts))
                    valid-n (long (or (:verified-count res) 0))]
@@ -1039,7 +1032,7 @@
       (let [seed-hex (crypto/sha256-hex
                       (fressian/encode-canonical
                        ["bitecho-witness-coordinator-v1"
-                        (or (normalize-hex (:descriptor-cid desc)) "")
+                        (or (schema/normalize-hex (:descriptor-cid desc)) "")
                         (or (normalize-witness-subnet-id (:subnet-id desc)) "")]))
             off-prefix (subs seed-hex 0 4)
             off #?(:clj (Integer/parseInt off-prefix 16)
@@ -1059,11 +1052,11 @@
         :as opts}]
   (let [parsed (parse-witness-pointer-path (:pointer/path ptr))
         norm-sub (normalize-witness-subnet-id (:pointer/subnet ptr))
-        target-cid (normalize-hex (:pointer/target ptr))
-        blob-cid (normalize-hex (or (:blob/cid blob) (:cid blob)))
+        target-cid (schema/normalize-hex (:pointer/target ptr))
+        blob-cid (schema/normalize-hex (or (:blob/cid blob) (:cid blob)))
         blob-bytes (or (:blob/bytes blob) (:bytes blob))
         blob-hash (when (fressian/bytes? blob-bytes)
-                    (normalize-hex (crypto/sha256-hex blob-bytes)))]
+                    (schema/normalize-hex (crypto/sha256-hex blob-bytes)))]
     (if-not (and (map? ptr)
                  parsed
                  norm-sub
@@ -1133,6 +1126,6 @@
                          :kind :batch
                          :subnet-id norm-sub
                          :epoch (:epoch parsed)
-                         :merkle-root (normalize-hex (:merkle-root decoded))
+                         :merkle-root (schema/normalize-hex (:merkle-root decoded))
                          :seen-witness-buckets (:buckets cad)
                          :effects []}))))))))))))

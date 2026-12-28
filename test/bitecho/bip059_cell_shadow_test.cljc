@@ -36,7 +36,7 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -471,7 +471,7 @@
 (deftest prop-snapshot-v1-v2-roundtrip-downgrade-and-genesis-lift-test
   (testing "D6 / M1 / M2: v1 digest untouched in :shadow-read-only; v2 hashes bounty-escrows, vault-spend-dacs, rollup-ledger, cells, cell-nullifiers, rev-by-origin; downgrade rejected; genesis lift re-derives IDs with rev continuity"
     (let [kp (crypto/generate-keypair "bip059-cell-shadow-snap-v2-val")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           priv (:private kp)
           b (streamlet/->Block 10 "gen" [] pub-hex 10)
           bh (streamlet/hash-block b)

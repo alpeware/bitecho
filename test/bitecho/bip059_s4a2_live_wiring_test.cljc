@@ -27,7 +27,7 @@
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -339,8 +339,8 @@
           kp-b (crypto/generate-keypair (let [bs #?(:clj (byte-array 32) :cljs (js/Uint8Array. 32))]
                                           (dotimes [i 32] #?(:clj (aset bs i (unchecked-byte (+ 50 i))) :cljs (aset bs i (+ 50 i))))
                                           bs))
-          pk-a (str/lower-case (basalt/bytes->hex (:public kp-a)))
-          pk-b (str/lower-case (basalt/bytes->hex (:public kp-b)))
+          pk-a (basalt/bytes->hex (:public kp-a))
+          pk-b (basalt/bytes->hex (:public kp-b))
           ;; Seed a minimal state with two sessions and use correlate directly via light-core helpers
           c0 (correlate/init-correlate-state {:max-pending 256 :default-timeout-ms 30000})
           [c1 _] (correlate/transition c0 {:type :call/send :peer-key "s1" :req-id "shared-1"
@@ -372,8 +372,8 @@
           kp-b (crypto/generate-keypair (let [bs #?(:clj (byte-array 32) :cljs (js/Uint8Array. 32))]
                                           (dotimes [i 32] #?(:clj (aset bs i (unchecked-byte (+ 91 i))) :cljs (aset bs i (+ 91 i))))
                                           bs))
-          pk-a (str/lower-case (basalt/bytes->hex (:public kp-a)))
-          pk-b (str/lower-case (basalt/bytes->hex (:public kp-b)))
+          pk-a (basalt/bytes->hex (:public kp-a))
+          pk-b (basalt/bytes->hex (:public kp-b))
           ;; Minimal open session with max-pending = 1 in :peer-rpc-correlate
           c0 (correlate/init-correlate-state {:max-pending 1 :default-timeout-ms 30000 :max-peer-generations 2})
           [c1 _] (correlate/transition c0 {:type :call/send :peer-key "s1" :req-id "dup-1"

@@ -13,7 +13,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.server-shared :as server-shared]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -32,7 +32,7 @@
   [seed-offset]
   (let [prov (pqc/default-mldsa65-provider)
         ed-kp (crypto/generate-keypair (det-bytes (+ seed-offset 100) 32))
-        ed-pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
         bundle (kp/build-v0-to-mldsa65-rotation-bundle
                 {:ed25519-pubkey-hex ed-pub-hex
                  :ed25519-privkey-bytes (:private ed-kp)
@@ -48,7 +48,7 @@
 
 (defn- make-signed-ptr-and-blob
   [ed-kp subnet path seq-n term payload-tag]
-  (let [pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+  (let [pub-hex (basalt/bytes->hex (:public ed-kp))
         blob (when (some? payload-tag)
                (data/make-blob (fressian/encode-wire {:tag payload-tag}) "application/octet-stream"))
         base-ptr (cond-> {:pointer/subnet subnet
@@ -81,7 +81,7 @@
 
 (deftest r4-differential-parity-all-replication-handlers-test
   (let [ed-kp (crypto/generate-keypair (det-bytes 31 32))
-        pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        pub-hex (basalt/bytes->hex (:public ed-kp))
         subnet "devnet.bitecho.org"
         gen-step (gen/hash-map
                   :seq (gen/choose 1 4)
@@ -146,7 +146,7 @@
 
 (deftest r4-non-leader-term-bump-and-equivocation-test
   (let [ed-kp (crypto/generate-keypair (det-bytes 41 32))
-        pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        pub-hex (basalt/bytes->hex (:public ed-kp))
         subnet "devnet.bitecho.org"]
     (testing "Non-leader cannot advance by bumping :pointer/leader-term without increasing :pointer/seq"
       (doseq [[label handler path]

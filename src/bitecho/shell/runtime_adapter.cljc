@@ -7,14 +7,13 @@
      injectable platform handlers with fail-closed zero-silent-drop diagnostics."
   (:require [bitecho.fx :as fx]
             [bitecho.lifecycle.lock-core :as lock-core]
+            [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj]))
   #?(:clj (:import [java.util.concurrent.atomic AtomicReference])))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
-
 (def ^:private fx-family->handler-key
   {:fx/stream :stream
    :fx/cas :cas
@@ -357,7 +356,7 @@
         my-pid (long (:current-pid opts))
         my-tok (:token opts)
         alive-fn (:pid-alive-fn opts)
-        now-ms (long0 (:timestamp-ms opts))
+        now-ms (schema/long0 (:timestamp-ms opts))
         dup-err (or (:duplicate-error opts) "duplicate-instance")
         ctrl-holder (when (and ctrl-path (not ((:exists? io) lock-path)) ((:exists? io) ctrl-path))
                       ((:read-lock-holder io) lock-path ctrl-path))
@@ -494,7 +493,7 @@
        (when (and node-v8 (fn? (.-getHeapSpaceStatistics ^js node-v8)))
          (mapv (fn [sp]
                  (let [k #(if string-keys? % (keyword %))
-                       g #(long0 (gobj/get sp %))]
+                       g #(schema/long0 (gobj/get sp %))]
                    {(k "space_name") (str (gobj/get sp "space_name"))
                     (k "space_size") (g "space_size")
                     (k "space_used_size") (g "space_used_size")
@@ -512,20 +511,20 @@
            ab0 (:last-post-gc-ab cur)
            ran-gc? (and (fn? gc-fn)
                         (or (nil? ab0)
-                            (>= (- (long now-ms) (long0 (:last-gc-ms cur))) 30000)))]
+                            (>= (- (long now-ms) (schema/long0 (:last-gc-ms cur))) 30000)))]
        (cond
          ran-gc?
          (try
            (gc-fn)
            (gc-fn)
            (let [ab (if (and (exists? js/process) (fn? (.-memoryUsage ^js js/process)))
-                      (long0 (.-arrayBuffers ^js (.memoryUsage ^js js/process)))
+                      (schema/long0 (.-arrayBuffers ^js (.memoryUsage ^js js/process)))
                       0)]
-             (reset-anchor! ab (long0 attributed-bytes) now-ms))
+             (reset-anchor! ab (schema/long0 attributed-bytes) now-ms))
            (catch :default _ nil))
 
          (and (number? current-ab) (number? ab0) (< (long current-ab) (long ab0)))
-         (snap-down! (long current-ab) (long0 attributed-bytes))
+         (snap-down! (long current-ab) (schema/long0 attributed-bytes))
 
          :else nil)
        (assoc (read-anchor-fn) :just-ran-gc? (boolean ran-gc?)))))
@@ -541,7 +540,7 @@
             add-ab! (fn [^js ab]
                       (when (and ab (not (.has ^js seen-bufs ab)))
                         (.add ^js seen-bufs ab)
-                        (vswap! total + (long0 (.-byteLength ^js ab)))))
+                        (vswap! total + (schema/long0 (.-byteLength ^js ab)))))
             visit! (fn [x f]
                      (when-not (.has visited-objs x)
                        (.add visited-objs x)

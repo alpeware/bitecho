@@ -3,8 +3,7 @@
    Unified Pointer-Driven Rolling Upgrades, and Merkle Root-Hash Attestation` / `v0.23.15`).
    Strict TDD generative `clojure.test.check` invariants (`Rule 1`, `Rule 2`, `Rule 4`, `Rule 5`, `Rule 6`)
    plus all 7 deterministic proof scenarios (`S-D37-1` through `S-D37-7`)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+  (:require [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -12,6 +11,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -20,18 +20,11 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- kp->pk-hex [kp]
-  (let [pub (or (:public kp) (:public-key kp))]
-    (str/lower-case (if (string? pub) pub (basalt/bytes->hex pub)))))
-
-(defn- utf8-bytes [s]
-  (fressian/utf8->bytes (str s)))
-
 (def ^:private d37-pqc-deploy-auth
   (delay
     (let [prov (pqc/default-mldsa65-provider)
           mk (fn [tag]
-               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes tag)))]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))]
                  {:signer-pk (:public-key kp) :signer-sk (:private-key kp)
                   :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
           s1 (mk "d37-pqc-s1")
@@ -41,21 +34,7 @@
           ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
       {:prov prov :s1 s1 :s2 s2 :ms-desc ms-desc :ms-pid ms-pid})))
 
-(defn- sign-pqc-config-pointer
-  [ptr]
-  (let [{:keys [prov s1 s2 ms-desc ms-pid]} @d37-pqc-deploy-auth
-        canon (deploy/canonical-config-pointer-map (assoc ptr :author-pubkey ms-pid))
-        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
-        sign-m (fn [s]
-                 (:proof (principal/sign-principal-proof
-                          {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
-                          pbytes prov)))
-        pf {:principal-id ms-pid
-            :signer-alg :multisig-mldsa65
-            :multisig-descriptor ms-desc
-            :member-proofs [(sign-m s1) (sign-m s2)]
-            :context :pointer}]
-    (assoc canon :principal-proof pf)))
+(defn- sign-pqc-config-pointer [ptr] (env2-h/sign-pqc-config-pointer @d37-pqc-deploy-auth ptr))
 
 (defn- sample-manifest
   [arch os-pkgs runtimes apps]
@@ -186,9 +165,9 @@
                  tamper-mode (gen/elements [:valid :tampered-bytes :unsigned :untrusted-signer])]
                 (let [auth-kp (crypto/generate-keypair "d37-binhost-auth")
                       rogue-kp (crypto/generate-keypair "d37-binhost-rogue")
-                      auth-pk (kp->pk-hex auth-kp)
-                      rogue-pk (kp->pk-hex rogue-kp)
-                      raw-bytes (utf8-bytes pkg-body)
+                      auth-pk (env2-h/kp->pk-hex auth-kp)
+                      rogue-pk (env2-h/kp->pk-hex rogue-kp)
+                      raw-bytes (fressian/utf8->bytes pkg-body)
                       cid (deploy/sha256-hex raw-bytes)
                       base-meta {:arch arch
                                  :atom "net-misc/openssh"
@@ -201,7 +180,7 @@
                       [test-meta test-bytes]
                       (case tamper-mode
                         :valid [signed-meta raw-bytes]
-                        :tampered-bytes [signed-meta (utf8-bytes (str pkg-body "-corrupted"))]
+                        :tampered-bytes [signed-meta (fressian/utf8->bytes (str pkg-body "-corrupted"))]
                         :unsigned [(dissoc signed-meta :signature) raw-bytes]
                         :untrusted-signer [(host/sign-binpkg-artifact
                                             (:private rogue-kp)
@@ -226,9 +205,9 @@
                                       :advance-tampered-code])
                        1 6)]
                 (let [auth-kp (crypto/generate-keypair "d37-unified-auth")
-                      auth-pk (kp->pk-hex auth-kp)
+                      auth-pk (env2-h/kp->pk-hex auth-kp)
                       auth-sk (:private auth-kp)
-                      lkg-code-bytes (utf8-bytes "full-node-v0.23.14")
+                      lkg-code-bytes (fressian/utf8->bytes "full-node-v0.23.14")
                       lkg-code-cid (deploy/sha256-hex lkg-code-bytes)
                       lkg-manifest (sample-manifest
                                     "amd64"
@@ -270,7 +249,7 @@
                       (let [cmd (first rem)
                             cur-gen (:generation st)
                             lkg-before (:last-known-good st)
-                            pkg-bytes (utf8-bytes (str "openssh-pkg-seq-" next-seq))
+                            pkg-bytes (fressian/utf8->bytes (str "openssh-pkg-seq-" next-seq))
                             pkg-cid (deploy/sha256-hex pkg-bytes)
                             pkg-meta (host/sign-binpkg-artifact
                                       auth-sk
@@ -280,7 +259,7 @@
                                        :filename (str "openssh-9.9_p" next-seq ".gpkg.tar")
                                        :sha256-cid pkg-cid
                                        :signer-pubkey auth-pk})
-                            new-code-bytes (utf8-bytes (str "full-node-seq-" next-seq))
+                            new-code-bytes (fressian/utf8->bytes (str "full-node-seq-" next-seq))
                             new-code-cid (deploy/sha256-hex new-code-bytes)
                             new-manifest (sample-manifest
                                           "amd64"
@@ -323,7 +302,7 @@
                                              :epoch (+ 10 next-seq)
                                              :pointer new-ptr
                                              :binpkg-artifacts [{:meta pkg-meta :bytes pkg-bytes}]
-                                             :code-artifact-bytes (utf8-bytes "tampered-node-bytes")
+                                             :code-artifact-bytes (fressian/utf8->bytes "tampered-node-bytes")
                                              :expected-manifest new-manifest})]
                             (recur (rest rem)
                                    st'
@@ -465,9 +444,9 @@
 (deftest s-d37-2-pointer-driven-host-update-test
   (testing "S-D37-2: :host-target pointer move applies signed binpkg update on canary at epoch gate, refuses tampered/unsigned, emits P-DEPLOY-5 audit records"
     (let [auth-kp (crypto/generate-keypair "s-d37-2-auth")
-          auth-pk (kp->pk-hex auth-kp)
+          auth-pk (env2-h/kp->pk-hex auth-kp)
           auth-sk (:private auth-kp)
-          pkg-bytes (utf8-bytes "openssh-9.9_p2-gpkg-tar-content")
+          pkg-bytes (fressian/utf8->bytes "openssh-9.9_p2-gpkg-tar-content")
           pkg-cid (deploy/sha256-hex pkg-bytes)
           signed-pkg (host/sign-binpkg-artifact
                       auth-sk
@@ -498,7 +477,7 @@
                    :audit-trail []
                    :diagnostics {}}
           ;; Refuses tampered bytes & unsigned package
-          tampered-res (host/verify-host-target node-st host-target [{:meta signed-pkg :bytes (utf8-bytes "tampered")}])
+          tampered-res (host/verify-host-target node-st host-target [{:meta signed-pkg :bytes (fressian/utf8->bytes "tampered")}])
           unsigned-res (host/verify-host-target node-st host-target [{:meta unsigned-pkg :bytes pkg-bytes}])
           ;; Valid package succeeds
           valid-res (host/verify-host-target node-st host-target [{:meta signed-pkg :bytes pkg-bytes}])
@@ -519,7 +498,7 @@
 
 (deftest s-d37-3-host-rollback-preserves-state-subvolume-test
   (testing "S-D37-3: Failed host update gate restores pre-update @rootfs snapshot while @bitecho-state and node identity remain untouched"
-    (let [node-pk (kp->pk-hex (crypto/generate-keypair "s-d37-3-ns3"))
+    (let [node-pk (env2-h/kp->pk-hex (crypto/generate-keypair "s-d37-3-ns3"))
           h0 (host/init-host-state
               {:node-id :ns3
                :arch "amd64"
@@ -558,7 +537,7 @@
 
 (deftest s-d37-4-transition-continuity-and-pivot-abort-rollback-test
   (testing "S-D37-4: P-HOST-3 live migration preserves pubkey, balance, epoch, IPs, bootstrap descriptors, and home sets; pivot abort rolls back cleanly to Debian"
-    (let [node-pk (kp->pk-hex (crypto/generate-keypair "s-d37-4-ns3"))
+    (let [node-pk (env2-h/kp->pk-hex (crypto/generate-keypair "s-d37-4-ns3"))
           debian-state (host/init-host-state
                         {:node-id :ns3
                          :arch "amd64"
@@ -688,9 +667,9 @@
 (deftest s-d37-7-unified-pointer-move-and-combined-rollback-test
   (testing "S-D37-7: Single config-pointer advance rolls binpkg + full-node release with no manual step; second-layer failure or tampered artifact trips combined mechanical rollback"
     (let [auth-kp (crypto/generate-keypair "s-d37-7-auth")
-          auth-pk (kp->pk-hex auth-kp)
+          auth-pk (env2-h/kp->pk-hex auth-kp)
           auth-sk (:private auth-kp)
-          v14-bytes (utf8-bytes "bitecho-full-node-0.23.14")
+          v14-bytes (fressian/utf8->bytes "bitecho-full-node-0.23.14")
           v14-cid (deploy/sha256-hex v14-bytes)
           v14-manifest (sample-manifest
                         "amd64"
@@ -713,7 +692,7 @@
                     :host-target v14-host
                     :system-merkle-root (:system-merkle-root v14-manifest)})
           ;; Prepare v15 unified advance (binpkg + full-node release)
-          pkg-v15-bytes (utf8-bytes "openssh-9.9_p2.gpkg.tar")
+          pkg-v15-bytes (fressian/utf8->bytes "openssh-9.9_p2.gpkg.tar")
           pkg-v15-cid (deploy/sha256-hex pkg-v15-bytes)
           pkg-v15-meta (host/sign-binpkg-artifact
                         auth-sk
@@ -723,7 +702,7 @@
                          :filename "openssh-9.9_p2.gpkg.tar"
                          :sha256-cid pkg-v15-cid
                          :signer-pubkey auth-pk})
-          v15-bytes (utf8-bytes "bitecho-full-node-0.23.15")
+          v15-bytes (fressian/utf8->bytes "bitecho-full-node-0.23.15")
           v15-cid (deploy/sha256-hex v15-bytes)
           v15-manifest (sample-manifest
                         "amd64"
@@ -791,7 +770,7 @@
                               {:type :pointer-advance
                                :epoch 58
                                :pointer v15-ptr
-                               :binpkg-artifacts [{:meta pkg-v15-meta :bytes (utf8-bytes "corrupted-binpkg")}]
+                               :binpkg-artifacts [{:meta pkg-v15-meta :bytes (fressian/utf8->bytes "corrupted-binpkg")}]
                                :code-artifact-bytes v15-bytes
                                :expected-manifest v15-manifest})]
       ;; Happy path assertions

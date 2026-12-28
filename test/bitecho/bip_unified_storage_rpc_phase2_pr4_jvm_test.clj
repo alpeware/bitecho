@@ -12,8 +12,7 @@
        `GET /artifact/v1/blob/<cid>` fail-closed with HTTP 402 + counted diagnostics, while
        keeping `/healthz`, `/statusz`, and allowlisted public blob CIDs served (HTTP 200).
    - Flag-inventory & wiring parity audit across `src/bitecho/full_node_main.cljs` and `src/bitecho/main.clj`."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.protocol.relay :as relay]
+  (:require [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -29,17 +28,6 @@
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [javax.net.ssl SSLContext]))
-
-(defn- gen-kp []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
-
-(defn- make-bytes [n fill-byte]
-  (let [arr (byte-array n)]
-    (when (pos? n)
-      (java.util.Arrays/fill arr (unchecked-byte fill-byte)))
-    arr))
 
 (defn- temp-dir [prefix]
   (.toFile (Files/createTempDirectory prefix (make-array FileAttribute 0))))
@@ -57,12 +45,12 @@
 
 (deftest jvm-rpc-shadow-default-and-statusz-telemetry-test
   (testing "Default config stays in :shadow, returns HTTP 200 for unpaid :blob-put-chunk, and exports :storage_rpc_metering on :statusz"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           relay-atom (atom (relay/init-relay-state))
           meter-atom (atom (rpc/init-storage-metering-state))
           voucher-atom (atom (rpc/init-voucher-ledger-state))
           subnet-atom (atom {:subnet-id "bitecho.org/dev" :epoch 12 :data {:blobs {:entries {}} :pointers {}}})
-          chunk (make-bytes 2048 0x22)
+          chunk (env2-h/make-filled-bytes 2048 0x22)
           cid (crypto/sha256-hex chunk)
           put-req (rpc/make-rpc-req "pr4-sh-1" :blob-put-chunk {:cid cid :bytes chunk})
           put-env (fressian/encode-wire (env2-h/wrap-v2 put-req (:pubkey-hex agent) (:privkey-bytes agent)))
@@ -88,12 +76,12 @@
 
 (deftest jvm-rpc-enforce-flag-returns-402-with-diagnose-and-dedupes-paid-test
   (testing ":storage-rpc-enforce? true fails closed with HTTP 402 + :diagnose on unpaid :blob-put-chunk, and succeeds+dedupes when paid"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           relay-atom (atom (relay/init-relay-state))
           meter-atom (atom (rpc/init-storage-metering-state))
           voucher-atom (atom (rpc/init-voucher-ledger-state))
           subnet-atom (atom {:subnet-id "bitecho.org/dev" :epoch 12 :data {:blobs {:entries {}} :pointers {}}})
-          chunk (make-bytes 2048 0x33)
+          chunk (env2-h/make-filled-bytes 2048 0x33)
           cid (crypto/sha256-hex chunk)
           unpaid-req (rpc/make-rpc-req "pr4-enf-unpaid" :blob-put-chunk {:cid cid :bytes chunk})
           unpaid-env (fressian/encode-wire (env2-h/wrap-v2 unpaid-req (:pubkey-hex agent) (:privkey-bytes agent)))

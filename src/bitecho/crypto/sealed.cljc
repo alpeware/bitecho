@@ -8,6 +8,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str])
   #?(:clj (:import [java.nio ByteBuffer]
                    [java.security KeyFactory KeyPairGenerator]
@@ -1088,17 +1089,6 @@
 ;; Offer Hash Binding & DAC Integrity (SPEC §4)
 ;; -----------------------------------------------------------------------------
 
-(defn- safe-long [v default-val]
-  (cond
-    (integer? v) (long v)
-    (number? v) (long v)
-    (string? v) (try
-                  #?(:clj (Long/parseLong (str/trim v))
-                     :cljs (let [n (js/parseInt (str/trim v) 10)]
-                             (if (js/isNaN n) default-val n)))
-                  (catch #?(:clj Exception :cljs :default) _ default-val))
-    :else default-val))
-
 (defn offer-hash
   "Computes deterministic offer-hash binding session-id, caller, callee, ephemeral key, epoch, price, home-node,
    optional :crypto-suites, and optional :dac.
@@ -1108,8 +1098,8 @@
         caller (str (or (:caller offer-map) (get offer-map "caller") ""))
         callee (str (or (:callee offer-map) (get offer-map "callee") ""))
         eph (str (or (:caller-ephemeral-pub offer-map) (get offer-map "caller_ephemeral_pub") (get offer-map "caller-ephemeral-pub") ""))
-        epoch (safe-long (or (:epoch offer-map) (get offer-map "epoch")) 0)
-        price (safe-long (or (:price offer-map) (get offer-map "price") (:burn offer-map) (get offer-map "burn")) 0)
+        epoch (schema/parse-long-safe (or (:epoch offer-map) (get offer-map "epoch")) 0)
+        price (schema/parse-long-safe (or (:price offer-map) (get offer-map "price") (:burn offer-map) (get offer-map "burn")) 0)
         home-node (or (:home-node offer-map) (get offer-map "home_node") (get offer-map "home-node") "")
         hn-str (if (keyword? home-node) (name home-node) (str home-node))
         dac (or (:dac offer-map) (get offer-map "dac"))

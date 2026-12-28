@@ -22,7 +22,7 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.edn :as edn]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -34,11 +34,6 @@
 ;; Test Helpers & Adversarial Wire Builders
 ;; =============================================================================
 
-(defn- utf8-bytes
-  [^String s]
-  #?(:clj (.getBytes s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
 (defn- make-bytes
   [xs]
   #?(:clj (let [ba (byte-array (count xs))]
@@ -49,9 +44,9 @@
 
 (defn- make-ed-signer
   [seed-str]
-  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (utf8-bytes seed-str)))
+  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes seed-str)))
         pk (:public kp)
-        raw (str/lower-case (basalt/bytes->hex pk))]
+        raw (basalt/bytes->hex pk)]
     {:signer-alg :ed25519 :signer-pk pk :signer-sk (:private kp)
      :principal-id (:principal-id (principal/derive-principal-id :ed25519 pk))
      :spki-hex (str "302a300506032b6570032100" raw) :raw-hex raw}))
@@ -65,7 +60,7 @@
 
 (defn- make-hybrid-signer
   [seed-str prov]
-  (let [ed (crypto/pure-ed25519-keypair (crypto/sha256 (utf8-bytes seed-str)))
+  (let [ed (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes seed-str)))
         dsa (pqc/mldsa65-keygen prov)
         pk {:ed25519-pk (:public ed) :mldsa65-pk (:public-key dsa)}]
     {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk pk

@@ -43,6 +43,7 @@
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -56,23 +57,19 @@
 
 (def ^:private net-uri "devnet.bitecho.org")
 
-(defn- det-bytes-32
-  [label]
-  (crypto/sha256 (fressian/utf8->bytes (str label))))
-
 (defn- det-cid64
   [label]
-  (str/lower-case (basalt/bytes->hex (det-bytes-32 label))))
+  (basalt/bytes->hex (env2-h/det-bytes-32 label)))
 
 (defn- make-ed
   [label]
   (let [kp (crypto/generate-keypair (str "gc2a-ed-" label))
-        pk (str/lower-case (basalt/bytes->hex (:public kp)))]
+        pk (basalt/bytes->hex (:public kp))]
     {:kp kp :pubkey pk :privkey (:private kp)}))
 
 (defn- make-mldsa65
   [label]
-  (let [kp (pqc/mldsa65-keygen-deterministic (det-bytes-32 (str "gc2a-dsa-" label)))
+  (let [kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "gc2a-dsa-" label)))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
     {:label label
      :signer-pk (:public-key kp)
@@ -848,8 +845,8 @@
                 (let [alice (make-ed (str "prop-a-" tag))
                       bob (make-ed (str "prop-b-" tag))
                       carol (make-ed (str "prop-c-" tag))
-                      preimage (det-bytes-32 (str "prop-pre-" tag))
-                      pre-hex (str/lower-case (basalt/bytes->hex preimage))
+                      preimage (env2-h/det-bytes-32 (str "prop-pre-" tag))
+                      pre-hex (basalt/bytes->hex preimage)
                       hl (str/lower-case (crypto/sha256-hex preimage))
                       init-a (+ esc-amt bnt-amt htlc-amt vc-amt 50000)
                       st0 (make-active-cutover-state

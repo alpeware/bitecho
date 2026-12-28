@@ -29,7 +29,7 @@
 
 (defn- make-id [seed]
   (let [kp (crypto/generate-keypair seed)
-        pk (str/lower-case (fressian/bytes->hex (:public kp)))]
+        pk (fressian/bytes->hex (:public kp))]
     {:pubkey-hex pk :pubkey pk :privkey-bytes (:private kp)}))
 
 (def ^:private gen-relay-host

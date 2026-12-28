@@ -17,7 +17,6 @@
             [bitecho.light-node.cli :as cli]
             #?(:cljs [bitecho.node-main :as node-main])
             #?(:cljs [bitecho.shell.light-node-shared :as ln-shared])
-            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -26,11 +25,11 @@
   "Builds a deterministic fresh light-node state + keypair for seam testing."
   [seed]
   (let [kp (crypto/generate-keypair seed)
-        pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub-hex (fressian/bytes->hex (:public kp))
         st (hub-pers/init-light-state {:pubkey pub-hex}
-                                        {:subnet-id "bitecho.org/lab-01"
-                                         :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
-                                         :epoch 10})]
+                                      {:subnet-id "bitecho.org/lab-01"
+                                       :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
+                                       :epoch 10})]
     {:pubkey pub-hex
      :privkey (:private kp)
      :state st}))
@@ -108,11 +107,11 @@
   (testing "storage-put without any payload fails closed (never silently encrypts nil)"
     (let [{:keys [state privkey]} (make-test-node "f5-missing-payload")
           res (hub-dispatch/handle-command state
-                                         {"cmd" "storage-put"
-                                          "subnet_id" "bitecho.org/lab-01"
-                                          "slot" "empty-slot"
-                                          "local_only" true}
-                                         privkey)]
+                                           {"cmd" "storage-put"
+                                            "subnet_id" "bitecho.org/lab-01"
+                                            "slot" "empty-slot"
+                                            "local_only" true}
+                                           privkey)]
       (is (false? (get-in res [:response "ok"]))
           "F5: storage-put with missing payload must fail closed (ok: false)"))))
 
@@ -124,10 +123,10 @@
   (testing "directory-register emits an outbound network/HTTP effect rather than only a local PoP stub"
     (let [{:keys [state privkey]} (make-test-node "f4-dir-reg")
           res (hub-dispatch/handle-command state
-                                         {"cmd" "directory-register"
-                                          "nickname" "unif4-nick"
-                                          "domain" "bitecho.org"}
-                                         privkey)]
+                                           {"cmd" "directory-register"
+                                            "nickname" "unif4-nick"
+                                            "domain" "bitecho.org"}
+                                           privkey)]
       (is (true? (get-in res [:response "ok"])))
       (is (or (seq (:net-envelopes res))
               (seq (:effects res)))
@@ -142,14 +141,14 @@
      (testing "replicate-published-pointer-async! reports explicit {:ok? false :status 403} to callback on HTTP 403"
        (let [{:keys [state privkey]} (make-test-node "f2-cap-pub")
              pub-res (hub-dispatch/handle-command state
-                                                {"cmd" "capability-publish"
-                                                 "subnet_id" "bitecho.org/lab-01"
-                                                 "capability_id" "cap-403-test"
-                                                 "capability_type" "storage/blob-pinning"
-                                                 "price_echo" 10
-                                                 "burn_floor" 1
-                                                 "seq" 1}
-                                                privkey)
+                                                  {"cmd" "capability-publish"
+                                                   "subnet_id" "bitecho.org/lab-01"
+                                                   "capability_id" "cap-403-test"
+                                                   "capability_type" "storage/blob-pinning"
+                                                   "price_echo" 10
+                                                   "burn_floor" 1
+                                                   "seq" 1}
+                                                  privkey)
              st-atom (atom (:state pub-res))
              cb-arg (atom ::not-called)]
          (with-redefs [node-main/http-post-bytes-detailed!
@@ -171,14 +170,14 @@
      (testing "FIX-CAPABILITY-PUBLISH-STORAGE-RPC: capability-publish uses signed storage-rpc-put-artifact! instead of raw HTTP /artifact/v1/blob"
        (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc")
              pub-res (-> (hub-dispatch/handle-command state
-                                                    {"cmd" "capability-publish"
-                                                     "subnet_id" "bitecho.org/lab-01"
-                                                     "capability_id" "cap-rpc-test"
-                                                     "capability_type" "storage/blob-pinning"
-                                                     "price_echo" 10
-                                                     "burn_floor" 1
-                                                     "seq" 1}
-                                                    privkey)
+                                                      {"cmd" "capability-publish"
+                                                       "subnet_id" "bitecho.org/lab-01"
+                                                       "capability_id" "cap-rpc-test"
+                                                       "capability_type" "storage/blob-pinning"
+                                                       "price_echo" 10
+                                                       "burn_floor" 1
+                                                       "seq" 1}
+                                                      privkey)
                          (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey}))
              st-atom (atom (:state pub-res))
              rpc-calls (atom [])
@@ -209,14 +208,14 @@
      (testing "FIX-CAPABILITY-PUBLISH-STORAGE-RPC: HTTP 402 enforcement error fails closed loudly without legacy HTTP fallback"
        (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc-402")
              pub-res (-> (hub-dispatch/handle-command state
-                                                    {"cmd" "capability-publish"
-                                                     "subnet_id" "bitecho.org/lab-01"
-                                                     "capability_id" "cap-rpc-402"
-                                                     "capability_type" "storage/blob-pinning"
-                                                     "price_echo" 10
-                                                     "burn_floor" 1
-                                                     "seq" 1}
-                                                    privkey)
+                                                      {"cmd" "capability-publish"
+                                                       "subnet_id" "bitecho.org/lab-01"
+                                                       "capability_id" "cap-rpc-402"
+                                                       "capability_type" "storage/blob-pinning"
+                                                       "price_echo" 10
+                                                       "burn_floor" 1
+                                                       "seq" 1}
+                                                      privkey)
                          (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey}))
              st-atom (atom (:state pub-res))
              raw-http-calls (atom 0)
@@ -238,14 +237,14 @@
      (testing "Rule 5 (Prism L1/L2): non-enforce Storage RPC transport error fallback emits counted :capability-publish-legacy-http-fallback diagnostic"
        (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc-fallback")
              pub-res (-> (hub-dispatch/handle-command state
-                                                    {"cmd" "capability-publish"
-                                                     "subnet_id" "bitecho.org/lab-01"
-                                                     "capability_id" "cap-rpc-fb"
-                                                     "capability_type" "storage/blob-pinning"
-                                                     "price_echo" 10
-                                                     "burn_floor" 1
-                                                     "seq" 1}
-                                                    privkey)
+                                                      {"cmd" "capability-publish"
+                                                       "subnet_id" "bitecho.org/lab-01"
+                                                       "capability_id" "cap-rpc-fb"
+                                                       "capability_type" "storage/blob-pinning"
+                                                       "price_echo" 10
+                                                       "burn_floor" 1
+                                                       "seq" 1}
+                                                      privkey)
                          (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey}))
              st-atom (atom (:state pub-res))
              raw-http-calls (atom 0)
@@ -309,14 +308,14 @@
                                                 :allowlist #{}})
           sub-st (core-subnet/init-subnet-instance pol)
           pub-res (hub-dispatch/handle-command state
-                                             {"cmd" "capability-publish"
-                                              "subnet_id" "bitecho.org/lab-01"
-                                              "capability_id" "cap-acl-01"
-                                              "capability_type" "storage/blob-pinning"
-                                              "price_echo" 10
-                                              "burn_floor" 1
-                                              "seq" 1}
-                                             privkey)
+                                               {"cmd" "capability-publish"
+                                                "subnet_id" "bitecho.org/lab-01"
+                                                "capability_id" "cap-acl-01"
+                                                "capability_type" "storage/blob-pinning"
+                                                "price_echo" 10
+                                                "burn_floor" 1
+                                                "seq" 1}
+                                               privkey)
           blob (get-in pub-res [:response "blob"])
           ptr (get-in pub-res [:response "pointer"])
           r-blob (core-subnet/reduce-subnet sub-st {:type :put-blob :blob blob :sender pubkey})

@@ -13,6 +13,7 @@
    - Caps serialized output (`<= 64 KiB`, `:truncated? true`) and scrubs secrets from outputs.
    - Auto-registers into `bitecho.economy.puzzle-ops/register-repl-runtime!` (0 new atoms)."
   (:require [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.fressian :as fressian]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [edamame.core :as edamame]
@@ -73,10 +74,6 @@
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
-
-(defn- utf8-byte-len [s]
-  #?(:clj (alength (.getBytes ^String s "UTF-8"))
-     :cljs (.-length (.encode (js/TextEncoder.) s))))
 
 (defn- bound-host-string
   "Caps raw host-op output string to `max-bytes` BEFORE secret redaction (`Axiom L2`)."
@@ -162,7 +159,7 @@
       (or (not (string? expr)) (str/blank? expr))
       {:ok? false :error :missing-sci-expr}
 
-      (> (utf8-byte-len expr) peer-rpc/max-sci-source-bytes)
+      (> (fressian/utf8-byte-len expr) peer-rpc/max-sci-source-bytes)
       {:ok? false :error :sci-expr-too-large :max-bytes peer-rpc/max-sci-source-bytes}
 
       :else
@@ -194,7 +191,7 @@
                             (throw (ex-info "SCI REPL wall-clock timeout" {:error :sci-eval-timeout})))
                         clean-val (peer-rpc/sanitize-repl-snapshot raw-val)
                         printed (peer-rpc/redact-string-secrets (pr-str clean-val))
-                        out-bytes (utf8-byte-len printed)
+                        out-bytes (fressian/utf8-byte-len printed)
                         trunc? (> out-bytes max-output-bytes)
                         final-str (if trunc?
                                     (subs printed 0 (min (count printed) max-output-bytes))

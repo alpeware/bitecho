@@ -14,18 +14,11 @@
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(def ^:private max-shell-log-entries 256)
 (def ^:private max-cas-entries 256)
 (def ^:private max-voted-epochs-floor 1024)
-
-(defn- conj-bounded
-  [v item]
-  (let [v' (conj (or v []) item)]
-    (if (> (count v') max-shell-log-entries)
-      (subvec v' (- (count v') max-shell-log-entries))
-      v')))
 
 (defn- thenable?
   [v]
@@ -48,7 +41,7 @@
   "Derives a per-principal namespaced browser storage key for durable `SC-4` state.
    Validates safe charset `[A-Za-z0-9._:-]+` and returns nil fail-closed otherwise."
   [principal-id]
-  (when (and (string? principal-id) (not (str/blank? principal-id)))
+  (when (schema/non-blank-str? principal-id)
     (let [trimmed (str/trim principal-id)]
       (when (re-matches #"^[A-Za-z0-9._:-]+$" trimmed)
         (str "bitecho.sc4.durable." trimmed)))))
@@ -59,7 +52,7 @@
               :level :diagnose
               :cause cause
               :detail detail}]
-    (swap! browser-atom update :telemetry conj-bounded diag)
+    (swap! browser-atom update :telemetry schema/conj-bounded diag)
     (when-let [f (:on-telemetry @browser-atom)]
       (try
         (f diag)
@@ -77,10 +70,10 @@
         (-> st
             (assoc :cas (assoc (dissoc cas evict-cid) cid payload))
             (assoc :cas-order (subvec order' 1))
-            (update :telemetry conj-bounded {:fx/type :fx/telemetry
-                                             :level :diagnose
-                                             :cause :browser-shell-cas-evicted
-                                             :detail evict-cid})))
+            (update :telemetry schema/conj-bounded {:fx/type :fx/telemetry
+                                                    :level :diagnose
+                                                    :cause :browser-shell-cas-evicted
+                                                    :detail evict-cid})))
       (-> st
           (assoc :cas (assoc cas cid payload))
           (assoc :cas-order order')))))
@@ -142,7 +135,7 @@
           (f fx)
           (catch :default ex
             (record-diagnose! browser-atom :on-stream-send-hook-failed (ex-message ex)))))
-      (swap! browser-atom update :sent-stream-frames conj-bounded fx))
+      (swap! browser-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
     (case (:op fx)
@@ -154,7 +147,7 @@
                (-> st
                    (update :cas dissoc (:cid fx))
                    (update :cas-order (fn [ord] (vec (remove #(= % (:cid fx)) (or ord []))))))))
-      (swap! browser-atom update :cas-ops conj-bounded fx))
+      (swap! browser-atom update :cas-ops schema/conj-bounded fx))
 
     :fx/persist
     (let [st @browser-atom
@@ -223,19 +216,19 @@
                                :error :persist-io-failed}])))))
 
     :fx/crypto
-    (swap! browser-atom update :crypto-requests conj-bounded fx)
+    (swap! browser-atom update :crypto-requests schema/conj-bounded fx)
 
     :fx/timer
-    (swap! browser-atom update :timers conj-bounded fx)
+    (swap! browser-atom update :timers schema/conj-bounded fx)
 
     :fx/telemetry
     (do
-      (swap! browser-atom update :telemetry conj-bounded fx)
+      (swap! browser-atom update :telemetry schema/conj-bounded fx)
       (when-let [f (:on-telemetry @browser-atom)]
         (try
           (f fx)
           (catch :default ex
-            (swap! browser-atom update :telemetry conj-bounded
+            (swap! browser-atom update :telemetry schema/conj-bounded
                    {:fx/type :fx/telemetry
                     :level :diagnose
                     :cause :on-telemetry-hook-failed

@@ -36,6 +36,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -50,13 +51,7 @@
 
 (declare decode-browser-wire-bounded)
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
-(defn- non-blank-str? [v] (and (string? v) (not (str/blank? v))))
-(defn kget
-  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first truthy value across `ks`)."
-  [m & ks]
-  (when (map? m)
-    (some #(try (get m %) (catch #?(:clj ClassCastException :cljs :default) _ nil)) ks)))
+(def kget "Re-export of `schema/kget`." schema/kget)
 
 (def max-diagnostic-events
   "Maximum number of diagnostic lifecycle events retained in bounded ring buffers."
@@ -93,7 +88,7 @@
 (defn- record-conn-diagnostic-event
   "Records a compact diagnostic event into `[:diagnostics :recent-events]` with monotonic `:event-seq`."
   [conn entry]
-  (let [next-seq (inc (long0 (get-in conn [:diagnostics :event-seq])))
+  (let [next-seq (inc (schema/long0 (get-in conn [:diagnostics :event-seq])))
         tagged (assoc entry :seq next-seq)]
     (-> conn
         (assoc-in [:diagnostics :event-seq] next-seq)
@@ -646,7 +641,7 @@
         mesh1 (assoc-in mesh0 [:peers pid] next-conn)
         mesh2 (reduce
                (fn [m de]
-                 (let [next-seq (inc (long0 (:event-seq m)))
+                 (let [next-seq (inc (schema/long0 (:event-seq m)))
                        entry (cond-> {:seq next-seq
                                       :peer-id pid
                                       :kind (:kind de)
@@ -693,16 +688,16 @@
                            d (:diagnostics c)]
                        [pid {:peer-id pid
                              :phase (or (:phase c) :idle)
-                             :generation (long0 (:generation c))
+                             :generation (schema/long0 (:generation c))
                              :last-error (:last-error d)
-                             :dropped (long0 (:dropped d))
-                             :ignored-stale (long0 (:ignored-stale d))
-                             :unsupported-format-dropped (long0 (:unsupported-format-dropped d))
-                             :background-throttled-events (long0 (:background-throttled-events d))
-                             :ice-disconnects (long0 (:ice-disconnects d))
-                             :ice-reconnects (long0 (:ice-reconnects d))
-                             :close-count (long0 (:close-count d))
-                             :dial-failures (long0 (:dial-failures d))
+                             :dropped (schema/long0 (:dropped d))
+                             :ignored-stale (schema/long0 (:ignored-stale d))
+                             :unsupported-format-dropped (schema/long0 (:unsupported-format-dropped d))
+                             :background-throttled-events (schema/long0 (:background-throttled-events d))
+                             :ice-disconnects (schema/long0 (:ice-disconnects d))
+                             :ice-reconnects (schema/long0 (:ice-reconnects d))
+                             :close-count (schema/long0 (:close-count d))
+                             :dial-failures (schema/long0 (:dial-failures d))
                              :last-ice-state (:last-ice-state d)
                              :last-connection-state (:last-connection-state d)
                              :recent-events (vec (or (:recent-events d) []))}])))
@@ -710,7 +705,7 @@
         open-peers (filterv #(= :open (get-in peer-summaries [% :phase])) sorted-pids)
         dialing-peers (filterv #(= :dialing (get-in peer-summaries [% :phase])) sorted-pids)
         closed-peers (filterv #(contains? #{:closed :degraded} (get-in peer-summaries [% :phase])) sorted-pids)
-        sum-field (fn [k] (reduce + 0 (map #(long0 (get-in peer-summaries [% k])) sorted-pids)))
+        sum-field (fn [k] (reduce + 0 (map #(schema/long0 (get-in peer-summaries [% k])) sorted-pids)))
         ice-disc (sum-field :ice-disconnects)
         ice-reconn (sum-field :ice-reconnects)
         close-cnt (sum-field :close-count)
@@ -735,7 +730,7 @@
         primary-peer (or (get peer-summaries "node1")
                          (when (seq sorted-pids) (get peer-summaries (first sorted-pids))))
         max-gen (if (seq sorted-pids)
-                  (apply max (map #(long0 (get-in peer-summaries [% :generation])) sorted-pids))
+                  (apply max (map #(schema/long0 (get-in peer-summaries [% :generation])) sorted-pids))
                   0)
         degraded? (if (and all-open? (nil? active-peer-err))
                     false
@@ -934,13 +929,13 @@
   [mesh-conns cause now-ms]
   (let [peers (or (:peers mesh-conns) {})]
     (mapv (fn [[pid pconn]]
-            (let [next-gen (inc (long0 (:generation pconn)))]
+            (let [next-gen (inc (schema/long0 (:generation pconn)))]
               {:peer-id pid
                :event {:type :close
                        :peer-id pid
                        :generation next-gen
                        :cause (or cause "disconnect")
-                       :timestamp-ms (long0 now-ms)}}))
+                       :timestamp-ms (schema/long0 now-ms)}}))
           (sort-by (comp str key) peers))))
 
 (def default-redial-max-attempts
@@ -1931,7 +1926,7 @@
   ([cache-effects node-atom opts]
    (when (seq cache-effects)
      (let [max-budget (long (or (:max-cache-bytes opts) cache/default-browser-max-cache-bytes))
-           max-hot (long0 (:max-hot-blobs opts))
+           max-hot (schema/long0 (:max-hot-blobs opts))
            st-snap (when node-atom
                      (let [v @node-atom]
                        (or (:light-state v) v)))
@@ -2172,17 +2167,17 @@
             (fn [st]
               (let [conns (or (:p2p-dial-conns st) {})
                     cur (get conns peer-pk)
-                    seq-gen (long0 (:p2p-dial-gen-seq st))
+                    seq-gen (schema/long0 (:p2p-dial-gen-seq st))
                     ev-type (:type event)]
                 (cond
                   (= :dial ev-type)
                   (let [base-conn (or cur (initial-conn-state {:peer-id peer-pk :subnet-id (or subnet-id (:subnet-id st))}))
-                        cur-gen (long0 (:generation base-conn))
+                        cur-gen (schema/long0 (:generation base-conn))
                         next-gen (inc (max cur-gen seq-gen))
                         [next-conn effs] (transition-conn base-conn (assoc event :generation next-gen))
                         [trimmed-conns evict-effs]
                         (if (and (not (contains? conns peer-pk)) (>= (count conns) cap))
-                          (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (long0 (:generation c))) conns))
+                          (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (schema/long0 (:generation c))) conns))
                                 close-eff (close-transport-effect (:transport old-conn) (:channel old-conn) "p2p-dial-conn-cap-evicted")]
                             [(dissoc conns old-pk)
                              (cond-> [{:type :diagnose :kind :p2p-dial-conn-cap-evicted :peer-id old-pk}]
@@ -2208,7 +2203,7 @@
 
                   :else
                   (let [[next-conn effs] (transition-conn cur event)
-                        high-gen (max seq-gen (long0 (:generation next-conn)))]
+                        high-gen (max seq-gen (schema/long0 (:generation next-conn)))]
                     (vreset! effects-box effs)
                     (if (= :closed (:phase next-conn))
                       (-> st
@@ -2230,10 +2225,10 @@
     (swap! node-atom
            (fn [st]
              (let [cur (get-in st [:p2p-dial-conns peer-pk])
-                   cur-gen (long0 (:generation cur))]
+                   cur-gen (schema/long0 (:generation cur))]
                (if (and cur (or (nil? expected-gen) (= cur-gen (long expected-gen))))
                  (-> st
-                     (assoc :p2p-dial-gen-seq (max (long0 (:p2p-dial-gen-seq st)) cur-gen))
+                     (assoc :p2p-dial-gen-seq (max (schema/long0 (:p2p-dial-gen-seq st)) cur-gen))
                      (update :p2p-dial-conns dissoc peer-pk))
                  st))))))
 
@@ -2688,7 +2683,7 @@
    Preserves Hive DEGRADED honesty: when `mesh-open-peers == 0` and only HTTPS relay
    fallback is active, keeps `:transport-healthy? false` and preserves `:connection-error`."
   [light-state {:keys [mesh-open-peers relay-fallback-active? connection-error mesh-connected?]}]
-  (let [open-peers (long0 mesh-open-peers)
+  (let [open-peers (schema/long0 mesh-open-peers)
         mesh-live? (or (pos? open-peers) (true? mesh-connected?))
         relay-fallback? (and (not mesh-live?) (boolean relay-fallback-active?))
         healthy? (and mesh-live? (nil? connection-error))]
@@ -2706,7 +2701,7 @@
    immediately switches reported transport back from `http-relay` to `webrtc`
    without requiring a hard refresh."
   [{:keys [open-peer-count relay-fallback-active? conn-transport relay-url user-disconnected?]}]
-  (let [open-n (long (max 0 (long0 open-peer-count)))
+  (let [open-n (long (max 0 (schema/long0 open-peer-count)))
         tr-name (when (or (keyword? conn-transport) (symbol? conn-transport) (string? conn-transport))
                   (let [s (name conn-transport)]
                     (when-not (or (str/blank? s) (= s "http-relay") (= s "disconnected")) s)))]
@@ -2715,7 +2710,7 @@
       (pos? open-n) (or tr-name "webrtc")
       (true? relay-fallback-active?) "http-relay"
       (some? tr-name) tr-name
-      (non-blank-str? relay-url) "http-relay"
+      (schema/non-blank-str? relay-url) "http-relay"
       :else "webrtc")))
 
 (defn disconnect-sessions-p2p
@@ -2748,7 +2743,7 @@
          lim (max 1 (long (or threshold default-consecutive-rpc-timeout-threshold)))]
      (if-not (and k (not (str/blank? k)))
        {:counts m :count 0 :redial? false}
-       (let [next-n (inc (long0 (get m k)))]
+       (let [next-n (inc (schema/long0 (get m k)))]
          (if (>= next-n lim)
            {:counts (assoc m k 0) :count next-n :redial? true}
            {:counts (assoc m k next-n) :count next-n :redial? false}))))))
@@ -3049,7 +3044,7 @@
 
 (defn- parse-semver-tuple
   [v]
-  (when (non-blank-str? v)
+  (when (schema/non-blank-str? v)
     (let [clean (-> (str/trim v)
                     (str/replace #"^v" "")
                     (str/split #"[-+]")
@@ -3135,15 +3130,15 @@
       (let [raw-sid (kget offer-or-id :session-id :sessionId :session_id :offer-id :offerId :id "session_id" "sessionId" "offer_id" "offerId" "id")
             sid (when (some? raw-sid) (str/trim (str raw-sid)))
             raw-x (kget offer-or-id :caller-x25519 :callerX25519 :caller-ephemeral-pub :callerEphemeralPub "caller-x25519" "caller_x25519" "caller-ephemeral-pub" "caller_ephemeral_pub")
-            has-x? (non-blank-str? raw-x)]
+            has-x? (schema/non-blank-str? raw-x)]
         (cond
-          (and (non-blank-str? sid) (contains? pending sid))
+          (and (schema/non-blank-str? sid) (contains? pending sid))
           {:mode :mesh-channel :session-id sid}
 
           has-x?
           {:mode :p2p-direct :offer offer-or-id :caller-x25519 raw-x}
 
-          (non-blank-str? sid)
+          (schema/non-blank-str? sid)
           {:mode :invalid :error "missing-x25519-key" :session-id sid}
 
           :else
@@ -3168,7 +3163,7 @@
          st (:state (hub-pers/reconcile-network-genesis-cid
                      raw-st
                      (or observed-genesis-cid (get-in raw-st [:bootstrap :network-genesis-cid]))))
-         curr-ep (long0 (:epoch st))
+         curr-ep (schema/long0 (:epoch st))
          acc-ep (long (or (get-in st [:account :finalized-epoch])
                           (get-in st [:account :finalized_epoch])
                           0))
@@ -3197,7 +3192,7 @@
 (defn select-browser-relay-urls
   "Pure helper selecting the ordered relay URLs for browser broadcast/envelope polling (BIP-027 S6.7)."
   [explicit-relay-url]
-  (if (non-blank-str? explicit-relay-url)
+  (if (schema/non-blank-str? explicit-relay-url)
     [(str/trim explicit-relay-url)]
     default-browser-relay-urls))
 
@@ -3213,8 +3208,8 @@
                                               (= (:state s) "open")
                                               (some? (:tx-key s)))))
                                (sort-by (fn [[sid s]]
-                                          [(long0 (:epoch s))
-                                           (long0 (:tx-seq s))
+                                          [(schema/long0 (:epoch s))
+                                           (schema/long0 (:tx-seq s))
                                            (str sid)])))]
       (first (last open-candidates)))))
 
@@ -3229,7 +3224,7 @@
      `:diagnose` `:webrtc-to-http-fallback` when transitioning out of an open WebRTC state."
   [poll-state {:keys [conn-phase open-mesh-peers instance-role]}]
   (let [st (or poll-state {:boot-catchup-done? false :last-webrtc-open? false :paused-ticks 0})
-        webrtc-open? (or (= :open conn-phase) (pos? (long0 open-mesh-peers)))]
+        webrtc-open? (or (= :open conn-phase) (pos? (schema/long0 open-mesh-peers)))]
     (cond
       (= :secondary instance-role)
       {:poll? false
@@ -3496,8 +3491,8 @@
    active `:p2p-channels` and `:p2p-liveness` so post-teardown re-dials never reset to gen 1
    after `:close-p2p-peer` dissocs the channel entry."
   [p2p-channels p2p-liveness peer-pk]
-  (let [ch-gen (long0 (get-in p2p-channels [peer-pk :generation]))
-        live-gen (long0 (get-in p2p-liveness [:peers peer-pk :generation]))]
+  (let [ch-gen (schema/long0 (get-in p2p-channels [peer-pk :generation]))
+        live-gen (schema/long0 (get-in p2p-liveness [:peers peer-pk :generation]))]
     (inc (max ch-gen live-gen))))
 
 (def ^:private p2p-reply-expecting-types
@@ -3594,7 +3589,7 @@
 
 (defn- p2p-stale-event?
   [prev-peer ev-gen]
-  (let [cur-gen (long0 (:generation prev-peer))]
+  (let [cur-gen (schema/long0 (:generation prev-peer))]
     (and (some? ev-gen) (< (long ev-gen) cur-gen))))
 
 (defn transition-p2p-liveness
@@ -3604,7 +3599,7 @@
   [state event]
   (let [st0 (or state (initial-p2p-liveness-state))
         ev-type (:type event)
-        now-ms (long0 (:now-ms event))
+        now-ms (schema/long0 (:now-ms event))
         pid (:peer-pk event)
         sid (:session-id event)
         ev-gen (:generation event)
@@ -3616,7 +3611,7 @@
       (let [prev (get-in st0 [:peers pid])]
         (if (p2p-stale-event? prev ev-gen)
           (stale-drop prev)
-          (let [next-gen (max (long (or ev-gen 1)) (long0 (:generation prev)))]
+          (let [next-gen (max (long (or ev-gen 1)) (schema/long0 (:generation prev)))]
             [(assoc-in st0 [:peers pid]
                        {:peer-pk pid
                         :session-id (or sid (:session-id prev))
@@ -3648,7 +3643,7 @@
           [(assoc-in st0 [:peers pid]
                      (assoc prev
                             :last-tx-ms now-ms
-                            :unacked-count (inc (long0 (:unacked-count prev)))
+                            :unacked-count (inc (schema/long0 (:unacked-count prev)))
                             :unacked-since-ms (or (:unacked-since-ms prev) now-ms)))
            []]))
 
@@ -3714,7 +3709,7 @@
          (fn [[acc-st acc-effs] pk p]
            (if-not (= :open (:phase p))
              [acc-st acc-effs]
-             (let [unacked? (and (pos? (long0 (:unacked-count p)))
+             (let [unacked? (and (pos? (schema/long0 (:unacked-count p)))
                                  (some? (:unacked-since-ms p))
                                  (>= (- now-ms (long (:unacked-since-ms p))) stall-ms))
                    ice-timed-out? (and (= "disconnected" (:ice-state p))
@@ -3747,7 +3742,7 @@
       :reconnect-teardown
       (reduce-kv
        (fn [[acc-st acc-effs] pk p]
-         (let [next-gen (inc (long0 (:generation p)))
+         (let [next-gen (inc (schema/long0 (:generation p)))
                was-open? (= :open (:phase p))
                p' (assoc p
                          :generation next-gen
@@ -3795,7 +3790,7 @@
     (let [origin (when-let [[_ m] (re-find #"^(https?://[^/?#]+)" norm)]
                    (str/lower-case m))
           eff-allowed (into (or allowed-origins trusted-directory-origins)
-                            (when (non-blank-str? self-origin)
+                            (when (schema/non-blank-str? self-origin)
                               [(str/lower-case (str/replace (str/trim self-origin) #"/+$" ""))]))]
       (boolean
        (and origin
@@ -3805,7 +3800,7 @@
 (defn- ordered-directory-bases
   [primary-raw {:keys [self-origin allowed-origins]}]
   (let [norm-primary (normalize-valid-http-base-url primary-raw)
-        norm-self (when (non-blank-str? self-origin)
+        norm-self (when (schema/non-blank-str? self-origin)
                     (normalize-valid-http-base-url self-origin))
         cands [norm-primary
                norm-self
@@ -4217,8 +4212,8 @@
         dsa-pk (:mldsa65-pk-hex live)
         n64 (kp/normalize-pubkey-hex (or ed-pk (get-in node [:light-state :pubkey])
                                          (when-let [pk (get-in node [:keypair :public-key])] (basalt/bytes->hex pk))))]
-    (when (and (map? live) (not (non-blank-str? (:mldsa65-pk-sig live)))
-               (non-blank-str? dsa-pk) n64 (= 64 (count n64)))
+    (when (and (map? live) (not (schema/non-blank-str? (:mldsa65-pk-sig live)))
+               (schema/non-blank-str? dsa-pk) n64 (= 64 (count n64)))
       {:dsa-pk-hex dsa-pk :binding-bytes (pqc/mldsa65-pk-binding-bytes n64 dsa-pk)})))
 
 (defn attach-browser-live-mldsa65-pk-sig
@@ -4251,7 +4246,7 @@
                  :signer-pk pk-bytes
                  :signer-sk sk-bytes
                  :principal-id (or (:principal-id chk) (:principal-id live) exp-pid)}
-          (non-blank-str? (:mldsa65-pk-sig live))
+          (schema/non-blank-str? (:mldsa65-pk-sig live))
           (assoc :mldsa65-pk-sig (str/lower-case (str/trim (:mldsa65-pk-sig live)))))))))
 
 (defn build-browser-env2-opts
@@ -4273,11 +4268,11 @@
 
 (defn- browser-identity-aliases
   [id alias-reg]
-  (when (non-blank-str? id)
+  (when (schema/non-blank-str? id)
     (let [norm (str/lower-case (str/trim id))
           r (or (get-in alias-reg [:aliases norm])
                 (when (map? alias-reg) (principal/resolve-authoritative-id alias-reg norm)))
-          root (when (non-blank-str? r) (str/lower-case (str/trim r)))
+          root (when (schema/non-blank-str? r) (str/lower-case (str/trim r)))
           ids (if root [norm root] [norm])]
       (into (set ids) (mapcat #(principal/identity-alias-set % alias-reg) ids)))))
 
@@ -4340,7 +4335,7 @@
   "Returns unified wire-JSON Envelope v2 counter map for `getStatus()`."
   [light-st]
   (let [diag (or (:diagnostics light-st) {})
-        lv #(long0 (get %1 %2))
+        lv #(schema/long0 (get %1 %2))
         explicit (set (or (kget light-st :envelope-v2-explicit-cli-keys :explicit-env2-keys) #{}))
         pol (flags/resolve-effective-envelope-v2-policy
              (select-keys light-st [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
@@ -4557,7 +4552,7 @@
 (defn effective-dev-subnet
   "Returns non-blank `subnet-id` or defaults to `bitecho.org/dev`."
   [subnet-id]
-  (str (or (when (non-blank-str? subnet-id) subnet-id)
+  (str (or (when (schema/non-blank-str? subnet-id) subnet-id)
            "bitecho.org/dev")))
 
 (defn backup-list-match->pointer-map
@@ -4743,12 +4738,12 @@
   ([node] (resolve-browser-principal-summary node nil))
   ([node pubkey-hex]
    (let [light-st (when (map? node) (:light-state node))
-         ls-pid (when (non-blank-str? (:principal-id light-st))
+         ls-pid (when (schema/non-blank-str? (:principal-id light-st))
                   (str/trim (:principal-id light-st)))
          ls-alg (let [a (:sig-alg light-st)]
                   (cond
                     (keyword? a) (name a)
-                    (non-blank-str? a) (str/trim a)
+                    (schema/non-blank-str? a) (str/trim a)
                     :else nil))
          eff-pk (or pubkey-hex
                     (:pubkey light-st)
@@ -4760,8 +4755,8 @@
                (verify-live-mldsa65-principal-binding ls-pid live eff-pk))
          live-ok? (true? (:ok? chk))
          live-pid (when live-ok?
-                    (or (when (non-blank-str? (:principal-id chk)) (:principal-id chk))
-                        (when (non-blank-str? (:principal-id live)) (:principal-id live))
+                    (or (when (schema/non-blank-str? (:principal-id chk)) (:principal-id chk))
+                        (when (schema/non-blank-str? (:principal-id live)) (:principal-id live))
                         (when-let [pk (kget live :mldsa65-pk-hex :public-key)]
                           (let [d (try (principal/derive-principal-id :mldsa65 pk)
                                        (catch #?(:clj Throwable :cljs :default) _ nil))]
@@ -4791,13 +4786,13 @@
    any stale self-signed `vdac-browser-storage-*` entry whose `:holder` disagrees with `eff-holder`."
   [dacs entry eff-holder]
   (let [base (if (map? dacs) dacs {})
-        kept (if (and (non-blank-str? eff-holder) (seq entry))
+        kept (if (and (schema/non-blank-str? eff-holder) (seq entry))
                (into {}
                      (remove (fn [[k v]]
                                (and (str/starts-with? (str k) "vdac-browser-storage-")
                                     (not (contains? entry k))
                                     (map? v)
-                                    (non-blank-str? (:holder v))
+                                    (schema/non-blank-str? (:holder v))
                                     (not (principal/principal-equal? eff-holder (:holder v))))))
                      base)
                base)]
@@ -4826,7 +4821,7 @@
         eff-pk-sig (or (:mldsa65-pk-sig base)
                        (when (map? eff-signer0) (:mldsa65-pk-sig eff-signer0))
                        (when (map? node) (get-in node [:live-mldsa65 :mldsa65-pk-sig])))
-        eff-signer (if (and (map? eff-signer0) (non-blank-str? eff-pk-sig))
+        eff-signer (if (and (map? eff-signer0) (schema/non-blank-str? eff-pk-sig))
                      (assoc eff-signer0 :mldsa65-pk-sig (str/lower-case (str/trim eff-pk-sig)))
                      eff-signer0)]
     (cond-> (merge {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-enforce? true}
@@ -4869,7 +4864,7 @@
                  :user-disconnected? user-disconnected?})
         src (if has-mesh-peers? mesh-summary diag)
         g0 #(or (get src %) 0)
-        eff-gen (long0 (if has-mesh-peers? (:generation mesh-summary) (:generation conn)))
+        eff-gen (schema/long0 (if has-mesh-peers? (:generation mesh-summary) (:generation conn)))
         eff-last-err (:last-error src)
         eff-dropped (g0 :dropped)
         eff-stale (g0 :ignored-stale)
@@ -4935,11 +4930,11 @@
                        "iceReconnects" (g0 :ice-reconnects)
                        "closeCount" (g0 :close-count)
                        "dialFailures" (g0 :dial-failures)
-                       "eventListenerErrors" (long0 (:event-listener-errors diag))
-                       "cidMismatch" (long0 (:cid-mismatch diag))
+                       "eventListenerErrors" (schema/long0 (:event-listener-errors diag))
+                       "cidMismatch" (schema/long0 (:cid-mismatch diag))
                        "lastIceState" (:last-ice-state src)
                        "lastConnectionState" (:last-connection-state src)
-                       "totalPeers" (long0 (:total-peers mesh-summary))
+                       "totalPeers" (schema/long0 (:total-peers mesh-summary))
                        "openPeers" connected-nodes
                        "dialingPeers" dialing-nodes
                        "closedPeers" closed-nodes
@@ -4970,9 +4965,9 @@
    `\"error\"` string alongside `\"http-<status>\"` instead of collapsing to bare `\"http-402\"`."
   [status body-text]
   (let [base (str "http-" status)
-        err-tok (when (non-blank-str? body-text)
+        err-tok (when (schema/non-blank-str? body-text)
                   (let [m (re-find #"\"error\"\s*:\s*\"([^\"\\]+)\"" body-text)]
-                    (when (and (vector? m) (non-blank-str? (second m)))
+                    (when (and (vector? m) (schema/non-blank-str? (second m)))
                       (str/trim (second m)))))]
     (if err-tok
       (str base ":" err-tok)
@@ -5176,11 +5171,11 @@
                          :expected-nonce nonce
                          :trusted-validators trusted
                          :min-network-generation (:network-generation light-st)
-                         :min-finalized-epoch (long0 (:min-finalized-epoch opts-map))}
+                         :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts-map))}
             q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
         (if (:ok? q-res)
           (let [snap (:snapshot q-res)
-                fin-ep (long0 (:finalized-epoch snap))
+                fin-ep (schema/long0 (:finalized-epoch snap))
                 next-st (-> (hub-sync/apply-verified-chain-state-snapshot light-st0 snap)
                             (assoc :epoch fin-ep :epoch-initialized? true))]
             {:updated? true
@@ -5362,10 +5357,10 @@
      :rpc-base rpc-base
      :prefer-rpc? (boolean (and (not (safe-false? :prefer-storage-rpc?))
                                 (not (safe-false? "preferStorageRpc"))
-                                (non-blank-str? expected-cid)
-                                (non-blank-str? rpc-pk)
+                                (schema/non-blank-str? expected-cid)
+                                (schema/non-blank-str? rpc-pk)
                                 (some? rpc-sk)
-                                (non-blank-str? rpc-base)))}))
+                                (schema/non-blank-str? rpc-base)))}))
 
 (defn plan-remote-artifact-fallback
   "Pure planner for browser `fetch-remote-artifact-fallback!`: validates explicit base URL,
@@ -5456,7 +5451,7 @@
   [opts-map light-state anchor-pubkey default-petnames]
   (let [local-pk (or (:pubkey light-state) anchor-pubkey)
         raw-claimant (or (kget opts-map :claimant-pubkey :claimantPubkey :claimant_pubkey :pubkey) local-pk)
-        claimant-pk (when (non-blank-str? raw-claimant)
+        claimant-pk (when (schema/non-blank-str? raw-claimant)
                       (let [trimmed (str/trim raw-claimant)
                             low (str/lower-case trimmed)]
                         (or (kget (:petnames light-state) trimmed)
@@ -5480,7 +5475,7 @@
     (cond
       (vector? raw-q) (if (> (count (pr-str raw-q)) tracker-dashboard/max-tracker-query-chars) :invalid-query raw-q)
       (and (string? raw-q) (> (count raw-q) tracker-dashboard/max-tracker-query-chars)) :invalid-query
-      (non-blank-str? raw-q) (try (read-edn-fn raw-q) (catch #?(:clj Exception :cljs :default) _ :invalid-query))
+      (schema/non-blank-str? raw-q) (try (read-edn-fn raw-q) (catch #?(:clj Exception :cljs :default) _ :invalid-query))
       :else nil)))
 
 (defn format-tracker-live-fold-response

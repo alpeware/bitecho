@@ -25,7 +25,7 @@
 (defn- make-node
   [seed & [{:keys [balance] :or {balance 0}}]]
   (let [kp (crypto/generate-keypair seed)
-        pk (str/lower-case (fressian/bytes->hex (:public kp)))]
+        pk (fressian/bytes->hex (:public kp))]
     {:pubkey pk
      :privkey (:private kp)
      :state (-> (hub-pers/init-light-state {:pubkey-hex pk}

@@ -34,7 +34,7 @@
         ed-kp (crypto/pure-ed25519-keypair ed-seed)
         ed-pub-bytes (:public ed-kp)
         ed-priv-bytes (:private ed-kp)
-        ed-pub-hex (str/lower-case (basalt/bytes->hex ed-pub-bytes))
+        ed-pub-hex (basalt/bytes->hex ed-pub-bytes)
         dsa-seed (make-deterministic-bytes-32 (str "step2b-mldsa65-" idx))
         dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))]
@@ -47,7 +47,7 @@
      :mldsa65-seed dsa-seed
      :mldsa65-keypair {:public-key (:public-key dsa-kp)
                        :private-key (:private-key dsa-kp)
-                       :pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+                       :pk-hex (basalt/bytes->hex (:public-key dsa-kp))
                        :principal-id pid}
      :principal-id pid
      :kdesc {:alg :mldsa65
@@ -66,7 +66,7 @@
                 (let [ed-seed (make-deterministic-bytes-32 (str "ks-ed-" label))
                       dsa-seed (make-deterministic-bytes-32 (str "ks-dsa-" label))
                       ed-kp (crypto/pure-ed25519-keypair ed-seed)
-                      pk-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+                      pk-hex (basalt/bytes->hex (:public ed-kp))
                       passphrase (str "pw-" label)
                       orig-meta {:cert-pem (str "CERT-" label)
                                  :key-pem (str "KEY-" label)
@@ -113,7 +113,7 @@
   (testing "wrong passphrase and corrupt existing mldsa65 seed fail closed without overwriting"
     (let [ed-seed (make-deterministic-bytes-32 "fail-closed-ed")
           ed-kp (crypto/pure-ed25519-keypair ed-seed)
-          pk-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+          pk-hex (basalt/bytes->hex (:public ed-kp))
           ks-good (kp/seal-keystore-edn {:pubkey pk-hex
                                          :seed-bytes ed-seed
                                          :passphrase "correct-pw"

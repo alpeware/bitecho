@@ -29,7 +29,7 @@
   (let [kp (crypto/generate-keypair)
         pub (or (:public kp) (:public-key kp))
         priv (or (:private kp) (:private-key kp))
-        spki-hex (str/lower-case (basalt/bytes->hex pub))
+        spki-hex (basalt/bytes->hex pub)
         raw-hex (if (and (= 88 (count spki-hex))
                          (str/starts-with? spki-hex "302a300506032b6570032100"))
                   (subs spki-hex 24)
@@ -41,15 +41,15 @@
 (defn- make-broadcast-relay-envelope
   [actor subnet-id text seq-num burn-amt]
   (let [st0 (-> (hub-pers/init-light-state {:pubkey (:spki-hex actor)}
-                                             {:subnet-id subnet-id
-                                              :epoch (+ 10 (long seq-num))
-                                              :economy-enabled? false})
+                                           {:subnet-id subnet-id
+                                            :epoch (+ 10 (long seq-num))
+                                            :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
         res (hub-msg/prepare-broadcast st0
-                                          {"subnet_id" subnet-id
-                                           "text" text
-                                           "burn" burn-amt}
-                                          (:priv actor))]
+                                       {"subnet_id" subnet-id
+                                        "text" text
+                                        "burn" burn-amt}
+                                       (:priv actor))]
     (fressian/encode-wire (first (:net-envelopes res)))))
 
 (defn- make-encrypted-broadcast-relay-envelope

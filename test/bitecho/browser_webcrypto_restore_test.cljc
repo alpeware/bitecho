@@ -98,10 +98,10 @@
               (let [orig-idb (gobj/get js/globalThis "indexedDB")
                     mock-idb (make-mock-idb)
                     kp-ed (crypto/generate-keypair)
-                    spki-hex (str/lower-case (basalt/bytes->hex (:public kp-ed)))
+                    spki-hex (basalt/bytes->hex (:public kp-ed))
                     raw-hex (subs spki-hex 24) ;; 64-hex raw Ed25519 pubkey
                     other-kp (crypto/generate-keypair)
-                    other-spki (str/lower-case (basalt/bytes->hex (:public other-kp)))
+                    other-spki (basalt/bytes->hex (:public other-kp))
                     dom-sec (js/Uint8Array. 32)
                     _ (dotimes [i 32] (aset dom-sec i (+ 7 i)))
                     na-refresh (atom {:pubkey spki-hex

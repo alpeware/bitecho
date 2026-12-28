@@ -13,7 +13,6 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as chunk-const]
-            [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -32,14 +31,6 @@
                (aset arr i (mod (+ seed-byte (* i 31)) 256)))
              arr)))
 
-(defn- slice-bytes
-  [bs start end]
-  #?(:clj (let [n (- end start)
-                out (byte-array n)]
-            (System/arraycopy bs (int start) out 0 (int n))
-            out)
-     :cljs (.slice bs start end)))
-
 (defn- bytes-equal?
   [a b]
   (and (= (fressian/count-bytes a) (fressian/count-bytes b))
@@ -55,7 +46,7 @@
         plan (chunk-const/plan-chunk-slices total-len cs)
         _ (assert (:ok? plan) (pr-str plan))
         chunk-entries (mapv (fn [{:keys [index offset size]}]
-                              (let [cbs (slice-bytes full-bytes offset (+ offset size))
+                              (let [cbs (fressian/slice-bytes full-bytes offset (+ offset size))
                                     cid (deploy/sha256-hex cbs)]
                                 {:index index
                                  :size size
@@ -81,7 +72,7 @@
 
 (defn- make-signed-pointer
   [kp {:keys [seq target-version code-target-cid light-node-cid light-node-manifest-cid chunk-manifest-cid]}]
-  (let [pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+  (let [pub-hex (basalt/bytes->hex (:public kp))
         priv-bytes (:private kp)
         base (cond-> {:seq (long seq)
                       :activate-at-epoch 100
@@ -124,7 +115,7 @@
 (deftest direct-chunk-manifest-blob-response-reassembles-and-stages-test
   (testing "When :blob-fetched returns a valid BIP-017a chunk manifest matching :target-cid, reducer fetches all chunks, verifies SHA-256, and stages exact reassembled bundle"
     (let [kp (crypto/generate-keypair "updater-chunk-direct-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           fix (build-chunked-bundle-fixture (+ (* 2 chunk-const/min-chunk-bytes) 1234) 17 pub-hex)
           ptr (make-signed-pointer kp {:seq 2
                                        :target-version "0.23.29"
@@ -175,7 +166,7 @@
 (deftest manifest-cid-404-fallback-reassembles-without-preseeded-unchunked-blob-test
   (testing "When unchunked :target-cid 404s across all relays, reducer falls back to :light-node-manifest-cid and reassembles chunks end-to-end"
     (let [kp (crypto/generate-keypair "updater-chunk-404-fallback-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           fix (build-chunked-bundle-fixture (+ chunk-const/min-chunk-bytes 777) 42 pub-hex)
           ptr (make-signed-pointer kp {:seq 3
                                        :target-version "0.23.29"
@@ -228,7 +219,7 @@
 
 (deftest chunk-manifest-tamper-and-corrupt-chunk-fail-closed-test
   (let [kp (crypto/generate-keypair "updater-chunk-tamper-seed")
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         fix-good (build-chunked-bundle-fixture (+ chunk-const/min-chunk-bytes 512) 9 pub-hex)
         fix-other (build-chunked-bundle-fixture (+ chunk-const/min-chunk-bytes 512) 99 pub-hex)
         ptr (make-signed-pointer kp {:seq 4
@@ -306,7 +297,7 @@
                  inject-retry? gen/boolean
                  inject-stale? gen/boolean]
                 (let [kp (crypto/generate-keypair (str "updater-prop-" seed-byte))
-                      pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                      pub-hex (basalt/bytes->hex (:public kp))
                       total-len (+ (* extra-chunks chunk-const/min-chunk-bytes) tail-bytes)
                       fix (build-chunked-bundle-fixture total-len seed-byte pub-hex)
                       ptr (make-signed-pointer kp {:seq 10

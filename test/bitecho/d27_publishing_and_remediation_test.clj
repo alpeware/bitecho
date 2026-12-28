@@ -22,6 +22,7 @@
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -38,15 +39,9 @@
 (defn- test-keypair []
   (crypto/generate-keypair))
 
-(defn- kp->pk-hex [kp]
-  (basalt/bytes->hex (or (:public kp) (:public-key kp))))
-
-(defn- kp->sk [kp]
-  (or (:private kp) (:private-key kp)))
-
 (defn- make-signed-snapshot [val-kp target-pk balance spendable seq-num deps fin-epoch]
-  (let [val-pk (kp->pk-hex val-kp)
-        val-sk (kp->sk val-kp)
+  (let [val-pk (env2-h/kp->pk-hex val-kp)
+        val-sk (env2-h/kp->sk val-kp)
         raw-map {:pubkey target-pk
                  :finalized-epoch fin-epoch
                  :balance balance
@@ -65,9 +60,9 @@
 (deftest test-f-d27-7-quorum-5-of-6-supermajority
   (testing "5 validators agree and 1 dissents at same epoch: supermajority passes"
     (let [target-kp (test-keypair)
-          target-pk (kp->pk-hex target-kp)
+          target-pk (env2-h/kp->pk-hex target-kp)
           validators (repeatedly 6 test-keypair)
-          trusted-pks (set (map kp->pk-hex validators))
+          trusted-pks (set (map env2-h/kp->pk-hex validators))
           ;; 5 validators agree on state A at epoch 100
           snaps-agree (mapv (fn [vk]
                               (make-signed-snapshot vk target-pk 10000 10000 5 ["tx1"] 100))
@@ -86,9 +81,9 @@
 
   (testing "3-3 split at same epoch: fails with validator-state-disagreement"
     (let [target-kp (test-keypair)
-          target-pk (kp->pk-hex target-kp)
+          target-pk (env2-h/kp->pk-hex target-kp)
           validators (repeatedly 6 test-keypair)
-          trusted-pks (set (map kp->pk-hex validators))
+          trusted-pks (set (map env2-h/kp->pk-hex validators))
           snaps-a (mapv #(make-signed-snapshot % target-pk 10000 10000 5 ["tx1"] 100) (take 3 validators))
           snaps-b (mapv #(make-signed-snapshot % target-pk 8000 8000 4 [] 100) (drop 3 validators))
           all-snaps (into snaps-a snaps-b)
@@ -107,9 +102,9 @@
                  bal-b (gen/choose 6000 9000)
                  agree-count (gen/choose 4 6)]
                 (let [target-kp (test-keypair)
-                      target-pk (kp->pk-hex target-kp)
+                      target-pk (env2-h/kp->pk-hex target-kp)
                       validators (vec (repeatedly 6 test-keypair))
-                      trusted-pks (set (map kp->pk-hex validators))
+                      trusted-pks (set (map env2-h/kp->pk-hex validators))
                       agree-snaps (mapv #(make-signed-snapshot % target-pk bal-a bal-a 1 [] 100) (take agree-count validators))
                       dissent-snaps (mapv #(make-signed-snapshot % target-pk bal-b bal-b 2 [] 100) (drop agree-count validators))
                       all-snaps (into agree-snaps dissent-snaps)
@@ -128,8 +123,8 @@
 (deftest test-f-d27-8-credited-tx-ids-hydration-prevents-double-credit
   (testing "apply-verified-chain-state-snapshot populates :credited-tx-ids from :deps"
     (let [kp (test-keypair)
-          pk (kp->pk-hex kp)
-          sk (kp->sk kp)
+          pk (env2-h/kp->pk-hex kp)
+          sk (env2-h/kp->sk kp)
           initial-state (hub-pers/init-light-state {:pubkey pk :pubkey-hex pk :privkey sk} {})
           snapshot {:finalized-epoch 50
                     :balance 25000
@@ -144,10 +139,10 @@
 
   (testing "handle-wire-transfer ignores transfer already in :credited-tx-ids"
     (let [sender-kp (test-keypair)
-          sender-pk (kp->pk-hex sender-kp)
+          sender-pk (env2-h/kp->pk-hex sender-kp)
           rcpt-kp (test-keypair)
-          rcpt-pk (kp->pk-hex rcpt-kp)
-          rcpt-sk (kp->sk rcpt-kp)
+          rcpt-pk (env2-h/kp->pk-hex rcpt-kp)
+          rcpt-sk (env2-h/kp->sk rcpt-kp)
           st0 (hub-pers/init-light-state {:pubkey rcpt-pk :pubkey-hex rcpt-pk :privkey rcpt-sk} {})
           snapshot {:finalized-epoch 10
                     :balance 5000
@@ -200,10 +195,10 @@
 (deftest test-f-d27-12-recipient-first-unicast-filter-before-epoch-skew
   (testing "Third-party node drops unicast offer without emitting epoch-skew-dropped"
     (let [node-kp (test-keypair)
-          node-pk (kp->pk-hex node-kp)
-          node-sk (kp->sk node-kp)
+          node-pk (env2-h/kp->pk-hex node-kp)
+          node-sk (env2-h/kp->sk node-kp)
           other-kp (test-keypair)
-          other-pk (kp->pk-hex other-kp)
+          other-pk (env2-h/kp->pk-hex other-kp)
           st0 (assoc (hub-pers/init-light-state {:pubkey node-pk :pubkey-hex node-pk :privkey node-sk} {})
                      :epoch 100 :epoch-initialized? true)
           ;; Unicast channel-offer addressed to other-pk with wildly skewed epoch 1
@@ -253,11 +248,11 @@
 (deftest test-p2p-half-open-redial-on-incoming-offer
   (testing "handle-wire-p2p-offer attaches :p2p-dial with :force-redial? true when already connected"
     (let [local-kp (test-keypair)
-          local-pk (kp->pk-hex local-kp)
-          local-sk (kp->sk local-kp)
+          local-pk (env2-h/kp->pk-hex local-kp)
+          local-sk (env2-h/kp->sk local-kp)
           peer-kp (test-keypair)
-          peer-pk (kp->pk-hex peer-kp)
-          peer-sk (kp->sk peer-kp)
+          peer-pk (env2-h/kp->pk-hex peer-kp)
+          peer-sk (env2-h/kp->sk peer-kp)
           sid "test-session-sid-1"
           st0 (-> (hub-pers/init-light-state {:pubkey local-pk :pubkey-hex local-pk :privkey local-sk} {})
                   (assoc-in [:sessions sid] {:session-id sid
@@ -300,8 +295,8 @@
 (deftest test-exec-status-auto-sync-diagnostics
   (testing "exec-status includes auto_sync_last_error separately from connection_error"
     (let [kp (test-keypair)
-          pk (kp->pk-hex kp)
-          sk (kp->sk kp)
+          pk (env2-h/kp->pk-hex kp)
+          sk (env2-h/kp->sk kp)
           st0 (-> (hub-pers/init-light-state {:pubkey pk :pubkey-hex pk :privkey sk} {})
                   (assoc :connected? true
                          :connection-error nil
@@ -322,8 +317,8 @@
   (let [temp-dir (Files/createTempDirectory "d27-http-test-" (into-array java.nio.file.attribute.FileAttribute []))
         state-dir (.toFile temp-dir)
         kp (test-keypair)
-        pk (kp->pk-hex kp)
-        sk (kp->sk kp)
+        pk (env2-h/kp->pk-hex kp)
+        sk (env2-h/kp->sk kp)
         policy (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                             :trust-anchors #{pk}
                                             :threshold 1})

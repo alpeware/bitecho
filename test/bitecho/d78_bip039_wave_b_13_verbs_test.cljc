@@ -20,7 +20,7 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -30,7 +30,7 @@
 
 (defn- make-id [seed]
   (let [kp (crypto/generate-keypair seed)
-        pk (str/lower-case (fressian/bytes->hex (:public kp)))]
+        pk (fressian/bytes->hex (:public kp))]
     {:pubkey-hex pk :pubkey pk :privkey-bytes (:private kp)}))
 
 (deftest bip039-wave-b-13-canonical-verbs-and-public-help-test

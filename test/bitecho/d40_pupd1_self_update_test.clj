@@ -48,7 +48,7 @@
 
 (defn- make-signed-update-pointer
   [kp {:keys [seq target-version code-target-cid light-node-cid full-node-cid]}]
-  (let [pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+  (let [pub-hex (basalt/bytes->hex (:public kp))
         priv-bytes (:private kp)
         base (cond-> {:seq (long seq)
                       :activate-at-epoch 100
@@ -65,7 +65,7 @@
 (deftest s-d40-1-pupd1-lifecycle-pin-rollback-and-node-wiring-test
   (testing "S-D40-1: pure P-UPD-1 reducer enforces pin-version, hash verification, stale-gen rejection, and LKG rollback"
     (let [kp (crypto/generate-keypair "d40-pupd1-test-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           payload-bytes (fressian/utf8->bytes "// bitecho v0.23.18 bundle")
           good-cid (deploy/sha256-hex payload-bytes)
           bad-bytes (fressian/utf8->bytes "// tampered bundle")
@@ -138,7 +138,7 @@
       (is (str/includes? browser-src "\"startAutoUpdater\""))))
   (testing "S-D40-2 / RELEASE.md §5: monotonic :seq gate accepts higher :seq + distinct CID regardless of semver, no-ops equal :seq + same CID, and refuses lower :seq"
     (let [kp (crypto/generate-keypair "d40-same-ver-cid-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           cur-cid "0000000000000000000000000000000000000000000000000000000000000001"
           new-cid "0000000000000000000000000000000000000000000000000000000000000002"
           st0 (deploy/init-light-updater-state {:node-id "axiom"

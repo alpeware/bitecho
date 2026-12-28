@@ -80,9 +80,8 @@
      :allowed-aaguids #{"9f727d30-6595-4809-baee-08879813b2c9"}
      :allowed-fmts #{"tpm" "packed"}}}})
 
-(defn- normalize-pubkey-hex
-  [pk]
-  (principal/canonical-principal-id pk {:allow-v0? true}))
+(def ^:private normalize-pubkey-hex
+  #(principal/canonical-principal-id % {:allow-v0? true}))
 
 (defn- normalize-allowed-ops
   "Normalizes `:allowed-ops` to a set of keywords when present (preserving `nil` for legacy

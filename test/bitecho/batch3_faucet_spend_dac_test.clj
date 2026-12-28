@@ -8,13 +8,13 @@
    - Off-chain invite hashing, single-use claim, pre-claim revocation, and expiry
    - Emitted `:vault-spend-dac-issue` payload accepted directly by `bitecho.circles.vault/issue-vault-spend-dac`
      with zero consensus protocol changes."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.vault :as vault]
+  (:require [bitecho.circles.vault :as vault]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as http-shell]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -23,11 +23,6 @@
             [clojure.test.check.properties :as prop])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.net HttpURLConnection InetSocketAddress URL]))
-
-(defn- kp->pk-hex
-  [kp]
-  (let [pub (or (:public-key kp) (:public kp))]
-    (str/lower-case (if (string? pub) pub (basalt/bytes->hex pub)))))
 
 (defn- http-post-json
   [url payload-map]
@@ -68,8 +63,8 @@
                  cap-ech (gen/choose 100 50000)]
                 (let [faucet-kp (crypto/generate-keypair (str "b3-dis-faucet-" seed-int))
                       holder-kp (crypto/generate-keypair (str "b3-dis-holder-" seed-int))
-                      faucet-pk (kp->pk-hex faucet-kp)
-                      holder-pk (kp->pk-hex holder-kp)
+                      faucet-pk (env2-h/kp->pk-hex faucet-kp)
+                      holder-pk (env2-h/kp->pk-hex holder-kp)
                       now-ms 1796608000000
           ;; Default init-faucet-state MUST leave :spend-dac-endpoint-enabled? false
                       st0 (faucet/init-faucet-state
@@ -108,9 +103,9 @@
                 (let [faucet-kp (crypto/generate-keypair (str "b3-inv-faucet-" seed-int))
                       holder-kp (crypto/generate-keypair (str "b3-inv-holder-" seed-int))
                       other-kp (crypto/generate-keypair (str "b3-inv-other-" seed-int))
-                      faucet-pk (kp->pk-hex faucet-kp)
-                      holder-pk (kp->pk-hex holder-kp)
-                      other-pk (kp->pk-hex other-kp)
+                      faucet-pk (env2-h/kp->pk-hex faucet-kp)
+                      holder-pk (env2-h/kp->pk-hex holder-kp)
+                      other-pk (env2-h/kp->pk-hex other-kp)
                       net-uri "devnet.bitecho.org"
                       gen-cid "deadbeef"
                       vault-id "v-faucet-main"
@@ -271,9 +266,9 @@
                 (let [faucet-kp (crypto/generate-keypair (str "b3-hw-faucet-" seed-int))
                       hw-kp (crypto/generate-keypair (str "b3-hw-key-" seed-int))
                       holder-kp (crypto/generate-keypair (str "b3-hw-holder-" seed-int))
-                      faucet-pk (kp->pk-hex faucet-kp)
-                      hw-pk (kp->pk-hex hw-kp)
-                      holder-pk (kp->pk-hex holder-kp)
+                      faucet-pk (env2-h/kp->pk-hex faucet-kp)
+                      hw-pk (env2-h/kp->pk-hex hw-kp)
+                      holder-pk (env2-h/kp->pk-hex holder-kp)
                       net-uri "devnet.bitecho.org"
                       now-ms 1796608000000
                       ch0 (faucet/issue-faucet-challenge
@@ -355,8 +350,8 @@
   (testing "HTTP POST /faucet/v1/spend-dac is disabled by default (403) and works when opted in (200)"
     (let [faucet-kp (crypto/generate-keypair "b3-http-faucet")
           holder-kp (crypto/generate-keypair "b3-http-holder")
-          faucet-pk (kp->pk-hex faucet-kp)
-          holder-pk (kp->pk-hex holder-kp)
+          faucet-pk (env2-h/kp->pk-hex faucet-kp)
+          holder-pk (env2-h/kp->pk-hex holder-kp)
           ;; 1. Default server (faucet spend-dac endpoint disabled by default)
           srv-disabled (start-test-faucet-http-server
                         (atom (faucet/init-faucet-state {:network-uri "devnet.bitecho.org"}))

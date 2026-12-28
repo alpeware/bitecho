@@ -8,8 +8,7 @@
      `issue-peer-rpc-grant`, `issue-app-grant`, `issue-caretaker-grant`, `issue-read-grant`)
      with explicit `:vault-spend` hard-hold rejection (`:grant-vault-issuance-held`), legacy
      adapter chaining ban, and `clojure.test.check` authority-`<=` + MAX_SAFE_INTEGER checks."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
+  (:require [bitecho.config.flags :as flags]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -19,6 +18,7 @@
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             #?(:clj [clojure.java.io :as io])
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -32,22 +32,6 @@
 (def ^:private subnet-id "bitecho.org/dev")
 (def ^:private max-safe-int 9007199254740991)
 
-(defn- kp-from-seed
-  [b]
-  (let [seed #?(:clj (let [bs (byte-array 32)]
-                       (dotimes [i 32] (aset bs i (unchecked-byte (mod (+ b (* i 17)) 256))))
-                       bs)
-                :cljs (let [bs (js/Uint8Array. 32)]
-                        (dotimes [i 32] (aset bs i (mod (+ b (* i 17)) 256)))
-                        bs))
-        kp (crypto/generate-keypair seed)
-        spki-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pid (principal/canonical-principal-id (:principal-id (principal/derive-principal-id :ed25519 spki-hex)))]
-    {:public (:public kp)
-     :private (:private kp)
-     :spki-hex spki-hex
-     :pid pid}))
-
 (defn- mldsa-signer
   [prov]
   (let [kp (pqc/mldsa65-keygen prov)
@@ -59,7 +43,7 @@
 
 (defn- hybrid-signer
   [prov seed-b]
-  (let [ed (kp-from-seed seed-b)
+  (let [ed (env2-h/kp-from-seed seed-b)
         dsa (pqc/mldsa65-keygen prov)
         pk {:ed25519-pk (:public ed) :mldsa65-pk (:public-key dsa)}
         sk {:ed25519-sk (:private ed) :mldsa65-sk (:private-key dsa)}
@@ -75,8 +59,8 @@
 
 (deftest grant-revocation-ed25519-mldsa65-hybrid-roundtrip-test
   (let [prov (pqc/default-mldsa65-provider)
-        ed-issuer (kp-from-seed 13)
-        holder (kp-from-seed 21)
+        ed-issuer (env2-h/kp-from-seed 13)
+        holder (env2-h/kp-from-seed 21)
         dsa (mldsa-signer prov)
         hyb (hybrid-signer prov 37)]
     (testing "Ed25519 revocation signs, roundtrips EDN, verifies, and denies authorized?"
@@ -205,10 +189,10 @@
                                                              :require-pqc-identity? true}))))))))
 
 (deftest grant-revocation-security-and-monotonicity-test
-  (let [issuer (kp-from-seed 41)
-        holder (kp-from-seed 43)
-        anchor (kp-from-seed 47)
-        stranger (kp-from-seed 53)
+  (let [issuer (env2-h/kp-from-seed 41)
+        holder (env2-h/kp-from-seed 43)
+        anchor (env2-h/kp-from-seed 47)
+        stranger (env2-h/kp-from-seed 53)
         g (:grant (grant/issue-admission-grant
                    (:private issuer)
                    {:grant/issuer (:pid issuer)
@@ -320,9 +304,9 @@
         (is (= :revocation-state-stale (:error stale-auth)))))))
 
 (deftest wave-a-builders-and-hard-holds-test
-  (let [issuer (kp-from-seed 61)
-        holder (kp-from-seed 67)
-        stranger (kp-from-seed 71)
+  (let [issuer (env2-h/kp-from-seed 61)
+        holder (env2-h/kp-from-seed 67)
+        stranger (env2-h/kp-from-seed 71)
         prov (pqc/default-mldsa65-provider)
         dsa (mldsa-signer prov)
         base {:grant/issuer (:pid issuer)
@@ -375,9 +359,9 @@
                                     :trust-anchors #{(:pid issuer)}}}))))))))
 
 (deftest prop-wave-a-authority-narrowing-and-max-safe-int-test
-  (let [issuer (kp-from-seed 73)
-        holder (kp-from-seed 79)
-        delegate (kp-from-seed 83)]
+  (let [issuer (env2-h/kp-from-seed 73)
+        holder (env2-h/kp-from-seed 79)
+        delegate (env2-h/kp-from-seed 83)]
     (testing "test.check: attenuated Wave A child never exceeds parent authority window"
       (let [res (tc/quick-check
                  30
@@ -468,8 +452,8 @@
 
 (deftest gate-hh2a-grant-vault-spend-hardening-and-flags-test
   (let [prov (pqc/default-mldsa65-provider)
-        issuer (kp-from-seed 61)
-        holder (kp-from-seed 67)
+        issuer (env2-h/kp-from-seed 61)
+        holder (env2-h/kp-from-seed 67)
         dsa1 (mldsa-signer prov)
         dsa2 (mldsa-signer prov)
         base-vault-spec {:grant/kind :vault-spend

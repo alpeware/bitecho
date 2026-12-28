@@ -20,8 +20,6 @@
             #?(:cljs [bitecho.crypto.key-provider :as kp])
             #?(:cljs [bitecho.crypto.sealed :as sealed])
             [bitecho.fressian :as fressian]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.persistence :as hub-pers]
             [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -30,39 +28,6 @@
             #?(:cljs [goog.object :as gobj])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]])))
-
-(defn- make-test-identity
-  [seed-str]
-  (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
-        kp (crypto/generate-keypair seed)
-        pub-hex (basalt/bytes->hex (:public-key kp))
-        signer (env2-h/signer-for-key (:private-key kp))]
-    {:identity {:pubkey pub-hex
-                :pubkey-hex pub-hex
-                :pubkey-bytes (:public-key kp)
-                :privkey-bytes (:private-key kp)}
-     :pubkey-hex pub-hex
-     :principal-id (:principal-id signer)
-     :privkey-bytes (:private-key kp)}))
-
-(defn- make-signed-broadcast-gossip
-  [sender-id subnet-id burn-amt text]
-  (let [st0 (-> (hub-pers/init-light-state (:identity sender-id)
-                                           {:subnet-id subnet-id
-                                            :epoch 10
-                                            :economy-enabled? false})
-                (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (hub-msg/prepare-broadcast st0
-                                       {"subnet_id" subnet-id
-                                        "text" text
-                                        "burn" burn-amt}
-                                       (:privkey-bytes sender-id))
-        env0 (first (:net-envelopes res))
-        inner (assoc (fressian/decode-wire (get-in env0 [:event :message :payload]))
-                     :sender (:principal-id sender-id)
-                     :from (:principal-id sender-id))
-        env1 (assoc-in env0 [:event :message :payload] (fressian/encode-canonical inner))]
-    (env2-h/upgrade-env env1 (:privkey-bytes sender-id))))
 
 (defn- make-poll-event
   [caller-id subnets nonce ts-ms]
@@ -82,13 +47,13 @@
 
 (deftest u2-red-stranger-http-poll-must-not-read-private-subnet-broadcasts-test
   (testing "U2-RED: Fresh stranger polling with explicit private subnet, wildcard '*', or omitted subnets MUST get 0 private broadcasts"
-    (let [circle-member (make-test-identity "u2-circle-member")
-          stranger (make-test-identity "u2-fresh-stranger")
+    (let [circle-member (env2-h/make-relay-identity "u2-circle-member")
+          stranger (env2-h/make-relay-identity "u2-fresh-stranger")
           st0 (relay/init-relay-state
                {:subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
                                                       :read-policy :allowlist
                                                       :allowlist #{(:pubkey-hex circle-member) (:principal-id circle-member)}}}})
-          env (make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 "SECRET-CIRCLE-MSG")
+          env (env2-h/make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 "SECRET-CIRCLE-MSG")
           r-sub (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})
           _ (is (true? (:ok? r-sub)) "Circle member broadcast accepted")
           st1 (:state r-sub)]
@@ -102,9 +67,9 @@
 
 (deftest u3-red-webrtc-dc-fanout-must-not-bleed-private-broadcasts-to-strangers-test
   (testing "U3-RED: mesh/plan-relay-agent-forward MUST NOT forward private subnet broadcasts to unconnected/stranger DataChannels"
-    (let [circle-member (make-test-identity "u3-circle-member")
-          stranger (make-test-identity "u3-stranger-dc")
-          env (make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 "SECRET-DC-MSG")
+    (let [circle-member (env2-h/make-relay-identity "u3-circle-member")
+          stranger (env2-h/make-relay-identity "u3-stranger-dc")
+          env (env2-h/make-signed-broadcast-gossip circle-member "bitecho.org/team" 0 "SECRET-DC-MSG")
           wire-bytes (fressian/encode-canonical env)
           agent-conns {(:pubkey-hex circle-member) {:channel-id "dc-member"
                                                     :subscribed-subnets #{"bitecho.org/team"}
@@ -141,14 +106,14 @@
 
 (deftest u2-member-allowed-and-stranger-denied-diagnostics-test
   (testing "U2: Allowlisted member receives private broadcast; stranger gets 0 + counted :subnet-read-denied diagnostic; public subnet remains readable"
-    (let [member (make-test-identity "u2-diag-member")
-          stranger (make-test-identity "u2-diag-stranger")
+    (let [member (env2-h/make-relay-identity "u2-diag-member")
+          stranger (env2-h/make-relay-identity "u2-diag-stranger")
           st0 (relay/init-relay-state
                {:subnet-policies {"bitecho.org/team" {:speak-policy :allowlist
                                                       :read-policy :allowlist
                                                       :allowlist #{(:pubkey-hex member) (:principal-id member)}}}})
-          priv-env (make-signed-broadcast-gossip member "bitecho.org/team" 0 "PRIVATE-MSG")
-          pub-env (make-signed-broadcast-gossip stranger "bitecho.org/welcome-01" 0 "PUBLIC-MSG")
+          priv-env (env2-h/make-signed-broadcast-gossip member "bitecho.org/team" 0 "PRIVATE-MSG")
+          pub-env (env2-h/make-signed-broadcast-gossip stranger "bitecho.org/welcome-01" 0 "PUBLIC-MSG")
           st1 (:state (relay/reduce-relay st0 {:type :relay-submit :envelope priv-env :now-ms 10000}))
           st2 (:state (relay/reduce-relay st1 {:type :relay-submit :envelope pub-env :now-ms 10010}))
           r-stranger (relay/reduce-relay st2 (make-poll-event stranger "*" "n-str-1" 10050))
@@ -166,10 +131,10 @@
 
 (deftest u3-dc-subscription-and-read-policy-fanout-test
   (testing "U3: DataChannel fanout delivers to subscribed allowlisted member, denies unsubscribed member and stranger, and records :denied-read-targets"
-    (let [member-sub (make-test-identity "u3-member-sub")
-          member-unsub (make-test-identity "u3-member-unsub")
-          stranger-sub (make-test-identity "u3-stranger-sub")
-          env (make-signed-broadcast-gossip member-sub "bitecho.org/team" 0 "DC-TEAM-MSG")
+    (let [member-sub (env2-h/make-relay-identity "u3-member-sub")
+          member-unsub (env2-h/make-relay-identity "u3-member-unsub")
+          stranger-sub (env2-h/make-relay-identity "u3-stranger-sub")
+          env (env2-h/make-signed-broadcast-gossip member-sub "bitecho.org/team" 0 "DC-TEAM-MSG")
           wire-bytes (fressian/encode-canonical env)
           agent-conns {(:pubkey-hex member-sub) {:channel-id "dc-1"
                                                  :subscribed-subnets #{"bitecho.org/team"}
@@ -203,8 +168,8 @@
 
 (deftest u5-http-read-auth-and-acl-roundtrip-and-tamper-test
   (testing "U5: sign-http-read-auth / verify-http-read-auth roundtrip, tamper rejection, skew rejection, and evaluate-artifact-read-acl"
-    (let [member (make-test-identity "u5-member")
-          stranger (make-test-identity "u5-stranger")
+    (let [member (env2-h/make-relay-identity "u5-member")
+          stranger (env2-h/make-relay-identity "u5-stranger")
           ep 336000
           hdrs (core-infra/sign-http-read-auth
                 (:privkey-bytes member)
@@ -281,7 +246,7 @@
 
 (deftest u5-generative-read-auth-signature-binding-test
   (testing "Generative (Rule 1): Any valid signed read request verifies, and mutating method/path/subnet/nonce fails closed"
-    (let [id (make-test-identity "u5-gen-signer")
+    (let [id (env2-h/make-relay-identity "u5-gen-signer")
           res (tc/quick-check
                25
                (prop/for-all [method (gen/elements ["GET" "HEAD"])
@@ -318,8 +283,8 @@
 
 (deftest u5-h1-blob-read-acl-blocks-subnet-spoof-and-unpointed-blobs-test
   (testing "U5-H1: evaluate-blob-read-acl blocks ?subnet=welcome-01 spoof on private blob and fails closed on unpointed blobs"
-    (let [member (make-test-identity "u5-h1-member")
-          stranger (make-test-identity "u5-h1-stranger")
+    (let [member (env2-h/make-relay-identity "u5-h1-member")
+          stranger (env2-h/make-relay-identity "u5-h1-stranger")
           priv-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           pub-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           policies {"bitecho.org/dev" {:read-policy :allowlist
@@ -394,7 +359,7 @@
 #?(:cljs
    (deftest u5-m1-browser-read-auth-signs-live-create-browser-node-shape-test
      (testing "U5-M1: browser-read-auth-fetch-opts signs X-Bitecho-Read-Sig for live create-browser-node shape (:light-state + :keypair) and verifies via verify-http-read-auth"
-       (let [id (make-test-identity "u5-m1-browser-live")
+       (let [id (env2-h/make-relay-identity "u5-m1-browser-live")
              live-node-atom (atom {:session-synced-epoch 336000
                                    :light-state {:pubkey (:pubkey-hex id) :epoch 336000}
                                    :keypair {:public-key (:pubkey-bytes (:identity id))
@@ -722,7 +687,7 @@
                   make-open-dc (fn [id]
                                  #js {:readyState "open"
                                       :send (fn [b] (swap! dc-sent conj [id (.-length b)]))})
-                  sender-id (make-test-identity "dual-fanout-sender")
+                  sender-id (env2-h/make-relay-identity "dual-fanout-sender")
                   signer (env2-h/signer-for-key (:privkey-bytes sender-id))
                   live-ml {:verified? true
                            :principal-id (:principal-id signer)
@@ -753,9 +718,9 @@
                           (js/Promise.resolve #js {:ok true :status 200
                                                    :json (fn [] (js/Promise.resolve #js {:ok true}))})))
               (try
-                (let [b-env (with-meta (make-signed-broadcast-gossip sender-id "bitecho.org/welcome-01" 0 "hello")
+                (let [b-env (with-meta (env2-h/make-signed-broadcast-gossip sender-id "bitecho.org/welcome-01" 0 "hello")
                               {:p2p-broadcast? true})
-                      fb-env (with-meta (make-signed-broadcast-gossip sender-id "bitecho.org/welcome-01" 0 "fallback")
+                      fb-env (with-meta (env2-h/make-signed-broadcast-gossip sender-id "bitecho.org/welcome-01" 0 "fallback")
                                {:p2p-broadcast? true})
                       b-res (browser-main/route-browser-envelope! na b-env)
                       dc-bcast-cnt (count @dc-sent)

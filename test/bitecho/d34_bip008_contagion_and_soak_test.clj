@@ -46,36 +46,17 @@
             [bitecho.shell.persistence :as persistence]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
-  (:import [java.io File]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+  (:import [java.nio.charset StandardCharsets]))
 
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
-
-(defn- kp->pk-hex [kp]
-  (let [pub (:public kp)]
-    (if (string? pub) pub (basalt/bytes->hex pub))))
-
-(defn- kp->sk [kp]
-  (:private kp))
-
-(defn- make-tmp-dir! []
-  (.toFile (Files/createTempDirectory "d34-bip008-test-" (into-array FileAttribute []))))
-
-(defn- delete-dir-recursively! [^File f]
-  (when (and f (.exists f))
-    (when (.isDirectory f)
-      (doseq [^File child (.listFiles f)]
-        (delete-dir-recursively! child)))
-    (.delete f)))
 
 (defn- count-selector-manager-threads []
   (->> (Thread/getAllStackTraces)
@@ -91,7 +72,7 @@
           (map-indexed
            (fn [idx nid]
              (let [kp (crypto/generate-keypair (str "d34-val-" (name nid) "-" idx))
-                   pk (kp->pk-hex kp)]
+                   pk (env2-h/kp->pk-hex kp)]
                [nid {:ip (str "127.0.0." (inc idx))
                      :port (+ 5000 idx)
                      :agent-port (+ 5010 idx)
@@ -126,12 +107,12 @@
                     :delivery-sample-size sample-size
                     :delivery-threshold d-thresh)
          peer-kps (mapv #(crypto/generate-keypair (str "d34-p1-peer-" %)) (range v))
-         peer-hexes (mapv kp->pk-hex peer-kps)
+         peer-hexes (mapv env2-h/kp->pk-hex peer-kps)
          peers (mapv (fn [idx kp]
                        (basalt/make-peer (str "10.0.0." (inc idx)) (+ 8000 idx) (:public kp)))
                      (range v) peer-kps)
          self-kp (crypto/generate-keypair "d34-p1-self")
-         self-pk (kp->pk-hex self-kp)
+         self-pk (env2-h/kp->pk-hex self-kp)
          st0 (-> (sm/init-state peers self-pk cfg)
                  (assoc :global-echo-sample (set peer-hexes)
                         :global-ready-sample (set peer-hexes)
@@ -312,8 +293,8 @@
          port (.getPort (.getAddress srv))
          base-url (str "http://127.0.0.1:" port)
          kp (crypto/generate-keypair "d34-p5-http")
-         pk (kp->pk-hex kp)
-         sk (kp->sk kp)]
+         pk (env2-h/kp->pk-hex kp)
+         sk (env2-h/kp->sk kp)]
      (try
        (dotimes [_ batch-size]
          (light-shell/poll-relay-envelopes! base-url pk sk {:since-seq 0 :timeout-ms 0})
@@ -336,12 +317,12 @@
    (let [alice-kp (crypto/generate-keypair (str "d34-p6-alice-" sid-num))
          bob-kp (crypto/generate-keypair (str "d34-p6-bob-" sid-num))
          mallory-kp (crypto/generate-keypair (str "d34-p6-mallory-" sid-num))
-         alice-pk (kp->pk-hex alice-kp)
-         alice-sk (kp->sk alice-kp)
-         bob-pk (kp->pk-hex bob-kp)
-         bob-sk (kp->sk bob-kp)
-         mallory-pk (kp->pk-hex mallory-kp)
-         mallory-sk (kp->sk mallory-kp)
+         alice-pk (env2-h/kp->pk-hex alice-kp)
+         alice-sk (env2-h/kp->sk alice-kp)
+         bob-pk (env2-h/kp->pk-hex bob-kp)
+         bob-sk (env2-h/kp->sk bob-kp)
+         mallory-pk (env2-h/kp->pk-hex mallory-kp)
+         mallory-sk (env2-h/kp->sk mallory-kp)
          ;; Establish open E2EE session between Alice and Bob with P2P phase in :connecting (connected? false)
          off-res (hub-dispatch/handle-command
                   (-> (hub-pers/init-light-state {:pubkey-hex alice-pk} {:subnet-id "global" :economy-enabled? true :burn-floor 100 :epoch 10 :autonomous? true})
@@ -400,7 +381,7 @@
     (let [peer-kp (crypto/generate-keypair "d34-s1-peer")
           peer (basalt/make-peer "10.0.0.2" 8000 (:public peer-kp))
           self-kp (crypto/generate-keypair "d34-s1-self")
-          self-pk (kp->pk-hex self-kp)
+          self-pk (env2-h/kp->pk-hex self-kp)
           cfg (assoc config/default-config
                      :contagion-summary-window-epochs 3
                      :gossip-ttl-epochs 20)
@@ -426,21 +407,21 @@
 (deftest scenario-s-d34-2-directory-lookup-qualified-domain-nickname-test
   (testing "S-D34-2 (P-SOAK-2 / BUG-SOAK-02): directory-lookup and directory-verify accept qualified domain/nickname (--name bitecho.org/vector and --nickname bitecho.org/vector)"
     (let [dir-kp (crypto/generate-keypair "d34-s2-dir")
-          dir-pk (kp->pk-hex dir-kp)
-          dir-sk (kp->sk dir-kp)
+          dir-pk (env2-h/kp->pk-hex dir-kp)
+          dir-sk (env2-h/kp->sk dir-kp)
           vec-kp (crypto/generate-keypair "d34-s2-vector")
-          vec-pk (kp->pk-hex vec-kp)
-          vec-sk (kp->sk vec-kp)
+          vec-pk (env2-h/kp->pk-hex vec-kp)
+          vec-sk (env2-h/kp->sk vec-kp)
           pop (hub-identity/create-directory-pop vec-sk {:domain "bitecho.org"
-                                                       :nickname "vector"
-                                                       :pubkey vec-pk
-                                                       :home-set ["node1" "node2"]
-                                                       :epoch 10})
+                                                         :nickname "vector"
+                                                         :pubkey vec-pk
+                                                         :home-set ["node1" "node2"]
+                                                         :epoch 10})
           desc (hub-identity/sign-directory-descriptor dir-sk
-                                                     dir-pk
-                                                     pop
-                                                     {:issued-epoch 10
-                                                      :expires-epoch 500})
+                                                       dir-pk
+                                                       pop
+                                                       {:issued-epoch 10
+                                                        :expires-epoch 500})
           st0 (-> (hub-pers/init-light-state {:pubkey-hex vec-pk} {:subnet-id "global" :epoch 12})
                   (assoc :trusted-directory-pubkey dir-pk))
           ;; Verify via CLI build-cmd-map with both --nickname and --name qualified as bitecho.org/vector
@@ -461,10 +442,10 @@
 
 (deftest scenario-s-d34-3-artifact-put-auto-relay-and-vector-allowlist-test
   (testing "S-D34-3 (P-SOAK-3 / BUG-SOAK-03): artifact-put auto-infers relay URL from bootstrap when conn-opts omits :relay-url, and default-infra-policy includes K_vector"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           vec-kp (crypto/generate-keypair "d34-s3-vector")
-          vec-pk (kp->pk-hex vec-kp)
-          vec-sk (kp->sk vec-kp)
+          vec-pk (env2-h/kp->pk-hex vec-kp)
+          vec-sk (env2-h/kp->sk vec-kp)
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath tmp-dir)
                :node-id :ns1
@@ -509,7 +490,7 @@
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d34-4-udp-socket-receive-buffer-4mb-test
   (testing "S-D34-4 (P-SOAK-4 / DIAG-SOAK-03): Light-node and DNS UDP sockets configure 4 MB SO_RCVBUF helper cleanly"
@@ -551,21 +532,21 @@
   (testing "S-D34-6: scripts/cluster.sh renders devnet-6 Contagion sample parameters, cross-root-subnet offer/accept uses wildcard outer-sub, and config/version is 0.23.12"
     (let [cluster-sh (slurp "scripts/cluster.sh")
           lumen-kp (crypto/generate-keypair "d34-s6-lumen")
-          lumen-pk (kp->pk-hex lumen-kp)
-          lumen-sk (kp->sk lumen-kp)
+          lumen-pk (env2-h/kp->pk-hex lumen-kp)
+          lumen-sk (env2-h/kp->sk lumen-kp)
           nexus-kp (crypto/generate-keypair "d34-s6-nexus")
-          nexus-pk (kp->pk-hex nexus-kp)
-          nexus-sk (kp->sk nexus-kp)
+          nexus-pk (env2-h/kp->pk-hex nexus-kp)
+          nexus-sk (env2-h/kp->sk nexus-kp)
           lumen-st (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk}
-                                                    {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 12})
+                                                  {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 12})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
           nexus-st (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk}
-                                                    {:subnet-id "global"
-                                                     :bootstrap {:domain "bitecho.org"}
-                                                     :economy-enabled? true
-                                                     :burn-floor 100
-                                                     :epoch 12
-                                                     :autonomous? true})
+                                                  {:subnet-id "global"
+                                                   :bootstrap {:domain "bitecho.org"}
+                                                   :economy-enabled? true
+                                                   :burn-floor 100
+                                                   :epoch 12
+                                                   :autonomous? true})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
           off-res (hub-dispatch/handle-command lumen-st {"cmd" "offer" "callee" nexus-pk "peer" nexus-pk "price" 10 "burn" 500} lumen-sk)
           gossip-env (last (:net-envelopes off-res))

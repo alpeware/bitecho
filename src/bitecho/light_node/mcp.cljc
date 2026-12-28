@@ -4,6 +4,7 @@
    deterministically to normalized `bitecho.light-node.core/handle-command` command maps.
    100% pure `.cljc` portable across JVM and Node.js (AGENTS.md Rule 2)."
   (:require [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def mcp-protocol-version
@@ -958,9 +959,6 @@
 ;; G-D2: Shared MCP Stdio, Standalone Exec & Streamable HTTP Routing Helpers
 ;; =============================================================================
 
-(defn- non-blank-str? [x]
-  (and (string? x) (not (str/blank? x))))
-
 (defn handle-mcp-jsonrpc-line-async!
   "Async shared single-line MCP JSON-RPC 2.0 dispatcher calling `(on-done resp-map-or-nil)`."
   [line parse-json write-json exec-cmd-async-fn on-done]
@@ -1011,7 +1009,7 @@
 (defn mcp-http-cors-preflight-headers
   "Canonical CORS preflight headers for localhost Streamable HTTP MCP server."
   [origin]
-  {"Access-Control-Allow-Origin" (if (non-blank-str? origin) origin "*")
+  {"Access-Control-Allow-Origin" (if (schema/non-blank-str? origin) origin "*")
    "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
    "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"})
 
@@ -1020,7 +1018,7 @@
   [origin]
   (cond-> {"Content-Type" "application/json; charset=utf-8"
            "Cache-Control" "no-store"}
-    (non-blank-str? origin)
+    (schema/non-blank-str? origin)
     (merge (mcp-http-cors-preflight-headers origin))))
 
 (defn mcp-http-healthz-payload

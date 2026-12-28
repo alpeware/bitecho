@@ -7,6 +7,7 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str])
   #?(:clj (:import [javax.crypto SecretKeyFactory]
                    [javax.crypto.spec PBEKeySpec])))
@@ -99,23 +100,7 @@
 ;; Pubkey & Seed Normalization (64-char Raw Ed25519 vs 88-char SPKI-DER Parity)
 ;; =============================================================================
 
-(defn normalize-pubkey-hex
-  "Normalizes an Ed25519 public key (64-char raw hex, 88-char X.509 SPKI DER hex,
-   or 32/44-byte array) to canonical lowercase 64-char raw Ed25519 hex."
-  [pk]
-  (let [hex-str (cond
-                  (nil? pk) nil
-                  (string? pk) (str/lower-case (str/trim pk))
-                  (fressian/bytes? pk) (str/lower-case (fressian/bytes->hex pk))
-                  :else (str/lower-case (str/trim (str pk))))]
-    (when (and (string? hex-str) (not (str/blank? hex-str)))
-      (cond
-        (and (= 88 (count hex-str))
-             (str/starts-with? hex-str ed25519-spki-prefix-hex))
-        (subs hex-str 24)
-
-        :else
-        hex-str))))
+(def normalize-pubkey-hex "Re-export of `schema/normalize-pubkey-hex`." schema/normalize-pubkey-hex)
 
 (defn pubkey-hex->spki-hex
   "Converts a 64-char raw Ed25519 hex pubkey (or already 88-char SPKI hex) into 88-char SPKI DER hex."

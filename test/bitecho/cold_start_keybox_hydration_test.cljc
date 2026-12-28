@@ -21,7 +21,7 @@
 (defn- make-cold-state
   [sub-id known-epoch]
   (let [kp (crypto/generate-keypair)
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         st (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub-id})]
     (-> st
         (assoc :balance 10000
@@ -60,7 +60,7 @@
 (deftest cold-start-policy-encrypted-members-and-cleartext-subnet-parity-test
   (testing "Subnet with :confidentiality/mode :encrypted-members (even with :reject-cleartext? false) fails closed on cold start"
     (let [kp (crypto/generate-keypair)
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           sub "chat/simon-nexus-axiom"
           st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
                  (assoc :subnet-policies {sub {:confidentiality/mode :encrypted-members
@@ -73,7 +73,7 @@
 
   (testing "Unencrypted public subnet with neither :keybox-keyring nor :keybox-known-epochs still resolves nil (cleartext allowed)"
     (let [kp (crypto/generate-keypair)
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           sub "bitecho.org/welcome-01"
           st (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})]
       (is (nil? (hub-msg/resolve-outbound-broadcast-epoch-key st sub))))))

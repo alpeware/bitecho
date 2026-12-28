@@ -16,6 +16,8 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -70,14 +72,6 @@
 ;; Pure Canonical Diagnostics & Validation Helpers
 ;; =============================================================================
 
-(defn- diag-fx
-  ([code detail] (diag-fx code :error detail))
-  ([code severity detail]
-   (merge {:fx/type :fx/diagnose
-           :code code
-           :severity severity}
-          detail)))
-
 (defn- valid-hex-64?
   [s]
   (boolean (and (string? s) (re-matches #"(?i)[0-9a-f]{64}" (str/trim s)))))
@@ -99,20 +93,6 @@
   [burn gross]
   #?(:clj (>= (* 4N (bigint burn)) (bigint gross))
      :cljs (>= (* (js/BigInt 4) (js/BigInt burn)) (js/BigInt gross))))
-
-(defn- valid-asset-id?
-  [a]
-  (or (= :ECHO a)
-      (and (vector? a)
-           (= 2 (count a))
-           (valid-hex-64? (first a))
-           (keyword? (second a)))))
-
-(defn- normalize-asset-id
-  [a]
-  (if (and (vector? a) (= 2 (count a)) (string? (first a)))
-    [(str/lower-case (str/trim (first a))) (second a)]
-    a))
 
 (defn- valid-scalar-meta-val?
   [v]
@@ -257,7 +237,7 @@
   [sh code detail]
   (let [ck (get diag-counter-keys code)
         sh' (cond-> (assoc sh :healthy? false) ck (update ck (fnil inc 0)))]
-    [sh' [(diag-fx code detail)]]))
+    [sh' [(fx/diag-fx code detail)]]))
 
 (defn- active-count-for-owner
   [sh owner]
@@ -324,7 +304,7 @@
                 (if (< (count pruned) max-nf)
                   [pruned []]
                   (let [[nf' vs] (evict-oldest pruned max-nf (fn [[k e]] [(long e) (str k)]))]
-                    [nf' (if (seq vs) [(diag-fx :cell-nullifier-evicted :warn {:evicted-count (count vs) :max-nullifiers max-nf :epoch ep})] [])])))
+                    [nf' (if (seq vs) [(fx/diag-fx :cell-nullifier-evicted :warn {:evicted-count (count vs) :max-nullifiers max-nf :epoch ep})] [])])))
               [nf-map []])
             consumed (assoc old-cell :status (get {:release :released :refund :refunded :claim :claimed :sunset-burn :sunset-burned} spend-kind :spent)
                             :nullifier nf :spent-epoch ep)
@@ -334,8 +314,8 @@
               (not sc-sat?) [(assoc sc-map cid consumed) []]
               cut? (let [[sc' vs] (evict-oldest sc-map max-sc (fn [[id c]] [(sh-long c :spent-epoch 0) (str id)]))]
                      [(if (pos? max-sc) (assoc sc' cid consumed) sc')
-                      [(diag-fx :cell-settled-history-evicted :warn
-                                {:evicted-cell-id (first vs) :evicted-count (count vs) :settled-count (count sc-map) :max-settled-cells max-sc})]])
+                      [(fx/diag-fx :cell-settled-history-evicted :warn
+                                   {:evicted-cell-id (first vs) :evicted-count (count vs) :settled-count (count sc-map) :max-settled-cells max-sc})]])
               :else [sc-map []])
             sh1 (-> sh (update :cells dissoc cid) (update :by-origin dissoc [(:origin-kind old-cell) (:origin-id old-cell)])
                     (add-cell-totals old-cell (- (long (:amount old-cell))))
@@ -363,7 +343,7 @@
 (defn- apply-lock-op
   [sh {:keys [origin-kind origin-id owner amount asset-id custody-bucket
               seq epoch expires-epoch chartered? meta owner-multisig] :as op-map}]
-  (let [eff-asset (normalize-asset-id (if (some? asset-id) asset-id :ECHO))
+  (let [eff-asset (schema/normalize-asset-id (if (some? asset-id) asset-id :ECHO))
         eff-meta (or meta {})
         eff-owner (or owner "")
         p-res (resolve-puzzle-cid op-map)
@@ -374,7 +354,7 @@
     (cond
       (not (contains? valid-origin-kinds origin-kind)) (ld :cell-invalid-origin-kind {:origin-kind origin-kind})
       (not (non-blank? origin-id)) (ld :cell-invalid-origin-id od)
-      (not (valid-asset-id? eff-asset)) (ld :cell-invalid-asset-id {:asset-id asset-id})
+      (not (and (not= :none eff-asset) (schema/valid-asset-id? eff-asset))) (ld :cell-invalid-asset-id {:asset-id asset-id})
       (not (safe-nonneg-int? amount)) (ld :cell-invalid-amount {:amount amount})
       (not (contains? valid-custody-buckets custody-bucket)) (ld :cell-invalid-custody-bucket {:custody-bucket custody-bucket})
       (not (valid-meta-map? eff-meta)) (ld :cell-meta-bound-exceeded {:meta-keys (when (map? eff-meta) (count eff-meta))})
@@ -554,7 +534,7 @@
         n-gen (str/lower-case (str (or network-genesis-cid "")))
         rebase? (integer? pre-reset-epoch)
         pre-ep (when rebase? (long pre-reset-epoch))
-        fail (fn [err detail] {:ok? false :error err :effects [(diag-fx err detail)]})]
+        fail (fn [err detail] {:ok? false :error err :effects [(fx/diag-fx err detail)]})]
     (cond
       (not (true? (:healthy? sh)))
       (fail :cell-cutover-lift-aborted {:reason :shadow-unhealthy})
@@ -624,13 +604,13 @@
               (let [c (get cells-in cid)
                     m? (map? c)
                     {:keys [origin-kind origin-id amount asset-id owner-multisig]} (when m? c)
-                    asset (when m? (normalize-asset-id (or asset-id :ECHO)))
+                    asset (when m? (schema/normalize-asset-id (or asset-id :ECHO)))
                     okey [origin-kind origin-id]
                     err-fn (fn [code d] (let [[s' f'] (latch-diag s code d)] [s' (into fx f')]))]
                 (cond
                   (or (not m?) (not= cid (:cell-id c)) (not= :live (:status c))
                       (not (contains? valid-origin-kinds origin-kind)) (not (non-blank? origin-id))
-                      (not (safe-nonneg-int? amount)) (not (valid-asset-id? asset))
+                      (not (safe-nonneg-int? amount)) (not (and (not= :none asset) (schema/valid-asset-id? asset)))
                       (and (some? owner-multisig) (or (not= :vault origin-kind) (not (valid-owner-multisig? owner-multisig)))))
                   (err-fn :cell-shadow-mirror-error {:stage :rehydrate :cell-id cid})
 
@@ -823,7 +803,7 @@
   (cond-> (assoc st :cells (:cells sh') :cell-nullifiers (:nullifiers sh') :rev-by-origin (:rev-by-origin sh'))
     (map? (:cell-shadow st)) (assoc :cell-shadow (dissoc sh' :cells))))
 
-(defn- fail-cell [code detail] {:ok? false :error code :effects [(diag-fx code detail)]})
+(defn- fail-cell [code detail] {:ok? false :error code :effects [(fx/diag-fx code detail)]})
 
 (defn direct-lock-cell
   "Pure G-C2b-2 direct Cell lock reducer: inserts a `:live` Cell into `[:cells]` and bumps `[:rev-by-origin]`."
@@ -890,7 +870,7 @@
         err-fx (some #(when (= :error (:severity %)) %) fx)]
     (if err-fx
       {:ok? false :error (or (:code err-fx) :cell-consume-failed) :state st :burned 0
-       :effects (conj (vec fx) (diag-fx :cell-consume-failed {:stage :bootstrap-sunset :error (:code err-fx)}))}
+       :effects (conj (vec fx) (fx/diag-fx :cell-consume-failed {:stage :bootstrap-sunset :error (:code err-fx)}))}
       {:ok? true :state (commit-sh st sh')
        :burned (- (long (get-in sh' [:burn-totals :sunset-burn] 0)) (long (get-in sh0 [:burn-totals :sunset-burn] 0)))
        :effects (vec fx)})))

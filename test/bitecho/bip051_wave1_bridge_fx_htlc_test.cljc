@@ -14,6 +14,7 @@
             [bitecho.bridge.fx :as fx]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.shell.browser :as browser-shell]
             [bitecho.state.root :as state-root]
             [clojure.string :as str]
@@ -31,18 +32,14 @@
 (def ^:private tok-a [(apply str (repeat 64 "a")) :TOKEN])
 (def ^:private default-split {:burn-bps 2500 :operator-bps 5000 :subnet-bps 2500 :treasury-principal p-treasury})
 
-(defn- utf8-bytes [s]
-  #?(:clj (.getBytes ^String s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
 (defn- make-preimage-32 [seed-str]
-  (crypto/sha256 (utf8-bytes seed-str)))
+  (crypto/sha256 (fressian/utf8->bytes seed-str)))
 
 (defn- make-kp []
   (let [kp (crypto/generate-keypair)]
     {:public (:public kp)
      :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub-hex (basalt/bytes->hex (:public kp))}))
 
 (deftest s-bip051-r1-overflow-free-fx-math-and-biginteger-oracle-test
   (testing "Fixed edge regressions for Axiom (2^50) and Vector (2^28) counterexamples + zero-output dust rejection"

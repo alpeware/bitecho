@@ -9,6 +9,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.memento.constants :as mem-const]
             [clojure.string :as str]))
 
@@ -74,41 +75,10 @@
 ;; 2. Portable Byte Utilities (Zero External IO)
 ;; =============================================================================
 
-(defn- fail-diag
-  ([reason] (fail-diag reason {}))
-  ([reason detail]
-   {:ok? false
-    :error reason
-    :diagnose (merge {:fx/type :fx/diagnose :reason reason} detail)}))
-
-(defn- byte-at
-  [bs idx]
-  #?(:clj (bit-and 0xFF (aget ^bytes bs (int idx)))
-     :cljs (bit-and 0xFF (aget ^js bs idx))))
-
-(defn- slice-bytes
-  [bs start end]
-  (let [n (- end start)
-        out #?(:clj (byte-array n)
-               :cljs (js/Uint8Array. n))]
-    #?(:clj (System/arraycopy bs (int start) out 0 (int n))
-       :cljs (.set out (.subarray bs start end) 0))
-    out))
-
-(defn- concat-bytes
-  [bs-list]
-  (let [total (reduce + 0 (map fressian/count-bytes bs-list))
-        out #?(:clj (byte-array total)
-               :cljs (js/Uint8Array. total))]
-    (loop [rem-bs bs-list
-           off 0]
-      (if (empty? rem-bs)
-        out
-        (let [cur (first rem-bs)
-              n (fressian/count-bytes cur)]
-          #?(:clj (System/arraycopy cur 0 out (int off) (int n))
-             :cljs (.set out cur off))
-          (recur (rest rem-bs) (+ off n)))))))
+(def ^:private fail-diag fx/fail-diag)
+(def ^:private byte-at fressian/byte-at)
+(def ^:private slice-bytes fressian/slice-bytes)
+(def ^:private concat-bytes #(apply fressian/concat-bytes %))
 
 (defn- bytes-prefix=?
   [bs prefix]
@@ -1441,3 +1411,14 @@
        :committee comm-pks
        :epoch-effective ep-eff
        :quorum-threshold (long (:quorum-threshold desc))})))
+
+(defn principal-in-set?
+  "Returns true iff `pk` matches any principal in `id-set` directly or via `rotation-registry`."
+  [pk id-set rotation-registry]
+  (boolean
+   (when (and pk (seq id-set))
+     (let [als (when (map? rotation-registry)
+                 (identity-alias-set pk rotation-registry))]
+       (or (contains? id-set pk)
+           (and (seq als) (some id-set als))
+           (some #(principal-equal? pk % rotation-registry) id-set))))))

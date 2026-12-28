@@ -26,7 +26,7 @@
   (let [kp (crypto/generate-keypair)]
     {:public (:public kp)
      :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub-hex (basalt/bytes->hex (:public kp))}))
 
 (defn- sign-witness
   [kp subnet-id witness-epoch merkle-root]

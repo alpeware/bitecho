@@ -9,6 +9,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as gw]
@@ -23,14 +24,9 @@
 ;; Test Fixtures
 ;; =============================================================================
 
-(defn- utf8-bytes
-  [^String s]
-  #?(:clj (.getBytes s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
 (defn- make-test-kp
   [seed-str]
-  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (utf8-bytes seed-str)))]
+  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes seed-str)))]
     {:priv (:private kp)
      :pub (basalt/bytes->hex (:public kp))}))
 
@@ -381,11 +377,11 @@
           gw-atom (atom gw0)
           stored-blobs (atom {})
           fail-next-write? (atom false)
-          public-cid (basalt/bytes->hex (crypto/sha256 (utf8-bytes "public-chunk-data")))
-          private-cid (basalt/bytes->hex (crypto/sha256 (utf8-bytes "private-chunk-data")))
+          public-cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "public-chunk-data")))
+          private-cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "private-chunk-data")))
           _ (swap! stored-blobs assoc
-                   public-cid {:blob/cid public-cid :blob/bytes (utf8-bytes "public-chunk-data") :blob/media-type "application/javascript"}
-                   private-cid {:blob/cid private-cid :blob/bytes (utf8-bytes "private-chunk-data") :blob/media-type "application/octet-stream"})
+                   public-cid {:blob/cid public-cid :blob/bytes (fressian/utf8->bytes "public-chunk-data") :blob/media-type "application/javascript"}
+                   private-cid {:blob/cid private-cid :blob/bytes (fressian/utf8->bytes "private-chunk-data") :blob/media-type "application/octet-stream"})
           subnet-st {:subnet-id "bitecho.org/dev"
                      :epoch 10
                      :spend-dacs {dac-id {:dac-id dac-id :holder (:pub caller) :cap 100 :spent 0 :expiry-epoch 500}}}
@@ -434,7 +430,7 @@
       ;; 3. Failed storage write rolls back reservation cleanly (Bug #9b — 0 ECH leaked!)
       (reset! fail-next-write? true)
       (let [r-fail ((:blob-put handlers)
-                    {:bytes (utf8-bytes "blob-fail-1")}
+                    {:bytes (fressian/utf8->bytes "blob-fail-1")}
                     {:sender (:pub caller) :req-id "bp-fail" :voucher (make-voucher dac 1 "n-fail")})]
         (is (not (:ok? r-fail)))
         (is (= 0 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0))))
@@ -442,7 +438,7 @@
       ;; 4. Successful :blob-put bills 60 ECH in :enforce mode
       (reset! fail-next-write? false)
       (let [r-put ((:blob-put handlers)
-                   {:bytes (utf8-bytes "blob-ok-1")}
+                   {:bytes (fressian/utf8->bytes "blob-ok-1")}
                    {:sender (:pub caller) :req-id "bp-ok" :voucher (make-voucher dac 2 "n-ok")})]
         (is (:ok? r-put))
         (is (= 60 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0))))
@@ -538,8 +534,8 @@
           lock-calls (atom 0)
           wal-mode (atom :ok)
           throw-write? (atom false)
-          priv-cid (basalt/bytes->hex (crypto/sha256 (utf8-bytes "r2-priv-blob")))
-          stored (atom {priv-cid {:blob/cid priv-cid :blob/bytes (utf8-bytes "r2-priv-blob") :blob/media-type "application/octet-stream"}})
+          priv-cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "r2-priv-blob")))
+          stored (atom {priv-cid {:blob/cid priv-cid :blob/bytes (fressian/utf8->bytes "r2-priv-blob") :blob/media-type "application/octet-stream"}})
           subnet-st {:subnet-id "bitecho.org/dev"
                      :epoch 10
                      :spend-dacs {dac-id {:dac-id dac-id :holder (:pub caller) :cap 100 :spent 0 :expiry-epoch 500}}}
@@ -610,7 +606,7 @@
       (reset! throw-write? true)
       (is (thrown? #?(:clj Throwable :cljs js/Error)
                    ((:blob-put (:handlers (mk-ctx)))
-                    {:bytes (utf8-bytes "throw-blob")}
+                    {:bytes (fressian/utf8->bytes "throw-blob")}
                     {:sender (:pub caller) :req-id "bp-throw" :voucher (make-voucher dac 1 "n-throw")})))
       (is (empty? (:active-storage-reserves @voucher-atom)))
       (is (= 0 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0)))

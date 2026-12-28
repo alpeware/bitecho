@@ -5,6 +5,7 @@
    presence projection (`Axiom 2954 M1/M2`, `Lumen 507`, `Prism 178`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand."
   (:require [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:const default-max-ring-peers
@@ -26,17 +27,6 @@
 (def ^:const default-ring-probe-interval-ms
   "Minimum interval (60s) between zero-burn health probes on connected ring legs."
   60000)
-
-(defn- safe-map-get
-  "CLJS-safe lookup that avoids CompareError when probing keyword/string keys on sorted-maps."
-  [m k]
-  (when (map? m)
-    (if (sorted? m)
-      (reduce-kv (fn [_ mk mv]
-                   (if (= mk k) (reduced mv) nil))
-                 nil
-                 m)
-      (get m k))))
 
 (defn- normalize-pk
   [s]
@@ -211,8 +201,8 @@
      (fn [pk]
        (let [sess (best-session-for-peer sessions pk)
              p2p (:p2p sess)
-             live-entry (safe-map-get live-p2p-peers pk)
-             rt-entry (safe-map-get ring-rt pk)
+             live-entry (schema/safe-map-get live-p2p-peers pk)
+             rt-entry (schema/safe-map-get ring-rt pk)
              phase (let [ph (normalize-leg-phase p2p)]
                      (if (and (= :disconnected ph) (true? (:connected? live-entry)))
                        :open
@@ -268,7 +258,7 @@
          (let [sess (best-session-for-peer sessions pk)
                p2p (:p2p sess)
                phase (normalize-leg-phase p2p)
-               entry (or (safe-map-get ring-runtime pk) {})
+               entry (or (schema/safe-map-get ring-runtime pk) {})
                prev-fails (long (or (:consecutive-failures entry) 0))
                next-retry (long (or (:next-retry-at-ms entry) 0))
                last-probe (long (or (:last-probe-at-ms entry) 0))]
@@ -399,9 +389,9 @@
                       sort)]
     (into (sorted-map)
           (map (fn [sub]
-                 (let [pol (or (safe-map-get pol-map sub) {})
-                       known (or (safe-map-get known-map sub) {})
-                       kr-sub (or (safe-map-get kr-subs sub) {})
+                 (let [pol (or (schema/safe-map-get pol-map sub) {})
+                       known (or (schema/safe-map-get known-map sub) {})
+                       kr-sub (or (schema/safe-map-get kr-subs sub) {})
                        mode (or (:confidentiality/mode pol) (:mode pol))
                        encrypted? (boolean (or (= :encrypted-members mode)
                                                (= "encrypted-members" mode)

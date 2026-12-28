@@ -618,12 +618,12 @@
 (defspec ^{:doc "Bug B1: prepare/ensure-self-signed-storage-voucher binds :holder to :holder-id (echp1...) while keeping :issuer = Ed25519 anchor, re-provisions stale mismatched cached vouchers, and verifies cleanly for unrotated Envelope-v2 senders."}
   prop-b1-self-signed-voucher-holder-id-env2-unrotated 25
   (let [kp (crypto/generate-keypair "b1-holder-id-ed25519-seed")
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         priv (:private kp)
         derived-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-hex
                                                                         :privkey-bytes priv}))
         other-kp (crypto/generate-keypair "b1-other-actor-seed")
-        other-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex (str/lower-case (basalt/bytes->hex (:public other-kp)))
+        other-pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex (basalt/bytes->hex (:public other-kp))
                                                                       :privkey-bytes (:private other-kp)}))]
     (prop/for-all [ep (gen/choose 100 500000)
                    cap (gen/choose 100 200000)
@@ -780,7 +780,7 @@
 (deftest b1-b3-browser-voucher-helpers-wiring-and-tracker-403-ux-test
   (testing "B1 pure helpers: merge-browser-storage-voucher-dacs evicts stale mismatched vdac-browser-storage-* while preserving unrelated entries; best-known-browser-epoch picks max epoch"
     (let [kp (crypto/generate-keypair "b1-helper-seed")
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           pid (:principal-id (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-hex
                                                                   :privkey-bytes (:private kp)}))
           stale-id "vdac-browser-storage-100-aaaaaaaaaaaa"
@@ -839,12 +839,12 @@
 (defn- make-b4-unrotated-identity
   [seed-str]
   (let [kp-map (crypto/generate-keypair seed-str)
-        pub-spki (str/lower-case (basalt/bytes->hex (:public kp-map)))
+        pub-spki (basalt/bytes->hex (:public kp-map))
         pub-raw64 (kp/normalize-pubkey-hex pub-spki)
         priv (:private kp-map)
         signer (ln-shared/identity->mldsa65-signer {:pubkey-hex pub-spki :privkey-bytes priv})
-        dsa-pk-hex (str/lower-case (basalt/bytes->hex (:signer-pk signer)))
-        pk-sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign priv (pqc/mldsa65-pk-binding-bytes pub-raw64 dsa-pk-hex))))]
+        dsa-pk-hex (basalt/bytes->hex (:signer-pk signer))
+        pk-sig-hex (basalt/bytes->hex (crypto/sign priv (pqc/mldsa65-pk-binding-bytes pub-raw64 dsa-pk-hex)))]
     {:pubkey-spki pub-spki
      :pubkey-raw64 pub-raw64
      :privkey-bytes priv

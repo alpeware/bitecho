@@ -5,8 +5,7 @@
    - CLI parsing, desugaring (`ctl`), and flag inventory registration (`--faucet-url`, `--invite-code`) (Rule 6)
    - Pure `hub-sync/prepare-faucet-claim` and `hub-sync/commit-faucet-claim-outcome`
    - Live JVM HTTP E2E `light-node/handle-jvm-faucet-claim!` against `http-shell/handle-faucet-endpoint`."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as config-flags]
+  (:require [bitecho.config.flags :as config-flags]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.hub.persistence :as hub-pers]
@@ -15,6 +14,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.light-node :as light-node]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -22,9 +22,6 @@
             [clojure.test.check.properties :as prop])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.net InetSocketAddress]))
-
-(defn- kp->pk-hex [kp]
-  (str/lower-case (basalt/bytes->hex (:public kp))))
 
 (defn- start-test-faucet-http-server
   [faucet-atom config]
@@ -49,8 +46,8 @@
                  net-suffix (gen/not-empty gen/string-alphanumeric)]
                 (let [faucet-kp (crypto/generate-keypair (str "fc-faucet-" seed))
                       holder-kp (crypto/generate-keypair (str "fc-holder-" seed))
-                      faucet-pk (kp->pk-hex faucet-kp)
-                      holder-pk (kp->pk-hex holder-kp)
+                      faucet-pk (env2-h/kp->pk-hex faucet-kp)
+                      holder-pk (env2-h/kp->pk-hex holder-kp)
                       net-uri (str "net-" (str/lower-case net-suffix) ".bitecho.org")
                       invite-code (str "INV-" invite-suffix)
                       f-st0 (faucet/init-faucet-state
@@ -90,7 +87,7 @@
   prop-build-spend-dac-claim-request-fails-closed-on-invalid-inputs 25
   (prop/for-all [bad-case (gen/elements [:missing-invite :blank-nonce :nil-privkey :bad-pubkey])]
                 (let [holder-kp (crypto/generate-keypair "fc-bad-case")
-                      holder-pk (kp->pk-hex holder-kp)
+                      holder-pk (env2-h/kp->pk-hex holder-kp)
                       base {:holder-privkey (:private holder-kp)
                             :holder-pubkey holder-pk
                             :network-uri "devnet.bitecho.org"
@@ -133,7 +130,7 @@
 (deftest test-prepare-and-commit-faucet-claim-lifecycle
   (testing "prepare-faucet-claim validates & defaults URL; commit-faucet-claim-outcome records success or counted failure"
     (let [kp (crypto/generate-keypair "fc-prep")
-          pk (kp->pk-hex kp)
+          pk (env2-h/kp->pk-hex kp)
           st0 (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
           bad-missing (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
           bad-url (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"
@@ -175,8 +172,8 @@
   (testing "JVM handle-jvm-faucet-claim! claims single-use Spend-DAC over live HTTP and fails closed on replay"
     (let [faucet-kp (crypto/generate-keypair "fc-e2e-faucet")
           holder-kp (crypto/generate-keypair "fc-e2e-holder")
-          faucet-pk (kp->pk-hex faucet-kp)
-          holder-pk (kp->pk-hex holder-kp)
+          faucet-pk (env2-h/kp->pk-hex faucet-kp)
+          holder-pk (env2-h/kp->pk-hex holder-kp)
           f-st0 (faucet/init-faucet-state
                  {:network-uri "devnet.bitecho.org"
                   :network-genesis-cid "abcd"

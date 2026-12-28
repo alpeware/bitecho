@@ -108,14 +108,6 @@
 ;; 2. Byte / Hash / Bounds Helpers
 ;; =============================================================================
 
-(defn- utf8-bytes
-  [s]
-  (fressian/utf8->bytes (str (or s ""))))
-
-(defn- utf8-byte-len
-  [s]
-  (fressian/count-bytes (utf8-bytes s)))
-
 (defn- norm-pk
   [pk]
   (peer-rpc/normalize-pubkey pk))
@@ -157,7 +149,7 @@
      (or (not (string? source-str)) (str/blank? source-str))
      (fail-diag :plugin-empty-source {})
 
-     (> (utf8-byte-len source-str) max-bytes)
+     (> (fressian/utf8-byte-len source-str) max-bytes)
      (fail-diag :plugin-source-too-large {:max-bytes max-bytes})
 
      :else
@@ -559,13 +551,13 @@
   [meter & xs]
   (meter-step! meter (max 1 (count xs)))
   (let [res (apply str xs)]
-    (meter-alloc! meter (max 1 (utf8-byte-len res)))
+    (meter-alloc! meter (max 1 (fressian/utf8-byte-len res)))
     res))
 
 (defn- metered-push!
   [meter acc x]
   (meter-step! meter 1)
-  (meter-alloc! meter (max 8 (utf8-byte-len (pr-str x))))
+  (meter-alloc! meter (max 8 (fressian/utf8-byte-len (pr-str x))))
   (conj acc x))
 
 (defn metered-concat
@@ -599,7 +591,7 @@
   (reduce (fn [acc elem]
             (meter-step! meter 1)
             (if (pred elem)
-              (do (meter-alloc! meter (max 8 (utf8-byte-len (pr-str elem)))) (conj acc elem))
+              (do (meter-alloc! meter (max 8 (fressian/utf8-byte-len (pr-str elem)))) (conj acc elem))
               acc))
           [] coll))
 
@@ -626,12 +618,12 @@
   (let [dlen (count delim)
         slen (count s)]
     (if (zero? dlen)
-      (do (meter-alloc! meter (max 1 (utf8-byte-len s))) [s])
+      (do (meter-alloc! meter (max 1 (fressian/utf8-byte-len s))) [s])
       (loop [start 0 acc []]
         (meter-step! meter 1)
         (let [idx (str/index-of s delim start)
               part (subs s start (or idx slen))
-              acc' (do (meter-alloc! meter (max 4 (utf8-byte-len part))) (conj acc part))]
+              acc' (do (meter-alloc! meter (max 4 (fressian/utf8-byte-len part))) (conj acc part))]
           (if idx (recur (+ idx dlen) acc') acc'))))))
 
 ;; =============================================================================
@@ -796,14 +788,6 @@
                                     eff-subnet (assoc :required-subnet eff-subnet)
                                     (some? eff-peers) (assoc :allowed-peers eff-peers))}))))
 
-(defn- principal-in-set?
-  [pk id-set rotation-registry]
-  (let [als (when (map? rotation-registry) (principal/identity-alias-set pk rotation-registry))]
-    (boolean (or (contains? id-set pk)
-                 (and (seq als) (some id-set als))
-                 (and (map? rotation-registry)
-                      (some #(principal/principal-equal? pk % rotation-registry) id-set))))))
-
 (defn authorize-plugin-caller
   "Authorizes an authenticated E2EE sender against `effective-caller-policy`
    (subnet membership, explicit peer allowlist with rotation-registry alias expansion,
@@ -830,10 +814,10 @@
       (nil? pk)
       (fail-diag :plugin-caller-unauthenticated {})
 
-      (and rev-set (principal-in-set? pk rev-set rotation-registry))
+      (and rev-set (principal/principal-in-set? pk rev-set rotation-registry))
       (fail-diag :plugin-caller-revoked {:sender pk})
 
-      (and (some? allowed-peers) (not (principal-in-set? pk allowed-peers rotation-registry)))
+      (and (some? allowed-peers) (not (principal/principal-in-set? pk allowed-peers rotation-registry)))
       (fail-diag :plugin-caller-not-allowed {:sender pk})
 
       (and req-sub (not (contains? subs req-sub)) (not dac-ok?))
@@ -1451,12 +1435,12 @@
                   redacted-data (when (true? (:ok? event))
                                   (peer-rpc/sanitize-repl-snapshot (or (:data event) {})))
                   output-too-big? (and (true? (:ok? event))
-                                       (> (utf8-byte-len (pr-str redacted-data)) max-out-bytes))
+                                       (> (fressian/utf8-byte-len (pr-str redacted-data)) max-out-bytes))
                   next-st-too-big? (and (true? (:ok? event))
                                         (not output-too-big?)
                                         kv-granted?
                                         (some? next-st)
-                                        (> (utf8-byte-len (pr-str next-st)) max-st-bytes))
+                                        (> (fressian/utf8-byte-len (pr-str next-st)) max-st-bytes))
                   eff-ok? (and (true? (:ok? event)) (not output-too-big?) (not next-st-too-big?))
                   eff-err (cond
                             output-too-big? :plugin-output-too-large

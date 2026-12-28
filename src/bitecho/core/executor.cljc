@@ -16,6 +16,7 @@
   (:require [bitecho.core.data :as data]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -41,17 +42,11 @@
   "Effect keywords that an unprivileged executor is never permitted to emit directly."
   #{:store-write :put-blob-direct :save-state :mutate-store :write-disk})
 
-(defn valid-cid64?
+(def valid-cid64?
   "True iff `s` is a valid 64-char hex CID string."
-  [s]
-  (boolean (and (string? s)
-                (re-matches #"(?i)[0-9a-f]{64}" (str/trim s)))))
+  (comp boolean schema/normalize-cid64))
 
-(defn normalize-cid64
-  "Normalizes a valid 64-char hex CID to lowercase, or returns nil."
-  [s]
-  (when (valid-cid64? s)
-    (str/lower-case (str/trim s))))
+(def normalize-cid64 "Re-export of `schema/normalize-cid64`." schema/normalize-cid64)
 
 (defn compute-behavior-cid
   "Computes the canonical 64-hex SHA-256 behavior CID (`#6`) for `program`:

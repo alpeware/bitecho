@@ -11,6 +11,7 @@
    - Pure read-side adapters (`tracker-item->envelope`, `bounty->envelope`, `capability->envelope`)
      requiring zero wire-protocol or consensus changes."
   (:require [bitecho.bech32m :as bech32m]
+            [bitecho.schema :as schema]
             [clojure.string :as str]
             [datalog.index :as idx]
             [datalog.query :as dq]))
@@ -102,11 +103,6 @@
       (and (map? payload)
            (some? (payload-budget-walk payload max-payload-depth max-payload-nodes max-payload-chars)))))
 
-(defn- normalize-hex-lc
-  [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
-
 (defn- hex-str?
   [s]
   (boolean (re-matches #"^[0-9a-f]+$" s)))
@@ -127,11 +123,6 @@
          (contains? #{88 3904 3948} (count lc))
 
          :else false)))))
-
-(defn- valid-cid64?
-  [s]
-  (when-let [h (normalize-hex-lc s)]
-    (boolean (re-matches #"^[0-9a-f]{64}$" h))))
 
 (defn- valid-tag?
   [t]
@@ -165,7 +156,7 @@
        (valid-authority? (:entity/authority env))
        (integer? (:entity/seq env))
        (not (neg? (:entity/seq env)))
-       (valid-cid64? (:entity/cid env))
+       (boolean (schema/normalize-cid64 (:entity/cid env)))
        (keyword? (:entity/status env))
        (integer? (:entity/updated-at-ms env))
        (not (neg? (:entity/updated-at-ms env)))
@@ -191,8 +182,8 @@
   [env]
   [(long (:entity/seq env))
    (long (:entity/updated-at-ms env))
-   (or (normalize-hex-lc (:entity/cid env)) "")
-   (or (normalize-hex-lc (:entity/authority env)) "")])
+   (or (schema/normalize-hex (:entity/cid env)) "")
+   (or (schema/normalize-hex (:entity/authority env)) "")])
 
 (defn- normalize-pin-set
   "Normalizes a `:pinned-authorities` entry (single authority string or collection/set of
@@ -200,8 +191,8 @@
   [expected]
   (cond
     (nil? expected) nil
-    (string? expected) (when-let [h (normalize-hex-lc expected)] #{h})
-    (coll? expected) (let [s (into #{} (keep normalize-hex-lc) expected)]
+    (string? expected) (when-let [h (schema/normalize-hex expected)] #{h})
+    (coll? expected) (let [s (into #{} (keep schema/normalize-hex) expected)]
                        (when (seq s) s))
     :else nil))
 
@@ -230,8 +221,8 @@
                                        :reason :malformed-entity-envelope
                                        :entity-id (when (map? raw-env) (:entity/id raw-env))})
               (let [env (assoc raw-env
-                               :entity/authority (normalize-hex-lc (:entity/authority raw-env))
-                               :entity/cid (normalize-hex-lc (:entity/cid raw-env)))
+                               :entity/authority (schema/normalize-hex (:entity/authority raw-env))
+                               :entity/cid (schema/normalize-hex (:entity/cid raw-env)))
                     k (entity-key env)
                     raw-pin (or (get pins k) (get pins (:entity/subnet env)))
                     expected-set (normalize-pin-set raw-pin)

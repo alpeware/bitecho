@@ -9,17 +9,17 @@
    4. Static architectural ratchet (`0` atoms, `0` wall-clock calls, `0` `bitecho.rpc.*` /
       `bitecho.shell.*` / `sci.core` requires in `src/bitecho/hub/{common,storage}.cljc`,
       `0` inline `update-in [:diagnostics ...]` in `src/bitecho/hub/storage.cljc`)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.record-codec :as rc]
+  (:require [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             #?(:clj [bitecho.hub.common :as hub-common])
+            [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -28,16 +28,6 @@
 (def ^:private test-genesis-cid
   (apply str (repeat 64 "a")))
 
-(defn- make-test-identity
-  [seed-str]
-  (let [kp (crypto/generate-keypair seed-str)
-        raw-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pub-hex (if (= 64 (count raw-hex))
-                  (str "302a300506032b6570032100" raw-hex)
-                  raw-hex)]
-    {:pubkey-hex pub-hex
-     :privkey (:private kp)}))
-
 (defn- make-light-state
   [{:keys [pubkey-hex]}]
   (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {})
@@ -45,17 +35,12 @@
              :epoch 100
              :account {:balance 10000 :spendable 10000 :seq 0})))
 
-(defn- utf8-bytes
-  [s]
-  #?(:clj (.getBytes (str s) "UTF-8")
-     :cljs (.encode (js/TextEncoder.) (str s))))
-
 (defspec ^{:doc "Generative parity between legacy light-core, hub.storage, and mounted kernel/step."}
   prop-storage-hub-artifact-put-get-parity 25
   (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 12)))
                  payload (gen/not-empty gen/string-ascii)
                  ts (gen/choose 1700000000000 1800000000000)]
-                (let [ident (make-test-identity (str "s6-1-prop-" slug))
+                (let [ident (env2-h/make-spki-identity (str "s6-1-prop-" slug))
                       st0 (make-light-state ident)
                       path (str "patches/s6-1-" slug ".txt")
                       cmd {"cmd" "artifact-put"
@@ -95,7 +80,7 @@
 
 (deftest storage-hub-prepare-commit-and-readthrough-parity-test
   (testing "prepare-artifact-put / commit-artifact-put-outcome / plan-pointer-readthrough match across shims and mounted kernel"
-    (let [ident (make-test-identity "s6-1-prep-commit")
+    (let [ident (env2-h/make-spki-identity "s6-1-prep-commit")
           st0 (make-light-state ident)
           cmd {"cmd" "artifact-put"
                "subnet_id" "bitecho.org/dev"
@@ -122,10 +107,10 @@
 
 (deftest axiom-2885-l2-kernel-seed-subnet-policies-test
   (testing "Axiom 2885 L2: :storage/put fails closed before policy seed and succeeds after :hub.storage/seed-policies"
-    (let [ident (make-test-identity "s6-1-policy-seed")
+    (let [ident (env2-h/make-spki-identity "s6-1-policy-seed")
           sub "bitecho.org/dev"
           path "patches/seeded-ok.txt"
-          bs (utf8-bytes "policy-gated-payload")
+          bs (fressian/utf8->bytes "policy-gated-payload")
           cid (crypto/sha256-hex bs)
           ptr-res (rc/sign-record-pointer (:privkey ident)
                                           {:pointer/subnet sub
@@ -162,7 +147,7 @@
       (is (= cid (get-in (:state r-seeded) [:durable :physics/storage :record-table :records [sub path] :cid])))))
 
   (testing "Vector 1535 H1: untrusted ingress (:wire/:rpc/:mcp/:cli/nil) is rejected fail-closed on :hub.storage/seed-policies and :wire/:rpc on :hub.storage/exec"
-    (let [ident (make-test-identity "s6-1-h1-attacker")
+    (let [ident (env2-h/make-spki-identity "s6-1-h1-attacker")
           sub "bitecho.org/dev"
           attacker-pol {sub {:path-acl [{:pattern "patches/*"
                                          :principal {:type :pubkey :pubkey (:pubkey-hex ident)}}]}}
@@ -193,7 +178,7 @@
           (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))))
 
   (testing "Lumen 449 L1: prepare-storage-put preserves :effects and maintains exact diagnostic conservation"
-    (let [ident (make-test-identity "s6-1-l1-prep")
+    (let [ident (env2-h/make-spki-identity "s6-1-l1-prep")
           st0 (make-light-state ident)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
           r (kernel/step k0 [{:op :hub.storage/exec
@@ -208,7 +193,7 @@
       (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
 
   (testing "Vector 1535 M1: commit-storage-put failure emits exactly 1 :storage-publish-failed diagnostic (no double-counting)"
-    (let [ident (make-test-identity "s6-1-m1-nodup")
+    (let [ident (env2-h/make-spki-identity "s6-1-m1-nodup")
           st0 (make-light-state ident)
           cmd {"cmd" "storage-put"
                "subnet_id" "bitecho.org/dev"

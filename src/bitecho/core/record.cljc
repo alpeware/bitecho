@@ -37,12 +37,6 @@
   "Default BIP-017a minimum grace epochs before unreferenced CIDs are eligible for GC."
   4)
 
-(defn- normalize-cid64
-  [x]
-  (when (and (string? x) (not (str/blank? x)))
-    (let [s (str/lower-case (str/trim x))]
-      (when (schema/valid-cid64? s) s))))
-
 (defn canonical-record-path
   "Validates that `path` is already in canonical relative form (non-blank string, no leading/trailing
    whitespace, no leading `/`, no `.` or `..` traversal segment, no `//`, no `\\`, no ASCII control
@@ -99,7 +93,7 @@
                        (contains? rec :pointer/target) (:pointer/target rec)
                        (contains? rec :cid) (:cid rec)
                        :else nil)
-          target (when (some? raw-target) (normalize-cid64 raw-target))
+          target (when (some? raw-target) (schema/normalize-cid64 raw-target))
           raw-mode (or (:mode rec) (:pointer/mode rec) :full)
           mode (cond
                  (keyword? raw-mode) raw-mode
@@ -153,8 +147,8 @@
                   :mode mode
                   :size-bytes (if (schema/safe-long-int? raw-size) (max 0 (long raw-size)) 0)
                   :authority (or (:authority rec) (:pointer/authority rec))
-                  :prev-cid (normalize-cid64 (or (:prev-cid rec) (:pointer/prev-cid rec)))
-                  :anchor-cid (normalize-cid64 (or (:anchor-cid rec) (:pointer/anchor-cid rec)))
+                  :prev-cid (schema/normalize-cid64 (or (:prev-cid rec) (:pointer/prev-cid rec)))
+                  :anchor-cid (schema/normalize-cid64 (or (:anchor-cid rec) (:pointer/anchor-cid rec)))
                   :chain-depth (when (some? raw-depth) (long raw-depth))
                   :zone-serial (when (some? raw-zone) (long raw-zone))}
            (:raw-pointer rec) (assoc :raw-pointer (:raw-pointer rec)))}))))
@@ -496,15 +490,15 @@
    (let [direct (direct-table-cids table)
          min-grace (long (or (:min-grace-epochs table) default-min-grace-epochs))
          grace-active (keys (prune-grace-queue (:grace-queue table) direct current-epoch min-grace))
-         ext (keep normalize-cid64 (or external-pinned-cids []))]
+         ext (keep schema/normalize-cid64 (or external-pinned-cids []))]
      (into direct (concat grace-active ext)))))
 
 (defn- extract-release-asset-cids
   [rel]
   (when (map? rel)
     (let [assets (vals (or (:assets rel) {}))
-          top-cids (keep normalize-cid64 [(:release-cid rel) (:headers-config-cid rel)])
-          asset-cids (keep #(normalize-cid64 (or (:cid %) (get % "cid"))) assets)]
+          top-cids (keep schema/normalize-cid64 [(:release-cid rel) (:headers-config-cid rel)])
+          asset-cids (keep #(schema/normalize-cid64 (or (:cid %) (get % "cid"))) assets)]
       (concat top-cids asset-cids))))
 
 (defn collect-state-pinned-cids
@@ -518,7 +512,7 @@
   ([state external-cids]
    (let [ptr-target (fn [v]
                       (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
-                        (normalize-cid64 (or (:pointer/target p) (:target p) (:cid p)))))
+                        (schema/normalize-cid64 (or (:pointer/target p) (:target p) (:cid p)))))
          ptr-maps [(:pointers state)
                    (get-in state [:data :pointers])
                    (:artifact-pointers state)
@@ -534,12 +528,12 @@
                                   []))
                               (vals (or (:pointer-archives state) {})))]
      (into #{}
-           (concat (keep normalize-cid64 (or (:pinned-cids state) []))
-                   (keep normalize-cid64 (or (:pinned-checkpoint-cids state) []))
-                   (keep normalize-cid64 (or (get-in state [:data :pinned-checkpoint-cids]) []))
+           (concat (keep schema/normalize-cid64 (or (:pinned-cids state) []))
+                   (keep schema/normalize-cid64 (or (:pinned-checkpoint-cids state) []))
+                   (keep schema/normalize-cid64 (or (get-in state [:data :pinned-checkpoint-cids]) []))
                    (mapcat #(keep ptr-target (vals (or % {}))) ptr-maps)
-                   (keep (fn [e] (normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) chain-entries)
-                   (keep (fn [e] (normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) arch-entries)
+                   (keep (fn [e] (schema/normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) chain-entries)
+                   (keep (fn [e] (schema/normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) arch-entries)
                    (extract-release-asset-cids (:active-release state))
                    (extract-release-asset-cids (:lkg-release state))
-                   (keep normalize-cid64 (or external-cids [])))))))
+                   (keep schema/normalize-cid64 (or external-cids [])))))))

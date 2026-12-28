@@ -38,7 +38,7 @@
     {:pubkey pk
      :privkey sk
      :privkey-bytes sk
-     :pubkey-hex (str/lower-case (basalt/bytes->hex pk))}))
+     :pubkey-hex (basalt/bytes->hex pk)}))
 
 #?(:clj
    (defn- delete-tree-rf!

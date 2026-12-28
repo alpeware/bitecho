@@ -17,7 +17,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -33,8 +32,8 @@
         honest-prov (kp/make-hybrid-software-key-provider ed-priv dsa-seed-honest)
         crqc-prov (kp/make-hybrid-software-key-provider ed-priv dsa-seed-crqc)
         ed-spki (kp/pubkey-hex->spki-hex (kp/public-key honest-prov))
-        honest-dsa-pk (str/lower-case (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key honest-prov))))
-        crqc-dsa-pk (str/lower-case (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key crqc-prov))))]
+        honest-dsa-pk (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key honest-prov)))
+        crqc-dsa-pk (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key crqc-prov)))]
     {:ed-spki ed-spki
      :ed-priv ed-priv
      :honest-prov honest-prov
@@ -103,11 +102,11 @@
             ed-downgrade-ptr (data/sign-pointer (:ed-priv actor) base-ptr)]
         (testing (str (name msg-type) ": CRQC-substituted ML-DSA-65 pointer is REJECTED fail-closed")
           (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
-                                                         :subnet-id subnet
-                                                         :path path
-                                                         :blob blob
-                                                         :pointer crqc-ptr}
-                                                    (:ed-priv actor))]
+                                                           :subnet-id subnet
+                                                           :path path
+                                                           :blob blob
+                                                           :pointer crqc-ptr}
+                                                      (:ed-priv actor))]
             (is (nil? (get-in (:state res) [state-key [subnet path]])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
@@ -115,11 +114,11 @@
 
         (testing (str (name msg-type) ": classical Ed25519 downgrade for pinned authority is REJECTED fail-closed")
           (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
-                                                         :subnet-id subnet
-                                                         :path path
-                                                         :blob blob
-                                                         :pointer ed-downgrade-ptr}
-                                                    (:ed-priv actor))]
+                                                           :subnet-id subnet
+                                                           :path path
+                                                           :blob blob
+                                                           :pointer ed-downgrade-ptr}
+                                                      (:ed-priv actor))]
             (is (nil? (get-in (:state res) [state-key [subnet path]])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
             (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
@@ -127,11 +126,11 @@
 
         (testing (str (name msg-type) ": honest pinned ML-DSA-65 hybrid pointer is ACCEPTED and cached")
           (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
-                                                         :subnet-id subnet
-                                                         :path path
-                                                         :blob blob
-                                                         :pointer honest-ptr}
-                                                    (:ed-priv actor))]
+                                                           :subnet-id subnet
+                                                           :path path
+                                                           :blob blob
+                                                           :pointer honest-ptr}
+                                                      (:ed-priv actor))]
             (is (some? (get-in (:state res) [state-key [subnet path]])))
             (is (zero? (get-in (:state res) [:diagnostics :replication-rejected] 0)))
             (is (zero? (get-in (:state res) [:diagnostics :replication-pin-rejected] 0)))))))))
@@ -220,11 +219,11 @@
     (testing "Mixed-case / whitespace outer :subnet-id cannot bypass subnet ML-DSA-65 pin"
       (doseq [msg-type [:storage-replicate :artifact-replicate :capability-replicate]]
         (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
-                                                       :subnet-id "  BITECHO.ORG/DEV  "
-                                                       :path path
-                                                       :blob blob
-                                                       :pointer crqc-ptr}
-                                                  (:ed-priv actor))]
+                                                         :subnet-id "  BITECHO.ORG/DEV  "
+                                                         :path path
+                                                         :blob blob
+                                                         :pointer crqc-ptr}
+                                                    (:ed-priv actor))]
           (is (nil? (get-in (:state res) [:pointers ["  BITECHO.ORG/DEV  " path]])))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
@@ -233,11 +232,11 @@
     (testing "Spoofed unpinned outer :subnet-id carrying pinned inner :pointer/subnet fails closed (pointer-subnet-mismatch)"
       (doseq [msg-type [:storage-replicate :artifact-replicate :capability-replicate]]
         (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
-                                                       :subnet-id "unpinned-spoof"
-                                                       :path path
-                                                       :blob blob
-                                                       :pointer crqc-ptr}
-                                                  (:ed-priv actor))]
+                                                         :subnet-id "unpinned-spoof"
+                                                         :path path
+                                                         :blob blob
+                                                         :pointer crqc-ptr}
+                                                    (:ed-priv actor))]
           (is (nil? (get-in (:state res) [:pointers ["unpinned-spoof" path]])))
           (is (nil? (get-in (:state res) [:storage-pointers ["unpinned-spoof" path]])))
           (is (nil? (get-in (:state res) [:artifact-pointers ["unpinned-spoof" path]])))
@@ -267,11 +266,11 @@
                                 (data/sign-pointer (:ed-priv actor) base-ptr)
                                 (data/sign-pointer-hybrid base-ptr (:crqc-prov actor)))
                       res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
-                                                               :subnet-id subnet
-                                                               :path path
-                                                               :blob blob
-                                                               :pointer bad-ptr}
-                                                          (:ed-priv actor))]
+                                                                 :subnet-id subnet
+                                                                 :path path
+                                                                 :blob blob
+                                                                 :pointer bad-ptr}
+                                                            (:ed-priv actor))]
                   (and (nil? (get-in (:state res) [:pointers [subnet path]]))
                        (nil? (get-in (:state res) [:storage-pointers [subnet path]]))
                        (nil? (get-in (:state res) [:artifact-pointers [subnet path]]))

@@ -7,6 +7,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as string]))
 
 (def default-k-bps
@@ -1210,15 +1211,6 @@
                 (update :unclaimed-mint (fnil + 0) unclaimed)
                 (assoc-in [:epoch-unclaimed-mint epoch] unclaimed))))))))
 
-(defn- parse-long-safe
-  "Safely parses an integer/long from a string representation across JVM and CLJS."
-  [v]
-  (try
-    #?(:clj (Long/parseLong (str v))
-       :cljs (let [n (js/parseInt (str v) 10)]
-               (if (js/isNaN n) nil n)))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
-
 (defn evaluate-treasury-sla
   "Pure function evaluating Treasury SLA conformance across cluster validator snapshots or state machine states.
    Accepts either a map of {node-id snapshot-or-state, ...} or a collection of snapshots/states.
@@ -1248,7 +1240,7 @@
                                    (into {} (keep (fn [p]
                                                     (let [[k v] (string/split p #"=" 2)]
                                                       (when (and k v)
-                                                        [(keyword k) (or (parse-long-safe v) v)])))
+                                                        [(keyword k) (or (schema/parse-long-safe v) v)])))
                                                   pairs)))
                                  (catch #?(:clj Exception :cljs :default) _ {}))
                                (or st {}))
@@ -1278,12 +1270,12 @@
                                        (count (:failed-receipts item))
                                        0))
                       node-k (or (when-let [v (or (:k_bps st-map) (:k-bps st-map))]
-                                   (parse-long-safe v))
+                                   (schema/parse-long-safe v))
                                  (when-let [v (:k-bps item)]
-                                   (parse-long-safe v))
+                                   (schema/parse-long-safe v))
                                  (when-let [v (or (get-in item [:config :treasury-k-bps])
                                                   (get-in item [:config :k-bps]))]
-                                   (parse-long-safe v)))]
+                                   (schema/parse-long-safe v)))]
                   {:fin-epoch fin-epoch
                    :minted minted
                    :supply supply

@@ -395,7 +395,7 @@
    (deftest test-cljs-bridge-remote-artifact-get-fallback
      (testing "BitechoLightNode.mcpBridge artifact_get requires signed pointers, rejects untrusted base_url, and redacts JSON content text"
        (let [kp (crypto/generate-keypair "bridge-test-ptr")
-             pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+             pk-hex (basalt/bytes->hex (:public kp))
              payload-txt "{:schema \"bitecho/tracker-v1\" :items []}"
              payload-u8 (fressian/utf8->bytes payload-txt)
              cid (crypto/sha256-hex payload-u8)

@@ -24,14 +24,13 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as datalog]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
 (def ^:private shared-kp (crypto/generate-keypair))
-(def ^:private shared-pub-hex (str/lower-case (basalt/bytes->hex (:public shared-kp))))
+(def ^:private shared-pub-hex (basalt/bytes->hex (:public shared-kp)))
 (def ^:private shared-priv (:private shared-kp))
 
 ;; =============================================================================
@@ -332,8 +331,8 @@
   (testing "reduce-faucet-spend-dac-issue emits counted :faucet-day-bucket-wallclock-fallback when :epoch is nil, and 0 when :epoch is provided"
     (let [faucet-kp (crypto/generate-keypair)
           holder-kp (crypto/generate-keypair)
-          faucet-pk (str/lower-case (basalt/bytes->hex (:public faucet-kp)))
-          holder-pk (str/lower-case (basalt/bytes->hex (:public holder-kp)))
+          faucet-pk (basalt/bytes->hex (:public faucet-kp))
+          holder-pk (basalt/bytes->hex (:public holder-kp))
           net-uri "devnet.bitecho.org"
           st0 (-> (faucet/init-faucet-state
                    {:network-uri net-uri

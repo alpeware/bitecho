@@ -5,6 +5,7 @@
    (Rules 1, 2, 5)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]))
 
@@ -180,10 +181,6 @@
 ;; 4. Manifest v1 Validation & Detached Owner Envelope Verification
 ;; =============================================================================
 
-(defn- hex64?
-  [s]
-  (boolean (and (string? s) (re-matches #"^[0-9a-f]{64}$" s))))
-
 (defn- hex-string?
   [s]
   (boolean (and (string? s) (pos? (count s)) (even? (count s)) (re-matches #"^[0-9a-f]+$" s))))
@@ -273,7 +270,7 @@
                       (str "total-bytes-" (get m "total_bytes") "-exceeds-max-" max-bytes)
                       {:total-bytes (long (get m "total_bytes")) :max-bytes (long max-bytes)})
 
-       (not (hex64? (get m "total_sha256")))
+       (not (schema/valid-cid64-lc? (get m "total_sha256")))
        (fail-manifest :invalid-manifest "invalid-total-sha256")
 
        (not (and (vector? (get m "chunks"))
@@ -291,7 +288,7 @@
                            (cond
                              (not (map? ch)) {:err :invalid-manifest :reason "chunk-entry-not-map"}
                              (not= expected-idx (get ch "index")) {:err :storage-accounting-mismatch :reason "non-contiguous-chunk-index"}
-                             (not (hex64? (get ch "cid"))) {:err :invalid-manifest :reason "invalid-chunk-cid"}
+                             (not (schema/valid-cid64-lc? (get ch "cid"))) {:err :invalid-manifest :reason "invalid-chunk-cid"}
                              (not (and (integer-number? (get ch "size"))
                                        (pos? (long (get ch "size")))
                                        (<= (long (get ch "size")) chunk-size)))
@@ -677,14 +674,7 @@
 ;; 9. Canonical CID-64, Manifest Key Registry & `:bitecho/tree-v1` Adapter (P4-B)
 ;; =============================================================================
 
-(defn normalize-cid64
-  "Normalizes a 64-char hex SHA-256 CID string (upper/lower, optional surrounding
-   whitespace) to lowercase 64-hex. Returns `nil` for nil, non-strings, wrong length,
-   or non-hex input."
-  [v]
-  (when (string? v)
-    (let [s (str/lower-case (str/trim v))]
-      (when (re-matches #"[0-9a-f]{64}" s) s))))
+(def normalize-cid64 "Re-export of `schema/normalize-cid64`." schema/normalize-cid64)
 
 (defn cid64?
   "True iff `v` is a string whose trimmed value is a valid 64-char hex SHA-256 CID."

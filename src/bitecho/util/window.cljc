@@ -4,7 +4,8 @@
    bounded FIFO/TTL seen-set deduplication into one deterministic data structure.
    - 0 atoms, 0 I/O, 0 wall-clock (caller passes `now-ms`), 0 unseeded rand (Rule 2).
    - Strictly bounded memory: `<= max-streams` and `<= max-seen`.
-   - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5).")
+   - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5)."
+  (:require [bitecho.fx :as fx]))
 
 (def ^:const default-max-seen
   "Default FIFO ceiling on tracked seen IDs."
@@ -39,13 +40,6 @@
     :stream-order []
     :seen-map {}
     :seen-order []}))
-
-(defn- diag-fx
-  [code detail]
-  (merge {:fx/type :fx/diagnose
-          :code code
-          :severity :error}
-         detail))
 
 (defn- touch-stream-order
   "Appends `stream-key` if new and enforces `<= max-streams` via FIFO eviction."
@@ -85,7 +79,7 @@
        :window win
        :hwm prev-hwm
        :error :window-invalid-seq
-       :effects [(diag-fx :window-invalid-seq {:stream-key stream-key :seq seq-n})]}
+       :effects [(fx/diag-fx :window-invalid-seq {:stream-key stream-key :seq seq-n})]}
 
       :else
       (let [sq (long seq-n)]
@@ -96,10 +90,10 @@
              :window win
              :hwm prev-hwm
              :error :window-gap-exceeded
-             :effects [(diag-fx :window-gap-exceeded {:stream-key stream-key
-                                                      :seq sq
-                                                      :hwm prev-hwm
-                                                      :gap-window gap})]}
+             :effects [(fx/diag-fx :window-gap-exceeded {:stream-key stream-key
+                                                         :seq sq
+                                                         :hwm prev-hwm
+                                                         :gap-window gap})]}
             (let [floor (- sq gap)
                   next-seen (if ooo?
                               (conj (prune-seen-window prev-seen floor) sq)
@@ -116,7 +110,7 @@
            :window win
            :hwm prev-hwm
            :error :window-seq-replay
-           :effects [(diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
+           :effects [(fx/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
 
           ;; Out-of-order mode: sq <= prev-hwm
           (<= sq (- prev-hwm gap))
@@ -124,17 +118,17 @@
            :window win
            :hwm prev-hwm
            :error :window-seq-too-old
-           :effects [(diag-fx :window-seq-too-old {:stream-key stream-key
-                                                   :seq sq
-                                                   :hwm prev-hwm
-                                                   :gap-window gap})]}
+           :effects [(fx/diag-fx :window-seq-too-old {:stream-key stream-key
+                                                      :seq sq
+                                                      :hwm prev-hwm
+                                                      :gap-window gap})]}
 
           (contains? prev-seen sq)
           {:ok? false
            :window win
            :hwm prev-hwm
            :error :window-seq-replay
-           :effects [(diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
+           :effects [(fx/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
 
           :else
           (let [entry {:hwm prev-hwm :seen (conj prev-seen sq)}
@@ -174,7 +168,7 @@
        :window w1
        :evicted-count ttl-evicted
        :error :window-duplicate-id
-       :effects [(diag-fx :window-duplicate-id {:id id})]}
+       :effects [(fx/diag-fx :window-duplicate-id {:id id})]}
       (let [max-s (long (:max-seen w1))
             sord (:seen-order w1)
             need-evict (max 0 (- (inc (count sord)) max-s))

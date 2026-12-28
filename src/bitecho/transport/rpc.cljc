@@ -20,6 +20,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as phys-receipt]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
@@ -74,12 +75,6 @@
    "/directory/v1/"
    "/artifact/v1/pointer"
    "/artifact/v1/list"])
-
-(defn- hex64?
-  [s]
-  (boolean (and (string? s)
-                (= 64 (count s))
-                (re-matches #"[0-9a-fA-F]{64}" s))))
 
 ;; =============================================================================
 ;; 2. Uniform `:rpc-req` / `:rpc-res` Frame Constructors & Validators
@@ -143,7 +138,7 @@
         (= :blob-get-chunk op)
         (let [{:keys [cid offset length]} payload]
           (cond
-            (not (hex64? cid)) (fail-diagnose :invalid-chunk-cid {:cid cid})
+            (not (schema/valid-cid64? cid)) (fail-diagnose :invalid-chunk-cid {:cid cid})
             (or (not (integer? offset)) (neg? (long offset)) (not (integer? length)) (<= (long length) 0))
             (fail-diagnose :invalid-chunk-range {:offset offset :length length})
             (> (long length) max-blob-chunk-bytes)
@@ -153,7 +148,7 @@
         (let [{:keys [cid bytes]} payload
               blen (when (byte-array? bytes) (byte-array-len bytes))]
           (cond
-            (not (hex64? cid)) (fail-diagnose :invalid-chunk-cid {:cid cid})
+            (not (schema/valid-cid64? cid)) (fail-diagnose :invalid-chunk-cid {:cid cid})
             (or (nil? blen) (<= blen 0)) (fail-diagnose :invalid-chunk-bytes {:cid cid})
             (> blen max-blob-chunk-bytes)
             (fail-diagnose :chunk-length-exceeds-mtu {:cid cid :length blen :max-bytes max-blob-chunk-bytes})
@@ -1494,15 +1489,6 @@
                  :total-would-charge-ech 0
                  :total-charged-ech 0}})
 
-(defn- safe-map-get
-  "CLJS `sorted-map`-safe map lookup (avoids CompareError on string-keyed sorted-maps)."
-  [m k]
-  (when (map? m)
-    (try
-      (get m k)
-      (catch #?(:clj Exception :cljs :default) _
-        nil))))
-
 (defn normalize-storage-metering-mode
   "Normalizes `:metering-mode` / `:storage-rpc-metering-mode` to `:shadow` (safe default
    when omitted/`nil`) or `:enforce`. Fails closed (throws `ex-info` with
@@ -1524,13 +1510,13 @@
    (`ex-info`) if an explicit `:storage-rpc-metering-mode` or `:metering-mode` is invalid."
   [config]
   (let [cfg (when (map? config) config)
-        base (let [p (safe-map-get cfg :storage-metering-policy)]
+        base (let [p (schema/safe-map-get cfg :storage-metering-policy)]
                (if (map? p) p {}))
-        base-mode (safe-map-get base :metering-mode)
-        cfg-mode (safe-map-get cfg :storage-rpc-metering-mode)
+        base-mode (schema/safe-map-get base :metering-mode)
+        cfg-mode (schema/safe-map-get cfg :storage-rpc-metering-mode)
         _ (when (some? base-mode) (normalize-storage-metering-mode base-mode))
         _ (when (some? cfg-mode) (normalize-storage-metering-mode cfg-mode))
-        explicit-mode (or (when (true? (safe-map-get cfg :storage-rpc-enforce?)) :enforce)
+        explicit-mode (or (when (true? (schema/safe-map-get cfg :storage-rpc-enforce?)) :enforce)
                           cfg-mode
                           base-mode)
         mode (normalize-storage-metering-mode explicit-mode)]
@@ -1573,20 +1559,20 @@
   ([meter-state policy] (storage-metering-status-summary meter-state policy nil))
   ([meter-state policy voucher-ledger-state]
    (let [st (when (map? meter-state) meter-state)
-         diag (safe-map-get st :diagnostics)
-         vdiag (safe-map-get voucher-ledger-state :diagnostics)
+         diag (schema/safe-map-get st :diagnostics)
+         vdiag (schema/safe-map-get voucher-ledger-state :diagnostics)
          raw-mode (when (map? policy)
-                    (or (when (true? (safe-map-get policy :storage-rpc-enforce?)) :enforce)
-                        (safe-map-get policy :metering-mode)
-                        (safe-map-get policy :storage-rpc-metering-mode)))
+                    (or (when (true? (schema/safe-map-get policy :storage-rpc-enforce?)) :enforce)
+                        (schema/safe-map-get policy :metering-mode)
+                        (schema/safe-map-get policy :storage-rpc-metering-mode)))
          mode (if (#{:enforce "enforce"} raw-mode) :enforce :shadow)
-         nn (fn [m k] (let [v (safe-map-get m k)] (long (max 0 (long (if (number? v) v 0))))))
+         nn (fn [m k] (let [v (schema/safe-map-get m k)] (long (max 0 (long (if (number? v) v 0))))))
          charged (nn diag :charged)
          shadow-logged (nn diag :shadow-logged)
          shadow-covered (nn diag :shadow-covered)
          idempotent-hits (nn diag :idempotent-hits)
          rejected-unpaid (nn diag :rejected-insufficient)
-         sk (safe-map-get st :seen-keys)
+         sk (schema/safe-map-get st :seen-keys)
          total-would (nn diag :total-would-charge-ech)
          total-charged (nn diag :total-charged-ech)]
      {:mode (name mode)

@@ -2,6 +2,7 @@
   "BIP-0350 Bech32m checksummed human-readable encoding for Bitecho keys and addresses.
    Specification: https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki"
   (:require [bitecho.crypto.pqc :as pqc]
+            [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
 (def ^:const ^{:doc "Bech32 charset string."} charset "qpzry9x8gf2tvdw0s3jn54khce6mua7l")
@@ -114,22 +115,6 @@
                          (verify-checksum hrp data))
                 [hrp (subvec data 0 (- (count data) 6))]))))))))
 
-(defn- to-byte-seq [bytes-or-seq]
-  #?(:clj
-     (cond
-       (bytes? bytes-or-seq) (mapv #(bit-and (int %) 0xff) ^bytes bytes-or-seq)
-       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
-       :else nil)
-     :cljs
-     (cond
-       (instance? js/Uint8Array bytes-or-seq) (vec (js/Array.from bytes-or-seq))
-       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
-       :else nil)))
-
-(defn- to-byte-array [seq-of-ints]
-  #?(:clj  (byte-array (map byte (map #(if (> % 127) (- % 256) %) seq-of-ints)))
-     :cljs (js/Uint8Array. (clj->js seq-of-ints))))
-
 (defn- bytes->hex-str [ba]
   #?(:clj
      (let [sb (StringBuilder.)]
@@ -154,7 +139,7 @@
   "Encodes raw 8-bit bytes (byte array, Uint8Array, or seq of ints) into a Bech32m address string with `hrp` (default 'ech')."
   ([raw-bytes] (encode-address "ech" raw-bytes))
   ([hrp raw-bytes]
-   (when-let [b-seq (to-byte-seq raw-bytes)]
+   (when-let [b-seq (fressian/to-byte-seq raw-bytes)]
      (when-let [words (convert-bits b-seq 8 5 true)]
        (encode hrp words)))))
 
@@ -164,7 +149,7 @@
   (when-let [[hrp words] (decode bech32m-str)]
     (when-let [b-seq (convert-bits words 5 8 false)]
       {:hrp hrp
-       :bytes (to-byte-array b-seq)
+       :bytes (fressian/to-byte-array b-seq)
        :hex (bytes->hex-str b-seq)
        :words words})))
 
@@ -182,7 +167,7 @@
        (encode-address hrp (hex-str->byte-seq raw-hex)))
 
      (or #?(:clj (bytes? pubkey) :cljs (instance? js/Uint8Array pubkey)) (sequential? pubkey))
-     (let [b-seq (to-byte-seq pubkey)
+     (let [b-seq (fressian/to-byte-seq pubkey)
            raw-seq (if (and (= (count b-seq) 44) (= (take 12 b-seq) [48 42 48 5 6 3 43 101 112 3 33 0]))
                      (drop 12 b-seq)
                      b-seq)]
@@ -249,7 +234,7 @@
 
                 (or #?(:clj (bytes? id-bytes-or-hex) :cljs (instance? js/Uint8Array id-bytes-or-hex))
                     (sequential? id-bytes-or-hex))
-                (to-byte-seq id-bytes-or-hex)
+                (fressian/to-byte-seq id-bytes-or-hex)
 
                 :else nil)]
     (if (not= principal-byte-len (count b-seq))
@@ -260,7 +245,7 @@
           {:ok? true
            :principal-id encoded
            :hrp principal-hrp
-           :bytes (to-byte-array b-seq)
+           :bytes (fressian/to-byte-array b-seq)
            :hex (bytes->hex-str b-seq)})))))
 
 (defn bech32m->principal

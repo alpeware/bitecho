@@ -16,6 +16,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def default-faucet-liquid-cap-ech
@@ -42,15 +43,6 @@
   "Dedicated 0-burn claim subnet for the hardware-key faucet service."
   "faucet.bitecho.org/claims")
 
-(defn- normalize-pubkey-hex
-  [pk]
-  (when (and (string? pk) (not (str/blank? pk)))
-    (let [clean (str/lower-case (str/trim pk))]
-      (cond
-        (= 88 (count clean)) clean
-        (= 64 (count clean)) (str "302a300506032b6570032100" clean)
-        :else clean))))
-
 (defn init-faucet-service-state
   "Initializes pure Sans-IO state for the `services/faucet/` light-node service."
   [{:keys [faucet-pubkey faucet-privkey liquid-cap-ech liquid-balance-ech
@@ -58,7 +50,7 @@
            attestation-roots current-epoch]}]
   (let [cap (long (or liquid-cap-ech default-faucet-liquid-cap-ech))
         bal (min cap (long (or liquid-balance-ech cap)))]
-    {:faucet-pubkey (normalize-pubkey-hex faucet-pubkey)
+    {:faucet-pubkey (schema/normalize-pubkey-spki-hex faucet-pubkey)
      :faucet-privkey faucet-privkey
      :subnet-id claim-subnet-id
      :current-epoch (long (or current-epoch 0))
@@ -111,7 +103,7 @@
               :epoch ep
               :decision (keyword decision)
               :reason (keyword reason)
-              :claimant-pubkey (or (normalize-pubkey-hex claimant-pubkey) "")
+              :claimant-pubkey (or (schema/normalize-pubkey-spki-hex claimant-pubkey) "")
               :aaguid (str (or aaguid ""))
               :credential-id (str (or credential-id ""))
               :dac-id (str (or dac-id ""))
@@ -126,7 +118,7 @@
 (defn verify-faucet-audit-artifact
   "Verifies the faucet's Ed25519 signature on a published audit artifact."
   [artifact expected-faucet-pubkey]
-  (let [pk (normalize-pubkey-hex (or expected-faucet-pubkey (:issuer artifact)))
+  (let [pk (schema/normalize-pubkey-spki-hex (or expected-faucet-pubkey (:issuer artifact)))
         sig (:signature artifact)
         payload (canonical-faucet-audit-payload artifact)]
     (boolean
@@ -149,7 +141,7 @@
    `\"bitecho-faucet-claim-v1|\" + claimant-pubkey + \"|\" + epoch-bucket`."
   [claimant-pubkey epoch-bucket]
   (str "bitecho-faucet-claim-v1|"
-       (or (normalize-pubkey-hex claimant-pubkey) "")
+       (or (schema/normalize-pubkey-spki-hex claimant-pubkey) "")
        "|"
        (long (or epoch-bucket 0))))
 
@@ -202,7 +194,7 @@
   "Helper to construct a valid signed faucet claim request with mined Hashcash PoW and attestation statement."
   [{:keys [claimant-pubkey claimant-privkey epoch-bucket pow-difficulty-bits
            aaguid credential-id fmt attestation-root-id x5c-sig]}]
-  (let [norm-pk (normalize-pubkey-hex claimant-pubkey)
+  (let [norm-pk (schema/normalize-pubkey-spki-hex claimant-pubkey)
         ep (long (or epoch-bucket 0))
         diff (long (or pow-difficulty-bits default-pow-difficulty-bits))
         pow-nonce (mine-claim-pow-nonce norm-pk ep diff)
@@ -281,7 +273,7 @@
                                     (:root-id matched-root) "|"
                                     aaguid "|"
                                     cred-id "|"
-                                    (normalize-pubkey-hex claimant-pubkey))))))
+                                    (schema/normalize-pubkey-spki-hex claimant-pubkey))))))
               provided-x5c (str/lower-case (str/trim (str (or (:x5c-chain-signature attestation) ""))))]
           (if (and (not (str/blank? provided-x5c))
                    (= expected-x5c provided-x5c))
@@ -304,7 +296,7 @@
    4. Issues a signed `:spend-dac` (`cap = 1,000,000` ECH, `241,920`-epoch expiry), updates `faucet/claimed-keys.edn`,
       and publishes a signed audit artifact."
   [faucet-state claim-req]
-  (let [claimant-pk (normalize-pubkey-hex (:claimant-pubkey claim-req))
+  (let [claimant-pk (schema/normalize-pubkey-spki-hex (:claimant-pubkey claim-req))
         ep-bucket (long (or (:epoch-bucket claim-req) (:current-epoch faucet-state) 0))
         pow-nonce (:pow-nonce claim-req)
         ch-sig (:challenge-signature claim-req)

@@ -7,7 +7,6 @@
    Rule 2 (Pure Sans-IO): portable `.cljc`, runs cleanly on both JVM and CLJS."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
@@ -19,19 +18,12 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.shell.server-shared :as server-shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- make-ed-id [seed]
-  (let [kp (crypto/generate-keypair seed)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pid (:principal-id (principal/derive-principal-id :ed25519 pk-hex))]
-    {:pubkey-hex pk-hex
-     :privkey-bytes (:private kp)
-     :ed-pid pid}))
 
 (defn- make-mldsa-id [seed]
   (let [seed32 (crypto/sha256 (fressian/utf8->bytes (str "gb3b1-mldsa-" seed)))
@@ -68,12 +60,12 @@
                (prop/for-all [seed (gen/choose 1 10000)
                               sub (gen/elements ["bitecho.org/team" "bitecho.org/dev" "chat/circle-ops"])
                               epoch (gen/choose 10 500)]
-                             (let [anchor-ed (make-ed-id (str "anchor-ed-" seed))
+                             (let [anchor-ed (env2-h/make-ed-id (str "anchor-ed-" seed))
                                    anchor-pqc (make-mldsa-id (str "anchor-pqc-" seed))
-                                   member-ed (make-ed-id (str "member-ed-" seed))
+                                   member-ed (env2-h/make-ed-id (str "member-ed-" seed))
                                    member-pqc (make-mldsa-id (str "member-pqc-" seed))
-                                   dac-holder (make-ed-id (str "holder-" seed))
-                                   stranger (make-ed-id (str "stranger-" seed))
+                                   dac-holder (env2-h/make-ed-id (str "holder-" seed))
+                                   stranger (env2-h/make-ed-id (str "stranger-" seed))
                                    rot-reg-anchor (make-rotation-registry anchor-ed anchor-pqc 1)
                                    rot-reg-member (make-rotation-registry member-ed member-pqc 1)
                                    rot-reg {:prev->new (merge (:prev->new rot-reg-anchor) (:prev->new rot-reg-member))
@@ -136,10 +128,10 @@
                (prop/for-all [seed (gen/choose 1 10000)
                               nick (gen/elements ["alice" "bob" "team/dev" "ops/ns1"])
                               epoch (gen/choose 10 500)]
-                             (let [agent (make-ed-id (str "dir-agent-" seed))
+                             (let [agent (env2-h/make-ed-id (str "dir-agent-" seed))
                                    dir-pqc (make-mldsa-id (str "dir-pqc-" seed))
                                    wrong-pqc (make-mldsa-id (str "dir-wrong-" seed))
-                                   dir-ed (make-ed-id (str "dir-ed-" seed))
+                                   dir-ed (env2-h/make-ed-id (str "dir-ed-" seed))
                                    pop-map (hub-identity/create-directory-pop
                                             (:privkey-bytes agent)
                                             {:domain "bitecho.org"
@@ -216,9 +208,9 @@
                10
                (prop/for-all [seed (gen/choose 1 10000)
                               reserved-name (gen/elements ["simon" "axiom" "nexus" "vector" "lumen" "prism"])]
-                             (let [member-ed (make-ed-id (str "res-member-" seed))
+                             (let [member-ed (env2-h/make-ed-id (str "res-member-" seed))
                                    member-pqc (make-mldsa-id (str "res-pqc-" seed))
-                                   stranger (make-ed-id (str "res-stranger-" seed))
+                                   stranger (env2-h/make-ed-id (str "res-stranger-" seed))
                                    rot-reg (make-rotation-registry member-ed member-pqc 1)
                                    member-pop (hub-identity/create-directory-pop
                                                (:privkey-bytes member-ed)
@@ -273,7 +265,7 @@
                (prop/for-all [seed (gen/choose 1 10000)]
                              (let [id-a (make-mldsa-id (str "td-a-" seed))
                                    id-b (make-mldsa-id (str "td-b-" seed))
-                                   id-c (make-ed-id (str "td-c-" seed))
+                                   id-c (env2-h/make-ed-id (str "td-c-" seed))
                                    pid-a (:principal-id id-a)
                                    pid-b (:principal-id id-b)
                                    hex-c (:pubkey-hex id-c)
@@ -314,9 +306,9 @@
                (prop/for-all [seed (gen/choose 1 10000)
                               sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "chat/circle-ops"])
                               epoch (gen/choose 10 500)]
-                             (let [member-ed (make-ed-id (str "poll-mem-ed-" seed))
+                             (let [member-ed (env2-h/make-ed-id (str "poll-mem-ed-" seed))
                                    member-pqc (make-mldsa-id (str "poll-mem-pqc-" seed))
-                                   stranger (make-ed-id (str "poll-stranger-" seed))
+                                   stranger (env2-h/make-ed-id (str "poll-stranger-" seed))
                                    rot-reg (make-rotation-registry member-ed member-pqc 1)
                                    now-ms 1700000000000
                                    st0 (-> (relay/init-relay-state
@@ -364,9 +356,9 @@
                (prop/for-all [seed (gen/choose 1 10000)
                               sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "chat/circle-ops"])
                               epoch (gen/choose 10 500)]
-                             (let [member-ed (make-ed-id (str "mesh-mem-ed-" seed))
+                             (let [member-ed (env2-h/make-ed-id (str "mesh-mem-ed-" seed))
                                    member-pqc (make-mldsa-id (str "mesh-mem-pqc-" seed))
-                                   stranger (make-ed-id (str "mesh-stranger-" seed))
+                                   stranger (env2-h/make-ed-id (str "mesh-stranger-" seed))
                                    rot-reg (make-rotation-registry member-ed member-pqc 1)
                                    policies {sub {:read-policy :allowlist
                                                   :allowlist #{(:principal-id member-pqc)}}}
@@ -398,8 +390,8 @@
                (prop/for-all [seed (gen/choose 1 10000)
                               nick (gen/elements ["alice" "bob" "team/dev" "ops/ns1"])
                               epoch (gen/choose 10 500)]
-                             (let [agent (make-ed-id (str "bdir-agent-" seed))
-                                   dir-ed (make-ed-id (str "bdir-ed-" seed))
+                             (let [agent (env2-h/make-ed-id (str "bdir-agent-" seed))
+                                   dir-ed (env2-h/make-ed-id (str "bdir-ed-" seed))
                                    dir-pqc (make-mldsa-id (str "bdir-pqc-" seed))
                                    rt {:peer-identity {:pubkey-hex (:pubkey-hex dir-ed)
                                                        :privkey-bytes (:privkey-bytes dir-ed)
@@ -456,9 +448,9 @@
                (prop/for-all [seed (gen/choose 1 10000)
                               sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "chat/circle-ops"])
                               epoch (gen/choose 10 500)]
-                             (let [member-ed (make-ed-id (str "wake-mem-ed-" seed))
+                             (let [member-ed (env2-h/make-ed-id (str "wake-mem-ed-" seed))
                                    member-pqc (make-mldsa-id (str "wake-mem-pqc-" seed))
-                                   stranger (make-ed-id (str "wake-stranger-" seed))
+                                   stranger (env2-h/make-ed-id (str "wake-stranger-" seed))
                                    rot-reg (make-rotation-registry member-ed member-pqc 1)
                                    now-ms 1700000000000
                                    relay-st (-> (relay/init-relay-state
@@ -529,7 +521,7 @@
                8
                (prop/for-all [seed-id (gen/choose 100 999)
                               ep (gen/choose 50 500)]
-                             (let [agent (make-ed-id (str "json-agent-" seed-id))
+                             (let [agent (env2-h/make-ed-id (str "json-agent-" seed-id))
                                    dir-pqc (make-mldsa-id (str "json-dir-" seed-id))
                                    dir-pid (:principal-id dir-pqc)
                                    nick (str "agent" seed-id)
@@ -584,7 +576,7 @@
                10
                (prop/for-all [seed-id (gen/choose 1 10000)
                               ep (gen/choose 50 500)]
-                             (let [ed (make-ed-id (str "voucher-ed-" seed-id))
+                             (let [ed (env2-h/make-ed-id (str "voucher-ed-" seed-id))
                                    pqc-id (make-mldsa-id (str "voucher-pqc-" seed-id))
                                    stranger-pqc (make-mldsa-id (str "voucher-stranger-" seed-id))
                                    rot-reg (make-rotation-registry ed pqc-id 1)

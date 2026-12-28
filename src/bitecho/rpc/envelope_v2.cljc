@@ -28,14 +28,6 @@
 ;; 1. Pre-Shaped Internal Call/Reply Lossless Converters (Live Phase A)
 ;; =============================================================================
 
-(defn- diag-fx
-  ([code detail] (diag-fx code :error detail))
-  ([code severity detail]
-   (merge {:fx/type :fx/diagnose
-           :code code
-           :severity severity}
-          detail)))
-
 (defn- copy-present
   [dst src ks]
   (reduce (fn [a k] (if (contains? src k) (assoc a k (get src k)) a)) dst ks))
@@ -320,7 +312,7 @@
     (if (and requires-e2ee? (not= :e2ee-session channel))
       {:ok? false
        :error :rpc-e2ee-session-required
-       :effects [(diag-fx :rpc-e2ee-session-required {:op op :channel channel})]}
+       :effects [(fx/diag-fx :rpc-e2ee-session-required {:op op :channel channel})]}
       {:ok? true})))
 
 (defn canonical-gossip-content-id
@@ -575,7 +567,7 @@
    (let [fail (fn [code detail]
                 {:ok? false
                  :error code
-                 :effects [(diag-fx code detail)]})]
+                 :effects [(fx/diag-fx code detail)]})]
      (cond
        (not (map? env))
        (fail :env2-malformed {})
@@ -691,17 +683,17 @@
         net (:net env)]
     (cond
       (nil? tag)
-      {:ok? false :error :env2-unknown-type :effects [(diag-fx :env2-unknown-type {:type t})]}
+      {:ok? false :error :env2-unknown-type :effects [(fx/diag-fx :env2-unknown-type {:type t})]}
 
       (not (canonical-net-uri? net))
-      {:ok? false :error :invalid-signing-domain :effects [(diag-fx :invalid-signing-domain {:net net})]}
+      {:ok? false :error :invalid-signing-domain :effects [(fx/diag-fx :invalid-signing-domain {:net net})]}
 
       :else
       (let [unsigned (registry/canonicalize-call-payload (dissoc (strip-wire-only-fields env) :proof :hop))
             sb-res (principal/signing-bytes tag net unsigned)]
         (if (:ok? sb-res)
           {:ok? true :bytes (:bytes sb-res) :domain-tag tag :context (:context (get envelope-v2-type-table t))}
-          {:ok? false :error (:error sb-res) :effects [(diag-fx (:error sb-res) {:net net})]})))))
+          {:ok? false :error (:error sb-res) :effects [(fx/diag-fx (:error sb-res) {:net net})]})))))
 
 (defn envelope-v2-msg-id
   "Returns deterministic lowercase 64-hex SHA-256 of `(envelope-v2-signing-bytes env)`,
@@ -718,7 +710,7 @@
    `:env2-hop-limit-exceeded` + counted `:fx/diagnose` when `(>= hop max-hops)`."
   ([env] (advance-hop env {}))
   ([env opts]
-   (let [fail (fn [code detail] (let [d (diag-fx code detail)] {:ok? false :error code :diagnose d :effects [d]}))
+   (let [fail (fn [code detail] (let [d (fx/diag-fx code detail)] {:ok? false :error code :diagnose d :effects [d]}))
          spec (when (map? env) (get envelope-v2-type-table (:t env)))]
      (cond
        (not (map? env)) (fail :env2-malformed {})
@@ -773,17 +765,17 @@
        (not (:ok? v)) v
        (= :chain/consensus (:t env))
        {:ok? false :error :env2-consensus-uses-dtls-attestation
-        :effects [(diag-fx :env2-consensus-uses-dtls-attestation {})]}
+        :effects [(fx/diag-fx :env2-consensus-uses-dtls-attestation {})]}
        :else
        (let [pid-res (principal/derive-principal-id (:signer-alg signer) (:signer-pk signer))]
          (if-not (:ok? pid-res)
-           {:ok? false :error (:error pid-res) :effects [(diag-fx (:error pid-res) {})]}
+           {:ok? false :error (:error pid-res) :effects [(fx/diag-fx (:error pid-res) {})]}
            (let [derived-pid (:principal-id pid-res)
                  existing-from (when (and (string? (:from env)) (not (str/blank? (:from env))))
                                  (str/lower-case (str/trim (:from env))))]
              (if (and existing-from (not= existing-from (str/lower-case derived-pid)))
                {:ok? false :error :env2-signer-from-mismatch
-                :effects [(diag-fx :env2-signer-from-mismatch {:expected derived-pid :actual (:from env)})]}
+                :effects [(fx/diag-fx :env2-signer-from-mismatch {:expected derived-pid :actual (:from env)})]}
                (let [env-with-from (assoc (strip-wire-only-fields env) :from derived-pid)
                      sb (envelope-v2-signing-bytes env-with-from)]
                  (if-not (:ok? sb)
@@ -794,7 +786,7 @@
                                (:bytes sb)
                                prov)]
                      (if-not (:ok? pres)
-                       {:ok? false :error (:error pres) :effects [(diag-fx (:error pres) {})]}
+                       {:ok? false :error (:error pres) :effects [(fx/diag-fx (:error pres) {})]}
                        {:ok? true
                         :envelope (assoc env-with-from
                                          :proof (normalize-proof-hex (:proof pres)))}))))))))))))
@@ -810,17 +802,17 @@
 
        (and (some? expected-net) (not= expected-net (:net env)))
        {:ok? false :error :env2-net-mismatch
-        :effects [(diag-fx :env2-net-mismatch {:expected expected-net :actual (:net env)})]}
+        :effects [(fx/diag-fx :env2-net-mismatch {:expected expected-net :actual (:net env)})]}
 
        (= :chain/consensus (:t env))
        {:ok? false :error :env2-consensus-requires-dtls-attestation
-        :effects [(diag-fx :env2-consensus-requires-dtls-attestation {})]}
+        :effects [(fx/diag-fx :env2-consensus-requires-dtls-attestation {})]}
 
        (or (not (string? (:from env))) (str/blank? (:from env)))
-       {:ok? false :error :env2-missing-sender :effects [(diag-fx :env2-missing-sender {})]}
+       {:ok? false :error :env2-missing-sender :effects [(fx/diag-fx :env2-missing-sender {})]}
 
        (not (map? (:proof env)))
-       {:ok? false :error :env2-missing-proof :effects [(diag-fx :env2-missing-proof {})]}
+       {:ok? false :error :env2-missing-proof :effects [(fx/diag-fx :env2-missing-proof {})]}
 
        :else
        (let [sb (envelope-v2-signing-bytes env)]
@@ -839,7 +831,7 @@
                 :principal-id (:principal-id vres)
                 :signer-alg (:signer-alg vres)
                 :msg-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes sb))))}
-               {:ok? false :error (:error vres) :effects [(diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
+               {:ok? false :error (:error vres) :effects [(fx/diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
 
 ;; =============================================================================
 ;; 4. Bounded Wire Decoder (`decode-envelope-v2-wire`)
@@ -881,7 +873,7 @@
        (let [val (:value dec-res)]
          (cond
            (polyglot-map? val)
-           {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
+           {:ok? false :error :env2-polyglot-rejected :effects [(fx/diag-fx :env2-polyglot-rejected {})]}
 
            :else
            (let [v-res (validate-envelope-v2 val {:from-wire? true})]
@@ -950,25 +942,25 @@
             (> depth d-lim)
             {:ok? false
              :error :wire-bounds-exceeded
-             :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-depth-exceeded
-                                                       :depth depth
-                                                       :limit d-lim})]}
+             :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-depth-exceeded
+                                                          :depth depth
+                                                          :limit d-lim})]}
 
             (> next-nodes n-lim)
             {:ok? false
              :error :wire-bounds-exceeded
-             :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-nodes-exceeded
-                                                       :nodes next-nodes
-                                                       :limit n-lim})]}
+             :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-nodes-exceeded
+                                                          :nodes next-nodes
+                                                          :limit n-lim})]}
 
             (map? x)
             (let [n (count x)]
               (if (> n c-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
-                                                           :len n
-                                                           :limit c-lim})]}
+                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
+                                                              :len n
+                                                              :limit c-lim})]}
                 (let [next-depth (inc depth)
                       pushed (reduce (fn [st entry]
                                        (-> st
@@ -983,9 +975,9 @@
               (if (> n c-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
-                                                           :len n
-                                                           :limit c-lim})]}
+                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
+                                                              :len n
+                                                              :limit c-lim})]}
                 (let [next-depth (inc depth)
                       pushed (reduce (fn [st el] (conj st [el next-depth]))
                                      rest-stack
@@ -997,9 +989,9 @@
               (if (> nb b-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
-                                                           :bytes nb
-                                                           :limit b-lim})]}
+                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
+                                                              :bytes nb
+                                                              :limit b-lim})]}
                 (recur rest-stack next-nodes nb)))
 
             (string? x)
@@ -1007,9 +999,9 @@
               (if (> nb b-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
-                                                           :bytes nb
-                                                           :limit b-lim})]}
+                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
+                                                              :bytes nb
+                                                              :limit b-lim})]}
                 (recur rest-stack next-nodes nb)))
 
             :else
@@ -1081,7 +1073,7 @@
    (let [eff-net (or net-uri default-net-uri)
          v1-retired {:ok? false
                      :error :env2-v1-wire-retired
-                     :effects [(diag-fx :env2-v1-wire-retired {:wire-version :v1})]}
+                     :effects [(fx/diag-fx :env2-v1-wire-retired {:wire-version :v1})]}
          decoded-res
          (if (fressian/bytes? raw-or-map)
            (let [raw-len (fressian/count-bytes raw-or-map)
@@ -1096,19 +1088,19 @@
                (let [{val :value stats :stats} dec-res
                      decomp (long (or (:decompressed-bytes stats) 0))]
                  (cond
-                   (not (map? val)) {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
-                   (polyglot-map? val) {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
+                   (not (map? val)) {:ok? false :error :wire-malformed :effects [(fx/diag-fx :wire-malformed {:detail :not-map})]}
+                   (polyglot-map? val) {:ok? false :error :env2-polyglot-rejected :effects [(fx/diag-fx :env2-polyglot-rejected {})]}
                    (not= 2 (get val :v)) v1-retired
                    (and (not (cas-chunk-wire-budget-envelope? val)) (or (> raw-len std-max) (> decomp std-max)))
-                   {:ok? false :error :wire-size-exceeded :effects [(diag-fx :wire-size-exceeded {:size (max raw-len decomp) :max std-max})]}
+                   {:ok? false :error :wire-size-exceeded :effects [(fx/diag-fx :wire-size-exceeded {:size (max raw-len decomp) :max std-max})]}
                    :else (let [v-res (validate-envelope-v2 val {:from-wire? true})]
                            (if (:ok? v-res) {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats stats} v-res))))))
            (cond
              (not (map? raw-or-map))
-             {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
+             {:ok? false :error :wire-malformed :effects [(fx/diag-fx :wire-malformed {:detail :not-map})]}
 
              (polyglot-map? raw-or-map)
-             {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
+             {:ok? false :error :env2-polyglot-rejected :effects [(fx/diag-fx :env2-polyglot-rejected {})]}
 
              (not= 2 (get raw-or-map :v))
              v1-retired
@@ -1134,7 +1126,7 @@
        (if-not (true? envelope-v2-read?)
          {:ok? false
           :error :env2-read-disabled
-          :effects [(diag-fx :env2-read-disabled {:type (get-in decoded-res [:envelope :t])})]}
+          :effects [(fx/diag-fx :env2-read-disabled {:type (get-in decoded-res [:envelope :t])})]}
          (let [env (:envelope decoded-res)
                consensus? (= :chain/consensus (:t env))
                record-put? (= :record/put (:t env))
@@ -1146,7 +1138,7 @@
                           (and record-put? (not (true? allow-record-put?)))
                           {:ok? false
                            :error :env2-record-put-unsupported
-                           :effects [(diag-fx :env2-record-put-unsupported {:id (:id env) :from (:from env)})]}
+                           :effects [(fx/diag-fx :env2-record-put-unsupported {:id (:id env) :from (:from env)})]}
 
                           (and (= :rpc/call (:t env)) (some? channel))
                           (validate-rpc-call-channel (get-in env [:body :op]) channel)
@@ -1163,7 +1155,7 @@
                              (and consensus? (not (map? (:proof env))))
                              {:ok? false
                               :error :env2-consensus-unverified
-                              :effects [(diag-fx :env2-consensus-unverified {:id (:id env) :from (:from env)})]}
+                              :effects [(fx/diag-fx :env2-consensus-unverified {:id (:id env) :from (:from env)})]}
 
                              :else
                              (verify-envelope-v2 env {:expected-net eff-net
@@ -1176,9 +1168,9 @@
                           (not (principal/pqc-signer-alg? (:signer-alg ver-res))))
                    {:ok? false
                     :error :env2-pqc-signer-required
-                    :effects [(diag-fx :env2-pqc-signer-required
-                                       {:from (:from (:envelope ver-res))
-                                        :signer-alg (:signer-alg ver-res)})]}
+                    :effects [(fx/diag-fx :env2-pqc-signer-required
+                                          {:from (:from (:envelope ver-res))
+                                           :signer-alg (:signer-alg ver-res)})]}
                    (let [verified-env (:envelope ver-res)
                          verified-sender (or (:principal-id ver-res) (:from verified-env))
                          eff-reg (build-effective-alias-registry verified-sender alias-registry alias-fn)
@@ -1275,7 +1267,7 @@
   (let [norm-set (into #{} (keep normalize-peer-key) (or peer-ids #{}))
         cap (long (:max-tier-a state default-max-tier-a-pins))]
     (if (> (count norm-set) cap)
-      [state [(diag-fx :env2-tier-a-capacity-exceeded {:count (count norm-set) :max-tier-a cap})]]
+      [state [(fx/diag-fx :env2-tier-a-capacity-exceeded {:count (count norm-set) :max-tier-a cap})]]
       [(assoc state :tier-a-set norm-set) []])))
 
 (defn peer-pin-version
@@ -1318,10 +1310,10 @@
           [(-> state
                (assoc :tier-b-pins new-pins)
                (assoc :tier-b-order new-order))
-           [(diag-fx :env2-pin-evicted :warning {:evicted evicted :inserted root :max-tier-b max-b})]])
+           [(fx/diag-fx :env2-pin-evicted :warning {:evicted evicted :inserted root :max-tier-b max-b})]])
 
         :else
-        [state [(diag-fx :env2-pin-evicted :warning {:inserted root :max-tier-b max-b})]]))))
+        [state [(fx/diag-fx :env2-pin-evicted :warning {:inserted root :max-tier-b max-b})]]))))
 
 (defn transition-peer-wire-cap
   "Pure `(transition state event) -> [new-state effects]` reducer enforcing:
@@ -1338,29 +1330,29 @@
             next-gen (long (or generation 0))]
         (if (> next-gen cur-gen)
           [(assoc-in state [:peer-generations root] next-gen) []]
-          [state [(diag-fx :ignored-stale :warning {:peer root :generation next-gen :current cur-gen})]]))
+          [state [(fx/diag-fx :ignored-stale :warning {:peer root :generation next-gen :current cur-gen})]]))
 
       :legacy-read
       (let [code (case legacy-kind
                    :aead :env2-legacy-aead-read
                    :dac :env2-legacy-dac-read
                    :env2-legacy-v1-rx)]
-        [state [(diag-fx code :info {:peer root :legacy-kind legacy-kind})]])
+        [state [(fx/diag-fx code :info {:peer root :legacy-kind legacy-kind})]])
 
       :inbound-frame
       (let [cur-gen (long (get-in state [:peer-generations root] 0))
             ev-gen (when (schema/nat-int-val? generation) (long generation))]
         (cond
           (nil? root)
-          [state [(diag-fx :env2-missing-sender {})]]
+          [state [(fx/diag-fx :env2-missing-sender {})]]
 
           ;; Rule 4: stale-generation callback MUST NOT promote pins!
           (and (some? ev-gen) (< ev-gen cur-gen))
-          [state [(diag-fx :ignored-stale :warning {:peer root :generation ev-gen :current cur-gen})]]
+          [state [(fx/diag-fx :ignored-stale :warning {:peer root :generation ev-gen :current cur-gen})]]
 
           (= :v2 wire-version)
           (if-not (true? authenticated?)
-            [state [(diag-fx :env2-unauthenticated-v2-ignored {:peer root :epoch epoch})]]
+            [state [(fx/diag-fx :env2-unauthenticated-v2-ignored {:peer root :epoch epoch})]]
             (let [st1 (if (and (some? ev-gen) (> ev-gen cur-gen))
                         (assoc-in state [:peer-generations root] ev-gen)
                         state)
@@ -1372,13 +1364,13 @@
           (= :v1 wire-version)
           (let [pinned (peer-pin-version state peer-id alias-registry)]
             (if (= :v2 pinned)
-              [state [(diag-fx :env2-downgrade-rejected {:peer peer-id :root root :epoch epoch})]]
-              [state [(diag-fx :env2-v1-wire-retired {:peer peer-id :root root :epoch epoch})]]))
+              [state [(fx/diag-fx :env2-downgrade-rejected {:peer peer-id :root root :epoch epoch})]]
+              [state [(fx/diag-fx :env2-v1-wire-retired {:peer peer-id :root root :epoch epoch})]]))
 
           :else
-          [state [(diag-fx :env2-unsupported-version {:wire-version wire-version :peer root})]]))
+          [state [(fx/diag-fx :env2-unsupported-version {:wire-version wire-version :peer root})]]))
 
-      [state [(diag-fx :env2-unknown-transition {:type type})]])))
+      [state [(fx/diag-fx :env2-unknown-transition {:type type})]])))
 
 (defn hash-peer-prefix
   "Returns a 16-char lowercase SHA-256 hex prefix of `peer-id` for zero-PII diagnostics."

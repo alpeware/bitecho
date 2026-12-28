@@ -14,7 +14,8 @@
      validation, single in-flight turn per session, per-owner rate & session quotas,
      bounded secret-redacted traces, and generation-tagged lifecycle with counted
      `:diagnose` effects."
-  (:require [bitecho.transport.peer-rpc :as peer-rpc]
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [clojure.walk :as walk]))
 
@@ -94,15 +95,6 @@
 
 (def ^:private csprng-session-id-pattern
   #"^[A-Fa-f0-9]{16,64}$")
-
-(defn- utf8-byte-len
-  [s]
-  (if (string? s)
-    #?(:clj (alength (.getBytes ^String s "UTF-8"))
-       :cljs (if (exists? js/TextEncoder)
-               (.-length (.encode (js/TextEncoder.) s))
-               (.-length s)))
-    0))
 
 (defn- normalize-path-str
   "Normalizes POSIX path slashes (strips trailing slashes except root `/`).
@@ -327,7 +319,7 @@
                     (fn [x] (if (string? x) (peer-rpc/redact-string-secrets x) x))
                     sanitized))
         rendered (pr-str redacted)]
-    (if (> (utf8-byte-len rendered) max-bytes)
+    (if (> (fressian/utf8-byte-len rendered) max-bytes)
       {:truncated? true :preview (subs rendered 0 (min (count rendered) (max 64 (quot max-bytes 2))))}
       redacted)))
 
@@ -396,7 +388,7 @@
       (<= (:expires-at-ms sess) now-ms) (deny st req-id :mealy/chat :mealy-session-expired nil)
       (some? (:in-flight-turn-id sess)) (deny st req-id :mealy/chat :mealy-turn-already-in-flight nil)
       (or (not (string? msg)) (str/blank? msg)) (deny st req-id :mealy/chat :mealy-empty-message nil)
-      (> (utf8-byte-len msg) (:max-message-bytes st)) (deny st req-id :mealy/chat :mealy-message-too-large nil)
+      (> (fressian/utf8-byte-len msg) (:max-message-bytes st)) (deny st req-id :mealy/chat :mealy-message-too-large nil)
       :else
       (let [next-seq (inc (long (:turn-seq sess 0)))
             turn-id (str sid "-t" next-seq)
@@ -492,7 +484,7 @@
       (let [req-id (:in-flight-req-id sess)
             max-rb (:max-reply-bytes st default-max-reply-bytes)
             redacted-reply (when (some? reply) (peer-rpc/redact-string-secrets (str reply)))
-            truncated? (boolean (and redacted-reply (> (utf8-byte-len redacted-reply) max-rb)))
+            truncated? (boolean (and redacted-reply (> (fressian/utf8-byte-len redacted-reply) max-rb)))
             clean-reply (if truncated?
                           (str (subs redacted-reply 0 (min (count redacted-reply) (max 64 (quot max-rb 2)))) "...[TRUNCATED]")
                           redacted-reply)

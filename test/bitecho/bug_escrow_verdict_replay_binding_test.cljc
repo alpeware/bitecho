@@ -26,12 +26,12 @@
   [label]
   (let [seed (crypto/sha256 (fressian/utf8->bytes (str "bug-escrow-verdict|" label)))
         kp (crypto/generate-keypair seed)]
-    {:pubkey-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))
+    {:pubkey-hex (basalt/bytes->hex (:public-key kp))
      :privkey-bytes (:private-key kp)}))
 
 (defn- sample-dhash
   [label]
-  (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str "deliverable|" label))))))
+  (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str "deliverable|" label)))))
 
 (deftest canonical-escrow-verdict-binding-and-fail-closed-test
   (let [verifier (gen-test-party "verifier-1")
@@ -44,7 +44,7 @@
         sig-a-no-dhash (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a "PASS")
         sig-a-fail (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash-1 "FAIL")
         bare-pass-sig (let [sig (crypto/sign (:privkey-bytes verifier) (fressian/utf8->bytes "PASS"))]
-                        (if (string? sig) (str/lower-case sig) (str/lower-case (basalt/bytes->hex sig))))]
+                        (if (string? sig) (str/lower-case sig) (basalt/bytes->hex sig)))]
     (testing "Canonical verdict string embeds version domain, normalized escrow-id, deliverable-hash, and verdict"
       (is (= (str "bitecho-escrow-verdict-v1|" eid-a "|" dhash-1 "|PASS")
              (escrow/canonical-escrow-verdict-str (str "  " (str/upper-case eid-a) " ")
@@ -92,7 +92,7 @@
         sig-a-pass (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "PASS")
         sig-a-fail (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "FAIL")
         bare-pass-sig (let [sig (crypto/sign (:privkey-bytes verifier) (fressian/utf8->bytes "PASS"))]
-                        (if (string? sig) (str/lower-case sig) (str/lower-case (basalt/bytes->hex sig))))
+                        (if (string? sig) (str/lower-case sig) (basalt/bytes->hex sig)))
         sandbox-puzzle-src (str "(if (verify-escrow-verdict " (pr-str (:pubkey-hex verifier)) " (:sig solution))\n"
                                 "  [{:type :release :receiver (:receiver escrow) :amount (:amount escrow)}]\n"
                                 "  [])")

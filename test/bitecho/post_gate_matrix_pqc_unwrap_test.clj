@@ -23,6 +23,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -31,30 +32,7 @@
 
 (def ^:private dsa-prov (pqc/default-mldsa65-provider))
 
-(defn- make-rotated-identity
-  [epoch]
-  (let [ed-kp (crypto/generate-keypair)
-        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
-        mldsa-kp (pqc/mldsa65-keygen dsa-prov)
-        mldsa-pk-hex (basalt/bytes->hex (:public-key mldsa-kp))
-        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key mldsa-kp)))
-        rot-rec (:record (principal/sign-rotation-record
-                          {:prev-principal-id ed-pub-hex
-                           :prev-signer {:signer-alg :ed25519
-                                         :signer-pk (:public ed-kp)
-                                         :signer-sk (:private ed-kp)}
-                           :new-principal-id pid
-                           :new-signer {:signer-alg :mldsa65
-                                        :signer-pk (:public-key mldsa-kp)
-                                        :signer-sk (:private-key mldsa-kp)}
-                           :epoch epoch}
-                          dsa-prov))]
-    {:ed-kp ed-kp
-     :ed-pub-hex ed-pub-hex
-     :mldsa-kp mldsa-kp
-     :mldsa-pk-hex mldsa-pk-hex
-     :principal-id pid
-     :rotation-record rot-rec}))
+(defn- make-rotated-identity [epoch] (env2-h/make-rotated-identity dsa-prov epoch))
 
 (defn- make-light-state
   [id epoch balance]

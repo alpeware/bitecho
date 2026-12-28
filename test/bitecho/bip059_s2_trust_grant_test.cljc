@@ -10,7 +10,6 @@
    - Phase-A zero-wire-break golden vectors (`JVM` + `CLJS`), `W4_MS` `0x04` deploy /
      `web/app/release` quorum vectors, verified `d0161f8` security fixes, and SCI/ratchet gates."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.circles.vault :as vault]
             [bitecho.core.caretaker :as caretaker]
             [bitecho.core.data :as data]
@@ -29,33 +28,14 @@
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- kp-from-seed
-  [b]
-  (let [seed #?(:clj (let [bs (byte-array 32)]
-                       (dotimes [i 32] (aset bs i (unchecked-byte (mod (+ b (* i 17)) 256))))
-                       bs)
-                :cljs (let [bs (js/Uint8Array. 32)]
-                        (dotimes [i 32] (aset bs i (mod (+ b (* i 17)) 256)))
-                        bs))
-        kp (crypto/generate-keypair seed)
-        spki-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        raw64-hex (subs spki-hex 24)
-        ech1 (bech32m/pubkey->bech32m spki-hex "ech")
-        pid (principal/canonical-principal-id (:principal-id (principal/derive-principal-id :ed25519 spki-hex)))]
-    {:public (:public kp)
-     :private (:private kp)
-     :spki-hex spki-hex
-     :raw64-hex raw64-hex
-     :ech1 ech1
-     :pid pid}))
 
 (defn- flip-first-hex
   [s]
@@ -75,8 +55,8 @@
     (is (= "308204b2300b0609608648016503040402038204a100" principal/mlkem768-spki-prefix-hex))
     (is (= "302a300506032b656e032100" principal/x25519-spki-prefix-hex))
     (is (= "3059301306072a8648ce3d020106082a8648ce3d03010703420004" principal/ec2-p256-spki-prefix-hex))
-    (let [k1 (kp-from-seed 11)
-          k2 (kp-from-seed 29)
+    (let [k1 (env2-h/kp-from-seed 11)
+          k2 (env2-h/kp-from-seed 29)
           dsa-prov (pqc/default-mldsa65-provider)
           pqc-kp (pqc/mldsa65-keygen dsa-prov)
           v1-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key pqc-kp)))
@@ -108,8 +88,8 @@
       (is (true? (schema/valid-principal? v1-id)))))
 
   (testing "verify-threshold: 1 physical key across 64/88/ech1/rotations = at most 1 vote; CRL/twin inside 0x04 fails closed"
-    (let [k1 (kp-from-seed 3)
-          k2 (kp-from-seed 7)
+    (let [k1 (env2-h/kp-from-seed 3)
+          k2 (env2-h/kp-from-seed 7)
           dsa-prov (pqc/default-mldsa65-provider)
           m1 (pqc/mldsa65-keygen dsa-prov)
           m2 (pqc/mldsa65-keygen dsa-prov)
@@ -176,7 +156,7 @@
     (is (false? (:ok? (principal/signing-bytes " " "devnet.bitecho.org" {:x 1}))))
     (is (false? (:ok? (principal/signing-bytes "bitecho-grant-v1" nil {:x 1}))))
     (is (false? (:ok? (principal/signing-bytes "bitecho-grant-v1" "" {:x 1}))))
-    (let [k1 (kp-from-seed 17)
+    (let [k1 (env2-h/kp-from-seed 17)
           dsa-prov (pqc/default-mldsa65-provider)
           pqc-kp (pqc/mldsa65-keygen dsa-prov)
           pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key pqc-kp)))
@@ -246,13 +226,13 @@
           (is (= :revoked-deploy-authority
                  (:error (deploy/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :revoked-deploy-authorities #{m2-id}} ptr-0x04)))))
         ;; core/data :dac pointer proof must fail closed on tampered :signature (d0161f8 fix)
-        (let [ag (kp-from-seed 19)
+        (let [ag (env2-h/kp-from-seed 19)
               dac-ok {:anchor-pubkey (:spki-hex k1) :agent-pubkey (:spki-hex ag)
                       :issued-epoch 1 :expires-epoch 999 :max-spend-per-epoch 10 :scopes ["write"]}
               dac-str (data/canonical-dac-string dac-ok)
-              sig-ok (str/lower-case (basalt/bytes->hex (crypto/sign (:private k1) (fressian/utf8->bytes dac-str))))
+              sig-ok (basalt/bytes->hex (crypto/sign (:private k1) (fressian/utf8->bytes dac-str)))
               bad-blob (fressian/encode-canonical (assoc dac-ok :dac-id (data/canonical-dac-id dac-ok) :signature (flip-first-hex sig-ok)))
-              bad-cid (str/lower-case (basalt/bytes->hex (crypto/sha256 bad-blob)))
+              bad-cid (basalt/bytes->hex (crypto/sha256 bad-blob))
               t-ptr (data/sign-pointer (:private k1)
                                        {:pointer/authority (:spki-hex k1)
                                         :pointer/subnet "bitecho.org/dev"
@@ -277,8 +257,8 @@
 
 (deftest prop-no-nil-punning-or-kind-confusion-test
   (testing "P3 explicit :grant/kind validation rejects nil budget, empty ops, float/neg amounts, nil clocks, and self-delegation"
-    (let [issuer (kp-from-seed 41)
-          holder (kp-from-seed 42)
+    (let [issuer (env2-h/kp-from-seed 41)
+          holder (env2-h/kp-from-seed 42)
           base-spend {:bitecho/type :grant-v1
                       :grant/kind :spend
                       :grant/issuer (:spki-hex issuer)
@@ -348,9 +328,9 @@
 
 (deftest prop-attenuation-and-revocation-chain-test
   (testing "Monotonic attenuation narrowing, depth<=8 cap, cycle defense, ancestor revocation, and revocation staleness"
-    (let [root-kp (kp-from-seed 51)
-          a-kp (kp-from-seed 52)
-          b-kp (kp-from-seed 53)
+    (let [root-kp (env2-h/kp-from-seed 51)
+          a-kp (env2-h/kp-from-seed 52)
+          b-kp (env2-h/kp-from-seed 53)
           net "devnet.bitecho.org"
           gen-cid (apply str (repeat 64 "2"))
           root-g (grant/sign-grant
@@ -437,8 +417,8 @@
 
 (deftest phase-a-legacy-compatibility-and-d0161f8-security-fixes-test
   (testing "Writers preserve exact legacy wire payloads across all 8 delegation formats + unified adapters"
-    (let [issuer (kp-from-seed 61)
-          holder (kp-from-seed 62)
+    (let [issuer (env2-h/kp-from-seed 61)
+          holder (env2-h/kp-from-seed 62)
           net "devnet.bitecho.org"
           gen-cid (apply str (repeat 64 "a"))
           ;; 1. DAC-v1 canonical wire string matches frozen format identically
@@ -453,7 +433,7 @@
                    dac-str))
           signed-dac (assoc dac-map
                             :dac-id (data/canonical-dac-id dac-map)
-                            :signature (str/lower-case (basalt/bytes->hex (crypto/sign (:private issuer) (fressian/utf8->bytes dac-str)))))
+                            :signature (basalt/bytes->hex (crypto/sign (:private issuer) (fressian/utf8->bytes dac-str))))
           g-dac (grant/dac-v1->grant signed-dac {:network-uri net :genesis-cid gen-cid})
           ;; 2. Spend-DAC canonical 7-tuple preserves unchanged wire payload
           sdac (spend-dac/issue-spend-dac (:spki-hex issuer) (:private issuer)
@@ -463,15 +443,15 @@
           g-sdac (grant/spend-dac->grant sdac {:network-uri net :genesis-cid gen-cid})
           ;; 3. Read-only Vault-DAC adapter
           ph64 (apply str (repeat 64 "c"))
-          v-create-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                                 (vault/vault-create-signing-tuple {:network-uri net :network-genesis-cid "" :vault-id "v-s2" :entity-uri "" :custody-bucket nil :puzzle-hash ph64 :payer (:spki-hex issuer) :balance 10000000 :created-epoch 1}))))
+          v-create-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
+                                                                 (vault/vault-create-signing-tuple {:network-uri net :network-genesis-cid "" :vault-id "v-s2" :entity-uri "" :custody-bucket nil :puzzle-hash ph64 :payer (:spki-hex issuer) :balance 10000000 :created-epoch 1})))
           v-st (-> (vault/create-vault
                     {:network-uri net :vaults {} :vault-spend-dacs {} :ledger {(:spki-hex issuer) {:balance 20000000 :seq 0 :deps []}} :diagnostics {}}
                     {:vault-id "v-s2" :puzzle-hash ph64 :payer (:spki-hex issuer) :balance 10000000 :created-epoch 1 :signature v-create-sig})
                    :state
                    (assoc :network-uri net))
-          v-iss-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                              (vault/dac-issue-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200}))))
+          v-iss-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
+                                                              (vault/dac-issue-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200})))
           v-iss (vault/issue-vault-spend-dac
                  v-st
                  {:dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200 :signer-pubkey (:spki-hex issuer) :signature v-iss-sig})
@@ -501,9 +481,9 @@
       (is (= :one-shot (get-in g-app [:grant :grant/nonce-policy :mode]))))
 
     ;; d0161f8 Verified Security Regression Vectors:
-    (let [issuer (kp-from-seed 71)
-          holder (kp-from-seed 72)
-          attacker (kp-from-seed 73)
+    (let [issuer (env2-h/kp-from-seed 71)
+          holder (env2-h/kp-from-seed 72)
+          attacker (env2-h/kp-from-seed 73)
           ;; A. transport/rpc: empty #{}} allowed-ops MUST fail closed, and negative/zero :charge-amount MUST fail closed
           empty-ops-dac (spend-dac/issue-spend-dac (:spki-hex issuer) (:private issuer)
                                                    {:dac-id "dac-empty-ops" :holder (:spki-hex holder) :cap 1000 :issued-epoch 1 :expiry-epoch 100 :allowed-ops #{}})
@@ -524,14 +504,14 @@
           vst0 (assoc-in {:network-uri "devnet.bitecho.org" :vaults {} :vault-spend-dacs {} :ledger {(:spki-hex issuer) {:balance 500000 :seq 0 :deps []}} :diagnostics {}}
                          [:vaults "v1"]
                          {:vault-id "v1" :status :active :payer (:spki-hex issuer) :balance 100000 :created-epoch 1})
-          v-iss1-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                               (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50}))))
+          v-iss1-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
+                                                               (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50})))
           v-iss1 (vault/issue-vault-spend-dac vst0 {:dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50 :signer-pubkey (:spki-hex issuer) :signature v-iss1-sig})
-          v-rev-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                              (vault/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1"}))))
+          v-rev-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
+                                                              (vault/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1"})))
           v-rev (vault/revoke-vault-spend-dac (:state v-iss1) {:dac-id "vd-1" :signer-pubkey (:spki-hex issuer) :signature v-rev-sig})
-          v-reiss-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
-                                                                                (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90}))))
+          v-reiss-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
+                                                                (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90})))
           v-reiss (vault/issue-vault-spend-dac (:state v-rev) {:dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 90 :signer-pubkey (:spki-hex issuer) :signature v-reiss-sig})]
       (is (false? (rpc/valid-rpc-voucher? empty-ops-dac {:current-epoch 10 :trusted-dac-anchors #{(:spki-hex issuer)} :op :blob-get-chunk})))
       (is (false? (:ok? r-neg)))
@@ -611,10 +591,10 @@
 
 (deftest s2-r2-review-fixes-and-live-paths-test
   (testing "Vector P0 H1 & L1: principal/verify target-id binding, live data/sm quorum defense, and raw proof vectors"
-    (let [alice (kp-from-seed 81)
-          bob (kp-from-seed 82)
-          charlie (kp-from-seed 83)
-          dave (kp-from-seed 84)
+    (let [alice (env2-h/kp-from-seed 81)
+          bob (env2-h/kp-from-seed 82)
+          charlie (env2-h/kp-from-seed 83)
+          dave (env2-h/kp-from-seed 84)
           dsa-prov (pqc/default-mldsa65-provider)
           m-a (pqc/mldsa65-keygen dsa-prov)
           m-c (pqc/mldsa65-keygen dsa-prov)
@@ -723,9 +703,9 @@
         (is (= :principal-id-binding-mismatch (:error r-forged))))))
 
   (testing "Nexus H1/Vector H2 (:legacy-adapter?), Vector H3 (map subject hop), Vector M1 (empty anchors/request), Nexus M1 (BigInt), Nexus M2 (nil glob & reserved prefixes), Nexus L1 (bad ints)"
-    (let [issuer (kp-from-seed 91)
-          holder (kp-from-seed 92)
-          attacker (kp-from-seed 93)
+    (let [issuer (env2-h/kp-from-seed 91)
+          holder (env2-h/kp-from-seed 92)
+          attacker (env2-h/kp-from-seed 93)
           net "devnet.bitecho.org"
           gen-cid (apply str (repeat 64 "5"))
           pol {:network-uri net :genesis-cid gen-cid :trust-anchors #{(:pid issuer)} :current-epoch 10}

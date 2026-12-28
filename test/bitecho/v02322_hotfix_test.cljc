@@ -91,7 +91,7 @@
                  explicit-sub (gen/one-of [(gen/return nil) (gen/return "") gen-subnet])
                  extra-sub gen-subnet]
                 (let [kp (crypto/generate-keypair "v02322-subnet-override-seed")
-                      pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                      pub-hex (basalt/bytes->hex (:public kp))
                       st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                                          {:subnet-id persisted-sub})
                               (assoc :petnames {"nexus" "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
@@ -143,8 +143,8 @@
                  target-case (gen/elements [:primary :subscribed :unsubscribed])]
                 (let [alice-kp (crypto/generate-keypair "v02322-alice-sub-seed")
                       bob-kp (crypto/generate-keypair "v02322-bob-sub-seed")
-                      alice-pub (str/lower-case (basalt/bytes->hex (:public alice-kp)))
-                      bob-pub (str/lower-case (basalt/bytes->hex (:public bob-kp)))
+                      alice-pub (basalt/bytes->hex (:public alice-kp))
+                      bob-pub (basalt/bytes->hex (:public bob-kp))
                       primary-sub "devnet.bitecho.org"
                       subscribed-sub "bitecho.org/team"
                       unsubscribed-sub "bitecho.org/other-unsubscribed"

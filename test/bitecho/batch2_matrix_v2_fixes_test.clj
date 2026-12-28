@@ -17,7 +17,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -29,7 +28,7 @@
                  balance 50000
                  epoch 10}}]]
   (let [kp (crypto/generate-keypair seed)
-        pub (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub (fressian/bytes->hex (:public kp))
         st (-> (hub-pers/init-light-state {:pubkey pub}
                                           {:subnet-id subnet-id
                                            :subscribed-subnets #{subnet-id "bitecho.org/dev" "global"}
@@ -42,8 +41,8 @@
 
 (defn- make-anchor-pointer-and-blob
   [signer-kp parent-sub child-sub & [dac]]
-  (let [signer-pub (str/lower-case (fressian/bytes->hex (:public signer-kp)))
-        m-root (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str child-sub ":root")))))
+  (let [signer-pub (fressian/bytes->hex (:public signer-kp))
+        m-root (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str child-sub ":root"))))
         body {:bitecho/type :subnet-state-root
               :child-subnet child-sub
               :parent-subnet parent-sub
@@ -79,11 +78,11 @@
                 (let [parent-sub "bitecho.org/lab-01"
                       child-sub (str parent-sub "/child-" suffix)
                       auth-kp (crypto/generate-keypair (str "auth-" suffix))
-                      auth-pub (str/lower-case (fressian/bytes->hex (:public auth-kp)))
+                      auth-pub (fressian/bytes->hex (:public auth-kp))
                       agent-kp (crypto/generate-keypair (str "agent-" suffix))
-                      agent-pub (str/lower-case (fressian/bytes->hex (:public agent-kp)))
+                      agent-pub (fressian/bytes->hex (:public agent-kp))
                       other-kp (crypto/generate-keypair (str "other-" suffix))
-                      other-pub (str/lower-case (fressian/bytes->hex (:public other-kp)))
+                      other-pub (fressian/bytes->hex (:public other-kp))
                       signer-kp (if (= role :parent-authority) auth-kp agent-kp)
                       signer-pub (if (= role :parent-authority) auth-pub agent-pub)
                       dac (case role
@@ -144,7 +143,7 @@
     (let [parent-sub "bitecho.org/lab-01"
           child-sub "bitecho.org/lab-01/mux-child"
           auth-kp (crypto/generate-keypair "mux-auth")
-          auth-pub (str/lower-case (fressian/bytes->hex (:public auth-kp)))
+          auth-pub (fressian/bytes->hex (:public auth-kp))
           holder (make-node "mux-holder" {:subnet-id child-sub :epoch 10})
           valid-dac (hub-econ/create-dac (:private auth-kp)
                                          {:anchor-pubkey auth-pub
@@ -324,18 +323,18 @@
           deploy-kp (crypto/generate-keypair "n1-deploy-dist-signer")
           holder-kp (crypto/generate-keypair "n1-holder-lumen1")
           stranger-kp (crypto/generate-keypair "n1-stranger")
-          relay-pk (str/lower-case (fressian/bytes->hex (:public relay-kp)))
-          deploy-pk (str/lower-case (fressian/bytes->hex (:public deploy-kp)))
-          holder-pk (str/lower-case (fressian/bytes->hex (:public holder-kp)))
-          stranger-pk (str/lower-case (fressian/bytes->hex (:public stranger-kp)))
+          relay-pk (fressian/bytes->hex (:public relay-kp))
+          deploy-pk (fressian/bytes->hex (:public deploy-kp))
+          holder-pk (fressian/bytes->hex (:public holder-kp))
+          stranger-pk (fressian/bytes->hex (:public stranger-kp))
           pol (infra/default-infra-policy
                {:subnet-id "bitecho.org/infra"
                 :trust-anchors [relay-pk]
                 :cold-pubkey deploy-pk})
           inst0 (:instance (subnet/init-subnet-instance pol {:node-id relay-pk :all-nodes #{relay-pk}}))
           canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
-          dac-id (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
-          sig-hex (str/lower-case (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str))))
+          dac-id (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
+          sig-hex (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str)))
           dac {:dac-id dac-id
                :anchor-pubkey deploy-pk
                :agent-pubkey holder-pk
@@ -358,13 +357,13 @@
 
   (testing "Gap 2: light-node `artifact-put` attaches `:dac` to `:pointer/proof` for `anchor/*` paths"
     (let [deploy-kp (crypto/generate-keypair "n1-put-deploy")
-          deploy-pk (str/lower-case (fressian/bytes->hex (:public deploy-kp)))
+          deploy-pk (fressian/bytes->hex (:public deploy-kp))
           holder (make-node "n1-put-holder" {:epoch 10})
           holder-st (assoc-in (:state holder) [:account :trusted-dac-anchors] #{deploy-pk})
           holder-pk (:pubkey holder)
           canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
-          dac-id (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
-          sig-hex (str/lower-case (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str))))
+          dac-id (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
+          sig-hex (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str)))
           dac-map {"dac_id" dac-id
                    "anchor_pubkey" deploy-pk
                    "agent_pubkey" holder-pk
@@ -432,8 +431,8 @@
   (prop/for-all [seed-int gen/small-integer]
                 (let [anchor-kp (crypto/generate-keypair (str "m1-anchor-" seed-int))
                       agent-kp (crypto/generate-keypair (str "m1-agent-" seed-int))
-                      anchor-pk (str/lower-case (fressian/bytes->hex (:public anchor-kp)))
-                      agent-pk (str/lower-case (fressian/bytes->hex (:public agent-kp)))
+                      anchor-pk (fressian/bytes->hex (:public anchor-kp))
+                      agent-pk (fressian/bytes->hex (:public agent-kp))
                       valid-dac (hub-econ/create-dac (:private anchor-kp)
                                                      {:anchor-pubkey anchor-pk
                                                       :agent-pubkey agent-pk

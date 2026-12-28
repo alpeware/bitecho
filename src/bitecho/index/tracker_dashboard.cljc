@@ -3,6 +3,7 @@
    CSP/security validation for the Bitecho Tracker Dashboard (`FEAT-APP-TRACKER-DASHBOARD`,
    `ARTIFACT-DATALOG-QUERY`)."
   (:require [bitecho.index.tracker :as tracker]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def canonical-actor-pubkeys
@@ -286,11 +287,6 @@
     (string? a) (keyword (str/lower-case (str/trim a)))
     :else nil))
 
-(defn- normalize-hex-lc
-  [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
-
 (def max-tracker-query-chars
   "Maximum character length for a serialized EDN Datalog query accepted over the bridge."
   4096)
@@ -303,7 +299,7 @@
   (reduce-kv
    (fn [acc actor info]
      (let [s (:seq info)
-           pk (normalize-hex-lc (or (:authority info) (get canonical-actor-pubkeys actor)))]
+           pk (schema/normalize-hex (or (:authority info) (get canonical-actor-pubkeys actor)))]
        (if (and (true? (:verified? info)) (number? s) pk)
          (let [cur (or (get acc pk) (get acc actor))]
            (assoc acc pk (if (number? cur) (max (long cur) (long s)) (long s))))
@@ -330,8 +326,8 @@
          (reduce
           (fn [acc entry]
             (let [actor (normalize-actor-kw (:actor entry))
-                  expected-pk (normalize-hex-lc (get pins actor))
-                  actual-pk (normalize-hex-lc (:authority entry))
+                  expected-pk (schema/normalize-hex (get pins actor))
+                  actual-pk (schema/normalize-hex (:authority entry))
                   log (:log entry)
                   seq-num (when (number? (or (:seq entry) (:seq log)))
                             (long (or (:seq entry) (:seq log))))

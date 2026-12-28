@@ -4,13 +4,8 @@
    RFC 5321 §4.5.2 leading-dot unstuffing, `STARTTLS` state resets, command-sequence rules,
    and counted `:diagnose` effects on every rejected command/relay/oversize event (Rule 5)."
   (:require [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
-
-(defn- parse-long-safe
-  [s]
-  (when (and (string? s) (re-matches #"\d+" s))
-    #?(:clj  (try (Long/parseLong s) (catch Exception _ nil))
-       :cljs (let [n (js/parseInt s 10)] (when-not (js/isNaN n) n)))))
 
 (defn init-session
   "Initializes a pure SMTP session state map.
@@ -72,7 +67,7 @@
   [raw-line]
   (let [line (str/replace-first raw-line #"(?i)^MAIL\s*FROM:\s*" "")
         size-match (re-find #"(?i)\bSIZE=(\d+)" line)
-        size (when size-match (parse-long-safe (second size-match)))
+        size (when size-match (schema/parse-long-safe (second size-match)))
         path-match (re-find #"<([^>]*)>" line)]
     (if path-match
       {:from (second path-match) :size size}

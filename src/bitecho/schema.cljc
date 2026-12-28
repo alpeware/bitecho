@@ -8,12 +8,150 @@
    - Closed secret-key rejection on `:fx/persist` payloads (`:secret-persist-rejected`)."
   (:require [bitecho.bech32m :as bech32m]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
 (defn valid-cid64?
   "Returns true iff `x` is a 64-char lowercase/uppercase hex SHA-256 CID string."
   [x]
   (boolean (and (string? x) (re-matches #"^[0-9a-fA-F]{64}$" x))))
+
+(defn valid-cid64-lc?
+  "Returns true iff `x` is a strict 64-char lowercase hex SHA-256 CID string."
+  [x]
+  (boolean (and (string? x) (re-matches #"^[0-9a-f]{64}$" x))))
+
+(defn long0
+  "Coerces `x` to `long` with default `0` (or `default-val` when 2-arity is used)."
+  ([x] (long (or x 0)))
+  ([x default-val] (long (or x default-val))))
+
+(defn non-blank-str?
+  "Returns true iff `x` is a non-blank string."
+  [x]
+  (boolean (and (string? x) (not (str/blank? x)))))
+
+(defn norm-str
+  "Returns trimmed `x` when `x` is a non-blank string, else `nil`."
+  [x]
+  (when (non-blank-str? x)
+    (str/trim x)))
+
+(defn normalize-hex
+  "Trims and lowercases a non-blank hex string (or encodes raw bytes to lowercase hex), returning `nil` otherwise."
+  [x]
+  (cond
+    (string? x) (let [t (str/trim x)]
+                  (when-not (str/blank? t)
+                    (str/lower-case t)))
+    (fressian/bytes? x) (str/lower-case (fressian/bytes->hex x))
+    :else nil))
+
+(defn normalize-cid64
+  "Normalizes a 64-char hex SHA-256 CID string (upper/lower, optional surrounding whitespace)
+   to lowercase 64-hex. Returns `nil` for nil, non-strings, wrong length, or non-hex input."
+  [v]
+  (when (string? v)
+    (let [s (str/lower-case (str/trim v))]
+      (when (re-matches #"^[0-9a-f]{64}$" s) s))))
+
+(defn normalize-cid
+  "Normalizes `cid` to a trimmed lowercase string when non-nil, else `nil`."
+  [cid]
+  (when (some? cid)
+    (str/lower-case (str/trim (str cid)))))
+
+(defn parse-long-safe
+  "Parses a number or string into a `long` safely. Returns `default-val` (default `nil`) on failure or nil."
+  ([v] (parse-long-safe v nil))
+  ([v default-val]
+   (cond
+     (integer? v) (long v)
+     (number? v) #?(:clj (if (Double/isFinite (double v)) (long v) default-val)
+                    :cljs (if (js/Number.isFinite v) (js/Math.trunc v) default-val))
+     (string? v) (try
+                   #?(:clj (Long/parseLong (str/trim v))
+                      :cljs (let [s (str/trim v)]
+                              (if (re-matches #"^[+-]?\d+$" s)
+                                (let [n (js/parseInt s 10)]
+                                  (if (js/Number.isSafeInteger n) n default-val))
+                                default-val)))
+                   (catch #?(:clj Exception :cljs :default) _ default-val))
+     :else default-val)))
+
+(defn safe-map-get
+  "CLJS-safe map lookup that never throws `CompareError` when probing a string-keyed
+   `sorted-map` (e.g. `:petnames`) with a keyword key or vice versa."
+  ([m k] (safe-map-get m k nil))
+  ([m k not-found]
+   (if (map? m)
+     (try
+       (get m k not-found)
+       (catch #?(:clj Exception :cljs :default) _
+         not-found))
+     not-found)))
+
+(defn kget
+  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first truthy value across `ks`)."
+  [m & ks]
+  (when (map? m)
+    (some #(safe-map-get m %) ks)))
+
+(defn kget-some
+  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first present non-nil value across `ks`, preserving `false`)."
+  [m & ks]
+  (when (map? m)
+    (reduce (fn [_ k]
+              (let [v (try (when (contains? m k) (get m k))
+                           (catch #?(:clj ClassCastException :cljs :default) _ nil))]
+                (when (some? v)
+                  (reduced v))))
+            nil
+            ks)))
+
+(defn normalize-asset-id
+  "Normalizes a `[cid64 keyword]` asset-id tuple by trimming and lowercasing its CID string; returns other values unchanged."
+  [asset-id]
+  (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
+    [(str/lower-case (str/trim (first asset-id))) (second asset-id)]
+    asset-id))
+
+(defn normalize-pubkey-hex
+  "Normalizes an Ed25519 public key (64-char raw hex, 88-char X.509 SPKI DER hex,
+   or 32/44-byte array) to canonical lowercase 64-char raw Ed25519 hex."
+  [pk]
+  (let [hex-str (cond
+                  (nil? pk) nil
+                  (string? pk) (str/lower-case (str/trim pk))
+                  (fressian/bytes? pk) (str/lower-case (fressian/bytes->hex pk))
+                  :else (str/lower-case (str/trim (str pk))))]
+    (when (non-blank-str? hex-str)
+      (if (and (= 88 (count hex-str))
+               (str/starts-with? hex-str pqc/ed25519-spki-prefix-hex))
+        (subs hex-str 24)
+        hex-str))))
+
+(defn normalize-pubkey-spki-hex
+  "Normalizes a 64-char raw Ed25519 hex key by prepending the X.509 SPKI DER prefix to 88 chars,
+   returning lowercase trimmed string or `nil` when blank."
+  [pk]
+  (when (non-blank-str? pk)
+    (let [clean (str/lower-case (str/trim pk))]
+      (cond
+        (= 88 (count clean)) clean
+        (= 64 (count clean)) (str pqc/ed25519-spki-prefix-hex clean)
+        :else clean))))
+
+(defn normalize-ed25519-pubkey-hex
+  "Returns lowercase trimmed 64-char raw or 88-char SPKI Ed25519 pubkey hex string, else `nil`."
+  [s]
+  (when (non-blank-str? s)
+    (let [t (str/lower-case (str/trim s))]
+      (when (or (re-matches #"[0-9a-f]{64}" t)
+                (and (= 88 (count t))
+                     (str/starts-with? t pqc/ed25519-spki-prefix-hex)
+                     (re-matches #"[0-9a-f]{88}" t)))
+        t))))
 
 (defn valid-principal?
   "Returns true iff `x` is a checksum-verified `echp1...`/`ech1...` principal or valid 64/88-hex Ed25519 key."
@@ -38,9 +176,34 @@
   "Returns true iff `x` is an integer within signed 64-bit `long` range (guards against BigInt overflow
    and non-numeric casts across JVM and CLJS)."
   [x]
-  (boolean (and (integer? x)
+  (boolean
+   #?(:clj (and (integer? x)
                 (>= x -9223372036854775808)
-                (<= x 9223372036854775807))))
+                (<= x 9223372036854775807))
+      :cljs (and (integer? x) (js/Number.isSafeInteger x)))))
+
+(defn safe-long
+  "Coerces `x` to `long` when `safe-long-int?`, else returns `default-val` (coerced to `long` if numeric)."
+  [x default-val]
+  (if (safe-long-int? x)
+    (long x)
+    (if (number? default-val) (long default-val) default-val)))
+
+(defn err-msg
+  "Extracts a human-readable error message from a JVM Throwable or JS Error/value."
+  [e]
+  #?(:clj (or (when (instance? Throwable e) (.getMessage ^Throwable e)) (str e))
+     :cljs (or (when (some? e) (.-message ^js e)) (str e))))
+
+(defn conj-bounded
+  "Appends `item` to vector `v`, retaining at most `max-entries` (default 256) most recent items."
+  ([v item] (conj-bounded v item 256))
+  ([v item max-entries]
+   (let [v' (conj (or v []) item)
+         n (count v')]
+     (if (> n max-entries)
+       (subvec v' (- n max-entries))
+       v'))))
 
 (defn nat-int-val?
   "Returns true iff `x` is a non-negative integer."

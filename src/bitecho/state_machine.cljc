@@ -47,16 +47,6 @@
   #?(:clj (byte-array 0)
      :cljs (js/Uint8Array. 0)))
 
-(defn- to-byte-array
-  "Converts a coll of numbers, byte array, or nil into a byte-array / Uint8Array."
-  [x]
-  (cond
-    (nil? x) empty-bytes
-    (fressian/bytes? x) x
-    (sequential? x) #?(:clj (byte-array (map unchecked-byte x))
-                       :cljs (js/Uint8Array. (clj->js x)))
-    :else empty-bytes))
-
 (declare apply-payload-to-ledger execute-finalized-blocks derive-authoritative-roles htlc-apply-tx try-delivery-ack valid-voucher-home-set?)
 
 (def max-receipt-age-epochs
@@ -1989,7 +1979,7 @@
    If decoding fails or does not yield a map/record, falls back to legacy EDN string parsing.
    Always recursively strips untrusted shell-boundary crypto tags."
   [payload-bytes]
-  (let [pb (to-byte-array payload-bytes)]
+  (let [pb (fressian/to-byte-array payload-bytes)]
     (or (try
           (let [v (fressian/decode pb)]
             (when (or (map? v) (record? v))
@@ -2183,7 +2173,7 @@
    (apply-transfer-payload-to-ledger ledger payload-bytes nil))
   ([ledger payload-bytes opts]
    (try
-     (let [pb (to-byte-array payload-bytes)
+     (let [pb (fressian/to-byte-array payload-bytes)
            payload-data (thaw-payload-data pb)
            transfer-map (cond
                           (and (map? payload-data) (:transfer payload-data)) (:transfer payload-data)
@@ -2195,11 +2185,11 @@
                               (into {} transfer-map))
                sig (cond
                      (fressian/bytes? (:signature transfer-map)) (:signature transfer-map)
-                     (vector? (:signature transfer-map)) (to-byte-array (:signature transfer-map))
+                     (vector? (:signature transfer-map)) (fressian/to-byte-array (:signature transfer-map))
                      (string? (:signature transfer-map)) (if (re-matches #"^[0-9a-fA-F]+$" (:signature transfer-map))
                                                            (fressian/hex->bytes (:signature transfer-map))
                                                            (fressian/utf8->bytes (:signature transfer-map)))
-                     (and (seqable? (:signature transfer-map)) (every? number? (:signature transfer-map))) (to-byte-array (:signature transfer-map))
+                     (and (seqable? (:signature transfer-map)) (every? number? (:signature transfer-map))) (fressian/to-byte-array (:signature transfer-map))
                      :else empty-bytes)
                transfer-map (assoc transfer-map :signature sig)
                transfer (account/map->Transfer transfer-map)
@@ -2273,7 +2263,7 @@
 
          :transfer
          (if-let [pb (:payload-bytes r)]
-           (if-let [new-ledger (apply-transfer-payload-to-ledger ledger (to-byte-array pb) (transfer-validation-opts state))]
+           (if-let [new-ledger (apply-transfer-payload-to-ledger ledger (fressian/to-byte-array pb) (transfer-validation-opts state))]
              new-ledger
              ledger)
            ledger)
@@ -2397,7 +2387,7 @@
   (let [priv-bytes (cond
                      (fressian/bytes? treasury-privkey) treasury-privkey
                      (string? treasury-privkey) (fressian/hex->bytes treasury-privkey)
-                     :else (to-byte-array treasury-privkey))
+                     :else (fressian/to-byte-array treasury-privkey))
         msg-bytes (reconfigure-membership-signing-bytes receipt-id effective-epoch validators mesh-nodes)]
     (basalt/bytes->hex (crypto/sign priv-bytes msg-bytes))))
 
@@ -2491,11 +2481,11 @@
                     (not (string/blank? t-pub))
                     (some? sig))
                (try
-                 (let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (to-byte-array t-pub))
+                 (let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (fressian/to-byte-array t-pub))
                        sig-bytes (cond
                                    (fressian/bytes? sig) sig
                                    (string? sig) (fressian/hex->bytes sig)
-                                   :else (to-byte-array sig))]
+                                   :else (fressian/to-byte-array sig))]
                    (crypto/verify pub-bytes msg-bytes sig-bytes))
                  (catch #?(:clj Exception :cljs :default) _
                    false))
@@ -2910,7 +2900,7 @@
                                         [(if (keyword? k) (name k) (str k))
                                          (cond (fressian/bytes? v) v
                                                (string? v) (fressian/hex->bytes v)
-                                               :else (to-byte-array v))]))
+                                               :else (fressian/to-byte-array v))]))
                               extra-peers))
                  (or base-peers {}))]
     (select-keys
@@ -2999,7 +2989,7 @@
 
                                        :transfer
                                        (if-let [pb (:payload-bytes r)]
-                                         (if-let [new-ledger (apply-transfer-payload-to-ledger (:ledger s) (to-byte-array pb) (transfer-validation-opts s))]
+                                         (if-let [new-ledger (apply-transfer-payload-to-ledger (:ledger s) (fressian/to-byte-array pb) (transfer-validation-opts s))]
                                            (assoc s :ledger new-ledger)
                                            (update s :failed-receipts-count (fnil inc 0)))
                                          (update s :failed-receipts-count (fnil inc 0)))
@@ -3456,7 +3446,7 @@
   "Handles the internal delivery event, updating the ledger with the payload and emitting an app-event."
   [state event]
   (let [p (or (:payload event) (when (:transfer event) (fressian/encode-canonical {:transfer (into {} (:transfer event))})))
-        payload-bytes (to-byte-array p)
+        payload-bytes (fressian/to-byte-array p)
         message-id (:message-id event)
         event-sender (:sender event)
         payload-data (thaw-payload-data payload-bytes)
@@ -3469,11 +3459,11 @@
                                  (into {} raw-transfer))
                              sig (cond
                                    (fressian/bytes? (:signature m)) (:signature m)
-                                   (vector? (:signature m)) (to-byte-array (:signature m))
+                                   (vector? (:signature m)) (fressian/to-byte-array (:signature m))
                                    (string? (:signature m)) (if (re-matches #"^[0-9a-fA-F]+$" (:signature m))
                                                               (fressian/hex->bytes (:signature m))
                                                               (fressian/utf8->bytes (:signature m)))
-                                   (and (seqable? (:signature m)) (every? number? (:signature m))) (to-byte-array (:signature m))
+                                   (and (seqable? (:signature m)) (every? number? (:signature m))) (fressian/to-byte-array (:signature m))
                                    :else empty-bytes)]
                          (assoc m :signature sig)))
         replay? (or (foreign-network-replay? state payload-data)
@@ -4353,7 +4343,7 @@
 
            :transfer
            (if-let [pb (:payload-bytes receipt)]
-             (some? (apply-transfer-payload-to-ledger (projected-ledger state) (to-byte-array pb) (transfer-validation-opts state)))
+             (some? (apply-transfer-payload-to-ledger (projected-ledger state) (fressian/to-byte-array pb) (transfer-validation-opts state)))
              false)
 
            :settle-intent
@@ -4685,7 +4675,7 @@
    (let [priv-bytes (cond
                       (fressian/bytes? privkey) privkey
                       (string? privkey) (fressian/hex->bytes privkey)
-                      :else (to-byte-array privkey))
+                      :else (fressian/to-byte-array privkey))
          msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)]
      (basalt/bytes->hex (crypto/sign priv-bytes msg-bytes))))
   ([privkey validator-pubkey finalized-epoch latest-finalized-block-hash state-digest]
@@ -4867,7 +4857,7 @@
                                     (when (and (string? vh) (or (= 64 (count vh)) (= 88 (count vh)))
                                                (re-matches #"^[0-9a-fA-F]+$" vh))
                                       (fressian/hex->bytes vh))))
-                 as-bytes (fn [x] (cond (fressian/bytes? x) x (string? x) (fressian/hex->bytes x) :else (to-byte-array x)))
+                 as-bytes (fn [x] (cond (fressian/bytes? x) x (string? x) (fressian/hex->bytes x) :else (fressian/to-byte-array x)))
                  valid-signers
                  (reduce
                   (fn [acc att]

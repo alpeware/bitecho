@@ -14,16 +14,10 @@
             [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]
-           [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
-
-(defn- make-tmp-dir! []
-  (let [p (Files/createTempDirectory "bitecho-http-relay-test-" (into-array FileAttribute []))]
-    (.toFile p)))
+           [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]))
 
 (deftest test-relay-chain-state-and-payload-limit
-  (let [tmp-dir (make-tmp-dir!)
+  (let [tmp-dir (env2-h/make-tmp-dir!)
         tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
         relay-atom (atom (relay/init-relay-state {:max-payload-bytes 65536}))
         relay-waiters-atom (atom {})
@@ -64,7 +58,7 @@
         ((:stop-fn srv))))))
 
 (deftest test-relay-end-to-end-light-node-p2p-and-long-polling
-  (let [tmp-dir (make-tmp-dir!)
+  (let [tmp-dir (env2-h/make-tmp-dir!)
         tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
         relay-atom (atom (relay/init-relay-state {:min-signaling-burn 0}))
         relay-waiters-atom (atom {})
@@ -221,7 +215,7 @@
         ((:stop-fn srv))))))
 
 (deftest test-relay-one-shot-and-account-sync
-  (let [tmp-dir (make-tmp-dir!)
+  (let [tmp-dir (env2-h/make-tmp-dir!)
         tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
         relay-atom (atom (relay/init-relay-state))
         relay-waiters-atom (atom {})
@@ -348,7 +342,7 @@
         ((:stop-fn srv))))))
 
 (deftest test-relay-query-pop-rejection-and-waiter-cap
-  (let [tmp-dir (make-tmp-dir!)
+  (let [tmp-dir (env2-h/make-tmp-dir!)
         tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
         relay-atom (atom (relay/init-relay-state {:min-signaling-burn 0}))
         relay-waiters-atom (atom {})
@@ -436,8 +430,8 @@
         ((:stop-fn srv))))))
 
 (deftest test-relay-peer-replication-ring
-  (let [tmp-dir1 (make-tmp-dir!)
-        tmp-dir2 (make-tmp-dir!)
+  (let [tmp-dir1 (env2-h/make-tmp-dir!)
+        tmp-dir2 (env2-h/make-tmp-dir!)
         tls-mgr1 (http-shell/init-tls-manager! {:state-dir tmp-dir1 :domain "localhost"})
         tls-mgr2 (http-shell/init-tls-manager! {:state-dir tmp-dir2 :domain "localhost"})
         relay-atom1 (atom (relay/init-relay-state {:min-signaling-burn 0}))

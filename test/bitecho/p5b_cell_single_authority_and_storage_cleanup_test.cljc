@@ -18,7 +18,6 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.kernel :as kernel]
             [bitecho.physics.storage :as phys-storage]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -36,12 +35,12 @@
   [label]
   (let [seed (crypto/sha256 (str->bytes (str "p5b-ident-" label)))
         kp (crypto/pure-ed25519-keypair seed)
-        pk (str/lower-case (basalt/bytes->hex (:public kp)))]
+        pk (basalt/bytes->hex (:public kp))]
     {:pubkey-hex pk :privkey (:private kp)}))
 
 (defn- det-cid64
   [label]
-  (str/lower-case (basalt/bytes->hex (crypto/sha256 (str->bytes (str "p5b-cid-" label))))))
+  (basalt/bytes->hex (crypto/sha256 (str->bytes (str "p5b-cid-" label)))))
 
 ;; =============================================================================
 ;; 1. Physics Storage Zero Mirrors + Kernel :storage/get & :storage/list

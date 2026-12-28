@@ -30,7 +30,7 @@
 (defn- make-kp
   [seed]
   (let [kp (crypto/generate-keypair (str "bip041-" seed))
-        spki (str/lower-case (basalt/bytes->hex (:public kp)))
+        spki (basalt/bytes->hex (:public kp))
         raw (if (and (= 88 (count spki)) (str/starts-with? spki spki-prefix))
               (subs spki 24)
               spki)]

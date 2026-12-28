@@ -34,15 +34,6 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- make-ed-id [seed]
-  (let [kp (crypto/generate-keypair seed)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
-    {:pubkey-hex pk-hex
-     :pubkey pk-hex
-     :privkey-bytes (:private kp)
-     :public-key (:public kp)
-     :private-key (:private kp)}))
-
 (defn- make-signed-broadcast-gossip
   [id subnet-id burn-amt text & {:keys [dac]}]
   (let [pk (:pubkey-hex id)
@@ -81,8 +72,8 @@
                (prop/for-all [nick (gen/elements ["alice" "bob" "charlie" "agent-42" "node-x"])
                               other-nick (gen/elements ["mallory" "eve" "trudy"])
                               epoch (gen/choose 100 50000)]
-                             (let [owner (make-ed-id (str "u1-owner-" nick "-" epoch))
-                                   attacker (make-ed-id (str "u1-atk-" other-nick "-" epoch))
+                             (let [owner (env2-h/make-ed-id (str "u1-owner-" nick "-" epoch))
+                                   attacker (env2-h/make-ed-id (str "u1-atk-" other-nick "-" epoch))
                                    owner-pop (hub-identity/create-directory-pop
                                               (:privkey-bytes owner)
                                               {:domain "bitecho.org"
@@ -150,8 +141,8 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest test-directory-reserved-names-and-principal-rotation-continuity
-  (let [stranger (make-ed-id "u1-res-stranger")
-        circle-member (make-ed-id "u1-res-member")]
+  (let [stranger (env2-h/make-ed-id "u1-res-stranger")
+        circle-member (env2-h/make-ed-id "u1-res-member")]
     (testing "Reserved Circle/system names reject strangers (403) and admit allowlisted Circle members"
       (doseq [reserved ["simon" "SIMON" "axiom" "nexus" "vector" "lumen" "prism" "admin" "root" "infra" "dev" "ops" "team" "welcome-01" "statusz" "faucet"]]
         (let [spop (hub-identity/create-directory-pop
@@ -183,8 +174,8 @@
           (is (true? (:ok? r-member)) (str "Allowlisted member blocked on reserved name: " reserved)))))
 
     (testing "Valid signed principal-rotation-record allows owner key migration on existing directory name"
-      (let [old-id (make-ed-id "u1-rot-old")
-            new-id (make-ed-id "u1-rot-new")
+      (let [old-id (env2-h/make-ed-id "u1-rot-old")
+            new-id (env2-h/make-ed-id "u1-rot-new")
             new-pid (:principal-id (principal/derive-principal-id :ed25519 (:pubkey-hex new-id)))
             rot-res (principal/sign-rotation-record
                      {:prev-principal-id (:pubkey-hex old-id)
@@ -230,9 +221,9 @@
         "nil falls back to default-zero-burn-subnets")))
 
 (deftest test-relay-private-subnet-speak-gating-cold-boot-and-positive-controls
-  (let [stranger (make-ed-id "u4-stranger")
-        anchor (make-ed-id "u4-anchor")
-        dac-holder (make-ed-id "u4-dac-holder")
+  (let [stranger (env2-h/make-ed-id "u4-stranger")
+        anchor (env2-h/make-ed-id "u4-anchor")
+        dac-holder (env2-h/make-ed-id "u4-dac-holder")
         valid-dac (hub-econ/create-dac (:privkey-bytes anchor)
                                        {:anchor-pubkey (:pubkey-hex anchor)
                                         :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))

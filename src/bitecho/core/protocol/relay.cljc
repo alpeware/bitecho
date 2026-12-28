@@ -19,6 +19,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]))
 
@@ -28,21 +29,10 @@
 (defn- bump-relay-diag
   ([st k] (update-in st [:diagnostics k] inc0))
   ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
-(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
-
 (def ^:private v0-pubkey-hex-pattern
   (re-pattern (str "^(?:" principal/ed25519-spki-prefix-hex ")?[0-9a-f]{64}$")))
 
-(defn normalize-pubkey-hex
-  "Returns lowercase trimmed pubkey hex string (64 or 88 hex chars), else nil."
-  [s]
-  (when (non-blank-str? s)
-    (let [t (str/lower-case (str/trim s))]
-      (when (or (re-matches #"[0-9a-f]{64}" t)
-                (and (= 88 (count t))
-                     (str/starts-with? t principal/ed25519-spki-prefix-hex)
-                     (re-matches #"[0-9a-f]{88}" t)))
-        t))))
+(def normalize-pubkey-hex "Re-export of `schema/normalize-ed25519-pubkey-hex`." schema/normalize-ed25519-pubkey-hex)
 
 (defn canonical-raw32-pubkey-hex
   "Canonicalizes a valid Ed25519 pubkey hex string (64-char raw or 88-char SPKI)
@@ -53,7 +43,7 @@
 (defn normalize-chain-state-pubkey
   "Returns canonical lowercase trimmed pubkey string (64/88 hex chars or checksum-verified `echp1...` principal), else nil."
   [s]
-  (when (non-blank-str? s)
+  (when (schema/non-blank-str? s)
     (let [t (str/lower-case (str/trim s))]
       (or (normalize-pubkey-hex t)
           (when (true? (:ok? (bech32m/bech32m->principal t)))
@@ -69,7 +59,7 @@
   "Normalizes a relay URL by trimming whitespace, stripping trailing slashes,
    and stripping any trailing `/relay/v1` or `/relay/v1/*` suffix so callers can safely append `/relay/v1/<endpoint>`."
   [relay-url]
-  (when (non-blank-str? relay-url)
+  (when (schema/non-blank-str? relay-url)
     (-> relay-url
         str/trim
         (str/replace #"/+$" "")
@@ -340,7 +330,7 @@
    - Public subnets (e.g. `bitecho.org/welcome-01`) default to `:public`.
    - Unknown policy modes fail closed."
   [state subnet-id sender-pubkey dac current-epoch]
-  (let [norm-sub (when (non-blank-str? subnet-id)
+  (let [norm-sub (when (schema/non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         norm-sender (canonical-actor-id sender-pubkey)
         policies (get state :subnet-policies {})
@@ -442,7 +432,7 @@
    - Bounds `:welcome-rate-windows` to `:max-tracked-senders` by pruning expired buckets first
      and evicting oldest-seen senders FIFO/LRU (`[:diagnostics :welcome-rate-windows-evicted]`)."
   [state subnet-id sender-pubkey now-ms]
-  (let [norm-sub (when (non-blank-str? subnet-id)
+  (let [norm-sub (when (schema/non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
@@ -550,7 +540,7 @@
      (`:cleartext-rejected-on-encrypted-subnet`), while public subnets (`bitecho.org/welcome-01`,
      `devnet.bitecho.org`) allow cleartext."
   [state subnet-id inner-type inner-msg]
-  (let [norm-sub (when (non-blank-str? subnet-id)
+  (let [norm-sub (when (schema/non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         policies (get state :subnet-policies {})
         policy (when norm-sub
@@ -621,7 +611,7 @@
      subnets default to `:public`.
    - Unknown policy modes fail closed."
   [state subnet-id reader-pubkey dac current-epoch]
-  (let [norm-sub (when (non-blank-str? subnet-id)
+  (let [norm-sub (when (schema/non-blank-str? subnet-id)
                    (str/lower-case (str/trim subnet-id)))
         norm-reader (canonical-actor-id reader-pubkey)
         policies (get state :subnet-policies {})
@@ -2295,7 +2285,7 @@
                           sig
                           {:dsa-provider dsa-provider
                            :require-pqc-identity? require-pqc-identity?})))
-        has-socket-ip? (non-blank-str? trusted-socket-addr)]
+        has-socket-ip? (schema/non-blank-str? trusted-socket-addr)]
     (cond
       (and (not sig-valid?) (not has-socket-ip?))
       {:ok? false
@@ -2443,7 +2433,7 @@
                      (let [r (try ((:verify-v2-fn opts) (or wire-bytes raw-env)) (catch #?(:clj Exception :cljs :default) _ nil))
                            s (when (and (:ok? r) (= 2 (:wire-version r)))
                                (or (:verified-sender r) (get-in r [:envelope :from]) (:from r)))]
-                       (when (non-blank-str? s) (str/lower-case (str/trim s)))))
+                       (when (schema/non-blank-str? s) (str/lower-case (str/trim s)))))
          v1-ok? (and decoded (not v2?) (verify-envelope-signature decoded))
          v1-ev-type (when v1-ok?
                       (let [et (or (get-in decoded [:event :type]) (:type decoded) (:bitecho/type decoded))]

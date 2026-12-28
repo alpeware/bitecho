@@ -22,6 +22,7 @@
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             #?(:clj [clojure.data.json :as json])
             [clojure.edn :as edn]
             [clojure.string :as str]))
@@ -44,9 +45,10 @@
 
 (defn- cmd-get [m & ks] (some #(get m %) ks))
 
-(defn- long0
-  ([x] (long (or x 0)))
-  ([m k] (long (or (get m k) 0))))
+(def ^:private long0
+  (fn
+    ([x] (schema/long0 x))
+    ([m k] (schema/long0 (get m k)))))
 
 (defn- cmd-long [m default & ks]
   (long (or (common/parse-long-safe (some #(get m %) ks) nil) default)))

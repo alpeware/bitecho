@@ -13,15 +13,13 @@
   "Matches either a 64-hex raw public key or an 88-hex SubjectPublicKeyInfo string."
   boot-codec/valid-pubkey-regex)
 
-(defn parse-bootstrap-edn
+(def parse-bootstrap-edn
   "Parses a bootstrap.edn string or map, validating all node entries and normalizing fingerprints."
-  [edn-or-map]
-  (boot-codec/parse-bootstrap-edn edn-or-map))
+  boot-codec/parse-bootstrap-edn)
 
-(defn parse-bootstrap-txt
+(def parse-bootstrap-txt
   "Parses a bootstrap.txt descriptor, extracting network, keys, and validator entries."
-  [^String txt-str]
-  (boot-codec/parse-bootstrap-txt txt-str))
+  boot-codec/parse-bootstrap-txt)
 
 (defn format-bootstrap-txt
   "Renders a validated bootstrap descriptor map into canonical bootstrap.txt string format."

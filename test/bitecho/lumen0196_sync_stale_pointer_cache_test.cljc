@@ -22,7 +22,6 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -33,11 +32,11 @@
                  subscribed-subnets #{"bitecho.org/dev" "bitecho.org/welcome-01"}
                  epoch 10}}]]
   (let [kp (crypto/generate-keypair seed)
-        pub (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub (fressian/bytes->hex (:public kp))
         st (hub-pers/init-light-state {:pubkey pub}
-                                        {:subnet-id subnet-id
-                                         :subscribed-subnets subscribed-subnets
-                                         :epoch epoch})]
+                                      {:subnet-id subnet-id
+                                       :subscribed-subnets subscribed-subnets
+                                       :epoch epoch})]
     {:pubkey pub :privkey (:private kp) :state st}))
 
 (defn- make-signed-artifact
@@ -423,7 +422,7 @@
             st-blob (assoc-in st-warm [:artifact-blobs (apply str (repeat 64 "a"))]
                               {:blob/cid (apply str (repeat 64 "a")) :blob/bytes (fressian/utf8->bytes "v")})
             blank-plan (hub-storage/plan-pointer-readthrough st-blob "artifact-get"
-                                                            {"path" path "cid" "  " "sync" true})]
+                                                             {"path" path "cid" "  " "sync" true})]
         (is (true? (:needed? blank-plan)))
         (is (= :artifact-path (:kind blank-plan)))))))
 

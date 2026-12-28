@@ -54,18 +54,18 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 333736
-   :max-sexprs-per-cap 8343.4
-   :min-cljc-share 0.7873
+   :max-total-sexprs 332543
+   :max-sexprs-per-cap 8313.6
+   :min-cljc-share 0.78738
    :max-ns-sexprs 14900
    :min-live-capabilities 40
    ;; P4: Per-target shell s-exprs
-   :max-shell-total-sexprs 104101
-   :max-shell-browser-sexprs 23544
-   :max-shell-node-light-sexprs 26598
-   :max-shell-jvm-light-sexprs 8201
-   :max-shell-node-full-sexprs 20276
-   :max-shell-jvm-full-sexprs 12125
+   :max-shell-total-sexprs 103736
+   :max-shell-browser-sexprs 23506
+   :max-shell-node-light-sexprs 26526
+   :max-shell-jvm-light-sexprs 8175
+   :max-shell-node-full-sexprs 20199
+   :max-shell-jvm-full-sexprs 12097
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 10
@@ -76,7 +76,7 @@
    :max-volatiles 121
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 17
-   :max-duplicate-defn-names 51
+   :max-duplicate-defn-names 11
    :max-diag-update-ins 316
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
@@ -92,12 +92,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 365957
-   :max-test-prod-sexpr-ratio 1.0966
+   :max-test-sexprs 364628
+   :max-test-prod-sexpr-ratio 1.0965
    :max-historical-test-files 316
    :max-test-slurp-calls 777
    :max-test-private-var-pokes 123
-   :min-defspec-share 0.282})
+   :min-defspec-share 0.2828})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

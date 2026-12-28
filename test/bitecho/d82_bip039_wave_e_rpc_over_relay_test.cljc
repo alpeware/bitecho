@@ -22,22 +22,17 @@
             #?(:clj [clojure.data.json :as json])
             [bitecho.basalt.core :as basalt]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+            [clojure.test.check.properties :as prop]
+            #?(:clj [bitecho.crypto :as crypto]))
   #?(:clj (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
                    [java.net InetSocketAddress URI]
                    [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
                    [java.nio.charset StandardCharsets])))
-
-(defn- gen-kp []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
 
 ;; =============================================================================
 ;; Gate 1: Payload Cap >= 262144 (Above 192 KiB :blob-get-chunk MTU)
@@ -51,7 +46,7 @@
       (is (> cap rpc/max-blob-chunk-bytes))))
 
   (testing "signed Fressian :rpc-req envelopes up to 192 KiB payload fit within default relay cap"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           cap (:max-payload-bytes (relay/init-relay-state))
           res (tc/quick-check
                15
@@ -111,7 +106,7 @@
 
 (deftest wave-e-gate3-inline-xor-poll-pure-prop-test
   (testing "try-dispatch-relay-rpc-envelope enforces strict inline XOR async /poll and never replicates"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           ctx {:chain-state-fn (fn [_] {:ok? true :data {:epoch 999}})
                :directory-lookup-fn (fn [_] {:ok? true :data {:descriptor {:uri "bitecho.org/nexus"}}})}
           res (tc/quick-check
@@ -143,7 +138,7 @@
       (is (:pass? res) (pr-str res))))
 
   (testing "non-:rpc-req signed envelopes return {:handled? false} so normal relay traffic is untouched"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           chat-env (env2-h/wrap-v2 {:type :chat-broadcast :text "hi"}
                                    (:pubkey-hex agent) (:privkey-bytes agent))
           out (rpc/try-dispatch-relay-rpc-envelope (fressian/encode-wire chat-env) {} {})]
@@ -152,8 +147,8 @@
 #?(:clj
    (deftest wave-e-gate3-loopback-one-shot-relay-rpc-test
      (testing "127.0.0.1:0 loopback POST /relay/v1/send: 1-RTT inline settlement, 192 KiB chunk, Spend-DAC 402/200, 413 cap, /rpc/v1 404"
-       (let [agent (gen-kp)
-             issuer (gen-kp)
+       (let [agent (env2-h/gen-kp-hex)
+             issuer (env2-h/gen-kp-hex)
              issuer-pub (:pubkey-hex issuer)
              valid-dac (spend-dac/issue-spend-dac
                         issuer-pub (:privkey-bytes issuer)
@@ -300,7 +295,7 @@
 #?(:clj
    (deftest wave-e-production-jvm-handle-relay-send-test
      (testing "Axiom H1 + L4 + Lumen M1: production bitecho.shell.http/handle-relay-send auto-builds JVM rpc-ctx against a real subnet-runtime"
-       (let [agent (gen-kp)
+       (let [agent (env2-h/gen-kp-hex)
              sid "bitecho.org/infra"
              sample-bytes (.getBytes "hello-wave-e-jvm-blob" StandardCharsets/UTF_8)
              sample-cid (basalt/bytes->hex (crypto/sha256 sample-bytes))

@@ -15,6 +15,8 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
@@ -86,10 +88,6 @@
                 (>= x js/Number.MIN_SAFE_INTEGER)
                 (<= x js/Number.MAX_SAFE_INTEGER))))
 
-(defn- safe-long
-  [x default]
-  (if (safe-int64? x) (long x) default))
-
 (defn- safe-kw
   [x]
   (cond
@@ -150,13 +148,6 @@
 
         :else nil))))
 
-(defn- fail-diag
-  ([err] (fail-diag err {}))
-  ([err detail]
-   {:ok? false
-    :error err
-    :diagnose (merge {:fx/type :fx/diagnose :reason err} detail)}))
-
 (defn- prefix-bytes=? [bs prefix-bs]
   (let [pn (fressian/count-bytes prefix-bs)]
     (and (>= (fressian/count-bytes bs) pn)
@@ -182,7 +173,7 @@
                                        (catch #?(:clj Exception :cljs :default) _ nil))
              :else nil)]
     (if-not (bytes? bs)
-      (fail-diag :invalid-kem-keys {:field :x25519-pub})
+      (fx/fail-diag :invalid-kem-keys {:field :x25519-pub})
       (let [n (fressian/count-bytes bs)]
         (cond
           (= 32 n)
@@ -193,7 +184,7 @@
             {:ok? true :bytes raw :hex (str/lower-case (basalt/bytes->hex raw))})
 
           :else
-          (fail-diag :invalid-kem-keys {:field :x25519-pub :length n}))))))
+          (fx/fail-diag :invalid-kem-keys {:field :x25519-pub :length n}))))))
 
 (defn strip-mlkem768-ek-spki
   "Extracts raw 1,184-byte ML-KEM-768 encapsulation key from 1,184 B raw, 1,206 B SPKI DER, or hex."
@@ -204,7 +195,7 @@
                                        (catch #?(:clj Exception :cljs :default) _ nil))
              :else nil)]
     (if-not (bytes? bs)
-      (fail-diag :pqc-kem-invalid-key {:field :mlkem768-ek})
+      (fx/fail-diag :pqc-kem-invalid-key {:field :mlkem768-ek})
       (let [n (fressian/count-bytes bs)]
         (cond
           (= pqc/mlkem768-ek-bytes n)
@@ -215,7 +206,7 @@
             {:ok? true :bytes raw :hex (str/lower-case (basalt/bytes->hex raw))})
 
           :else
-          (fail-diag :pqc-kem-invalid-key {:field :mlkem768-ek :length n}))))))
+          (fx/fail-diag :pqc-kem-invalid-key {:field :mlkem768-ek :length n}))))))
 
 (defn validate-kem-keys
   "Pure BIP B §3 validator for member static hybrid `:kem-keys` records (`U11`).
@@ -224,15 +215,15 @@
   [kem-keys]
   (try
     (if-not (map? kem-keys)
-      (fail-diag :invalid-kem-keys)
+      (fx/fail-diag :invalid-kem-keys)
       (let [kseq (safe-get kem-keys :kem/seq)
             kalg (safe-get kem-keys :kem/alg)]
         (cond
           (not (and (safe-int64? kseq) (pos? (long kseq))))
-          (fail-diag :invalid-kem-keys {:field :kem/seq :kem/seq kseq})
+          (fx/fail-diag :invalid-kem-keys {:field :kem/seq :kem/seq kseq})
 
           (not= hybrid-kem-keys-alg kalg)
-          (fail-diag :pqc-suite-required {:field :kem/alg :kem/alg kalg})
+          (fx/fail-diag :pqc-suite-required {:field :kem/alg :kem/alg kalg})
 
           :else
           (let [xres (strip-x25519-pub-spki (safe-get kem-keys :x25519-pub))
@@ -249,7 +240,7 @@
                           :mlkem768-ek (:hex kres)
                           :mlkem768-ek-bytes (:bytes kres)}})))))
     (catch #?(:clj Exception :cljs :default) _
-      (fail-diag :invalid-kem-keys))))
+      (fx/fail-diag :invalid-kem-keys))))
 
 (defn validate-kem-keys-transition
   "Validates a member static `:kem-keys` update against optional `prev-kem-seq`, enforcing monotonic `:kem/seq`."
@@ -259,7 +250,7 @@
       v
       (let [new-seq (get-in v [:kem-keys :kem/seq])]
         (if (and (safe-int64? prev-kem-seq) (<= new-seq (long prev-kem-seq)))
-          (fail-diag :stale-kem-seq {:prev-seq (long prev-kem-seq) :new-seq new-seq})
+          (fx/fail-diag :stale-kem-seq {:prev-seq (long prev-kem-seq) :new-seq new-seq})
           v)))))
 
 (defn normalize-kem-keys-input
@@ -267,7 +258,7 @@
    fail-closed via `validate-kem-keys`. Strips byte-array fields, returning canonical serializable map."
   [raw-kem]
   (if-not (map? raw-kem)
-    (fail-diag :invalid-kem-keys)
+    (fx/fail-diag :invalid-kem-keys)
     (let [kseq (or (safe-get raw-kem :kem/seq)
                    (safe-get raw-kem :kem-seq)
                    (safe-get raw-kem :kem_seq)
@@ -299,7 +290,7 @@
          :kem-keys (dissoc (:kem-keys vr) :x25519-pub-bytes :mlkem768-ek-bytes)
          :x25519-pub-bytes (get-in vr [:kem-keys :x25519-pub-bytes])
          :mlkem768-ek-bytes (get-in vr [:kem-keys :mlkem768-ek-bytes])}
-        (fail-diag :invalid-kem-keys {:cause (:error vr)})))))
+        (fx/fail-diag :invalid-kem-keys {:cause (:error vr)})))))
 
 (defn kem-keys->wire-map
   "Converts a canonical `:kem-keys` map into snake_case wire JSON map (`kem_seq`, `kem_alg`, `x25519_pub`, `mlkem768_ek`)."
@@ -331,7 +322,7 @@
   ([subnet-id policy opts]
    (try
      (if (and (some? policy) (not (map? policy)))
-       (fail-diag :invalid-confidentiality-policy {:subnet-id (normalize-subnet-id subnet-id)})
+       (fx/fail-diag :invalid-confidentiality-policy {:subnet-id (normalize-subnet-id subnet-id)})
        (let [norm-sub (normalize-subnet-id subnet-id)
              permissioned? (boolean (safe-get opts :permissioned?))
              private-sub? (boolean (or permissioned? (and norm-sub (config/private-by-default-subnet? norm-sub))))
@@ -345,15 +336,15 @@
              min-ep (if (safe-int64? raw-min) (long raw-min) 1)]
          (cond
            (nil? norm-sub)
-           (fail-diag :invalid-subnet-id {:subnet-id subnet-id})
+           (fx/fail-diag :invalid-subnet-id {:subnet-id subnet-id})
 
            (not valid-min?)
-           (fail-diag :invalid-min-key-epoch {:subnet-id norm-sub :min-key-epoch raw-min})
+           (fx/fail-diag :invalid-min-key-epoch {:subnet-id norm-sub :min-key-epoch raw-min})
 
            (and (= :public-cleartext mode)
                 private-sub?
                 (not (safe-get policy :confidentiality/governance-override?)))
-           (fail-diag :private-subnet-requires-encryption {:subnet-id norm-sub})
+           (fx/fail-diag :private-subnet-requires-encryption {:subnet-id norm-sub})
 
            (= :public-cleartext mode)
            {:ok? true :mode :public-cleartext :subnet-id norm-sub}
@@ -361,18 +352,18 @@
            (= :encrypted-members mode)
            (cond
              (not (contains? supported-hybrid-suites cipher))
-             (fail-diag :pqc-suite-required {:subnet-id norm-sub :cipher cipher})
+             (fx/fail-diag :pqc-suite-required {:subnet-id norm-sub :cipher cipher})
 
              (<= min-ep 0)
-             (fail-diag :invalid-min-key-epoch {:subnet-id norm-sub :min-key-epoch min-ep})
+             (fx/fail-diag :invalid-min-key-epoch {:subnet-id norm-sub :min-key-epoch min-ep})
 
              :else
              {:ok? true :mode :encrypted-members :cipher cipher :min-key-epoch min-ep :subnet-id norm-sub})
 
            :else
-           (fail-diag :invalid-confidentiality-mode {:subnet-id norm-sub :mode mode}))))
+           (fx/fail-diag :invalid-confidentiality-mode {:subnet-id norm-sub :mode mode}))))
      (catch #?(:clj Exception :cljs :default) _
-       (fail-diag :invalid-confidentiality-policy)))))
+       (fx/fail-diag :invalid-confidentiality-policy)))))
 
 (defn check-broadcast-confidentiality
   "Pure BIP B §2.1 / §6.3 ingress gate (`T-ENC-3`, `T-ENC-4`):
@@ -383,49 +374,49 @@
   (try
     (cond
       (and (some? policy) (not (map? policy)))
-      (fail-diag :invalid-confidentiality-policy)
+      (fx/fail-diag :invalid-confidentiality-policy)
 
       (not (map? envelope))
-      (fail-diag :malformed-encrypted-broadcast)
+      (fx/fail-diag :malformed-encrypted-broadcast)
 
       :else
       (let [mode (safe-get policy :confidentiality/mode)
             reject-clear? (boolean (safe-get policy :confidentiality/reject-cleartext?))
             raw-min (safe-get policy :confidentiality/min-key-epoch)
-            min-ep (safe-long raw-min 1)
+            min-ep (schema/safe-long raw-min 1)
             raw-btype (or (safe-get envelope :bitecho/type) (safe-get envelope :type))
             btype (safe-kw raw-btype)
             raw-ep (safe-get envelope :key-epoch)]
         (cond
           (and (some? raw-min) (not (safe-int64? raw-min)))
-          (fail-diag :invalid-min-key-epoch {:min-key-epoch raw-min})
+          (fx/fail-diag :invalid-min-key-epoch {:min-key-epoch raw-min})
 
           (and (some? raw-btype) (nil? btype))
-          (fail-diag :malformed-encrypted-broadcast)
+          (fx/fail-diag :malformed-encrypted-broadcast)
 
           (and (= :encrypted-members mode)
                reject-clear?
                (= :p2p-broadcast btype))
-          (fail-diag :cleartext-rejected-on-encrypted-subnet
-                     {:subnet-id (normalize-subnet-id (safe-get envelope :subnet-id))})
+          (fx/fail-diag :cleartext-rejected-on-encrypted-subnet
+                        {:subnet-id (normalize-subnet-id (safe-get envelope :subnet-id))})
 
           (and (= :encrypted-members mode)
                (= :p2p-encrypted-broadcast btype)
                (not (safe-int64? raw-ep)))
-          (fail-diag :malformed-encrypted-broadcast)
+          (fx/fail-diag :malformed-encrypted-broadcast)
 
           (and (= :encrypted-members mode)
                (= :p2p-encrypted-broadcast btype)
                (< (long raw-ep) min-ep))
-          (fail-diag :encrypted-broadcast-epoch-revoked
-                     {:subnet-id (normalize-subnet-id (safe-get envelope :subnet-id))
-                      :key-epoch (long raw-ep)
-                      :min-key-epoch min-ep})
+          (fx/fail-diag :encrypted-broadcast-epoch-revoked
+                        {:subnet-id (normalize-subnet-id (safe-get envelope :subnet-id))
+                         :key-epoch (long raw-ep)
+                         :min-key-epoch min-ep})
 
           :else
           {:ok? true})))
     (catch #?(:clj Exception :cljs :default) _
-      (fail-diag :malformed-encrypted-broadcast))))
+      (fx/fail-diag :malformed-encrypted-broadcast))))
 
 ;; =============================================================================
 ;; 2. Byte Utilities & Bucket Padding (BIP B §4.2, T-ENC-5, T-ENC-6)
@@ -435,17 +426,9 @@
   #?(:clj (byte-array n)
      :cljs (js/Uint8Array. n)))
 
-(defn- byte-at [bs idx]
-  #?(:clj (bit-and 0xff (aget ^bytes bs (int idx)))
-     :cljs (aget bs idx)))
-
 (defn- set-byte! [bs idx v]
   #?(:clj (aset ^bytes bs (int idx) (unchecked-byte v))
      :cljs (aset bs idx (bit-and 0xff v))))
-
-(defn- slice-bytes [bs start end]
-  #?(:clj (java.util.Arrays/copyOfRange ^bytes bs (int start) (int end))
-     :cljs (.slice bs start end)))
 
 (defn- bytes-equal? [a b]
   (and (bytes? a)
@@ -455,7 +438,7 @@
          (loop [i 0]
            (if (>= i n)
              true
-             (if (= (byte-at a i) (byte-at b i))
+             (if (= (fressian/byte-at a i) (fressian/byte-at b i))
                (recur (inc i))
                false))))))
 
@@ -464,7 +447,7 @@
    - 256 B increments for framed len <= 4096 B (min 256 B)
    - 1024 B increments above 4096 B"
   [framed-len]
-  (let [n (max 0 (safe-long framed-len 0))]
+  (let [n (max 0 (schema/safe-long framed-len 0))]
     (if (<= n small-bucket-threshold)
       (max small-bucket-step (* small-bucket-step (quot (+ n (dec small-bucket-step)) small-bucket-step)))
       (* large-bucket-step (quot (+ n (dec large-bucket-step)) large-bucket-step)))))
@@ -474,19 +457,19 @@
    Returns `{:ok? true :padded <bytes>}` or fail-closed `{:ok? false :error :encrypted-broadcast-too-large}`."
   [raw-bytes]
   (if-not (and (bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (fail-diag :invalid-plaintext)
+    (fx/fail-diag :invalid-plaintext)
     (let [raw-len (fressian/count-bytes raw-bytes)
           framed-len (+ 4 raw-len)
           padded-len (compute-bucket-size framed-len)]
       (if (> padded-len max-padded-plaintext-bytes)
-        (fail-diag :encrypted-broadcast-too-large {:padded-len padded-len :max max-padded-plaintext-bytes})
+        (fx/fail-diag :encrypted-broadcast-too-large {:padded-len padded-len :max max-padded-plaintext-bytes})
         (let [out (alloc-bytes padded-len)]
           (set-byte! out 0 (unsigned-bit-shift-right raw-len 24))
           (set-byte! out 1 (unsigned-bit-shift-right raw-len 16))
           (set-byte! out 2 (unsigned-bit-shift-right raw-len 8))
           (set-byte! out 3 raw-len)
           (dotimes [i raw-len]
-            (set-byte! out (+ 4 i) (byte-at raw-bytes i)))
+            (set-byte! out (+ 4 i) (fressian/byte-at raw-bytes i)))
           {:ok? true :padded out})))))
 
 (defn unpad-plaintext-bytes
@@ -494,23 +477,23 @@
    and every trailing padding byte equals `0x00`."
   [padded-bytes]
   (if-not (and (bytes? padded-bytes) (>= (fressian/count-bytes padded-bytes) 4))
-    (fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-padding-length})
+    (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-padding-length})
     (let [total (fressian/count-bytes padded-bytes)
-          raw-len (+ (bit-shift-left (byte-at padded-bytes 0) 24)
-                     (bit-shift-left (byte-at padded-bytes 1) 16)
-                     (bit-shift-left (byte-at padded-bytes 2) 8)
-                     (byte-at padded-bytes 3))]
+          raw-len (+ (bit-shift-left (fressian/byte-at padded-bytes 0) 24)
+                     (bit-shift-left (fressian/byte-at padded-bytes 1) 16)
+                     (bit-shift-left (fressian/byte-at padded-bytes 2) 8)
+                     (fressian/byte-at padded-bytes 3))]
       (if (or (<= raw-len 0) (> (+ 4 raw-len) total))
-        (fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-frame-length})
+        (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-frame-length})
         (let [zeros-ok? (loop [i (+ 4 raw-len)]
                           (if (>= i total)
                             true
-                            (if (zero? (byte-at padded-bytes i))
+                            (if (zero? (fressian/byte-at padded-bytes i))
                               (recur (inc i))
                               false)))]
           (if-not zeros-ok?
-            (fail-diag :encrypted-broadcast-decrypt-failed {:detail :nonzero-padding})
-            {:ok? true :raw (slice-bytes padded-bytes 4 (+ 4 raw-len))}))))))
+            (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :nonzero-padding})
+            {:ok? true :raw (fressian/slice-bytes padded-bytes 4 (+ 4 raw-len))}))))))
 
 ;; =============================================================================
 ;; 3. Two-Step HKDF Key Derivation & Encrypt-Then-Sign (BIP B §4.1 & §5)
@@ -520,17 +503,17 @@
   "Step 1 HKDF-SHA256: derives 32-byte sender-epoch subkey from `epoch-master-key`."
   [epoch-master-key norm-subnet-id norm-sender key-epoch]
   (let [salt (crypto/sha256 (fressian/utf8->bytes (str norm-subnet-id)))
-        info (fressian/utf8->bytes (str "bitecho-bcast-sender-v1|" norm-sender "|" (safe-long key-epoch 0)))]
+        info (fressian/utf8->bytes (str "bitecho-bcast-sender-v1|" norm-sender "|" (schema/safe-long key-epoch 0)))]
     (sealed/hkdf-sha256 epoch-master-key salt info 32)))
 
 (defn derive-message-key-and-nonce
   "Step 2 HKDF-SHA256: derives single-use 32-byte AEAD key + 12-byte nonce from `sender-epoch-key` and `msg-salt`."
   [sender-epoch-key msg-salt norm-suite-id sender-seq]
   (let [prk (sealed/hkdf-extract msg-salt sender-epoch-key)
-        info (fressian/utf8->bytes (str "bitecho-bcast-msg-v1|" norm-suite-id "|" (safe-long sender-seq 0)))
+        info (fressian/utf8->bytes (str "bitecho-bcast-msg-v1|" norm-suite-id "|" (schema/safe-long sender-seq 0)))
         kn (sealed/hkdf-expand prk info 44)]
-    {:msg-key (slice-bytes kn 0 32)
-     :msg-nonce (slice-bytes kn 32 44)}))
+    {:msg-key (fressian/slice-bytes kn 0 32)
+     :msg-nonce (fressian/slice-bytes kn 32 44)}))
 
 (defn canonical-aad-bytes
   "Canonical Fressian AEAD Associated Data binding subnet, key-epoch, sender, seq, salt, and suite."
@@ -538,9 +521,9 @@
   (fressian/encode-canonical
    ["bitecho-bcast-enc-aad-v1"
     norm-subnet-id
-    (safe-long key-epoch 0)
+    (schema/safe-long key-epoch 0)
     norm-sender
-    (safe-long sender-seq 0)
+    (schema/safe-long sender-seq 0)
     msg-salt-hex
     norm-suite-id]))
 
@@ -559,14 +542,14 @@
                  (or (safe-get dac :dac-id) (safe-get dac "dac_id") (safe-get dac "dac-id") ""))]
     ["bitecho-bcast-enc-sig-v1"
      (normalize-subnet-id (safe-get envelope :subnet-id))
-     (safe-long (safe-get envelope :key-epoch) 0)
+     (schema/safe-long (safe-get envelope :key-epoch) 0)
      (str (or (safe-get envelope :suite-id) ""))
      (normalize-hex-id (safe-get envelope :sender))
-     (safe-long (safe-get envelope :seq) 0)
+     (schema/safe-long (safe-get envelope :seq) 0)
      (normalize-hex-id (safe-get envelope :msg-salt-hex))
      (or ct-hash "")
-     (safe-long (safe-get envelope :burn-amount) 0)
-     (safe-long (safe-get envelope :epoch) 0)
+     (schema/safe-long (safe-get envelope :burn-amount) 0)
+     (schema/safe-long (safe-get envelope :epoch) 0)
      (str (or dac-id ""))]))
 
 (defn sign-encrypted-broadcast-envelope
@@ -585,10 +568,10 @@
    (try
      (cond
        (not (map? envelope))
-       (fail-diag :malformed-encrypted-broadcast)
+       (fx/fail-diag :malformed-encrypted-broadcast)
 
        (and (some? opts) (not (map? opts)))
-       (fail-diag :malformed-encrypted-broadcast)
+       (fx/fail-diag :malformed-encrypted-broadcast)
 
        :else
        (let [require-pqc? (safe-get opts :require-pqc?)
@@ -607,20 +590,20 @@
              dsa-prov (or dsa-provider (pqc/default-mldsa65-provider))]
          (cond
            (nil? raw-sender)
-           (fail-diag :malformed-encrypted-broadcast)
+           (fx/fail-diag :malformed-encrypted-broadcast)
 
            (not (contains? supported-envelope-sig-algs eff-alg))
-           (fail-diag :pqc-unsupported-sig-alg {:sig-alg (safe-get envelope :sig-alg)})
+           (fx/fail-diag :pqc-unsupported-sig-alg {:sig-alg (safe-get envelope :sig-alg)})
 
            (and (or req-pqc? echp-sender?) (not (contains? pqc-envelope-sig-algs eff-alg)))
-           (fail-diag :pqc-sig-required {:sig-alg eff-alg :sender raw-sender})
+           (fx/fail-diag :pqc-sig-required {:sig-alg eff-alg :sender raw-sender})
 
            (not (valid-even-hex? raw-ct-hex))
-           (fail-diag :malformed-encrypted-broadcast)
+           (fx/fail-diag :malformed-encrypted-broadcast)
 
            (> (count (str/trim raw-ct-hex)) max-ciphertext-hex-chars)
-           (fail-diag :encrypted-broadcast-too-large
-                      {:ct-hex-chars (count (str/trim raw-ct-hex)) :max max-ciphertext-hex-chars})
+           (fx/fail-diag :encrypted-broadcast-too-large
+                         {:ct-hex-chars (count (str/trim raw-ct-hex)) :max max-ciphertext-hex-chars})
 
            :else
            (let [tuple (canonical-sig-tuple envelope)
@@ -631,7 +614,7 @@
                (let [proof-alg (normalize-sig-alg (safe-get pproof :signer-alg))]
                  (cond
                    (and (some? raw-alg) (not= raw-alg proof-alg))
-                   (fail-diag :broadcast-sig-invalid {:detail :sig-alg-mismatch :sig-alg raw-alg :proof-alg proof-alg})
+                   (fx/fail-diag :broadcast-sig-invalid {:detail :sig-alg-mismatch :sig-alg raw-alg :proof-alg proof-alg})
 
                    (and pinned-mldsa65-pk (= :mldsa65 proof-alg)
                         (let [pin-s (principal/strip-mldsa65-spki pinned-mldsa65-pk)
@@ -639,7 +622,7 @@
                           (or (not (:ok? pin-s))
                               (not (:ok? pk-s))
                               (not (bytes-equal? (:bytes pin-s) (:bytes pk-s))))))
-                   (fail-diag :pqc-mldsa65-pk-mismatch)
+                   (fx/fail-diag :pqc-mldsa65-pk-mismatch)
 
                    :else
                    (let [v (principal/verify-principal-proof
@@ -647,7 +630,7 @@
                      (if (and (true? (:ok? v))
                               (or allow-v0? (principal/pqc-signer-alg? (:signer-alg v))))
                        {:ok? true :sig-alg (:signer-alg v)}
-                       (fail-diag :broadcast-sig-invalid {:detail (:error v)})))))
+                       (fx/fail-diag :broadcast-sig-invalid {:detail (:error v)})))))
 
                (= :hybrid-ed25519-mldsa65 eff-alg)
                (let [ed-res (principal/strip-ed25519-spki raw-sender)
@@ -676,9 +659,9 @@
                      dsa-res (when (and bind-ok? (not pin-mismatch?) (bytes? dsa-sig-bytes))
                                (pqc/mldsa65-verify dsa-prov (:bytes dsa-strip) canon-bytes dsa-sig-bytes))]
                  (cond
-                   pin-mismatch? (fail-diag :pqc-mldsa65-pk-mismatch)
+                   pin-mismatch? (fx/fail-diag :pqc-mldsa65-pk-mismatch)
                    (true? (:ok? dsa-res)) {:ok? true :sig-alg :hybrid-ed25519-mldsa65}
-                   :else (fail-diag :broadcast-sig-invalid)))
+                   :else (fx/fail-diag :broadcast-sig-invalid)))
 
                (= :ed25519 eff-alg)
                (let [ed-res (principal/strip-ed25519-spki raw-sender)
@@ -687,12 +670,12 @@
                  (if (and (:ok? ed-res) (bytes? sig-bytes)
                           (crypto/verify-canonical (:bytes ed-res) tuple sig-bytes))
                    {:ok? true :sig-alg :ed25519}
-                   (fail-diag :broadcast-sig-invalid)))
+                   (fx/fail-diag :broadcast-sig-invalid)))
 
                :else
-               (fail-diag :broadcast-sig-invalid {:detail :missing-principal-proof}))))))
+               (fx/fail-diag :broadcast-sig-invalid {:detail :missing-principal-proof}))))))
      (catch #?(:clj Exception :cljs :default) _
-       (fail-diag :broadcast-sig-invalid)))))
+       (fx/fail-diag :broadcast-sig-invalid)))))
 
 (defn verify-encrypted-broadcast-signature
   "Verifies the outer Encrypt-Then-Sign signature over `canonical-sig-tuple` fail-closed.
@@ -732,7 +715,7 @@
   [opts]
   (try
     (if-not (map? opts)
-      (fail-diag :malformed-encrypted-broadcast)
+      (fx/fail-diag :malformed-encrypted-broadcast)
       (let [subnet-id (safe-get opts :subnet-id)
             key-epoch (safe-get opts :key-epoch)
             suite-id (safe-get opts :suite-id)
@@ -760,9 +743,9 @@
             seq-valid? (or (nil? raw-seq) (safe-int64? raw-seq))
             epoch-valid? (or (nil? raw-epoch) (safe-int64? raw-epoch))
             burn-valid? (or (nil? raw-burn) (safe-int64? raw-burn))
-            seq-n (safe-long raw-seq 0)
-            chain-ep (safe-long raw-epoch 0)
-            burn-n (safe-long raw-burn 0)
+            seq-n (schema/safe-long raw-seq 0)
+            chain-ep (schema/safe-long raw-epoch 0)
+            burn-n (schema/safe-long raw-burn 0)
             echp-sender? (boolean (and norm-sender (str/starts-with? norm-sender "echp1")))
             eff-alg (or (normalize-sig-alg sig-alg)
                         (when (map? principal-signer)
@@ -770,19 +753,19 @@
                         (if echp-sender? :mldsa65 :ed25519))
             dsa-prov (or dsa-provider (pqc/default-mldsa65-provider))]
         (cond
-          (nil? norm-sub) (fail-diag :invalid-subnet-id)
-          (nil? norm-sender) (fail-diag :invalid-sender)
-          (or (nil? ep-k) (<= ep-k 0)) (fail-diag :invalid-key-epoch)
-          (not (and seq-valid? epoch-valid? burn-valid?)) (fail-diag :malformed-encrypted-broadcast)
-          (not (contains? supported-hybrid-suites norm-suite)) (fail-diag :pqc-suite-required {:suite-id norm-suite})
-          (not (contains? supported-envelope-sig-algs eff-alg)) (fail-diag :pqc-unsupported-sig-alg {:sig-alg sig-alg})
+          (nil? norm-sub) (fx/fail-diag :invalid-subnet-id)
+          (nil? norm-sender) (fx/fail-diag :invalid-sender)
+          (or (nil? ep-k) (<= ep-k 0)) (fx/fail-diag :invalid-key-epoch)
+          (not (and seq-valid? epoch-valid? burn-valid?)) (fx/fail-diag :malformed-encrypted-broadcast)
+          (not (contains? supported-hybrid-suites norm-suite)) (fx/fail-diag :pqc-suite-required {:suite-id norm-suite})
+          (not (contains? supported-envelope-sig-algs eff-alg)) (fx/fail-diag :pqc-unsupported-sig-alg {:sig-alg sig-alg})
           (and (or require-pqc? echp-sender?) (not (contains? pqc-envelope-sig-algs eff-alg)))
-          (fail-diag :pqc-sig-required {:sig-alg eff-alg})
+          (fx/fail-diag :pqc-sig-required {:sig-alg eff-alg})
           (not (and (bytes? epoch-master-key) (= 32 (fressian/count-bytes epoch-master-key))))
-          (fail-diag :invalid-epoch-master-key)
+          (fx/fail-diag :invalid-epoch-master-key)
           (and (some? msg-salt) (not (and (bytes? msg-salt) (= 16 (fressian/count-bytes msg-salt)))))
-          (fail-diag :invalid-msg-salt)
-          (not (string? text)) (fail-diag :invalid-plaintext)
+          (fx/fail-diag :invalid-msg-salt)
+          (not (string? text)) (fx/fail-diag :invalid-plaintext)
           :else
           (let [salt-bytes (or msg-salt (crypto/random-bytes 16))
                 salt-hex (str/lower-case (basalt/bytes->hex salt-bytes))
@@ -852,7 +835,7 @@
                                              norm-sender canon-bytes built dsa-prov {:context :tx :allow-v0? false}))]
                                    (if (:ok? vr)
                                      {:ok? true :proof built}
-                                     (fail-diag :broadcast-sig-invalid {:detail (or (:error vr) :invalid-multisig-proof)})))
+                                     (fx/fail-diag :broadcast-sig-invalid {:detail (or (:error vr) :invalid-multisig-proof)})))
 
                                  (and (map? pproof)
                                       (= :multisig-mldsa65 (normalize-sig-alg (safe-get pproof :signer-alg)))
@@ -864,18 +847,18 @@
                                                norm-sender canon-bytes pproof dsa-prov {:context :tx :allow-v0? false})]
                                        (if (:ok? vr)
                                          {:ok? true :proof pproof}
-                                         (fail-diag :broadcast-sig-invalid {:detail (:error vr)})))
+                                         (fx/fail-diag :broadcast-sig-invalid {:detail (:error vr)})))
                                      (if (true? (safe-get opts :allow-unsigned-multisig-template?))
                                        {:ok? true :proof pproof}
-                                       (fail-diag :broadcast-sig-invalid {:detail :empty-multisig-member-proofs}))))
+                                       (fx/fail-diag :broadcast-sig-invalid {:detail :empty-multisig-member-proofs}))))
 
                                  :else
-                                 (fail-diag :pqc-dsa-invalid-key {:sig-alg :multisig-mldsa65})))
+                                 (fx/fail-diag :pqc-dsa-invalid-key {:sig-alg :multisig-mldsa65})))
                              (principal/sign-principal-proof
                               (assoc principal-signer :signer-alg eff-alg :context :tx)
                               canon-bytes dsa-prov))]
                     (if-not (and (:ok? pr) (map? (:proof pr)))
-                      (if (false? (:ok? pr)) pr (fail-diag :pqc-dsa-invalid-key))
+                      (if (false? (:ok? pr)) pr (fx/fail-diag :pqc-dsa-invalid-key))
                       {:ok? true
                        :envelope (assoc base-env
                                         :principal-proof (:proof pr)
@@ -897,7 +880,7 @@
                                       (pqc/mldsa65-sign dsa-prov mldsa65-sk canon-bytes))]
                     (cond
                       (not (and norm64 privkey (:ok? dsa-strip) mldsa65-sk))
-                      (fail-diag :pqc-dsa-invalid-key {:sig-alg :hybrid-ed25519-mldsa65})
+                      (fx/fail-diag :pqc-dsa-invalid-key {:sig-alg :hybrid-ed25519-mldsa65})
 
                       (not (:ok? dsa-sig-res))
                       dsa-sig-res
@@ -930,14 +913,14 @@
 
                   (= :ed25519 eff-alg)
                   (if-not privkey
-                    (fail-diag :invalid-signing-key)
+                    (fx/fail-diag :invalid-signing-key)
                     {:ok? true
                      :envelope (assoc base-env :signature (sign-encrypted-broadcast-envelope privkey base-env))})
 
                   :else
-                  (fail-diag :pqc-dsa-invalid-key {:sig-alg eff-alg}))))))))
+                  (fx/fail-diag :pqc-dsa-invalid-key {:sig-alg eff-alg}))))))))
     (catch #?(:clj Exception :cljs :default) _
-      (fail-diag :malformed-encrypted-broadcast))))
+      (fx/fail-diag :malformed-encrypted-broadcast))))
 
 (defn open-subnet-broadcast
   "Pure BIP B §5.2 fail-closed verifier & decryptor (`T-ENC-1`, `T-ENC-2`, `T-ENC-4`).
@@ -952,7 +935,7 @@
   (try
     (if (or (not (map? envelope))
             (and (some? opts) (not (map? opts))))
-      (fail-diag :malformed-encrypted-broadcast)
+      (fx/fail-diag :malformed-encrypted-broadcast)
       (let [epoch-master-key (safe-get opts :epoch-master-key)
             key-resolver (safe-get opts :key-resolver)
             min-key-epoch (safe-get opts :min-key-epoch)
@@ -961,7 +944,7 @@
             norm-suite (safe-get envelope :suite-id)
             raw-ep (safe-get envelope :key-epoch)
             raw-seq (safe-get envelope :seq)
-            min-ep (safe-long min-key-epoch 1)
+            min-ep (schema/safe-long min-key-epoch 1)
             btype (safe-kw (or (safe-get envelope :bitecho/type) (safe-get envelope :type)))
             salt-hex (normalize-hex-id (safe-get envelope :msg-salt-hex))
             ct-hex (normalize-hex-id (safe-get envelope :ciphertext-hex))]
@@ -971,16 +954,16 @@
               (not (safe-int64? raw-ep)) (not (safe-int64? raw-seq))
               (not (valid-even-hex? salt-hex)) (not= 32 (count salt-hex))
               (not (valid-even-hex? ct-hex)))
-          (fail-diag :malformed-encrypted-broadcast)
+          (fx/fail-diag :malformed-encrypted-broadcast)
 
           (> (count ct-hex) max-ciphertext-hex-chars)
-          (fail-diag :encrypted-broadcast-too-large {:ct-hex-chars (count ct-hex) :max max-ciphertext-hex-chars})
+          (fx/fail-diag :encrypted-broadcast-too-large {:ct-hex-chars (count ct-hex) :max max-ciphertext-hex-chars})
 
           (not (contains? supported-hybrid-suites norm-suite))
-          (fail-diag :pqc-suite-required {:suite-id norm-suite})
+          (fx/fail-diag :pqc-suite-required {:suite-id norm-suite})
 
           (< (long raw-ep) min-ep)
-          (fail-diag :encrypted-broadcast-epoch-revoked {:key-epoch (long raw-ep) :min-key-epoch min-ep})
+          (fx/fail-diag :encrypted-broadcast-epoch-revoked {:key-epoch (long raw-ep) :min-key-epoch min-ep})
 
           :else
           (let [sig-res (verify-encrypted-broadcast-signature-detailed envelope opts)]
@@ -990,17 +973,17 @@
                     seq-n (long raw-seq)
                     mk (or epoch-master-key (when (fn? key-resolver) (key-resolver norm-sub ep-k)))]
                 (if-not (and (bytes? mk) (= 32 (fressian/count-bytes mk)))
-                  (fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key})
+                  (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key})
                   (let [salt-bytes (try (basalt/hex->bytes salt-hex) (catch #?(:clj Exception :cljs :default) _ nil))
                         ct-bytes (try (basalt/hex->bytes ct-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
                     (if-not (and (bytes? salt-bytes) (= 16 (fressian/count-bytes salt-bytes)) (bytes? ct-bytes))
-                      (fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-hex-encoding})
+                      (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-hex-encoding})
                       (let [sender-key (derive-sender-epoch-key mk norm-sub norm-sender ep-k)
                             {:keys [msg-key msg-nonce]} (derive-message-key-and-nonce sender-key salt-bytes norm-suite seq-n)
                             aad (canonical-aad-bytes norm-sub ep-k norm-sender seq-n salt-hex norm-suite)
                             padded (aead-open norm-suite msg-key msg-nonce ct-bytes aad)]
                         (if-not (bytes? padded)
-                          (fail-diag :encrypted-broadcast-decrypt-failed {:detail :aead-auth-failed})
+                          (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :aead-auth-failed})
                           (let [unpad (unpad-plaintext-bytes padded)]
                             (if-not (:ok? unpad)
                               unpad
@@ -1016,10 +999,10 @@
                                              (= norm-sender (safe-get inner :sender))
                                              (safe-int64? in-seq)
                                              (= seq-n (long in-seq)))
-                                  (fail-diag :encrypted-broadcast-decrypt-failed {:detail :inner-outer-mismatch})
+                                  (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :inner-outer-mismatch})
                                   {:ok? true :inner inner})))))))))))))))
     (catch #?(:clj Exception :cljs :default) _
-      (fail-diag :malformed-encrypted-broadcast))))
+      (fx/fail-diag :malformed-encrypted-broadcast))))
 
 ;; =============================================================================
 ;; 4. Hybrid X25519 + ML-KEM-768 Epoch Keyboxes & Steward Quorum Auth (BIP B §6)
@@ -1031,7 +1014,7 @@
   (str/lower-case
    (basalt/bytes->hex
     (crypto/sha256
-     (fressian/utf8->bytes (str norm-subnet-id "|" (safe-long key-epoch 0) "|" norm-member-id))))))
+     (fressian/utf8->bytes (str norm-subnet-id "|" (schema/safe-long key-epoch 0) "|" norm-member-id))))))
 
 (defn keybox-bundle-path
   "Canonical epoch keybox bundle path per BIP B §6:
@@ -1048,12 +1031,12 @@
 (defn- keybox-context-id
   "Pinned BIP B r2 `context_id` for `pqc/combine-hybrid-shared-secret`."
   [norm-subnet-id key-epoch norm-member-id]
-  (str "bitecho-keybox-v1|" norm-subnet-id "|" (safe-long key-epoch 0) "|" norm-member-id))
+  (str "bitecho-keybox-v1|" norm-subnet-id "|" (schema/safe-long key-epoch 0) "|" norm-member-id))
 
 (defn- keybox-aad-bytes
   [norm-subnet-id key-epoch norm-member-id]
   (fressian/encode-canonical
-   ["bitecho-subnet-keybox-v1" norm-subnet-id (safe-long key-epoch 0) norm-member-id]))
+   ["bitecho-subnet-keybox-v1" norm-subnet-id (schema/safe-long key-epoch 0) norm-member-id]))
 
 (defn canonical-keybox-manifest-tuple
   "Domain-separated canonical signing tuple for `:subnet/epoch-key-bundle` manifests (Axiom M1).
@@ -1069,12 +1052,12 @@
                     (catch #?(:clj Exception :cljs :default) _ ""))]
     ["bitecho-subnet-keybox-manifest-v1"
      (normalize-subnet-id (safe-get bundle :subnet-id))
-     (safe-long (safe-get bundle :key-epoch) 0)
-     (safe-long (safe-get bundle :min-key-epoch) 0)
+     (schema/safe-long (safe-get bundle :key-epoch) 0)
+     (schema/safe-long (safe-get bundle :min-key-epoch) 0)
      (or (safe-kw (safe-get bundle :reason)) :scheduled)
-     (safe-long (safe-get bundle :revoked-before-epoch) 0)
+     (schema/safe-long (safe-get bundle :revoked-before-epoch) 0)
      (str/lower-case (str (or (safe-get bundle :prev-bundle-cid) "")))
-     (safe-long (safe-get bundle :issued-epoch) 0)
+     (schema/safe-long (safe-get bundle :issued-epoch) 0)
      (or (safe-kw (safe-get bundle :stewards-mode)) :governance-multisig)
      boxes-cid]))
 
@@ -1110,13 +1093,13 @@
    (try
      (cond
        (not (map? bundle))
-       (fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type})
+       (fx/fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type})
 
        (and (some? opts) (not (map? opts)))
-       (fail-diag :invalid-steward-signer)
+       (fx/fail-diag :invalid-steward-signer)
 
        (not (coll? stewards))
-       (fail-diag :invalid-steward-signer)
+       (fx/fail-diag :invalid-steward-signer)
 
        :else
        (let [tuple (canonical-keybox-manifest-tuple bundle)
@@ -1127,7 +1110,7 @@
              res (reduce
                   (fn [acc s]
                     (if-not (map? s)
-                      (reduced [::sign-error (fail-diag :invalid-steward-signer)])
+                      (reduced [::sign-error (fx/fail-diag :invalid-steward-signer)])
                       (let [norm-id (normalize-steward-id (or (safe-get s :signer-id)
                                                               (safe-get s :pubkey)
                                                               (safe-get s :principal-id)))
@@ -1136,7 +1119,7 @@
                             priv (safe-get s :privkey)]
                         (cond
                           (nil? norm-id)
-                          (reduced [::sign-error (fail-diag :invalid-steward-signer)])
+                          (reduced [::sign-error (fx/fail-diag :invalid-steward-signer)])
 
                           (map? pproof)
                           (assoc acc norm-id pproof)
@@ -1158,7 +1141,7 @@
                             (assoc acc norm-id (str/lower-case (if (string? sig-b) sig-b (basalt/bytes->hex sig-b)))))
 
                           :else
-                          (reduced [::sign-error (fail-diag :invalid-steward-signer {:signer-id norm-id})])))))
+                          (reduced [::sign-error (fx/fail-diag :invalid-steward-signer {:signer-id norm-id})])))))
                   (into {} existing)
                   stewards)]
          (if (and (vector? res) (= ::sign-error (first res)))
@@ -1166,7 +1149,7 @@
            {:ok? true
             :bundle (assoc bundle :steward-signatures res)})))
      (catch #?(:clj Exception :cljs :default) _
-       (fail-diag :invalid-steward-signer)))))
+       (fx/fail-diag :invalid-steward-signer)))))
 
 (defn verify-epoch-keybox-bundle
   "Fail-closed origin and quorum verifier for `:subnet/epoch-key-bundle` manifests (Axiom M1).
@@ -1178,13 +1161,13 @@
   (try
     (cond
       (not (and (map? bundle) (= :subnet/epoch-key-bundle (safe-get bundle :bitecho/type))))
-      (fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type})
+      (fx/fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type})
 
       (and (some? opts) (not (map? opts)))
-      (fail-diag :keybox-unauthenticated {:detail :invalid-verify-opts})
+      (fx/fail-diag :keybox-unauthenticated {:detail :invalid-verify-opts})
 
       (not (every? allowed-keybox-bundle-keys (keys bundle)))
-      (fail-diag :keybox-unauthenticated {:detail :unexpected-bundle-fields})
+      (fx/fail-diag :keybox-unauthenticated {:detail :unexpected-bundle-fields})
 
       :else
       (let [subnet-id (safe-get opts :subnet-id)
@@ -1251,32 +1234,32 @@
                        :else #{})
             valid-threshold? (or (nil? threshold) (safe-int64? threshold))
             eff-threshold (if (seq norm-stewards)
-                            (safe-long threshold (max 1 (inc (quot (count auth-set) 2))))
+                            (schema/safe-long threshold (max 1 (inc (quot (count auth-set) 2))))
                             1)
             sigs (safe-get bundle :steward-signatures)]
         (cond
           (not canonical-fields?)
-          (fail-diag :keybox-unauthenticated {:detail :non-canonical-keybox-manifest})
+          (fx/fail-diag :keybox-unauthenticated {:detail :non-canonical-keybox-manifest})
 
           (not valid-threshold?)
-          (fail-diag :keybox-unauthenticated {:detail :invalid-threshold})
+          (fx/fail-diag :keybox-unauthenticated {:detail :invalid-threshold})
 
           (and expected-sub (not= norm-sub expected-sub))
-          (fail-diag :keybox-subnet-mismatch {:subnet-id norm-sub :expected-subnet-id expected-sub})
+          (fx/fail-diag :keybox-subnet-mismatch {:subnet-id norm-sub :expected-subnet-id expected-sub})
 
           (and floor-ep (< ep-k floor-ep))
-          (fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch floor-ep})
+          (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch floor-ep})
 
           (and (some? expected-prev-cid)
                (not= (str/lower-case (str expected-prev-cid))
                      (or raw-prev "")))
-          (fail-diag :keybox-prev-cid-mismatch {:expected expected-prev-cid :actual raw-prev})
+          (fx/fail-diag :keybox-prev-cid-mismatch {:expected expected-prev-cid :actual raw-prev})
 
           (or (empty? auth-set) (<= eff-threshold 0) (> eff-threshold (count auth-set)))
-          (fail-diag :keybox-unauthenticated {:detail :missing-steward-quorum :subnet-id norm-sub})
+          (fx/fail-diag :keybox-unauthenticated {:detail :missing-steward-quorum :subnet-id norm-sub})
 
           (or (not (map? sigs)) (empty? sigs))
-          (fail-diag :keybox-unauthenticated {:detail :missing-steward-signatures :subnet-id norm-sub})
+          (fx/fail-diag :keybox-unauthenticated {:detail :missing-steward-signatures :subnet-id norm-sub})
 
           :else
           (let [tuple (canonical-keybox-manifest-tuple bundle)
@@ -1325,16 +1308,16 @@
                 bcid (keybox-bundle-cid bundle)]
             (cond
               (and (zero? (count valid-signers)) (:saw-classical-rejected? check-res))
-              (fail-diag :pqc-sig-required {:subnet-id norm-sub :key-epoch ep-k})
+              (fx/fail-diag :pqc-sig-required {:subnet-id norm-sub :key-epoch ep-k})
 
               (< (count valid-signers) eff-threshold)
-              (fail-diag :keybox-unauthenticated {:subnet-id norm-sub
-                                                  :key-epoch ep-k
-                                                  :valid-count (count valid-signers)
-                                                  :required eff-threshold})
+              (fx/fail-diag :keybox-unauthenticated {:subnet-id norm-sub
+                                                     :key-epoch ep-k
+                                                     :valid-count (count valid-signers)
+                                                     :required eff-threshold})
 
               (nil? bcid)
-              (fail-diag :keybox-unauthenticated {:detail :cid-encode-failed})
+              (fx/fail-diag :keybox-unauthenticated {:detail :cid-encode-failed})
 
               :else
               {:ok? true
@@ -1345,7 +1328,7 @@
                :valid-stewards (vec (sort valid-signers))
                :threshold eff-threshold})))))
     (catch #?(:clj Exception :cljs :default) _
-      (fail-diag :keybox-unauthenticated {:detail :verify-exception}))))
+      (fx/fail-diag :keybox-unauthenticated {:detail :verify-exception}))))
 
 (defn seal-epoch-keybox-bundle
   "Pure BIP B §6.2 hybrid X25519 + ML-KEM-768 epoch keybox bundle sealer (`T-ENC-4`).
@@ -1356,7 +1339,7 @@
   ([opts kem-provider]
    (try
      (if-not (map? opts)
-       (fail-diag :keybox-seal-failed)
+       (fx/fail-diag :keybox-seal-failed)
        (let [subnet-id (safe-get opts :subnet-id)
              key-epoch (safe-get opts :key-epoch)
              min-key-epoch (safe-get opts :min-key-epoch)
@@ -1379,38 +1362,38 @@
              issued-valid? (or (nil? issued-epoch) (safe-int64? issued-epoch))
              rev-before (if (nil? revoked-before-epoch)
                           (if (= :revocation r-kw) (or min-ep 0) 0)
-                          (safe-long revoked-before-epoch -1))
-             issued-n (safe-long issued-epoch 0)
+                          (schema/safe-long revoked-before-epoch -1))
+             issued-n (schema/safe-long issued-epoch 0)
              norm-prev (when (some? prev-bundle-cid) (normalize-hex-id prev-bundle-cid))
              prev-valid? (or (nil? prev-bundle-cid)
                              (and (string? norm-prev)
                                   (= 64 (count norm-prev))
                                   (boolean (re-matches #"[0-9a-f]{64}" norm-prev))))]
          (cond
-           (nil? norm-sub) (fail-diag :invalid-subnet-id)
-           (or (nil? ep-k) (<= ep-k 0)) (fail-diag :invalid-key-epoch)
-           (or (nil? min-ep) (<= min-ep 0) (> min-ep ep-k)) (fail-diag :invalid-min-key-epoch)
+           (nil? norm-sub) (fx/fail-diag :invalid-subnet-id)
+           (or (nil? ep-k) (<= ep-k 0)) (fx/fail-diag :invalid-key-epoch)
+           (or (nil? min-ep) (<= min-ep 0) (> min-ep ep-k)) (fx/fail-diag :invalid-min-key-epoch)
            (or (not (keyword? r-kw)) (not (contains? #{:governance-multisig :owner-key} mode-kw))
                (not rev-valid?) (< rev-before 0)
                (not issued-valid?) (< issued-n 0)
                (not prev-valid?))
-           (fail-diag :keybox-seal-failed {:detail :invalid-manifest-fields})
+           (fx/fail-diag :keybox-seal-failed {:detail :invalid-manifest-fields})
            (not (and (bytes? epoch-master-key) (= 32 (fressian/count-bytes epoch-master-key))))
-           (fail-diag :invalid-epoch-master-key)
-           (or (not (coll? members)) (empty? members)) (fail-diag :empty-keybox-members)
+           (fx/fail-diag :invalid-epoch-master-key)
+           (or (not (coll? members)) (empty? members)) (fx/fail-diag :empty-keybox-members)
            :else
            (let [wrapped
                  (reduce
                   (fn [acc m]
                     (if-not (map? m)
-                      (reduced (fail-diag :invalid-kem-keys))
+                      (reduced (fx/fail-diag :invalid-kem-keys))
                       (let [norm-m (normalize-hex-id (safe-get m :member-id))
                             x-res (strip-x25519-pub-spki (safe-get m :x25519-pub))
                             kem-res (strip-mlkem768-ek-spki (safe-get m :mlkem768-ek))]
                         (if-not (and norm-m (:ok? x-res) (:ok? kem-res))
                           (reduced (or (when-not (:ok? x-res) x-res)
                                        (when-not (:ok? kem-res) kem-res)
-                                       (fail-diag :invalid-kem-keys {:member-id norm-m})))
+                                       (fx/fail-diag :invalid-kem-keys {:member-id norm-m})))
                           (let [eph (sealed/generate-x25519-keypair)
                                 x-ss (sealed/x25519-shared-secret (:private eph) (:bytes x-res))
                                 enc (pqc/mlkem768-encapsulate kem-provider (:bytes kem-res))
@@ -1418,12 +1401,12 @@
                                 comb (when (:ok? enc)
                                        (pqc/combine-hybrid-shared-secret x-ss (:shared-secret enc) ctx sealed/hkdf-sha256))]
                             (if-not (and (:ok? enc) (:ok? comb))
-                              (reduced (fail-diag :keybox-seal-failed {:member-id norm-m}))
+                              (reduced (fx/fail-diag :keybox-seal-failed {:member-id norm-m}))
                               (let [wrap-salt (crypto/random-bytes 16)
                                     prk (sealed/hkdf-extract wrap-salt (:shared-secret comb))
                                     kn (sealed/hkdf-expand prk (fressian/utf8->bytes "bitecho-keybox-wrap-v1") 44)
-                                    w-key (slice-bytes kn 0 32)
-                                    w-nonce (slice-bytes kn 32 44)
+                                    w-key (fressian/slice-bytes kn 0 32)
+                                    w-nonce (fressian/slice-bytes kn 32 44)
                                     aad (keybox-aad-bytes norm-sub ep-k norm-m)
                                     ct (sealed/chacha-poly-seal w-key w-nonce epoch-master-key aad)
                                     idx (blinded-keybox-member-index norm-sub ep-k norm-m)]
@@ -1450,7 +1433,7 @@
                    {:ok? true
                     :bundle base})))))))
      (catch #?(:clj Exception :cljs :default) _
-       (fail-diag :keybox-seal-failed)))))
+       (fx/fail-diag :keybox-seal-failed)))))
 
 (defn open-epoch-keybox-bundle
   "Pure BIP B §6.2 hybrid X25519 + ML-KEM-768 epoch keybox opener (`T-ENC-4`).
@@ -1467,13 +1450,13 @@
    (try
      (cond
        (not (map? bundle))
-       (fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type})
+       (fx/fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type})
 
        (not (map? member-keys))
-       (fail-diag :keybox-open-failed {:detail :invalid-member-keys})
+       (fx/fail-diag :keybox-open-failed {:detail :invalid-member-keys})
 
        (and (some? opts) (not (map? opts)))
-       (fail-diag :keybox-unauthenticated {:detail :invalid-verify-opts})
+       (fx/fail-diag :keybox-unauthenticated {:detail :invalid-verify-opts})
 
        :else
        (let [auth-res (if (true? (safe-get opts :allow-unauthenticated-legacy?))
@@ -1490,12 +1473,12 @@
                  x25519-priv (safe-get member-keys :x25519-priv)
                  mlkem768-dk (safe-get member-keys :mlkem768-dk)]
              (if-not (and norm-sub ep-k (pos? ep-k) min-ep (pos? min-ep))
-               (fail-diag :keybox-open-failed {:detail :malformed-keybox-manifest})
+               (fx/fail-diag :keybox-open-failed {:detail :malformed-keybox-manifest})
                (let [idx (when norm-m (blinded-keybox-member-index norm-sub ep-k norm-m))
                      boxes (safe-get bundle :member-keyboxes)
                      entry (when (and idx (map? boxes)) (safe-get boxes idx))]
                  (if-not (map? entry)
-                   (fail-diag :keybox-member-not-found {:subnet-id norm-sub :key-epoch ep-k})
+                   (fx/fail-diag :keybox-member-not-found {:subnet-id norm-sub :key-epoch ep-k})
                    (let [eph-hex (safe-get entry :eph-x25519-pub-hex)
                          kem-hex (safe-get entry :mlkem768-ct-hex)
                          salt-hex (safe-get entry :wrap-salt-hex)
@@ -1504,7 +1487,7 @@
                                   (valid-even-hex? kem-hex)
                                   (valid-even-hex? salt-hex)
                                   (valid-even-hex? wrap-hex))
-                       (fail-diag :keybox-open-failed {:detail :malformed-entry-hex})
+                       (fx/fail-diag :keybox-open-failed {:detail :malformed-entry-hex})
                        (let [eph-pub (basalt/hex->bytes (str/trim eph-hex))
                              kem-ct (basalt/hex->bytes (str/trim kem-hex))
                              wrap-salt (basalt/hex->bytes (str/trim salt-hex))
@@ -1515,11 +1498,11 @@
                              comb (when (:ok? dec-res)
                                     (pqc/combine-hybrid-shared-secret x-ss (:shared-secret dec-res) ctx sealed/hkdf-sha256))]
                          (if-not (and (:ok? dec-res) (:ok? comb))
-                           (fail-diag :keybox-open-failed {:detail :kem-or-combiner-failed})
+                           (fx/fail-diag :keybox-open-failed {:detail :kem-or-combiner-failed})
                            (let [prk (sealed/hkdf-extract wrap-salt (:shared-secret comb))
                                  kn (sealed/hkdf-expand prk (fressian/utf8->bytes "bitecho-keybox-wrap-v1") 44)
-                                 w-key (slice-bytes kn 0 32)
-                                 w-nonce (slice-bytes kn 32 44)
+                                 w-key (fressian/slice-bytes kn 0 32)
+                                 w-nonce (fressian/slice-bytes kn 32 44)
                                  aad (keybox-aad-bytes norm-sub ep-k norm-m)
                                  mk (sealed/chacha-poly-open w-key w-nonce ct aad)]
                              (if (and (bytes? mk) (= 32 (fressian/count-bytes mk)))
@@ -1530,9 +1513,9 @@
                                 :reason (or (safe-kw (safe-get bundle :reason)) :scheduled)
                                 :bundle-cid (or (:bundle-cid auth-res) (keybox-bundle-cid bundle))
                                 :subnet-id norm-sub}
-                               (fail-diag :keybox-open-failed {:detail :aead-unwrap-failed}))))))))))))))
+                               (fx/fail-diag :keybox-open-failed {:detail :aead-unwrap-failed}))))))))))))))
      (catch #?(:clj Exception :cljs :default) _
-       (fail-diag :keybox-open-failed {:detail :decode-exception})))))
+       (fx/fail-diag :keybox-open-failed {:detail :decode-exception})))))
 
 ;; =============================================================================
 ;; 5. Bounded Replay Deduplication (BIP B §5.2 / T-ENC-6)
@@ -1544,7 +1527,7 @@
   ([max-entries]
    {:seen #{}
     :order []
-    :max-entries (max 1 (safe-long max-entries 1024))
+    :max-entries (max 1 (schema/safe-long max-entries 1024))
     :diagnostics {:broadcast-duplicates-dropped 0}}))
 
 (defn dedup-encrypted-broadcast
@@ -1557,7 +1540,7 @@
          :state st
          :diagnose {:fx/type :fx/diagnose :reason :malformed-encrypted-broadcast}}
         (let [norm-sender (normalize-hex-id (safe-get envelope :sender))
-              seq-n (safe-long (safe-get envelope :seq) 0)
+              seq-n (schema/safe-long (safe-get envelope :seq) 0)
               raw-ct (safe-get envelope :ciphertext-hex)
               ct-str (when (and (valid-even-hex? raw-ct)
                                 (<= (count (str/trim (str raw-ct))) max-ciphertext-hex-chars))
@@ -1576,7 +1559,7 @@
                         :reason :broadcast-duplicates-dropped
                         :sender norm-sender
                         :seq seq-n}}
-            (let [max-n (max 1 (safe-long (safe-get st :max-entries) 1024))
+            (let [max-n (max 1 (schema/safe-long (safe-get st :max-entries) 1024))
                   order0 (or (safe-get st :order) [])
                   order1 (conj (vec order0) k)
                   drop-n (max 0 (- (count order1) max-n))
@@ -1602,11 +1585,11 @@
   ([] (init-keybox-keyring-state nil))
   ([opts]
    (let [o (if (map? opts) opts {})
-         grace-epochs (max 0 (safe-long (safe-get o :grace-epochs) 2))
-         max-tracked (max 1 (safe-long (safe-get o :max-tracked-fetches) 256))
-         win-ms (max 1 (safe-long (safe-get o :fetch-window-ms) 60000))
-         max-per (max 1 (safe-long (safe-get o :max-fetches-per-epoch) 3))
-         max-global (max 1 (safe-long (safe-get o :max-global-fetches) 32))]
+         grace-epochs (max 0 (schema/safe-long (safe-get o :grace-epochs) 2))
+         max-tracked (max 1 (schema/safe-long (safe-get o :max-tracked-fetches) 256))
+         win-ms (max 1 (schema/safe-long (safe-get o :fetch-window-ms) 60000))
+         max-per (max 1 (schema/safe-long (safe-get o :max-fetches-per-epoch) 3))
+         max-global (max 1 (schema/safe-long (safe-get o :max-global-fetches) 32))]
      {:subnets {}
       :grace-epochs grace-epochs
       :fetch-attempts {}
@@ -1629,17 +1612,17 @@
     (let [kr (if (map? keyring) keyring (init-keybox-keyring-state))]
       (cond
         (not (map? bundle))
-        (assoc (fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type}) :state kr)
+        (assoc (fx/fail-diag :keybox-unauthenticated {:detail :invalid-bundle-type}) :state kr)
 
         (and (some? opts) (not (map? opts)))
-        (assoc (fail-diag :keybox-unauthenticated {:detail :invalid-verify-opts}) :state kr)
+        (assoc (fx/fail-diag :keybox-unauthenticated {:detail :invalid-verify-opts}) :state kr)
 
         :else
         (let [norm-sub (normalize-subnet-id (safe-get bundle :subnet-id))
               sub-st (or (when norm-sub (safe-get (safe-get kr :subnets) norm-sub))
                          {:min-key-epoch 1 :current-key-epoch 0 :last-bundle-cid nil :keys {}})
-              cur-min (max 1 (safe-long (safe-get sub-st :min-key-epoch) 1))
-              cur-ep (max 0 (safe-long (safe-get sub-st :current-key-epoch) 0))
+              cur-min (max 1 (schema/safe-long (safe-get sub-st :min-key-epoch) 1))
+              cur-ep (max 0 (schema/safe-long (safe-get sub-st :current-key-epoch) 0))
               last-cid (safe-get sub-st :last-bundle-cid)
               base-opts (dissoc (or opts {}) :allow-unauthenticated-legacy?)
               eff-opts (cond-> (assoc base-opts :min-key-epoch cur-min)
@@ -1652,9 +1635,9 @@
                   b-min (long (:min-key-epoch open-res))
                   reason (:reason open-res)
                   next-min (max cur-min (if (= :revocation reason) (max ep-k b-min) b-min))
-                  grace-n (max 0 (safe-long (safe-get kr :grace-epochs) 2))]
+                  grace-n (max 0 (schema/safe-long (safe-get kr :grace-epochs) 2))]
               (if (< ep-k next-min)
-                (assoc (fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch next-min})
+                (assoc (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch next-min})
                        :state kr)
                 (let [prev-keys (or (safe-get sub-st :keys) {})
                       with-new (assoc prev-keys ep-k {:epoch-master-key (:epoch-master-key open-res)
@@ -1687,7 +1670,7 @@
                                 :purged-count purged-count
                                 :min-key-epoch next-min}])})))))))
     (catch #?(:clj Exception :cljs :default) _
-      (assoc (fail-diag :keybox-unauthenticated {:detail :apply-exception}) :state keyring))))
+      (assoc (fx/fail-diag :keybox-unauthenticated {:detail :apply-exception}) :state keyring))))
 
 (defn- norm-archival-pubkey
   [pk]
@@ -1735,7 +1718,7 @@
   (let [auth (normalize-hex-id (safe-get pointer :pointer/authority))
         sub (str (safe-get pointer :pointer/subnet))
         path (str (safe-get pointer :pointer/path))
-        seq-num (safe-long (safe-get pointer :pointer/seq) 0)
+        seq-num (schema/safe-long (safe-get pointer :pointer/seq) 0)
         target (when-let [t (safe-get pointer :pointer/target)] (normalize-hex-id t))
         proof (or (safe-get pointer :pointer/proof) {:proof/type :self})
         raw-mode (safe-get pointer :pointer/mode)
@@ -1749,7 +1732,7 @@
       delta? (assoc :pointer/mode :delta
                     :pointer/prev-cid (normalize-hex-id (safe-get pointer :pointer/prev-cid))
                     :pointer/anchor-cid (normalize-hex-id (safe-get pointer :pointer/anchor-cid))
-                    :pointer/chain-depth (safe-long (safe-get pointer :pointer/chain-depth) 0))
+                    :pointer/chain-depth (schema/safe-long (safe-get pointer :pointer/chain-depth) 0))
       (some? (safe-get pointer :pointer/leader-term))
       (assoc :pointer/leader-term (long (safe-get pointer :pointer/leader-term)))
       (some? (safe-get pointer :pointer/expires))
@@ -1927,36 +1910,36 @@
    (try
      (let [norm-sub (normalize-subnet-id subnet-id)]
        (cond
-         (nil? norm-sub) (fail-diag :invalid-subnet-id)
+         (nil? norm-sub) (fx/fail-diag :invalid-subnet-id)
          (not (and (safe-int64? key-epoch) (pos? (long key-epoch))))
-         (fail-diag :malformed-encrypted-broadcast)
+         (fx/fail-diag :malformed-encrypted-broadcast)
 
          :else
          (let [ep-k (long key-epoch)
                sub-st (when (map? keyring) (safe-get (safe-get keyring :subnets) norm-sub))
-               min-ep (max 1 (safe-long (safe-get sub-st :min-key-epoch) 1))
+               min-ep (max 1 (schema/safe-long (safe-get sub-st :min-key-epoch) 1))
                keys-map (safe-get sub-st :keys)
                entry (when (map? keys-map) (safe-get keys-map ep-k))]
            (cond
              (< ep-k min-ep)
-             (fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
+             (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
 
              (not (and (map? entry) (bytes? (safe-get entry :epoch-master-key))))
-             (fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key :subnet-id norm-sub :key-epoch ep-k})
+             (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key :subnet-id norm-sub :key-epoch ep-k})
 
              :else
              {:ok? true :epoch-master-key (safe-get entry :epoch-master-key) :min-key-epoch min-ep}))))
      (catch #?(:clj Exception :cljs :default) _
-       (fail-diag :malformed-encrypted-broadcast))))
+       (fx/fail-diag :malformed-encrypted-broadcast))))
   ([keyring subnet-id key-epoch opts]
    (if-not (true? (safe-get opts :allow-historical-epochs?))
      (resolve-decrypt-epoch-key keyring subnet-id key-epoch)
      (try
        (let [norm-sub (normalize-subnet-id subnet-id)]
          (cond
-           (nil? norm-sub) (fail-diag :invalid-subnet-id)
+           (nil? norm-sub) (fx/fail-diag :invalid-subnet-id)
            (not (and (safe-int64? key-epoch) (pos? (long key-epoch))))
-           (fail-diag :malformed-encrypted-broadcast)
+           (fx/fail-diag :malformed-encrypted-broadcast)
 
            :else
            (let [ep-k (long key-epoch)
@@ -2001,10 +1984,10 @@
                               (verify-archival-tuple-sig reader-pk ent-tuple ent-sig req-pqc? dsa-prov)
                               (reader-authorized-by-subnet-policy? sub-pol reader-pk))]
              (if-not ent-ok?
-               (fail-diag :forbidden-archival-keybox {:subnet-id norm-sub :key-epoch ep-k})
+               (fx/fail-diag :forbidden-archival-keybox {:subnet-id norm-sub :key-epoch ep-k})
                (let [witness-ok? (true? (verify-archival-witness-chain-proof norm-sub ep-k opts))]
                  (if-not witness-ok?
-                   (fail-diag :unwitnessed-historical-snapshot {:subnet-id norm-sub :key-epoch ep-k})
+                   (fx/fail-diag :unwitnessed-historical-snapshot {:subnet-id norm-sub :key-epoch ep-k})
                    (let [arch-map (or (safe-get opts :archival-keyboxes)
                                       (safe-get keyring :archival-keyboxes))
                          arch-sub (when (map? arch-map) (safe-get arch-map norm-sub))
@@ -2015,14 +1998,14 @@
                         :epoch-master-key mk
                         :archival? true
                         :key-epoch ep-k}
-                       (fail-diag :encrypted-broadcast-decrypt-failed
-                                  {:detail (if (true? (safe-get opts :ephemeral-node?))
-                                             :ephemeral-archival-disabled
-                                             :missing-archival-epoch-key)
-                                   :subnet-id norm-sub
-                                   :key-epoch ep-k})))))))))
+                       (fx/fail-diag :encrypted-broadcast-decrypt-failed
+                                     {:detail (if (true? (safe-get opts :ephemeral-node?))
+                                                :ephemeral-archival-disabled
+                                                :missing-archival-epoch-key)
+                                      :subnet-id norm-sub
+                                      :key-epoch ep-k})))))))))
        (catch #?(:clj Exception :cljs :default) _
-         (fail-diag :malformed-encrypted-broadcast))))))
+         (fx/fail-diag :malformed-encrypted-broadcast))))))
 
 (defn admit-keybox-fetch
   "Bounded future-key-epoch `bundle.edn` fetch gate (`Lumen seq 859` #2, `T-ENC-2`).
@@ -2036,44 +2019,44 @@
      (let [kr (if (map? keyring) keyring (init-keybox-keyring-state))]
        (cond
          (not (true? outer-verified?))
-         (assoc (fail-diag :broadcast-sig-invalid {:subnet-id (normalize-subnet-id subnet-id)})
+         (assoc (fx/fail-diag :broadcast-sig-invalid {:subnet-id (normalize-subnet-id subnet-id)})
                 :admitted? false
                 :state kr)
 
          (and (some? opts) (not (map? opts)))
-         (assoc (fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
+         (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
 
          (not (or (nil? now-ms) (and (safe-int64? now-ms) (>= (long now-ms) 0))))
-         (assoc (fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
+         (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
 
          :else
          (let [norm-sub (normalize-subnet-id subnet-id)
                ep-k (when (safe-int64? key-epoch) (long key-epoch))
                sub-st (when norm-sub (safe-get (safe-get kr :subnets) norm-sub))
-               min-ep (max 1 (safe-long (safe-get sub-st :min-key-epoch) 1))]
+               min-ep (max 1 (schema/safe-long (safe-get sub-st :min-key-epoch) 1))]
            (cond
              (or (nil? norm-sub) (nil? ep-k) (<= ep-k 0))
-             (assoc (fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
+             (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state kr)
 
              (< ep-k min-ep)
-             (assoc (fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
+             (assoc (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
                     :admitted? false
                     :state kr)
 
              :else
-             (let [t (safe-long now-ms 0)
-                   win-ms (max 1 (safe-long (or (safe-get opts :fetch-window-ms)
-                                                (safe-get kr :fetch-window-ms))
-                                            60000))
-                   max-per (max 1 (safe-long (or (safe-get opts :max-fetches-per-epoch)
-                                                 (safe-get kr :max-fetches-per-epoch))
-                                             3))
-                   max-tracked (max 1 (safe-long (or (safe-get opts :max-tracked-fetches)
-                                                     (safe-get kr :max-tracked-fetches))
-                                                 256))
-                   max-global (max 1 (safe-long (or (safe-get opts :max-global-fetches)
-                                                    (safe-get kr :max-global-fetches))
-                                                32))
+             (let [t (schema/safe-long now-ms 0)
+                   win-ms (max 1 (schema/safe-long (or (safe-get opts :fetch-window-ms)
+                                                       (safe-get kr :fetch-window-ms))
+                                                   60000))
+                   max-per (max 1 (schema/safe-long (or (safe-get opts :max-fetches-per-epoch)
+                                                        (safe-get kr :max-fetches-per-epoch))
+                                                    3))
+                   max-tracked (max 1 (schema/safe-long (or (safe-get opts :max-tracked-fetches)
+                                                            (safe-get kr :max-tracked-fetches))
+                                                        256))
+                   max-global (max 1 (schema/safe-long (or (safe-get opts :max-global-fetches)
+                                                           (safe-get kr :max-global-fetches))
+                                                       32))
                    k [norm-sub ep-k]
                    attempts-map (or (safe-get kr :fetch-attempts) {})
                    recent (filterv #(and (safe-int64? %) (> (long %) (- t win-ms)))
@@ -2113,4 +2096,4 @@
                                   :fetch-order order2
                                   :global-fetch-timestamps updated-global)})))))))
      (catch #?(:clj Exception :cljs :default) _
-       (assoc (fail-diag :malformed-encrypted-broadcast) :admitted? false :state keyring)))))
+       (assoc (fx/fail-diag :malformed-encrypted-broadcast) :admitted? false :state keyring)))))

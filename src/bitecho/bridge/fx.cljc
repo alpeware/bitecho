@@ -11,8 +11,7 @@
      and `<= Number.MAX_SAFE_INTEGER` credit overflow guards on every leg."
   (:require [bitecho.crypto :as crypto]
             [bitecho.physics.receipt :as receipt]
-            [bitecho.schema :as schema]
-            [clojure.string :as str]))
+            [bitecho.schema :as schema]))
 
 (def max-safe-integer
   "IEEE-754 / JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), enforced identically on JVM and CLJS."
@@ -38,15 +37,6 @@
 (def default-max-consumed-quotes
   "Bounded cap on `:consumed-quotes` set in an FX ledger before pruning is required."
   8192)
-
-(defn- normalize-hex [s]
-  (when (string? s) (str/lower-case (str/trim s))))
-
-(defn- normalize-asset-id
-  [asset-id]
-  (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
-    [(str/lower-case (first asset-id)) (second asset-id)]
-    asset-id))
 
 (defn- safe-add-ok?
   [cur delta]
@@ -129,9 +119,9 @@
    (str network-uri)
    (str subnet-id)
    (str quote-id)
-   (normalize-hex maker)
-   (normalize-asset-id asset-in)
-   (normalize-asset-id asset-out)
+   (schema/normalize-hex maker)
+   (schema/normalize-asset-id asset-in)
+   (schema/normalize-asset-id asset-out)
    (long rate-num)
    (long rate-den)
    (long min-amt)
@@ -160,8 +150,8 @@
     :or {generation 1 max-quote-ttl-epochs default-max-quote-ttl-epochs}}]
   (let [{:keys [quote-id maker asset-in asset-out rate-num rate-den
                 min-amt max-amt expiry-epoch fee-bps signature]} quote
-        norm-in (normalize-asset-id asset-in)
-        norm-out (normalize-asset-id asset-out)
+        norm-in (schema/normalize-asset-id asset-in)
+        norm-out (schema/normalize-asset-id asset-out)
         eff-fee-bps (if (nil? fee-bps) 0 fee-bps)
         eff-max-ttl (if (and (integer? max-quote-ttl-epochs) (pos? (long max-quote-ttl-epochs)))
                       (long max-quote-ttl-epochs)
@@ -217,7 +207,7 @@
 
       (or (not (string? maker)) (not (schema/valid-principal? maker))
           (not (string? signature))
-          (not (crypto/verify-canonical (normalize-hex maker) (quote-signing-tuple quote) signature)))
+          (not (crypto/verify-canonical (schema/normalize-hex maker) (quote-signing-tuple quote) signature)))
       (fx-fail :fx-invalid-quote-signature generation {:quote-id quote-id})
 
       (or (not (integer? in-amt)) (< in-amt min-amt) (> in-amt max-amt))
@@ -253,7 +243,7 @@
   [m]
   (reduce-kv
    (fn [acc [p a] v]
-     (let [k [(normalize-hex p) (normalize-asset-id a)]
+     (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
            amt (long (or v 0))]
        (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) max-safe-integer))))
@@ -295,8 +285,8 @@
 (defn lock-maker-escrow
   "Atomically moves `amount` of `asset-id` from `maker`'s balance into maker bridge escrow."
   [ledger {:keys [maker asset-id amount]}]
-  (let [norm-maker (normalize-hex maker)
-        norm-asset (normalize-asset-id asset-id)
+  (let [norm-maker (schema/normalize-hex maker)
+        norm-asset (schema/normalize-asset-id asset-id)
         bal (long (get-in ledger [:balances [norm-maker norm-asset]] 0))
         esc (long (get-in ledger [:escrow [norm-maker norm-asset]] 0))]
     (cond
@@ -324,8 +314,8 @@
 (defn unlock-maker-escrow
   "Atomically returns `amount` of `asset-id` from maker bridge escrow back to `maker`'s balance."
   [ledger {:keys [maker asset-id amount]}]
-  (let [norm-maker (normalize-hex maker)
-        norm-asset (normalize-asset-id asset-id)
+  (let [norm-maker (schema/normalize-hex maker)
+        norm-asset (schema/normalize-asset-id asset-id)
         bal (long (get-in ledger [:balances [norm-maker norm-asset]] 0))
         esc (long (get-in ledger [:escrow [norm-maker norm-asset]] 0))]
     (cond
@@ -364,10 +354,10 @@
                         (>= (count (:consumed-quotes ledger)) default-max-consumed-quotes))
                  (prune-consumed-quotes ledger {:current-epoch current-epoch})
                  ledger)
-        norm-taker (normalize-hex taker)
-        norm-maker (normalize-hex (:maker quote))
-        norm-op (when operator (normalize-hex operator))
-        norm-tr (when subnet-treasury (normalize-hex subnet-treasury))
+        norm-taker (schema/normalize-hex taker)
+        norm-maker (schema/normalize-hex (:maker quote))
+        norm-op (when operator (schema/normalize-hex operator))
+        norm-tr (when subnet-treasury (schema/normalize-hex subnet-treasury))
         qid (:quote-id quote)]
     (cond
       (not (schema/valid-principal? norm-taker))
@@ -395,8 +385,8 @@
                                 :max-quote-ttl-epochs eff-ttl})]
         (if-not (:ok? ev)
           ev
-          (let [norm-in (normalize-asset-id (:asset-in quote))
-                norm-out (normalize-asset-id (:asset-out quote))
+          (let [norm-in (schema/normalize-asset-id (:asset-in quote))
+                norm-out (schema/normalize-asset-id (:asset-out quote))
                 out-gross (:out-gross ev)
                 out-net (:out-net ev)
                 {:keys [burned operator-credit subnet-credit echo-burn-for-mint]} (:fee-split ev)

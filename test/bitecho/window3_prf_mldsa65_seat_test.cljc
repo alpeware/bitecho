@@ -28,10 +28,6 @@
             arr)
      :cljs (js/Uint8Array. (clj->js v))))
 
-(defn- sha256-hex
-  [bs]
-  (fressian/bytes->hex (crypto/sha256 bs)))
-
 (def ^:private gen-32-bytes
   (gen/fmap vec->bytes (gen/vector (gen/choose 0 255) 32)))
 
@@ -70,9 +66,9 @@
       (is (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key res))))
       (is (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key res))))
       (is (= "b7acce2ddb11f8cc1aa46e2bafac6eacfa2b732ef192bd636ad8d3a56d649c66"
-             (sha256-hex (:public-key res))))
+             (crypto/sha256-hex (:public-key res))))
       (is (= "3513e0881fb738ae2979779f76c221eca35bd4563e198ba1b1d9f8699cbe5b85"
-             (sha256-hex (:private-key res))))))
+             (crypto/sha256-hex (:private-key res))))))
   (testing "Invalid seeds fail closed with counted :diagnose"
     (doseq [bad [nil "not-bytes" (vec->bytes []) (vec->bytes (vec (repeat 31 1))) (vec->bytes (vec (repeat 33 1)))]]
       (let [res (pqc/mldsa65-keygen-deterministic bad)]

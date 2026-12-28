@@ -11,12 +11,11 @@
   (:require [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -25,12 +24,6 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
   (:import [java.time LocalDate]))
-
-(defn- make-kp
-  [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:pub (str/lower-case (fressian/bytes->hex (:public kp)))
-     :priv (:private kp)}))
 
 (defn- spki->raw-32-hex
   "Extracts the trailing 64 hex chars (32-byte raw Ed25519 key) from a 44-byte SPKI hex string."
@@ -116,7 +109,7 @@
                                 :explicit-child "bitecho.org/dev"
                                 :explicit-root net-uri)
                       norm (config/normalize-subnet-id raw-sub net-uri)
-                      kp (make-kp (str "b1-shim-" net-uri "-" (name input-mode)))
+                      kp (env2-h/make-kp-pub-priv (str "b1-shim-" net-uri "-" (name input-mode)))
                       st (hub-pers/init-light-state {:pubkey-hex (:pub kp)}
                                                     {:subnet-id raw-sub
                                                      :network-uri net-uri})]
@@ -140,7 +133,7 @@
 
 (deftest test-b1-reconcile-startup-fails-closed-on-retired-global
   (testing "Legacy Removal Wave 1: reconcile-startup-subnet-id fails closed with counted :diagnose on persisted or explicit \"global\""
-    (let [kp (make-kp "b1-reconcile-global")
+    (let [kp (env2-h/make-kp-pub-priv "b1-reconcile-global")
           legacy-state (-> (hub-pers/init-light-state {:pubkey-hex (:pub kp)} {:network-uri "devnet.bitecho.org"})
                            (assoc :subnet-id "global"))
           {:keys [ok? blocked? error state effects]} (hub-dispatch/reconcile-startup-subnet-id legacy-state nil nil)]
@@ -149,7 +142,7 @@
       (is (= :legacy-global-subnet-retired error))
       (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-rejected] 0))))
       (is (some #(= :legacy-global-subnet-rejected (:reason %)) effects)))
-    (let [kp (make-kp "b1-reconcile-explicit-global")
+    (let [kp (env2-h/make-kp-pub-priv "b1-reconcile-explicit-global")
           cur-state (hub-pers/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id "bitecho.org/dev"
                                                                         :network-uri "devnet.bitecho.org"})
           {:keys [ok? blocked? error state effects]} (hub-dispatch/reconcile-startup-subnet-id cur-state "global" nil)]
@@ -223,8 +216,8 @@
                  raw-anchor? gen/boolean
                  raw-agent? gen/boolean
                  raw-expected? gen/boolean]
-                (let [anchor (make-kp (str "m1-a-" iss "-" raw-anchor?))
-                      agent (make-kp (str "m1-g-" iss "-" raw-agent?))
+                (let [anchor (env2-h/make-kp-pub-priv (str "m1-a-" iss "-" raw-anchor?))
+                      agent (env2-h/make-kp-pub-priv (str "m1-g-" iss "-" raw-agent?))
                       anchor-key (if raw-anchor? (spki->raw-32-hex (:pub anchor)) (:pub anchor))
                       agent-key (if raw-agent? (spki->raw-32-hex (:pub agent)) (:pub agent))
                       expected-agent (if raw-expected? (spki->raw-32-hex (:pub agent)) (:pub agent))

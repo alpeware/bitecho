@@ -6,8 +6,7 @@
    - Pure `hub-ops/prepare-statusz-query` & `hub-ops/format-statusz-response`
    - Live JVM `light-node/handle-jvm-statusz!` wire-first -> HTTP `/statusz` fallback with
      counted `:statusz-http-fallback` and explicit `--relay-only` support."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
+  (:require [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as hub-ops]
@@ -16,6 +15,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.data.json :as json]
             [clojure.string :as str]
@@ -26,9 +26,6 @@
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.net InetSocketAddress]
            [java.nio.charset StandardCharsets]))
-
-(defn- kp->pk-hex [kp]
-  (str/lower-case (basalt/bytes->hex (:public kp))))
 
 (defn- start-test-statusz-server
   [payload-map]
@@ -95,7 +92,7 @@
 (deftest test-jvm-handle-statusz-wire-first-and-http-fallback-e2e
   (testing "JVM handle-jvm-statusz! prefers wire :rpc-req :statusz, falls back to live HTTP /statusz with counted :statusz-http-fallback, and honors --relay-only"
     (let [kp (crypto/generate-keypair "ctl-statusz-e2e")
-          pk (kp->pk-hex kp)
+          pk (env2-h/kp->pk-hex kp)
           ident {:pubkey-hex pk :privkey-bytes (:private kp)}
           srv (start-test-statusz-server {"ok" true "role" "relay" "epoch" 222900 "node_id" "ns1"})]
       (try
@@ -190,7 +187,7 @@
 (deftest test-make-statusz-query-callbacks-dtls-arity-and-roundtrip
   (testing "make-statusz-query-callbacks uses 1-arity [evt], 3-arg api/send!, signs :agent-event accepted by unwrap-authenticated-agent-event, decodes :rpc-res from (:payload evt), and settles nil on error/close"
     (let [kp (crypto/generate-keypair "statusz-cb-test")
-          pk (kp->pk-hex kp)
+          pk (env2-h/kp->pk-hex kp)
           ident {:pubkey-hex pk :privkey-bytes (:private kp)}
           req (rpc/make-rpc-req "stz-cb-1" :statusz {})
           sent (atom nil)

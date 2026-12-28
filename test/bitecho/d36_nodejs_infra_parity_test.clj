@@ -46,22 +46,8 @@
 ;; Test Helpers
 ;; =============================================================================
 
-(defn- kp->pk-hex [kp]
-  (let [pub (or (:public-key kp) (:public kp))]
-    (if (string? pub) pub (basalt/bytes->hex pub))))
-
-(defn- kp->sk [kp]
-  (or (:private-key kp) (:private kp)))
-
 (defn- make-temp-dir [prefix]
   (.toFile (Files/createTempDirectory prefix (into-array FileAttribute []))))
-
-(defn- delete-dir-recursively! [^java.io.File f]
-  (when (and f (.exists f))
-    (when (.isDirectory f)
-      (doseq [c (.listFiles f)]
-        (delete-dir-recursively! c)))
-    (.delete f)))
 
 (defn- trust-all-http-client
   ^HttpClient []
@@ -167,8 +153,8 @@
     qtype (gen/elements [:A :NS :SOA])
     relay-attack? gen/boolean]
    (let [kp (crypto/generate-keypair (str "d36-parity-" seed))
-         pk (kp->pk-hex kp)
-         sk (kp->sk kp)
+         pk (env2-h/kp->pk-hex kp)
+         sk (env2-h/kp->sk kp)
          ;; 1. DNS query resolution parity
          cfg {:domain "bitecho.org"
               :dns {:ttl-seconds 60
@@ -226,11 +212,11 @@
     balance (gen/choose 100 10000000)
     burn-amt (gen/choose 10 500)]
    (let [val-kp (crypto/generate-keypair (str "d36-val-" seed))
-         val-pk (kp->pk-hex val-kp)
-         val-sk (kp->sk val-kp)
+         val-pk (env2-h/kp->pk-hex val-kp)
+         val-sk (env2-h/kp->sk val-kp)
          agent-kp (crypto/generate-keypair (str "d36-agent-" seed))
-         agent-pk (kp->pk-hex agent-kp)
-         agent-sk (kp->sk agent-kp)
+         agent-pk (env2-h/kp->pk-hex agent-kp)
+         agent-sk (env2-h/kp->sk agent-kp)
          ident {:node-id :node1
                 :pubkey-hex val-pk
                 :privkey-hex (basalt/bytes->hex val-sk)
@@ -322,8 +308,8 @@
                   (.start))
               ;; Create a valid self-signed TLS bundle & encrypt key into subnet-pointers.fressian
               auth-kp (crypto/generate-keypair "e2e-node-infra-auth")
-              auth-pk (kp->pk-hex auth-kp)
-              auth-sk (kp->sk auth-kp)
+              auth-pk (env2-h/kp->pk-hex auth-kp)
+              auth-sk (env2-h/kp->sk auth-kp)
               cert-bundle (http-shell/generate-self-signed-cert "bitecho.org" 30)
               cert-pem (http-shell/encode-cert-pem (:certificate cert-bundle))
               key-pem (http-shell/encode-private-key-pem (:private-key cert-bundle))
@@ -530,8 +516,8 @@
               (let [relay-url (str "http://127.0.0.1:" http-port)
                     sender-kp (crypto/generate-keypair "e2e-relay-sender")
                     recip-kp (crypto/generate-keypair "e2e-relay-recip")
-                    sender-id {:pubkey-hex (kp->pk-hex sender-kp) :privkey-bytes (kp->sk sender-kp)}
-                    recip-id {:pubkey-hex (kp->pk-hex recip-kp) :privkey-bytes (kp->sk recip-kp)}
+                    sender-id {:pubkey-hex (env2-h/kp->pk-hex sender-kp) :privkey-bytes (env2-h/kp->sk sender-kp)}
+                    recip-id {:pubkey-hex (env2-h/kp->pk-hex recip-kp) :privkey-bytes (env2-h/kp->sk recip-kp)}
                     init-s (hub-pers/init-light-state sender-id {:subnet-id "test/node-parity"
                                                                  :economy-enabled? false
                                                                  :burn-floor 0
@@ -609,7 +595,7 @@
               (.waitFor proc 3 TimeUnit/SECONDS)
               (.destroyForcibly proc)
               (try (.close echo-server) (catch Exception _ nil))
-              (delete-dir-recursively! tmp-dir))))))))
+              (env2-h/delete-dir-recursively! tmp-dir))))))))
 
 (deftest test-nodejs-validator-run-and-embedded-infra-validator-parity-e2e
   (testing "Live `node dist/bitecho-full-node.cjs run <config.edn>` and `infra-node` with embedded `:validator` provide full JVM validator & Fressian state continuity parity"
@@ -622,10 +608,10 @@
               cfg-file (io/file tmp-dir "val-config.edn")
               infra-cfg-file (io/file tmp-dir "infra-val-config.edn")
               val-kp (crypto/generate-keypair "e2e-val-node1")
-              val-pk (kp->pk-hex val-kp)
-              val-sk (kp->sk val-kp)
+              val-pk (env2-h/kp->pk-hex val-kp)
+              val-sk (env2-h/kp->sk val-kp)
               agent-kp (crypto/generate-keypair "e2e-val-agent")
-              agent-pk (kp->pk-hex agent-kp)
+              agent-pk (env2-h/kp->pk-hex agent-kp)
               _ (.mkdirs (io/file state-dir "identity"))
               _ (.mkdirs (io/file state-dir "state"))
               _ (.mkdirs (io/file infra-state-dir "identity"))
@@ -777,7 +763,7 @@
               (.waitFor proc-infra 3 TimeUnit/SECONDS)
               (.destroyForcibly proc)
               (.destroyForcibly proc-infra)
-              (delete-dir-recursively! tmp-dir))))))))
+              (env2-h/delete-dir-recursively! tmp-dir))))))))
 
 ;; =============================================================================
 ;; 3. Rule 6 Ops Script & Runtime Preflight Gate Verification

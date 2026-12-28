@@ -12,9 +12,7 @@
    5. Static architectural ratchet (`0` atoms, `0` wall-clock calls, `0` `bitecho.rpc.*` /
       `bitecho.shell.*` / `sci.core` requires, `0` inline `update-in [:diagnostics ...]` in
       `src/bitecho/hub/session.cljc`)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
+  (:require [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
@@ -22,24 +20,15 @@
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.string :as str])))
 
 (def ^:private test-genesis-cid
   (apply str (repeat 64 "e")))
-
-(defn- make-test-identity
-  [seed-str]
-  (let [kp (crypto/generate-keypair seed-str)
-        raw-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pub-hex (if (= 64 (count raw-hex))
-                  (str "302a300506032b6570032100" raw-hex)
-                  raw-hex)]
-    {:pubkey-hex pub-hex
-     :privkey (:private kp)}))
 
 (defn- make-light-state
   [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
@@ -58,8 +47,8 @@
   (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
                  epoch (gen/choose 1 500000)
                  burn (gen/choose 0 5000)]
-                (let [alice (make-test-identity (str "s6-5e-oh-a-" slug))
-                      bob (make-test-identity (str "s6-5e-oh-b-" slug))
+                (let [alice (env2-h/make-spki-identity (str "s6-5e-oh-a-" slug))
+                      bob (env2-h/make-spki-identity (str "s6-5e-oh-b-" slug))
                       offer {:caller (:pubkey-hex alice)
                              :callee (:pubkey-hex bob)
                              :session-id (str "sid-" slug)
@@ -91,8 +80,8 @@
 (defspec ^{:doc "Generative parity: full sealed session offer -> wire-offer -> accept -> wire-accept -> close lifecycle across hub/session and mounted kernel."}
   prop-session-hub-offer-accept-close-lifecycle 20
   (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))]
-                (let [alice (make-test-identity (str "s6-5e-lc-a-" slug))
-                      bob (make-test-identity (str "s6-5e-lc-b-" slug))
+                (let [alice (env2-h/make-spki-identity (str "s6-5e-lc-a-" slug))
+                      bob (env2-h/make-spki-identity (str "s6-5e-lc-b-" slug))
                       a0 (make-light-state alice {:epoch 100})
                       b0 (make-light-state bob {:epoch 100})
                       off-cmd {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500}
@@ -126,8 +115,8 @@
 
 (deftest session-hub-diag-conservation-and-policy-test
   (testing "handle-wire-offer cross-network replay emits exactly 1 :network-replay-rejected diagnostic"
-    (let [alice (make-test-identity "s6-5e-rep-a")
-          bob (make-test-identity "s6-5e-rep-b")
+    (let [alice (env2-h/make-spki-identity "s6-5e-rep-a")
+          bob (env2-h/make-spki-identity "s6-5e-rep-b")
           a0 (make-light-state alice {:network-uri "mainnet.bitecho.org"})
           b0 (make-light-state bob {:network-uri "devnet.bitecho.org"})
           off-res (hub-sess/exec-offer a0 {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500} (:privkey alice))
@@ -142,7 +131,7 @@
       (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
 
   (testing "exec-rendezvous-policy and exec-inbox match legacy shims bit-for-bit"
-    (let [alice (make-test-identity "s6-5e-pol-a")
+    (let [alice (env2-h/make-spki-identity "s6-5e-pol-a")
           st0 (make-light-state alice)
           pol-leg (hub-dispatch/handle-command st0 {"cmd" "rendezvous-policy"} (:privkey alice))
           pol-hub (hub-sess/exec-rendezvous-policy st0 {"cmd" "rendezvous-policy"})

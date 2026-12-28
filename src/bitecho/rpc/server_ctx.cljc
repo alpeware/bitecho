@@ -474,11 +474,6 @@
 ;; 2. Shared Pure Helpers for Server Context Handlers
 ;; =============================================================================
 
-(defn- utf8-bytes
-  [^String s]
-  #?(:clj (.getBytes s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
 (defn- default-slice-bytes
   [bs start end]
   #?(:clj (java.util.Arrays/copyOfRange ^bytes bs (int start) (int end))
@@ -676,7 +671,7 @@
             (let [raw-bytes (cond
                               (fressian/bytes? (:bytes p)) (:bytes p)
                               (string? (or (:bytes-hex p) (:bytes_hex p))) (basalt/hex->bytes (or (:bytes-hex p) (:bytes_hex p)))
-                              (string? (:text p)) (utf8-bytes (:text p)))
+                              (string? (:text p)) (fressian/utf8->bytes (:text p)))
                   verified-sender (:sender auth-ctx)]
               (cond
                 (not raw-bytes) {:ok? false :error :missing-blob-bytes}

@@ -118,15 +118,15 @@
 (deftest rolodex-secrets-boundary-and-light-node-pubkey-lookup-test
   (testing "BIP-034 PR 2: secrets are never transacted into contact datoms and light-node pubkey->petname uses AVET index cleanly"
     (let [kp (crypto/generate-keypair "bip034-pr2-node")
-          pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
+          pub-hex (fressian/bytes->hex (:public kp))
           peer-kp (crypto/generate-keypair "bip034-pr2-peer")
-          peer-hex (str/lower-case (fressian/bytes->hex (:public peer-kp)))
+          peer-hex (fressian/bytes->hex (:public peer-kp))
           st0 (hub-pers/init-light-state {:pubkey pub-hex} {:subnet-id "bitecho.org/dev" :epoch 10})
           set-res (hub-dispatch/handle-command st0
-                                             {"cmd" "petname-set"
-                                              "name" "nexus"
-                                              "pubkey" peer-hex}
-                                             (:private kp))
+                                               {"cmd" "petname-set"
+                                                "name" "nexus"
+                                                "pubkey" peer-hex}
+                                               (:private kp))
           st1 (:state set-res)
           st1-hyd (assoc st1 :read-index (didx/hydrate-read-index st1))
           ;; Reverse lookup hits O(log N) AVET index
@@ -134,9 +134,9 @@
           _ (is (= "nexus" (didx/query-petname-by-pubkey (:read-index st1-hyd) peer-hex)))
           ;; Removing petname invalidates AVET immediately
           rm-res (hub-dispatch/handle-command st1-hyd
-                                            {"cmd" "petname-remove"
-                                             "name" "nexus"}
-                                            (:private kp))
+                                              {"cmd" "petname-remove"
+                                               "name" "nexus"}
+                                              (:private kp))
           st2 (:state rm-res)
           st2-hyd (assoc st2 :read-index (didx/ensure-read-index st2))]
       (is (nil? (hub-common/pubkey->petname st2-hyd peer-hex)))

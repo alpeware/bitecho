@@ -45,11 +45,6 @@
 ;; Byte, UTF-8 & Hashing Utilities
 ;; =============================================================================
 
-(defn- byte-at
-  [ba ^long idx]
-  (bit-and 0xff (int #?(:clj (aget ^bytes ba idx)
-                        :cljs (aget ba idx)))))
-
 (defn utf8-byte-length
   "Returns the UTF-8 byte length of string `s`."
   ^long [s]
@@ -69,14 +64,14 @@
       (loop [i 0]
         (if (>= i n)
           true
-          (let [b0 (byte-at ba i)]
+          (let [b0 (fressian/byte-at ba i)]
             (cond
               (zero? b0) false
               (< b0 0x80) (recur (inc i))
 
               (and (>= b0 0xC2) (<= b0 0xDF))
               (if (< (inc i) n)
-                (let [b1 (byte-at ba (inc i))]
+                (let [b1 (fressian/byte-at ba (inc i))]
                   (if (= 0x80 (bit-and b1 0xC0))
                     (recur (+ i 2))
                     false))
@@ -84,8 +79,8 @@
 
               (and (>= b0 0xE0) (<= b0 0xEF))
               (if (< (+ i 2) n)
-                (let [b1 (byte-at ba (+ i 1))
-                      b2 (byte-at ba (+ i 2))]
+                (let [b1 (fressian/byte-at ba (+ i 1))
+                      b2 (fressian/byte-at ba (+ i 2))]
                   (if (and (= 0x80 (bit-and b1 0xC0))
                            (= 0x80 (bit-and b2 0xC0))
                            (not (and (= b0 0xE0) (< b1 0xA0)))
@@ -96,9 +91,9 @@
 
               (and (>= b0 0xF0) (<= b0 0xF4))
               (if (< (+ i 3) n)
-                (let [b1 (byte-at ba (+ i 1))
-                      b2 (byte-at ba (+ i 2))
-                      b3 (byte-at ba (+ i 3))]
+                (let [b1 (fressian/byte-at ba (+ i 1))
+                      b2 (fressian/byte-at ba (+ i 2))
+                      b3 (fressian/byte-at ba (+ i 3))]
                   (if (and (= 0x80 (bit-and b1 0xC0))
                            (= 0x80 (bit-and b2 0xC0))
                            (= 0x80 (bit-and b3 0xC0))

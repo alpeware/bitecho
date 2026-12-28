@@ -23,10 +23,7 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
-  (:import [java.io File]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+            [clojure.test.check.properties :as prop]))
 
 ;; -----------------------------------------------------------------------------
 ;; Helpers
@@ -34,16 +31,6 @@
 
 (defn- test-keypair []
   (crypto/generate-keypair))
-
-(defn- kp->pk-hex [kp]
-  (basalt/bytes->hex (or (:public kp) (:public-key kp))))
-
-(defn- kp->sk [kp]
-  (or (:private kp) (:private-key kp)))
-
-(defn- make-tmp-dir! ^File []
-  (let [p (Files/createTempDirectory "bitecho-d29-test-" (into-array FileAttribute []))]
-    (.toFile p)))
 
 (defn- sign-receipt-helper [privkey receipt]
   (let [canonical-bytes (fressian/encode-canonical (dissoc receipt :signature "signature"))
@@ -58,11 +45,11 @@
 (deftest scenario-1-receipt-epoch-horizon-and-gossiped-sig-auth
   (testing "Receipt carrying :epoch older than max-receipt-age-epochs (64) is rejected as stale"
     (let [kp (test-keypair)
-          pk (kp->pk-hex kp)
+          pk (env2-h/kp->pk-hex kp)
           cfg (assoc config/default-config
                      :genesis-ledger {pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
           st0 (assoc (sm/init-state [] pk cfg) :epoch 100 :last-executed-finalized-epoch 99)
-          stale-burn (sign-receipt-helper (kp->sk kp)
+          stale-burn (sign-receipt-helper (env2-h/kp->sk kp)
                                           {:type :burn
                                            :receipt-id "burn-stale-1"
                                            :sender pk
@@ -84,12 +71,12 @@
 
   (testing "Receipt within 64-epoch window executes, and cannot double-execute after 10,000 other receipts evict from FIFO queue"
     (let [kp (test-keypair)
-          pk (kp->pk-hex kp)
+          pk (env2-h/kp->pk-hex kp)
           cfg (assoc config/default-config
                      :max-tracked-receipts 10
                      :genesis-ledger {pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
           st0 (assoc (sm/init-state [] pk cfg) :epoch 50 :last-executed-finalized-epoch 49)
-          fresh-burn (sign-receipt-helper (kp->sk kp)
+          fresh-burn (sign-receipt-helper (env2-h/kp->sk kp)
                                           {:type :burn
                                            :receipt-id "burn-fresh-1"
                                            :sender pk
@@ -129,12 +116,12 @@
 
   (testing "validate-gossiped-receipt? rejects unsigned receipts when require-signed-receipts? is true"
     (let [kp (test-keypair)
-          pk (kp->pk-hex kp)
+          pk (env2-h/kp->pk-hex kp)
           cfg (assoc config/default-config
                      :genesis-ledger {pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
           st (assoc (sm/init-state [] pk cfg) :epoch 10 :require-signed-receipts? true)
           unsigned-burn {:type :burn :receipt-id "burn-unsigned" :sender pk :amount 100 :epoch 10}
-          signed-burn (sign-receipt-helper (kp->sk kp) unsigned-burn)
+          signed-burn (sign-receipt-helper (env2-h/kp->sk kp) unsigned-burn)
           tampered-burn (assoc signed-burn :signature (str/reverse (:signature signed-burn)))]
       (is (false? (sm/validate-gossiped-receipt? st unsigned-burn))
           "Unsigned receipt must be rejected when :require-signed-receipts? is true")
@@ -150,16 +137,16 @@
 
 (deftest scenario-2-on-chain-bounty-escrow-lifecycle-survives-autosync
   (testing "bounty-create locks gross amount, bounty-settle distributes builder/auditor net and burns protocol take"
-    (let [m-kp (test-keypair) m-pk (kp->pk-hex m-kp)
-          b-kp (test-keypair) b-pk (kp->pk-hex b-kp)
-          a-kp (test-keypair) a-pk (kp->pk-hex a-kp)
+    (let [m-kp (test-keypair) m-pk (env2-h/kp->pk-hex m-kp)
+          b-kp (test-keypair) b-pk (env2-h/kp->pk-hex b-kp)
+          a-kp (test-keypair) a-pk (env2-h/kp->pk-hex a-kp)
           cfg (assoc config/default-config
                      :genesis-ledger {m-pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})
                                       b-pk (account/map->AccountState {:balance 1000 :seq 0 :deps []})
                                       a-pk (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
           st0 (assoc (sm/init-state [] m-pk cfg) :epoch 10 :last-executed-finalized-epoch 9)
           ;; Bounty: gross 1000, take-bps 50 (5 ECH), builder-bps 8450 (845 ECH), auditor-net 150 ECH
-          b-create (sign-receipt-helper (kp->sk m-kp)
+          b-create (sign-receipt-helper (env2-h/kp->sk m-kp)
                                         {:type :bounty-create
                                          :receipt-id "bounty-rcpt-1"
                                          :bounty-id "bounty-1"
@@ -186,7 +173,7 @@
         (is (= 150 (:auditor-net b-escrow))))
 
       ;; Settle bounty
-      (let [b-settle (sign-receipt-helper (kp->sk m-kp)
+      (let [b-settle (sign-receipt-helper (env2-h/kp->sk m-kp)
                                           {:type :bounty-settle
                                            :receipt-id "bounty-settle-rcpt-1"
                                            :bounty-id "bounty-1"
@@ -230,22 +217,22 @@
 
     ;; 2. verify-chain-state-quorum returns insufficient-snapshots-returned when < quorum-size
     (let [kp (test-keypair)
-          pk (kp->pk-hex kp)
-          v1-kp (test-keypair) v1-pk (kp->pk-hex v1-kp)
-          v2-kp (test-keypair) v2-pk (kp->pk-hex v2-kp)
-          trusted (set [v1-pk v2-pk (kp->pk-hex (test-keypair)) (kp->pk-hex (test-keypair))])
+          pk (env2-h/kp->pk-hex kp)
+          v1-kp (test-keypair) v1-pk (env2-h/kp->pk-hex v1-kp)
+          v2-kp (test-keypair) v2-pk (env2-h/kp->pk-hex v2-kp)
+          trusted (set [v1-pk v2-pk (env2-h/kp->pk-hex (test-keypair)) (env2-h/kp->pk-hex (test-keypair))])
           opts {:expected-pubkey pk :trusted-validators trusted :quorum-size 3 :max-epoch-skew 15}
           base-snap {:pubkey pk :finalized-epoch 100 :balance 5000 :spendable 4000 :seq 1 :deps [] :escrows [] :nonce "n1"}
-          s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v1-pk) (kp->sk v1-kp))
-          s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v2-pk) (kp->sk v2-kp))
+          s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v1-pk) (env2-h/kp->sk v1-kp))
+          s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey v2-pk) (env2-h/kp->sk v2-kp))
           res (hub-sync/verify-chain-state-quorum [s1 s2] opts)]
       (is (false? (:ok? res)))
       (is (= "insufficient-snapshots-returned" (:error res))))
 
     ;; 3. verify-chain-state-quorum preserves validator-epoch-skew-exceeded
-    (let [kp (test-keypair) pk (kp->pk-hex kp)
+    (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
           kps (repeatedly 4 test-keypair)
-          pks (mapv kp->pk-hex kps)
+          pks (mapv env2-h/kp->pk-hex kps)
           trusted (set pks)
           opts {:expected-pubkey pk :trusted-validators trusted :quorum-size 3 :max-epoch-skew 5}
           base-snap {:pubkey pk :finalized-epoch 100 :balance 5000 :spendable 5000 :seq 1 :deps [] :escrows [] :nonce "n1"}
@@ -253,22 +240,22 @@
                         (let [ep (if (= i 0) 100 120)] ;; skew = 20 > 5
                           (hub-sync/sign-chain-state-snapshot
                            (assoc base-snap :validator-pubkey (nth pks i) :finalized-epoch ep)
-                           (kp->sk (nth kps i)))))
+                           (env2-h/kp->sk (nth kps i)))))
                       (range 4))
           res (hub-sync/verify-chain-state-quorum snaps opts)]
       (is (false? (:ok? res)))
       (is (= "validator-epoch-skew-exceeded" (:error res))))
 
     ;; 4. state-sig ignores mempool :spendable difference across agreeing validators
-    (let [kp (test-keypair) pk (kp->pk-hex kp)
+    (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
           kps (repeatedly 3 test-keypair)
-          pks (mapv kp->pk-hex kps)
+          pks (mapv env2-h/kp->pk-hex kps)
           trusted (set pks)
           opts {:expected-pubkey pk :trusted-validators trusted :quorum-size 3 :max-epoch-skew 15}
           base-snap {:pubkey pk :finalized-epoch 100 :balance 5000 :seq 1 :deps [] :escrows [] :nonce "n1"}
-          s0 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 0) :spendable 5000) (kp->sk (nth kps 0)))
-          s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 1) :spendable 4800) (kp->sk (nth kps 1)))
-          s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 2) :spendable 4900) (kp->sk (nth kps 2)))
+          s0 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 0) :spendable 5000) (env2-h/kp->sk (nth kps 0)))
+          s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 1) :spendable 4800) (env2-h/kp->sk (nth kps 1)))
+          s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 2) :spendable 4900) (env2-h/kp->sk (nth kps 2)))
           res (hub-sync/verify-chain-state-quorum [s0 s1 s2] opts)]
       (is (true? (:ok? res)))
       (is (= 5000 (get-in res [:snapshot :balance])))
@@ -326,15 +313,15 @@
 
 (deftest scenario-5-strict-network-uri-accept-and-https-relay-p2p-candidate
   (testing "handle-wire-accept rejects mismatched network-uri"
-    (let [kp (test-keypair) pk (kp->pk-hex kp)
+    (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
           state {:pubkey pk :network-uri "devnet.bitecho.org" :sessions {"sid-1" {:session-id "sid-1" :phase :offered}}}
           mismatched-accept {:type :channel-accept :session-id "sid-1" :network-uri "other.network.org" :callee pk}
-          res (hub-session/handle-wire-accept state mismatched-accept (kp->sk kp))]
+          res (hub-session/handle-wire-accept state mismatched-accept (env2-h/kp->sk kp))]
       (is (pos? (long (get-in (:state res) [:diagnostics :cross-network-accept-rejected] 0))))))
 
   (testing "handle-wire-offer rejects unscoped global offer on devnet.bitecho.org by default"
-    (let [kp (test-keypair) pk (kp->pk-hex kp)
-          caller-kp (test-keypair) caller-pk (kp->pk-hex caller-kp)
+    (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
+          caller-kp (test-keypair) caller-pk (env2-h/kp->pk-hex caller-kp)
           callee-id {:pubkey-hex pk :fingerprint "fp" :ice-creds {:ufrag "u" :pwd "p"}}
           global-offer (let [eph-pub "302a300506032b656e0321000102030405060708091011121314151617181920212223242526272829303132"
                              sid (hub-msg/compute-session-id caller-pk pk eph-pub)
@@ -348,14 +335,14 @@
                                    :home-node "node1"
                                    :network-uri "global"}
                              oh (hub-session/compute-offer-hash base)
-                             sig (basalt/bytes->hex (crypto/sign (kp->sk caller-kp) (fressian/utf8->bytes oh)))]
+                             sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk caller-kp) (fressian/utf8->bytes oh)))]
                          (assoc base :offer-hash oh :signature sig :bitecho/type :channel-offer))
           state (-> (hub-pers/init-light-state callee-id {:epoch 1})
                     (assoc :network-uri "devnet.bitecho.org"))
-          res (hub-session/handle-wire-offer state global-offer (kp->sk kp))]
+          res (hub-session/handle-wire-offer state global-offer (env2-h/kp->sk kp))]
       (is (empty? (get-in res [:state :pending-offers])) "Unscoped global offer rejected by default on devnet")
       (let [state-allow (assoc state :allow-legacy-global-offers? true)
-            res-allow (hub-session/handle-wire-offer state-allow global-offer (kp->sk kp))]
+            res-allow (hub-session/handle-wire-offer state-allow global-offer (env2-h/kp->sk kp))]
         (is (= 1 (count (get-in res-allow [:state :pending-offers]))) "Accepted when allow-legacy-global-offers? is true"))))
 
   (testing "parse-p2p-candidate parses HTTPS relay candidate as zero-burn transport and dial-p2p-peer! connects over HTTPS relay leg (F-D29-3)"
@@ -365,9 +352,9 @@
       (is (true? (:zero-burn? cand)))
       (is (= "https://nexus.ingress.bitecho.org/relay/v1" (:url cand)))
       (let [kp (test-keypair)
-            pk (kp->pk-hex kp)
+            pk (env2-h/kp->pk-hex kp)
             peer-kp (test-keypair)
-            peer-pk (kp->pk-hex peer-kp)
+            peer-pk (env2-h/kp->pk-hex peer-kp)
             sid "sid-https-leg-1"
             st0 (-> (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
                     (assoc-in [:sessions sid] {:session-id sid :peer peer-pk :state "open" :phase :open}))
@@ -384,7 +371,7 @@
                       light-shell/submit-relay-envelope! (fn [url env _opts]
                                                            (swap! submitted-envs conj {:url url :env env})
                                                            {"ok" true})]
-          (light-shell/dial-p2p-peer! state-atom p2p-peers-atom ingress-peers-atom mdns-atom (kp->sk kp)
+          (light-shell/dial-p2p-peer! state-atom p2p-peers-atom ingress-peers-atom mdns-atom (env2-h/kp->sk kp)
                                       #(swap! emitted conj %)
                                       {:peer peer-pk
                                        :session-id sid
@@ -404,7 +391,7 @@
 
 (deftest scenario-6-http-dist-bundle-sea-and-sha256-bridge
   (testing "Subnet HTTP server serves /dist/* artifacts and their .sha256 digests"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           dist-dir (io/file tmp-dir "dist")
           _ (.mkdirs dist-dir)
           cjs-file (io/file dist-dir "bitecho-light-node.cjs")
@@ -580,11 +567,11 @@
                  delta-ep (gen/choose 1 120)]
                 (let [receipt-ep (- (dec closing-ep) delta-ep)
                       stale? (> delta-ep 64)
-                      kp (test-keypair) pk (kp->pk-hex kp)
+                      kp (test-keypair) pk (env2-h/kp->pk-hex kp)
                       cfg (assoc config/default-config
                                  :genesis-ledger {pk (account/map->AccountState {:balance 50000 :seq 0 :deps []})})
                       st0 (assoc (sm/init-state [] pk cfg) :epoch closing-ep :last-executed-finalized-epoch (dec closing-ep))
-                      burn-rcpt (sign-receipt-helper (kp->sk kp)
+                      burn-rcpt (sign-receipt-helper (env2-h/kp->sk kp)
                                                      {:type :burn
                                                       :receipt-id (str "rcpt-" delta-ep)
                                                       :sender pk

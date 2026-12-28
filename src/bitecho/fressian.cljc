@@ -76,6 +76,114 @@
   [a b]
   (fcore/canonical-compare a b))
 
+(defn byte-at
+  "Returns the unsigned byte value (0..255) at index `idx` of byte array `bs`."
+  ^long [bs idx]
+  #?(:clj (bit-and 0xff (int (aget ^bytes bs (int idx))))
+     :cljs (bit-and 0xff (aget ^js bs idx))))
+
+(defn slice-bytes
+  "Returns a copy of bytes from `start` (inclusive) to `end` (exclusive)."
+  [bs start end]
+  (let [s (int start)
+        e (int end)]
+    #?(:clj (let [n (max 0 (- e s))
+                  out (byte-array n)]
+              (when (pos? n)
+                (System/arraycopy ^bytes bs s out 0 n))
+              out)
+       :cljs (.slice ^js/Uint8Array bs s e))))
+
+(defn slice-bytes-len
+  "Returns a copy of `len` bytes starting at `start`."
+  [bs start len]
+  (slice-bytes bs start (+ (long start) (long len))))
+
+(defn utf8-byte-len
+  "Returns the UTF-8 byte length of string `s` (or `0` for nil/non-string)."
+  ^long [s]
+  (if (string? s)
+    (count-bytes (utf8->bytes s))
+    0))
+
+(defn to-byte-array
+  "Converts a byte array, sequential collection of byte ints (0..255 or signed), or nil
+   into a platform byte array (`byte[]` on JVM, `Uint8Array` on CLJS)."
+  [x]
+  (cond
+    (nil? x) #?(:clj (byte-array 0) :cljs (js/Uint8Array. 0))
+    (bytes? x) x
+    (sequential? x) #?(:clj (byte-array (map unchecked-byte x))
+                       :cljs (js/Uint8Array. (clj->js (mapv #(bit-and (int %) 0xff) x))))
+    :else #?(:clj (byte-array 0) :cljs (js/Uint8Array. 0))))
+
+(defn to-byte-seq
+  "Normalizes byte array, ByteBuffer/ArrayBuffer/Uint8Array, or sequential collection
+   into a vector of unsigned byte ints (0..255)."
+  [bytes-or-seq]
+  #?(:clj
+     (cond
+       (bytes? bytes-or-seq) (mapv #(bit-and (int %) 0xff) ^bytes bytes-or-seq)
+       (instance? java.nio.ByteBuffer bytes-or-seq)
+       (let [dup (.duplicate ^java.nio.ByteBuffer bytes-or-seq)
+             arr (byte-array (.remaining dup))]
+         (.get dup arr)
+         (mapv #(bit-and (int %) 0xff) arr))
+       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
+       :else nil)
+     :cljs
+     (cond
+       (instance? js/Uint8Array bytes-or-seq) (vec (js/Array.from bytes-or-seq))
+       (and (exists? js/ArrayBuffer) (instance? js/ArrayBuffer bytes-or-seq))
+       (vec (js/Array.from (js/Uint8Array. bytes-or-seq)))
+       (and (exists? js/ArrayBuffer) (.isView js/ArrayBuffer bytes-or-seq))
+       (vec (js/Array.from (js/Uint8Array. (.-buffer bytes-or-seq)
+                                           (.-byteOffset bytes-or-seq)
+                                           (.-byteLength bytes-or-seq))))
+       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
+       :else nil)))
+
+(defn to-bytes
+  "Normalizes a byte array, sequential collection of byte numbers, hex string, or UTF-8 string
+   into a platform byte array (`byte[]` on JVM, `Uint8Array` on CLJS)."
+  [x]
+  (cond
+    (bytes? x) x
+    (sequential? x) (to-byte-array x)
+    (string? x) (if (and (even? (count x)) (re-matches #"^[0-9a-fA-F]+$" x))
+                  (hex->bytes x)
+                  (utf8->bytes x))
+    :else #?(:clj (byte-array 0) :cljs (js/Uint8Array. 0))))
+
+(defn u16
+  "Combines two bytes `(b1 b2)` into an unsigned 16-bit big-endian integer."
+  ^long [b1 b2]
+  (bit-or (bit-shift-left (bit-and (int b1) 0xff) 8)
+          (bit-and (int b2) 0xff)))
+
+(defn read-u16-be
+  "Reads an unsigned 16-bit big-endian integer from byte array `buf` at offset `idx`."
+  ^long [buf idx]
+  (let [i (long idx)]
+    (u16 (byte-at buf i) (byte-at buf (inc i)))))
+
+(defn u32
+  "Combines four bytes `(b1 b2 b3 b4)` into an unsigned 32-bit big-endian integer."
+  ^long [b1 b2 b3 b4]
+  (+ (* (bit-and (int b1) 0xff) 0x1000000)
+     (* (bit-and (int b2) 0xff) 0x10000)
+     (* (bit-and (int b3) 0xff) 0x100)
+     (bit-and (int b4) 0xff)))
+
+(defn read-u32-be
+  "Reads an unsigned 32-bit big-endian integer from byte array `buf` at offset `idx`."
+  ^long [buf idx]
+  (let [i (long idx)]
+    (u32 (byte-at buf i)
+         (byte-at buf (+ i 1))
+         (byte-at buf (+ i 2))
+         (byte-at buf (+ i 3)))))
+
 ;; =============================================================================
 ;; Untrusted Crypto Tag Sanitization & Legacy Nippy Detection
 ;; =============================================================================

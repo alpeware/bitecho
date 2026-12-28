@@ -12,6 +12,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -39,22 +40,9 @@
   "Default reserve lease TTL in milliseconds."
   30000)
 
-(defn- diag-fx
-  ([code detail] (diag-fx code :error detail))
-  ([code severity detail]
-   (merge {:fx/type :fx/diagnose
-           :code code
-           :severity severity}
-          detail)))
-
-(defn- norm-str
-  [x]
-  (when (and (string? x) (not (str/blank? x)))
-    (str/trim x)))
-
 (defn- norm-cid64
   [x]
-  (when-let [s (norm-str x)]
+  (when-let [s (schema/norm-str x)]
     (let [lc (str/lower-case s)]
       (when (schema/valid-cid64? lc) lc))))
 
@@ -106,12 +94,12 @@
 (defn service-generation
   "Returns the current per-service generation integer for `service-id` (default `0` if never registered)."
   [registry service-id]
-  (long (get-in registry [:service-generations (norm-str service-id)] 0)))
+  (long (get-in registry [:service-generations (schema/norm-str service-id)] 0)))
 
 (defn lookup-service
   "Returns the registered service descriptor for `service-id`, or `nil` if absent/disabled."
   [registry service-id]
-  (when-let [sid (norm-str service-id)]
+  (when-let [sid (schema/norm-str service-id)]
     (let [svc (get-in registry [:services sid])]
       (when (and (map? svc) (not (true? (:disabled? svc))))
         svc))))
@@ -131,8 +119,8 @@
    Fressian `:descriptor-hash`."
   [desc]
   (if-not (map? desc)
-    {:ok? false :error :rpc-invalid-service-descriptor :effects [(diag-fx :rpc-invalid-service-descriptor {})]}
-    (let [sid (norm-str (:service-id desc))
+    {:ok? false :error :rpc-invalid-service-descriptor :effects [(fx/diag-fx :rpc-invalid-service-descriptor {})]}
+    (let [sid (schema/norm-str (:service-id desc))
           raw-ops (:ops desc)
           ops (when (and (coll? raw-ops) (seq raw-ops))
                 (into #{} (keep #(cond (keyword? %) % (string? %) (keyword %) :else nil)) raw-ops))
@@ -153,7 +141,7 @@
                        (boolean (:require-grant? desc))
                        (boolean (or (= :durable-ring ret)
                                     (and sid (str/starts-with? sid "devops")))))
-          fail (fn [c d] {:ok? false :error c :effects [(diag-fx c d)]})]
+          fail (fn [c d] {:ok? false :error c :effects [(fx/diag-fx c d)]})]
       (cond
         (nil? sid) (fail :rpc-invalid-service-id {})
         (empty? ops) (fail :rpc-empty-service-ops {:service-id sid})
@@ -211,32 +199,32 @@
         [(-> registry
              (assoc-in [:service-generations sid] next-gen)
              (assoc-in [:services sid] stored))
-         [(diag-fx :rpc-service-registered :info
-                   {:service-id sid
-                    :service-generation next-gen
-                    :descriptor-hash (:descriptor-hash stored)})]]))))
+         [(fx/diag-fx :rpc-service-registered :info
+                      {:service-id sid
+                       :service-generation next-gen
+                       :descriptor-hash (:descriptor-hash stored)})]]))))
 
 (defn disable-service
   "Disables `service-id` and bumps ONLY its per-service generation (isolating all sibling services)."
   [registry service-id]
-  (if-let [sid (norm-str service-id)]
+  (if-let [sid (schema/norm-str service-id)]
     (if (contains? (:services registry) sid)
       (let [next-gen (inc (service-generation registry sid))]
         [(-> registry
              (assoc-in [:service-generations sid] next-gen)
              (assoc-in [:services sid :disabled?] true)
              (assoc-in [:services sid :service-generation] next-gen))
-         [(diag-fx :rpc-service-disabled :info {:service-id sid :service-generation next-gen})]])
-      [registry [(diag-fx :rpc-unknown-service {:service-id sid})]])
-    [registry [(diag-fx :rpc-invalid-service-id {:service-id service-id})]]))
+         [(fx/diag-fx :rpc-service-disabled :info {:service-id sid :service-generation next-gen})]])
+      [registry [(fx/diag-fx :rpc-unknown-service {:service-id sid})]])
+    [registry [(fx/diag-fx :rpc-invalid-service-id {:service-id service-id})]]))
 
 (defn unregister-service
   "Removes `service-id` and bumps ONLY its per-service generation so any in-flight callbacks fail closed."
   [registry service-id]
-  (if-let [sid (norm-str service-id)]
+  (if-let [sid (schema/norm-str service-id)]
     (let [next-gen (inc (service-generation registry sid))]
       [(-> registry
            (assoc-in [:service-generations sid] next-gen)
            (update :services dissoc sid))
-       [(diag-fx :rpc-service-unregistered :info {:service-id sid :service-generation next-gen})]])
-    [registry [(diag-fx :rpc-invalid-service-id {:service-id service-id})]]))
+       [(fx/diag-fx :rpc-service-unregistered :info {:service-id sid :service-generation next-gen})]])
+    [registry [(fx/diag-fx :rpc-invalid-service-id {:service-id service-id})]]))

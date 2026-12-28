@@ -26,7 +26,7 @@
   (let [seed (crypto/sha256 #?(:clj (.getBytes ^String seed-str "UTF-8")
                                :cljs (.encode (js/TextEncoder.) seed-str)))
         kp (crypto/pure-ed25519-keypair seed)]
-    {:pub (str/lower-case (basalt/bytes->hex (:public kp)))
+    {:pub (basalt/bytes->hex (:public kp))
      :priv (:private kp)}))
 
 (def ^:private genesis-cid-hex (apply str (repeat 64 "a")))

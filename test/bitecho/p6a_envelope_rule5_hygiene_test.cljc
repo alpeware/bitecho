@@ -34,7 +34,7 @@
   [seed-offset]
   (let [prov (pqc/default-mldsa65-provider)
         ed-kp (crypto/generate-keypair (deterministic-bytes (+ seed-offset 100) 32))
-        ed-pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
         bundle (kp/build-v0-to-mldsa65-rotation-bundle
                 {:ed25519-pubkey-hex ed-pub-hex
                  :ed25519-privkey-bytes (:private ed-kp)
@@ -61,7 +61,7 @@
 (deftest n12-relay-v2-resolution-and-bounded-decode-test
   (let [signer (make-mldsa65-signer 11)
         ed-kp (crypto/generate-keypair (deterministic-bytes 12 32))
-        ed-pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
         st0 (relay/init-relay-state {:min-signaling-burn 0})]
     (testing "v2-ok? resolves ev-type, gossip-msg, raw-inner-payload, and inner-type from (:envelope inbound)"
       (let [inner-payload (fressian/encode-wire {:bitecho/type :p2p-broadcast
@@ -152,7 +152,7 @@
 
 (deftest n9-principal-rotate-fail-closed-and-detailed-wrap-test
   (let [ed-kp (crypto/generate-keypair (deterministic-bytes 21 32))
-        ed-pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
         prov (pqc/default-mldsa65-provider)
         bundle (kp/build-v0-to-mldsa65-rotation-bundle
                 {:ed25519-pubkey-hex ed-pub-hex
@@ -208,7 +208,7 @@
 (deftest r5-unwrap-detailed-and-callers-test
   (let [signer (make-mldsa65-signer 31)
         ed-kp (crypto/generate-keypair (deterministic-bytes 32 32))
-        ed-pub-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
         valid-wrap (core-mesh/wrap-agent-event-detailed
                     {:type :query-chain-state :pubkey ed-pub-hex :nonce "n-p6a"}
                     ed-pub-hex (:private ed-kp) nil
@@ -370,7 +370,7 @@
 
 (deftest n11-record-pointer-leader-term-golden-vectors-test
   (let [kp (crypto/generate-keypair (deterministic-bytes 42 32))
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         base {:pointer/authority pub-hex
               :pointer/subnet "bitecho.org/dev"
               :pointer/path "docs/p6a-golden.edn"

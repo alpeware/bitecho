@@ -23,7 +23,7 @@
   [label]
   (let [seed (crypto/sha256 (fressian/utf8->bytes (str "bip058-w1|" label)))
         kp (crypto/pure-ed25519-keypair seed)]
-    {:pubkey (str/lower-case (basalt/bytes->hex (:public kp)))
+    {:pubkey (basalt/bytes->hex (:public kp))
      :priv (:private kp)}))
 
 ;; ---------------------------------------------------------------------------

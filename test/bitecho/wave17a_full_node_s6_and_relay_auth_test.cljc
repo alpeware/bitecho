@@ -38,7 +38,7 @@
                               ep (gen/choose 1000 500000)
                               since-seq (gen/choose 0 5000)]
                              (let [kp (crypto/generate-keypair seed)
-                                   pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                                   pk-hex (basalt/bytes->hex (:public kp))
                                    sig (relay/sign-poll-request-v2
                                         (:private kp)
                                         {:pubkey pk-hex :since-seq since-seq :poll-epoch ep :nonce nonce})
@@ -65,7 +65,7 @@
                               nonce gen-nonce
                               since-seq (gen/choose 0 5000)]
                              (let [kp (crypto/generate-keypair seed)
-                                   pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                                   pk-hex (basalt/bytes->hex (:public kp))
                                    now-ms 1700000000000
                                    sig (relay/sign-poll-request
                                         (:private kp)
@@ -92,7 +92,7 @@
                               nonce gen-nonce
                               ep (gen/choose 1000 500000)]
                              (let [kp (crypto/generate-keypair seed)
-                                   pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                                   pk-hex (basalt/bytes->hex (:public kp))
                                    sig (relay/sign-poll-request-v2
                                         (:private kp)
                                         {:pubkey pk-hex :since-seq 0 :poll-epoch ep :nonce nonce})
@@ -136,7 +136,7 @@
                               ip gen-ip
                               seq-n (gen/choose 1 1000)]
                              (let [kp (crypto/generate-keypair seed)
-                                   pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                                   pk-hex (basalt/bytes->hex (:public kp))
                                    wrapped (core-mesh/wrap-agent-event
                                             {:type :broadcast :subnet-id "devnet.bitecho.org" :seq seq-n :text "hi"}
                                             pk-hex
@@ -199,8 +199,8 @@
     (let [shared-ip "198.51.100.77"
           kp-a (crypto/generate-keypair "w17a-nat-prism")
           kp-b (crypto/generate-keypair "w17a-nat-axiom")
-          pk-a (str/lower-case (basalt/bytes->hex (:public kp-a)))
-          pk-b (str/lower-case (basalt/bytes->hex (:public kp-b)))
+          pk-a (basalt/bytes->hex (:public kp-a))
+          pk-b (basalt/bytes->hex (:public kp-b))
           src-a (relay/extract-authenticated-relay-poll-source
                  {}
                  {:pubkey pk-a :since-seq 0 :poll-epoch 340000 :nonce "n-a"

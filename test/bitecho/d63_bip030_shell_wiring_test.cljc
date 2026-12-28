@@ -1,8 +1,7 @@
 (ns bitecho.d63-bip030-shell-wiring-test
   "BIP-030 Shell Wiring (F1 real transport-ip forwarding + F3 DTLS/UDP ingress wiring)
    Strict-TDD generative & regression test suite (`d63`)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -12,11 +11,6 @@
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- kp->pk-hex
-  [kp]
-  (let [pk (:public kp)]
-    (if (string? pk) pk (basalt/bytes->hex pk))))
 
 (defn- kp->priv-bytes
   [kp]
@@ -56,12 +50,12 @@
   (prop/for-all [real-ip gen-ipv4
                  spoof-ips (gen/vector gen-ipv4 6 12)]
                 (let [hub-kp (crypto/generate-keypair "d63-f1-hub")
-                      hub-pk (kp->pk-hex hub-kp)
+                      hub-pk (env2-h/kp->pk-hex hub-kp)
                       hub-priv (kp->priv-bytes hub-kp)
                       attacker-kp (crypto/generate-keypair "d63-f1-attacker")
-                      attacker-pk (kp->pk-hex attacker-kp)
+                      attacker-pk (env2-h/kp->pk-hex attacker-kp)
                       target-kp (crypto/generate-keypair "d63-f1-target")
-                      target-pk (kp->pk-hex target-kp)
+                      target-pk (env2-h/kp->pk-hex target-kp)
                       pol {:token-bucket-capacity 2
                            :refill-per-sec 0
                            :window-ms 60000
@@ -187,10 +181,10 @@
 (deftest f1-link-bind-real-transport-ip-precedence-test
   (testing "handle-wire-payload 4-arity forwards real :transport-ip to handle-wire-p2p-link-bind, ignoring spoofed msg :source-ip"
     (let [node-kp (crypto/generate-keypair "d63-lb-node")
-          node-pk (kp->pk-hex node-kp)
+          node-pk (env2-h/kp->pk-hex node-kp)
           node-priv (kp->priv-bytes node-kp)
           peer-kp (crypto/generate-keypair "d63-lb-peer")
-          peer-pk (kp->pk-hex peer-kp)
+          peer-pk (env2-h/kp->pk-hex peer-kp)
           real-ip "203.0.113.42"
           spoof-ip "198.51.100.99"
           st0 {:pubkey node-pk

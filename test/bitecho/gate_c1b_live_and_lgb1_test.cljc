@@ -66,7 +66,7 @@
   [seed-tag]
   (let [seed (make-bytes-n (str "ed-" seed-tag) 32)
         kp-map (crypto/pure-ed25519-keypair seed)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp-map)))]
+        pk-hex (basalt/bytes->hex (:public kp-map))]
     {:seed seed
      :kp kp-map
      :pubkey-hex pk-hex
@@ -77,7 +77,7 @@
   (let [ed (make-ed-actor seed-tag)
         dsa-seed (make-bytes-n (str "dsa-" seed-tag) 32)
         dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)
-        dsa-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+        dsa-pk-hex (basalt/bytes->hex (:public-key dsa-kp))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))
         rot-rec (:record (principal/sign-rotation-record
                           {:prev-principal-id (:pubkey-hex ed)
@@ -294,8 +294,8 @@
                       bob (make-ed-actor (str "c1b2-b-" tag))
                       carol (make-ed-actor (str "c1b2-c-" tag))
                       preimage (make-bytes-n (str "c1b2-pre-" tag) 32)
-                      preimage-hex (str/lower-case (basalt/bytes->hex preimage))
-                      wrong-pre-hex (str/lower-case (basalt/bytes->hex (make-bytes-n (str "c1b2-wrong-" tag) 32)))
+                      preimage-hex (basalt/bytes->hex preimage)
+                      wrong-pre-hex (basalt/bytes->hex (make-bytes-n (str "c1b2-wrong-" tag) 32))
                       hl (sha256-lower preimage)
                       hid (str "htlc-prop-" tag)
                       ep0 10
@@ -439,7 +439,7 @@
                      (assoc :epoch 11 :chain-epoch 11
                             :account {:balance 500 :spendable 500 :seq 0 :deps []}))
           preimage (make-bytes-n "v2-preimage" 32)
-          preimage-hex (str/lower-case (basalt/bytes->hex preimage))
+          preimage-hex (basalt/bytes->hex preimage)
           hashlock (sha256-lower preimage)
           hid "htlc-live-200"
           ;; 1. ctl htlc-lock

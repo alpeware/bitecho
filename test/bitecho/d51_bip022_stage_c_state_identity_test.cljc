@@ -87,8 +87,8 @@
 
 (defn- bytes-contain-ascii?
   [haystack-bytes needle-str]
-  (let [hex-hay (str/lower-case (fressian/bytes->hex haystack-bytes))
-        hex-needle (str/lower-case (fressian/bytes->hex (fressian/utf8->bytes needle-str)))]
+  (let [hex-hay (fressian/bytes->hex haystack-bytes)
+        hex-needle (fressian/bytes->hex (fressian/utf8->bytes needle-str))]
     (str/includes? hex-hay hex-needle)))
 
 (defn- bytes-equal?
@@ -154,7 +154,7 @@
                  passphrase gen-non-empty-ascii]
                 (let [provider (kp/make-memory-key-provider seed)
                       pub-hex (kp/public-key provider)
-                      seed-hex (str/lower-case (fressian/bytes->hex seed))
+                      seed-hex (fressian/bytes->hex seed)
                       sealed-map (kp/seal-keystore-edn {:pubkey pub-hex
                                                         :seed-bytes seed
                                                         :passphrase passphrase

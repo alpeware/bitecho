@@ -8,22 +8,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]))
 
-(defn- to-bytes
-  "Normalizes a byte array, vector of numbers, or hex string into a byte-array."
-  [x]
-  (cond
-    (fressian/bytes? x) x
-    (sequential? x) #?(:clj (byte-array (map byte x)) :cljs (js/Uint8Array. (clj->js x)))
-    (string? x) (if (re-matches #"^[0-9a-fA-F]+$" x)
-                  (basalt/hex->bytes x)
-                  (fressian/utf8->bytes x))
-    :else #?(:clj (byte-array 0) :cljs (js/Uint8Array. 0))))
-
 (defn- signing-bytes
   "Returns payload when burn-amount is nil, or payload concatenated with
    ':burn:<burn-amount>' UTF-8 bytes when burn-amount is non-nil."
   [payload burn-amount]
-  (let [p-bytes (to-bytes payload)]
+  (let [p-bytes (fressian/to-bytes payload)]
     (if (nil? burn-amount)
       p-bytes
       (basalt/concat-bytes p-bytes (fressian/utf8->bytes (str ":burn:" burn-amount))))))
@@ -68,7 +57,7 @@
    Returns a map containing :sender (hex), :message-id, :frame-type, and :signature."
   [frame-type message-id private-key public-key]
   (let [frame-payload {:type frame-type :message-id message-id}
-        priv-bytes (to-bytes private-key)
+        priv-bytes (fressian/to-bytes private-key)
         pub-hex (if (string? public-key) public-key (basalt/bytes->hex public-key))
         sig (crypto/sign-canonical priv-bytes frame-payload)]
     {:sender pub-hex
@@ -93,8 +82,8 @@
          (some? sig)
          (and (some? sender)
               (or (some? mid) (some? payload))
-              (let [sender-bytes (to-bytes sender)
-                    sig-bytes (to-bytes sig)
+              (let [sender-bytes (fressian/to-bytes sender)
+                    sig-bytes (fressian/to-bytes sig)
                     target-payload (or payload {:type expected-type :message-id mid})]
                 (boolean (crypto/verify-canonical sender-bytes target-payload sig-bytes))))
 

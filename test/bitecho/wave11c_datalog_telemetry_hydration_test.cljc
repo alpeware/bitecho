@@ -18,13 +18,12 @@
             [bitecho.cap.witness :as witness]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as ops]
             [bitecho.index.datalog :as read-index]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -34,49 +33,16 @@
 (def ^:private day-ms 86400000)
 (def ^:private base-ts 1797000000000)
 
-(defn- make-ed-kp [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:alg :ed25519
-     :public (:public kp)
-     :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
-
-(defn- make-kem-member [seed]
-  (let [ed (make-ed-kp (str "ed-" seed))
-        xkp (sealed/x25519-keypair-from-seed (crypto/sha256 (fressian/utf8->bytes (str "x-" seed))))
-        d (crypto/sha256 (fressian/utf8->bytes (str "md-" seed)))
-        z (crypto/sha256 (fressian/utf8->bytes (str "mz-" seed)))
-        mkp (pqc/mlkem768-keygen-deterministic (fressian/concat-bytes d z))]
-    {:member-id (:pub-hex ed)
-     :ed ed
-     :x25519-pub (:public xkp)
-     :x25519-priv (:private xkp)
-     :mlkem768-ek (:public-key mkp)
-     :mlkem768-dk (:private-key mkp)}))
-
-(defn- make-signed-qc [net-uri val-kps epoch]
-  (let [qc-hash (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes (str "qc-" epoch))))
-        tuple (cap-dl/chain-state-qc-signing-tuple net-uri epoch)]
-    {:source :validator
-     :verified? true
-     :epoch epoch
-     :qc-hash qc-hash
-     :signatures (mapv (fn [kp]
-                         {:pubkey (:pub-hex kp)
-                          :sig-alg (:alg kp)
-                          :sig (witness/sign-canonical-witness kp tuple)})
-                       val-kps)}))
-
 (defn- make-witness-fixture []
-  (let [v1 (make-ed-kp "w11c-v1")
-        v2 (make-ed-kp "w11c-v2")
-        v3 (make-ed-kp "w11c-v3")
+  (let [v1 (env2-h/make-ed-kp "w11c-v1")
+        v2 (env2-h/make-ed-kp "w11c-v2")
+        v3 (env2-h/make-ed-kp "w11c-v3")
         val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
         gen-cid (apply str (repeat 64 "a"))
         net-uri "devnet.bitecho.org"
         subnet-id "bitecho.org/observability"
         make-cand (fn [seed ecid created expires]
-                    (let [kp (make-ed-kp seed)
+                    (let [kp (env2-h/make-ed-kp seed)
                           base {:schema "bitecho.witness-candidate/v1"
                                 :entity/type :witness/candidate
                                 :network-uri net-uri
@@ -105,7 +71,7 @@
                        :esc esc}))
         batch (mapv #(make-cand (str "w11c-c-" %) (str "w11c-esc-" %) 313200 313400) (range 5))
         kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) batch))
-        qc1 (make-signed-qc net-uri [v1 v2] 313200)
+        qc1 (env2-h/make-signed-qc net-uri [v1 v2] 313200)
         e1 (witness/derive-elected-witness-committee
             (mapv :cand batch)
             {:network-uri net-uri :subnet-id subnet-id :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
@@ -460,8 +426,8 @@
     (let [fix (make-witness-fixture)
           subnet-id (:norm-sub fix)
           d1 (:d1 fix)
-          reader (make-kem-member "w11c-reader")
-          author (make-ed-kp "w11c-author")
+          reader (env2-h/make-kem-member "w11c-reader")
+          author (env2-h/make-ed-kp "w11c-author")
           mk1 (crypto/sha256 (fressian/utf8->bytes "w11c-mk-1"))
           digest (assoc (obs/build-telemetry-digest
                          {:node-id "ns1"

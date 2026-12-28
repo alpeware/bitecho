@@ -19,12 +19,10 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
             [bitecho.economy.spend-dac :as spend-dac]
-            [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             #?(:clj [bitecho.hub.persistence :as hub-pers])
             [bitecho.light-node.args :as light-args]
@@ -43,42 +41,6 @@
             [clojure.string :as str])
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute PosixFilePermissions])))
-
-(defn- make-ed-kp
-  [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:alg :ed25519
-     :public (:public kp)
-     :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
-
-(defn- make-kem-member
-  [seed]
-  (let [ed (make-ed-kp (str "ed-" seed))
-        xkp (sealed/x25519-keypair-from-seed (crypto/sha256 (fressian/utf8->bytes (str "x-" seed))))
-        d (crypto/sha256 (fressian/utf8->bytes (str "md-" seed)))
-        z (crypto/sha256 (fressian/utf8->bytes (str "mz-" seed)))
-        mkp (pqc/mlkem768-keygen-deterministic (fressian/concat-bytes d z))]
-    {:member-id (:pub-hex ed)
-     :ed ed
-     :x25519-pub (:public xkp)
-     :x25519-priv (:private xkp)
-     :mlkem768-ek (:public-key mkp)
-     :mlkem768-dk (:private-key mkp)}))
-
-(defn- make-signed-qc
-  [val-kps epoch]
-  (let [qc-hash (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes (str "qc-" epoch))))
-        tuple (cap-dl/chain-state-qc-signing-tuple "devnet.bitecho.org" epoch)]
-    {:source :validator
-     :verified? true
-     :epoch epoch
-     :qc-hash qc-hash
-     :signatures (mapv (fn [kp]
-                         {:pubkey (:pub-hex kp)
-                          :sig-alg (:alg kp)
-                          :sig (witness/sign-canonical-witness kp tuple)})
-                       val-kps)}))
 
 (defn- build-300-pointer-map
   [subnet-id author-kp]
@@ -100,16 +62,16 @@
 
 (defn- make-witness-fixture
   []
-  (let [v1 (make-ed-kp "w2c-val-1")
-        v2 (make-ed-kp "w2c-val-2")
-        v3 (make-ed-kp "w2c-val-3")
+  (let [v1 (env2-h/make-ed-kp "w2c-val-1")
+        v2 (env2-h/make-ed-kp "w2c-val-2")
+        v3 (env2-h/make-ed-kp "w2c-val-3")
         val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
         gen-cid (apply str (repeat 64 "b"))
         net-uri "devnet.bitecho.org"
         subnet-id "bitecho.org/Witness-Sub"
         norm-sub "bitecho.org/witness-sub"
         batch1 (mapv (fn [idx]
-                       (let [kp (make-ed-kp (str "w2c-c1-" idx))
+                       (let [kp (env2-h/make-ed-kp (str "w2c-c1-" idx))
                              ecid (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes (str "w2c-esc-" idx))))
                              base {:schema "bitecho.witness-candidate/v1"
                                    :entity/type :witness/candidate
@@ -136,7 +98,7 @@
                      (range 5))
         escrows (into {} (map (fn [{:keys [esc]}] [(:escrow-id esc) esc]) batch1))
         kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) batch1))
-        qc1 (make-signed-qc [v1 v2] 313200)
+        qc1 (env2-h/make-signed-qc [v1 v2] 313200)
         e1 (witness/derive-elected-witness-committee
             (mapv :cand batch1)
             {:network-uri net-uri :subnet-id norm-sub :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
@@ -194,9 +156,9 @@
 
   #?(:clj
      (testing "Axiom 2684 M1/L1/L2 (JVM shell/http.clj): unpaid string/vector query >256 datoms fails 402, paid caps results, per-node secret salt differs, basis :subnet-id server-stamped"
-       (let [author (make-ed-kp "w2c-jvm-author")
-             issuer (make-ed-kp "w2c-jvm-issuer")
-             caller (make-ed-kp "w2c-jvm-caller")
+       (let [author (env2-h/make-ed-kp "w2c-jvm-author")
+             issuer (env2-h/make-ed-kp "w2c-jvm-issuer")
+             caller (env2-h/make-ed-kp "w2c-jvm-caller")
              sid "devnet.bitecho.org"
              ptrs (build-300-pointer-map sid author)
              subnet-atom (atom {:subnet-id sid :epoch 105 :data {:pointers ptrs}})
@@ -260,9 +222,9 @@
 
   #?(:cljs
      (testing "Axiom 2684 M1/L1/L2 (Node full_node_main.cljs): unpaid string query fails 402, per-node secret salt differs, basis :subnet-id server-stamped"
-       (let [author (make-ed-kp "w2c-node-author")
-             issuer (make-ed-kp "w2c-node-issuer")
-             caller (make-ed-kp "w2c-node-caller")
+       (let [author (env2-h/make-ed-kp "w2c-node-author")
+             issuer (env2-h/make-ed-kp "w2c-node-issuer")
+             caller (env2-h/make-ed-kp "w2c-node-caller")
              sid "devnet.bitecho.org"
              ptrs (build-300-pointer-map sid author)
              state-atom (atom {:epoch 105 :policy {:subnet/id sid} :data {:pointers ptrs}})
@@ -332,7 +294,7 @@
           bad-parse (witness/parse-witness-pointer-path "witness/Global/batch/bad")
           good-parse (witness/parse-witness-pointer-path batch-path)
           v1 (first (:v-kps fix))
-          outsider (make-ed-kp "w2c-outsider")
+          outsider (env2-h/make-ed-kp "w2c-outsider")
           comm-bytes (fressian/encode-canonical d1)
           comm-cid (data/compute-cid comm-bytes)
           comm-ptr0 {:pointer/subnet norm-sub
@@ -450,8 +412,8 @@
         (is (not-empty (get-in pc2 [:state :witness-state norm-sub :seen-buckets]))))))
 
   (testing "Pure /relay/v1/chain-state handover auth + defense rate limits + Axiom 2673 L1 shell-stamped trust context"
-    (let [peer (make-ed-kp "w2c-cs-peer")
-          stranger (make-ed-kp "w2c-cs-stranger")
+    (let [peer (env2-h/make-ed-kp "w2c-cs-peer")
+          stranger (env2-h/make-ed-kp "w2c-cs-stranger")
           req-unsigned {:op "witness_cosign" :pubkey (:pub-hex peer) :nonce "n-1" :epoch 313200}
           sig-ok (witness/sign-canonical-witness peer ["bitecho-chain-state-cosign-v1" (:pub-hex peer) "n-1" 313200])
           req-signed (assoc req-unsigned :signer (:pub-hex peer) :sig sig-ok)
@@ -484,8 +446,8 @@
     (let [fix (make-witness-fixture)
           subnet-id (:norm-sub fix)
           d1 (:d1 fix)
-          reader (make-kem-member "w2c-rec-reader")
-          author (make-ed-kp "w2c-rec-author")
+          reader (env2-h/make-kem-member "w2c-rec-reader")
+          author (env2-h/make-ed-kp "w2c-rec-author")
           mk1 (crypto/sha256 (fressian/utf8->bytes "rec-mk-1"))
           d0 (obs/build-telemetry-digest {:node-id "n1" :version "0.23.30" :head-epoch 313210 :finalized-epoch 313208})
           s0 (tarchive/seal-telemetry-snapshot {:subnet-id subnet-id :key-epoch 1 :epoch-finalized 313208 :witness-epoch 313210 :prev-cid nil :digest d0 :reader reader})

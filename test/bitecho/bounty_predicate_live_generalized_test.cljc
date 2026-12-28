@@ -36,7 +36,7 @@
   [label]
   (let [seed (crypto/sha256 (fressian/utf8->bytes (str "bounty-gen-ed|" label)))
         kp (crypto/pure-ed25519-keypair seed)
-        pub (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub (basalt/bytes->hex (:public kp))
         raw64 (subs pub 24)]
     {:pubkey pub
      :raw64 raw64
@@ -46,7 +46,7 @@
   [label]
   (let [ed (make-ed-actor (str "pqc-ed|" label))
         mldsa-kp (pqc/mldsa65-keygen dsa-prov)
-        mldsa-pk-hex (str/lower-case (basalt/bytes->hex (:public-key mldsa-kp)))
+        mldsa-pk-hex (basalt/bytes->hex (:public-key mldsa-kp))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key mldsa-kp)))]
     {:pubkey (:pubkey ed)
      :priv (:priv ed)
@@ -90,9 +90,9 @@
     (testing "Pure build-bounty-escrow-predicate works live through state_machine :lock-intent -> :release-intent"
       (is (true? (:ok? pred)))
       (let [ln-payer (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)
-                                                       :principal-id (:principal-id payer)}
-                                                      {:subnet-id "bitecho.org/dev"
-                                                       :epoch 10})
+                                                     :principal-id (:principal-id payer)}
+                                                    {:subnet-id "bitecho.org/dev"
+                                                     :epoch 10})
                          (assoc-in [:account :balance] 10000)
                          (assoc-in [:account :spendable] 10000))
             bcr (hub-dispatch/handle-command
@@ -290,9 +290,9 @@
   (let [payer (make-ed-actor "payer-ed")
         claimant (make-ed-actor "claimant-ed")
         st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)}
-                                             {:subnet-id "bitecho.org/dev"
-                                              :epoch 20
-                                              :economy-enabled? true})
+                                           {:subnet-id "bitecho.org/dev"
+                                            :epoch 20
+                                            :economy-enabled? true})
                 (assoc-in [:account :balance] 5000)
                 (assoc-in [:account :spendable] 5000))
         bcr (hub-dispatch/handle-command
@@ -333,10 +333,10 @@
                       :expires-epoch 45
                       :take-bps 100})
         remote-ln (-> (hub-pers/init-light-state {:pubkey (:pubkey remote-pqc)
-                                                    :principal-id (:principal-id remote-pqc)}
-                                                   {:subnet-id "bitecho.org/dev"
-                                                    :epoch 20
-                                                    :economy-enabled? true})
+                                                  :principal-id (:principal-id remote-pqc)}
+                                                 {:subnet-id "bitecho.org/dev"
+                                                  :epoch 20
+                                                  :economy-enabled? true})
                       (assoc-in [:account :balance] 5000)
                       (assoc-in [:account :spendable] 5000))
         remote-settle (hub-dispatch/handle-command
@@ -432,7 +432,7 @@
          curr-ep 100
          expires-ep 150
          ln0 (-> (hub-pers/init-light-state {:pubkey (:pubkey payer)}
-                                              {:subnet-id "bitecho.org/dev" :epoch curr-ep})
+                                            {:subnet-id "bitecho.org/dev" :epoch curr-ep})
                  (assoc-in [:account :balance] (+ amount-ech 1000))
                  (assoc-in [:account :spendable] (+ amount-ech 1000)))
          bcr (hub-dispatch/handle-command

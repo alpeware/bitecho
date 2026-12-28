@@ -10,19 +10,7 @@
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(defn parse-long-safe
-  "Parses `s` into a long, returning `default-val` on nil/blank/invalid input."
-  [s default-val]
-  (cond
-    (integer? s) (long s)
-    (number? s) (long s)
-    (and (string? s) (not (str/blank? s)))
-    (try
-      #?(:clj (Long/parseLong (str/trim s))
-         :cljs (let [n (js/parseInt (str/trim s) 10)]
-                 (if (js/isNaN n) default-val (long n))))
-      (catch #?(:clj Exception :cljs :default) _ default-val))
-    :else default-val))
+(def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
 
 (defn extract-flag-value
   "Returns the token immediately following `flag` in `args` (or value after `flag=`),

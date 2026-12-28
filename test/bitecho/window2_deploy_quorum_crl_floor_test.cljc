@@ -11,22 +11,18 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
-            [bitecho.fressian :as fressian]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
-            [clojure.string :as str]
+            [bitecho.fressian :as fressian]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- det-bytes-32
-  [label]
-  (crypto/sha256 (fressian/utf8->bytes label)))
-
 (defn- make-mldsa65-signer
   [label]
-  (let [kp (pqc/mldsa65-keygen-deterministic (det-bytes-32 (str "w2-deploy-" label)))
+  (let [kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "w2-deploy-" label)))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
     {:label label
      :pk (:public-key kp)
@@ -39,7 +35,7 @@
     {:label label
      :priv (:private kp)
      :pub (:public kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub-hex (basalt/bytes->hex (:public kp))}))
 
 (defn- make-0x04-multisig
   [threshold signers]
@@ -78,8 +74,8 @@
   [author seq-n]
   {:seq seq-n
    :activate-at-epoch (+ 250000 seq-n)
-   :code-target-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 (str "cid-" seq-n))))
-   :light-node-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 (str "ln-" seq-n))))
+   :code-target-cid (basalt/bytes->hex (env2-h/det-bytes-32 (str "cid-" seq-n)))
+   :light-node-cid (basalt/bytes->hex (env2-h/det-bytes-32 (str "ln-" seq-n)))
    :target-version (str "0.24." seq-n)
    :domains {}
    :author-pubkey author})
@@ -88,7 +84,7 @@
   [ed ptr]
   (let [canon (deploy/canonical-config-pointer-map ptr)
         payload (deploy/canonical-config-pointer-signing-payload canon)
-        sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:priv ed) payload)))]
+        sig (basalt/bytes->hex (crypto/sign-canonical (:priv ed) payload))]
     (assoc ptr :signature sig)))
 
 (defn- sign-ptr-0x03
@@ -150,7 +146,7 @@
               :pointer-url "https://bitecho.org/config/devnet/active.edn"
               :trusted-deploy-authorities #{(:pub-hex legacy-ed) (:principal-id ms04) (:principal-id s1)}
               :current-version "0.23.28"
-              :current-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 "cur")))})]
+              :current-cid (basalt/bytes->hex (env2-h/det-bytes-32 "cur"))})]
 
     (testing "G-B3a: retired v0 deploy grace rejects legacy Ed25519 while accepting 0x04 2-of-3"
       (let [ptr-ed (sign-ptr-ed legacy-ed (make-base-ptr (:pub-hex legacy-ed) 50))
@@ -194,8 +190,8 @@
                      :revoked #{(:principal-id ms04)}
                      :min-config-seq 999999999
                      :effective-epoch 250000}
-            ed-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:priv legacy-ed)
-                                                                             (deploy/canonical-crl-signing-payload bad-crl))))
+            ed-sig (basalt/bytes->hex (crypto/sign-canonical (:priv legacy-ed)
+                                                             (deploy/canonical-crl-signing-payload bad-crl)))
             res (deploy/apply-deploy-authority-crl st0 (assoc bad-crl :signature ed-sig))]
         (is (false? (:ok? res)))))
 

@@ -38,33 +38,6 @@
 ;;; Byte Helpers
 ;;; ---------------------------------------------------------------------------
 
-(defn- to-byte-seq [bytes-or-seq]
-  #?(:clj
-     (cond
-       (bytes? bytes-or-seq) (mapv #(bit-and (int %) 0xff) ^bytes bytes-or-seq)
-       (instance? java.nio.ByteBuffer bytes-or-seq)
-       (let [dup (.duplicate ^java.nio.ByteBuffer bytes-or-seq)
-             arr (byte-array (.remaining dup))]
-         (.get dup arr)
-         (mapv #(bit-and (int %) 0xff) arr))
-       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
-       :else nil)
-     :cljs
-     (cond
-       (instance? js/Uint8Array bytes-or-seq) (vec (js/Array.from bytes-or-seq))
-       (and (exists? js/ArrayBuffer) (instance? js/ArrayBuffer bytes-or-seq))
-       (vec (js/Array.from (js/Uint8Array. bytes-or-seq)))
-       (and (exists? js/ArrayBuffer) (.isView js/ArrayBuffer bytes-or-seq))
-       (vec (js/Array.from (js/Uint8Array. (.-buffer bytes-or-seq)
-                                           (.-byteOffset bytes-or-seq)
-                                           (.-byteLength bytes-or-seq))))
-       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
-       :else nil)))
-
-(defn- to-byte-array [seq-of-ints]
-  #?(:clj  (byte-array (map byte (map #(if (> % 127) (- % 256) %) seq-of-ints)))
-     :cljs (js/Uint8Array. (clj->js seq-of-ints))))
-
 (defn ->byte-array
   "Converts input (byte[], Uint8Array, sequential of ints, or hex string) to platform byte array representation."
   [x]
@@ -72,28 +45,18 @@
     (string? x)
     (let [cleaned (str/trim x)]
       (if (and (even? (count cleaned)) (re-matches #"^[0-9a-fA-F]+$" cleaned))
-        (to-byte-array (mapv #(let [sub (subs cleaned (* 2 %) (+ (* 2 %) 2))]
-                                #?(:clj (Integer/parseInt sub 16) :cljs (js/parseInt sub 16)))
-                             (range (/ (count cleaned) 2))))
-        (to-byte-array (mapv #(bit-and (int %) 0xff) #?(:clj (.getBytes cleaned "UTF-8")
-                                                        :cljs (js/Array.from (.encode (js/TextEncoder.) cleaned)))))))
+        (fressian/to-byte-array (mapv #(let [sub (subs cleaned (* 2 %) (+ (* 2 %) 2))]
+                                         #?(:clj (Integer/parseInt sub 16) :cljs (js/parseInt sub 16)))
+                                      (range (/ (count cleaned) 2))))
+        (fressian/to-byte-array (mapv #(bit-and (int %) 0xff) #?(:clj (.getBytes cleaned "UTF-8")
+                                                                 :cljs (js/Array.from (.encode (js/TextEncoder.) cleaned)))))))
     #?(:clj (bytes? x) :cljs (instance? js/Uint8Array x)) x
     :else
-    (when-let [bs (to-byte-seq x)]
-      (to-byte-array bs))))
+    (when-let [bs (fressian/to-byte-seq x)]
+      (fressian/to-byte-array bs))))
 
 (defn- bytes->hex-str [ba]
-  (fressian/bytes->hex (if (fressian/bytes? ba) ba (to-byte-array ba))))
-
-(defn- u16 [b1 b2]
-  (bit-or (bit-shift-left (bit-and (int b1) 0xff) 8)
-          (bit-and (int b2) 0xff)))
-
-(defn- u32 [b1 b2 b3 b4]
-  (+ (* (bit-and (int b1) 0xff) 0x1000000)
-     (* (bit-and (int b2) 0xff) 0x10000)
-     (* (bit-and (int b3) 0xff) 0x100)
-     (bit-and (int b4) 0xff)))
+  (fressian/bytes->hex (if (fressian/bytes? ba) ba (fressian/to-byte-array ba))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; authenticatorData & attestationObject Parsing
@@ -106,7 +69,7 @@
    and optional decoded CBOR extensions."
   [data-bytes]
   (try
-    (when-let [bs (to-byte-seq data-bytes)]
+    (when-let [bs (fressian/to-byte-seq data-bytes)]
       (when (>= (count bs) 37)
         (let [rp-id-hash (subvec bs 0 32)
               flags-byte (nth bs 32)
@@ -116,9 +79,9 @@
               bs? (pos? (bit-and flags-byte 0x10))
               at? (pos? (bit-and flags-byte 0x40))
               ed? (pos? (bit-and flags-byte 0x80))
-              sign-count (u32 (nth bs 33) (nth bs 34) (nth bs 35) (nth bs 36))
+              sign-count (fressian/u32 (nth bs 33) (nth bs 34) (nth bs 35) (nth bs 36))
               flags {:up? up? :uv? uv? :be? be? :bs? bs? :at? at? :ed? ed?}
-              base-result {:rp-id-hash-bytes (to-byte-array rp-id-hash)
+              base-result {:rp-id-hash-bytes (fressian/to-byte-array rp-id-hash)
                            :rp-id-hash-hex (bytes->hex-str rp-id-hash)
                            :flags flags
                            :sign-count sign-count}]
@@ -127,7 +90,7 @@
             (let [aaguid-bytes (subvec bs 37 53)
                   aaguid-hex (bytes->hex-str aaguid-bytes)
                   aaguid-uuid (fido/normalize-aaguid aaguid-hex)
-                  cred-id-len (u16 (nth bs 53) (nth bs 54))
+                  cred-id-len (fressian/u16 (nth bs 53) (nth bs 54))
                   cred-id-end (+ 55 cred-id-len)]
               (when (<= cred-id-end (count bs))
                 (let [cred-id (subvec bs 55 cred-id-end)
@@ -143,9 +106,9 @@
                                                                            :be? be? :bs? bs?})]
                   (assoc base-result
                          :aaguid aaguid-uuid
-                         :aaguid-bytes (to-byte-array aaguid-bytes)
+                         :aaguid-bytes (fressian/to-byte-array aaguid-bytes)
                          :cred-id-len cred-id-len
-                         :credential-id (to-byte-array cred-id)
+                         :credential-id (fressian/to-byte-array cred-id)
                          :credential-id-hex (bytes->hex-str cred-id)
                          :cose-key cose-key
                          :extensions extensions
@@ -320,12 +283,12 @@
                   :else nil)
         cred-id-len (cond
                       (string? cred-id) (count cred-id)
-                      (some? (to-byte-seq cred-id)) (count (to-byte-seq cred-id))
+                      (some? (fressian/to-byte-seq cred-id)) (count (fressian/to-byte-seq cred-id))
                       :else 0)
         user-handle (extract-user-handle assertion-or-response resp)
-        uh-bytes (when (some? user-handle) (to-byte-seq user-handle))
+        uh-bytes (when (some? user-handle) (fressian/to-byte-seq user-handle))
         prf-out (extract-prf-output assertion-or-response)
-        prf-bytes (when (some? prf-out) (to-byte-seq prf-out))]
+        prf-bytes (when (some? prf-out) (fressian/to-byte-seq prf-out))]
     {:assertion-received (some? assertion-or-response)
      :assertion-type (js-type-label assertion-or-response)
      :credential-id-present (some? cred-id)
@@ -347,14 +310,14 @@
           prf-out (extract-prf-output assertion-or-response)
           raw-seed (or user-handle prf-out)
           recovery-source (if (some? user-handle) :user-handle :prf)]
-      (when-let [bs (to-byte-seq raw-seed)]
+      (when-let [bs (fressian/to-byte-seq raw-seed)]
         (let [seed-32 (cond
                         (= (count bs) 32) bs
                         (> (count bs) 32) (subvec bs 0 32)
-                        :else (to-byte-seq (crypto/sha256 (to-byte-array bs))))
-              seed-arr (to-byte-array seed-32)
+                        :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
+              seed-arr (fressian/to-byte-array seed-32)
               kp (crypto/pure-ed25519-keypair seed-arr)
-              pub-hex (bytes->hex-str (to-byte-seq (:public kp)))
+              pub-hex (bytes->hex-str (fressian/to-byte-seq (:public kp)))
               bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
           {:seed seed-arr
            :recovery-source recovery-source
@@ -402,14 +365,14 @@
                                (when prf (js-prop prf "first"))))])
 
                     :else prf-or-assertion)]
-      (when-let [bs (to-byte-seq prf-raw)]
+      (when-let [bs (fressian/to-byte-seq prf-raw)]
         (let [seed-32 (cond
                         (= (count bs) 32) bs
                         (> (count bs) 32) (subvec bs 0 32)
-                        :else (to-byte-seq (crypto/sha256 (to-byte-array bs))))
-              seed-arr (to-byte-array seed-32)
+                        :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
+              seed-arr (fressian/to-byte-array seed-32)
               kp (crypto/pure-ed25519-keypair seed-arr)
-              pub-hex (bytes->hex-str (to-byte-seq (:public kp)))
+              pub-hex (bytes->hex-str (fressian/to-byte-seq (:public kp)))
               bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
           {:seed seed-arr
            :recovery-source :prf
@@ -496,13 +459,13 @@
    (never falls back to `userHandle`)."
   [prf-or-assertion]
   (let [prf-raw (extract-strict-prf-raw prf-or-assertion)
-        prf-bs (when (some? prf-raw) (to-byte-seq prf-raw))]
+        prf-bs (when (some? prf-raw) (fressian/to-byte-seq prf-raw))]
     (if (or (nil? prf-bs) (< (count prf-bs) 32))
       {:ok? false
        :error :prf-output-missing
        :diagnose {:fx/type :fx/diagnose :reason :prf-output-missing}}
-      (let [tag-bs (to-byte-seq (fressian/utf8->bytes mldsa65-prf-domain-tag))
-            seed-input (to-byte-array (into (vec tag-bs) prf-bs))
+      (let [tag-bs (fressian/to-byte-seq (fressian/utf8->bytes mldsa65-prf-domain-tag))
+            seed-input (fressian/to-byte-array (into (vec tag-bs) prf-bs))
             seed-32 (crypto/sha256 seed-input)
             kp-res (pqc/mldsa65-keygen-deterministic seed-32)]
         (if-not (:ok? kp-res)
@@ -643,7 +606,7 @@
         :else nil))
 
     #?(:clj (bytes? pub) :cljs (instance? js/Uint8Array pub))
-    (let [bs (to-byte-seq pub)]
+    (let [bs (fressian/to-byte-seq pub)]
       (cond
         (= (count bs) 44) (bytes->hex-str bs)
         (= (count bs) 32) (str principal/ed25519-spki-prefix-hex (bytes->hex-str bs))
@@ -658,20 +621,20 @@
     :else nil))
 
 (defn- to-pkcs8-der [priv]
-  (let [bs (to-byte-seq priv)]
+  (let [bs (fressian/to-byte-seq priv)]
     (cond
-      (= (count bs) 48) (to-byte-array bs)
+      (= (count bs) 48) (fressian/to-byte-array bs)
       (= (count bs) 32)
       (let [prefix [0x30 0x2e 0x02 0x01 0x00 0x30 0x05 0x06 0x03 0x2b 0x65 0x70 0x04 0x22 0x04 0x20]]
-        (to-byte-array (concat prefix bs)))
-      :else (to-byte-array bs))))
+        (fressian/to-byte-array (concat prefix bs)))
+      :else (fressian/to-byte-array bs))))
 
 (defn cold-certify-hot-key
   "Issues a Delegation Attestation Certificate (DAC) from an anchor cold key to a hot operational key."
   [cold-privkey hot-pubkey & [opts]]
   (let [pkcs8-priv (to-pkcs8-der cold-privkey)
-        seed (take-last 32 (to-byte-seq pkcs8-priv))
-        cold-kp (crypto/pure-ed25519-keypair (to-byte-array seed))
+        seed (take-last 32 (fressian/to-byte-seq pkcs8-priv))
+        cold-kp (crypto/pure-ed25519-keypair (fressian/to-byte-array seed))
         derived-spki (to-valid-spki-hex (:public cold-kp))
         anchor-pub-hex (or (when-let [p (:anchor-pubkey opts)] (to-valid-spki-hex p))
                            derived-spki)
@@ -694,9 +657,9 @@
                         (crypto/random-bytes 32))
         backup-seed-arr (if #?(:clj (bytes? backup-seed) :cljs (instance? js/Uint8Array backup-seed))
                           backup-seed
-                          (to-byte-array (to-byte-seq backup-seed)))
+                          (fressian/to-byte-array (fressian/to-byte-seq backup-seed)))
         backup-kp (crypto/pure-ed25519-keypair backup-seed-arr)
-        backup-pub-hex (bytes->hex-str (to-byte-seq (:public backup-kp)))
+        backup-pub-hex (bytes->hex-str (fressian/to-byte-seq (:public backup-kp)))
         backup-info {:public-hex backup-pub-hex
                      :public-key (:public backup-kp)
                      :backup-seed backup-seed-arr

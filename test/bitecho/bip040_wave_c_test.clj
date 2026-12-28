@@ -17,18 +17,13 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- make-kp
-  [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:pub (str/lower-case (fressian/bytes->hex (:public kp)))
-     :priv (:private kp)}))
 
 ;; =============================================================================
 ;; C1a: Policy-as-Pointer Anti-Rollback, Equivocation & Fail-Closed Cold Boot
@@ -131,9 +126,9 @@
   prop-c2-pure-quorum-rejects-single-key-accepts-2-of-3 40
   (prop/for-all [subset (gen/elements [[0] [1] [2] [0 1] [0 2] [1 2] [0 1 2]])
                  seq-num (gen/choose 2 50)]
-                (let [kps [(make-kp (str "c2-s1-" seq-num))
-                           (make-kp (str "c2-s2-" seq-num))
-                           (make-kp (str "c2-s3-" seq-num))]
+                (let [kps [(env2-h/make-kp-pub-priv (str "c2-s1-" seq-num))
+                           (env2-h/make-kp-pub-priv (str "c2-s2-" seq-num))
+                           (env2-h/make-kp-pub-priv (str "c2-s3-" seq-num))]
                       signers-set (set (map :pub kps))
                       chosen (mapv #(nth kps %) subset)
                       target-cid (apply str (repeat 64 "d"))
@@ -201,13 +196,13 @@
 
 (deftest test-c2-quorum-signing-bytes-parity
   (testing "wave-c/build-quorum-signing-bytes matches core/data/create-quorum-proof signature verification byte-for-byte"
-    (let [kp (make-kp "c2-bytes-parity")
+    (let [kp (env2-h/make-kp-pub-priv "c2-bytes-parity")
           subnet "bitecho.org/infra"
           path "subnet/policy"
           seq-num 3
           target-cid (apply str (repeat 64 "e"))
           bytes (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)
-          sig-hex (str/lower-case (fressian/bytes->hex (crypto/sign (:priv kp) bytes)))
+          sig-hex (fressian/bytes->hex (crypto/sign (:priv kp) bytes))
           proof (data/create-quorum-proof [{:pubkey (:pub kp) :privkey (:priv kp)}]
                                           subnet path seq-num target-cid)]
       (is (pos? (alength ^bytes bytes)))
@@ -252,7 +247,7 @@
           (is (str/includes? ops-src "data/verify-pointer")
               "M1: verify-bip040-wave-c-cutover.sh must cryptographically verify REVERT_POINTER_FILE"))))
     (testing "H1: core/infra hydrate-infra-subnet-instance wires wave-c fail-closed boot, params/* ACL, and --seed-genesis-policy flag inventory"
-      (let [kp (make-kp "infra-hydrate-h1-node")
+      (let [kp (env2-h/make-kp-pub-priv "infra-hydrate-h1-node")
             pk (:pubkey-hex kp)
             base-cfg {:infra-enabled? true
                       :strict-policy-boot? true

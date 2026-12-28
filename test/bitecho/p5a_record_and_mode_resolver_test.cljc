@@ -49,7 +49,7 @@
   ([kp subnet path seq-num leader-term target-cid]
    (make-signed-ptr kp subnet path seq-num leader-term target-cid nil))
   ([kp subnet path seq-num leader-term target-cid extra]
-   (let [pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+   (let [pub-hex (basalt/bytes->hex (:public kp))
          base (cond-> {:pointer/authority pub-hex
                        :pointer/subnet subnet
                        :pointer/path path
@@ -117,7 +117,7 @@
 
 (deftest prop-principal-type-propagated-everywhere
   (let [kp (crypto/generate-keypair (det-bytes 71 32))
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         subnet "devnet.bitecho.org"
         path (str "storage/" pub-hex "/doc")
         leader-ctx {:path-acl [{:pattern "storage/*" :principal {:type :leader}}]
@@ -177,7 +177,7 @@
 
 (deftest prop-wire-replication-apply-record-delta-invariants
   (let [kp-a (crypto/generate-keypair (det-bytes 81 32))
-        pub-a (str/lower-case (basalt/bytes->hex (:public kp-a)))
+        pub-a (basalt/bytes->hex (:public kp-a))
         kp-b (crypto/generate-keypair (det-bytes 82 32))
         subnet "devnet.bitecho.org"
         path (str "storage/" pub-a "/chain")]
@@ -273,7 +273,7 @@
 
 (deftest prop-data-apply-pointer-record-table-authority
   (let [kp (crypto/generate-keypair (det-bytes 91 32))
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         subnet "devnet.bitecho.org"
         path (str "storage/" pub-hex "/rt")]
     (testing "Generative: data/apply-pointer keeps [:record-table :records] & [:record-table :chains] identical to record/apply-record fold"
@@ -358,7 +358,7 @@
                {:network-uri net-uri :network-genesis-cid gen-cid
                 :dac-id "vd-ms" :vault-id "v-ms" :receiver recip-pk
                 :amount 500 :epoch 10 :nonce "ms-n1"})
-        sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private s1) tuple)))]
+        sig (basalt/bytes->hex (crypto/sign-canonical (:private s1) tuple))]
     (testing "2-of-3 multisig vault issuing a spend-DAC to its first multisig signer succeeds"
       (let [res (vault/spend-via-vault-dac st {:dac-id "vd-ms" :receiver recip-pk :amount 500 :epoch 10 :nonce "ms-n1" :signature sig})]
         (is (true? (:ok? res)) (pr-str res))))

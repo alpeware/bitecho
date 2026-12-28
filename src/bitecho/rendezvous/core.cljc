@@ -17,17 +17,6 @@
     (or (keyword? hn) (symbol? hn)) (name hn)
     :else (str hn)))
 
-(defn- to-bytes
-  "Normalizes a byte array, vector of numbers, or hex string into a byte-array."
-  [x]
-  (cond
-    (fressian/bytes? x) x
-    (sequential? x) #?(:clj (byte-array (map byte x)) :cljs (js/Uint8Array. (clj->js x)))
-    (string? x) (if (re-matches #"^[0-9a-fA-F]+$" x)
-                  (basalt/hex->bytes x)
-                  (fressian/utf8->bytes x))
-    :else #?(:clj (byte-array 0) :cljs (js/Uint8Array. 0))))
-
 (defn ack-payload-data
   "Extracts canonical payload tuple for DeliveryAck signature."
   [ack]
@@ -125,7 +114,7 @@
                            :cumulative-debit debit
                            :signature nil})
             payload (ack-payload-bytes unsigned-ack)
-            privkey (to-bytes (or (:callee-privkey offer-ctx) (:home-node-privkey offer-ctx)))
+            privkey (fressian/to-bytes (or (:callee-privkey offer-ctx) (:home-node-privkey offer-ctx)))
             sig (basalt/bytes->hex (crypto/sign privkey payload))
             signed-ack (assoc unsigned-ack :signature sig)]
         {:status :ok :delivery-ack signed-ack}))))
@@ -142,7 +131,7 @@
                        :cumulative-debit cumulative-debit
                        :signature nil})
         data (ack-payload-data unsigned-ack)
-        sig (basalt/bytes->hex (crypto/sign-canonical (to-bytes privkey) data))]
+        sig (basalt/bytes->hex (crypto/sign-canonical (fressian/to-bytes privkey) data))]
     (assoc unsigned-ack :signature sig)))
 
 (defn verify-delivery-ack
@@ -153,8 +142,8 @@
    (verify-delivery-ack ack (:callee ack)))
   ([ack callee-pubkey]
    (try
-     (let [pub-bytes (to-bytes (or callee-pubkey (:callee ack)))
-           sig-bytes (to-bytes (:signature ack))
+     (let [pub-bytes (fressian/to-bytes (or callee-pubkey (:callee ack)))
+           sig-bytes (fressian/to-bytes (:signature ack))
            verify-data (fn [data]
                          (try
                            (boolean (crypto/verify-canonical pub-bytes data sig-bytes))

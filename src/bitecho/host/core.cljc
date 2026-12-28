@@ -19,18 +19,14 @@
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
 
-(defn- normalize-hex
-  [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
-
 (defn- valid-sha256-hex?
   [s]
-  (let [n (normalize-hex s)]
+  (let [n (schema/normalize-hex s)]
     (boolean (and n (= 64 (count n)) (re-matches #"^[0-9a-f]{64}$" n)))))
 
 ;; =============================================================================
@@ -134,8 +130,8 @@
    (str (or atom ""))
    (str (or version ""))
    (str (or filename ""))
-   (or (normalize-hex sha256-cid) "")
-   (or (normalize-hex signer-pubkey) "")])
+   (or (schema/normalize-hex sha256-cid) "")
+   (or (schema/normalize-hex signer-pubkey) "")])
 
 (defn sign-binpkg-artifact
   "Signs a binpkg metadata map with `authority-privkey` (`P-HOST-2`)."
@@ -144,8 +140,8 @@
         sig (crypto/sign-canonical authority-privkey payload)
         sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
     (assoc pkg-meta
-           :sha256-cid (normalize-hex (:sha256-cid pkg-meta))
-           :signer-pubkey (normalize-hex (:signer-pubkey pkg-meta))
+           :sha256-cid (schema/normalize-hex (:sha256-cid pkg-meta))
+           :signer-pubkey (schema/normalize-hex (:signer-pubkey pkg-meta))
            :signature sig-hex)))
 
 (defn verify-binpkg-artifact
@@ -153,17 +149,17 @@
    Verifies SHA-256 content digest, trusted authority membership, and Ed25519 signature.
    Emits a counted `:diagnose` (`:reason :binpkg-verification-failed`) on any failure."
   [state pkg-meta pkg-bytes]
-  (let [expected-cid (normalize-hex (:sha256-cid pkg-meta))
+  (let [expected-cid (schema/normalize-hex (:sha256-cid pkg-meta))
         actual-cid (when (and pkg-bytes (bytes? pkg-bytes))
                      (deploy/sha256-hex pkg-bytes))
         hash-ok? (and (some? expected-cid)
                       (some? actual-cid)
                       (= expected-cid actual-cid))
-        signer (normalize-hex (:signer-pubkey pkg-meta))
-        sig (normalize-hex (:signature pkg-meta))
-        trusted (set (map normalize-hex (or (:trusted-deploy-authorities state)
-                                            (get-in state [:config :trusted-deploy-authorities])
-                                            [])))
+        signer (schema/normalize-hex (:signer-pubkey pkg-meta))
+        sig (schema/normalize-hex (:signature pkg-meta))
+        trusted (set (map schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                   (get-in state [:config :trusted-deploy-authorities])
+                                                   [])))
         auth-ok? (and (some? signer)
                       (or (empty? trusted) (contains? trusted signer)))
         sig-ok? (boolean
@@ -291,21 +287,21 @@
   {:kind :os
    :atom (str (or (:atom e) ""))
    :version (str (or (:version e) ""))
-   :cid (or (normalize-hex (:cid e)) "")})
+   :cid (or (schema/normalize-hex (:cid e)) "")})
 
 (defn- normalize-runtime-entry
   [e]
   {:kind :runtime
    :name (str (or (:name e) ""))
    :version (str (or (:version e) ""))
-   :cid (or (normalize-hex (:cid e)) "")})
+   :cid (or (schema/normalize-hex (:cid e)) "")})
 
 (defn- normalize-app-entry
   [e]
   {:kind :app
    :artifact (str (or (:artifact e) ""))
    :version (str (or (:version e) ""))
-   :cid (or (normalize-hex (:cid e)) "")})
+   :cid (or (schema/normalize-hex (:cid e)) "")})
 
 (defn- compute-layer-subtree-root
   "Computes the RFC 6962 Merkle root over a layer's deterministically sorted entries."
@@ -370,8 +366,8 @@
   "Constructs a canonical 3-subtree Merkle attestation manifest (`P-HOST-5`)."
   [{:keys [arch stage3-cid profile-cid os-packages runtimes app-artifacts]}]
   (let [a (str/lower-case (str/trim (str (or arch "amd64"))))
-        s3 (or (normalize-hex stage3-cid) (deploy/sha256-hex (str "stage3-" a)))
-        prof (or (normalize-hex profile-cid) (deploy/sha256-hex (str "profile-" a)))
+        s3 (or (schema/normalize-hex stage3-cid) (deploy/sha256-hex (str "stage3-" a)))
+        prof (or (schema/normalize-hex profile-cid) (deploy/sha256-hex (str "profile-" a)))
         os-entries (vec (sort-by (juxt :atom :version :cid)
                                  (into [{:kind :os :atom "gentoo/stage3-seed" :version a :cid s3}
                                         {:kind :os :atom "gentoo/profile" :version a :cid prof}]
@@ -432,9 +428,9 @@
                              (if (= side :left)
                                (data/merkle-branch-hash hash acc)
                                (data/merkle-branch-hash acc hash)))
-                           (normalize-hex (:layer-root proof))
+                           (schema/normalize-hex (:layer-root proof))
                            (or (:siblings proof) []))
-          norm-exp (normalize-hex expected-root)]
+          norm-exp (schema/normalize-hex expected-root)]
       {:valid? (= computed norm-exp)
        :layer (:layer proof)
        :computed-root computed
@@ -712,8 +708,8 @@
            ratified-bip-cids]}]
   (let [lkg {:pointer current-pointer
              :host-target current-host-target
-             :code-cid (normalize-hex current-code-cid)
-             :merkle-root (normalize-hex current-merkle-root)
+             :code-cid (schema/normalize-hex current-code-cid)
+             :merkle-root (schema/normalize-hex current-merkle-root)
              :rootfs-snapshot (or rootfs-snapshot "rootfs-lkg")}]
     {:node-id (keyword (or node-id :ns3))
      :stage (keyword (or stage :canary))
@@ -723,14 +719,14 @@
      :active-config-seq (long (or (:seq current-pointer) 0))
      :current-pointer current-pointer
      :current-host-target current-host-target
-     :current-code-cid (normalize-hex current-code-cid)
-     :current-merkle-root (normalize-hex current-merkle-root)
+     :current-code-cid (schema/normalize-hex current-code-cid)
+     :current-merkle-root (schema/normalize-hex current-merkle-root)
      :rootfs-snapshot (or rootfs-snapshot "rootfs-lkg")
      :state-subvolume (or state-subvolume "@bitecho-state")
      :last-known-good lkg
      :pending-rollout nil
-     :trusted-deploy-authorities (set (map normalize-hex (or trusted-deploy-authorities #{})))
-     :ratified-bip-cids (set (map normalize-hex (or ratified-bip-cids #{})))
+     :trusted-deploy-authorities (set (map schema/normalize-hex (or trusted-deploy-authorities #{})))
+     :ratified-bip-cids (set (map schema/normalize-hex (or ratified-bip-cids #{})))
      :dropped 0
      :last-error nil
      :diagnostics {}
@@ -749,14 +745,14 @@
             host-check (verify-host-target watcher-state host-target binpkg-artifacts)]
         (if-not (:ok? host-check)
           {:ok? false :cause (or (:cause host-check) (:error host-check))}
-          (let [expected-code-cid (normalize-hex (:code-target-cid ptr))
+          (let [expected-code-cid (schema/normalize-hex (:code-target-cid ptr))
                 actual-code-cid (when (and code-artifact-bytes (bytes? code-artifact-bytes))
                                   (deploy/sha256-hex code-artifact-bytes))
                 code-ok? (and (some? expected-code-cid)
                               (some? actual-code-cid)
                               (= expected-code-cid actual-code-cid))
-                expected-root (normalize-hex (or (:system-merkle-root pointer-map)
-                                                 (:system-merkle-root host-target)))
+                expected-root (schema/normalize-hex (or (:system-merkle-root pointer-map)
+                                                        (:system-merkle-root host-target)))
                 manifest-ok? (if (and expected-manifest expected-root)
                                (= expected-root (:system-merkle-root (compute-system-merkle-root expected-manifest)))
                                true)]
@@ -886,7 +882,7 @@
         :host-layer-applied
         (let [pending (:pending-rollout watcher-state)
               expected-root (:merkle-root pending)
-              actual-root (normalize-hex (:actual-merkle-root event))
+              actual-root (schema/normalize-hex (:actual-merkle-root event))
               root-ok? (or (nil? expected-root) (nil? actual-root) (= expected-root actual-root))]
           (if (and (true? (:ok? event)) root-ok? (some? pending))
             (let [reboot? (true? (get-in pending [:host-target :reboot-required?]))
@@ -911,7 +907,7 @@
               expected-seq (long (or (get-in pending [:pointer :seq]) -1))
               att-seq (long (or (:attested-pointer-seq event) expected-seq))
               expected-root (:merkle-root pending)
-              att-root (normalize-hex (or (:attested-merkle-root event) expected-root))
+              att-root (schema/normalize-hex (or (:attested-merkle-root event) expected-root))
               attest-ok? (and (= expected-seq att-seq)
                               (or (nil? expected-root) (= expected-root att-root)))]
           (if (and (true? (:ok? event)) attest-ok? (some? pending))

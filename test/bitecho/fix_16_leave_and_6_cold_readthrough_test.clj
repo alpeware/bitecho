@@ -12,7 +12,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -24,11 +23,11 @@
                  subscribed-subnets #{"devnet.bitecho.org" "global"}
                  balance 0}}]]
   (let [kp (crypto/generate-keypair seed)
-        pub (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub (fressian/bytes->hex (:public kp))
         st (-> (hub-pers/init-light-state {:pubkey pub}
-                                    {:subnet-id subnet-id
-                                     :subscribed-subnets subscribed-subnets
-                                     :epoch 10})
+                                          {:subnet-id subnet-id
+                                           :subscribed-subnets subscribed-subnets
+                                           :epoch 10})
                (assoc :account {:balance (long balance)
                                 :spendable (long balance)
                                 :nonce 0
@@ -77,7 +76,7 @@
                  idx (gen/choose 1 100)]
                 (let [n (make-node (str "cold-" idx))
                       path (str "bip/BIP-0" idx ".md")
-                      fake-cid (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes path))))
+                      fake-cid (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes path)))
                       p-list (hub-storage/plan-pointer-readthrough (:state n) "artifact-list" {"cmd" "artifact-list" "subnet_id" sub "prefix" "bip/"})
                       p-path (hub-storage/plan-pointer-readthrough (:state n) "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "path" path})
                       p-cid (hub-storage/plan-pointer-readthrough (:state n) "artifact-get" {"cmd" "artifact-get" "subnet_id" sub "cid" fake-cid})]
@@ -162,7 +161,7 @@
                           (swap! calls conj [(:kind plan) (:subnet plan) (:path plan) (:cid plan)]))
                         (on-done @sa)))
             ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
-            fake-cid (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes "cold-blob"))))]
+            fake-cid (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes "cold-blob")))]
         (ln-shared/handle-serve-line! {"cmd" "artifact-list" "subnet_id" "bitecho.org/dev" "prefix" "bip/"} ctx io)
         (ln-shared/handle-serve-line! {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "bip/BIP-033.md"} ctx io)
         (ln-shared/handle-serve-line! {"cmd" "artifact-get" "cid" fake-cid} ctx io)

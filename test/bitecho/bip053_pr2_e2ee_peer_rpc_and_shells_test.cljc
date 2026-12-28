@@ -6,28 +6,13 @@
    - Unsolicited/spoofed `:peer-rpc-res` rejection (`Rule 5`)
    - Open namespaced op (`:mealy/*`) async request + `rpc-respond` round-trip
    - CLI parsing for `rpc`, `repl`, `rpc-policy`, `rpc-respond` (`Rule 6`)"
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
+  (:require [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl]
             [clojure.test :refer [deftest is testing]]))
-
-(defn- make-node
-  [seed-byte epoch]
-  (let [seed #?(:clj (byte-array 32 (byte seed-byte))
-                :cljs (let [a (js/Uint8Array. 32)] (.fill a seed-byte) a))
-        kp (crypto/pure-ed25519-keypair seed)
-        pk (basalt/bytes->hex (:public kp))
-        sk (:private kp)
-        st (assoc (hub-pers/init-light-state {:pubkey-hex pk} {:epoch epoch :economy-enabled? false})
-                  :finalized-epoch epoch
-                  :epoch epoch)]
-    {:state st :pk pk :sk sk}))
 
 (defn- deliver-envelopes
   "Unwraps `:net-envelopes` emitted by sender and delivers them via `hub-dispatch/handle-wire-payload` to receiver."
@@ -59,8 +44,8 @@
      :bob (assoc bob :state b2)}))
 
 (deftest e2ee-session-peer-rpc-and-sci-repl-end-to-end-test
-  (let [alice0 (make-node 41 100)
-        bob0 (make-node 42 100)
+  (let [alice0 (env2-h/make-peer-node 41 100)
+        bob0 (env2-h/make-peer-node 42 100)
         {:keys [session-id alice bob]} (establish-e2ee-session alice0 bob0)]
     (is (string? session-id))
     (is (= "open" (get-in (:state alice) [:sessions session-id :state])))

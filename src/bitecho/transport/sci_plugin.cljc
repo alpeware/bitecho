@@ -25,10 +25,6 @@
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
 
-(defn- utf8-byte-len
-  [s]
-  (fressian/count-bytes (fressian/utf8->bytes (str (or s "")))))
-
 (def ^:private defense-in-depth-deny
   "Defense-in-depth `:deny` list in `sci/init` complementing static AST validation."
   ['eval 'load-string 'load-file 'resolve 'ns-resolve 'intern 'alter-var-root
@@ -60,7 +56,7 @@
                      ([] (prpc/meter-step! meter 1 (now-fn)))
                      ([n] (prpc/meter-step! meter n (now-fn))))
         alloc-val! (fn [v]
-                     (prpc/meter-alloc! meter (max 8 (utf8-byte-len (pr-str v))))
+                     (prpc/meter-alloc! meter (max 8 (fressian/utf8-byte-len (pr-str v))))
                      v)
         enter! (fn []
                  (step-tick! 1)
@@ -80,7 +76,7 @@
                  (step-tick! 1)
                  (reduce (fn [acc elem]
                            (step-tick! 1)
-                           (prpc/meter-alloc! meter (max 8 (utf8-byte-len (pr-str elem))))
+                           (prpc/meter-alloc! meter (max 8 (fressian/utf8-byte-len (pr-str elem))))
                            (conj acc elem))
                          to from))
         m-reduce (fn
@@ -179,7 +175,7 @@
               (err-res (if (keyword? (:error raw-res)) (:error raw-res) :plugin-exec-failed) stats dur nil)
               :else
               (let [san-data (peer-rpc/sanitize-repl-snapshot (or (:data raw-res) {}))]
-                (if (> (utf8-byte-len (pr-str san-data)) (:max-output-bytes eff-bounds))
+                (if (> (fressian/utf8-byte-len (pr-str san-data)) (:max-output-bytes eff-bounds))
                   (err-res :plugin-output-too-large stats dur nil)
                   (cond-> {:ok? true :data san-data :steps (:steps stats)
                            :alloc-bytes (:alloc-bytes stats) :duration-ms dur}

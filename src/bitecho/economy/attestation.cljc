@@ -28,18 +28,6 @@
                                           :cljs (js/Uint8Array. (clj->js x))))
     :else (str x)))
 
-(defn- to-bytes
-  "Normalizes a byte array, vector of numbers, or hex string into a byte-array / Uint8Array."
-  [x]
-  (cond
-    (fressian/bytes? x) x
-    (sequential? x) #?(:clj (byte-array (map byte x))
-                       :cljs (js/Uint8Array. (clj->js x)))
-    (string? x) (if (re-matches #"^[0-9a-fA-F]+$" x)
-                  (basalt/hex->bytes x)
-                  (fressian/utf8->bytes x))
-    :else (fressian/hex->bytes "")))
-
 (defn canonicalize-message-roles
   "Sorts message-role entries deterministically into a vector of [message-id role]."
   [message-roles]
@@ -97,8 +85,8 @@
                            (sequential? priv-spec) [(first priv-spec) (second priv-spec)]
                            (map? priv-spec) [(:priv-a priv-spec) (:priv-b priv-spec)]
                            :else [priv-spec nil])
-         sig-a (when priv-a (vec (crypto/sign (to-bytes priv-a) digest-bytes)))
-         sig-b (when priv-b (vec (crypto/sign (to-bytes priv-b) digest-bytes)))]
+         sig-a (when priv-a (vec (crypto/sign (fressian/to-bytes priv-a) digest-bytes)))
+         sig-b (when priv-b (vec (crypto/sign (fressian/to-bytes priv-b) digest-bytes)))]
      (map->EpochTranscript {:epoch epoch
                             :peer-a p-a
                             :peer-b p-b
@@ -111,7 +99,7 @@
   "Appends peer B's signature to a transcript, returning an updated EpochTranscript."
   [transcript priv-b]
   (let [digest-bytes (fressian/utf8->bytes (:digest transcript))
-        sig-b (vec (crypto/sign (to-bytes priv-b) digest-bytes))]
+        sig-b (vec (crypto/sign (fressian/to-bytes priv-b) digest-bytes))]
     (assoc transcript :sig-b sig-b)))
 
 (defn verify-transcript
@@ -131,13 +119,13 @@
                                                      (:message-roles transcript))]
         (if (= expected-digest (:digest transcript))
           (let [digest-bytes (fressian/utf8->bytes (:digest transcript))
-                valid-a? (crypto/verify (to-bytes (:peer-a transcript))
+                valid-a? (crypto/verify (fressian/to-bytes (:peer-a transcript))
                                         digest-bytes
-                                        (to-bytes (:sig-a transcript)))
+                                        (fressian/to-bytes (:sig-a transcript)))
                 valid-b? (if-let [sig-b (:sig-b transcript)]
-                           (crypto/verify (to-bytes (:peer-b transcript))
+                           (crypto/verify (fressian/to-bytes (:peer-b transcript))
                                           digest-bytes
-                                          (to-bytes sig-b))
+                                          (fressian/to-bytes sig-b))
                            true)]
             (boolean (and valid-a? valid-b?)))
           false))
@@ -229,7 +217,7 @@
   (let [peer-hex (to-hex peer-pubkey)
         sorted-ids (vec (sort (map str (or frozen-ids []))))
         payload [epoch peer-hex sorted-ids]
-        sig (crypto/sign-canonical (to-bytes privkey) payload)]
+        sig (crypto/sign-canonical (fressian/to-bytes privkey) payload)]
     {:epoch epoch
      :peer peer-hex
      :frozen-ids sorted-ids
@@ -253,8 +241,8 @@
       (let [peer-hex (to-hex (:peer signed-log))
             sorted-ids (vec (sort (map str (or (:frozen-ids signed-log) []))))
             payload [(:epoch signed-log) peer-hex sorted-ids]
-            pub-bytes (to-bytes peer-hex)
-            sig-bytes (to-bytes (:signature signed-log))]
+            pub-bytes (fressian/to-bytes peer-hex)
+            sig-bytes (fressian/to-bytes (:signature signed-log))]
         (boolean (crypto/verify-canonical pub-bytes payload sig-bytes)))
       false)
     (catch #?(:clj Exception :cljs :default) _

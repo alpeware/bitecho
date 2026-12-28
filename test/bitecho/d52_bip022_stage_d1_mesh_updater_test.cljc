@@ -47,7 +47,7 @@
 (defn- hexify-proof-bytes
   [x]
   (cond
-    (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
+    (fressian/bytes? x) (basalt/bytes->hex x)
     (map? x) (reduce-kv (fn [m k v] (assoc m k (hexify-proof-bytes v))) {} x)
     (vector? x) (mapv hexify-proof-bytes x)
     (sequential? x) (mapv hexify-proof-bytes x)

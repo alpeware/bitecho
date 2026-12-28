@@ -180,7 +180,7 @@
      (testing "Single-chunk unaffected, 220 KiB BIP-017a manifest reassembles byte-for-byte, and missing/corrupt chunks fail closed"
        (async done
               (let [kp (crypto/generate-keypair "browser-multichunk-test-owner")
-                    owner-pk (str/lower-case (fressian/bytes->hex (:public kp)))
+                    owner-pk (fressian/bytes->hex (:public kp))
                     base-url "https://ns1.bitecho.org"
                     subnet "bitecho.org/dev"
                     artifact-path "plans/tracker/actors/axiom.edn"

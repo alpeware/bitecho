@@ -21,6 +21,7 @@
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -28,17 +29,13 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- det-bytes-32
-  [label]
-  (crypto/sha256 (fressian/utf8->bytes label)))
-
 (defn- det-cid64
   [label]
-  (str/lower-case (basalt/bytes->hex (det-bytes-32 label))))
+  (basalt/bytes->hex (env2-h/det-bytes-32 label)))
 
 (defn- make-mldsa65-signer
   [label]
-  (let [kp (pqc/mldsa65-keygen-deterministic (det-bytes-32 (str "ob4-signer-" label)))
+  (let [kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "ob4-signer-" label)))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
     {:label label
      :signer-pk (:public-key kp)
@@ -51,7 +48,7 @@
   [label]
   (let [kp (crypto/generate-keypair label)]
     {:label label
-     :pubkey (str/lower-case (basalt/bytes->hex (:public kp)))
+     :pubkey (basalt/bytes->hex (:public kp))
      :privkey (:private kp)}))
 
 (defn- make-w4-ms
@@ -508,9 +505,9 @@
     (let [v0-kp (crypto/generate-keypair "ob5-r2-v0")
           cust-kp (crypto/generate-keypair "ob5-r2-custody")
           tr-kp (crypto/generate-keypair "ob5-r2-treasury")
-          v0 (str/lower-case (basalt/bytes->hex (:public v0-kp)))
-          cust (str/lower-case (basalt/bytes->hex (:public cust-kp)))
-          tr-pub (str/lower-case (basalt/bytes->hex (:public tr-kp)))
+          v0 (basalt/bytes->hex (:public v0-kp))
+          cust (basalt/bytes->hex (:public cust-kp))
+          tr-pub (basalt/bytes->hex (:public tr-kp))
           pre-ledger {cust (account/map->AccountState {:balance 10000000000 :seq 3 :deps ["d0"]})
                       v0   (account/map->AccountState {:balance 4500000000 :seq 8 :deps ["d1"]})}
           blob (deploy/make-preserved-accounts-blob pre-ledger)

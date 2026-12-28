@@ -14,7 +14,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
             [bitecho.test-env2-helpers :as env2-h]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -24,7 +23,7 @@
   [seed-str subnet-id]
   (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
         kp (crypto/pure-ed25519-keypair seed)
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex}
                                           {:subnet-id subnet-id
                                            :subscribed-subnets #{subnet-id}

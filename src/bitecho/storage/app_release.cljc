@@ -9,6 +9,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as cc]
             #?(:clj [clojure.data.json :as json])
@@ -63,10 +64,6 @@
 ;; =============================================================================
 ;; 2. Helpers & Fail-Closed Diagnostics
 ;; =============================================================================
-
-(defn- hex64?
-  [s]
-  (boolean (and (string? s) (re-matches #"^[0-9a-f]{64}$" s))))
 
 (defn- hex-string?
   [s]
@@ -356,7 +353,7 @@
               (not (map? meta-map))
               {:err :release-asset-corrupt :reason (str "malformed-asset-meta:" asset-key)}
 
-              (not (hex64? (:cid meta-map)))
+              (not (schema/valid-cid64-lc? (:cid meta-map)))
               {:err :release-asset-corrupt :reason (str "invalid-asset-cid:" asset-key)}
 
               (not (and (integer-number? (:size meta-map)) (>= (long (:size meta-map)) 0)))
@@ -472,15 +469,15 @@
                         str str/trim str/lower-case)
         available-cids (:available-release-cids opts)]
     (cond
-      (or (not (hex64? pinned-genesis))
-          (not (hex64? rel-genesis))
+      (or (not (schema/valid-cid64-lc? pinned-genesis))
+          (not (schema/valid-cid64-lc? rel-genesis))
           (not= pinned-genesis rel-genesis))
       (fail-result :release-genesis-missing "genesis-anchor-cid-missing-or-mismatched")
 
       (not (and (integer-number? rel-seq) (pos? (long rel-seq))))
       (fail-result :release-seq-non-monotonic "release-seq-must-be-positive-integer")
 
-      (not (hex64? hdr-cid))
+      (not (schema/valid-cid64-lc? hdr-cid))
       (fail-result :release-headers-invalid "invalid-headers-config-cid")
 
       (not (and (integer-number? bytes-at-rest) (>= (long bytes-at-rest) 0)))
@@ -518,7 +515,7 @@
                                        {:max-bytes (long max-bytes) :active-bytes (long active-bytes)})
 
                           (and (some? available-cids)
-                               (hex64? lkg-cid)
+                               (schema/valid-cid64-lc? lkg-cid)
                                (not (contains? available-cids lkg-cid)))
                           (fail-result :release-lkg-evicted
                                        (str "lkg-release-evicted:" lkg-cid)
@@ -603,9 +600,9 @@
       :max-bytes (:max-bytes opts)
       :current-seq (long (or (:current-seq opts) 0))
       :active-release nil
-      :lkg-release-cid (when (hex64? lkg) lkg)
+      :lkg-release-cid (when (schema/valid-cid64-lc? lkg) lkg)
       :lkg-release nil
-      :pinned-release-cids (cond-> #{} (hex64? lkg) (conj lkg))
+      :pinned-release-cids (cond-> #{} (schema/valid-cid64-lc? lkg) (conj lkg))
       :last-error nil
       :diagnostics {:dropped 0 :causes {} :events []}})))
 
@@ -651,8 +648,8 @@
             rel-genesis (some-> (get-field release :genesis-anchor-cid "genesis_anchor_cid" "genesis-anchor-cid")
                                 str str/trim str/lower-case)]
         (cond
-          (or (not (hex64? pinned-genesis))
-              (not (hex64? rel-genesis))
+          (or (not (schema/valid-cid64-lc? pinned-genesis))
+              (not (schema/valid-cid64-lc? rel-genesis))
               (not= pinned-genesis rel-genesis))
           (let [diag {:type :diagnose
                       :kind :release-genesis-missing
@@ -717,7 +714,7 @@
 
       (= etype :pin-lkg)
       (let [cid (some-> (:release-cid event) str str/trim str/lower-case)]
-        (if-not (hex64? cid)
+        (if-not (schema/valid-cid64-lc? cid)
           (let [diag {:type :diagnose :kind :release-lkg-evicted :reason "invalid-lkg-cid"}]
             [(-> st (assoc :last-error :release-lkg-evicted) (record-diagnose diag)) [diag]])
           [(-> st

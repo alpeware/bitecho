@@ -65,7 +65,7 @@
 
   (testing "standard-htlc-puzzle-source evaluates deliverable preimage release"
     (let [secret "bitecho-secret-deliverable-data"
-          d-hash (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes secret))))
+          d-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes secret)))
           env {:amount 1000 :receiver "alice" :payer "bob" :deliverable-hash d-hash}
           sol {:mode :preimage :preimage secret}
           res (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source sol env)]
@@ -133,7 +133,7 @@
     (let [oracle-kp (crypto/generate-keypair)
           oracle-pub (basalt/bytes->hex (:public oracle-kp))
           kernel-src "float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }"
-          kernel-hash (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes kernel-src))))
+          kernel-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes kernel-src)))
           oracle-sig (basalt/bytes->hex (crypto/sign (:private oracle-kp) (fressian/utf8->bytes kernel-src)))
           puzzle-code (str "(and (= (sha256 (get solution :uop-kernel-source)) (get env :deliverable-hash))\n"
                            "     (verify-signature \"" oracle-pub "\" (get solution :uop-kernel-source) (get solution :oracle-sig))\n"
@@ -178,7 +178,7 @@
                       (assoc-in [:ledger client-pub]
                                 (account/map->AccountState {:balance 2000 :seq 0 :deps []})))
           kernel-src "float relu(float x) { return x > 0.0f ? x : 0.0f; }"
-          kernel-hash (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes kernel-src))))
+          kernel-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes kernel-src)))
           puzzle-code "(= (get solution :secret) 42)"
           puzzle-hash (puzzle/puzzle-cid puzzle-code)
           escrow-id (escrow/compute-escrow-id client-pub author-pub 1000 kernel-hash 1 100 "test-bypass-escrow")

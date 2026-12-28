@@ -21,7 +21,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -42,7 +42,7 @@
 (defn- ed-kp
   [n]
   (let [kp (crypto/generate-keypair (seed-bytes n))
-        spki-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        spki-hex (basalt/bytes->hex (:public kp))
         pid (:principal-id (principal/derive-principal-id :ed25519 spki-hex))]
     {:public (:public kp)
      :private (:private kp)
@@ -56,7 +56,7 @@
         res (pqc/mldsa65-keygen-deterministic (seed-bytes (+ 100 n)))
         _ (assert (:ok? res) (str "mldsa65-keygen failed: " res))
         raw-pk (:public-key res)
-        spki-hex (str principal/mldsa65-spki-prefix-hex (str/lower-case (basalt/bytes->hex raw-pk)))
+        spki-hex (str principal/mldsa65-spki-prefix-hex (basalt/bytes->hex raw-pk))
         pid (:principal-id (principal/derive-principal-id :mldsa65 raw-pk))]
     {:public raw-pk
      :private (:private-key res)
@@ -75,7 +75,7 @@
               :scopes scopes}
         canon-str (data/canonical-dac-string base)
         dac-id (data/canonical-dac-id base)
-        sig (str/lower-case (basalt/bytes->hex (crypto/sign (:private anchor-kp) (fressian/utf8->bytes canon-str))))]
+        sig (basalt/bytes->hex (crypto/sign (:private anchor-kp) (fressian/utf8->bytes canon-str)))]
     (assoc base :dac-id dac-id :signature sig)))
 
 ;; =============================================================================
@@ -242,7 +242,7 @@
                                   {:network-uri net-uri :network-genesis-cid gen-cid
                                    :dac-id "vd1" :vault-id "v1" :receiver (:spki-hex recip)
                                    :amount amount :epoch epoch :nonce nonce})
-                           sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:private holder) tuple)))]
+                           sig (basalt/bytes->hex (crypto/sign-canonical (:private holder) tuple))]
                        {:dac-id "vd1" :receiver (:spki-hex recip) :amount amount :epoch epoch :nonce nonce :signature sig}))]
     (testing "valid spend, exact bps boundary, bps+1, revoked, expired, ep < issued-epoch, precedence"
       ;; Exact 10% cap (1000 of 10000) passes
@@ -291,10 +291,10 @@
                            :epoch 1}))
         rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))
         msg (fressian/utf8->bytes "quorum-payload-v1")
-        sig-ed1-raw (str/lower-case (basalt/bytes->hex (crypto/sign (:private ed1) msg)))
+        sig-ed1-raw (basalt/bytes->hex (crypto/sign (:private ed1) msg))
         proof-ed1 (:proof (principal/sign-principal-proof {:signer-alg :ed25519 :signer-pk (:spki-hex ed1) :signer-sk (:private ed1)} msg))
         proof-pqc1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)} msg (:provider pqc1)))
-        sig-ed2-raw (str/lower-case (basalt/bytes->hex (crypto/sign (:private ed2) msg)))]
+        sig-ed2-raw (basalt/bytes->hex (crypto/sign (:private ed2) msg))]
     (testing "pre-rotation Ed25519 + post-rotation ML-DSA-65 for same principal deduplicate to 1 vote"
       (let [res (principal/verify-threshold
                  [(:spki-hex ed1) (:pid pqc1) (:spki-hex ed2)]
@@ -341,11 +341,11 @@
         b1 (crypto/canonical-signing-bytes m1)
         b2 (crypto/canonical-signing-bytes m2)]
     (testing "Ed25519 raw & v1, ML-DSA-65 raw SPKI & v1, Hybrid, rotation-registry, require-pqc-identity?"
-      (let [s1-ed (str/lower-case (basalt/bytes->hex (crypto/sign (:private ed1) b1)))
-            s2-ed (str/lower-case (basalt/bytes->hex (crypto/sign (:private ed1) b2)))
-            s2-other (str/lower-case (basalt/bytes->hex (crypto/sign (:private ed2) b2)))
-            s1-pqc-raw (str/lower-case (basalt/bytes->hex (:signature (pqc/mldsa65-sign (:provider pqc1) (:private pqc1) b1))))
-            s2-pqc-raw (str/lower-case (basalt/bytes->hex (:signature (pqc/mldsa65-sign (:provider pqc1) (:private pqc1) b2))))
+      (let [s1-ed (basalt/bytes->hex (crypto/sign (:private ed1) b1))
+            s2-ed (basalt/bytes->hex (crypto/sign (:private ed1) b2))
+            s2-other (basalt/bytes->hex (crypto/sign (:private ed2) b2))
+            s1-pqc-raw (basalt/bytes->hex (:signature (pqc/mldsa65-sign (:provider pqc1) (:private pqc1) b1)))
+            s2-pqc-raw (basalt/bytes->hex (:signature (pqc/mldsa65-sign (:provider pqc1) (:private pqc1) b2)))
             p1-pqc (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)} b1 (:provider pqc1)))
             p2-pqc (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)} b2 (:provider pqc1)))
             p1-hyb (:proof (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk hyb-pk :signer-sk hyb-sk} b1 (:provider pqc1)))

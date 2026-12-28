@@ -8,21 +8,12 @@
      with counted `:diagnose` effects on any hash mismatch or corruption (Rule 5)."
   (:require [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io File]
            [java.nio.file CopyOption Files OpenOption StandardCopyOption]))
-
-(defn- valid-cid?
-  [cid]
-  (and (string? cid)
-       (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim cid))))))
-
-(defn- normalize-cid
-  [cid]
-  (when cid
-    (str/lower-case (str/trim (str cid)))))
 
 (defn- atomic-move!
   [^File tmp ^File dest]
@@ -37,24 +28,24 @@
 (defn blob-file
   "Returns the `^java.io.File` path `<store-dir>/blobs/<2-char>/<cid>` for `cid` (or `nil` if `cid` is malformed)."
   ^File [store-dir cid]
-  (let [ncid (normalize-cid cid)]
-    (when (valid-cid? ncid)
+  (let [ncid (schema/normalize-cid cid)]
+    (when (schema/normalize-cid64 ncid)
       (io/file store-dir "blobs" (subs ncid 0 2) ncid))))
 
 (defn- meta-file
   ^File [store-dir cid]
-  (let [ncid (normalize-cid cid)]
-    (when (valid-cid? ncid)
+  (let [ncid (schema/normalize-cid cid)]
+    (when (schema/normalize-cid64 ncid)
       (io/file store-dir "blobs" (subs ncid 0 2) (str ncid ".meta.edn")))))
 
 (defn write-blob!
   "Verifies `sha256(:blob/bytes) == :blob/cid` and atomically persists raw bytes + media-type metadata to disk.
    Idempotent if already present on disk. Returns `{:ok? boolean :file File :cid cid :effects [...]}`."
   [store-dir blob]
-  (let [ncid (normalize-cid (:blob/cid blob))
+  (let [ncid (schema/normalize-cid (:blob/cid blob))
         bs (:blob/bytes blob)
         media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
-    (if-not (and (valid-cid? ncid) (fressian/bytes? bs))
+    (if-not (and (schema/normalize-cid64 ncid) (fressian/bytes? bs))
       {:ok? false
        :error :malformed-blob
        :effects [{:fx/type :fx/diagnose :reason :blob-fs-malformed-write :cid ncid}]}
@@ -99,7 +90,7 @@
     (when (and f (.exists f))
       (let [meta-map (when (and mf (.exists mf))
                        (try (edn/read-string (slurp mf)) (catch Exception _ nil)))]
-        {:cid (normalize-cid cid)
+        {:cid (schema/normalize-cid cid)
          :file f
          :size (.length f)
          :media-type (or (:media-type meta-map) "application/octet-stream")}))))
@@ -108,7 +99,7 @@
   "Reads `<store-dir>/blobs/<2-char>/<cid>` from disk and verifies its SHA-256 CID before returning.
    Fails closed with counted `:diagnose` effect if missing, unreadable, or tampered on disk."
   [store-dir cid]
-  (let [ncid (normalize-cid cid)
+  (let [ncid (schema/normalize-cid cid)
         ^File f (blob-file store-dir ncid)]
     (if-not (and f (.exists f))
       {:ok? false
@@ -141,12 +132,12 @@
         existed? (boolean (and f (.exists f)))]
     (when f (try (.delete f) (catch Exception _ nil)))
     (when mf (try (.delete mf) (catch Exception _ nil)))
-    {:deleted? existed? :cid (normalize-cid cid)}))
+    {:deleted? existed? :cid (schema/normalize-cid cid)}))
 
 (defn gc-unpinned-blobs!
   "Deletes any Blob on disk under `<store-dir>/blobs/` whose CID is not in `keep-cids`."
   [store-dir keep-cids]
-  (let [keep-set (set (keep normalize-cid keep-cids))
+  (let [keep-set (set (keep schema/normalize-cid keep-cids))
         blobs-root (io/file store-dir "blobs")]
     (if-not (.exists blobs-root)
       {:deleted-count 0 :deleted []}
@@ -155,7 +146,7 @@
                 :when (.isDirectory shard)
                 ^File f (or (.listFiles shard) [])
                 :let [nm (.getName f)]
-                :when (and (.isFile f) (valid-cid? nm) (not (contains? keep-set nm)))]
+                :when (and (.isFile f) (schema/normalize-cid64 nm) (not (contains? keep-set nm)))]
           (delete-blob! store-dir nm)
           (vswap! deleted conj nm))
         {:deleted-count (count @deleted)

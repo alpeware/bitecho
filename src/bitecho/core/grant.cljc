@@ -16,6 +16,8 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.walk :as walk]))
@@ -35,15 +37,11 @@
   #{:bitecho/type :grant/id :grant/issuer :grant/network-uri :grant/genesis-cid
     :grant/subnet :grant/revoked-at-epoch :grant/reason :grant/proof})
 
-(defn- diag-fx
-  [code detail]
-  (merge {:fx/type :fx/diagnose :code code :reason code :severity :error} detail))
-
 (defn- fail-grant
   ([code] (fail-grant code nil {}))
   ([code legacy-err] (fail-grant code legacy-err {}))
   ([code legacy-err detail]
-   {:ok? false :error code :legacy-error (or legacy-err code) :effects [(diag-fx code detail)]}))
+   {:ok? false :error code :legacy-error (or legacy-err code) :effects [(fx/diag-fx code (assoc detail :reason code))]}))
 
 (defn- strict-int?
   [x]
@@ -111,10 +109,6 @@
                    q))
                (Math/floor (/ (* bal bps) 10000))))))
 
-(defn- normalize-hex-lc
-  [s]
-  (when (and (string? s) (not (str/blank? s))) (str/lower-case (str/trim s))))
-
 (defn match-path-pattern
   "Matches `:pointer/path` against ACL `:pattern` (exact, `prefix/*`, or `.../<pubkey>/*` extraction)."
   [pattern path]
@@ -132,7 +126,7 @@
           (let [rp (subs p (+ mi (count mid)))
                 sl (str/index-of rp "/")]
             (if (and sl (pos? sl) (< (inc sl) (count rp)))
-              {:matched? true :owner (normalize-hex-lc (subs rp 0 sl))}
+              {:matched? true :owner (schema/normalize-hex (subs rp 0 sl))}
               {:matched? false}))
           {:matched? false}))
       (str/ends-with? pat "/<pubkey>/*")
@@ -141,14 +135,14 @@
           (let [rp (subs p (count pre))
                 sl (str/index-of rp "/")]
             (if (and sl (pos? sl) (< (inc sl) (count rp)))
-              {:matched? true :owner (normalize-hex-lc (subs rp 0 sl))}
+              {:matched? true :owner (schema/normalize-hex (subs rp 0 sl))}
               {:matched? false}))
           {:matched? false}))
       (str/ends-with? pat "/<pubkey>")
       (let [pre (subs pat 0 (- (count pat) (count "<pubkey>")))
             owner (when (str/starts-with? p pre) (subs p (count pre)))]
         (if (and (seq owner) (nil? (str/index-of owner "/")))
-          {:matched? true :owner (normalize-hex-lc owner)}
+          {:matched? true :owner (schema/normalize-hex owner)}
           {:matched? false}))
       (str/ends-with? pat "/*") {:matched? (str/starts-with? p (subs pat 0 (dec (count pat))))}
       :else {:matched? false})))
@@ -376,7 +370,7 @@
      (if-not (:ok? v-schema)
        v-schema
        (let [expected-id (grant-id grant)
-             supplied-id (normalize-hex-lc (:grant/id grant))
+             supplied-id (schema/normalize-hex (:grant/id grant))
              sb-res (principal/signing-bytes "bitecho-grant-v1" (:grant/network-uri grant) (canonical-grant-body grant))
              issuer-canon (principal/canonical-principal-id (:grant/issuer grant) {:allow-v0? true})
              allow-v0? (not (boolean (:require-pqc-identity? opts)))]
@@ -491,7 +485,7 @@
        (let [by-id (cond (map? parent-chain) parent-chain
                          (sequential? parent-chain) (into {} (keep #(when (map? %) [(:grant/id %) %])) parent-chain)
                          :else {})
-             revoked (into #{} (keep normalize-hex-lc) (or (:revoked-ids opts) (:revoked-dac-ids opts) #{}))
+             revoked (into #{} (keep schema/normalize-hex) (or (:revoked-ids opts) (:revoked-dac-ids opts) #{}))
              enforce-anchors? (not (true? (:allow-self-signed-root? opts)))
              anchors (when enforce-anchors?
                        (into #{} (mapcat #(or (principal/identity-alias-set % (:rotation-registry opts))
@@ -722,7 +716,7 @@
      (fail-grant :app-grant-malformed)
      (let [scope (:scope app-entry)
            exp (or (:expires-at-ms app-entry) 2147483647)
-           cid (normalize-hex-lc (:cid app-entry))
+           cid (schema/normalize-hex (:cid app-entry))
            paid? (= :paid-mutation scope)]
        (if-not (and (exact-pos-int? exp)
                     (or (keyword? scope) (and (or (string? scope) (symbol? scope)) (not (str/blank? (name scope))))))
@@ -834,7 +828,7 @@
 
 (defn- valid-dac-v1-hex?
   [s]
-  (when-let [h (normalize-hex-lc s)]
+  (when-let [h (schema/normalize-hex s)]
     (boolean (and (re-matches #"[0-9a-f]+" h) (or (= 64 (count h)) (= 88 (count h)))))))
 
 (defn verify-dac-v1
@@ -880,13 +874,13 @@
              (err "dac-agent-mismatch")
 
              :else
-             (let [norm-anchor (normalize-hex-lc raw-anchor)
-                   norm-agent (normalize-hex-lc raw-agent)
+             (let [norm-anchor (schema/normalize-hex raw-anchor)
+                   norm-agent (schema/normalize-hex raw-agent)
                    iss-ep (long raw-iss)
                    exp-ep (long raw-exp)
                    max-spend (long raw-max)
                    sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes))))
-                   g-res (dac-v1->grant {:dac-id (normalize-hex-lc raw-id) :anchor-pubkey norm-anchor
+                   g-res (dac-v1->grant {:dac-id (schema/normalize-hex raw-id) :anchor-pubkey norm-anchor
                                          :agent-pubkey norm-agent :issued-epoch iss-ep
                                          :expires-epoch exp-ep :scopes sorted-scopes})
                    req-ops (when required-scope
@@ -921,9 +915,9 @@
                  (let [canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
                        expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
                        anchor-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
-                       sig-bytes (try (basalt/hex->bytes (normalize-hex-lc raw-sig)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                       sig-bytes (try (basalt/hex->bytes (schema/normalize-hex raw-sig)) (catch #?(:clj Exception :cljs :default) _ nil))]
                    (cond
-                     (not= (normalize-hex-lc raw-id) expected-id) (err "invalid-dac-id" expected-id)
+                     (not= (schema/normalize-hex raw-id) expected-id) (err "invalid-dac-id" expected-id)
                      (not (and anchor-bytes sig-bytes
                                (try (crypto/verify anchor-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
                                     (catch #?(:clj Exception :cljs :default) _ false))))
@@ -933,7 +927,7 @@
                                  :issued-epoch iss-ep :expires-epoch exp-ep
                                  :max-spend-per-epoch max-spend :scopes sorted-scopes}]
                        (assoc base :ok? true :valid? true
-                              :dac (assoc base :bitecho/type :dac :signature (normalize-hex-lc raw-sig)))))))))))
+                              :dac (assoc base :bitecho/type :dac :signature (schema/normalize-hex raw-sig)))))))))))
        (catch #?(:clj Exception :cljs :default) _ (err "malformed-dac"))))))
 
 ;; =============================================================================
@@ -1021,9 +1015,9 @@
     (let [issuer-canon (principal/canonical-principal-id (:grant/issuer rev) {:allow-v0? true})
           sub (:grant/subnet rev)]
       (cond-> rev
-        (some? (:grant/id rev)) (update :grant/id normalize-hex-lc)
+        (some? (:grant/id rev)) (update :grant/id schema/normalize-hex)
         (some? issuer-canon) (assoc :grant/issuer issuer-canon)
-        (some? (:grant/genesis-cid rev)) (update :grant/genesis-cid normalize-hex-lc)
+        (some? (:grant/genesis-cid rev)) (update :grant/genesis-cid schema/normalize-hex)
         (string? sub) (assoc :grant/subnet (str/trim sub))))))
 
 (defn canonical-revocation-body
@@ -1174,8 +1168,8 @@
            (fail-grant :grant-revocation-network-mismatch)
 
            (or (and (string? (:genesis-cid opts)) (not (str/blank? (:genesis-cid opts)))
-                    (not= (normalize-hex-lc (:genesis-cid opts)) (:grant/genesis-cid norm-rev)))
-               (and (some? target) (not= (normalize-hex-lc (:grant/genesis-cid target)) (:grant/genesis-cid norm-rev))))
+                    (not= (schema/normalize-hex (:genesis-cid opts)) (:grant/genesis-cid norm-rev)))
+               (and (some? target) (not= (schema/normalize-hex (:grant/genesis-cid target)) (:grant/genesis-cid norm-rev))))
            (fail-grant :grant-revocation-genesis-mismatch)
 
            (or (and (some? (:subnet opts)) (not (subnet-subset? (:grant/subnet norm-rev) (:subnet opts))))

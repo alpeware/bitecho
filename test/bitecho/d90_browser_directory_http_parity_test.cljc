@@ -19,25 +19,15 @@
                :cljs [cljs.test :refer-macros [async deftest is testing]])
             #?(:cljs [bitecho.browser-main :as browser-main])
             #?(:cljs [goog.object :as gobj])
-            [bitecho.basalt.core :as basalt]
             [bitecho.browser-cli :as browser-cli]
-            [bitecho.crypto :as crypto]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- make-ed-id [seed-str]
-  (let [kp (crypto/generate-keypair seed-str)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
-    {:pubkey-hex pk-hex
-     :pubkey pk-hex
-     :privkey-bytes (:private kp)
-     :public-key (:public kp)
-     :private-key (:private kp)}))
 
 (def ^:private gen-label
   (gen/elements ["alice" "bob" "simon" "prism" "nexus" "vector" "lumen" "axiom" "dev-node" "agent01"]))
@@ -127,13 +117,13 @@
 
 (deftest prop-browser-directory-lookup-http-commit-verifies-fail-closed
   (testing "Generative (Rule 1): valid authority-signed descriptors verify & cache; tampered/untrusted/HTTP errors fail closed with counted diagnostics"
-    (let [auth-id (make-ed-id "d90-dir-auth")
+    (let [auth-id (env2-h/make-ed-id "d90-dir-auth")
           res (tc/quick-check
                15
                (prop/for-all [domain gen-domain
                               nick gen-label
                               epoch (gen/choose 10 50000)]
-                             (let [subj-id (make-ed-id (str "d90-subj-" domain "-" nick "-" epoch))
+                             (let [subj-id (env2-h/make-ed-id (str "d90-subj-" domain "-" nick "-" epoch))
                                    st0 (assoc (hub-pers/init-light-state subj-id {:subnet-id "devnet.bitecho.org"})
                                               :current-epoch epoch
                                               :trusted-directory-pubkeys #{(:pubkey-hex auth-id)})
@@ -178,7 +168,7 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest test-browser-cli-exec-forwards-directory-http-post-effect
-  (let [id (make-ed-id "d90-exec-forward")
+  (let [id (env2-h/make-ed-id "d90-exec-forward")
         st0 (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
         node-state {:light-state (assoc st0 :current-epoch 100)
                     :keypair {:public-key (:public-key id)
@@ -208,9 +198,9 @@
 #?(:cljs
    (deftest test-browser-main-directory-http-post-and-get-parity
      (async done
-            (let [auth-id (make-ed-id "d90-cljs-auth")
-                  user-id (make-ed-id "d90-cljs-user")
-                  bob-id (make-ed-id "d90-cljs-bob")
+            (let [auth-id (env2-h/make-ed-id "d90-cljs-auth")
+                  user-id (env2-h/make-ed-id "d90-cljs-user")
+                  bob-id (env2-h/make-ed-id "d90-cljs-bob")
                   st0 (assoc (hub-pers/init-light-state user-id {:subnet-id "devnet.bitecho.org"})
                              :current-epoch 500
                              :trusted-directory-pubkeys #{(:pubkey-hex auth-id)})

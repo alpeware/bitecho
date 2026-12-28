@@ -14,7 +14,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
-            [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -35,7 +34,7 @@
 
 (defn- make-ed25519-signer [label]
   (let [kp (crypto/generate-keypair)
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         der (principal/derive-principal-id :ed25519 (:public kp))]
     {:label label
      :pub (:public kp)
@@ -77,9 +76,9 @@
   {:network "devnet"
    :seq seq-num
    :activate-at-epoch (+ 250000 seq-num)
-   :code-target-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 (str "cid-" seq-num))))
+   :code-target-cid (basalt/bytes->hex (det-bytes-32 (str "cid-" seq-num)))
    :target-version (str "0.24." seq-num)
-   :light-node-cid (str/lower-case (basalt/bytes->hex (det-bytes-32 (str "ln-" seq-num))))
+   :light-node-cid (basalt/bytes->hex (det-bytes-32 (str "ln-" seq-num)))
    :domains {}
    :policy-theta {}
    :author-pubkey author})

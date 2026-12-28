@@ -43,7 +43,7 @@
                               prf-out gen-bytes-32
                               epoch (gen/choose 1 500000)]
                              (let [ed-kp (crypto/pure-ed25519-keypair ed-seed)
-                                   ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+                                   ed-spki-hex (basalt/bytes->hex (:public ed-kp))
                                    ed-raw-hex (kp/normalize-pubkey-hex ed-spki-hex)
                                    prf-derived (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out})
                                    ;; Path A: Raw Ed25519 privkey bytes (e.g., YubiKey userHandle/PRF seed unlock)
@@ -109,7 +109,7 @@
 (deftest test-prf-mldsa65-rotation-fail-closed-guards
   (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "d89-guard-ed-seed"))
         ed-kp (crypto/pure-ed25519-keypair ed-seed)
-        ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+        ed-spki-hex (basalt/bytes->hex (:public ed-kp))
         prf-out (crypto/sha256 (fressian/utf8->bytes "d89-guard-prf-out"))
         prf-derived (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out})]
     (testing "Locked / nil privkey fails closed with :identity-not-unlocked (zero raw null.length exceptions)"
@@ -224,7 +224,7 @@
               (is (fn? (gobj/get bb "rotatePrincipal")) "BitechoBrowser.rotatePrincipal must be exported")
               (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "d89-cljs-ed-seed"))
                     ed-kp (crypto/pure-ed25519-keypair ed-seed)
-                    ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+                    ed-spki-hex (basalt/bytes->hex (:public ed-kp))
                     prf-out (crypto/sha256 (fressian/utf8->bytes "d89-cljs-prf-out"))
                     expected-prf (webauthn/derive-mldsa65-from-prf {:prfOutput prf-out})
                     na (atom {:keypair nil
@@ -333,7 +333,7 @@
                               has-priv? gen/boolean
                               seed gen-bytes-32]
                              (let [kp-map (crypto/pure-ed25519-keypair seed)
-                                   pub-hex (str/lower-case (basalt/bytes->hex (:public kp-map)))
+                                   pub-hex (basalt/bytes->hex (:public kp-map))
                                    st (cond-> {:anchor-pubkey pub-hex
                                                :key-mode :yubikey-discoverable}
                                         has-priv? (assoc :privkey-bytes (:private kp-map))
@@ -355,9 +355,9 @@
      (testing "lumen-0174: non-extractable PRF unlock reports unlocked + hybrid_broadcast_pqc without forging on-chain principal_id or breaking ctl transfer"
        (let [ed-seed (js/Uint8Array. (clj->js (range 11 43)))
              ed-kp (crypto/pure-ed25519-keypair ed-seed)
-             ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+             ed-spki-hex (basalt/bytes->hex (:public ed-kp))
              dest-kp (crypto/pure-ed25519-keypair (js/Uint8Array. (clj->js (range 51 83))))
-             dest-spki-hex (str/lower-case (basalt/bytes->hex (:public dest-kp)))
+             dest-spki-hex (basalt/bytes->hex (:public dest-kp))
              locked-node {:keypair {:public-key (:public ed-kp) :private-key nil}
                           :active-channels {}
                           :mesh-conns {:peers {}}

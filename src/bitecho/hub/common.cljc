@@ -12,6 +12,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.index.datalog :as read-index]
             [bitecho.physics.receipt :as receipt]
+            [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.storage.chunk-constants :as chunk-const]
             #?(:clj [clojure.data.json :as json])
@@ -38,17 +39,7 @@
   "Current default wire encoding format."
   "fressian-v1")
 
-(defn safe-map-get
-  "Safe lookup that never throws CLJS CompareError when probing keyword keys
-   on a string-keyed sorted-map (e.g. :petnames)."
-  ([m k] (safe-map-get m k nil))
-  ([m k not-found]
-   (if (map? m)
-     (try
-       (get m k not-found)
-       (catch #?(:clj Exception :cljs :default) _
-         not-found))
-     not-found)))
+(def safe-map-get "Re-export of `schema/safe-map-get`." schema/safe-map-get)
 
 (def secret-key-names
   "BIP-059-S6-5d (Lumen 464 L1 + Axiom 2896/2897/2899/2901 L1): Single-source canonical
@@ -109,23 +100,7 @@
   ([state k delta]
    (update-in state [:diagnostics k] (fnil + 0) (long delta))))
 
-(defn parse-long-safe
-  "Parses a number or string into a long safely. Returns `default-val` (default nil) on failure or nil."
-  ([v] (parse-long-safe v nil))
-  ([v default-val]
-   (cond
-     (integer? v) (long v)
-     (number? v) #?(:clj (if (Double/isFinite (double v)) (long v) default-val)
-                    :cljs (if (js/Number.isFinite v) (js/Math.trunc v) default-val))
-     (string? v) (try
-                   #?(:clj (Long/parseLong (str/trim v))
-                      :cljs (let [s (str/trim v)]
-                              (if (re-matches #"^[+-]?\d+$" s)
-                                (let [n (js/parseInt s 10)]
-                                  (if (js/Number.isSafeInteger n) n default-val))
-                                default-val)))
-                   (catch #?(:clj Exception :cljs :default) _ default-val))
-     :else default-val)))
+(def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
 
 (defn parse-json-str
   "Pure JSON parser across JVM and CLJS returning nil on malformed input."

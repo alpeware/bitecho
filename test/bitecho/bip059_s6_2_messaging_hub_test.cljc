@@ -17,7 +17,7 @@
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -25,16 +25,6 @@
 
 (def ^:private test-genesis-cid
   (apply str (repeat 64 "b")))
-
-(defn- make-test-identity
-  [seed-str]
-  (let [kp (crypto/generate-keypair seed-str)
-        raw-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pub-hex (if (= 64 (count raw-hex))
-                  (str "302a300506032b6570032100" raw-hex)
-                  raw-hex)]
-    {:pubkey-hex pub-hex
-     :privkey (:private kp)}))
 
 (defn- make-light-state
   [{:keys [pubkey-hex]} & [{:keys [subnet-id] :or {subnet-id "bitecho.org/welcome-01"}}]]
@@ -49,8 +39,8 @@
   prop-messaging-hub-broadcast-dedup-and-parity 25
   (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 12)))
                  text (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")) 2 24)))]
-                (let [alice (make-test-identity (str "s6-2-alice-" slug))
-                      bob (make-test-identity (str "s6-2-bob-" slug))
+                (let [alice (env2-h/make-spki-identity (str "s6-2-alice-" slug))
+                      bob (env2-h/make-spki-identity (str "s6-2-bob-" slug))
                       sub "bitecho.org/welcome-01"
                       a-st (make-light-state alice {:subnet-id sub})
                       b-st (make-light-state bob {:subnet-id sub})
@@ -98,8 +88,8 @@
   (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
                  port (gen/choose 1024 65530)
                  sig-seq (gen/choose 1 50)]
-                (let [alice (make-test-identity (str "s6-2-p2p-a-" slug))
-                      bob (make-test-identity (str "s6-2-p2p-b-" slug))
+                (let [alice (env2-h/make-spki-identity (str "s6-2-p2p-a-" slug))
+                      bob (env2-h/make-spki-identity (str "s6-2-p2p-b-" slug))
                       sid-leg (hub-msg/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
                       sid-hub (hub-msg/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
                       cand-str (str "udp://198.51.100.10:" port)
@@ -136,8 +126,8 @@
 
 (deftest messaging-hub-e2ee-keybox-rotation-and-cleartext-reject-test
   (testing "key-epoch 1 -> 2 outbound E2EE broadcast, encrypted receive, and cleartext rejection with 0 double-counting"
-    (let [alice (make-test-identity "s6-2-e2ee-alice")
-          bob (make-test-identity "s6-2-e2ee-bob")
+    (let [alice (env2-h/make-spki-identity "s6-2-e2ee-alice")
+          bob (env2-h/make-spki-identity "s6-2-e2ee-bob")
           sub "chat/s6-2-e2ee"
           k1 (crypto/sha256 (basalt/hex->bytes (apply str (repeat 64 "1"))))
           k2 (crypto/sha256 (basalt/hex->bytes (apply str (repeat 64 "2"))))
@@ -183,7 +173,7 @@
 (deftest messaging-hub-ingress-gating-and-diag-conservation-test
   (testing "H1: :hub.msg/exec rejects untrusted #{:wire :rpc :mcp} ingress fail-closed without mutating hub slice"
     (is (contains? schema/verb-registry :hub.msg/exec))
-    (let [alice (make-test-identity "s6-2-ingress")
+    (let [alice (env2-h/make-spki-identity "s6-2-ingress")
           st0 (make-light-state alice)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] st0)]
       (doseq [bad-ing [:wire :rpc :mcp]]

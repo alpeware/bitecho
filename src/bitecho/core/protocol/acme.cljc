@@ -14,11 +14,7 @@
   #?(:clj  (bit-and (long (aget ^bytes bs (int idx))) 0xff)
      :cljs (bit-and (aget bs idx) 0xff)))
 
-(defn vec->bytes
-  "Converts a sequence of unsigned/signed byte integers into a native byte array (`byte[]` or `Uint8Array`)."
-  [coll]
-  #?(:clj  (byte-array (map unchecked-byte coll))
-     :cljs (js/Uint8Array. (clj->js (map #(bit-and % 0xff) coll)))))
+(def vec->bytes "Re-export of `fressian/to-byte-array`." fressian/to-byte-array)
 
 (defn bytes->uvec
   "Converts a native byte array into a vector of unsigned byte integers (`0..255`)."

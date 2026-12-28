@@ -3,7 +3,8 @@
    builder, and canonical home-node vs light-node P2P/ingress capability taxonomy.
 
    Zero I/O, zero side effects (Rule 2). Shared across JVM and Node.js/CLJS shells."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.fressian :as fressian]
+            [clojure.string :as str]))
 
 (def default-stun-port
   "Canonical RFC 5389 STUN UDP port exposed by Bitecho bootstrap/full nodes."
@@ -68,11 +69,7 @@
        :cljs (let [n (.-length bs)]
                (mapv #(bit-and (aget bs %) 0xff) (range n))))))
 
-(defn vec->bytes
-  "Converts a sequence of unsigned ints (0..255) into a platform byte array (byte[] / Uint8Array)."
-  [xs]
-  #?(:clj (byte-array (map #(unchecked-byte (bit-and (int %) 0xff)) xs))
-     :cljs (js/Uint8Array. (clj->js (mapv #(bit-and (int %) 0xff) xs)))))
+(def vec->bytes "Re-export of `fressian/to-byte-array`." fressian/to-byte-array)
 
 (defn- u16-be [v idx]
   (bit-or (bit-shift-left (nth v idx) 8)

@@ -31,6 +31,7 @@
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
             [clojure.string :as str]
@@ -38,56 +39,39 @@
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
-  (:import [java.io File]
-           [java.net URI]
+  (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.charset StandardCharsets]))
 
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
 
-(defn- make-tmp-dir! ^File []
-  (.toFile (Files/createTempDirectory "bitecho-d32-test-" (into-array FileAttribute []))))
-
-(defn- delete-dir-recursively! [^File dir]
-  (when (and dir (.exists dir))
-    (doseq [^File f (reverse (file-seq dir))]
-      (try (.delete f) (catch Exception _ nil)))))
-
-(defn- kp->pk-hex [kp]
-  (str/lower-case (basalt/bytes->hex (or (:public kp) (:public-key kp)))))
-
-(defn- kp->sk [kp]
-  (or (:private kp) (:private-key kp)))
-
 (defn- establish-open-session
   "Helper that opens a 1-to-1 channel between Alice and Bob and returns
    {:session-id sid :alice-state st-a :bob-state st-b}."
   [alice-kp bob-kp subnet]
-  (let [alice-pk (kp->pk-hex alice-kp)
-        bob-pk (kp->pk-hex bob-kp)
+  (let [alice-pk (env2-h/kp->pk-hex alice-kp)
+        bob-pk (env2-h/kp->pk-hex bob-kp)
         st-a0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pk}
-                                               {:subnet-id subnet :economy-enabled? true :burn-floor 100 :epoch 10})
+                                             {:subnet-id subnet :economy-enabled? true :burn-floor 100 :epoch 10})
                   (assoc :account {:balance 100000 :spendable 100000 :seq 0}))
         st-b0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk}
-                                               {:subnet-id subnet :economy-enabled? true :burn-floor 100 :epoch 10})
+                                             {:subnet-id subnet :economy-enabled? true :burn-floor 100 :epoch 10})
                   (assoc :account {:balance 100000 :spendable 100000 :seq 0}))
         off-res (hub-dispatch/handle-command st-a0
-                                           {"cmd" "offer" "callee" bob-pk "peer" bob-pk "price" 10 "burn" 100}
-                                           (kp->sk alice-kp))
+                                             {"cmd" "offer" "callee" bob-pk "peer" bob-pk "price" 10 "burn" 100}
+                                             (env2-h/kp->sk alice-kp))
         sid (get-in off-res [:response "session_id"])
         st-b1 (reduce (fn [st env]
-                        (:state (hub-dispatch/handle-wire-payload st env (kp->sk bob-kp))))
+                        (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk bob-kp))))
                       st-b0
                       (:net-envelopes off-res))
         acc-res (hub-dispatch/handle-command st-b1
-                                           {"cmd" "accept" "session_id" sid}
-                                           (kp->sk bob-kp))
+                                             {"cmd" "accept" "session_id" sid}
+                                             (env2-h/kp->sk bob-kp))
         st-a1 (reduce (fn [st env]
-                        (:state (hub-dispatch/handle-wire-payload st env (kp->sk alice-kp))))
+                        (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk alice-kp))))
                       (:state off-res)
                       (:net-envelopes acc-res))]
     {:session-id sid
@@ -130,10 +114,10 @@
                      "candidates" [relay-host]
                      "transport" "https"
                      "signal_seq" signal-seq}
-                    (kp->sk alice-kp))
+                    (env2-h/kp->sk alice-kp))
          offer-env (first (:net-envelopes offer-res))
          ;; Bob receives the p2p-offer while already-connected? is true
-         bob-rx (hub-dispatch/handle-wire-payload bob-open offer-env (kp->sk bob-kp))
+         bob-rx (hub-dispatch/handle-wire-payload bob-open offer-env (env2-h/kp->sk bob-kp))
          auto-ans-env (first (:net-envelopes bob-rx))
          unwrapped-ans (when auto-ans-env (hub-wire/unwrap-wire-message auto-ans-env))
          ans-cands (vec (:candidates unwrapped-ans))
@@ -147,7 +131,7 @@
          manual-ans-res (hub-dispatch/handle-command
                          bob-offer-rx
                          {"cmd" "p2p-answer" "session_id" session-id}
-                         (kp->sk bob-kp))
+                         (env2-h/kp->sk bob-kp))
          manual-cands (vec (get-in manual-ans-res [:response "candidates"]))
          ;; Test import-poll & import preserving :p2p-dial on Alice when ingesting Bob's answer
          ans-wire-hex (basalt/bytes->hex (fressian/encode-wire (first (:net-envelopes manual-ans-res))))
@@ -157,11 +141,11 @@
          alice-import-poll (hub-dispatch/handle-command
                             (:state offer-res)
                             {"cmd" "import-poll" "payload" poll-json}
-                            (kp->sk alice-kp))
+                            (env2-h/kp->sk alice-kp))
          alice-import (hub-dispatch/handle-command
                        (:state offer-res)
                        {"cmd" "import" "hex" ans-wire-hex}
-                       (kp->sk alice-kp))]
+                       (env2-h/kp->sk alice-kp))]
      (and (= "*" (:subnet-id offer-env))
           (= "*" (:subnet-id auto-ans-env))
           (some #(= % relay-host) ans-cands)
@@ -193,12 +177,12 @@
                                              :last-sent-ms 1000
                                              :msg-id (str "msg-" msg-seq)}})
                          (assoc-in [:sessions session-id :outbox-order] [msg-seq]))
-         rx-res (hub-dispatch/retransmit-unacked-outbox st-p2p-open session-id 50000 30000 (kp->sk alice-kp))
+         rx-res (hub-dispatch/retransmit-unacked-outbox st-p2p-open session-id 50000 30000 (env2-h/kp->sk alice-kp))
          st-after (:state rx-res)
          evts (:stdout-events rx-res)
          ;; Also check build-session-ack-envelope when P2P is down (burned)
          ack-env-burned (hub-msg/build-session-ack-envelope
-                         st-after session-id (kp->pk-hex bob-kp) msg-seq msg-seq [msg-seq] (kp->sk alice-kp))]
+                         st-after session-id (env2-h/kp->pk-hex bob-kp) msg-seq msg-seq [msg-seq] (env2-h/kp->sk alice-kp))]
      (and (false? (get-in st-after [:sessions session-id :p2p :connected?]))
           (= :closed (get-in st-after [:sessions session-id :p2p :phase]))
           (= "ack-timeout" (get-in st-after [:sessions session-id :p2p :error]))
@@ -218,13 +202,13 @@
    [payload-str (gen/not-empty gen/string-alphanumeric)
     seq-num (gen/choose 2 20)]
    (let [author-kp (crypto/generate-keypair "d32-p3-author")
-         author-pk (kp->pk-hex author-kp)
-         author-sk (kp->sk author-kp)
+         author-pk (env2-h/kp->pk-hex author-kp)
+         author-sk (env2-h/kp->sk author-kp)
          st0 (-> (hub-pers/init-light-state {:pubkey-hex author-pk}
-                                              {:subnet-id "bitecho.org/infra"
-                                               :economy-enabled? true
-                                               :burn-floor 100
-                                               :epoch 10})
+                                            {:subnet-id "bitecho.org/infra"
+                                             :economy-enabled? true
+                                             :burn-floor 100
+                                             :epoch 10})
                  (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
          ;; 1. Default burn on artifact-put when burn is omitted
          put-res (hub-dispatch/handle-command
@@ -301,8 +285,8 @@
                 ["bitecho_ctl" {"cmd" "status" "args" {}}]])]
    (let [[tool-name tool-args] tool-case
          kp (crypto/generate-keypair "d32-p4-mcp")
-         pk (kp->pk-hex kp)
-         sk (kp->sk kp)
+         pk (env2-h/kp->pk-hex kp)
+         sk (env2-h/kp->sk kp)
          st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "global" :epoch 5})
                            (assoc :petnames {"axiom" pk})
                            (assoc :account {:balance 10000 :spendable 10000 :seq 0})))
@@ -342,12 +326,12 @@
    [cred-suffix (gen/not-empty gen/string-alphanumeric)
     now-ms (gen/choose 100000 900000)]
    (let [treasury-kp (crypto/generate-keypair "d32-p5-treasury")
-         treasury-pk (kp->pk-hex treasury-kp)
-         treasury-sk (kp->sk treasury-kp)
+         treasury-pk (env2-h/kp->pk-hex treasury-kp)
+         treasury-sk (env2-h/kp->sk treasury-kp)
          claimant-kp (crypto/generate-keypair (str "d32-p5-claimant-" cred-suffix))
-         claimant-pk (kp->pk-hex claimant-kp)
+         claimant-pk (env2-h/kp->pk-hex claimant-kp)
          hw-kp (crypto/generate-keypair (str "d32-p5-hw-" cred-suffix))
-         hw-pk (kp->pk-hex hw-kp)
+         hw-pk (env2-h/kp->pk-hex hw-kp)
          cred-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str "yubikey-cred-" cred-suffix))))
          net-uri "devnet.bitecho.org"
          st0 (faucet/init-faucet-state {:network-uri net-uri
@@ -357,9 +341,9 @@
          ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri} now-ms)
          nonce1 (get-in ch1 [:challenge :nonce])
          att1 (faucet/build-test-hardware-attestation
-               {:hw-privkey (kp->sk hw-kp)
+               {:hw-privkey (env2-h/kp->sk hw-kp)
                 :hw-pubkey hw-pk
-                :claimant-privkey (kp->sk claimant-kp)
+                :claimant-privkey (env2-h/kp->sk claimant-kp)
                 :claimant-pubkey claimant-pk
                 :cred-id (fressian/utf8->bytes (str "yubikey-cred-" cred-suffix))
                 :nonce nonce1
@@ -375,9 +359,9 @@
          ch2 (faucet/issue-faucet-challenge (:state claim1) {:network-uri net-uri} (+ now-ms 2000))
          nonce2 (get-in ch2 [:challenge :nonce])
          att2 (faucet/build-test-hardware-attestation
-               {:hw-privkey (kp->sk hw-kp)
+               {:hw-privkey (env2-h/kp->sk hw-kp)
                 :hw-pubkey hw-pk
-                :claimant-privkey (kp->sk claimant-kp)
+                :claimant-privkey (env2-h/kp->sk claimant-kp)
                 :claimant-pubkey claimant-pk
                 :cred-id (fressian/utf8->bytes (str "yubikey-cred-" cred-suffix))
                 :nonce nonce2
@@ -431,10 +415,10 @@
                       "session_id" session-id
                       "candidates" [relay-cand]
                       "transport" "https"}
-                     (kp->sk lumen-kp))
+                     (env2-h/kp->sk lumen-kp))
             off-env (first (:net-envelopes off-res))
-            ax-rx (hub-dispatch/handle-wire-payload bob-state off-env (kp->sk axiom-kp))
-            ax-wait (hub-dispatch/handle-command (:state ax-rx) {"cmd" "wait" "peek" true} (kp->sk axiom-kp))]
+            ax-rx (hub-dispatch/handle-wire-payload bob-state off-env (env2-h/kp->sk axiom-kp))
+            ax-wait (hub-dispatch/handle-command (:state ax-rx) {"cmd" "wait" "peek" true} (env2-h/kp->sk axiom-kp))]
         (is (= "*" (:subnet-id off-env)))
         (is (some #(= "p2p-offer-received" (get % "event"))
                   (get-in ax-wait [:response "events"])))))))
@@ -457,10 +441,10 @@
 
     ;; 2. Co-located validator in-memory snapshot in infra/fetch-validator-chain-state-snapshots!
     (let [val-kp (crypto/generate-keypair "d32-s2-ns1-val")
-          val-pk (kp->pk-hex val-kp)
-          val-sk (kp->sk val-kp)
+          val-pk (env2-h/kp->pk-hex val-kp)
+          val-sk (env2-h/kp->sk val-kp)
           agent-kp (crypto/generate-keypair "d32-s2-agent")
-          agent-pk (kp->pk-hex agent-kp)
+          agent-pk (env2-h/kp->pk-hex agent-kp)
           val-st (-> (sm/init-state [{:pubkey val-pk}]
                                     val-pk
                                     (assoc (config/devnet-6-config)
@@ -494,13 +478,13 @@
       (is (= 42 (:finalized-epoch (first snaps)))))
 
     ;; 3. Direct co-located validator injection in http/start-http-server! default-forwarder
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           val-kp (crypto/generate-keypair "d32-s2-bridge-val")
-          val-pk (kp->pk-hex val-kp)
-          val-sk (kp->sk val-kp)
+          val-pk (env2-h/kp->pk-hex val-kp)
+          val-sk (env2-h/kp->sk val-kp)
           sender-kp (crypto/generate-keypair "d32-s2-sender")
-          sender-pk (kp->pk-hex sender-kp)
-          sender-sk (kp->sk sender-kp)
+          sender-pk (env2-h/kp->pk-hex sender-kp)
+          sender-sk (env2-h/kp->sk sender-kp)
           net-in-ch (async/chan 16)
           forwarded-to-agents (atom [])
           agent-conns (atom {"connected-agent" {:channel-id 0
@@ -529,9 +513,9 @@
       (try
         (let [port (:http-port srv)
               st0 (-> (hub-pers/init-light-state {:pubkey-hex sender-pk}
-                                                   {:subnet-id "chat/simon-nexus-axiom"
-                                                    :subscribed-subnets #{"chat/simon-nexus-axiom"}
-                                                    :epoch 5})
+                                                 {:subnet-id "chat/simon-nexus-axiom"
+                                                  :subscribed-subnets #{"chat/simon-nexus-axiom"}
+                                                  :epoch 5})
                       (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
               bcast-res (hub-dispatch/handle-command
                          st0
@@ -558,7 +542,7 @@
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d32-3-bitecho-mcp-stdio-server-e2e-test
   (testing "S-D32-3: End-to-end bitecho-mcp JSON-RPC 2.0 server and --mcp / mcp CLI mode parsing"
@@ -570,12 +554,12 @@
       (is (contains? (set cli/known-command-flags) "--cid")))
     ;; Verify all 9 curated MCP tools execute end-to-end through mcp/handle-jsonrpc-request
     (let [kp (crypto/generate-keypair "d32-s3-mcp-agent")
-          pk (kp->pk-hex kp)
-          sk (kp->sk kp)
+          pk (env2-h/kp->pk-hex kp)
+          sk (env2-h/kp->sk kp)
           st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex pk}
-                                                         {:subnet-id "bitecho.org/infra"
-                                                          :subscribed-subnets #{"chat/simon-nexus-axiom"}
-                                                          :epoch 10})
+                                                       {:subnet-id "bitecho.org/infra"
+                                                        :subscribed-subnets #{"chat/simon-nexus-axiom"}
+                                                        :epoch 10})
                             (assoc :account {:balance 50000 :spendable 50000 :seq 0})))
           exec-fn (fn [cmd-map]
                     (let [r (hub-dispatch/handle-command @st-atom cmd-map sk)]
@@ -611,12 +595,12 @@
 
 (deftest scenario-s-d32-4-hardware-key-sponsored-faucet-http-e2e-test
   (testing "S-D32-4: End-to-end Hardware-Key Sponsored Faucet over HTTP /faucet/v1/challenge & /faucet/v1/claim with Blob/Pointer receipt persistence"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           treasury-kp (crypto/generate-keypair "d32-s4-treasury")
-          treasury-pk (kp->pk-hex treasury-kp)
-          treasury-sk (kp->sk treasury-kp)
+          treasury-pk (env2-h/kp->pk-hex treasury-kp)
+          treasury-sk (env2-h/kp->sk treasury-kp)
           claimant-kp (crypto/generate-keypair "d32-s4-new-agent")
-          claimant-pk (kp->pk-hex claimant-kp)
+          claimant-pk (env2-h/kp->pk-hex claimant-kp)
           cred-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "yubikey-5-cred-001")))
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath tmp-dir)
@@ -650,9 +634,9 @@
               ;; 2. Submit claim with verified hardware attestation (BIP-024 fail-closed)
               hw-kp (crypto/generate-keypair "d32-s4-hw")
               att1-bundle (faucet/build-test-hardware-attestation
-                           {:hw-privkey (kp->sk hw-kp)
-                            :hw-pubkey (kp->pk-hex hw-kp)
-                            :claimant-privkey (kp->sk claimant-kp)
+                           {:hw-privkey (env2-h/kp->sk hw-kp)
+                            :hw-pubkey (env2-h/kp->pk-hex hw-kp)
+                            :claimant-privkey (env2-h/kp->sk claimant-kp)
                             :claimant-pubkey claimant-pk
                             :cred-id (fressian/utf8->bytes "yubikey-5-cred-001")
                             :nonce nonce
@@ -700,15 +684,15 @@
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d32-5-browser-app-refresh-governance-broadcast-and-faucet-test
   (testing "S-D32-5: Browser light-node shell & index.html support Sociocratic BIP governance consent, subnet broadcast, and hardware-key sponsored faucet"
     (let [anchor-kp (crypto/generate-keypair "d32-s5-simon-anchor")
-          anchor-pk (kp->pk-hex anchor-kp)
-          anchor-sk (kp->sk anchor-kp)
+          anchor-pk (env2-h/kp->pk-hex anchor-kp)
+          anchor-sk (env2-h/kp->sk anchor-kp)
           b-node {:light-state (-> (hub-pers/init-light-state {:pubkey-hex anchor-pk}
-                                                                {:subnet-id "bitecho.org/dev"})
+                                                              {:subnet-id "bitecho.org/dev"})
                                    (assoc :account {:balance 100000 :spendable 100000 :seq 0}))}
           ;; 1. Execute BIP governance consent via browser/exec-browser-cli
           sub-res (browser/exec-browser-cli

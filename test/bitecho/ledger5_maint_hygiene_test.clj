@@ -9,7 +9,6 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.governance.integrity :as integrity]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -17,17 +16,12 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.shell.infra :as shell-infra]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- make-kp
-  [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:pub (str/lower-case (fressian/bytes->hex (:public kp)))
-     :priv (:private kp)}))
 
 (def ^:private gen-hex-char
   (gen/elements (vec "0123456789abcdef")))
@@ -42,8 +36,8 @@
 (defspec ^{:doc "MAINT-DIR-THRESHOLD-1: default-infra-policy dir/* rule matches between core/infra.cljc and shell/infra.clj with :threshold 1."}
   prop-shell-infra-dir-threshold-parity 30
   (prop/for-all [seed (gen/choose 1 1000)]
-                (let [a1 (:pub (make-kp (str "dir-a1-" seed)))
-                      a2 (:pub (make-kp (str "dir-a2-" seed)))
+                (let [a1 (:pub (env2-h/make-kp-pub-priv (str "dir-a1-" seed)))
+                      a2 (:pub (env2-h/make-kp-pub-priv (str "dir-a2-" seed)))
                       core-pol (core-infra/default-infra-policy {:trust-anchors #{a1 a2}})
                       shell-pol (shell-infra/default-infra-policy {:trust-anchors #{a1 a2}})
                       core-dir (some #(when (= "dir/*" (:pattern %)) %) (:subnet/path-acl core-pol))
@@ -62,8 +56,8 @@
   prop-subnet-gate-rejects-revoked-dac-ids 40
   (prop/for-all [iss (gen/choose 50 150)
                  admission (gen/elements [:dac :mtls-cert])]
-                (let [anchor (make-kp (str "rev-anc-" iss "-" (name admission)))
-                      agent (make-kp (str "rev-agt-" iss "-" (name admission)))
+                (let [anchor (env2-h/make-kp-pub-priv (str "rev-anc-" iss "-" (name admission)))
+                      agent (env2-h/make-kp-pub-priv (str "rev-agt-" iss "-" (name admission)))
                       cur-ep (+ iss 5)
                       dac (hub-econ/create-dac (:priv anchor)
                                                {:anchor-pubkey (:pub anchor)
@@ -105,7 +99,7 @@
 (defspec ^{:doc "MAINT-VERIFY-POINTER-DIAGNOSE: invalid pointers fail closed with counted :rejected-pointers and :diagnose in both apply-pointer and exec-artifact-get."}
   prop-verify-pointer-failure-diagnostics 30
   (prop/for-all [bad-seq (gen/choose 1 50)]
-                (let [pub-kp (make-kp (str "vp-pub-" bad-seq))
+                (let [pub-kp (env2-h/make-kp-pub-priv (str "vp-pub-" bad-seq))
                       st0 (hub-pers/init-light-state {:pubkey (:pub pub-kp) :privkey-bytes (:priv pub-kp)}
                                                      {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                       blob (data/make-blob (fressian/utf8->bytes "hello") "text/plain")
@@ -175,7 +169,7 @@
 (defspec ^{:doc "MAINT-CAPABILITY-LIST-TRUNCATION: plan-capability-list-readthrough-entries enforces 32-entry cap and increments :capability-list-readthrough-truncated on overflow."}
   prop-capability-list-readthrough-truncation-counter 40
   (prop/for-all [total-n (gen/choose 0 60)]
-                (let [kp (make-kp (str "cap-list-" total-n))
+                (let [kp (env2-h/make-kp-pub-priv (str "cap-list-" total-n))
                       st0 (hub-pers/init-light-state {:pubkey (:pub kp) :privkey-bytes (:priv kp)}
                                                      {:subnet-id "global" :economy-enabled? false})
                       entries (mapv (fn [i] {:id i}) (range total-n))
@@ -216,9 +210,9 @@
       (is (contains? shell-infra/default-dev-signers expected))))
 
   (testing "core/infra and shell/infra authorize Prism for doc-blog-signers paths and preserve Prism on merge-upgraded-policy"
-    (let [anchor-kp (make-kp "prism-acl-anchor")
-          cold-kp (make-kp "prism-acl-cold")
-          prism-kp (make-kp "prism-acl-prism")
+    (let [anchor-kp (env2-h/make-kp-pub-priv "prism-acl-anchor")
+          cold-kp (env2-h/make-kp-pub-priv "prism-acl-cold")
+          prism-kp (env2-h/make-kp-pub-priv "prism-acl-prism")
           anchor-pk (:pub anchor-kp)
           cold-pk (:pub cold-kp)
           prism-pk (:pub prism-kp)

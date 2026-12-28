@@ -31,6 +31,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.schema :as schema]
             [bitecho.shell.identity-shared :as identity-shared]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
@@ -49,12 +50,9 @@
 ;; 1. Single-Authority Atom Cursors & Pure State-Pair Stepper
 ;; =============================================================================
 
-(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 (defn- map-get [m sk kk] (or (get m sk) (kk m)))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
-
 (def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
 (def init-atom-cursor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/init-atom-cursor!)
 (def make-io-cell "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-io-cell)
@@ -192,7 +190,7 @@
                           (:record %))
                        effects)]
     (when (seq wal-recs)
-      (when-not (non-blank-str? state-dir)
+      (when-not (schema/non-blank-str? state-dir)
         (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
                         {:error :service-gateway-wal-invalid-state-dir
                          :state-dir state-dir})))
@@ -210,16 +208,16 @@
   (let [pol (service-gw/resolve-native-datalog-gateway-policy cfg)]
     (when (:enabled? pol)
       (let [raw-sd (if (contains? cfg :state-dir) (:state-dir cfg) default-state-dir)
-            _ (when-not (non-blank-str? raw-sd)
+            _ (when-not (schema/non-blank-str? raw-sd)
                 (throw (ex-info "Cannot enable service gateway: blank or invalid :state-dir"
                                 {:error :service-gateway-invalid-state-dir
                                  :state-dir raw-sd})))
             pqc-signer (identity->server-mldsa65-signer ident)
-            pqc-pid (when (and pqc-signer (non-blank-str? (:principal-id pqc-signer)))
+            pqc-pid (when (and pqc-signer (schema/non-blank-str? (:principal-id pqc-signer)))
                       (:principal-id pqc-signer))
             prov-pk (or pqc-pid (:pubkey-hex ident) (:pubkey ident))
             prov-sk (or (:privkey-bytes ident) (:privkey ident) (:private ident))
-            _ (when-not (or pqc-pid (and (non-blank-str? prov-pk) (some? prov-sk)))
+            _ (when-not (or pqc-pid (and (schema/non-blank-str? prov-pk) (some? prov-sk)))
                 (throw (ex-info "Cannot enable service gateway: missing provider signing key"
                                 {:error :service-gateway-missing-provider-key})))
             wal-lines (or (when load-wal-lines-fn (load-wal-lines-fn raw-sd)) [])
@@ -227,7 +225,7 @@
                        :signing-configured? true
                        :role (or (:node-role cfg) (:role cfg) :relay)}
             {:keys [state diagnostics]} (if (seq wal-lines)
-                                          (pipeline/replay-wal-lines init-opts wal-lines (long0 now-ms))
+                                          (pipeline/replay-wal-lines init-opts wal-lines (schema/long0 now-ms))
                                           {:state (pipeline/init-pipeline-state init-opts) :diagnostics []})
             spec (service-gw/make-native-datalog-service-spec
                   (cond-> {:advertise? (:advertise? pol)
@@ -339,7 +337,7 @@
      (and (some? tls-secret) (fressian/bytes? tls-secret) (pos? (fressian/count-bytes tls-secret)))
      tls-secret
 
-     (non-blank-str? tls-secret)
+     (schema/non-blank-str? tls-secret)
      (decode-secret-string tls-secret preserve-utf8-string?)
 
      (and (some? tls-secret-file) read-file-fn)
@@ -358,7 +356,7 @@
     (and (some? secret) (fressian/bytes? secret) (pos? (fressian/count-bytes secret)))
     (crypto/sha256 secret)
 
-    (non-blank-str? secret)
+    (schema/non-blank-str? secret)
     (crypto/sha256 (fressian/utf8->bytes secret))
 
     :else
@@ -719,7 +717,7 @@
 (defn next-agent-conn-generation
   "Computes the next strictly monotonic generation number (`>= 1`) above all entries in `conns-map`."
   [conns-map]
-  (inc (long (reduce max 0 (map #(long0 (:generation %)) (vals (or conns-map {})))))))
+  (inc (long (reduce max 0 (map #(schema/long0 (:generation %)) (vals (or conns-map {})))))))
 
 (defn build-agent-unwrap-opts
   "Builds canonical options map for `unwrap-authenticated-agent-event` from node config `cfg`."
@@ -805,10 +803,10 @@
 (defn compute-counter-rate-deltas
   "Computes non-negative counter deltas between `prev-rates` (or `nil`) and `cur-rates`."
   [prev-rates cur-rates]
-  (let [next-rates (into {} (map (fn [[k v]] [k (long0 v)])) cur-rates)
+  (let [next-rates (into {} (map (fn [[k v]] [k (schema/long0 v)])) cur-rates)
         deltas (into {} (map (fn [[k v]]
                                [k (if prev-rates
-                                    (max 0 (- v (long0 (get prev-rates k))))
+                                    (max 0 (- v (schema/long0 (get prev-rates k))))
                                     0)]))
                      next-rates)]
     {:deltas deltas :next-rates next-rates}))
@@ -817,16 +815,16 @@
   "Computes next strictly monotonic telemetry pointer sequence above `prev-seq`, `prev-on-chain`, and epoch seconds."
   ([prev-seq now-ms] (next-monotonic-telemetry-seq prev-seq now-ms 0))
   ([prev-seq now-ms prev-on-chain]
-   (max (inc (long0 prev-seq))
-        (inc (long0 prev-on-chain))
-        (quot (long0 now-ms) 1000))))
+   (max (inc (schema/long0 prev-seq))
+        (inc (schema/long0 prev-on-chain))
+        (quot (schema/long0 now-ms) 1000))))
 
 (defn build-node-telemetry-runtime-summary
   "Builds canonical runtime-summary telemetry map from sampled memory, event-loop lag, and snapshot metrics."
   [{:keys [rss-bytes heap-used-bytes heap-total-bytes heap-slope-bytes-per-min
            v8-heap-headroom-pct lag-samples rtm runtime]}]
-  (let [cpu-ms (long0 (:snapshot-encode-cpu-ms rtm))
-        wall-ms (long0 (:snapshot-encode-wall-ms rtm))
+  (let [cpu-ms (schema/long0 (:snapshot-encode-cpu-ms rtm))
+        wall-ms (schema/long0 (:snapshot-encode-wall-ms rtm))
         ratio-eval (status-core/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
     {:rss-bytes rss-bytes
      :heap-used-bytes heap-used-bytes
@@ -835,7 +833,7 @@
      :v8-heap-headroom-pct v8-heap-headroom-pct
      :event-loop-lag-p99-ms (obs/p99-ms lag-samples)
      :event-loop-lag-max-ms (if (seq lag-samples) (double (apply max lag-samples)) 0.0)
-     :last-snapshot-encode-ms (long0 (:last-snapshot-encode-ms rtm))
+     :last-snapshot-encode-ms (schema/long0 (:last-snapshot-encode-ms rtm))
      :snapshot-encode-cpu-ms cpu-ms
      :snapshot-encode-wall-ms wall-ms
      :snapshot-encode-cpu-wall-ratio (:ratio ratio-eval)
@@ -964,8 +962,8 @@
         idempotent? (boolean (and (not accepted?)
                                   existing
                                   (= (:pointer/target existing) (:pointer/target ptr))
-                                  (>= (long0 (:pointer/seq existing))
-                                      (long0 (:pointer/seq ptr)))))]
+                                  (>= (schema/long0 (:pointer/seq existing))
+                                      (schema/long0 (:pointer/seq ptr)))))]
     (cond
       accepted?
       {:status 200
@@ -1028,25 +1026,12 @@
 ;; Wave 27A: Pure /relay/v1/*, /directory/v1/* & /faucet/v1/* Shared Helpers
 ;; =============================================================================
 
-(defn- parse-long-safe
-  [v default-val]
-  (if (nil? v)
-    default-val
-    (let [s (str/trim (str v))]
-      (if (str/blank? s)
-        default-val
-        (try
-          #?(:clj (Long/parseLong s)
-             :cljs (let [n (js/parseInt s 10)]
-                     (if (js/isNaN n) default-val (long n))))
-          (catch #?(:clj Exception :cljs :default) _ default-val))))))
-
 (defn- parse-long-strict
   [v]
   (when (some? v)
     (let [s (str/trim (str v))]
       (if (re-matches #"-?\d+" s)
-        (parse-long-safe s :invalid)
+        (schema/parse-long-safe s :invalid)
         :invalid))))
 
 (defn- first-present-key
@@ -1115,14 +1100,14 @@
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))
         pop (parse-relay-pop-inputs body-json query-params hdr)
-        since-seq (parse-long-safe (first-present-key body-json query-params hdr ["since_seq" "since-seq"] "x-bitecho-since-seq") 0)
-        since-bseq (parse-long-safe (first-present-key body-json query-params hdr ["since_broadcast_seq" "since-broadcast-seq"] "x-bitecho-since-broadcast-seq") 0)
+        since-seq (schema/parse-long-safe (first-present-key body-json query-params hdr ["since_seq" "since-seq"] "x-bitecho-since-seq") 0)
+        since-bseq (schema/parse-long-safe (first-present-key body-json query-params hdr ["since_broadcast_seq" "since-broadcast-seq"] "x-bitecho-since-broadcast-seq") 0)
         raw-wait (first-present-key body-json query-params hdr ["wait_ms" "wait-ms" "timeout_ms" "timeout-ms"] "x-bitecho-wait-ms")
         parsed-wait (parse-long-strict raw-wait)
         raw-subs (or (get body-json "subnets") (get query-params "subnets") (hdr "x-bitecho-subnets"))
         subs (let [v (cond
                        (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
-                       (non-blank-str? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
+                       (schema/non-blank-str? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
                        :else nil)]
                (when (seq v) v))]
     (assoc pop
@@ -1133,7 +1118,7 @@
            :parsed-wait parsed-wait
            :invalid-wait? (or (= parsed-wait :invalid)
                               (and (number? parsed-wait) (or (neg? parsed-wait) (> parsed-wait 25000))))
-           :wait-ms-clamped (min 25000 (max 0 (parse-long-safe raw-wait 0))))))
+           :wait-ms-clamped (min 25000 (max 0 (schema/parse-long-safe raw-wait 0))))))
 
 (defn build-relay-poll-wakeup-response
   "Builds canonical `/relay/v1/poll` JSON response map after a long-poll waiter wakes or times out."
@@ -1163,8 +1148,8 @@
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))]
     (assoc (parse-relay-pop-inputs body-json query-params hdr)
-           :ack-seq (parse-long-safe (first-present-key body-json query-params hdr ["ack_seq" "ack-seq" "up_to_seq" "up-to-seq"] "x-bitecho-ack-seq") 0)
-           :ack-broadcast-seq (parse-long-safe (first-present-key body-json query-params hdr ["ack_broadcast_seq" "ack-broadcast-seq"] "x-bitecho-ack-broadcast-seq") 0))))
+           :ack-seq (schema/parse-long-safe (first-present-key body-json query-params hdr ["ack_seq" "ack-seq" "up_to_seq" "up-to-seq"] "x-bitecho-ack-seq") 0)
+           :ack-broadcast-seq (schema/parse-long-safe (first-present-key body-json query-params hdr ["ack_broadcast_seq" "ack-broadcast-seq"] "x-bitecho-ack-broadcast-seq") 0))))
 
 (defn parse-relay-chain-state-inputs
   "Pure cross-platform parser for `/relay/v1/chain-state` body, query params, and HTTP headers."
@@ -1176,7 +1161,7 @@
      :op (or (get body-json "op") (get query-params "op"))
      :signer (or (get body-json "signer") (get query-params "signer") (hdr "x-bitecho-signer"))
      :sig (or (get body-json "sig") (get body-json "signature") (get query-params "sig") (hdr "x-bitecho-signature"))
-     :epoch (when (some? ep-raw) (parse-long-safe ep-raw 0))
+     :epoch (when (some? ep-raw) (schema/parse-long-safe ep-raw 0))
      :local-only? (contains? #{"true" "1"}
                              (str/lower-case (str (or (get body-json "local_only")
                                                       (get body-json "local-only")
@@ -1199,7 +1184,7 @@
   "Countersigns a validated directory PoP, constructs its descriptor blob, and signs its record pointer."
   [{:keys [rt inst net-uri ptr-path pop-map current-epoch now-ms fressian? encode-json-bytes-fn pqc-signer mldsa65-provider]}]
   (let [sid (or (get-in inst [:policy :subnet/id]) net-uri)
-        prev-seq (long0 (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]))
+        prev-seq (schema/long0 (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]))
         resolved-auth (core-infra/resolve-directory-authority rt)
         kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid)))
         auth-priv (or (:auth-priv resolved-auth) (:private kp))
@@ -1310,7 +1295,7 @@
              :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
              :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
              :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
-             :epoch (long0 epoch)}
+             :epoch (schema/long0 epoch)}
       (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
       (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
       (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
@@ -1359,7 +1344,7 @@
     (when (and rel-path (not (str/blank? rel-path)))
       (let [eff-query (or query-str inline-query)
             qcid (some-> (get (core-infra/parse-query-params eff-query) "cid") str str/trim)
-            im-cid (when (non-blank-str? if-match)
+            im-cid (when (schema/non-blank-str? if-match)
                      (-> if-match str/trim (str/replace #"^\"|\"$" "") str/lower-case))
             pinned-cid (or (when (and qcid (core-infra/valid-cid? qcid)) (core-infra/normalize-cid qcid))
                            (when (and im-cid (core-infra/valid-cid? im-cid)) (core-infra/normalize-cid im-cid)))
@@ -1411,7 +1396,7 @@
                   (let [[d seg] (str/split raw #"/" 2)] [(or domain d d0) seg])
                   [(or domain d0) raw])]
     {:net-uri net :path p
-     :candidates (when (non-blank-str? p)
+     :candidates (when (schema/non-blank-str? p)
                    [(str "dir/" net "/" p) (str "dir/" p) (str "directory/" p ".json")])}))
 
 (defn rpc-pointer-get
@@ -1547,7 +1532,7 @@
 (defn build-app-redirect-response
   "Canonical `/app` (301) and `/onboard`/`/onboarding`/`/chat` (302) redirect descriptor preserving `?query`."
   [raw-path query-str]
-  (let [loc (if (non-blank-str? query-str) (str "/app/?" query-str) "/app/")]
+  (let [loc (if (schema/non-blank-str? query-str) (str "/app/?" query-str) "/app/")]
     (cond
       (= raw-path "/app")
       {:status 301 :headers {"Location" loc "Cache-Control" "public, max-age=86400" "Content-Type" "text/plain; charset=utf-8"}
@@ -1634,9 +1619,9 @@
   "Resolves effective `:max-chunk-store-bytes` from config maps and runs `chunk-const/evaluate-chunk-quota`."
   [{:keys [committed-bytes staged-unhashed-bytes incoming-bytes config rt-config]}]
   (chunk-const/evaluate-chunk-quota
-   {:committed-bytes (long0 committed-bytes)
-    :staged-unhashed-bytes (long0 staged-unhashed-bytes)
-    :incoming-bytes (long0 incoming-bytes)
+   {:committed-bytes (schema/long0 committed-bytes)
+    :staged-unhashed-bytes (schema/long0 staged-unhashed-bytes)
+    :incoming-bytes (schema/long0 incoming-bytes)
     :max-quota-bytes (or (get-in config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes config)
                          (get-in rt-config [:http :max-chunk-store-bytes]) (:max-chunk-store-bytes rt-config)
                          chunk-const/default-infra-chunk-quota-bytes)}))
@@ -1707,7 +1692,7 @@
         path-ct (core-infra/content-type-for-file fallback-name)
         ct (cond (and (string? raw-ct) (not (str/blank? raw-ct)) (not (contains? core-infra/default-extension-media-types raw-ct))) raw-ct
                  (not= path-ct "application/octet-stream") path-ct
-                 (non-blank-str? raw-ct) raw-ct
+                 (schema/non-blank-str? raw-ct) raw-ct
                  :else "application/octet-stream")
         etag (str "\"" cid "\"")
         auth-hdrs (cond-> (merge {} extra-headers)
@@ -1763,7 +1748,7 @@
             sorted-eps (->> snaps (filter #(contains? agreed-set (map-get % "validator_pubkey" :validator-pubkey)))
                             (keep #(map-get % "finalized_epoch" :finalized-epoch)) (map long) sort vec)
             agreed (if (seq sorted-eps) (nth sorted-eps (max 0 (- (count sorted-eps) q-thresh)))
-                       (long0 (get-in q-res [:snapshot :finalized-epoch])))]
+                       (schema/long0 (get-in q-res [:snapshot :finalized-epoch])))]
         (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
           {:ok? false :error :validator-epoch-regressive :current cur-ep :proposed agreed
            :diagnose {:type :diagnose :reason :validator-epoch-regressive :current cur-ep :proposed agreed}}
@@ -1844,7 +1829,7 @@
 
          :rx-v2
          (let [pid (:peer-id evt)
-               root (when (non-blank-str? pid)
+               root (when (schema/non-blank-str? pid)
                       (str/lower-case (str/trim pid)))
                caps (or (:env2-peer-caps base) {})
                caps' (cond
@@ -2001,13 +1986,13 @@
   "Formats server Envelope v2 counters into the canonical Gate G-A (Wave 49b) wire JSON keys."
   [metrics-map]
   (let [m (if (map? metrics-map) metrics-map {})]
-    {"env2_tx_count" (long0 (:env2-tx-count m))
-     "env2_rx_count" (long0 (:env2-rx-count m))
-     "env2_rejected_count" (long0 (:env2-rejected-count m))
-     "env2_v1_wire_retired_count" (long0 (:env2-v1-wire-retired-count m))
-     "env2_forbidden_wire_backref" (long0 (:env2-forbidden-wire-backref m))
-     "env2_sign_failed" (long0 (:env2-sign-failed m))
-     "wire_bounds_exceeded" (long0 (:wire-bounds-exceeded m))}))
+    {"env2_tx_count" (schema/long0 (:env2-tx-count m))
+     "env2_rx_count" (schema/long0 (:env2-rx-count m))
+     "env2_rejected_count" (schema/long0 (:env2-rejected-count m))
+     "env2_v1_wire_retired_count" (schema/long0 (:env2-v1-wire-retired-count m))
+     "env2_forbidden_wire_backref" (schema/long0 (:env2-forbidden-wire-backref m))
+     "env2_sign_failed" (schema/long0 (:env2-sign-failed m))
+     "wire_bounds_exceeded" (schema/long0 (:wire-bounds-exceeded m))}))
 
 (defn format-validator-env2-statusz-suffix
   "Formats canonical key=value counter tokens for validator text `/statusz`."
@@ -2023,7 +2008,7 @@
 
 (defn- normalize-peer-host
   [raw]
-  (when (non-blank-str? raw)
+  (when (schema/non-blank-str? raw)
     (-> (str/lower-case (str/trim raw))
         (str/replace #"^https?://" "")
         (str/split #"/" 2)
@@ -2033,7 +2018,7 @@
 
 (defn- strip-ed25519-spki-prefix
   [pk]
-  (when (non-blank-str? pk)
+  (when (schema/non-blank-str? pk)
     (let [s (str/lower-case (str/trim pk))]
       (if (and (= 88 (count s)) (str/starts-with? s principal/ed25519-spki-prefix-hex))
         (subs s 24)
@@ -2045,7 +2030,7 @@
                  (string? entry) entry
                  (map? entry) (map-get entry "principal_id" :principal-id)
                  :else nil)]
-    (if (non-blank-str? direct)
+    (if (schema/non-blank-str? direct)
       (str/trim direct)
       (when (map? entry)
         (when-let [pk (or (:pubkey entry) (:pubkey-hex entry) (get entry "pubkey"))]
@@ -2055,7 +2040,7 @@
                     (when (map? vm)
                       (when-let [ve (or (get vm pk-lc) (get vm raw64))]
                         (let [pid (if (string? ve) ve (map-get ve "principal_id" :principal-id))]
-                          (when (non-blank-str? pid)
+                          (when (schema/non-blank-str? pid)
                             (str/trim pid))))))
                   val-keys-maps)))))))
 
@@ -2066,7 +2051,7 @@
    2-hop `:cluster :nodes :pubkey` SPKI -> raw-64 `:validator-keys` join) so outbound
    `select-outbound-wire-version` matches `:env2-peer-caps` learned via authenticated `:rx-v2`."
   [raw-peer-id cfg live-state env2-metrics]
-  (when (non-blank-str? raw-peer-id)
+  (when (schema/non-blank-str? raw-peer-id)
     (let [raw-norm (str/lower-case (str/trim raw-peer-id))
           caps (or (:env2-peer-caps env2-metrics) {})]
       (if (contains? caps raw-norm)
@@ -2122,9 +2107,9 @@
              :envelope-v2-pin-enforce? (if (contains? pol :envelope-v2-pin-enforce?) (boolean (:envelope-v2-pin-enforce? pol)) true)}
       signer (assoc :mldsa65-signer signer)
       (seq caps) (assoc :env2-state {:emit-v2? emit? :peer-caps caps})
-      (non-blank-str? eff-peer-id) (assoc :peer-id eff-peer-id)
+      (schema/non-blank-str? eff-peer-id) (assoc :peer-id eff-peer-id)
       (some? peer-supports-v2?) (assoc :peer-supports-v2? (boolean peer-supports-v2?))
-      (non-blank-str? eff-net) (assoc :net-uri eff-net)
+      (schema/non-blank-str? eff-net) (assoc :net-uri eff-net)
       (integer? epoch) (assoc :epoch (long epoch))
       (true? skip-wire-bytes?) (assoc :skip-wire-bytes? true))))
 
@@ -2201,7 +2186,7 @@
     (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
       (let [snd (:sender u)]
         {:unwrapped u :wire-version :v2 :effects (:effects u-res)
-         :metric-event {:type :rx-v2 :peer-id snd :authenticated? (boolean (non-blank-str? snd))}})
+         :metric-event {:type :rx-v2 :peer-id snd :authenticated? (boolean (schema/non-blank-str? snd))}})
       (let [err-kw (:error u-res)
             retired? (= :env2-v1-wire-retired err-kw)
             eff-err (cond retired? :env2-v1-wire-retired
@@ -2299,7 +2284,7 @@
 (defn build-https-redirect-location
   "Pure 308 HTTPS redirect URL builder from `Host` header, default domain, port, and raw URL."
   [host-hdr default-domain bound-https-port raw-url]
-  (let [raw-host (if (non-blank-str? host-hdr) host-hdr (or default-domain "localhost"))
+  (let [raw-host (if (schema/non-blank-str? host-hdr) host-hdr (or default-domain "localhost"))
         host (first (str/split (str raw-host) #":"))
         port-suf (if (and bound-https-port (not= (long bound-https-port) 443))
                    (str ":" bound-https-port)
@@ -2346,7 +2331,7 @@
                         :ewma-rtt-ms 0.0
                         :finalized-epoch fin-ep})
                      peers)
-        rel-seq (long0 (get-in sub [:data :pointers ["bitecho.org/infra" "web/app/release"] :pointer/seq]))]
+        rel-seq (schema/long0 (get-in sub [:data :pointers ["bitecho.org/infra" "web/app/release"] :pointer/seq]))]
     (incident/build-status-snapshot
      {:finalized-epoch fin-ep
       :release-seq rel-seq
@@ -2378,7 +2363,7 @@
               :node_id (name (or node-id :ns3))
               :role (name (or (:role le) :standalone))
               :leader (str (or (:leader-id le) :none))
-              :term (long0 (:term le))
+              :term (schema/long0 (:term le))
               :epoch fin-ep
               :finalized_epoch fin-ep
               :healthy (count (or (:healthy-nodes le) #{}))
@@ -2428,8 +2413,8 @@
               (merge
                (into {:runtime (:runtime shell-summaries) :http (:http shell-summaries)
                       :dns (:dns shell-summaries) :smtp (:smtp shell-summaries)
-                      :snapshot_encode_cpu_ms (long0 (:snapshot-encode-cpu-ms rt-metrics))
-                      :snapshot_encode_wall_ms (long0 (:snapshot-encode-wall-ms rt-metrics))
+                      :snapshot_encode_cpu_ms (schema/long0 (:snapshot-encode-cpu-ms rt-metrics))
+                      :snapshot_encode_wall_ms (schema/long0 (:snapshot-encode-wall-ms rt-metrics))
                       :snapshot_encode_cpu_wall_ratio (:snapshot-encode-cpu-wall-ratio rt-metrics)
                       :cpu_throttle_suspected (boolean (:cpu-throttle-suspected? rt-metrics))
                       :ab_dedup_cache_hits (long (get ab-dm :ab-dedup-cache-hits 0))
@@ -2476,12 +2461,12 @@
                                    :attributed-array-buffers-bytes :unattributed-array-buffers-bytes
                                    :unattributed-ab-pct :unattributed-rss-bytes-heuristic])
       :storage {:state-bytes (long (:last-snapshot-bytes rt-metrics 0))
-                :cache-bytes (long0 hot-blob-bytes)
+                :cache-bytes (schema/long0 hot-blob-bytes)
                 :cache-entries (count (or (:entries blob-store) {}))
-                :cache-budget-bytes (long0 (:max-hot-bytes blob-store))}
+                :cache-budget-bytes (schema/long0 (:max-hot-bytes blob-store))}
       :defense (defense/defense-status-summary
                  (:defense-state rt-metrics)
-                 {:relay-legs-active (long0 live-agent-conns-cnt)
+                 {:relay-legs-active (schema/long0 live-agent-conns-cnt)
                   :now-ms now-ms})
       :storage-rpc-metering (transport-rpc/storage-metering-status-summary
                              storage-metering-state
@@ -2527,14 +2512,14 @@
   "Builds canonical `:relay-ack` reducer event from `parse-relay-ack-inputs` result."
   [m current-epoch now-ms]
   (cond-> (build-relay-auth-event :relay-ack m [:ack-seq] current-epoch now-ms)
-    (pos? (long0 (:ack-broadcast-seq m))) (assoc :ack-broadcast-seq (:ack-broadcast-seq m))))
+    (pos? (schema/long0 (:ack-broadcast-seq m))) (assoc :ack-broadcast-seq (:ack-broadcast-seq m))))
 
 (defn merge-cached-chain-state-snapshots
   "Merges freshly fetched validator snapshots with non-stale (<60s) cached snapshots, fresh-wins."
   [v-snaps cached now-ms]
   (if (and (< (count v-snaps) 4)
            cached
-           (< (- (long now-ms) (long0 (:cached-at-ms cached))) 60000))
+           (< (- (long now-ms) (schema/long0 (:cached-at-ms cached))) 60000))
     (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
           cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
       (vec (vals (merge cached-by-val fresh-by-val))))
@@ -2547,7 +2532,7 @@
     (cond-> {"ok" true
              "pubkey" pubkey
              "snapshots" (vec (or snapshots []))
-             "min_signaling_burn" (long0 min-signaling-burn)
+             "min_signaling_burn" (schema/long0 min-signaling-burn)
              "bootstrap" bootstrap}
       include-runtime-tip? (assoc "epoch" (or epoch 1)
                                   "tip_seq" (or tip-seq 0)
@@ -2556,7 +2541,7 @@
      :pubkey pubkey
      :snapshots (vec (or snapshots []))
      :epoch (long (or epoch 1))
-     :min_signaling_burn (long0 min-signaling-burn)
+     :min_signaling_burn (schema/long0 min-signaling-burn)
      :bootstrap bootstrap}))
 
 (defn execute-relay-send-body!
@@ -2737,10 +2722,10 @@
 (defn build-validator-telemetry-metrics
   "Pure validator telemetry digest metric-map builder for `start-validator-telemetry-publisher!`."
   [st rtm peers-up conn-diag]
-  (let [failed-now (long0 (:failed-receipts-count st))
-        verr-now (long0 (:validator-event-error-count rtm))]
-    {:head-epoch (long0 (:epoch st))
-     :finalized-epoch (long0 (:last-executed-finalized-epoch st))
+  (let [failed-now (schema/long0 (:failed-receipts-count st))
+        verr-now (schema/long0 (:validator-event-error-count rtm))]
+    {:head-epoch (schema/long0 (:epoch st))
+     :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))
      :rate-counters {:failed failed-now :verr verr-now}
      :service-counters-fn
      (fn [d]
@@ -2750,26 +2735,26 @@
         :failed-receipts-last-60s (:failed d)
         :validator-event-errors verr-now
         :validator-event-errors-last-60s (:verr d)
-        :notarized-count (+ (count (:notarized-blocks st)) (long0 (:pruned-notarized-count st)))
-        :finalized-count (+ (count (:finalized-blocks st)) (long0 (:pruned-finalized-count st)))})
+        :notarized-count (+ (count (:notarized-blocks st)) (schema/long0 (:pruned-notarized-count st)))
+        :finalized-count (+ (count (:finalized-blocks st)) (schema/long0 (:pruned-finalized-count st)))})
      :defense-counters
      {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) 0))
       :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) 0))
-      :corrupt-block-depth-repaired (long0 (get-in st [:diagnostics :corrupt-block-depth-repaired]))}}))
+      :corrupt-block-depth-repaired (schema/long0 (get-in st [:diagnostics :corrupt-block-depth-repaired]))}}))
 
 (defn build-infra-telemetry-metrics
   "Pure infra telemetry digest metric-map builder for `start-infra-telemetry-publisher!`."
   [inst vst rtm conn-diag rt-shell active-waiters]
-  (let [failed-now (long0 (:failed-receipts-count vst))
-        verr-now (long0 (:validator-event-error-count rtm))
-        http-5xx-now (long0 (:http-5xx-count rtm))]
+  (let [failed-now (schema/long0 (:failed-receipts-count vst))
+        verr-now (schema/long0 (:validator-event-error-count rtm))
+        http-5xx-now (schema/long0 (:http-5xx-count rtm))]
     {:head-epoch (long (or (:epoch vst) (:epoch inst) 0))
      :finalized-epoch (long (or (:last-executed-finalized-epoch vst) (:epoch inst) 0))
      :rate-counters {:failed failed-now :verr verr-now :http-5xx http-5xx-now}
      :service-counters-fn
      (fn [d]
        {:pointer-count (count (get-in inst [:data :pointers] {}))
-        :poll-count (long0 (get-in rtm [:poll-telemetry :poll-count]))
+        :poll-count (schema/long0 (get-in rtm [:poll-telemetry :poll-count]))
         :active-waiters active-waiters
         :http-5xx-last-60s (:http-5xx d)
         :validator-event-errors verr-now

@@ -4,6 +4,8 @@
    test.check generative properties."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             #?(:clj [clojure.data.fressian :as data-fressian])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -398,4 +400,58 @@
                  "Decoded :sig from Node Buffer slab MUST have exact-size ArrayBuffer")
              (is (not (identical? (.-buffer sig) (.-buffer wire-slab)))
                  "Decoded :sig MUST NOT pin the 64 KiB wire slab ArrayBuffer")))))))
+
+(defspec ^{:doc "Generative invariants for consolidated schema and fx helpers."}
+  prop-consolidated-schema-helpers
+  40
+  (for-all [n gen/small-integer
+            s gen/string-alphanumeric
+            k gen/keyword
+            hex-chars (gen/vector (gen/elements (seq "0123456789abcdefABCDEF")) 64)]
+           (let [cid-raw (apply str hex-chars)
+                 sm (sorted-map "alpha" 1 "beta" 2)
+                 d-fx (fx/diag-fx :test-code {:n n})
+                 f-fx (fx/fail-diag :test-err {:n n})]
+             (and (= (long n) (schema/long0 n))
+                  (= 0 (schema/long0 nil))
+                  (= (long n) (schema/parse-long-safe (str " " n " ")))
+                  (= :fallback (schema/parse-long-safe "not-a-num" :fallback))
+                  (= 1 (schema/safe-map-get sm "alpha"))
+                  (= :miss (schema/safe-map-get sm k :miss))
+                  (schema/valid-cid64? cid-raw)
+                  (= (schema/normalize-hex cid-raw) (schema/normalize-cid64 (str " " cid-raw " ")))
+                  (schema/valid-cid64-lc? (schema/normalize-cid64 cid-raw))
+                  (= (boolean (seq s)) (schema/non-blank-str? s))
+                  (= :fx/diagnose (:fx/type d-fx))
+                  (= :test-code (:code d-fx))
+                  (false? (:ok? f-fx))
+                  (= :fx/diagnose (get-in f-fx [:diagnose :fx/type]))))))
+
+(defspec ^{:doc "Generative invariants for consolidated fressian binary helpers."}
+  prop-consolidated-binary-helpers
+  40
+  (for-all [xs (gen/vector (gen/choose 0 255) 0 48)
+            ys (gen/vector (gen/choose 0 255) 0 48)
+            s gen/string-ascii]
+           (let [bx (fressian/to-byte-array xs)
+                 by (fressian/to-byte-array ys)
+                 joined (fressian/concat-bytes bx by)
+                 n1 (count xs)
+                 n2 (count ys)
+                 s1 (fressian/slice-bytes joined 0 n1)
+                 s2 (fressian/slice-bytes-len joined n1 n2)
+                 u8-bytes (fressian/utf8->bytes s)]
+             (and (= xs (fressian/to-byte-seq bx))
+                  (= xs (fressian/to-byte-seq s1))
+                  (= ys (fressian/to-byte-seq s2))
+                  (= (fressian/count-bytes u8-bytes) (fressian/utf8-byte-len s))
+                  (every? true? (map-indexed #(= %2 (fressian/byte-at bx %1)) xs))
+                  (if (>= n1 4)
+                    (= (fressian/u32 (xs 0) (xs 1) (xs 2) (xs 3))
+                       (fressian/read-u32-be bx 0))
+                    true)
+                  (if (>= n1 2)
+                    (= (fressian/u16 (xs 0) (xs 1))
+                       (fressian/read-u16-be bx 0))
+                    true)))))
 

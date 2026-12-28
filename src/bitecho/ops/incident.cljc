@@ -2,7 +2,8 @@
   "Pure Sans-IO incident postmortem schema validator (`:bitecho/incident-postmortem-v1`),
    compact public `GET /status` snapshot builder, and sliding-window IP rate limiter (BIP-018 Track 4).
    Conforms strictly to AGENTS.md Rules 1, 2, and 5."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 (def postmortem-schema-id
   "Canonical schema identifier for Bitecho blameless incident postmortem EDN records."
@@ -28,14 +29,6 @@
   "Retry-After header duration (seconds) returned on HTTP 429."
   5)
 
-(defn- non-blank-str?
-  [v]
-  (and (string? v) (not (str/blank? v))))
-
-(defn- valid-cid64?
-  [v]
-  (and (string? v) (boolean (re-matches #"[0-9a-f]{64}" (str/lower-case (str/trim v))))))
-
 (defn validate-postmortem-record
   "Validates a `:bitecho/incident-postmortem-v1` EDN record.
    Returns `{:ok? bool :errors [...] :diagnostics [...]}` with counted `:diagnose` effects on failure."
@@ -48,16 +41,16 @@
           (and (map? rec) (not= postmortem-schema-id (:schema rec)))
           (conj :invalid-schema-id)
 
-          (and (map? rec) (not (non-blank-str? (:incident-id rec))))
+          (and (map? rec) (not (schema/non-blank-str? (:incident-id rec))))
           (conj :missing-incident-id)
 
           (and (map? rec) (not (contains? valid-severities (:severity rec))))
           (conj :invalid-severity)
 
-          (and (map? rec) (not (non-blank-str? (:window-utc rec))))
+          (and (map? rec) (not (schema/non-blank-str? (:window-utc rec))))
           (conj :missing-window-utc)
 
-          (and (map? rec) (not (non-blank-str? (:window-cst rec))))
+          (and (map? rec) (not (schema/non-blank-str? (:window-cst rec))))
           (conj :missing-window-cst)
 
           (and (map? rec) (not (and (number? (:detection-lag-min rec))
@@ -80,10 +73,10 @@
                      (empty? hyps)
                      (not (every? (fn [h]
                                     (and (map? h)
-                                         (non-blank-str? (:claim h))
+                                         (schema/non-blank-str? (:claim h))
                                          (contains? #{:verified :falsified} (:status h))
                                          (or (= :verified (:status h))
-                                             (non-blank-str? (:falsifier h)))))
+                                             (schema/non-blank-str? (:falsifier h)))))
                                   hyps)))))
           (conj :invalid-hypotheses)
 
@@ -93,8 +86,8 @@
                      (empty? items)
                      (not (every? (fn [a]
                                     (and (map? a)
-                                         (non-blank-str? (:bip-id a))
-                                         (non-blank-str? (:invariant-test a))))
+                                         (schema/non-blank-str? (:bip-id a))
+                                         (schema/non-blank-str? (:invariant-test a))))
                                   items)))))
           (conj :invalid-action-items)
 
@@ -102,7 +95,7 @@
                (let [cids (:evidence-cids rec)]
                  (or (not (vector? cids))
                      (empty? cids)
-                     (not (every? valid-cid64? cids)))))
+                     (not (every? schema/normalize-cid64 cids)))))
           (conj :invalid-evidence-cids))
         diags (mapv (fn [err]
                       {:type :diagnose
@@ -152,7 +145,7 @@
         window-ms (long (or (:window-ms st) default-status-window-ms))
         retry-sec (long (or (:retry-after-sec st) default-status-retry-after-sec))
         now (long (or now-ms 0))
-        norm-ip (if (non-blank-str? ip) (str/trim ip) "unknown")
+        norm-ip (if (schema/non-blank-str? ip) (str/trim ip) "unknown")
         cutoff (- now window-ms)
         prev-ts (get-in st [:buckets norm-ip] [])
         active-ts (filterv #(> (long %) cutoff) prev-ts)]

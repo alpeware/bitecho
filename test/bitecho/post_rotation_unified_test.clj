@@ -21,6 +21,7 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -28,31 +29,7 @@
 
 (def ^:private stub-dsa (pqc/default-mldsa65-provider))
 
-(defn- make-rotated-identity
-  "Creates an Ed25519 + ML-DSA-65 identity and signed §2.4 rotation-continuity record."
-  [_seed-str epoch]
-  (let [ed-kp (crypto/generate-keypair)
-        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
-        mldsa-kp (pqc/mldsa65-keygen stub-dsa)
-        mldsa-pk-hex (basalt/bytes->hex (:public-key mldsa-kp))
-        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key mldsa-kp)))
-        rot-rec (:record (principal/sign-rotation-record
-                          {:prev-principal-id ed-pub-hex
-                           :prev-signer {:signer-alg :ed25519
-                                         :signer-pk (:public ed-kp)
-                                         :signer-sk (:private ed-kp)}
-                           :new-principal-id pid
-                           :new-signer {:signer-alg :mldsa65
-                                        :signer-pk (:public-key mldsa-kp)
-                                        :signer-sk (:private-key mldsa-kp)}
-                           :epoch epoch}
-                          stub-dsa))]
-    {:ed-kp ed-kp
-     :ed-pub-hex ed-pub-hex
-     :mldsa-kp mldsa-kp
-     :mldsa-pk-hex mldsa-pk-hex
-     :principal-id pid
-     :rotation-record rot-rec}))
+(defn- make-rotated-identity [_seed-str epoch] (env2-h/make-rotated-identity stub-dsa epoch))
 
 ;; =============================================================================
 ;; Part 1: Pure Idempotent Ledger Migration (`INV-C1` Δ=0)

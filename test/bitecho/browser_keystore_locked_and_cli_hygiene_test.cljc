@@ -19,7 +19,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.shell.browser :as browser]
-            [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -37,7 +36,7 @@
   "Deterministic or fresh Ed25519 keypair + derived addresses for tests."
   []
   (let [kp (crypto/generate-keypair)
-        spki-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        spki-hex (basalt/bytes->hex (:public kp))
         raw-hex (if (= 88 (count spki-hex))
                   (subs spki-hex 24)
                   spki-hex)

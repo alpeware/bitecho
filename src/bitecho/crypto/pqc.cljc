@@ -278,23 +278,6 @@
                    false)
                  true)))))
 
-(defn- concat-bytes
-  [a b]
-  #?(:clj (let [^bytes ba a
-                ^bytes bb b
-                na (alength ba)
-                nb (alength bb)
-                out (byte-array (+ na nb))]
-            (System/arraycopy ba 0 out 0 na)
-            (System/arraycopy bb 0 out na nb)
-            out)
-     :cljs (let [na (.-length a)
-                 nb (.-length b)
-                 out (js/Uint8Array. (+ na nb))]
-             (.set out a 0)
-             (.set out b na)
-             out)))
-
 (defn combine-hybrid-shared-secret
   "BIP-047 §4.1.2 hybrid secret combiner:
    `ikm = x25519_ss (32 B) || mlkem768_ss (32 B)`
@@ -331,7 +314,7 @@
      :diagnose {:fx/type :fx/diagnose :reason :pqc-combiner-invalid-input :detail :invalid-session-id}}
 
     :else
-    (let [ikm (concat-bytes x25519-ss mlkem768-ss)
+    (let [ikm (fressian/concat-bytes x25519-ss mlkem768-ss)
           salt (fressian/utf8->bytes (str session-id))
           info (fressian/utf8->bytes hybrid-v2-hkdf-info)
           ss (hkdf-sha256-fn ikm salt info 32)]
@@ -373,7 +356,7 @@
      (let [n (alength ek-bytes)
            spki-bytes (cond
                         (= n mlkem768-spki-ek-bytes) ek-bytes
-                        (= n mlkem768-ek-bytes) (concat-bytes mlkem768-spki-header ek-bytes)
+                        (= n mlkem768-ek-bytes) (fressian/concat-bytes mlkem768-spki-header ek-bytes)
                         :else nil)]
        (when spki-bytes
          (let [kf (KeyFactory/getInstance "ML-KEM-768")]
@@ -888,7 +871,7 @@
      (let [n (alength pk-bytes)
            spki-bytes (cond
                         (= n mldsa65-spki-pk-bytes) pk-bytes
-                        (= n mldsa65-pk-bytes) (concat-bytes mldsa65-spki-header pk-bytes)
+                        (= n mldsa65-pk-bytes) (fressian/concat-bytes mldsa65-spki-header pk-bytes)
                         :else nil)]
        (when spki-bytes
          (let [kf (KeyFactory/getInstance "ML-DSA-65")]
@@ -1398,7 +1381,7 @@
         (let [domain (fressian/utf8->bytes "bitecho-pid-v1|")
               tag #?(:clj (byte-array [(unchecked-byte 0x02)])
                      :cljs (js/Uint8Array. #js [0x02]))
-              buf (concat-bytes (concat-bytes (concat-bytes domain tag) ed-raw) dsa-raw)]
+              buf (fressian/concat-bytes (fressian/concat-bytes (fressian/concat-bytes domain tag) ed-raw) dsa-raw)]
           (fressian/bytes->hex (sha256-fn buf)))))
 
     (and (map? pk-or-map) (= :mldsa65 (:sig-alg pk-or-map)))
@@ -1406,7 +1389,7 @@
       (let [domain (fressian/utf8->bytes "bitecho-pid-v1|")
             tag #?(:clj (byte-array [(unchecked-byte 0x03)])
                    :cljs (js/Uint8Array. #js [0x03]))
-            buf (concat-bytes (concat-bytes domain tag) dsa-raw)]
+            buf (fressian/concat-bytes (fressian/concat-bytes domain tag) dsa-raw)]
         (fressian/bytes->hex (sha256-fn buf))))
 
     (and (map? pk-or-map) (fressian/bytes? (:ed25519-pk pk-or-map)))

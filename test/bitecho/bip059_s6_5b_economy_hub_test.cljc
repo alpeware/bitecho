@@ -12,9 +12,7 @@
    5. Static architectural ratchet (`0` atoms, `0` wall-clock calls, `0` `bitecho.rpc.*` /
       `bitecho.shell.*` / `sci.core` requires, `0` inline `update-in [:diagnostics ...]` in
       `src/bitecho/hub/economy.cljc`)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
-            [bitecho.economy.escrow :as escrow]
+  (:require [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
@@ -22,24 +20,15 @@
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             #?(:clj [clojure.java.io :as io])
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.string :as str])))
 
 (def ^:private test-genesis-cid
   (apply str (repeat 64 "b")))
-
-(defn- make-test-identity
-  [seed-str]
-  (let [kp (crypto/generate-keypair seed-str)
-        raw-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pub-hex (if (= 64 (count raw-hex))
-                  (str "302a300506032b6570032100" raw-hex)
-                  raw-hex)]
-    {:pubkey-hex pub-hex
-     :privkey (:private kp)}))
 
 (defn- make-light-state
   [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
@@ -62,8 +51,8 @@
                       take-g (if (pos? g-hub) (escrow/calculate-escrow-settlement-take g-hub) 0)
                       prev-g (dec g-hub)
                       prev-net (if (pos? prev-g) (- prev-g (escrow/calculate-escrow-settlement-take prev-g)) 0)
-                      anchor (make-test-identity (str "s6-5b-anc-" slug))
-                      agent (make-test-identity (str "s6-5b-agt-" slug))
+                      anchor (env2-h/make-spki-identity (str "s6-5b-anc-" slug))
+                      agent (env2-h/make-spki-identity (str "s6-5b-agt-" slug))
                       dac-opts {:anchor-pubkey (:pubkey-hex anchor)
                                 :agent-pubkey (:pubkey-hex agent)
                                 :issued-epoch 10
@@ -73,8 +62,8 @@
                       dac-leg (hub-econ/create-dac (:privkey anchor) dac-opts)
                       dac-hub (hub-econ/create-dac (:privkey anchor) dac-opts)
                       v-leg (hub-econ/verify-dac dac-leg {:expected-agent-pubkey (:pubkey-hex agent)
-                                                            :current-epoch 50
-                                                            :required-scope "transfer"})
+                                                          :current-epoch 50
+                                                          :required-scope "transfer"})
                       v-hub (hub-econ/verify-dac dac-hub {:expected-agent-pubkey (:pubkey-hex agent)
                                                           :current-epoch 50
                                                           :required-scope "transfer"})
@@ -110,8 +99,8 @@
   prop-economy-hub-transfer-and-wire-replay-parity 25
   (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
                  amount (gen/choose 10 5000)]
-                (let [alice (make-test-identity (str "s6-5b-tx-a-" slug))
-                      bob (make-test-identity (str "s6-5b-tx-b-" slug))
+                (let [alice (env2-h/make-spki-identity (str "s6-5b-tx-a-" slug))
+                      bob (env2-h/make-spki-identity (str "s6-5b-tx-b-" slug))
                       a-st (make-light-state alice {:balance 50000 :epoch 60})
                       b-st (make-light-state bob {:balance 1000 :epoch 60})
                       cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" amount}
@@ -144,8 +133,8 @@
 
 (deftest economy-hub-keystore-locked-and-diag-conservation-test
   (testing "keystore-locked transfer/lock/release/refund emits exactly 1 diagnostic (zero double-counting)"
-    (let [alice (make-test-identity "s6-5b-locked-a")
-          bob (make-test-identity "s6-5b-locked-b")
+    (let [alice (env2-h/make-spki-identity "s6-5b-locked-a")
+          bob (env2-h/make-spki-identity "s6-5b-locked-b")
           st0 (assoc (make-light-state alice) :keystore-security-tier :webauthn-locked)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] st0)
           k-res (kernel/step k0 [{:op :hub.economy/exec
@@ -160,7 +149,7 @@
       (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
 
   (testing "exec-vault-status, exec-escrows, and exec-spend-dac-list match legacy shims bit-for-bit"
-    (let [alice (make-test-identity "s6-5b-read-a")
+    (let [alice (env2-h/make-spki-identity "s6-5b-read-a")
           st0 (make-light-state alice)
           vs-leg (hub-dispatch/handle-command st0 {"cmd" "vault-status"} (:privkey alice))
           vs-hub (hub-econ/exec-vault-status st0 {"cmd" "vault-status"})

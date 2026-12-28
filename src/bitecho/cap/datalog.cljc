@@ -174,9 +174,6 @@
      ["bitecho-chain-state-qc-v1" (str network-uri) (str subnet-id) (long qc-epoch)]
      ["bitecho-chain-state-qc-v1" (str network-uri) (long qc-epoch)])))
 
-(defn- normalize-hex [s]
-  (when (string? s) (str/lower-case (str/trim s))))
-
 (defn- valid-witness-committee?
   [committee]
   (and (sequential? committee)
@@ -187,13 +184,13 @@
                       (schema/non-blank-string? (:operator w))
                       (false? (:commercial? w))))
                committee)
-       (= (count committee) (count (set (map #(normalize-hex (:pubkey %)) committee))))
+       (= (count committee) (count (set (map #(schema/normalize-hex (:pubkey %)) committee))))
        (= (count committee) (count (set (map :operator committee))))))
 
 (defn- norm-pubkey
   [pk]
   (or (principal/normalize-spki-pubkey pk)
-      (normalize-hex pk)))
+      (schema/normalize-hex pk)))
 
 (defn- resolve-active-validator-committee
   "Starts from `C_0` (`:genesis-validator-committee`) and verifies any rotated
@@ -324,7 +321,7 @@
             {:ok? false :error :trusted-root-manifest-unavailable}
 
             (and (some? expected-trust-root-digest)
-                 (not= (normalize-hex expected-trust-root-digest)
+                 (not= (schema/normalize-hex expected-trust-root-digest)
                        (trust-root-digest anchors)))
             {:ok? false :error :trusted-root-manifest-unavailable}
 
@@ -337,7 +334,7 @@
 (defn- tuple-matches-decoded-blob?
   [t decoded-blobs]
   (when (and (map? t) (schema/non-blank-string? (:source-cid t)))
-    (let [scid (normalize-hex (:source-cid t))
+    (let [scid (schema/normalize-hex (:source-cid t))
           blob-val (get decoded-blobs scid ::missing)]
       (when-not (identical? ::missing blob-val)
         (let [projected (dissoc t :source-cid)]
@@ -493,7 +490,7 @@
                                        wb (:witness-batch p)
                                        qp (:quorum-proof p)
                                        w-ep (:witness-epoch wb)
-                                       w-root (normalize-hex (:merkle-root wb))
+                                       w-root (schema/normalize-hex (:merkle-root wb))
                                        w-sigs (:signatures qp)
                                        need-w1b? (or (true? archival?)
                                                      has-w1b-chain?
@@ -530,7 +527,7 @@
                                                       (try
                                                         (fressian/decode-canonical blob)
                                                         (catch #?(:clj Throwable :cljs :default) _ ::decode-failed)))
-                                       ptr-target (normalize-hex (:pointer/target ptr))
+                                       ptr-target (schema/normalize-hex (:pointer/target ptr))
                                        ptr-path (str (:pointer/path ptr))
                                        ptr-key [subnet-id ptr-path]
                                        prev-head (get-in acc [:floors :known-head-floors ptr-key])
@@ -538,9 +535,9 @@
                                        cur-seq (long (or (:pointer/seq ptr) 0))
                                        prev-term (long (or (:leader-term prev-head) 0))
                                        prev-seq (long (or (:seq prev-head) 0))
-                                       prev-cid (normalize-hex (:pointer-cid prev-head))
-                                       in-cid (normalize-hex (or (:pointer/cid ptr) ptr-target (str source-cid)))
-                                       src-key (normalize-hex (str source-cid))
+                                       prev-cid (schema/normalize-hex (:pointer-cid prev-head))
+                                       in-cid (schema/normalize-hex (or (:pointer/cid ptr) ptr-target (str source-cid)))
+                                       src-key (schema/normalize-hex (str source-cid))
                                        mp-res (when (and (map? mp) (string? w-root))
                                                 (data/verify-merkle-proof mp w-root))
                                        mp-ptr-match? (and (:ok? mp-res)

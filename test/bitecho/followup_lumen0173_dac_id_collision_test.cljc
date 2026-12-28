@@ -22,7 +22,7 @@
   [label]
   (let [seed (crypto/sha256 (fressian/utf8->bytes (str "lumen0173|" label)))
         kp (crypto/generate-keypair seed)
-        spki-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))
+        spki-hex (basalt/bytes->hex (:public-key kp))
         raw-hex (if (and (= 88 (count spki-hex))
                          (str/starts-with? spki-hex "302a300506032b6570032100"))
                   (subs spki-hex 24)

@@ -8,6 +8,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -31,16 +32,7 @@
   [bs]
   (str/lower-case (fressian/bytes->hex bs)))
 
-(defn parse-long-safe
-  "Cross-platform integer parser returning `default-val` on nil or malformed input."
-  [v default-val]
-  (if (nil? v)
-    default-val
-    (let [s (str/trim (str v))]
-      (if (re-matches #"^-?[0-9]+$" s)
-        #?(:clj (try (Long/parseLong s) (catch Exception _ default-val))
-           :cljs (let [n (js/parseInt s 10)] (if (js/isNaN n) default-val n)))
-        default-val))))
+(def parse-long-safe "Re-export of `schema/parse-long-safe`." schema/parse-long-safe)
 
 (def ^:private fingerprint-pattern
   #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")

@@ -12,19 +12,11 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
+            [bitecho.schema :as schema]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
             [clojure.string :as str]))
-
-(def ^:private max-shell-log-entries 256)
-
-(defn- conj-bounded
-  [v item]
-  (let [v' (conj (or v []) item)]
-    (if (> (count v') max-shell-log-entries)
-      (subvec v' (- (count v') max-shell-log-entries))
-      v')))
 
 (def ^:private ^js node-fs
   (when (exists? js/require)
@@ -212,7 +204,7 @@
     (do
       (when-let [f (:on-stream-send @node-atom)]
         (f fx))
-      (swap! node-atom update :sent-stream-frames conj-bounded fx))
+      (swap! node-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
     (case (:op fx)
@@ -220,7 +212,7 @@
       (swap! node-atom assoc-in [:cas (:cid fx)] (:bytes fx))
       :delete-chunk
       (swap! node-atom update :cas dissoc (:cid fx))
-      (swap! node-atom update :cas-ops conj-bounded fx))
+      (swap! node-atom update :cas-ops schema/conj-bounded fx))
 
     :fx/persist
     (let [st @node-atom
@@ -258,7 +250,7 @@
                                           :detail (:detail dir-res)}}]
                 (when-let [f (:on-telemetry @node-atom)]
                   (f diag-fx))
-                (swap! node-atom update :telemetry conj-bounded diag-fx)))
+                (swap! node-atom update :telemetry schema/conj-bounded diag-fx)))
             (if (and dir-failed? strict-dir?)
               (enqueue-events! [{:op :persist/failed
                                  :ingress :shell
@@ -279,16 +271,16 @@
                                :error :persist-io-failed}])))))
 
     :fx/crypto
-    (swap! node-atom update :crypto-requests conj-bounded fx)
+    (swap! node-atom update :crypto-requests schema/conj-bounded fx)
 
     :fx/timer
-    (swap! node-atom update :timers conj-bounded fx)
+    (swap! node-atom update :timers schema/conj-bounded fx)
 
     :fx/telemetry
     (do
       (when-let [f (:on-telemetry @node-atom)]
         (f fx))
-      (swap! node-atom update :telemetry conj-bounded fx))
+      (swap! node-atom update :telemetry schema/conj-bounded fx))
 
     nil))
 

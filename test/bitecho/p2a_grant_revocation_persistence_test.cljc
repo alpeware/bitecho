@@ -8,17 +8,15 @@
      `core/subnet` `:grant-revocation` event arm, `rpc/server_ctx` + `rpc/pipeline`
      fail-closed rejection after revocation, `hub/ops` `grant_revocations_count`,
      and static `src/` production caller assertion."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.grant :as grant]
+  (:require [bitecho.core.grant :as grant]
             [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-persist]
             [bitecho.rpc.pipeline :as rpc-pipe]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -30,22 +28,6 @@
 (def ^:private net-uri "devnet.bitecho.org")
 (def ^:private gen-cid (apply str (repeat 64 "a")))
 (def ^:private subnet-id "bitecho.org/dev")
-
-(defn- kp-from-seed
-  [b]
-  (let [seed #?(:clj (let [bs (byte-array 32)]
-                       (dotimes [i 32] (aset bs i (unchecked-byte (mod (+ b (* i 17)) 256))))
-                       bs)
-                :cljs (let [bs (js/Uint8Array. 32)]
-                        (dotimes [i 32] (aset bs i (mod (+ b (* i 17)) 256)))
-                        bs))
-        kp (crypto/generate-keypair seed)
-        spki-hex (str/lower-case (basalt/bytes->hex (:public kp)))
-        pid (principal/canonical-principal-id (:principal-id (principal/derive-principal-id :ed25519 spki-hex)))]
-    {:public (:public kp)
-     :private (:private kp)
-     :spki-hex spki-hex
-     :pid pid}))
 
 (defn- make-test-grant
   [issuer holder ops]
@@ -80,9 +62,9 @@
     (:revocation res)))
 
 (deftest monotonicity-and-rule5-diagnostics-test
-  (let [issuer (kp-from-seed 11)
-        holder (kp-from-seed 22)
-        stranger (kp-from-seed 33)
+  (let [issuer (env2-h/kp-from-seed 11)
+        holder (env2-h/kp-from-seed 22)
+        stranger (env2-h/kp-from-seed 33)
         g (make-test-grant issuer holder #{:capability-invoke :datalog-query})
         gid (:grant/id g)
         opts {:finalized-epoch 50 :pinned-anchors #{(:pid issuer)} :network-uri net-uri :genesis-cid gen-cid}]
@@ -169,8 +151,8 @@
         (is (true? (:result prop-res)) (str "quick-check failed: " prop-res))))))
 
 (deftest persistence-roundtrip-and-legacy-hydration-test
-  (let [issuer (kp-from-seed 41)
-        holder (kp-from-seed 42)
+  (let [issuer (env2-h/kp-from-seed 41)
+        holder (env2-h/kp-from-seed 42)
         g (make-test-grant issuer holder #{:capability-invoke :datalog-query})
         gid (:grant/id g)
         r20 (make-signed-rev issuer gid 20 :operator-revoke)
@@ -204,9 +186,9 @@
         (is (= #{"legacy-dac-1"} (:revoked-dacs hydrated)))))))
 
 (deftest live-exec-dac-revoke-subnet-rpc-and-status-test
-  (let [issuer (kp-from-seed 51)
-        holder (kp-from-seed 52)
-        stranger (kp-from-seed 53)
+  (let [issuer (env2-h/kp-from-seed 51)
+        holder (env2-h/kp-from-seed 52)
+        stranger (env2-h/kp-from-seed 53)
         g (make-test-grant issuer holder #{:capability-invoke :datalog-query})
         gid (:grant/id g)
         r20 (make-signed-rev issuer gid 20 :key-compromise)

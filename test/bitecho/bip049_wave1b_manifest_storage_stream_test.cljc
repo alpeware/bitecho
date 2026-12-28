@@ -153,15 +153,11 @@
 ;; S-BIP049-R2: Physics Storage Chunk Bounds, Equivocation & Archival Retention
 ;; =============================================================================
 
-(defn- make-bytes
-  [s]
-  (fressian/utf8->bytes s))
-
 (deftest test-s-bip049-r2-storage-archival-retention-and-equivocation
   (testing "S-BIP049-R2: :full seq 1 -> :delta seq 2 -> :full seq 3 keeps ancestors pinned under :retention/archive and unpins under :retention/latest"
-    (let [b1 (make-bytes "snap-1")
-          b2 (make-bytes "delta-2")
-          b3 (make-bytes "snap-3")
+    (let [b1 (fressian/utf8->bytes "snap-1")
+          b2 (fressian/utf8->bytes "delta-2")
+          b3 (fressian/utf8->bytes "snap-3")
           c1 (crypto/sha256-hex b1)
           c2 (crypto/sha256-hex b2)
           c3 (crypto/sha256-hex b3)
@@ -191,8 +187,8 @@
       (is (empty? (get-in (:state r3-lat) [:record-table :archives k])))))
 
   (testing "lumen-0196 equivocation: equal (leader-term, seq) with divergent CID fails closed"
-    (let [b1 (make-bytes "payload-a")
-          b2 (make-bytes "payload-b")
+    (let [b1 (fressian/utf8->bytes "payload-a")
+          b2 (fressian/utf8->bytes "payload-b")
           c1 (crypto/sha256-hex b1)
           c2 (crypto/sha256-hex b2)
           s0 (phys-storage/init-storage-state {:retention-policy :retention/archive})
@@ -208,7 +204,7 @@
     (let [s0 (phys-storage/init-storage-state {:retention-policy :retention/archive
                                                :max-archive-entries 2})
           puts (for [i (range 1 5)]
-                 (let [bs (make-bytes (str "snap-" i))]
+                 (let [bs (fressian/utf8->bytes (str "snap-" i))]
                    {:subnet "bitecho.org/obs" :path "telemetry/ns1"
                     :mode :full :leader-term 1 :seq i :cid (crypto/sha256-hex bs) :bytes bs}))
           final (reduce (fn [{:keys [state diags]} ev]
@@ -234,7 +230,7 @@
                                                       :max-archive-entries max-entries})
                  res (reduce
                       (fn [{:keys [state seq-n prev-cid ok?]} [mode txt]]
-                        (let [bs (make-bytes (str txt "-" seq-n))
+                        (let [bs (fressian/utf8->bytes (str txt "-" seq-n))
                               cid (crypto/sha256-hex bs)
                               r (phys-storage/apply-put state {:subnet "s" :path "p"
                                                                :mode mode :leader-term 1 :seq seq-n
@@ -269,12 +265,12 @@
                                                 :genesis-cid sample-carrier-cid
                                                 :stream-id "s1"
                                                 :generation 1
-                                                :plaintext-bytes (make-bytes "12345")})
+                                                :plaintext-bytes (fressian/utf8->bytes "12345")})
           r180 (phys-stream/transition-stream s1 {:type :send
                                                   :genesis-cid sample-carrier-cid
                                                   :stream-id "s1"
                                                   :generation 1
-                                                  :plaintext-bytes (make-bytes (apply str (repeat 180 "x")))})]
+                                                  :plaintext-bytes (fressian/utf8->bytes (apply str (repeat 180 "x")))})]
       (is (true? (:ok? r5)))
       (is (true? (:ok? r180)))
       (is (= 256 (:padded-bucket-bytes r5)))
@@ -295,7 +291,7 @@
                                                      :genesis-cid sample-carrier-cid
                                                      :stream-id "s1"
                                                      :generation 1
-                                                     :plaintext-bytes (make-bytes "stale")})]
+                                                     :plaintext-bytes (fressian/utf8->bytes "stale")})]
       (is (false? (:ok? r-stale)))
       (is (= :stale-generation-ignored (:error r-stale)))
       (is (= 0 (:padded-wire-bytes r-stale)))
@@ -325,17 +321,17 @@
                                                            :genesis-cid sample-carrier-cid
                                                            :stream-id "s-prop"
                                                            :generation cur-gen
-                                                           :plaintext-bytes (make-bytes (apply str (repeat len-a "a")))})
+                                                           :plaintext-bytes (fressian/utf8->bytes (apply str (repeat len-a "a")))})
                  rb (phys-stream/transition-stream s-open {:type :send
                                                            :genesis-cid sample-carrier-cid
                                                            :stream-id "s-prop"
                                                            :generation cur-gen
-                                                           :plaintext-bytes (make-bytes (apply str (repeat len-b "b")))})
+                                                           :plaintext-bytes (fressian/utf8->bytes (apply str (repeat len-b "b")))})
                  r-stale (phys-stream/transition-stream s-open {:type :recv
                                                                 :genesis-cid sample-carrier-cid
                                                                 :stream-id "s-prop"
                                                                 :generation (dec cur-gen)
-                                                                :plaintext-bytes (make-bytes "old")})]
+                                                                :plaintext-bytes (fressian/utf8->bytes "old")})]
              (and (:ok? ra)
                   (:ok? rb)
                   (= (:padded-wire-bytes ra) (:padded-wire-bytes rb))

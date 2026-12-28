@@ -11,7 +11,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -20,12 +19,12 @@
   ([seed] (make-node seed {}))
   ([seed extra-opts]
    (let [kp (crypto/generate-keypair seed)
-         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
+         pub-hex (fressian/bytes->hex (:public kp))
          st (hub-pers/init-light-state {:pubkey pub-hex}
-                                         (merge {:subnet-id "bitecho.org/lab-01"
-                                                 :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
-                                                 :epoch 100}
-                                                extra-opts))]
+                                       (merge {:subnet-id "bitecho.org/lab-01"
+                                               :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev"}
+                                               :epoch 100}
+                                              extra-opts))]
      {:pubkey pub-hex :privkey (:private kp) :state st})))
 
 ;; =============================================================================

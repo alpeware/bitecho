@@ -20,18 +20,12 @@
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]
            [java.security SecureRandom]
            [java.security.cert X509Certificate]
            [javax.net.ssl SSLContext TrustManager X509TrustManager]))
 
-(defn- make-tmp-dir! []
-  (let [p (Files/createTempDirectory "bitecho-http-test-" (into-array FileAttribute []))]
-    (.toFile p)))
-
 (deftest test-f-p0-1-unauthorized-replication-rejection-and-diagnostics
-  (let [tmp-dir (make-tmp-dir!)
+  (let [tmp-dir (env2-h/make-tmp-dir!)
         shared-secret (.getBytes "super-secret-cluster-token" StandardCharsets/UTF_8)
         tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
         relay-atom (atom (relay/init-relay-state {:min-signaling-burn 0}))
@@ -137,7 +131,7 @@
         ((:stop-fn srv))))))
 
 (deftest test-bip017b-http-atomic-web-app-release-and-fallback
-  (let [tmp-dir (make-tmp-dir!)
+  (let [tmp-dir (env2-h/make-tmp-dir!)
         kp1 (crypto/generate-keypair 201)
         kp2 (crypto/generate-keypair 202)
         kp3 (crypto/generate-keypair 203)

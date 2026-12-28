@@ -39,9 +39,6 @@
   "Default maximum concurrent in-flight swaps in bridge coordination state (`Axiom L2`, `Lumen L3`)."
   64)
 
-(defn- normalize-hex [s]
-  (when (string? s) (str/lower-case (str/trim s))))
-
 (defn- safe-add-ok?
   [cur delta]
   (and (integer? cur) (integer? delta)
@@ -79,19 +76,13 @@
         :else
         {:ok? true :delta (- timelock-in timelock-out)}))))
 
-(defn- normalize-asset-id
-  [asset-id]
-  (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
-    [(str/lower-case (first asset-id)) (second asset-id)]
-    asset-id))
-
 (defn- normalize-balance-map
   "Normalizes `[principal asset]` keys to lowercase hex and merge-sums colliding case-variant
    entries (`Axiom seq 2661 L1`) so funds are never silently dropped by last-wins `into {}`."
   [m]
   (reduce-kv
    (fn [acc [p a] v]
-     (let [k [(normalize-hex p) (normalize-asset-id a)]
+     (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
            amt (long (or v 0))]
        (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
@@ -110,9 +101,9 @@
 
 (defn- active-htlc-count
   [ledger sender]
-  (let [norm-sender (normalize-hex sender)]
+  (let [norm-sender (schema/normalize-hex sender)]
     (reduce-kv (fn [acc _ entry]
-                 (if (and (= :locked (:status entry)) (= norm-sender (normalize-hex (:sender entry))))
+                 (if (and (= :locked (:status entry)) (= norm-sender (schema/normalize-hex (:sender entry))))
                    (inc acc)
                    acc))
                0
@@ -125,10 +116,10 @@
    self-swap rejection, and balance checks."
   [ledger {:keys [htlc-id sender receiver asset-id amount hashlock timelock-epoch current-epoch pair-role max-active-per-principal]
            :or {pair-role :initiator max-active-per-principal default-max-active-htlcs-per-principal}}]
-  (let [norm-sender (normalize-hex sender)
-        norm-receiver (normalize-hex receiver)
-        norm-asset (normalize-asset-id asset-id)
-        norm-hl (normalize-hex hashlock)
+  (let [norm-sender (schema/normalize-hex sender)
+        norm-receiver (schema/normalize-hex receiver)
+        norm-asset (schema/normalize-asset-id asset-id)
+        norm-hl (schema/normalize-hex hashlock)
         bal (long (get-in ledger [:balances [norm-sender norm-asset]] 0))
         eff-cap (if (and (integer? max-active-per-principal) (pos? (long max-active-per-principal)))
                   (long max-active-per-principal)
@@ -204,7 +195,7 @@
       (or (not (integer? current-epoch)) (< current-epoch 0)) {:ok? false :error :htlc-invalid-timelock :current-epoch current-epoch}
       :else
       (or (check-fn entry)
-          (let [k [(normalize-hex (get entry acct-k)) (normalize-asset-id (:asset-id entry))]
+          (let [k [(schema/normalize-hex (get entry acct-k)) (schema/normalize-asset-id (:asset-id entry))]
                 cur-bal (long (get-in ledger [:balances k] 0))
                 amt (:amount entry)]
             (if-not (safe-add-ok? cur-bal amt)
@@ -220,12 +211,12 @@
    by presenting the exact 32-byte `:preimage` whose lowercase `SHA-256` equals `:hashlock`.
    Enforces lowercase hex-normalized caller (`Axiom L3`) and `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id caller preimage current-epoch]}]
-  (let [norm-caller (normalize-hex caller)]
+  (let [norm-caller (schema/normalize-hex caller)]
     (settle-htlc
      ledger htlc-id current-epoch :receiver :claimed
      (fn [entry]
        (cond
-         (not= norm-caller (normalize-hex (:receiver entry))) {:ok? false :error :htlc-unauthorized-claim}
+         (not= norm-caller (schema/normalize-hex (:receiver entry))) {:ok? false :error :htlc-unauthorized-claim}
          (>= current-epoch (:timelock-epoch entry))
          {:ok? false :error :htlc-timelock-expired :current-epoch current-epoch :timelock-epoch (:timelock-epoch entry)}
          (or (not (schema/byte-buffer-like? preimage))
@@ -336,8 +327,8 @@
   [state acct-id asset-id op-fn params post-ledger-fn cell-mut-fn]
   (let [cutover? (cell-shadow/active-cutover? state)
         dur (or (get-in state [:durable :bridge/htlc]) {})
-        asset (normalize-asset-id (or asset-id :ECHO))
-        nid (normalize-hex acct-id)
+        asset (schema/normalize-asset-id (or asset-id :ECHO))
+        nid (schema/normalize-hex acct-id)
         echo? (= :ECHO asset)
         bals (if (and echo? nid)
                {[nid :ECHO] (long (or (get-in state [:ledger nid :balance]) 0))}

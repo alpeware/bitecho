@@ -14,7 +14,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -25,7 +24,7 @@
   (let [kp (crypto/generate-keypair)]
     {:kp kp
      :priv (:private kp)
-     :pub (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub (basalt/bytes->hex (:public kp))}))
 
 (def ^:private client-a (make-client))
 (def ^:private client-b (make-client))

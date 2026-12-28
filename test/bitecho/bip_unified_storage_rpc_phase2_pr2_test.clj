@@ -7,8 +7,7 @@
      `pointer-sender-authorized?` against ACL quorum signers, fail-closed)
    - Shadow/Enforce idempotent storage metering (`:storage-metering-atom`)
    - `:wire` verified sender binding in `full_node_main.cljs`."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.protocol.relay :as relay]
+  (:require [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as jvm-http]
@@ -17,18 +16,6 @@
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
-
-(defn- gen-kp []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
-
-(defn- make-bytes
-  [n fill-byte]
-  (let [arr (byte-array n)]
-    (when (pos? n)
-      (java.util.Arrays/fill arr (unchecked-byte fill-byte)))
-    arr))
 
 (deftest extract-quorum-signers-for-pointer-test
   (testing "extracts ACL-verified quorum signers for matching path pattern and ignores untrusted proof signers"
@@ -52,13 +39,13 @@
 
 (deftest jvm-rpc-blob-put-chunk-and-shadow-metering-test
   (testing "JVM build-jvm-rpc-ctx wires :blob-put-chunk with verified outer sender, 192 KiB binary, and idempotent shadow metering"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           relay-atom (atom (relay/init-relay-state))
           meter-atom (atom (rpc/init-storage-metering-state))
           submitted (atom [])
           subnet-atom (atom {:subnet-id "bitecho.org/dev" :epoch 10 :data {:blobs {:entries {}} :pointers {}}})
           fake-rt {:subnet-atom subnet-atom}
-          chunk-192k (make-bytes rpc/max-blob-chunk-bytes 0x42)
+          chunk-192k (env2-h/make-filled-bytes rpc/max-blob-chunk-bytes 0x42)
           cid (crypto/sha256-hex chunk-192k)
           req (rpc/make-rpc-req "put-192k" :blob-put-chunk
                                 {:cid cid
@@ -93,12 +80,12 @@
 
 (deftest jvm-rpc-blob-put-chunk-enforce-metering-fail-closed-test
   (testing "JVM :blob-put-chunk fails closed in :metering-mode :enforce when voucher balance < cost"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           relay-atom (atom (relay/init-relay-state))
           meter-atom (atom (rpc/init-storage-metering-state))
           submitted (atom [])
           subnet-atom (atom {:subnet-id "bitecho.org/dev" :epoch 10 :data {:blobs {:entries {}} :pointers {}}})
-          chunk (make-bytes 4096 0x11)
+          chunk (env2-h/make-filled-bytes 4096 0x11)
           cid (crypto/sha256-hex chunk)
           req (rpc/make-rpc-req "enf-1" :blob-put-chunk {:cid cid :bytes chunk})
           env (env2-h/wrap-v2 req (:pubkey-hex agent) (:privkey-bytes agent))
@@ -117,8 +104,8 @@
 
 (deftest jvm-rpc-pointer-put-multisig-and-spoof-fail-closed-test
   (testing "JVM :pointer-put enforces verified outer sender + ACL multisig quorum signers fail-closed"
-    (let [nexus (gen-kp)
-          attacker (gen-kp)
+    (let [nexus (env2-h/gen-kp-hex)
+          attacker (env2-h/gen-kp-hex)
           relay-atom (atom (relay/init-relay-state))
           meter-atom (atom (rpc/init-storage-metering-state))
           submitted (atom [])
@@ -135,7 +122,7 @@
                   :pointer/path "config/devnet/active.edn"
                   :pointer/authority "w4-multisig-root"
                   :pointer/seq 73
-                  :pointer/target (crypto/sha256-hex (make-bytes 8 1))
+                  :pointer/target (crypto/sha256-hex (env2-h/make-filled-bytes 8 1))
                   :pointer/proof {:proof/type :quorum
                                   :signatures {(:pubkey-hex nexus) "sig1"
                                                (:pubkey-hex attacker) "forged-sig"}}}

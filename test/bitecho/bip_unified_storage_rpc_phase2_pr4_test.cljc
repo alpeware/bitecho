@@ -454,10 +454,10 @@
 (deftest ensure-self-signed-storage-voucher-prop-test
   (testing "ensure-self-signed-storage-voucher auto-mints bounded Ed25519 Spend-DAC when absent, reuses when present, preserves server fail-closed anchor verification, and survives browser persistence"
     (let [kp (crypto/generate-keypair)
-          pk-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))
+          pk-hex (basalt/bytes->hex (:public-key kp))
           sk-bytes (:private-key kp)
           other-kp (crypto/generate-keypair)
-          other-pk (str/lower-case (basalt/bytes->hex (:public-key other-kp)))
+          other-pk (basalt/bytes->hex (:public-key other-kp))
           prop (prop/for-all [ep (gen/choose 100 500000)
                               cap (gen/choose 100 200000)
                               op (gen/elements [:blob-get-chunk :blob-put-chunk :pointer-get :pointer-put])
@@ -528,7 +528,7 @@
 
   (testing "ensure-self-signed-storage-voucher fails closed with counted :diagnose when keys missing or epoch <= 0 (Rule 5)"
     (let [kp (crypto/generate-keypair)
-          pk-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))
+          pk-hex (basalt/bytes->hex (:public-key kp))
           sk-bytes (:private-key kp)
           r-no-sk (rpc/ensure-self-signed-storage-voucher
                    {:epoch 300000}

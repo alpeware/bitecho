@@ -20,23 +20,17 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- make-ed-id [seed]
-  (let [kp (crypto/generate-keypair seed)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
-    {:pubkey-hex pk-hex
-     :privkey-bytes (:private kp)
-     :public-key (:public kp)}))
-
 (defn- utf8 [s]
   (fressian/utf8->bytes s))
 
 (defn- make-member-kem [seed]
-  (let [ed (make-ed-id (str "ed-" seed))
+  (let [ed (env2-h/make-ed-id (str "ed-" seed))
         xkp (sealed/x25519-keypair-from-seed (crypto/sha256 (utf8 (str "x25519-" seed))))
         d (crypto/sha256 (utf8 (str "mlkem-d-" seed)))
         z (crypto/sha256 (utf8 (str "mlkem-z-" seed)))
@@ -60,7 +54,7 @@
 
 (deftest prop-t-enc-1-confidentiality-roundtrip-and-tamper-fail-closed
   (testing "Generative (Rule 1, T-ENC-1): both hybrid suites roundtrip cleanly, leak 0 plaintext, and fail closed on bit-flip/AAD/wrong-key"
-    (let [alice (make-ed-id "t-enc-1-alice")
+    (let [alice (env2-h/make-ed-id "t-enc-1-alice")
           res (tc/quick-check
                20
                (prop/for-all
@@ -126,7 +120,7 @@
 
 (deftest test-t-enc-2-encrypt-then-sign-ordering
   (testing "T-ENC-2: Forged outer signature rejects with :broadcast-sig-invalid BEFORE invoking key-resolver or AEAD"
-    (let [alice (make-ed-id "t-enc-2-alice")
+    (let [alice (env2-h/make-ed-id "t-enc-2-alice")
           master-key (crypto/sha256 (utf8 "t-enc-2-mk"))
           sealed-res (sb/seal-subnet-broadcast
                       {:subnet-id "chat/simon-nexus-axiom"
@@ -202,10 +196,10 @@
     (let [alice (make-member-kem "t-enc-4-alice")
           bob (make-member-kem "t-enc-4-bob")
           stranger (make-member-kem "t-enc-4-stranger")
-          s1 (make-ed-id "t-enc-4-steward-1")
-          s2 (make-ed-id "t-enc-4-steward-2")
-          s3 (make-ed-id "t-enc-4-steward-3")
-          twin (make-ed-id "t-enc-4-advisory-twin")
+          s1 (env2-h/make-ed-id "t-enc-4-steward-1")
+          s2 (env2-h/make-ed-id "t-enc-4-steward-2")
+          s3 (env2-h/make-ed-id "t-enc-4-steward-3")
+          twin (env2-h/make-ed-id "t-enc-4-advisory-twin")
           trusted-stewards [(:pubkey-hex s1) (:pubkey-hex s2) (:pubkey-hex s3)]
           stewards-quorum [{:signer-id (:pubkey-hex s1) :privkey (:privkey-bytes s1)}
                            {:signer-id (:pubkey-hex s2) :privkey (:privkey-bytes s2)}]
@@ -296,7 +290,7 @@
 ;; =============================================================================
 
 (deftest test-t-enc-5-and-6-bucket-padding-mtu-and-replay-dedup
-  (let [alice (make-ed-id "t-enc-6-alice")
+  (let [alice (env2-h/make-ed-id "t-enc-6-alice")
         master-key (crypto/sha256 (utf8 "t-enc-6-mk"))]
     (testing "T-ENC-6a: Distinct plaintexts within the same 256 B bucket emit identical ciphertext lengths"
       (let [r-short (sb/seal-subnet-broadcast
@@ -381,7 +375,7 @@
 
 (deftest prop-phase1a-pqc-outer-sig-alg-and-anti-downgrade-test
   (testing "Generative (Rule 1, Vector L1, T-ENC-2/T-ENC-3): :hybrid-ed25519-mldsa65 and :mldsa65 roundtrip under :require-pqc? true, while classical downgrade and PQC tampers fail closed BEFORE :key-resolver"
-    (let [ed-alice (make-ed-id "p1a-ed-alice")
+    (let [ed-alice (env2-h/make-ed-id "p1a-ed-alice")
           dsa-alice (make-mldsa65-id "p1a-dsa-alice")
           dsa-wrong (make-mldsa65-id "p1a-dsa-wrong")
           res (tc/quick-check
@@ -445,7 +439,7 @@
                       tampered-env (if (= alg-mode :hybrid-ed25519-mldsa65)
                                      (assoc env :mldsa65-sig (flip-first-hex-byte (:mldsa65-sig env)))
                                      (assoc-in env [:principal-proof :sig]
-                                               (flip-first-hex-byte (str/lower-case (basalt/bytes->hex (get-in env [:principal-proof :sig]))))))
+                                               (flip-first-hex-byte (basalt/bytes->hex (get-in env [:principal-proof :sig])))))
                       r-tampered (sb/open-subnet-broadcast
                                   tampered-env
                                   {:require-pqc? true
@@ -469,7 +463,7 @@
       (is (:pass? res) (pr-str res)))
 
     (testing "Seal rejects classical :ed25519 when :require-pqc? true, and verifies :multisig-mldsa65 quorum"
-      (let [ed-alice (make-ed-id "p1a-seal-ed")
+      (let [ed-alice (env2-h/make-ed-id "p1a-seal-ed")
             mk (crypto/sha256 (utf8 "p1a-ms-mk"))
             r-seal-deny (sb/seal-subnet-broadcast
                          {:subnet-id "bitecho.org/dev" :key-epoch 1 :sender (:pubkey-hex ed-alice)
@@ -509,7 +503,7 @@
           s1 (make-mldsa65-id "p1a-steward-1")
           s2 (make-mldsa65-id "p1a-steward-2")
           s3 (make-mldsa65-id "p1a-steward-3")
-          ed-steward (make-ed-id "p1a-ed-steward")
+          ed-steward (env2-h/make-ed-id "p1a-ed-steward")
           sub "bitecho.org/team"
           trusted [(:principal-id s1) (:principal-id s2) (:principal-id s3)]
           pqc-signers [s1 s2]
@@ -745,7 +739,7 @@
 (deftest test-t-enc-5-golden-vector-parity
   (testing "Axiom L2 / T-ENC-5: Pinned deterministic encrypted broadcast & keybox CID golden vector (JVM == CLJS)"
     (let [kp (crypto/generate-keypair "t-enc-5-golden-alice")
-          pk (str/lower-case (basalt/bytes->hex (:public kp)))
+          pk (basalt/bytes->hex (:public kp))
           mk (crypto/sha256 (utf8 "t-enc-5-golden-mk"))
           salt (basalt/hex->bytes "00112233445566778899aabbccddeeff")
           aad (sb/canonical-aad-bytes "bitecho.org/dev" 1 pk 7 "00112233445566778899aabbccddeeff" sb/mti-cipher-suite)
@@ -764,10 +758,10 @@
                                      :wrap-salt-hex "3333" :wrapped-key-hex "4444"}}}]
       (is (= "302a300506032b65700321004600ea610e124015afaf92d872ef1a5ecbbbecdfd9798942a3442e7b5b25e5a5" pk))
       (is (= "ebe3186269746563686f2d62636173742d656e632d6161642d7631e30f6269746563686f2e6f72672f64657601e350583330326133303035303630333262363537303033323130303436303065613631306531323430313561666166393264383732656631613565636262626563646664393739383934326133343432653762356232356535613507e3203030313132323333343435353636373738383939616162626363646465656666e32973756974652d76322d7832353531392d6d6c6b656d3736382d6368616368613230706f6c7931333035"
-             (str/lower-case (basalt/bytes->hex aad))))
+             (basalt/bytes->hex aad)))
       (is (= 1056 (count (:ciphertext-hex env))))
       (is (= "dbab131f0cb98cba8d16ce9df0eb8170529ffbaf47e7ce6b4bd9eadff43b03ad"
-             (str/lower-case (basalt/bytes->hex (crypto/sha256 (basalt/hex->bytes (:ciphertext-hex env)))))))
+             (basalt/bytes->hex (crypto/sha256 (basalt/hex->bytes (:ciphertext-hex env))))))
       (is (= "7a3a62fc0863c1f95f95bd5eae4fce6d910116052382cfcbb86eeec69f74357f2e5b42cd36632ccc7798ada5f4a2b6cb05acc3e1d7c1258e2baf3a412620ec06"
              (:signature env)))
       (is (= "23d37eb28e039a12326fa7ae350d8b4c9ce2cd94164fa1c5106105475334ef93"
@@ -778,7 +772,7 @@
 (deftest test-phase1b-prism-l1-and-l2-hardening
   (testing "Prism seq 8 L1 & L2: keybox-bundle-cid normalizes BigInt epochs to Long, and seal-subnet-broadcast rejects empty multisig :member-proofs by default"
     (let [kp (crypto/generate-keypair "t-enc-5-golden-alice")
-          pk (str/lower-case (basalt/bytes->hex (:public kp)))
+          pk (basalt/bytes->hex (:public kp))
           long-bundle {:bitecho/type :subnet/epoch-key-bundle
                        :subnet-id "bitecho.org/dev" :key-epoch 1 :min-key-epoch 1
                        :reason :scheduled :revoked-before-epoch 0 :issued-epoch 100

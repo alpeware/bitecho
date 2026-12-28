@@ -1268,26 +1268,15 @@
 ;; =============================================================================
 
 (def ^:private bytes? fressian/bytes?)
-(defn long0 "Coerces `x` to long with default 0." [x] (long (or x 0)))
-(defn non-blank-str? "Returns true iff `s` is a non-blank string." [s] (and (string? s) (not (str/blank? s))))
+(def long0 "Re-export of `schema/long0`." schema/long0)
+(def non-blank-str? "Re-export of `schema/non-blank-str?`." schema/non-blank-str?)
 
-(defn normalize-hex
-  "Trims and lowercases a non-blank hex string, or returns nil."
-  [s]
-  (when (non-blank-str? s)
-    (str/lower-case (str/trim s))))
+(def normalize-hex "Re-export of `schema/normalize-hex`." schema/normalize-hex)
 
 (def ^:private valid-cid-64? chunk-const/cid64?)
 (def ^:private manifest-cid-keys chunk-const/manifest-cid-keys)
 
-(defn sha256-hex
-  "Computes lowercase 64-char SHA-256 hex digest over bytes, UTF-8 string, or canonical Fressian EDN."
-  [x]
-  (let [bs (cond
-             (bytes? x) x
-             (string? x) (fressian/utf8->bytes x)
-             :else (fressian/encode-canonical x))]
-    (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))))
+(def sha256-hex "Re-export of `crypto/sha256-hex`." crypto/sha256-hex)
 
 (defn- norm-cid-val [v] (or (normalize-hex v) (str v)))
 
@@ -1353,10 +1342,7 @@
   [x]
   (or (nil? x) (valid-long? x)))
 
-(defn safe-long
-  "Coerces `x` to long if `valid-long?`, else returns `(long default)`."
-  [x default]
-  (if (valid-long? x) (long x) (long default)))
+(def safe-long "Re-export of `schema/safe-long`." schema/safe-long)
 
 (defn- url-path-only
   "Extracts only the case-sensitive URL path component (stripping scheme/authority, protocol-relative

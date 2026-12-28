@@ -18,7 +18,7 @@
            [java.nio.charset StandardCharsets]
            [java.nio.file Files StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute PosixFilePermission PosixFilePermissions]
-           [java.security KeyFactory MessageDigest PrivateKey SecureRandom]
+           [java.security KeyFactory PrivateKey]
            [java.security.cert CertificateFactory X509Certificate]
            [java.security.spec PKCS8EncodedKeySpec]
            [java.util Base64]))
@@ -30,13 +30,6 @@
 (def ^:private mime-encoder
   (Base64/getMimeEncoder 64 (.getBytes "\n" StandardCharsets/US_ASCII)))
 
-(defn- sha256-hex
-  "Returns the lowercase hex-encoded SHA-256 digest of input byte array."
-  [^bytes bs]
-  (let [md (MessageDigest/getInstance "SHA-256")
-        digest (.digest md bs)]
-    (apply str (map #(format "%02x" (bit-and % 0xFF)) digest))))
-
 (def normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
   core-mesh/normalize-fingerprint)
@@ -45,22 +38,9 @@
   "Verifies actual DTLS peer fingerprint against expected fingerprint."
   core-mesh/verify-peer-fingerprint?)
 
-(defn generate-random-ice-creds
-  "Generates cryptographically random ICE credentials via SecureRandom.
-   Returns {:ufrag <8-hex-chars> :pwd <24-hex-chars>}.
-   Accepts optional node-id and fingerprint for interface parity."
-  ([]
-   (generate-random-ice-creds nil nil))
-  ([_node-id]
-   (generate-random-ice-creds nil nil))
-  ([_node-id _fingerprint]
-   (let [sr (SecureRandom.)
-         ufrag-bytes (byte-array 4)
-         pwd-bytes (byte-array 12)
-         _ (.nextBytes sr ufrag-bytes)
-         _ (.nextBytes sr pwd-bytes)]
-     {:ufrag (basalt/bytes->hex ufrag-bytes)
-      :pwd (basalt/bytes->hex pwd-bytes)})))
+(def generate-random-ice-creds
+  "Re-export of `bitecho.crypto/generate-random-ice-creds`."
+  crypto/generate-random-ice-creds)
 
 (defn deterministic-ice-creds
   "Derives deterministic ICE ufrag (8 chars) and pwd (24 chars) credentials
@@ -74,8 +54,8 @@
          seed-str (if (and (string? fingerprint) (not (str/blank? fingerprint)))
                     (str name-str "-" (normalize-fingerprint fingerprint))
                     name-str)
-         ufrag (subs (sha256-hex (.getBytes (str "ufrag-" seed-str) StandardCharsets/UTF_8)) 0 8)
-         pwd (subs (sha256-hex (.getBytes (str "pwd-" seed-str) StandardCharsets/UTF_8)) 0 24)]
+         ufrag (subs (crypto/sha256-hex (.getBytes (str "ufrag-" seed-str) StandardCharsets/UTF_8)) 0 8)
+         pwd (subs (crypto/sha256-hex (.getBytes (str "pwd-" seed-str) StandardCharsets/UTF_8)) 0 24)]
      {:ufrag ufrag :pwd pwd})))
 
 ;; ---------------------------------------------------------------------------

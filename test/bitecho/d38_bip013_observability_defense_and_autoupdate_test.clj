@@ -19,6 +19,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.core :as obs]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -27,16 +28,9 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- kp->pk-hex [kp]
-  (let [pub (or (:public kp) (:public-key kp))]
-    (str/lower-case (if (string? pub) pub (basalt/bytes->hex pub)))))
-
-(defn- utf8-bytes [s]
-  (fressian/utf8->bytes (str s)))
-
 (defn- make-test-identity [seed]
   (let [kp (crypto/generate-keypair seed)]
-    {:pubkey (kp->pk-hex kp)
+    {:pubkey (env2-h/kp->pk-hex kp)
      :privkey-bytes (:private kp)
      :keypair kp}))
 
@@ -198,7 +192,7 @@
   (delay
     (let [prov (pqc/default-mldsa65-provider)
           mk (fn [tag]
-               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes tag)))]
+               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))]
                  {:signer-pk (:public-key kp) :signer-sk (:private-key kp)
                   :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
           s1 (mk "d38-pqc-s1")
@@ -208,22 +202,7 @@
           ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
       {:prov prov :s1 s1 :s2 s2 :ms-desc ms-desc :ms-pid ms-pid})))
 
-(defn- sign-pqc-config-pointer
-  [ptr]
-  (let [{:keys [prov s1 s2 ms-desc ms-pid]} @d38-pqc-deploy-auth
-        full-ptr (assoc ptr :author-pubkey ms-pid)
-        canon (deploy/canonical-config-pointer-map full-ptr)
-        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
-        sign-m (fn [s]
-                 (:proof (principal/sign-principal-proof
-                          {:signer-alg :mldsa65 :signer-pk (:signer-pk s) :signer-sk (:signer-sk s) :context :pointer}
-                          pbytes prov)))
-        pf {:principal-id ms-pid
-            :signer-alg :multisig-mldsa65
-            :multisig-descriptor ms-desc
-            :member-proofs [(sign-m s1) (sign-m s2)]
-            :context :pointer}]
-    (merge full-ptr canon {:principal-proof pf})))
+(defn- sign-pqc-config-pointer [ptr] (env2-h/sign-pqc-config-pointer @d38-pqc-deploy-auth ptr true))
 
 (defspec ^{:doc "BIP-013 Prop 4 (P-UPD-1, Rule 4, Rule 5): Light-node pointer auto-update enforces version monotonicity, CID verification, pin-version hold, stale-generation guard, proxy propagation, and automatic rollback on health failure."}
   prop-light-node-autoupdate-monotonic-verified-and-stale-gen-guard 25
@@ -234,11 +213,11 @@
                 (let [auth-pk (:ms-pid @d38-pqc-deploy-auth)
                       v-cur "0.23.15"
                       v-new (str "0.23." new-patch)
-                      cur-bytes (utf8-bytes (str "light-bundle-" v-cur))
+                      cur-bytes (fressian/utf8->bytes (str "light-bundle-" v-cur))
                       cur-cid (deploy/sha256-hex cur-bytes)
-                      new-bytes (utf8-bytes (str "light-bundle-" v-new))
+                      new-bytes (fressian/utf8->bytes (str "light-bundle-" v-new))
                       new-cid (deploy/sha256-hex new-bytes)
-                      delivered-bytes (if tamper? (utf8-bytes "tampered-bundle") new-bytes)
+                      delivered-bytes (if tamper? (fressian/utf8->bytes "tampered-bundle") new-bytes)
                       proxy-url (str "http://127.0.0.1:" proxy-port)
                       ptr (sign-pqc-config-pointer
                            {:network "devnet"
@@ -609,9 +588,9 @@
 (deftest s-d38-9-light-node-pointer-autoupdate-drill-test
   (testing "S-D38-9 (P-UPD-1): Verified pointer self-update, CID mismatch refusal, health-check rollback, --pin-version opt-out, proxy propagation, and telemetry transitions"
     (let [auth-pk (:ms-pid @d38-pqc-deploy-auth)
-          v15-bytes (utf8-bytes "light-node-0.23.15")
+          v15-bytes (fressian/utf8->bytes "light-node-0.23.15")
           v15-cid (deploy/sha256-hex v15-bytes)
-          v16-bytes (utf8-bytes "light-node-0.23.16")
+          v16-bytes (fressian/utf8->bytes "light-node-0.23.16")
           v16-cid (deploy/sha256-hex v16-bytes)
           ptr-v16 (sign-pqc-config-pointer
                    {:network "devnet"
@@ -634,7 +613,7 @@
                                                             :finalized-epoch-advancing? true :balance-sane? true :epoch 501})
           ;; B. CID mismatch refused before staging
           [st-bad effs-bad] (deploy/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
-                                                                  :cid v16-cid :bytes (utf8-bytes "corrupted") :epoch 500})
+                                                                  :cid v16-cid :bytes (fressian/utf8->bytes "corrupted") :epoch 500})
           ;; C. Health-check failure triggers automatic rollback
           [st-rb effs-rb] (deploy/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
                                                                 :healthy? false :connected? false :epoch 501})
@@ -695,7 +674,7 @@
   (let [entries (sort-by :hex
                          (mapv (fn [i]
                                  (let [kp (crypto/generate-keypair (str prefix "-" i))]
-                                   {:kp kp :hex (kp->pk-hex kp)}))
+                                   {:kp kp :hex (env2-h/kp->pk-hex kp)}))
                                (range n)))
         pks (mapv :hex entries)
         kps (mapv :kp entries)

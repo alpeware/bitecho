@@ -2805,7 +2805,7 @@
           dac-file (io/file (.toFile temp-dir) "dac.json")
           out-file (io/file (.toFile temp-dir) "verified-out.bin")
           raw-bytes (.getBytes "wave8-jvm-artifact-io" StandardCharsets/UTF_8)
-          cid (str/lower-case (basalt/bytes->hex (crypto/sha256 raw-bytes)))
+          cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
           hex (basalt/bytes->hex raw-bytes)
           sa (atom {:diagnostics {}})]
       (try

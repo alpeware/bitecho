@@ -17,6 +17,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.edn :as edn]
@@ -25,7 +26,6 @@
                    [java.nio.charset StandardCharsets])))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 (defn- norm-lower-str [x] (when (and (some? x) (not (str/blank? (str x)))) (str/lower-case (str/trim (str x)))))
 
 ;; =============================================================================
@@ -232,8 +232,8 @@
         hosted (into #{(str sid)} (map str (or hosted-subnets default-hosted-subnets)))
         norm-k #(str/lower-case (str/trim (str %)))
         anchors (into #{} (map norm-k) trust-anchors)
-        cold-pk (when (non-blank-str? cold-pubkey) (norm-k cold-pubkey))
-        dom-pk (when (non-blank-str? domain-pubkey) (norm-k domain-pubkey))
+        cold-pk (when (schema/non-blank-str? cold-pubkey) (norm-k cold-pubkey))
+        dom-pk (when (schema/non-blank-str? domain-pubkey) (norm-k domain-pubkey))
         [k-cold k-nexus k-axiom k-lumen k-vector k-prism]
         (mapv norm-k [k-cold-root-pubkey k-nexus-builder-pubkey k-axiom-steward-pubkey
                       k-lumen-researcher-pubkey k-vector-agent-pubkey k-prism-agent-pubkey])
@@ -252,7 +252,7 @@
                       :gate/admission :allowlist
                       :gate/trust-anchors anchors
                       :gate/governance gov}
-               (non-blank-str? acme-thumbprint)
+               (schema/non-blank-str? acme-thumbprint)
                (assoc :gate/acme-thumbprint (str/trim acme-thumbprint)))
         dns-record-principal (if dom-pk {:type :pubkey :pubkey dom-pk} {:type :allowlist :signers anchors})
         pat-rules (fn [princ pats] (mapv (fn [p] {:pattern p :principal princ}) pats))
@@ -302,9 +302,9 @@
   "Pure lookup of a hosted pointer at `[subnet path]` in a subnet runtime instance `inst`.
    Normalizes leading `/` on `path`. Enforces strict subnet isolation when `subnet` is provided."
   [inst subnet path]
-  (when (and (map? inst) (non-blank-str? path))
+  (when (and (map? inst) (schema/non-blank-str? path))
     (let [norm-path (str/replace (str/trim path) #"^/+" "")
-          eff-sub (if (non-blank-str? subnet)
+          eff-sub (if (schema/non-blank-str? subnet)
                     (str/trim subnet)
                     (str (or (:subnet-id inst) (get-in inst [:policy :subnet/id]) "bitecho.org/infra")))
           k [eff-sub norm-path]]
@@ -325,7 +325,7 @@
    (let [norm-ptr (normalize-artifact-pointer raw-ptr)
          norm-path (when (string? expected-path)
                      (str/replace (str/trim expected-path) #"^/+" ""))
-         norm-sub (when (non-blank-str? expected-subnet)
+         norm-sub (when (schema/non-blank-str? expected-subnet)
                     (str/trim expected-subnet))]
      (cond
        (nil? norm-ptr)
@@ -394,16 +394,11 @@
 ;; 3. CID Validation, MIME Types, Path Sanitization, Byte Range, Query Params
 ;; =============================================================================
 
-(defn normalize-cid
-  "Normalizes a 64-char hex CID string to lowercase trimmed."
-  [cid]
-  (when cid
-    (str/lower-case (str/trim (str cid)))))
+(def normalize-cid "Re-export of `schema/normalize-cid`." schema/normalize-cid)
 
-(defn valid-cid?
-  "Returns true if `cid` is a valid 64-char lowercase hex SHA-256 CID."
-  [cid]
-  (chunk-const/cid64? cid))
+(def valid-cid?
+  "Returns true if `cid` is a valid 64-char hex SHA-256 CID (trimmed, case-insensitive)."
+  chunk-const/cid64?)
 
 (defn- url-decode-safe
   [s]
@@ -411,15 +406,6 @@
     #?(:clj (URLDecoder/decode (str s) StandardCharsets/UTF_8)
        :cljs (js/decodeURIComponent (str/replace (str s) #"\+" " ")))
     (catch #?(:clj Exception :cljs :default) _ nil)))
-
-(defn- parse-long-safe
-  [s default-val]
-  (let [trimmed (str/trim (str (or s "")))
-        d (long default-val)]
-    (if (re-matches #"-?\d+" trimmed)
-      #?(:clj (try (Long/parseLong trimmed) (catch Exception _ d))
-         :cljs (let [n (js/parseInt trimmed 10)] (if (js/isNaN n) d (long n))))
-      d)))
 
 (def extension->media-type
   "Canonical ordered extension-to-MIME-type table."
@@ -500,7 +486,7 @@
 (defn- parse-accept-encoding
   "Parses an `Accept-Encoding` header into `{coding-str q-double}` (fail-closed on malformed tokens)."
   [accept-encoding]
-  (when (non-blank-str? accept-encoding)
+  (when (schema/non-blank-str? accept-encoding)
     (reduce
      (fn [acc part]
        (let [trimmed (str/trim part)]
@@ -853,20 +839,20 @@
         (cond
           (re-matches #"^(\d+)-(\d+)$" spec)
           (let [[_ s e] (re-matches #"^(\d+)-(\d+)$" spec)
-                start (parse-long-safe s -1)
-                end (parse-long-safe e -1)]
+                start (schema/parse-long-safe s -1)
+                end (schema/parse-long-safe e -1)]
             (when (and (>= start 0) (<= start end) (< start total))
               [start (min end (dec total))]))
 
           (re-matches #"^(\d+)-$" spec)
           (let [[_ s] (re-matches #"^(\d+)-$" spec)
-                start (parse-long-safe s -1)]
+                start (schema/parse-long-safe s -1)]
             (when (and (>= start 0) (< start total))
               [start (dec total)]))
 
           (re-matches #"^-(\d+)$" spec)
           (let [[_ suf] (re-matches #"^-(\d+)$" spec)
-                slen (parse-long-safe suf 0)]
+                slen (schema/parse-long-safe suf 0)]
             (when (pos? slen)
               [(max 0 (- total slen)) (dec total)])))))))
 
@@ -937,7 +923,7 @@
         c-sub (assoc :child-subnet (str c-sub))
         m-root (assoc :merkle-root (str m-root))
         (or (some? c-ep) (some #(contains? proof %) ["child-epoch" "child_epoch" "proof/child-epoch"]))
-        (assoc :child-epoch (parse-long-safe c-ep 0))
+        (assoc :child-epoch (schema/parse-long-safe c-ep 0))
         has-prev? (assoc :prev-anchor-cid (mget proof :prev-anchor-cid "prev-anchor-cid" "prev_anchor_cid" :proof/prev-anchor-cid "proof/prev-anchor-cid"))
         dac (assoc :dac dac)))))
 
@@ -949,7 +935,7 @@
       (let [auth (mget p :pointer/authority "pointer/authority" :authority "authority" :pointer/authority-pubkey "authority_pubkey")
             sub (or (mget p :pointer/subnet "pointer/subnet" :subnet "subnet" :subnet-id "subnet_id") "bitecho.org/infra")
             path (mget p :pointer/path "pointer/path" :path "path")
-            seq-num (parse-long-safe (or (mget p :pointer/seq "pointer/seq" :seq "seq") 1) 1)
+            seq-num (schema/parse-long-safe (or (mget p :pointer/seq "pointer/seq" :seq "seq") 1) 1)
             term-raw (mget p :pointer/leader-term "pointer/leader-term" :leader-term "leader_term" "leader-term")
             exp-raw (mget p :pointer/expires "pointer/expires" :expires "expires")
             exp-ep-raw (mget p :pointer/expires-epoch "pointer/expires-epoch" :expires-epoch "expires_epoch" "expires-epoch")
@@ -977,15 +963,15 @@
                  :pointer/target target
                  :pointer/proof proof
                  :pointer/sig (when sig (str/lower-case (str/trim (str sig))))}
-          (some? term-raw) (assoc :pointer/leader-term (parse-long-safe term-raw 1))
-          (some? exp-raw) (assoc :pointer/expires (parse-long-safe exp-raw 0))
-          (some? exp-ep-raw) (assoc :pointer/expires-epoch (parse-long-safe exp-ep-raw 0))
-          (some? issued-ep-raw) (assoc :pointer/issued-epoch (parse-long-safe issued-ep-raw 0))
-          (some? ts-raw) (assoc :pointer/timestamp (parse-long-safe ts-raw 0))
+          (some? term-raw) (assoc :pointer/leader-term (schema/parse-long-safe term-raw 1))
+          (some? exp-raw) (assoc :pointer/expires (schema/parse-long-safe exp-raw 0))
+          (some? exp-ep-raw) (assoc :pointer/expires-epoch (schema/parse-long-safe exp-ep-raw 0))
+          (some? issued-ep-raw) (assoc :pointer/issued-epoch (schema/parse-long-safe issued-ep-raw 0))
+          (some? ts-raw) (assoc :pointer/timestamp (schema/parse-long-safe ts-raw 0))
           (some? mode) (assoc :pointer/mode mode)
           (some? prev-cid) (assoc :pointer/prev-cid prev-cid)
           (some? anchor-cid) (assoc :pointer/anchor-cid anchor-cid)
-          (some? depth-raw) (assoc :pointer/chain-depth (parse-long-safe depth-raw 0))
+          (some? depth-raw) (assoc :pointer/chain-depth (schema/parse-long-safe depth-raw 0))
           (some? sig-alg) (assoc :pointer/sig-alg sig-alg)
           (some? dsa-pk) (assoc :pointer/mldsa65-pk dsa-pk)
           (some? dsa-sig) (assoc :pointer/mldsa65-sig dsa-sig)
@@ -2269,8 +2255,8 @@
    `bitecho.org/observability`, `chat/*`) are NEVER public web paths."
   [subnet-id artifact-path]
   (boolean
-   (when (non-blank-str? artifact-path)
-     (let [norm-sub (when (non-blank-str? subnet-id)
+   (when (schema/non-blank-str? artifact-path)
+     (let [norm-sub (when (schema/non-blank-str? subnet-id)
                       (str/lower-case (str/trim subnet-id)))
            clean (sanitize-web-subpath artifact-path)]
        (and (some? clean)
@@ -2335,7 +2321,7 @@
    valid BIP-017a v1 chunk manifest JSON string (`raw-str`). Returns `#{}` for nil,
    non-manifest text, or malformed/invalid manifests without throwing."
   [raw-str]
-  (if-not (non-blank-str? raw-str)
+  (if-not (schema/non-blank-str? raw-str)
     #{}
     (try
       (if-let [parsed (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes raw-str))]
@@ -2431,7 +2417,7 @@
                    (let [parsed-entry
                          (try
                            (let [raw (read-blob-utf8-fn cfg-cid)]
-                             (when (non-blank-str? raw)
+                             (when (schema/non-blank-str? raw)
                                (let [m (edn/read-string raw)]
                                  (when (map? m)
                                    {:cids (extract-config-pointer-public-cids m)
@@ -2474,7 +2460,7 @@
    bundle path (`keys/<32-hex>/<positive-epoch>/bundle.edn`), sanitized against traversal."
   [artifact-path]
   (boolean
-   (when (non-blank-str? artifact-path)
+   (when (schema/non-blank-str? artifact-path)
      (when-let [clean (sanitize-web-subpath artifact-path)]
        (re-matches #"^keys/[0-9a-f]{32}/[1-9][0-9]*/bundle\.edn$" clean)))))
 
@@ -2667,7 +2653,7 @@
    (self-storage-path-owner? artifact-path reader-pubkey rot-reg nil))
   ([artifact-path reader-pubkey rot-reg pointer]
    (boolean
-    (when (non-blank-str? reader-pubkey)
+    (when (schema/non-blank-str? reader-pubkey)
       (when-let [clean (sanitize-web-subpath artifact-path)]
         (when (str/starts-with? clean "storage/")
           (let [rest-path (subs clean (count "storage/"))
@@ -2777,16 +2763,16 @@
                    (map? rotation-registry) (assoc :rotation-registry rotation-registry))
         public-subnet-ptr? (boolean
                             (some (fn [{:keys [subnet]}]
-                                    (and (non-blank-str? subnet)
+                                    (and (schema/non-blank-str? subnet)
                                          (:admitted? (relay/check-subnet-read-admission
                                                       relay-st subnet nil nil current-epoch))))
                                   ptrs))
-        norm-req-sub (when (non-blank-str? requested-subnet)
+        norm-req-sub (when (schema/non-blank-str? requested-subnet)
                        (str/lower-case (str/trim requested-subnet)))
         candidate-subnets (if (seq ptrs)
                             (let [ptr-subs (into #{}
                                                  (keep (fn [{:keys [subnet]}]
-                                                         (when (non-blank-str? subnet)
+                                                         (when (schema/non-blank-str? subnet)
                                                            (str/lower-case (str/trim subnet)))))
                                                  ptrs)]
                               (if norm-req-sub
@@ -2794,7 +2780,7 @@
                                   #{norm-req-sub}
                                   #{})
                                 ptr-subs))
-                            (let [dsub (or (when (non-blank-str? default-subnet)
+                            (let [dsub (or (when (schema/non-blank-str? default-subnet)
                                              (str/lower-case (str/trim default-subnet)))
                                            "bitecho.org/infra")]
                               #{dsub}))]
@@ -2812,7 +2798,7 @@
       (let [self-owner-ptr? (boolean
                              (and (true? read-auth-ok?)
                                   (some (fn [{:keys [subnet path pointer]}]
-                                          (let [s (when (non-blank-str? subnet)
+                                          (let [s (when (schema/non-blank-str? subnet)
                                                     (str/lower-case (str/trim subnet)))]
                                             (and s
                                                  (contains? candidate-subnets s)
@@ -2956,7 +2942,7 @@
   (let [peer-id (:peer-identity rt)
         priv (or (:privkey-bytes peer-id) (:node-privkey rt))
         pub (or (:pubkey-hex peer-id) (:default-sender rt))]
-    (when (and priv (non-blank-str? pub))
+    (when (and priv (schema/non-blank-str? pub))
       {:auth-priv priv
        :auth-pub (str/lower-case (str/trim pub))})))
 

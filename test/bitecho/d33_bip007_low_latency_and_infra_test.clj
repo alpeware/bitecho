@@ -25,6 +25,7 @@
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -32,33 +33,13 @@
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
-  (:import [java.io File]
-           [java.net URI]
+  (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.charset StandardCharsets]))
 
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
-
-(defn- kp->pk-hex [kp]
-  (let [pub (:public kp)]
-    (if (string? pub) pub (basalt/bytes->hex pub))))
-
-(defn- kp->sk [kp]
-  (:private kp))
-
-(defn- make-tmp-dir! []
-  (.toFile (Files/createTempDirectory "d33-bip007-test-" (into-array FileAttribute []))))
-
-(defn- delete-dir-recursively! [^File f]
-  (when (and f (.exists f))
-    (when (.isDirectory f)
-      (doseq [^File child (.listFiles f)]
-        (delete-dir-recursively! child)))
-    (.delete f)))
 
 ;; =============================================================================
 ;; 1. Generative Properties (Rule 1: >= 50 trials each)
@@ -72,9 +53,9 @@
     sid (gen/fmap #(str "sess-d33-" %) (gen/choose 1000 9999))]
    (let [alice-kp (crypto/generate-keypair (str "d33-p1-alice-" sid))
          bob-kp (crypto/generate-keypair (str "d33-p1-bob-" sid))
-         alice-pk (kp->pk-hex alice-kp)
-         alice-sk (kp->sk alice-kp)
-         bob-pk (kp->pk-hex bob-kp)
+         alice-pk (env2-h/kp->pk-hex alice-kp)
+         alice-sk (env2-h/kp->sk alice-kp)
+         bob-pk (env2-h/kp->pk-hex bob-kp)
          relay-st0 (relay/init-relay-state {:min-signaling-burn 100})
          env (if (= p2p-type :p2p-link-bind)
                (assoc (light-shell/build-p2p-link-bind-envelope alice-pk alice-sk sid)
@@ -120,10 +101,10 @@
     sig-seq (gen/choose 1 500)]
    (let [alice-kp (crypto/generate-keypair (str "d33-p2-alice-" sig-seq))
          bob-kp (crypto/generate-keypair (str "d33-p2-bob-" sig-seq))
-         alice-pk (kp->pk-hex alice-kp)
-         alice-sk (kp->sk alice-kp)
-         bob-pk (kp->pk-hex bob-kp)
-         bob-sk (kp->sk bob-kp)
+         alice-pk (env2-h/kp->pk-hex alice-kp)
+         alice-sk (env2-h/kp->sk alice-kp)
+         bob-pk (env2-h/kp->pk-hex bob-kp)
+         bob-sk (env2-h/kp->sk bob-kp)
          sid (str "sess-d33-auto-" sig-seq)
          bob-st0 (-> (hub-pers/init-light-state {:pubkey-hex bob-pk
                                                  :fingerprint "AA:BB:CC:DD"}
@@ -186,8 +167,8 @@
     ep2 (gen/choose 1 50)]
    (let [alice-kp (crypto/generate-keypair "d33-p3-alice")
          bob-kp (crypto/generate-keypair "d33-p3-bob")
-         alice-pk (kp->pk-hex alice-kp)
-         bob-pk (kp->pk-hex bob-kp)
+         alice-pk (env2-h/kp->pk-hex alice-kp)
+         bob-pk (env2-h/kp->pk-hex bob-kp)
          sid-offered "sess-00-offered"
          sid-open-low "sess-01-open-low"
          sid-open-high "sess-02-open-high"
@@ -242,10 +223,10 @@
   (prop/for-all
    [seq-num (gen/choose 2 20)
     older-offset (gen/choose 0 1)]
-   (let [tmp-dir (make-tmp-dir!)
+   (let [tmp-dir (env2-h/make-tmp-dir!)
          kp (crypto/generate-keypair (str "d33-p5-publisher-" seq-num))
-         pk (kp->pk-hex kp)
-         sk (kp->sk kp)
+         pk (env2-h/kp->pk-hex kp)
+         sk (env2-h/kp->sk kp)
          rt (infra/start-subnet-runtime!
              {:state-dir (.getAbsolutePath tmp-dir)
               :node-id :ns1
@@ -292,7 +273,7 @@
        (finally
          (try (http/stop-http-servers! srv) (catch Exception _ nil))
          (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-         (delete-dir-recursively! tmp-dir))))))
+         (env2-h/delete-dir-recursively! tmp-dir))))))
 
 ;; =============================================================================
 ;; 2. Deterministic Full-Topology Simulation Scenarios (S-D33-1..S-D33-5)
@@ -300,16 +281,16 @@
 
 (deftest scenario-s-d33-1-fast-local-only-and-http-quorum-chain-state-test
   (testing "S-D33-1: /relay/v1/chain-state?local_only=true returns co-located validator snapshot in < 10ms without UDP :5010, and infra aggregates HTTP peer snapshots in parallel"
-    (let [tmp-dir1 (make-tmp-dir!)
-          tmp-dir2 (make-tmp-dir!)
+    (let [tmp-dir1 (env2-h/make-tmp-dir!)
+          tmp-dir2 (env2-h/make-tmp-dir!)
           val1-kp (crypto/generate-keypair "d33-s1-val1")
-          val1-pk (kp->pk-hex val1-kp)
-          val1-sk (kp->sk val1-kp)
+          val1-pk (env2-h/kp->pk-hex val1-kp)
+          val1-sk (env2-h/kp->sk val1-kp)
           val2-kp (crypto/generate-keypair "d33-s1-val2")
-          val2-pk (kp->pk-hex val2-kp)
-          val2-sk (kp->sk val2-kp)
+          val2-pk (env2-h/kp->pk-hex val2-kp)
+          val2-sk (env2-h/kp->sk val2-kp)
           agent-kp (crypto/generate-keypair "d33-s1-agent")
-          agent-pk (kp->pk-hex agent-kp)
+          agent-pk (env2-h/kp->pk-hex agent-kp)
           mk-val-node (fn [val-kp val-pk val-sk]
                         (let [st (-> (sm/init-state [{:pubkey val-pk}]
                                                     val-pk
@@ -417,21 +398,21 @@
           (try (http/stop-http-servers! srv2) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt1) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt2) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir1)
-          (delete-dir-recursively! tmp-dir2))))))
+          (env2-h/delete-dir-recursively! tmp-dir1)
+          (env2-h/delete-dir-recursively! tmp-dir2))))))
 
 (deftest scenario-s-d33-2-zero-burn-https-relay-p2p-leg-e2e-test
   (testing "S-D33-2: Full 0-burn HTTPS relay P2P leg E2E (p2p-offer -> autonomous auto-answer -> :p2p-link-bind & 0-burn :sealed-message over /relay/v1/send with :min-signaling-burn 100)"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           val-kp (crypto/generate-keypair "d33-s2-val")
-          val-pk (kp->pk-hex val-kp)
-          val-sk (kp->sk val-kp)
+          val-pk (env2-h/kp->pk-hex val-kp)
+          val-sk (env2-h/kp->sk val-kp)
           nexus-kp (crypto/generate-keypair "d33-s2-nexus")
-          nexus-pk (kp->pk-hex nexus-kp)
-          nexus-sk (kp->sk nexus-kp)
+          nexus-pk (env2-h/kp->pk-hex nexus-kp)
+          nexus-sk (env2-h/kp->sk nexus-kp)
           axiom-kp (crypto/generate-keypair "d33-s2-axiom")
-          axiom-pk (kp->pk-hex axiom-kp)
-          axiom-sk (kp->sk axiom-kp)
+          axiom-pk (env2-h/kp->pk-hex axiom-kp)
+          axiom-sk (env2-h/kp->sk axiom-kp)
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath tmp-dir)
                :node-id :ns1
@@ -510,14 +491,14 @@
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d33-3-canonical-put-relay-upload-and-idempotent-pointer-test
   (testing "S-D33-3: Canonical `put` one-shot & serve mode relay upload triggers for both `put` and `artifact-put`, and `/artifact/v1/pointer` accepts idempotent pointers"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           kp (crypto/generate-keypair "d33-s3-nexus")
-          pk (kp->pk-hex kp)
-          sk (kp->sk kp)
+          pk (env2-h/kp->pk-hex kp)
+          sk (env2-h/kp->sk kp)
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath tmp-dir)
                :node-id :ns1
@@ -559,20 +540,20 @@
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d33-4-light-node-https-relay-first-quorum-sync-test
   (testing "S-D33-4: maybe-sync-account-state! uses HTTPS /relay/v1/chain-state quorum first before spawning ephemeral UDP :5010 WebRTC dials"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           val1-kp (crypto/generate-keypair "d33-s4-val1")
           val2-kp (crypto/generate-keypair "d33-s4-val2")
           val3-kp (crypto/generate-keypair "d33-s4-val3")
-          val1-pk (kp->pk-hex val1-kp)
-          val2-pk (kp->pk-hex val2-kp)
-          val3-pk (kp->pk-hex val3-kp)
+          val1-pk (env2-h/kp->pk-hex val1-kp)
+          val2-pk (env2-h/kp->pk-hex val2-kp)
+          val3-pk (env2-h/kp->pk-hex val3-kp)
           agent-kp (crypto/generate-keypair "d33-s4-agent")
-          agent-pk (kp->pk-hex agent-kp)
-          agent-sk (kp->sk agent-kp)
+          agent-pk (env2-h/kp->pk-hex agent-kp)
+          agent-sk (env2-h/kp->sk agent-kp)
           mk-snap (fn [vkp vpk pk nonce]
                     (hub-sync/sign-chain-state-snapshot
                      {:bitecho/type :chain-state-snapshot
@@ -586,11 +567,11 @@
                       :deps []
                       :escrows []
                       :nonce (str nonce)}
-                     (kp->sk vkp)))
+                     (env2-h/kp->sk vkp)))
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath tmp-dir)
                :node-id :ns1
-               :node-privkey (kp->sk val1-kp)
+               :node-privkey (env2-h/kp->sk val1-kp)
                :policy (infra/default-infra-policy {:trust-anchors [val1-pk]})})
           tls-mgr (http/init-tls-manager! {:state-dir (.getAbsolutePath tmp-dir) :domain "localhost"})
           srv (http/start-http-servers! {:domain "localhost"
@@ -623,7 +604,7 @@
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
           (try (infra/stop-subnet-runtime! rt) (catch Exception _ nil))
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d33-5-ops-scripts-batchmode-rollback-and-sha256-test
   (testing "S-D33-5: scripts/cluster.sh and scripts/infra_cluster.sh enforce BatchMode=yes, StrictHostKeyChecking=accept-new, bitecho-infra rollback, and live .sha256 verification"

@@ -10,6 +10,7 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (defn valid-deliverable-hash?
@@ -19,13 +20,7 @@
    (and (string? s)
         (re-matches #"(?i)[0-9a-f]{64}" (str/trim s)))))
 
-(defn normalize-hex
-  "Trims and lower-cases a hex string."
-  [s]
-  (cond
-    (string? s) (str/lower-case (str/trim s))
-    (fressian/bytes? s) (str/lower-case (basalt/bytes->hex s))
-    :else nil))
+(def normalize-hex "Re-export of `schema/normalize-hex`." schema/normalize-hex)
 
 (defn normalize-party
   "Normalizes a public key party identifier (string hex or byte array) to lower-case hex string."

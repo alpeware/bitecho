@@ -7,6 +7,7 @@
   (:require [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.crypto.subnet-broadcast :as sb]
+            [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
 
@@ -17,17 +18,7 @@
 (def ^:private default-unacked-age-threshold-ms 30000)
 (def ^:private default-delivery-ring-max-entries 200)
 
-(defn safe-map-get
-  "CLJS-safe map lookup that never throws `CompareError` when probing a string-keyed
-   `sorted-map` (e.g. `:petnames`) with a keyword key or vice versa."
-  ([m k] (safe-map-get m k nil))
-  ([m k not-found]
-   (if (map? m)
-     (try
-       (get m k not-found)
-       (catch #?(:clj Exception :cljs :default) _
-         not-found))
-     not-found)))
+(def safe-map-get "Re-export of `schema/safe-map-get`." schema/safe-map-get)
 
 (defn- kw-or-str->name
   [v default-str]
@@ -866,13 +857,6 @@
            (or browser-extras {})
            canon)))
 
-(defn- parse-long-safe
-  [s]
-  (when (and (string? s) (re-matches #"[0-9]+" (str/trim s)))
-    #?(:clj (try (Long/parseLong (str/trim s)) (catch Exception _ nil))
-       :cljs (let [n (js/parseInt (str/trim s) 10)]
-               (when-not (js/isNaN n) (long n))))))
-
 ;; =============================================================================
 ;; BIP-027 S4: Pure OS Telemetry Parsers & Loud Threshold Hysteresis
 ;; =============================================================================
@@ -916,7 +900,7 @@
     (when-let [cpu-line (first (filter #(str/starts-with? (str/trim %) "cpu ")
                                        (str/split-lines content)))]
       (let [parts (rest (str/split (str/trim cpu-line) #"\s+"))
-            nums (mapv #(or (parse-long-safe %) 0) parts)]
+            nums (mapv #(or (schema/parse-long-safe %) 0) parts)]
         (when (>= (count nums) 4)
           (let [u (nth nums 0 0)
                 ni (nth nums 1 0)
@@ -970,7 +954,7 @@
                            parts (str/split trimmed #"\s+")]
                        (if (>= (count parts) 2)
                          (let [k (first parts)
-                               v (parse-long-safe (second parts))]
+                               v (schema/parse-long-safe (second parts))]
                            (if (some? v)
                              (assoc acc k (* (long v) 1024))
                              acc))
@@ -1003,8 +987,8 @@
               parts (str/split rest-str #"\s+")
               soft-raw (first parts)
               hard-raw (second parts)]
-          {:soft (parse-long-safe soft-raw)
-           :hard (parse-long-safe hard-raw)})))))
+          {:soft (schema/parse-long-safe soft-raw)
+           :hard (schema/parse-long-safe hard-raw)})))))
 
 (defn compute-fd-utilization-pct
   "Purely computes `(open_fds / fd_limit_soft) * 100.0` rounded to 2 decimal places.

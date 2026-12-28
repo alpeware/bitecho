@@ -7,7 +7,7 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -25,7 +25,7 @@
 (defn- make-test-kp
   []
   (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+    {:pubkey-hex (basalt/bytes->hex (:public kp))
      :privkey-bytes (:private kp)}))
 
 (defn- make-signed-ptr

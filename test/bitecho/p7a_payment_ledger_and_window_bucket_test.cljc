@@ -19,6 +19,7 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -27,14 +28,9 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- utf8-bytes
-  [^String s]
-  #?(:clj (.getBytes s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
 (defn- make-test-kp
   [seed-str]
-  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (utf8-bytes seed-str)))]
+  (let [kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes seed-str)))]
     {:priv (:private kp)
      :pub (basalt/bytes->hex (:public kp))}))
 

@@ -28,17 +28,11 @@
   (:import [java.io File]
            [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.charset StandardCharsets]))
 
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
-
-(defn- make-tmp-dir! ^File []
-  (let [p (Files/createTempDirectory "bitecho-d24-test-" (into-array FileAttribute []))]
-    (.toFile p)))
 
 (defn ensure-bootstrap-fixtures!
   "Returns {:edn-path string :txt-path string :fixture-edn-path string :fixture-txt-path string}
@@ -49,7 +43,7 @@
   []
   (let [devnet-edn (io/file "devnet/bootstrap.edn")
         devnet-txt (io/file "devnet/bootstrap.txt")
-        tmp-dir (make-tmp-dir!)
+        tmp-dir (env2-h/make-tmp-dir!)
         fixture-edn (io/file tmp-dir "bootstrap.edn")
         fixture-txt (io/file tmp-dir "bootstrap.txt")
         kp (crypto/generate-keypair)
@@ -128,8 +122,8 @@
 
 (deftest test-scenario-s1-p2p-answer-candidate-fallback-and-persistence
   (testing "Responder handles p2p-offer, persists state, restores, and answers with identical candidate"
-    (let [alice-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
-          bob-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
+    (let [alice-id (shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          bob-id (shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -200,7 +194,7 @@
   (prop/for-all [cand (gen/elements ["connect://ns1.bitecho.org:443"
                                      "connect://nexus.ingress.bitecho.org:443"
                                      "udp://35.212.129.138:5010"])]
-                (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
+                (let [id (shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
                       peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
                       sid (hub-msg/compute-session-id (or (:pubkey-hex id) (:pubkey id)) peer-pk "test-eph")
                       st (-> (hub-pers/init-light-state id {})
@@ -286,8 +280,8 @@
 
 (deftest test-scenario-s3-cross-subnet-relay-and-early-sealed-buffering
   (testing "Rendezvous across global and devnet.bitecho.org over reduce-relay with out-of-order sealed message"
-    (let [alice-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
-          bob-id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
+    (let [alice-id (shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
+          bob-id (shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           alice-pub (or (:pubkey-hex alice-id) (:pubkey alice-id))
           alice-priv (:privkey-bytes alice-id)
           bob-pub (or (:pubkey-hex bob-id) (:pubkey bob-id))
@@ -373,7 +367,7 @@
 
 (deftest test-scenario-s4-now-ms-injection-and-offline-shuttle
   (testing "now_ms injection on export-poll passes relay verification"
-    (let [id (shell/load-or-create-light-identity! (str (make-tmp-dir!)) {:ephemeral-keystore? true})
+    (let [id (shell/load-or-create-light-identity! (str (env2-h/make-tmp-dir!)) {:ephemeral-keystore? true})
           st (hub-pers/init-light-state id {})
           cli-map (shell/build-one-shot-cmd-map "export-poll" [])
           _ (is (pos? (get cli-map "now_ms" 0)) "build-one-shot-cmd-map MUST inject now_ms on export-poll")
@@ -387,7 +381,7 @@
       (is (true? (:ok? (relay/verify-poll-request poll-req now))))))
 
   (testing "export-offer executes offline by default without dialing network"
-    (let [tmp-dir (str (make-tmp-dir!))
+    (let [tmp-dir (str (env2-h/make-tmp-dir!))
           _id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
           start-t (System/currentTimeMillis)
@@ -413,7 +407,7 @@
 
 (deftest test-scenario-s5-replication-auth-and-ctl-concurrency
   (testing "F-P0-1: Spoofed X-Bitecho-Relay-Replicated without HMAC is rejected with 403"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           shared-secret (.getBytes "cluster-secret-key-123" StandardCharsets/UTF_8)
           tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
           relay-atom (atom (relay/init-relay-state {:min-signaling-burn 0}))
@@ -469,7 +463,7 @@
           (http-shell/stop-http-servers! srv)))))
 
   (testing "F-P0-2: 16 concurrent threads executing /ctl commands maintain strict serialization"
-    (let [tmp-dir (str (make-tmp-dir!))
+    (let [tmp-dir (str (env2-h/make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
           id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           st-atom (atom (hub-pers/init-light-state id {}))
@@ -553,7 +547,7 @@
           (.delete tmp-file)))))
 
   (testing "Concurrent ctl wait --peek never steals events from blocking ctl wait"
-    (let [tmp-dir (str (make-tmp-dir!))
+    (let [tmp-dir (str (env2-h/make-tmp-dir!))
           state-file (str (io/file tmp-dir "state.fressian"))
           id (shell/load-or-create-light-identity! tmp-dir {:ephemeral-keystore? true})
           st-atom (atom (-> (hub-pers/init-light-state id {})
@@ -598,7 +592,7 @@
 
 (deftest test-scenario-s8-node-bundle-relay-send-and-failover
   (testing "Node.js light-node bundle executes one-shot offer over HTTP relay sequentially and persists state"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           tls-mgr (http-shell/init-tls-manager! {:state-dir tmp-dir :domain "localhost"})
           relay-atom (atom (relay/init-relay-state {:min-signaling-burn 0}))
           relay-waiters-atom (atom {})
@@ -619,7 +613,7 @@
               bundle-file (io/file "dist/bitecho-light-node.cjs")
               _ (is (.exists bundle-file) "dist/bitecho-light-node.cjs must exist")
               peer-pk (basalt/bytes->hex (crypto/random-bytes 32))
-              client-dir (make-tmp-dir!)
+              client-dir (env2-h/make-tmp-dir!)
               pb (doto (ProcessBuilder. ^java.util.List [node-bin (.getPath bundle-file) "offer"
                                                          "--peer" peer-pk
                                                          "--price" "0"

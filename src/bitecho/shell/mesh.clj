@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.runtime :as bip048-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.kernel-exec :as kernel-exec]
@@ -39,7 +40,6 @@
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
 (defn- safe-close-dc! [x] (try (api/close! x) (catch Exception _ nil)))
 
 (defn log-mesh-error
@@ -82,11 +82,11 @@
                      [])]
     (if (empty? open-peers)
       {:ok? false :reason :mesh-disconnected}
-      (let [gen (long (or (:generation eff) 1))
-            chunk-bytes (long (or (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes))
-            probe-ms (long (or (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms))
-            chunk-ms (long (or (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms))
-            total-ms (long (or (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0)))
+      (let [gen (schema/long0 (:generation eff) 1)
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms)
+            total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
             deadline-ms (+ (System/currentTimeMillis) total-ms)]
         (loop [rem-peers open-peers
                last-err :not-found]
@@ -145,8 +145,8 @@
    (`<store-dir>/blobs/<2-char>/<cid>`), gated by a `max=2` concurrency semaphore (zero full-file
    heap allocation; BIP-022 Stage D.1)."
   [state-dir cid offset length]
-  (let [off (long0 offset)
-        req-len (max 1 (min deploy/default-mesh-chunk-size-bytes (long (or length deploy/default-mesh-chunk-size-bytes))))
+  (let [off (schema/long0 offset)
+        req-len (max 1 (min deploy/default-mesh-chunk-size-bytes (schema/long0 length deploy/default-mesh-chunk-size-bytes)))
         f (when (and state-dir cid) (blob-fs/blob-file state-dir cid))]
     (cond
       (or (nil? f) (not (.exists f)))
@@ -229,7 +229,7 @@
                :reason :stale-agent-rpc
                :conn-key conn-key
                :event-type event-type
-               :generation (long0 generation)}]
+               :generation (schema/long0 generation)}]
       (get (swap! agent-conns
                   (fn [m]
                     (let [cur (or (get m conn-key)
@@ -310,8 +310,8 @@
         direct (first (filter #(= "direct" (:name %)) pools))]
     {:heap-used-bytes heap-used
      :heap-total-bytes heap-total
-     :direct-buffer-bytes (long0 (:memory_used_bytes direct))
-     :direct-buffer-count (long0 (:count direct))
+     :direct-buffer-bytes (schema/long0 (:memory_used_bytes direct))
+     :direct-buffer-count (schema/long0 (:count direct))
      :jvm-buffer-pools pools}))
 
 (defn- record-mesh-cas-swap!
@@ -411,13 +411,13 @@
                              fin-epoch (long (or (:finalized_epoch st-map)
                                                  (get-in snap [:burnsz :anchor-epoch])
                                                  0))
-                             streamlet-fin (long (or (:finalized st-map) fin-epoch))
-                             curr-epoch (long (or (:epoch st-map) fin-epoch))
+                             streamlet-fin (schema/long0 (:finalized st-map) fin-epoch)
+                             curr-epoch (schema/long0 (:epoch st-map) fin-epoch)
                              fin-lag (max 0 (- curr-epoch fin-epoch))
                              exec-lag (max 0 (- streamlet-fin fin-epoch))
-                             minted (long0 (:minted st-map))
+                             minted (schema/long0 (:minted st-map))
                              burn-digest (:burn_digest st-map)
-                             failed-rcpts (long0 (:failed_receipts st-map))
+                             failed-rcpts (schema/long0 (:failed_receipts st-map))
                              conn-drop (long (or (get-in snap [:connz :conn_dropped])
                                                  (:conn_dropped st-map)
                                                  0))
@@ -447,7 +447,7 @@
                              (map (fn [[nid snap]]
                                     [nid (into {}
                                                (map (fn [[ep b t]]
-                                                      [(long ep) [(long0 b) (long0 t)]]))
+                                                      [(long ep) [(schema/long0 b) (schema/long0 t)]]))
                                                (get-in snap [:burnsz :window]))])
                                   parsed-snapshots))
           candidate-epochs (into (sorted-set)
@@ -512,8 +512,8 @@
           max-exec-lag (if (seq (vals parsed-snapshots))
                          (apply max (map :exec-lag (vals parsed-snapshots)))
                          0)
-          max-allowed-lag (long (or (:max-finalization-lag opts) 10))
-          max-allowed-exec-lag (long (or (:max-execution-lag opts) 2))
+          max-allowed-lag (schema/long0 (:max-finalization-lag opts) 10)
+          max-allowed-exec-lag (schema/long0 (:max-execution-lag opts) 2)
           total-dropped (reduce + 0 (map :conn-drop (vals parsed-snapshots)))
           total-stale (reduce + 0 (map :conn-stale (vals parsed-snapshots)))
           finality-healthy? (and (<= fin-epoch-skew 2)
@@ -542,7 +542,7 @@
             [:unknown true])
 
           ;; Treasury SLA evaluation across validator snapshots
-          min-vals (long (or (:min-validators opts) (min 3 (count parsed-snapshots))))
+          min-vals (schema/long0 (:min-validators opts) (min 3 (count parsed-snapshots)))
           treasury-sla (treasury/evaluate-treasury-sla parsed-snapshots (assoc (or opts {}) :min-validators min-vals))
 
           soak-summary {:max_failed_receipts max-failed
@@ -586,7 +586,7 @@
    (when shell-node
      (let [timeout-ms (if (number? timeout-or-opt)
                         (long timeout-or-opt)
-                        (long (or (:timeout-ms (apply hash-map timeout-or-opt more)) 5000)))]
+                        (schema/long0 (:timeout-ms (apply hash-map timeout-or-opt more)) 5000))]
        (if-let [st-atom (or (:state-atom shell-node)
                             (get-in shell-node [:shell-node :state-atom]))]
          (when (instance? clojure.lang.IDeref st-atom)
@@ -652,21 +652,21 @@
                                            (cond-> {:pubkey pubkey
                                                     :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
                                                     :spendable (sm/spendable-balance st pubkey)
-                                                    :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
+                                                    :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
                                              snap (assoc :snapshot snap))
 
                                            include-escrows?
                                            {:accounts (into {} (map (fn [[k v]] [k (into {} v)]) (:ledger st)))
                                             :escrows (into {} (map (fn [[k v]] [k (into {} v)])
                                                                    (cell-shadow/all-escrows st)))
-                                            :failed-receipts-count (long0 (:failed-receipts-count st))
+                                            :failed-receipts-count (schema/long0 (:failed-receipts-count st))
                                             :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                                            :epoch (long0 (:epoch st))
-                                            :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
+                                            :epoch (schema/long0 (:epoch st))
+                                            :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
 
                                            :else
                                            {:accounts (into {} (map (fn [[k v]] [k (into {} v)]) (:ledger st)))
-                                            :finalized-epoch (long0 (:last-executed-finalized-epoch st))})]
+                                            :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))})]
                                 [200 (str (pr-str resp) "\n")])
 
                               :else
@@ -943,7 +943,7 @@
                                 :target-count (count open-conns)})
          (try
            (server-shared/send-peer-chain-state-queries! open-conns payload api/send! conn-channel-id)
-           (deref done-prom (long (or timeout-ms 800)) false)
+           (deref done-prom (schema/long0 timeout-ms 800) false)
            (or @snaps-atom [])
            (finally
              (swap! w-atom dissoc k))))))))

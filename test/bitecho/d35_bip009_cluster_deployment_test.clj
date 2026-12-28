@@ -11,8 +11,7 @@
    7. `prop-control-envelopes-delivered-on-any-single-transport` (`P-DEPLOY-7`)
    8. `prop-heterogeneous-cluster-finalizes-during-rollout` (`P-DEPLOY-3`, `P-DEPLOY-6`)
    9. `S-D35-1..S-D35-4`: Deterministic E2E scenarios for `P-DEPLOY-1..P-DEPLOY-9`."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+  (:require [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -35,13 +34,6 @@
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
-
-(defn- kp->pk-hex [kp]
-  (let [pub (:public kp)]
-    (if (string? pub) pub (basalt/bytes->hex pub))))
-
-(defn- kp->sk [kp]
-  (:private kp))
 
 (defn- utf8-bytes [s]
   (.getBytes (str s) StandardCharsets/UTF_8))
@@ -67,21 +59,7 @@
           ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
       {:prov prov :s1 s1 :s2 s2 :s3 s3 :ms-desc ms-desc :ms-pid ms-pid})))
 
-(defn- sign-pqc-config-pointer
-  [ptr]
-  (let [{:keys [prov s1 s2 ms-desc ms-pid]} @d35-pqc-deploy-auth
-        canon (deploy/canonical-config-pointer-map (assoc ptr :author-pubkey ms-pid))
-        pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
-        sign-m (fn [s]
-                 (:proof (principal/sign-principal-proof
-                          {:signer-alg :mldsa65 :signer-pk (:pk s) :signer-sk (:sk s) :context :pointer}
-                          pbytes prov)))
-        pf {:principal-id ms-pid
-            :signer-alg :multisig-mldsa65
-            :multisig-descriptor ms-desc
-            :member-proofs [(sign-m s1) (sign-m s2)]
-            :context :pointer}]
-    (assoc canon :principal-proof pf)))
+(defn- sign-pqc-config-pointer [ptr] (env2-h/sign-pqc-config-pointer @d35-pqc-deploy-auth ptr))
 
 (defspec ^{:doc "BIP-009 Prop 1 (P-DEPLOY-1): Config-pointer changes never mutate active config mid-epoch and activate atomically at the exact :activate-at-epoch boundary."}
   prop-config-change-activates-only-at-epoch-boundary 50
@@ -142,9 +120,9 @@
     fault-mode (gen/elements [:valid :corrupt-bytes :wrong-target-cid :bad-signature :unratified-bip])]
    (let [auth-kp (crypto/generate-keypair (str "d35-p2-auth-" payload-seed))
          other-kp (crypto/generate-keypair (str "d35-p2-other-" payload-seed))
-         auth-pk (kp->pk-hex auth-kp)
-         auth-sk (kp->sk auth-kp)
-         other-sk (kp->sk other-kp)
+         auth-pk (env2-h/kp->pk-hex auth-kp)
+         auth-sk (env2-h/kp->sk auth-kp)
+         other-sk (env2-h/kp->sk other-kp)
          artifact-bytes (utf8-bytes (str "(ns bitecho.release.v" payload-seed ")"))
          true-cid (deploy/sha256-hex artifact-bytes)
          bip-cid (deploy/sha256-hex (utf8-bytes (str "BIP-009-" payload-seed)))
@@ -448,10 +426,10 @@
   (testing "S-D35-3 (P-DEPLOY-7): Control-plane envelopes arrive when validator-udp drops unicast but https-relay is up, and emit counted :diagnose when all transports fail"
     (let [axiom-kp (crypto/generate-keypair "d35-s3-axiom")
           lumen-kp (crypto/generate-keypair "d35-s3-lumen")
-          axiom-pk (kp->pk-hex axiom-kp)
-          axiom-sk (kp->sk axiom-kp)
-          lumen-pk (kp->pk-hex lumen-kp)
-          lumen-sk (kp->sk lumen-kp)
+          axiom-pk (env2-h/kp->pk-hex axiom-kp)
+          axiom-sk (env2-h/kp->sk axiom-kp)
+          lumen-pk (env2-h/kp->pk-hex lumen-kp)
+          lumen-sk (env2-h/kp->sk lumen-kp)
           axiom-st (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
           lumen-st (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20 :autonomous? true})
@@ -488,11 +466,11 @@
           val3-kp (crypto/generate-keypair "d35-s4-val3")
           val4-kp (crypto/generate-keypair "d35-s4-val4")
           val-kps [val1-kp val2-kp val3-kp val4-kp]
-          val-pks (mapv kp->pk-hex val-kps)
+          val-pks (mapv env2-h/kp->pk-hex val-kps)
           alice-kp (crypto/generate-keypair "d35-s4-alice")
           bob-kp (crypto/generate-keypair "d35-s4-bob")
-          alice-pk (kp->pk-hex alice-kp)
-          bob-pk (kp->pk-hex bob-kp)
+          alice-pk (env2-h/kp->pk-hex alice-kp)
+          bob-pk (env2-h/kp->pk-hex bob-kp)
           pre-ledger {alice-pk (account/map->AccountState {:balance 123456 :seq 9 :deps ["tx-old-9"]})
                       bob-pk (account/map->AccountState {:balance 789000 :seq 4 :deps ["tx-old-4"]})}
           {:keys [ms-desc ms-pid s1 s2]} @d35-pqc-deploy-auth
@@ -518,7 +496,7 @@
           ;; Stale pre-reset envelope (generation 1) must be rejected with counted :stale-network-generation
           stale-check (deploy/validate-envelope-network-generation st-reset {:network-generation 1 :type :transfer})
           ;; Light node observing generation 2 in a quorum-verified chain-state snapshot re-baselines epoch/seq while keeping petnames & sessions
-          nodes-map (into {} (map-indexed (fn [i kp] [(keyword (str "node" (inc i))) {:pubkey (kp->pk-hex kp)}]) val-kps))
+          nodes-map (into {} (map-indexed (fn [i kp] [(keyword (str "node" (inc i))) {:pubkey (env2-h/kp->pk-hex kp)}]) val-kps))
           ln-st0 (-> (hub-pers/init-light-state {:pubkey-hex alice-pk} {:subnet-id "devnet.bitecho.org" :epoch 420 :bootstrap {:nodes nodes-map}})
                      (assoc :network-generation 1
                             :petnames {"bob" bob-pk}
@@ -528,7 +506,7 @@
                             :last-transfer-hash "tx-old-9"))
           snaps (mapv (fn [kp]
                         (hub-sync/sign-chain-state-snapshot
-                         {:validator-pubkey (kp->pk-hex kp)
+                         {:validator-pubkey (env2-h/kp->pk-hex kp)
                           :pubkey alice-pk
                           :finalized-epoch 2
                           :network-generation 2
@@ -538,7 +516,7 @@
                           :deps []
                           :escrows []
                           :nonce "gen2-sync"}
-                         (kp->sk kp)))
+                         (env2-h/kp->sk kp)))
                       val-kps)
           ln-synced (reduce (fn [acc s]
                               (let [r (hub-wire/handle-wire-chain-state-snapshot (:state acc) s)]

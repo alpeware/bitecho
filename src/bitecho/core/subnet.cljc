@@ -25,6 +25,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -36,11 +37,6 @@
   (into (set (or (:revoked-dac-ids state) #{}))
         (get-in state [:grant-revocations :revoked-ids])))
 
-(defn- normalize-hex
-  [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
-
 (defn normalize-principal-or-pubkey
   "Normalizes checksum-verified v1 `echp1...` Principal IDs (failing closed to nil on bad checksum),
    88-char X.509 SPKI-DER Ed25519 hex, and 64-char raw Ed25519 hex."
@@ -49,10 +45,6 @@
     (if (str/starts-with? c "echp1")
       c
       (or (principal/canonical-raw32-hex c) c))))
-
-(defn- normalize-pubkey-hex
-  [s]
-  (normalize-principal-or-pubkey s))
 
 (defn- sign-canonical-pointer
   [priv raw-ptr]
@@ -146,7 +138,7 @@
          :effects [{:fx/type :fx/diagnose :reason :full-settlement-requires-anchor :subnet sid}]}
 
         (and (some? gen-cid)
-             (not= (normalize-hex gen-cid) (policy-cid policy)))
+             (not= (schema/normalize-hex gen-cid) (policy-cid policy)))
         {:ok? false
          :error :genesis-policy-cid-mismatch
          :effects [{:fx/type :fx/diagnose :reason :genesis-policy-cid-mismatch :subnet sid}]}
@@ -333,7 +325,7 @@
                           (seq (:signers p)) (:signers p)
                           (:pubkey p) [(:pubkey p)]
                           :else nil)))
-              (keep normalize-hex))
+              (keep schema/normalize-hex))
         (:subnet/path-acl policy)))
 
 (def ^:private default-self-owner-max-blob-bytes (* 512 1024))
@@ -379,12 +371,6 @@
   [a b rot-reg]
   (boolean (and a b (or (= a b) (principal/principal-equal? a b rot-reg)))))
 
-(defn- principal-in-set?
-  [id id-set rot-reg]
-  (boolean (and id (seq id-set)
-                (or (contains? id-set id)
-                    (some #(principal/principal-equal? id % rot-reg) id-set)))))
-
 (defn- check-self-path-owner-admission
   "Pure helper (BIP-022 Stage C §3.3 + F8 + Wave 45c Finding D): evaluates `:self-path-owner`
    admission for non-allowlisted senders on `:allowlist` subnets, correlating rotated `echp1...`
@@ -401,9 +387,9 @@
                                 (when (:matched? m) m))))
                           (:subnet/path-acl policy))]
         (when matched
-          (let [owner (normalize-pubkey-hex (:owner matched))
-                ptr-auth (normalize-pubkey-hex (:pointer/authority ptr))
-                norm-sender (normalize-pubkey-hex sender)]
+          (let [owner (normalize-principal-or-pubkey (:owner matched))
+                ptr-auth (normalize-principal-or-pubkey (:pointer/authority ptr))
+                norm-sender (normalize-principal-or-pubkey sender)]
             (if (and owner ptr-auth (principal-match? ptr-auth owner rot-reg)
                      (or (nil? norm-sender)
                          (principal-match? norm-sender owner rot-reg)
@@ -425,7 +411,7 @@
               blob-len (if (and (map? blob) (:blob/bytes blob))
                          (fressian/count-bytes (:blob/bytes blob))
                          -1)
-              norm-sender (or (normalize-pubkey-hex sender) :self-storage)
+              norm-sender (or (normalize-principal-or-pubkey sender) :self-storage)
               now-ms (long (or (:now-ms event) 0))
               cleaned-st (gc-expired-self-owner-blobs state policy now-ms)
               unpinned-cur (long (or (get-in cleaned-st [:data :blobs :unpinned-bytes]) 0))
@@ -478,7 +464,7 @@
                              anchor-rules)
             path-ok? (boolean (seq matching-rules))
             rule-signers (into #{}
-                               (mapcat (fn [rule] (map normalize-hex (get-in rule [:principal :signers] #{})))
+                               (mapcat (fn [rule] (map schema/normalize-hex (get-in rule [:principal :signers] #{})))
                                        matching-rules))
             eff-anchors (into (set anchors) rule-signers)
             cur-ep (or (:epoch event) (:current-epoch event))
@@ -508,7 +494,7 @@
                        (try (fressian/decode-wire bs)
                             (catch #?(:clj Exception :cljs :default) _ nil)))]
          (if (and (map? decoded) (seq (:signers decoded)))
-           (assoc acc spath {:signers (set (keep normalize-pubkey-hex (:signers decoded)))
+           (assoc acc spath {:signers (set (keep normalize-principal-or-pubkey (:signers decoded)))
                              :threshold (long (or (:threshold decoded) 2))})
            acc)))
      {}
@@ -520,18 +506,18 @@
   (let [gate (:subnet/gate policy)
         mode (:gate/mode gate)
         admission (:gate/admission gate)
-        anchors (set (map normalize-hex (or (:gate/trust-anchors gate) #{})))
+        anchors (set (map schema/normalize-hex (or (:gate/trust-anchors gate) #{})))
         acl-signers (path-acl-signers policy)
         gov (:gate/governance gate)
-        cold-pk (normalize-hex (:cold-pubkey gov))
+        cold-pk (schema/normalize-hex (:cold-pubkey gov))
         rot-reg (or (:rotation-registry state) (:rotation-registry event))
-        raw-sender (normalize-hex (or (:sender event)
-                                      (get-in event [:pointer :pointer/authority])
-                                      (:from event)))
+        raw-sender (schema/normalize-hex (or (:sender event)
+                                             (get-in event [:pointer :pointer/authority])
+                                             (:from event)))
         sender (if (and (= :publish-pointer (:type event))
                         raw-sender
                         (data/pointer-inline-mldsa65-binding-valid? (:pointer event) raw-sender rot-reg))
-                 (normalize-hex (get-in event [:pointer :pointer/authority]))
+                 (schema/normalize-hex (get-in event [:pointer :pointer/authority]))
                  raw-sender)]
     (cond
       ;; Internal lifecycle events bypass gate admission
@@ -557,20 +543,20 @@
         (let [circle-signers (into #{}
                                    (mapcat (fn [[_ v]]
                                              (concat (:signers v)
-                                                     (keep normalize-hex (:signers v)))))
+                                                     (keep schema/normalize-hex (:signers v)))))
                                    (resolve-circle-signers-map state))
-              norm-sender (normalize-pubkey-hex sender)]
-          (if (and sender (or (principal-in-set? sender anchors rot-reg)
-                              (principal-in-set? sender acl-signers rot-reg)
-                              (principal-in-set? sender circle-signers rot-reg)
-                              (and norm-sender (principal-in-set? norm-sender circle-signers rot-reg))))
+              norm-sender (normalize-principal-or-pubkey sender)]
+          (if (and sender (or (principal/principal-in-set? sender anchors rot-reg)
+                              (principal/principal-in-set? sender acl-signers rot-reg)
+                              (principal/principal-in-set? sender circle-signers rot-reg)
+                              (and norm-sender (principal/principal-in-set? norm-sender circle-signers rot-reg))))
             {:admitted? true :member sender}
             (or (check-self-path-owner-admission policy state event sender)
                 (check-anchor-dac-admission policy state event sender anchors)
                 {:admitted? false :error :not-in-allowlist})))
 
         :dac
-        (if (and sender (or (principal-in-set? sender anchors rot-reg)
+        (if (and sender (or (principal/principal-in-set? sender anchors rot-reg)
                             (and (integer? (:epoch event))
                                  (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey sender
                                                                       :trust-anchors anchors
@@ -580,8 +566,8 @@
           {:admitted? false :error :invalid-or-missing-dac})
 
         :mtls-cert
-        (let [cert-pub (normalize-hex (or (:mtls-client-pubkey event) sender))]
-          (if (and cert-pub (or (principal-in-set? cert-pub anchors rot-reg)
+        (let [cert-pub (schema/normalize-hex (or (:mtls-client-pubkey event) sender))]
+          (if (and cert-pub (or (principal/principal-in-set? cert-pub anchors rot-reg)
                                 (and (integer? (:epoch event))
                                      (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey cert-pub
                                                                           :trust-anchors anchors
@@ -608,10 +594,10 @@
      (if-not (:ok? v-res)
        v-res
        (let [sid (:subnet/id policy)
-             anchors (set (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
+             anchors (set (map schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
              ptr-rep (get-in policy [:subnet/replication :replication/pointers])
              all-nodes (or (:all-nodes opts) anchors)
-             node-id (or (normalize-hex (:node-id opts)) (:node-id opts))
+             node-id (or (schema/normalize-hex (:node-id opts)) (:node-id opts))
              le-state (when (= ptr-rep :leader-election)
                         (init-leader-election (assoc opts :node-id node-id :all-nodes all-nodes)))]
          {:ok? true
@@ -650,7 +636,7 @@
    (let [policy (:policy instance)
          gate (:subnet/gate policy)
          le (:leader-election instance)
-         anchors (set (map normalize-hex (or (:gate/trust-anchors gate) #{})))
+         anchors (set (map schema/normalize-hex (or (:gate/trust-anchors gate) #{})))
          dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
          cur-ep (or (:epoch event) (:current-epoch event))
          revoked (effective-revoked-ids instance)
@@ -701,7 +687,7 @@
         p-epoch (when parent-epoch (long parent-epoch))
         a-seq (long (or anchor-seq (inc (long (or (:last-anchor-seq last-anc) 0)))))
         prev-cid (when-let [p (or prev-anchor-cid (:last-anchor-cid last-anc))]
-                   (normalize-hex p))
+                   (schema/normalize-hex p))
         state-root-map (cond-> {:bitecho/type :subnet-state-root
                                 :type :subnet-state-root
                                 :child-subnet child-sid
@@ -721,7 +707,7 @@
       (let [q-proof (data/create-quorum-proof quorum-signers p-sid anchor-path a-seq target-cid)
             auth-priv (or authority-privkey (:privkey (first quorum-signers)))
             auth-pub (or authority-pubkey (:pubkey (first quorum-signers)))
-            raw-ptr {:pointer/authority (normalize-hex auth-pub)
+            raw-ptr {:pointer/authority (schema/normalize-hex auth-pub)
                      :pointer/subnet p-sid
                      :pointer/path anchor-path
                      :pointer/seq a-seq
@@ -734,9 +720,9 @@
            :pointer (:pointer ptr-res)
            :state-root state-root-map
            :merkle-root root}))
-      (let [auth-pub (normalize-hex (or authority-pubkey
-                                        (when (map? authority-privkey)
-                                          (basalt/bytes->hex (:public authority-privkey)))))
+      (let [auth-pub (schema/normalize-hex (or authority-pubkey
+                                               (when (map? authority-privkey)
+                                                 (basalt/bytes->hex (:public authority-privkey)))))
             priv (if (map? authority-privkey) (:private authority-privkey) authority-privkey)
             proof (cond-> {:proof/type :anchor
                            :child-subnet child-sid
@@ -767,8 +753,8 @@
   ([pointer blob parent-ctx]
    (verify-subnet-anchor pointer blob parent-ctx nil))
   ([pointer blob parent-ctx prev-anchor-entry]
-   (let [target (normalize-hex (:pointer/target pointer))
-         blob-cid (when (map? blob) (normalize-hex (or (:blob/cid blob) (:cid blob))))
+   (let [target (schema/normalize-hex (:pointer/target pointer))
+         blob-cid (when (map? blob) (schema/normalize-hex (or (:blob/cid blob) (:cid blob))))
          blob-bs (when (map? blob) (or (:bytes blob) (:blob/bytes blob)))]
      (cond
        (or (nil? target) (nil? blob-cid) (not (bytes? blob-bs))
@@ -805,10 +791,10 @@
                          prev-epoch (when (and (map? prev-decoded) (integer? (:child-epoch prev-decoded)))
                                       (long (:child-epoch prev-decoded)))
                          prev-cid (when prev-anchor-entry
-                                    (normalize-hex (or (:blob/cid pb) (:cid pb) (:blob/cid prev-anchor-entry) (:cid prev-anchor-entry)
-                                                       (get-in prev-anchor-entry [:pointer :pointer/target]) (:target prev-anchor-entry))))
+                                    (schema/normalize-hex (or (:blob/cid pb) (:cid pb) (:blob/cid prev-anchor-entry) (:cid prev-anchor-entry)
+                                                              (get-in prev-anchor-entry [:pointer :pointer/target]) (:target prev-anchor-entry))))
                          curr-epoch (long (or (:child-epoch decoded) -1))
-                         curr-prev-cid (when-let [p (:prev-anchor-cid decoded)] (normalize-hex p))]
+                         curr-prev-cid (when-let [p (:prev-anchor-cid decoded)] (schema/normalize-hex p))]
                      (cond
                        (and (some? prev-anchor-entry) (or (nil? prev-epoch) (nil? prev-cid)))
                        {:ok? false :error :invalid-prev-anchor-entry}
@@ -860,7 +846,7 @@
                       :leader-tick (cond-> {:type :tick}
                                      (:effective-timeout-ms event)
                                      (assoc :effective-timeout-ms (:effective-timeout-ms event)))
-                      :leader-heartbeat (assoc event :type :heartbeat :from (or (normalize-hex (:from event)) (:from event)))
+                      :leader-heartbeat (assoc event :type :heartbeat :from (or (schema/normalize-hex (:from event)) (:from event)))
                       event)
               le-res (step-leader-election le le-ev now-ms)]
           {:state (assoc instance :leader-election (:state le-res))
@@ -870,8 +856,8 @@
 
       :grant-revocation
       (let [norm-rev (grant/normalize-wire-grant-v1 (or (:revocation event) (:grant-revocation event)))
-            pinned (into (set (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
-                         (keep normalize-hex (:pinned-anchors event)))
+            pinned (into (set (map schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
+                         (keep schema/normalize-hex (:pinned-anchors event)))
             net-uri (or (:network-uri event) (:network-uri instance) (:subnet/network-uri policy))
             gen-cid (or (:genesis-cid event) (:network-genesis-cid instance))
             rot-reg (or (:rotation-registry instance) (:rotation-registry event))
@@ -1140,9 +1126,9 @@
                                                    :applied? false
                                                    :error :invalid-policy-update
                                                    :effects [diag]})
-                                                (let [old-anchors (set (concat (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{}))
-                                                                               (map normalize-hex (get-in inst2 [:config :subnet/trust-anchors] #{}))))
-                                                      new-anchors (set (map normalize-hex (get-in merged-pol [:subnet/gate :gate/trust-anchors] #{})))
+                                                (let [old-anchors (set (concat (map schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{}))
+                                                                               (map schema/normalize-hex (get-in inst2 [:config :subnet/trust-anchors] #{}))))
+                                                      new-anchors (set (map schema/normalize-hex (get-in merged-pol [:subnet/gate :gate/trust-anchors] #{})))
                                                       removed-anchors (set/difference old-anchors new-anchors)
                                                       evicted-cnt (count removed-anchors)
                                                       final-pol (cond-> merged-pol
@@ -1231,7 +1217,7 @@
                      (let [v1 (when (and (string? raw) (str/starts-with? (lc-trim raw) "echp1"))
                                 (let [r (principal/normalize-id raw {:allow-v0? false})]
                                   (when (:ok? r) (:principal-id r))))]
-                       [(or v1 (normalize-hex raw)) (some? v1)]))
+                       [(or v1 (schema/normalize-hex raw)) (some? v1)]))
            verify-sig (fn [pub v1? pproof sig-hex canon-bytes]
                         (cond
                           (and (string? pub) (map? pproof))
@@ -1272,7 +1258,7 @@
 (defn- normalize-spki-hex
   "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
   [s]
-  (when-let [h (normalize-hex s)]
+  (when-let [h (schema/normalize-hex s)]
     (cond
       (str/starts-with? h "echp1") (normalize-principal-or-pubkey h)
       (and (= 88 (count h)) (str/starts-with? h principal/ed25519-spki-prefix-hex)) h
@@ -1288,7 +1274,7 @@
     (let [norm-dir (normalize-spki-hex directory-pubkey)
           domain (str/lower-case (str/trim (or (:domain pop-map) "bitecho.org")))
           nick (str/lower-case (str/trim (str (:nickname pop-map))))
-          agent-pub (normalize-hex (:pubkey pop-map))
+          agent-pub (schema/normalize-hex (:pubkey pop-map))
           hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-map)))))
           ep (long (or (:epoch pop-map) issued-epoch 0))
           exp-ep (if (some? expires-epoch) (long expires-epoch) (+ ep 26280))
@@ -1306,7 +1292,7 @@
                  mailbox (assoc :mailbox mailbox)
                  (:principal-proof pop-map) (assoc :principal-proof (:principal-proof pop-map))
                  (seq (:crypto-suites pop-map)) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) (:crypto-suites pop-map))))
-                 (:prev-pubkey pop-map) (assoc :prev-pubkey (normalize-hex (:prev-pubkey pop-map)))
+                 (:prev-pubkey pop-map) (assoc :prev-pubkey (schema/normalize-hex (:prev-pubkey pop-map)))
                  (:rotation-signature pop-map) (assoc :rotation-signature (:rotation-signature pop-map))
                  (:rotation-principal-proof pop-map) (assoc :rotation-principal-proof (:rotation-principal-proof pop-map)))
           blob (data/make-blob (fressian/encode-canonical desc) "application/fressian")
@@ -1378,7 +1364,7 @@
 (defn sign-bootstrap-pointer
   "Wraps a bootstrap descriptor map into a Canonical Fressian `Blob` + signed `Pointer` at `\"bootstrap\"`."
   [authority-privkey descriptor {:keys [subnet] seq-num :seq}]
-  (let [auth-pub (normalize-hex (:authority-pubkey descriptor))
+  (let [auth-pub (schema/normalize-hex (:authority-pubkey descriptor))
         blob (data/make-blob (fressian/encode-canonical descriptor) "application/fressian")
         sub-id (str (or subnet "global"))
         ptr-res (sign-canonical-pointer authority-privkey
@@ -1395,7 +1381,7 @@
 (defn verify-bootstrap-pointer
   "Verifies a `\"bootstrap\"` `Pointer` + `Blob` against `expected-authority-pubkey` and `current-epoch`."
   [pointer blob expected-authority-pubkey current-epoch]
-  (let [norm-auth (normalize-hex expected-authority-pubkey)
+  (let [norm-auth (schema/normalize-hex expected-authority-pubkey)
         put-res (data/put-blob (data/init-blob-store) blob)
         ctx {:subnet (:pointer/subnet pointer)
              :path-acl [{:pattern "bootstrap" :principal {:type :pubkey :pubkey norm-auth}}]}]
@@ -1427,8 +1413,8 @@
 (defn sign-dac-pointer
   "Wraps a Cold-Anchor-signed DAC into a Canonical Fressian `Blob` + `:dac`-proven `Pointer` at `\"dac/<agent-pubkey>\"`."
   [anchor-privkey anchor-pubkey agent-pubkey capabilities {:keys [subnet issued-epoch expires-epoch max-spend-per-epoch] seq-num :seq}]
-  (let [norm-anchor (normalize-hex anchor-pubkey)
-        norm-agent (normalize-hex agent-pubkey)
+  (let [norm-anchor (schema/normalize-hex anchor-pubkey)
+        norm-agent (schema/normalize-hex agent-pubkey)
         caps (vec (sort (distinct (map #(str/lower-case (name %)) capabilities))))
         iss-ep (long (or issued-epoch 0))
         exp-ep (long (or expires-epoch 0))
@@ -1465,7 +1451,7 @@
   ([pointer blob expected-anchor-pubkey current-epoch]
    (verify-dac-pointer pointer blob expected-anchor-pubkey current-epoch nil))
   ([pointer blob expected-anchor-pubkey current-epoch revoked-dac-ids]
-   (let [norm-anchor (normalize-hex expected-anchor-pubkey)
+   (let [norm-anchor (schema/normalize-hex expected-anchor-pubkey)
          put-res (data/put-blob (data/init-blob-store) blob)
          ctx {:subnet (:pointer/subnet pointer)
               :blobs (:store put-res)
@@ -1498,7 +1484,7 @@
   "Wraps an agent's Home-Set registration into a Canonical Fressian `Blob` + `:home-set`-proven `Pointer`
    at `\"homeset/<agent-pubkey>\"`."
   [agent-privkey agent-pubkey candidates {:keys [subnet price epoch ice-ufrag ice-pwd] seq-num :seq}]
-  (let [norm-agent (normalize-hex agent-pubkey)
+  (let [norm-agent (schema/normalize-hex agent-pubkey)
         norm-cands (mapv (fn [c]
                            (if (map? c)
                              (update c :node-id rendezvous/normalize-home-node)

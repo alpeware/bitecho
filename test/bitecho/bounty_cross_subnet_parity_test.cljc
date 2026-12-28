@@ -21,7 +21,6 @@
             [bitecho.index.datalog :as read-index]
             #?(:clj [bitecho.light-node.cli :as cli])
             #?(:clj [bitecho.light-node.mcp :as mcp])
-            [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -29,7 +28,7 @@
   [label]
   (let [seed (crypto/sha256 (fressian/utf8->bytes (str "bounty-parity|" label)))
         kp (crypto/pure-ed25519-keypair seed)]
-    {:pubkey (str/lower-case (basalt/bytes->hex (:public kp)))
+    {:pubkey (basalt/bytes->hex (:public kp))
      :priv (:private kp)}))
 
 ;; ---------------------------------------------------------------------------

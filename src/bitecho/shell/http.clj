@@ -43,7 +43,7 @@
            [java.io ByteArrayInputStream ByteArrayOutputStream File InputStream OutputStream RandomAccessFile]
            [java.lang.management BufferPoolMXBean ManagementFactory]
            [java.net InetSocketAddress ServerSocket Socket SocketException URI]
-           [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+           [java.net.http HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
@@ -1026,15 +1026,13 @@
       :timing-safe-eq-fn jvm-timing-safe-str-eq?
       :fallback-verify-fn (when (fn? vf) #(vf req body-bytes))})))
 
-(defn default-http-client
+(def default-http-client
   "Returns the shared process-wide JDK 25 `HttpClient` instance (`P-SOAK-1` / `BUG-SOAK-01`)."
-  ^HttpClient []
-  (light-node/default-http-client))
+  light-node/default-http-client)
 
-(defn default-http11-client
+(def default-http11-client
   "Returns the shared process-wide HTTP/1.1 `HttpClient` instance (`P-SOAK-1` / `BUG-SOAK-01`)."
-  ^HttpClient []
-  (light-node/default-http11-client))
+  light-node/default-http11-client)
 
 (defn- replicate-relay-request!
   "Replicates a raw relay request body in parallel across all cluster nodes (excluding self)."

@@ -21,6 +21,7 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
@@ -30,19 +31,6 @@
             [datachannel.mdns :as mdns]))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
-(defn- kget
-  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first present non-nil value across `ks`, preserving `false`)."
-  [m & ks]
-  (when (map? m)
-    (reduce (fn [_ k]
-              (let [v (try (when (contains? m k) (get m k))
-                           (catch #?(:clj ClassCastException :cljs :default) _ nil))]
-                (when (some? v)
-                  (reduced v))))
-            nil
-            ks)))
-
 ;; =============================================================================
 ;; 1. Startup State Hydration & Security-Flags Echo (`run-serve!` + `run-one-shot!`)
 ;; =============================================================================
@@ -148,7 +136,7 @@
           :stdout-events stdout-evs
           :effects (:effects gen-rec)
           :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
-          :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res)) (seq (:effects dac-rec)) (kget gen-rec :cleared? :recorded?)))})))))
+          :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res)) (seq (:effects dac-rec)) (schema/kget-some gen-rec :cleared? :recorded?)))})))))
 
 ;; =============================================================================
 ;; 2. Relay URL & Command Execution Classification (`handle-serve-line!` + `run-one-shot!`)
@@ -160,9 +148,9 @@
    or canonical `bitecho.org` default."
   [opts bootstrap env-relay-url]
   (let [pool-first (some relay/normalize-valid-relay-url
-                         (kget opts :relay-urls :relay_urls))
-        raw (or (kget opts :relay-url :relay_url) (get-in opts [:relay :url]) pool-first env-relay-url (:relay-url bootstrap) (get-in bootstrap [:relay :url]) (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
-    (when (non-blank-str? raw)
+                         (schema/kget-some opts :relay-urls :relay_urls))
+        raw (or (schema/kget-some opts :relay-url :relay_url) (get-in opts [:relay :url]) pool-first env-relay-url (:relay-url bootstrap) (get-in bootstrap [:relay :url]) (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
+    (when (schema/non-blank-str? raw)
       (relay/normalize-relay-base-url raw))))
 
 (def effective-artifact-domain-verb
@@ -193,9 +181,9 @@
   (let [v (str (or verb ""))
         m (if (map? cmd-map) cmd-map {})
         eff-domain-verb (effective-artifact-domain-verb v m)
-        local-only? (boolean (kget m "local_only" "local-only" :local-only))
+        local-only? (boolean (schema/kget-some m "local_only" "local-only" :local-only))
         shuttle-verb? (contains? shuttle-verbs v)
-        sync-explicit? (boolean (or (:sync? opts) (kget m "sync" :sync?)))
+        sync-explicit? (boolean (or (:sync? opts) (schema/kget-some m "sync" :sync?)))
         sync-wanted? (if shuttle-verb?
                        sync-explicit?
                        (or (boolean (:auto-sync? opts))
@@ -240,7 +228,7 @@
    so standalone MCP never hangs indefinitely without an attached daemon."
   [cmd-map opts]
   (let [max-ms (long (max 0 (or (:mcp-wait-max-timeout-ms opts) default-mcp-wait-max-timeout-ms)))
-        raw-ms (or (kget cmd-map "timeout_ms" "timeout-ms" :timeout-ms) (:timeout-ms opts) max-ms)
+        raw-ms (or (schema/kget-some cmd-map "timeout_ms" "timeout-ms" :timeout-ms) (:timeout-ms opts) max-ms)
         parsed (cond
                  (number? raw-ms) (long raw-ms)
                  (string? raw-ms) (try #?(:clj (Long/parseLong (str/trim raw-ms))
@@ -257,11 +245,11 @@
   [{:keys [verb resp remaining-ms poll-interval-ms has-poller? peek?]}]
   (let [rem-ms (long (or remaining-ms 0))
         interval (long (max 1 (or poll-interval-ms default-mcp-wait-poll-interval-ms)))
-        events (when (map? resp) (kget resp "events" :events))
+        events (when (map? resp) (schema/kget-some resp "events" :events))
         waiting? (and (map? resp)
-                      (true? (kget resp "ok" :ok))
-                      (or (true? (kget resp "park" :park))
-                          (true? (kget resp "timeout" :timeout))))
+                      (true? (schema/kget-some resp "ok" :ok))
+                      (or (true? (schema/kget-some resp "park" :park))
+                          (true? (schema/kget-some resp "timeout" :timeout))))
         continue? (boolean (and (= "wait" (str (or verb "")))
                                 waiting?
                                 (empty? events)
@@ -284,7 +272,7 @@
   [state cmd-map]
   (let [base (set (or (hub-dispatch/effective-subscribed-subnets state) []))
         explicit (when (map? cmd-map)
-                   (kget cmd-map "subnet_id" "subnet-id" :subnet-id "subnet" :subnet))
+                   (schema/kget-some cmd-map "subnet_id" "subnet-id" :subnet-id "subnet" :subnet))
         merged (cond-> base
                  (and (some? explicit) (not (str/blank? (str explicit))))
                  (conj (str/trim (str explicit))))]
@@ -303,7 +291,7 @@
   (vec
    (keep (fn [cand]
            (let [cand-map (if (map? cand) cand (hub-msg/parse-p2p-candidate cand nil))
-                 raw-host (when (map? cand) (kget cand :host :ip))
+                 raw-host (when (map? cand) (schema/kget-some cand :host :ip))
                  host (or raw-host (when (and cand-map (mdns/mdns-hostname? (:host cand-map))) (:host cand-map)))]
              (when (and host
                         (mdns/mdns-hostname? host)
@@ -346,7 +334,7 @@
   "Pure envelope routing planner shared by `route-net-envelope!` across shells.
    Precedence: direct P2P peer > ingress peer > open mesh validators > HTTP relay fallback."
   [env p2p-peers ingress-peers mesh-peers relay-url]
-  (let [raw-to (kget env :to :target-pubkey :peer)
+  (let [raw-to (schema/kget-some env :to :target-pubkey :peer)
         to-pk (when (string? raw-to) (hub-common/normalize-pubkey-hex raw-to))
         p2p-entry (when (and to-pk (map? p2p-peers)) (get p2p-peers to-pk))
         ing-entry (when (and to-pk (map? ingress-peers)) (get ingress-peers to-pk))
@@ -362,7 +350,7 @@
       (seq open-mesh)
       {:route :mesh :peers open-mesh}
 
-      (non-blank-str? relay-url)
+      (schema/non-blank-str? relay-url)
       {:route :relay :relay-url relay-url}
 
       :else
@@ -434,12 +422,12 @@
 (defn extract-wait-open-ms
   "Extracts optional `wait_open_ms` / `wait-open-ms` timeout from a command map."
   [cmd-map]
-  (long (or (kget cmd-map "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms) 0)))
+  (long (or (schema/kget-some cmd-map "wait_open_ms" "wait-open-ms" :wait-open-ms :wait_open_ms) 0)))
 
 (defn extract-cmd-relay-url
   "Resolves the effective relay URL for a command map, falling back to `default-relay-url`."
   [cmd-map default-relay-url]
-  (or (kget cmd-map "relay_url" "relay-url" :relay-url) default-relay-url))
+  (or (schema/kget-some cmd-map "relay_url" "relay-url" :relay-url) default-relay-url))
 
 (defn extract-cmd-relay-urls
   "Returns a vector of non-blank relay URLs from `cmd-map` and `default-relay-url`."
@@ -458,7 +446,7 @@
         has-envs? (boolean (seq envs))
         shuttle-verb? (contains? shuttle-verbs verb)
         import-shuttle-verb? (contains? import-shuttle-verbs verb)
-        connect-explicit? (true? (kget cmd-map "connect" :connect))
+        connect-explicit? (true? (schema/kget-some cmd-map "connect" :connect))
         shuttle-can-forward? (and import-shuttle-verb?
                                   (or connect-explicit? currently-live? has-live-peers?))
         needs-net? (boolean (and has-envs?
@@ -470,7 +458,7 @@
      :needs-net? needs-net?
      :deferred-forward? (boolean (and (not needs-net?) import-shuttle-verb? has-envs?))
      :has-p2p-env? (boolean (some #(let [m (meta %)]
-                                     (or (:p2p-direct? %) (:p2p-broadcast? %) (kget m :p2p-direct? :p2p-broadcast?)))
+                                     (or (:p2p-direct? %) (:p2p-broadcast? %) (schema/kget-some m :p2p-direct? :p2p-broadcast?)))
                                   envs))}))
 
 (defn merge-p2p-sessions-on-rollback
@@ -499,7 +487,7 @@
   "Builds the failed transport channel descriptors for `deploy/route-control-plane-envelope`."
   [relay-url]
   (cond-> [{:id :validator-udp :available? true :send-ok? false}]
-    (non-blank-str? relay-url)
+    (schema/non-blank-str? relay-url)
     (conj {:id :https-relay :available? true :send-ok? false})))
 
 (defn build-send-failure-response
@@ -617,12 +605,12 @@
   [node opts normalize-fingerprint-fn resolve-proxy-fn]
   (let [transport (or (:transport opts) :datachannel)
         target-host (if (= transport :connect)
-                      (or (kget node :ingress-host :ip) "127.0.0.1")
+                      (or (schema/kget-some node :ingress-host :ip) "127.0.0.1")
                       (or (:ip node) "127.0.0.1"))
         target-port (case transport
-                      :connect (int (or (kget node :ingress-port :agent-tcp-port :agent-port) 443))
-                      :tcp (int (or (kget node :agent-tcp-port :agent-port :port) 5010))
-                      (int (or (kget node :agent-port :port) 5010)))]
+                      :connect (int (or (schema/kget-some node :ingress-port :agent-tcp-port :agent-port) 443))
+                      :tcp (int (or (schema/kget-some node :agent-tcp-port :agent-port :port) 5010))
+                      (int (or (schema/kget-some node :agent-port :port) 5010)))]
     (cond-> {:ip target-host
              :port target-port
              :fingerprint (normalize-fingerprint-fn (:fingerprint node))
@@ -893,7 +881,7 @@
   "Shared cross-platform Mode B remote `:datalog-query` Storage-RPC pre-execution &
    fail-closed client verification via `apply-mode-b-query-result`."
   [state-atom cmd-map identity default-relay-url opts io on-done]
-  (let [raw-q (kget cmd-map "datalog" "query" :datalog :query)
+  (let [raw-q (schema/kget-some cmd-map "datalog" "query" :datalog :query)
         parsed (cap-dl/parse-datalog-rpc-query raw-q)
         pqc-opts (identity->pqc-cmd-opts identity)
         fail-mode-b! (fn [diag-k err-str & [extra-resp extra-diag]]
@@ -906,22 +894,22 @@
     (if-not (:ok? parsed)
       (on-done (hub-dispatch/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
       (let [parsed-q (:q parsed)
-            sub-raw (kget cmd-map "subnet_id" "subnet-id" :subnet-id)
-            sub-clean (when (non-blank-str? sub-raw) (str/trim sub-raw))
+            sub-raw (schema/kget-some cmd-map "subnet_id" "subnet-id" :subnet-id)
+            sub-clean (when (schema/non-blank-str? sub-raw) (str/trim sub-raw))
             eff-q (if (and (map? parsed-q) (nil? (:subnet-id parsed-q)) sub-clean)
                     (assoc parsed-q :subnet-id sub-clean)
                     parsed-q)
             req-sub (or sub-clean (when (map? eff-q) (:subnet-id eff-q)) (:subnet-id @state-atom))
-            explicit-cmd-relay (kget cmd-map "relay_url" "relay-url" :relay-url)
-            pool-relay (first (remove str/blank? (kget cmd-map "relay_urls" :relay-urls)))
-            raw-relay (or (when (non-blank-str? explicit-cmd-relay) explicit-cmd-relay)
+            explicit-cmd-relay (schema/kget-some cmd-map "relay_url" "relay-url" :relay-url)
+            pool-relay (first (remove str/blank? (schema/kget-some cmd-map "relay_urls" :relay-urls)))
+            raw-relay (or (when (schema/non-blank-str? explicit-cmd-relay) explicit-cmd-relay)
                           default-relay-url pool-relay
                           (first (extract-cmd-relay-urls cmd-map default-relay-url)))
-            eff-relay (when (non-blank-str? raw-relay)
+            eff-relay (when (schema/non-blank-str? raw-relay)
                         (or (relay/normalize-relay-base-url raw-relay)
                             (str/replace (str/trim raw-relay) #"/+$" "")))
-            explicit-relay? (boolean (non-blank-str? explicit-cmd-relay))
-            cmd-relay-only? (boolean (or (kget cmd-map "relay_only" "relay-only" :relay-only?) (:relay-only? opts)))
+            explicit-relay? (boolean (schema/non-blank-str? explicit-cmd-relay))
+            cmd-relay-only? (boolean (or (schema/kget-some cmd-map "relay_only" "relay-only" :relay-only?) (:relay-only? opts)))
             has-wire-rpc? (fn? (:send-wire-rpc! io))
             has-http-rpc? (fn? (:send-http-rpc! io))
             wire-avail? (boolean (and has-wire-rpc? (not cmd-relay-only?) (not explicit-relay?)))
@@ -935,16 +923,16 @@
 
           :else
           (let [st0 @state-atom
-                pk-hex (or (kget identity :pubkey-hex :pubkey) (kget st0 :pubkey-hex :pubkey))
+                pk-hex (or (schema/kget-some identity :pubkey-hex :pubkey) (schema/kget-some st0 :pubkey-hex :pubkey))
                 sk (or (:privkey-bytes identity) (:privkey-bytes st0))
-                voucher (kget cmd-map "voucher" :voucher)
-                dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)
-                tms (or (kget cmd-map "timeout_ms" :timeout-ms) (:timeout-ms opts))
+                voucher (schema/kget-some cmd-map "voucher" :voucher)
+                dac-id (schema/kget-some cmd-map "spend_dac_id" :spend-dac-id)
+                tms (or (schema/kget-some cmd-map "timeout_ms" :timeout-ms) (:timeout-ms opts))
                 snap-keys (or (:env2-snapshot-keys io) (:env2-snapshot-keys opts))
                 req-map (cond-> {:query eff-q :datalog eff-q}
                           req-sub (assoc :subnet req-sub)
                           (map? voucher) (assoc :voucher voucher)
-                          (non-blank-str? dac-id) (assoc :spend-dac-id dac-id))
+                          (schema/non-blank-str? dac-id) (assoc :spend-dac-id dac-id))
                 rpc-opts (cond-> {:pubkey-hex pk-hex :privkey-bytes sk :identity identity
                                   :relay-only? relay-only? :wire-available? wire-avail?
                                   :state-snapshot (if (seq snap-keys) (select-keys st0 snap-keys) st0)}
@@ -955,7 +943,7 @@
              state-atom req-map rpc-opts (select-keys io [:send-http-rpc! :send-wire-rpc!])
              (fn [rpc-res]
                (if-not (:ok? rpc-res)
-                 (let [err-val (or (kget rpc-res :rpc-error :error) :datalog-query-failed)]
+                 (let [err-val (or (schema/kget-some rpc-res :rpc-error :error) :datalog-query-failed)]
                    (fail-mode-b! :datalog-query-rpc-failed
                                  (if (keyword? err-val) (name err-val) (str err-val))
                                  (cond-> {}
@@ -971,7 +959,7 @@
                                    (when (and (nil? opt-anchors) (nil? st-anchors))
                                      state-root/bundled-trusted-root-digest)
                                    (:manifest/sha256 eff-anchors))
-                       eff-qc (or (:chain-state-qc opts) (kget st :chain-state-qc :last-verified-chain-state-qc))
+                       eff-qc (or (:chain-state-qc opts) (schema/kget-some st :chain-state-qc :last-verified-chain-state-qc))
                        eff-gen (long (or (:release-generation opts)
                                          (get-in st [:mode-b-floors :release-generation])
                                          (:release-generation eff-anchors)
@@ -979,7 +967,7 @@
                        v-opts (cond-> {:local-clock-ms (long (or (:local-clock-ms opts) (rt-now-ms)))
                                        :release-generation eff-gen}
                                 (map? eff-anchors) (assoc :trusted-root-anchors eff-anchors)
-                                (non-blank-str? eff-dig) (assoc :expected-trust-root-digest eff-dig)
+                                (schema/non-blank-str? eff-dig) (assoc :expected-trust-root-digest eff-dig)
                                 (map? eff-qc) (assoc :chain-state-qc eff-qc))
                        mode-b-cmd (assoc cmd-map "cmd" "datalog-query" "datalog" eff-q
                                          "mode_b_response" (:data rpc-res) "mode_b_verify_opts" v-opts)]
@@ -1374,17 +1362,17 @@
 (defn extract-stage-c-backup-opts
   "Extracts normalized Stage-C backup/restore options from `cmd-map` and `opts`."
   [cmd-map opts default-relay default-slot]
-  {:relay-url (or (kget cmd-map "relay_url" "relay-url" :relay-url)
+  {:relay-url (or (schema/kget-some cmd-map "relay_url" "relay-url" :relay-url)
                   default-relay
                   (:relay-url opts))
-   :subnet-id (str (or (kget cmd-map "subnet_id" "subnet-id" :subnet-id)
+   :subnet-id (str (or (schema/kget-some cmd-map "subnet_id" "subnet-id" :subnet-id)
                        (:subnet-id opts)
                        "bitecho.org/infra"))
-   :slot (or (kget cmd-map "slot" :slot) (:slot opts) default-slot)
-   :voucher (kget cmd-map "voucher" :voucher)
-   :spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)
-   :min-expected-seq (kget cmd-map "min_expected_seq" :min-expected-seq)
-   :observed-hwm (kget cmd-map "observed_hwm" :observed-hwm)})
+   :slot (or (schema/kget-some cmd-map "slot" :slot) (:slot opts) default-slot)
+   :voucher (schema/kget-some cmd-map "voucher" :voucher)
+   :spend-dac-id (schema/kget-some cmd-map "spend_dac_id" :spend-dac-id)
+   :min-expected-seq (schema/kget-some cmd-map "min_expected_seq" :min-expected-seq)
+   :observed-hwm (schema/kget-some cmd-map "observed_hwm" :observed-hwm)})
 
 (defn format-backup-put-response
   "Formats `backup-put` wire response across JVM and Node.js light-node shells."

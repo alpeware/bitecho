@@ -9,8 +9,7 @@
    5. `prop-spend-dac-enforces-cap-expiry-revocation-and-holder-sig` (`P-FAUCET-1`, `P-FAUCET-2`)
    6. `prop-a2-to-a1-spend-dac-migration-preserves-remaining-cap` (`P-FAUCET-2`)
    7. `S-D36-1..S-D36-6`: Deterministic E2E scenarios for `P-WEB-1`, `P-OPS-3`, `P-FAUCET-1`, `P-FAUCET-2`, `P-NODE-1`."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+  (:require [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
@@ -25,6 +24,7 @@
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.state-machine :as sm]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.webauthn :as webauthn]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -43,25 +43,11 @@
 ;; Test Helpers
 ;; =============================================================================
 
-(defn- kp->pk-hex [kp]
-  (let [pub (or (:public-key kp) (:public kp))]
-    (if (string? pub) pub (basalt/bytes->hex pub))))
-
-(defn- kp->sk [kp]
-  (or (:private-key kp) (:private kp)))
-
 (defn- utf8-bytes [s]
   (.getBytes (str s) StandardCharsets/UTF_8))
 
 (defn- make-temp-dir [prefix]
   (.toFile (Files/createTempDirectory prefix (into-array FileAttribute []))))
-
-(defn- delete-dir-recursively! [^java.io.File f]
-  (when (and f (.exists f))
-    (when (.isDirectory f)
-      (doseq [c (.listFiles f)]
-        (delete-dir-recursively! c)))
-    (.delete f)))
 
 ;; =============================================================================
 ;; 1. Generative Properties (Rule 1: >= 50 trials each)
@@ -180,7 +166,7 @@
                 (= holder-pid (:stale-pid second-acq))
                 (= caller-pid (:locked-pid second-acq)))))
        (finally
-         (delete-dir-recursively! tmp-dir))))))
+         (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (defspec ^{:doc "BIP-010 Prop 4 (P-FAUCET-1): Faucet claim processor rejects invalid PoW/challenge pre-parse, rejects software/fmt=none authenticators, enforces 1-claim-per-[aaguid credential-id] deduplication, and emits signed audit artifacts for every grant or denial."}
   prop-faucet-claim-requires-valid-pow-challenge-and-unique-credential 50
@@ -190,10 +176,10 @@
    (let [faucet-kp (crypto/generate-keypair (str "d36-p4-faucet-" seed-int))
          claimant-kp (crypto/generate-keypair (str "d36-p4-claimant-" seed-int))
          other-kp (crypto/generate-keypair (str "d36-p4-other-" seed-int))
-         faucet-pk (kp->pk-hex faucet-kp)
-         faucet-sk (kp->sk faucet-kp)
-         claimant-pk (kp->pk-hex claimant-kp)
-         claimant-sk (kp->sk claimant-kp)
+         faucet-pk (env2-h/kp->pk-hex faucet-kp)
+         faucet-sk (env2-h/kp->sk faucet-kp)
+         claimant-pk (env2-h/kp->pk-hex claimant-kp)
+         claimant-sk (env2-h/kp->sk claimant-kp)
          st0 (faucet/init-faucet-service-state
               {:faucet-pubkey faucet-pk
                :faucet-privkey faucet-sk
@@ -207,7 +193,7 @@
          base-claim (faucet/build-signed-faucet-claim
                      {:claimant-pubkey claimant-pk
                       :claimant-privkey (if (= fault-mode :bad-challenge-sig)
-                                          (kp->sk other-kp)
+                                          (env2-h/kp->sk other-kp)
                                           claimant-sk)
                       :epoch-bucket 100
                       :pow-difficulty-bits 8
@@ -229,8 +215,8 @@
 
        :duplicate-credential
        (let [claim2 (faucet/build-signed-faucet-claim
-                     {:claimant-pubkey (kp->pk-hex other-kp)
-                      :claimant-privkey (kp->sk other-kp)
+                     {:claimant-pubkey (env2-h/kp->pk-hex other-kp)
+                      :claimant-privkey (env2-h/kp->sk other-kp)
                       :epoch-bucket 100
                       :pow-difficulty-bits 8
                       :aaguid aaguid
@@ -274,11 +260,11 @@
          holder-kp (crypto/generate-keypair (str "d36-p5-holder-" seed-int))
          recipient-kp (crypto/generate-keypair (str "d36-p5-recip-" seed-int))
          attacker-kp (crypto/generate-keypair (str "d36-p5-att-" seed-int))
-         issuer-pk (kp->pk-hex issuer-kp)
-         issuer-sk (kp->sk issuer-kp)
-         holder-pk (kp->pk-hex holder-kp)
-         holder-sk (kp->sk holder-kp)
-         recip-pk (kp->pk-hex recipient-kp)
+         issuer-pk (env2-h/kp->pk-hex issuer-kp)
+         issuer-sk (env2-h/kp->sk issuer-kp)
+         holder-pk (env2-h/kp->pk-hex holder-kp)
+         holder-sk (env2-h/kp->sk holder-kp)
+         recip-pk (env2-h/kp->pk-hex recipient-kp)
          dac-id (str "spend-dac-" seed-int)
          cap 500000
          dac (spend-dac/issue-spend-dac
@@ -302,7 +288,7 @@
          spend-ep (if (= mode :expired) 1000 60)
          eff-amount (if (= mode :overspend) (+ cap 1) amount)
          op (if (= mode :valid-burn-for-credit) :burn-for-credit :transfer)
-         signer-sk (if (= mode :wrong-holder-sig) (kp->sk attacker-kp) holder-sk)
+         signer-sk (if (= mode :wrong-holder-sig) (env2-h/kp->sk attacker-kp) holder-sk)
          spend-ev (spend-dac/sign-spend-dac-intent
                    signer-sk
                    {:spend-dac-id dac-id
@@ -340,11 +326,11 @@
    (let [faucet-kp (crypto/generate-keypair (str "d36-p6-faucet-" seed-int))
          holder-kp (crypto/generate-keypair (str "d36-p6-holder-" seed-int))
          recip-kp (crypto/generate-keypair (str "d36-p6-recip-" seed-int))
-         faucet-pk (kp->pk-hex faucet-kp)
-         faucet-sk (kp->sk faucet-kp)
-         holder-pk (kp->pk-hex holder-kp)
-         holder-sk (kp->sk holder-kp)
-         recip-pk (kp->pk-hex recip-kp)
+         faucet-pk (env2-h/kp->pk-hex faucet-kp)
+         faucet-sk (env2-h/kp->sk faucet-kp)
+         holder-pk (env2-h/kp->pk-hex holder-kp)
+         holder-sk (env2-h/kp->sk holder-kp)
+         recip-pk (env2-h/kp->pk-hex recip-kp)
          faucet-st0 (faucet/init-faucet-service-state
                      {:faucet-pubkey faucet-pk
                       :faucet-privkey faucet-sk
@@ -504,7 +490,7 @@
           (light-shell/release-serve-lock! state-dir 5353)
           (is (not (.exists (io/file state-dir "serve.lock")))))
         (finally
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 (deftest scenario-s-d36-3-spend-dac-allowance-enforcement-and-fee-from-allowance-test
   (testing "S-D36-3 (P-FAUCET-2): Spend-DAC enforcement: overspend beyond cap rejected, spend after expiry rejected, revoked allowance rejected, non-holder signature rejected; burns and transfers both debit :spent; fee-from-allowance leaves no dust"
@@ -512,12 +498,12 @@
           holder-kp (crypto/generate-keypair "d36-s3-holder")
           other-kp (crypto/generate-keypair "d36-s3-other")
           recip-kp (crypto/generate-keypair "d36-s3-recip")
-          issuer-pk (kp->pk-hex issuer-kp)
-          issuer-sk (kp->sk issuer-kp)
-          holder-pk (kp->pk-hex holder-kp)
-          holder-sk (kp->sk holder-kp)
-          other-sk (kp->sk other-kp)
-          recip-pk (kp->pk-hex recip-kp)
+          issuer-pk (env2-h/kp->pk-hex issuer-kp)
+          issuer-sk (env2-h/kp->sk issuer-kp)
+          holder-pk (env2-h/kp->pk-hex holder-kp)
+          holder-sk (env2-h/kp->sk holder-kp)
+          other-sk (env2-h/kp->sk other-kp)
+          recip-pk (env2-h/kp->pk-hex recip-kp)
           dac (spend-dac/issue-spend-dac
                issuer-pk issuer-sk
                {:dac-id "dac-s3-1"
@@ -628,12 +614,12 @@
     (let [faucet-kp (crypto/generate-keypair "d36-s4-faucet")
           alice-kp (crypto/generate-keypair "d36-s4-alice")
           bob-kp (crypto/generate-keypair "d36-s4-bob")
-          faucet-pk (kp->pk-hex faucet-kp)
-          faucet-sk (kp->sk faucet-kp)
-          alice-pk (kp->pk-hex alice-kp)
-          alice-sk (kp->sk alice-kp)
-          bob-pk (kp->pk-hex bob-kp)
-          bob-sk (kp->sk bob-kp)
+          faucet-pk (env2-h/kp->pk-hex faucet-kp)
+          faucet-sk (env2-h/kp->sk faucet-kp)
+          alice-pk (env2-h/kp->pk-hex alice-kp)
+          alice-sk (env2-h/kp->sk alice-kp)
+          bob-pk (env2-h/kp->pk-hex bob-kp)
+          bob-sk (env2-h/kp->sk bob-kp)
           st0 (faucet/init-faucet-service-state
                {:faucet-pubkey faucet-pk
                 :faucet-privkey faucet-sk
@@ -685,11 +671,11 @@
     (let [faucet-kp (crypto/generate-keypair "d36-s5-faucet")
           holder-kp (crypto/generate-keypair "d36-s5-holder")
           recip-kp (crypto/generate-keypair "d36-s5-recip")
-          faucet-pk (kp->pk-hex faucet-kp)
-          faucet-sk (kp->sk faucet-kp)
-          holder-pk (kp->pk-hex holder-kp)
-          holder-sk (kp->sk holder-kp)
-          recip-pk (kp->pk-hex recip-kp)
+          faucet-pk (env2-h/kp->pk-hex faucet-kp)
+          faucet-sk (env2-h/kp->sk faucet-kp)
+          holder-pk (env2-h/kp->pk-hex holder-kp)
+          holder-sk (env2-h/kp->sk holder-kp)
+          recip-pk (env2-h/kp->pk-hex recip-kp)
           faucet-st0 (faucet/init-faucet-service-state
                       {:faucet-pubkey faucet-pk
                        :faucet-privkey faucet-sk
@@ -749,8 +735,8 @@
 (deftest scenario-s-d36-6-nodejs-infra-node-parity-fressian-continuity-and-mixed-rollout-test
   (testing "S-D36-6 (P-NODE-1): Node.js infra node joins infra subnet, verifies Fressian state continuity with JVM, enforces fail-closed runtime-binary preflight gate (Node >= 22), applies pointer-driven config change at epoch gate with identical P-DEPLOY-5 audit records, and passes live node dist/bitecho-full-node.cjs --self-test"
     (let [auth-kp (crypto/generate-keypair "d36-s6-auth")
-          auth-pk (kp->pk-hex auth-kp)
-          auth-sk (kp->sk auth-kp)
+          auth-pk (env2-h/kp->pk-hex auth-kp)
+          auth-sk (env2-h/kp->sk auth-kp)
           dsa-prov (pqc/default-mldsa65-provider)
           mk (fn [tag]
                (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8-bytes tag)))]

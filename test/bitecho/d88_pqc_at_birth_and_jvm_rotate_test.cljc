@@ -57,7 +57,7 @@
                                     (str/starts-with? (:principal-id fresh) "echp1")
                                     (true? (:ok? (bech32m/bech32m->principal (:principal-id fresh))))
                                     (= "mldsa65" (:sig-alg fresh))
-                                    (= (str/lower-case (fressian/bytes->hex dsa-seed))
+                                    (= (fressian/bytes->hex dsa-seed)
                                        (:seed-hex fresh))
                                     (true? (:ok? opened))
                                     (true? (:ok? mldsa))

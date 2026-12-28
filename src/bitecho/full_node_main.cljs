@@ -57,6 +57,7 @@
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.runtime :as bip048-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.mesh-shared :as mesh-shared]
@@ -138,11 +139,9 @@
 (def ^:private default-service-gateway-atom (root-path-cursor [:payment-ledger :gateway]))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
 (defn- inc-diag!
   ([k] (inc-diag! runtime-metrics-atom k))
   ([a k] (when a (swap! a update-in [:diagnostics k] inc0))))
-(defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 (defn- read-method? [m] (contains? #{"GET" "HEAD"} m))
 (defn- err-or [m d] (or (:error m) d))
 (defn- a-get [a & ks] (get-in @a ks))
@@ -202,7 +201,6 @@
   [k]
   (root-path-cursor [k]))
 
-(defn- err-msg [e] (or (.-message e) (str e)))
 (defn- subnet-st [rt] @(:subnet-atom rt))
 (defn- pos-parsed? [parsed] (and (not (js/isNaN parsed)) (> (long parsed) 0)))
 (defn- cb-not-found! [cb] (fail-cb! cb :not-found))
@@ -229,8 +227,7 @@
   (when-not (:loop-sampler-started? @runtime-metrics-atom)
     (swap! runtime-metrics-atom assoc :loop-sampler-started? true)
     (let [expected-ms (volatile! (+ (.now js/Date) 1000))
-          warn-ms (long (or (some-> (aget (.-env js/process) "BITECHO_EVENT_LOOP_LAG_WARN_MS") js/parseInt)
-                            (:event-loop-lag-ms status-core/default-latency-thresholds)))
+          warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_EVENT_LOOP_LAG_WARN_MS") js/parseInt) (:event-loop-lag-ms status-core/default-latency-thresholds))
           iv (js/setInterval
               (fn []
                 (let [now (.now js/Date)
@@ -302,7 +299,7 @@
               relay-rec (obs/collect-relay-metric
                          {:node-id node-id
                           :poll-queue-depth (long (:poll-count poll-t 0))
-                          :active-waiters (long0 active-waiters)
+                          :active-waiters (schema/long0 active-waiters)
                           :dropped (long (get-in @runtime-metrics-atom [:obs-router :dropped] 0))})]
           (swap! runtime-metrics-atom
                  (fn [rm]
@@ -592,7 +589,7 @@
         (.then (fn [_]
                  (complete-queue! {:ok? true :cid ncid :path dest})))
         (.catch (fn [e]
-                  (let [msg (err-msg e)]
+                  (let [msg (schema/err-msg e)]
                     (apply-shell-event! shell-atom
                                         {:type :diagnose
                                          :reason :blob-fs-async-write-failed
@@ -671,16 +668,16 @@
    (read-disk-blob-slice-async! state-dirs cid offset length shell-atom nil cb))
   ([state-dirs cid offset length shell-atom opts cb]
    (let [ncid (core-infra/normalize-cid cid)
-         off (max 0 (long0 offset))
-         max-len (long (or (:max-len opts) deploy/default-mesh-chunk-size-bytes))
-         req-len (max 1 (min max-len (long (or length deploy/default-mesh-chunk-size-bytes))))
+         off (max 0 (schema/long0 offset))
+         max-len (schema/long0 (:max-len opts) deploy/default-mesh-chunk-size-bytes)
+         req-len (max 1 (min max-len (schema/long0 length deploy/default-mesh-chunk-size-bytes)))
          dirs (vec (distinct (remove str/blank? (if (sequential? state-dirs) state-dirs [state-dirs]))))
          paths (vec (keep #(node-shell/blob-file-path % ncid) dirs))]
      (cond
        (empty? paths)
        (cb-not-found! cb)
 
-       (>= (long0 (:mesh-chunk-read-active @runtime-metrics-atom)) max-concurrent-mesh-chunk-reads)
+       (>= (schema/long0 (:mesh-chunk-read-active @runtime-metrics-atom)) max-concurrent-mesh-chunk-reads)
        (do
          (when shell-atom
            (apply-shell-event! shell-atom {:type :diagnose :reason :mesh-chunk-read-throttled :cid ncid}))
@@ -693,7 +690,7 @@
                release! (fn []
                           (when-not @released?
                             (vreset! released? true)
-                            (swap! runtime-metrics-atom update :mesh-chunk-read-active #(max 0 (dec (long0 %))))))
+                            (swap! runtime-metrics-atom update :mesh-chunk-read-active #(max 0 (dec (schema/long0 %))))))
                try-path! (fn try-path! [idx]
                            (if (>= idx (count paths))
                              (do
@@ -776,7 +773,7 @@
                     (if (= "ENOENT" (.-code e))
                       (fail-cb! cb :blob-not-found)
                       (do
-                        (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-io-error :cid ncid :detail (err-msg e)})
+                        (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-io-error :cid ncid :detail (schema/err-msg e)})
                         (fail-cb! cb :blob-io-error)))))))))
 
 (defn- read-disk-blob!
@@ -819,7 +816,7 @@
                     (apply-shell-event! shell-atom
                                         {:type :diagnose
                                          :reason :snapshot-save-failed
-                                         :detail (err-msg e)})))))
+                                         :detail (schema/err-msg e)})))))
     (catch :default e
       (apply-shell-event! shell-atom {:type :diagnose :reason :snapshot-save-failed :detail (.-message e)})
       (js/Promise.resolve nil))))
@@ -897,10 +894,7 @@
 ;; 4. Node Identity Loading (`<state-dir>/identity/node-identity.edn` & `cluster/node-identity.edn`)
 ;; =============================================================================
 
-(defn- generate-random-ice-creds
-  []
-  {:ufrag (.toString (.randomBytes node-crypto 4) "hex")
-   :pwd (.toString (.randomBytes node-crypto 12) "hex")})
+(def ^:private generate-random-ice-creds crypto/generate-random-ice-creds)
 
 (defn- resolve-full-node-ephemeral-keystore-from-argv
   []
@@ -929,7 +923,7 @@
                      (.write (.-stderr js/process)
                              (str (js/JSON.stringify (clj->js (assoc d :event "diagnose" :reason (name (:reason d))))) "\n")))]
     (cond
-      (non-blank-str? pw-file)
+      (schema/non-blank-str? pw-file)
       (if-not (.existsSync node-fs pw-file)
         (do
           (emit-diag! {:fx/type :fx/diagnose :reason :keystore-passphrase-file-not-found :path pw-file})
@@ -944,7 +938,7 @@
 
       :else
       (let [env-pw (aget (.-env js/process) "BITECHO_KEYSTORE_PASSPHRASE")]
-        {:passphrase (when (non-blank-str? env-pw) env-pw)}))))
+        {:passphrase (when (schema/non-blank-str? env-pw) env-pw)}))))
 
 (defn- load-or-create-node-identity!
   ([state-dir node-id]
@@ -1180,7 +1174,7 @@
          (.write req body-buf)
          (.end req))
        (catch :default e
-         (let [msg (err-msg e)]
+         (let [msg (schema/err-msg e)]
            (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
                                        {:error msg
                                         :peer (:node-id peer)
@@ -1579,7 +1573,7 @@
                         (:last-executed-finalized-epoch rst)
                         (:finalized-epoch rst)
                         0))
-        rt-ep (long0 (when-let [ea (:epoch-atom rt)] @ea))]
+        rt-ep (schema/long0 (when-let [ea (:epoch-atom rt)] @ea))]
     (max v-fin rt-ep)))
 
 (defn- count-proc-self-fds []
@@ -1648,7 +1642,7 @@
         dc-q-bytes (if vnode
                      (let [sum-attr (fn [obj]
                                       (if obj
-                                        (long0 (:total-bytes (try (api/memory-attribution obj) (catch :default _ nil))))
+                                        (schema/long0 (:total-bytes (try (api/memory-attribution obj) (catch :default _ nil))))
                                         0))
                            peer-sum (reduce + 0 (map (fn [c] (sum-attr (:node c)))
                                                      (status-core/active-conn-entries (when (:peer-conns vnode) @(:peer-conns vnode)))))
@@ -1702,11 +1696,11 @@
                     :dc-total-ab-bytes dc-b
                     :now-ms ab-now-ms})
             [st-b dc-b]))
-        dc-sess-ab-bytes (max 0 (- dc-total-ab-bytes (long0 dc-q-bytes)))
-        tls-ab-bytes (long0 (:tls-static-ab-bytes rt-metrics))
-        app-buckets-sum (+ (long0 hot-blob-bytes)
-                           (long0 relay-q-bytes)
-                           (long0 dc-q-bytes)
+        dc-sess-ab-bytes (max 0 (- dc-total-ab-bytes (schema/long0 dc-q-bytes)))
+        tls-ab-bytes (schema/long0 (:tls-static-ab-bytes rt-metrics))
+        app-buckets-sum (+ (schema/long0 hot-blob-bytes)
+                           (schema/long0 relay-q-bytes)
+                           (schema/long0 dc-q-bytes)
                            scratch-ab-bytes
                            st-ab-bytes
                            dc-sess-ab-bytes
@@ -1724,7 +1718,7 @@
                          app-buckets-sum)
         runtime-base-ab-eff0 (if mem-raw0
                                (min runtime-base-ab
-                                    (max 0 (- (long0 (:array-buffers-bytes memory0)) app-buckets-sum)))
+                                    (max 0 (- (schema/long0 (:array-buffers-bytes memory0)) app-buckets-sum)))
                                runtime-base-ab)
         live-attr-sum0 (+ app-buckets-sum runtime-base-ab-eff0)
         gc-anchor (maybe-refresh-post-gc-anchor! live-attr-sum0 (when mem-raw0 (:array-buffers-bytes memory0)))
@@ -1739,7 +1733,7 @@
                          (true? (:just-ran-gc? gc-anchor)))
         runtime-base-ab-eff (if mem-raw
                               (min runtime-base-ab
-                                   (max 0 (- (long0 (:array-buffers-bytes memory)) app-buckets-sum)))
+                                   (max 0 (- (schema/long0 (:array-buffers-bytes memory)) app-buckets-sum)))
                               runtime-base-ab)
         live-attr-sum (+ app-buckets-sum runtime-base-ab-eff)
         pending-gc-ab (state-root/compute-v8-pending-gc-ab-bytes
@@ -1772,9 +1766,8 @@
         _ (doseq [ms (:missing-sources mem-acct)]
             (record-missing! ms))
         all-missing (vec (distinct @missing-sources))
-        telem-missing-cnt (long (or (when-let [sra (:state-root-atom rt)]
-                                      (a-get sra :shell/telemetry :diagnostics :telemetry-source-missing))
-                                    (count all-missing)))
+        telem-missing-cnt (schema/long0 (when-let [sra (:state-root-atom rt)]
+                                          (a-get sra :shell/telemetry :diagnostics :telemetry-source-missing)) (count all-missing))
         cfg (:config rt)
         live-st (when-let [sa (or (when vnode (:state-atom vnode)) (:state-atom rt))] @sa)
         val-keys (or (:validator-keys cfg)
@@ -1824,7 +1817,7 @@
 (defn- resolve-safe-content-root-async!
   "Zero-Sync-IO async static content-root file resolver via `fs.promises`, invoking `(cb result-map)`."
   [content-root req-path cb]
-  (if-not (non-blank-str? content-root)
+  (if-not (schema/non-blank-str? content-root)
     (cb-not-found! cb)
     (let [subpath (core-infra/sanitize-web-subpath req-path)]
       (if (nil? subpath)
@@ -2055,7 +2048,7 @@
   ([_rt method replicated? now-ms opts]
    (let [m0 @runtime-metrics-atom
          samples (:loop-lag-samples m0)
-         latest-lag (long0 (last samples))
+         latest-lag (schema/long0 (last samples))
          prev-samples (if (> (count samples) 1) (butlast samples) [])
          fd-util (double (or (:fd-utilization-pct opts)
                              (get-in m0 [:os-telemetry :fd_utilization_pct])
@@ -2256,7 +2249,7 @@
                       (.catch (fn [e]
                                 (release-peer-slot!)
                                 (send-json! res 503 {:ok false :error "blob-persist-failed"
-                                                     :detail (err-msg e)})))))))})))
+                                                     :detail (schema/err-msg e)})))))))})))
 
       (str/starts-with? clean-path "/artifact/v1/blob/")
       (if-not (read-method? method)
@@ -2515,15 +2508,15 @@
                                                       "X-Bitecho-Relay-Upstream" "true"}}
                                    (fn [^js resp]
                                      (.resume resp)
-                                     (let [st (long (or (.-statusCode resp) 500))]
+                                     (let [st (schema/long0 (.-statusCode resp) 500)]
                                        (when (>= st 400)
                                          (record-fail! target-url (str "http-" st))))))]
-                 (.on req "error" (fn [e] (record-fail! target-url (err-msg e))))
+                 (.on req "error" (fn [e] (record-fail! target-url (schema/err-msg e))))
                  (.on req "timeout" (fn [] (.destroy req) (record-fail! target-url "timeout")))
                  (.write req body-buf)
                  (.end req))
                (catch :default e
-                 (record-fail! target-url (err-msg e)))))))
+                 (record-fail! target-url (schema/err-msg e)))))))
 
        (when-let [diag (:diagnose plan)]
          (when-let [ra (:relay-atom rt)]
@@ -2578,7 +2571,7 @@
 
     (and (= method "POST") (= clean-path "/relay/v1/send"))
     (with-node-bounded-body!
-      req res (long (or (:max-payload-bytes @relay-atom) 262144))
+      req res (schema/long0 (:max-payload-bytes @relay-atom) 262144)
       (fn [body-buf]
         (let [rep-auth (verify-node-relay-rep-auth req rt "/relay/v1/send" body-buf)
               remote-ip (resolve-http-remote-ip req)
@@ -2766,7 +2759,7 @@
 
 (defn- lookup-acme-http01
   [rt token now-ms]
-  (when (non-blank-str? token)
+  (when (schema/non-blank-str? token)
     (let [r (resolve-path-blob! rt (str "acme/challenge/" token) now-ms)]
       (if (:ok? r)
         (let [bs (get-in r [:blob :blob/bytes])
@@ -3032,7 +3025,7 @@
                         (dq/q db q {:allow-partial? true
                                     :allow-full-scan? paid?
                                     :now-ms-fn #(.now js/Date)
-                                    :timeout-ms (long (or (get-in base-cfg [:datalog-limits :max-eval-ms]) 5000))})
+                                    :timeout-ms (schema/long0 (get-in base-cfg [:datalog-limits :max-eval-ms]) 5000)})
                         (catch :default e
                           (log-diag! :datalog-query-eval-failed :detail (if e (.-message e) "unknown"))
                           {:ok? false :error :invalid-datalog-query})))
@@ -3141,7 +3134,7 @@
                                                    "Content-Length" (.-length body-buf)}}
                                 (fn [^js resp]
                                   (.resume resp)
-                                  (when (>= (long (or (.-statusCode resp) 500)) 400)
+                                  (when (>= (schema/long0 (.-statusCode resp) 500) 400)
                                     (apply-shell-event! (:shell-atom rt)
                                                         {:fx/type :fx/diagnose
                                                          :type :diagnose
@@ -3155,7 +3148,7 @@
                                           :type :diagnose
                                           :reason :faucet-validator-forward-failed
                                           :url url
-                                          :error (err-msg e)})))
+                                          :error (schema/err-msg e)})))
               (.on req "timeout"
                    (fn []
                      (.destroy req)
@@ -3173,7 +3166,7 @@
                                    :type :diagnose
                                    :reason :faucet-validator-forward-failed
                                    :url url
-                                   :error (err-msg e)}))))
+                                   :error (schema/err-msg e)}))))
         targets))))
 
 (defn- handle-faucet-endpoint!
@@ -3486,7 +3479,7 @@
         clear-timer! (fn []
                        (let [prev (swap-prev! drain-atom assoc :timer nil)]
                          (when-let [t (:timer prev)]
-                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long0 %))))
+                           (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (schema/long0 %))))
                            (js/clearTimeout t))))
         cleanup-pair! (fn []
                         (clear-timer!)
@@ -3541,11 +3534,11 @@
                     :schedule-drain-timeout
                     (fn [{:keys [side timeout-ms]}]
                       (clear-timer!)
-                      (let [ms (long (or timeout-ms core-infra/default-passthrough-drain-timeout-ms))
+                      (let [ms (schema/long0 timeout-ms core-infra/default-passthrough-drain-timeout-ms)
                             ^js t (js/setTimeout
                                    (fn []
                                      (when (:timer (swap-prev! drain-atom assoc :timer nil))
-                                       (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long0 %)))))
+                                       (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (schema/long0 %)))))
                                      (step! {:type :drain-timeout :side side :generation 1}))
                                    ms)]
                         (when (.-unref t) (.unref t))
@@ -3564,7 +3557,7 @@
            (fn []
              (when (= :draining (:phase @pair-atom))
                (step! {:type :drain-progress :side side
-                       :elapsed-ms (- (.now js/Date) (long (or (:started-at @drain-atom) (.now js/Date))))
+                       :elapsed-ms (- (.now js/Date) (schema/long0 (:started-at @drain-atom) (.now js/Date)))
                        :generation 1}))))
       (.on s "error" (fn [^js e] (step! {:type :socket-error :side side :detail (.-message e) :generation 1})))
       (.once s "finish" (fn [] (step! {:type :socket-finish :side side :generation 1})))
@@ -3664,7 +3657,7 @@
                                            (.once bsock "close" drop-fwd!)
                                            (.once bsock "error" drop-fwd!)))))
                                    (.write bsock buf))))))))))]
-    (.setTimeout client-sock (long (or peek-timeout-ms 2000)))
+    (.setTimeout client-sock (schema/long0 peek-timeout-ms 2000))
     (.once client-sock "timeout" (fn [] (when-not @handled? (.destroy client-sock))))
     (.once client-sock "end" (fn [] (when-not @handled? (.destroy client-sock))))
     (.on client-sock "error" on-pre-error)
@@ -3693,7 +3686,7 @@
         _ (-> (node-shell/atomic-write-file-async! (.join node-path mail-dir (str now-ms "-" msg-id ".eml")) full-eml 0600)
               (.catch (fn [e]
                         (apply-shell-event! (:shell-atom rt)
-                                            {:type :diagnose :reason :smtp-disk-write-failed :detail (err-msg e)}))))
+                                            {:type :diagnose :reason :smtp-disk-write-failed :detail (schema/err-msg e)}))))
         blob (data/make-blob (fressian/utf8->bytes full-eml) "message/rfc822")
         cid8 (subs (:blob/cid blob) 0 8)
         auth-pub (:default-sender rt)
@@ -3802,7 +3795,7 @@
                                                                                :secureContext cur-ctx})]
                                                         (attach-stream! tls-sock))
                                                       (catch :default e
-                                                        (apply-shell-event! shell-atom {:type :drop :reason :smtp-starttls-upgrade-failed :detail (err-msg e)})
+                                                        (apply-shell-event! shell-atom {:type :drop :reason :smtp-starttls-upgrade-failed :detail (schema/err-msg e)})
                                                         (safe-destroy! stream)))))
 
                                                 :else
@@ -3880,7 +3873,7 @@
                              writer-atom
                              #(snap/transition-writer % {:type :prune-failed
                                                          :generation gen
-                                                         :error (err-msg e)}))]
+                                                         :error (schema/err-msg e)}))]
                     (when (fx/diagnose? d)
                       (log-diagnostic! d))))))))
 
@@ -3906,7 +3899,7 @@
    (let [updated (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics
                         {:type :sample-runtime-baseline-ab :current-ab current-ab
                          :app-buckets-bytes app-buckets-bytes :now-ms (.now js/Date) :post-gc? (boolean post-gc?)})]
-     (long0 (get-in updated [:runtime-baseline-ab :bytes])))))
+     (schema/long0 (get-in updated [:runtime-baseline-ab :bytes])))))
 
 (def ^:private measure-ab-bytes-dedup server-shared/measure-ab-bytes-dedup)
 
@@ -3917,13 +3910,13 @@
    event-loop lag stays within the BIP-014 <=50 ms budget even on 0.25 vCPU e2-micro.
    Checks `(abort?)` and `deadline-ms` before every slice."
   [safe-state {:keys [slice-budget-ms yield-ms max-items-per-step deadline-ms abort? reusable-writer]} on-done on-abort on-error]
-  (let [budget (max 1 (long (or slice-budget-ms 4)))
-        gap-ms (max 1 (long (or yield-ms 8)))
+  (let [budget (max 1 (schema/long0 slice-budget-ms 4))
+        gap-ms (max 1 (schema/long0 yield-ms 8))
         t0 (.now js/Date)
         enc-state (make-io-cell {:cpu-ms 0
                                  :enc (fressian/init-chunked-encode
                                        safe-state
-                                       (cond-> {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}
+                                       (cond-> {:max-items-per-step (schema/long0 max-items-per-step fressian/default-chunked-encode-max-items)}
                                          reusable-writer (assoc :reusable-writer reusable-writer)))})]
     (letfn [(run-slice! []
               (js/setTimeout
@@ -3976,8 +3969,7 @@
   ([encode-ms snap-bytes]
    (record-snapshot-encode-telemetry! encode-ms encode-ms snap-bytes))
   ([cpu-ms wall-ms snap-bytes]
-   (let [warn-ms (long (or (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt)
-                           (:snapshot-encode-ms status-core/default-latency-thresholds)))
+   (let [warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt) (:snapshot-encode-ms status-core/default-latency-thresholds))
          [next-ring slow-effs] (status-core/record-latency-sample
                                 (:snapshot-encode-samples @runtime-metrics-atom)
                                 cpu-ms
@@ -4021,7 +4013,7 @@
              now-ms (.now js/Date)
              rm-snap @runtime-metrics-atom
              prev-entry (get-in rm-snap [:last-saved-snapshots path-key])
-             last-saved-ms (long0 (:saved-at-ms prev-entry))
+             last-saved-ms (schema/long0 (:saved-at-ms prev-entry))
              curr-fin-ep (long (or (:last-executed-finalized-epoch state) (:epoch state) 0))
              dec-res (obs/decide-validator-snapshot-persistence
                       {:force? force?
@@ -4102,7 +4094,7 @@
                                                   (when (and use-scratch? (not @released?))
                                                     (vreset! released? true)
                                                     (step-guard! {:type :release-scratch :generation (:generation acq-res)})))
-                               fail-err! (fn [e] (release-scratch!) (fail-writer! (err-msg e)))]
+                               fail-err! (fn [e] (release-scratch!) (fail-writer! (schema/err-msg e)))]
                            (try
                              (encode-snapshot-chunked-async!
                               (sanitize-state payload)
@@ -4615,21 +4607,21 @@
                                   (cond-> {:pubkey pubkey
                                            :account (when-let [a (get (:ledger st) pubkey)] (into (sorted-map) a))
                                            :spendable (sm/spendable-balance st pubkey)
-                                           :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
+                                           :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
                                     snap (assoc :snapshot snap))
 
                                   include-escrows?
                                   {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
                                    :escrows (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)])
                                                                     (cell-shadow/all-escrows st)))
-                                   :failed-receipts-count (long0 (:failed-receipts-count st))
+                                   :failed-receipts-count (schema/long0 (:failed-receipts-count st))
                                    :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                                   :epoch (long0 (:epoch st))
-                                   :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
+                                   :epoch (schema/long0 (:epoch st))
+                                   :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
 
                                   :else
                                   {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
-                                   :finalized-epoch (long0 (:last-executed-finalized-epoch st))})]
+                                   :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))})]
                        (send-text! res 200 (str (pr-str resp) "\n") method))
 
                      :else
@@ -4796,8 +4788,8 @@
       :initial-delay-ms 15000
       :read-epochs-fn (fn []
                         (let [st @state-atom]
-                          {:head-epoch (long0 (:epoch st))
-                           :finalized-epoch (long0 (:last-executed-finalized-epoch st))}))
+                          {:head-epoch (schema/long0 (:epoch st))
+                           :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}))
       :auth-fn (fn [] {:auth-pub (:pubkey-hex identity) :auth-priv (:privkey-bytes identity)})
       :build-metrics-fn
       (fn [rtm]
@@ -4946,11 +4938,11 @@
   (let [open-peers (list-open-peer-conns peer-conns)]
     (if (empty? open-peers)
       (cb {:ok? false :reason :mesh-disconnected})
-      (let [gen (long (or (:generation eff) 1))
-            chunk-bytes (long (or (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes))
-            probe-ms (long (or (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms))
-            chunk-ms (long (or (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms))
-            total-ms (long (or (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0)))
+      (let [gen (schema/long0 (:generation eff) 1)
+            chunk-bytes (schema/long0 (:chunk-size-bytes eff) deploy/default-mesh-chunk-size-bytes)
+            probe-ms (schema/long0 (:probe-timeout-ms eff) deploy/default-mesh-probe-timeout-ms)
+            chunk-ms (schema/long0 (:chunk-timeout-ms eff) deploy/default-mesh-chunk-timeout-ms)
+            total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
             overall-atom (make-io-cell {:settled? false :timer nil})
             finish! (fn [res]
                       (let [prev (swap-prev! overall-atom assoc :settled? true :timer nil)]
@@ -5036,11 +5028,11 @@
    (when-let [pointer-url (:auto-update-pointer config)]
      (let [nid (if (keyword? node-id) (name node-id) (str node-id))
            bundle-path (when (exists? js/__filename) js/__filename)
-           poll-ms (max 5000 (long (or (:auto-update-interval-ms config) 60000)))
+           poll-ms (max 5000 (schema/long0 (:auto-update-interval-ms config) 60000))
            trusted-auths (or (not-empty (:trusted-deploy-authorities config))
                              config/default-trusted-deploy-authorities)
            state-dir (or (:state-dir config) (:data-dir config))
-           policy-path (when (non-blank-str? state-dir)
+           policy-path (when (schema/non-blank-str? state-dir)
                          (.join node-path state-dir "updater-policy.edn"))
            persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
                            (deploy/parse-persisted-updater-policy-str
@@ -5189,7 +5181,7 @@
                         (try
                           (node-shell/load-durable-state vote-floor-file)
                           (catch :default e
-                            (log-diag! :sc4-vote-floor-corrupt-halt :file vote-floor-file :detail (err-msg e))
+                            (log-diag! :sc4-vote-floor-corrupt-halt :file vote-floor-file :detail (schema/err-msg e))
                             (throw e))))
          vote-barrier-shell (when persist?
                               (node-shell/create-node-shell
@@ -5246,7 +5238,7 @@
              (if loaded-state
                (swap! runtime-metrics-atom update :last-saved-snapshots assoc (str snapshot-file)
                       {:saved-at-ms (.now js/Date)
-                       :finalized-epoch (long0 (:last-executed-finalized-epoch initial-state))
+                       :finalized-epoch (schema/long0 (:last-executed-finalized-epoch initial-state))
                        :saved-count 0})
                (save-validator-state-to-disk!
                 snapshot-file @state-atom true
@@ -5436,7 +5428,7 @@
         (swap! w-atom assoc k {:snapshots-atom snaps-atom
                                :done-fn finish!
                                :target-count (count open-conns)})
-        (swap! q-atom assoc :timer-id (js/setTimeout finish! (long (or timeout-ms 800))))
+        (swap! q-atom assoc :timer-id (js/setTimeout finish! (schema/long0 timeout-ms 800)))
         (server-shared/send-peer-chain-state-queries! open-conns payload api/send! core-mesh/conn-channel-id)))))
 
 (defn- fetch-node-peer-http-snapshot!
@@ -5621,7 +5613,7 @@
                  pressure-state (or (get-in m [:defense-state :pressure-state]) :nominal)
                  hb-state (or (:peer-heartbeat-state m) {})
                  max-backed-off (reduce (fn [acc [_ v]]
-                                          (max acc (long0 (:backed-off-interval-ms v))))
+                                          (max acc (schema/long0 (:backed-off-interval-ms v))))
                                         0 hb-state)
                  eff-hb-timeout (core-infra/effective-heartbeat-timeout-ms
                                  {:pressure-state pressure-state
@@ -5636,7 +5628,7 @@
                      p-rec (get hb-state pid)
                      plan (core-infra/plan-peer-heartbeat-probe
                            {:pressure-state pressure-state
-                            :consecutive-failures (long0 (:consecutive-failures p-rec))
+                            :consecutive-failures (schema/long0 (:consecutive-failures p-rec))
                             :base-interval-ms hb-ms
                             :last-probe-ms (:last-probe-ms p-rec)
                             :now-ms now-ms})]
@@ -5675,7 +5667,7 @@
                                                  (let [le (get (subnet-st rt) :leader-election)]
                                                    (submit-subnet-event! rt {:type :leader-heartbeat
                                                                              :from pid
-                                                                             :term (long (or (:term le) 1))
+                                                                             :term (schema/long0 (:term le) 1)
                                                                              :leader-id (or (:leader-id le) pid)
                                                                              :now-ms (.now js/Date)
                                                                              :effective-timeout-ms eff-hb-timeout
@@ -6653,7 +6645,7 @@
                       cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]
           (cmd-run! (second argv) (when (seq extra) extra)))
         (catch :default e
-          (println (js/JSON.stringify (clj->js {:ok false :error (err-msg e)})))
+          (println (js/JSON.stringify (clj->js {:ok false :error (schema/err-msg e)})))
           (.exit js/process 1)))
 
       (= first-arg "infra-node")
@@ -6662,7 +6654,7 @@
                     cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]
           (start-infra-node! cfg))
         (catch :default e
-          (println (js/JSON.stringify (clj->js {:ok false :error (err-msg e)})))
+          (println (js/JSON.stringify (clj->js {:ok false :error (schema/err-msg e)})))
           (.exit js/process 1)))
 
       (or (= first-arg "print-identity") (= first-arg "print-fingerprint"))

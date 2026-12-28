@@ -46,19 +46,11 @@
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
 
-(defn- make-ed-id [seed-str]
-  (let [kp (crypto/generate-keypair seed-str)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
-    {:pubkey pk-hex
-     :pubkey-hex pk-hex
-     :privkey-bytes (:private kp)
-     :public-key (:public kp)}))
-
 (defn- make-mldsa65-id [seed-str]
   (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
         dkp (pqc/mldsa65-keygen-deterministic seed)
         pid-res (principal/derive-principal-id :mldsa65 (:public-key dkp))
-        pk-hex (str/lower-case (basalt/bytes->hex (:public-key dkp)))]
+        pk-hex (basalt/bytes->hex (:public-key dkp))]
     {:principal-id (:principal-id pid-res)
      :signer-alg :mldsa65
      :signer-pk pk-hex
@@ -222,8 +214,8 @@
 
 (deftest prop-phase1b-directory-pop-and-descriptor-kem-binding-test
   (testing "Generative (Rule 1, 50 trials): Directory PoP/attestation binds :kem-keys, preserves wire_map parity, preserves N+1 without :kem-keys, and fails closed on tamper or invalid :kem-keys"
-    (let [agent (make-ed-id "dir-kem-agent")
-          dir-auth (make-ed-id "dir-kem-auth")
+    (let [agent (env2-h/make-ed-id "dir-kem-agent")
+          dir-auth (env2-h/make-ed-id "dir-kem-auth")
           kem-meta (kp/generate-fresh-kem-keys-metadata)
           _ (is (true? (:ok? kem-meta)))
           base-kem (:kem-keys kem-meta)
@@ -302,7 +294,7 @@
       (is (true? (:pass? res)) (pr-str res)))
 
     (testing "exec-directory-register embeds state :kem-keys into :http/post-directory pop"
-      (let [agent (make-ed-id "dir-exec-agent")
+      (let [agent (env2-h/make-ed-id "dir-exec-agent")
             kem-meta (kp/generate-fresh-kem-keys-metadata)
             st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex agent)
                                                :pubkey-hex (:pubkey-hex agent)
@@ -327,8 +319,8 @@
 
 (deftest prop-phase1b-encrypted-broadcast-wire-decrypt-and-fetch-guard-test
   (testing "Generative (Rule 1, 50 trials): :p2p-encrypted-broadcast decrypts via keyring, enforces T-ENC-2 outer sig first, triggers bounded keybox fetch on miss, and keeps :p2p-broadcast cleartext unflipped"
-    (let [sender (make-ed-id "bcast-sender")
-          recv-ed (make-ed-id "bcast-receiver")
+    (let [sender (env2-h/make-ed-id "bcast-sender")
+          recv-ed (env2-h/make-ed-id "bcast-receiver")
           steward (make-mldsa65-id "bcast-steward")
           recv-kem (kp/generate-fresh-kem-keys-metadata)
           _ (is (true? (:ok? recv-kem)))
@@ -449,8 +441,8 @@
           _ (is (nil? (:kem-member-keys sanitized)))
           _ (is (nil? (:epoch-master-key sanitized)))
           ;; End-to-end dispatch-wire-effects! smoke
-          sender (make-ed-id "dispatch-sender")
-          recv-ed (make-ed-id "dispatch-receiver")
+          sender (env2-h/make-ed-id "dispatch-sender")
+          recv-ed (env2-h/make-ed-id "dispatch-receiver")
           steward (make-mldsa65-id "dispatch-steward")
           member-keys (assoc (:member-keys kem1) :member-id (:pubkey-hex recv-ed))
           sub "bitecho.org/dev"
@@ -514,7 +506,7 @@
 
 (deftest test-followup-kem-status-and-cli-desugar
   (testing "status.kem_keys renders null when absent and canonical snake_case wire map when present without leaking secret keys"
-    (let [ed (make-ed-id "kem-status-ed")
+    (let [ed (env2-h/make-ed-id "kem-status-ed")
           st-empty (hub-pers/init-light-state {:pubkey (:pubkey-hex ed)} {:subnet-id "devnet.bitecho.org"})
           r-empty (status-core/render-status st-empty {:runtime :nodejs})
           e-empty (hub-ops/exec-status st-empty 1000)
@@ -701,8 +693,8 @@
 
 (deftest normalize-kem-keys-snake-case-keyword-and-directory-lookup-test
   (testing "FIX-KEM-KEYS-SNAKE-CASE-KEYWORD-NORMALIZE: normalize-kem-keys-input accepts JSON-keywordized underscore keys (:kem_seq, :kem_alg, :x25519_pub, :mlkem768_ek) and namespaced keys, unblocking verify-directory-descriptor / directory-lookup"
-    (let [owner (make-ed-id "prism-dir-owner")
-          steward (make-ed-id "prism-dir-steward")
+    (let [owner (env2-h/make-ed-id "prism-dir-owner")
+          steward (env2-h/make-ed-id "prism-dir-steward")
           kem-res (kp/generate-fresh-kem-keys-metadata {:kem-seq 1})
           _ (is (true? (:ok? kem-res)))
           canon-kem (:kem-keys kem-res)
@@ -891,7 +883,7 @@
     (let [s1 (make-mldsa65-id "w4-steward-1")
           s2 (make-mldsa65-id "w4-steward-2")
           s3 (make-mldsa65-id "w4-steward-3")
-          member-ed (make-ed-id "kb-fallback-member")
+          member-ed (env2-h/make-ed-id "kb-fallback-member")
           kem-res (kp/generate-fresh-kem-keys-metadata {:kem-seq 1})
           mkeys (assoc (:member-keys kem-res) :member-id (:pubkey-hex member-ed))
           mk (crypto/sha256 (fressian/utf8->bytes "kb-fallback-emk-1"))
@@ -999,8 +991,8 @@
               (let [s1 (make-mldsa65-id "br-kb-steward-1")
                     s2 (make-mldsa65-id "br-kb-steward-2")
                     s3 (make-mldsa65-id "br-kb-steward-3")
-                    auth-id (make-ed-id "br-kb-ptr-auth")
-                    sender-ed (make-ed-id "br-kb-sender")
+                    auth-id (env2-h/make-ed-id "br-kb-ptr-auth")
+                    sender-ed (env2-h/make-ed-id "br-kb-sender")
                     sender-dsa (make-mldsa65-id "br-kb-sender-dsa")
                     mem-seed (crypto/sha256 (fressian/utf8->bytes "br-kb-member-seed"))
                     provider (kp/make-memory-key-provider mem-seed :encrypted-keystore-0600)
@@ -1153,7 +1145,7 @@
           peer-pub (basalt/bytes->hex (:public-key peer-kp))
           peer-priv (:private-key peer-kp)
           dsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "outbound-e2ee-dsa-seed-1")))
-          dsa-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+          dsa-pk-hex (basalt/bytes->hex (:public-key dsa-kp))
           dsa-sk (:private-key dsa-kp)
           ep-key (crypto/sha256 (fressian/utf8->bytes "outbound-e2ee-epoch2-master-key"))
           sub "chat/simon-nexus-axiom"
@@ -1250,7 +1242,7 @@
           peer-pub (basalt/bytes->hex (:public-key peer-kp))
           peer-priv (:private-key peer-kp)
           dsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "outbound-e2ee-prop-dsa")))
-          pqc-opts {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+          pqc-opts {:mldsa65-pk-hex (basalt/bytes->hex (:public-key dsa-kp))
                     :mldsa65-privkey-bytes (:private-key dsa-kp)}
           sub "chat/simon-nexus-axiom"
           res (tc/quick-check
@@ -1323,7 +1315,7 @@
   (testing "commit-keybox-bundle-fetch-outcome records public :keybox-known-epochs; sanitize-core-state-for-persistence strips secret key bytes while preserving public epoch numbers"
     (let [s1 (make-mldsa65-id "boot-hyd-steward-1")
           s2 (make-mldsa65-id "boot-hyd-steward-2")
-          member-ed (make-ed-id "boot-hyd-member")
+          member-ed (env2-h/make-ed-id "boot-hyd-member")
           kem-res (kp/generate-fresh-kem-keys-metadata {:kem-seq 1})
           mkeys (assoc (:member-keys kem-res) :member-id (:pubkey-hex member-ed))
           mk (crypto/sha256 (fressian/utf8->bytes "boot-hyd-emk-2"))

@@ -19,7 +19,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -75,7 +75,7 @@
 (defn- htlc-hashlock-for
   [idx]
   (let [pre-bytes (fressian/encode-canonical [:preimage idx])]
-    (str/lower-case (basalt/bytes->hex (crypto/sha256 pre-bytes)))))
+    (basalt/bytes->hex (crypto/sha256 pre-bytes))))
 
 ;; =============================================================================
 ;; N1 + N7: Consensus-Derived Cell Mode, Fail-Closed Restart Guard, Single Resolver
@@ -118,7 +118,7 @@
 (deftest test-n1-validator-restart-omitted-vs-conflicting-mode
   (testing "N1: Restarting validator with Schema v3 / non-empty :cells derives :active-cutover when omitted and fails closed on conflicting explicit mode"
     (let [kp (crypto/generate-keypair)
-          pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pk-hex (basalt/bytes->hex (:public kp))
           ident {:node-id :ns1 :pubkey-hex pk-hex :keypair kp}
           st0 (make-cutover-state {:balances {pk-alice 5000}})
           lr (cell-shadow/direct-lock-cell

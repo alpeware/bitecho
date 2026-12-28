@@ -12,6 +12,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def backup-schema-version
@@ -36,16 +37,7 @@
    be included in encrypted on-network backups (Core State ONLY)."
   #{:blobs :artifact-blobs :storage-blobs :capability-blobs :blob-index :cache-index})
 
-(defn safe-map-get
-  "CLJS-safe map lookup that never throws `CompareError` on string-keyed `sorted-map`s."
-  ([m k] (safe-map-get m k nil))
-  ([m k not-found]
-   (if (map? m)
-     (try
-       (get m k not-found)
-       (catch #?(:clj Exception :cljs :default) _
-         not-found))
-     not-found)))
+(def safe-map-get "Re-export of `schema/safe-map-get`." schema/safe-map-get)
 
 (defn backup-pointer-path
   "Returns canonical self-owned storage path: `\"storage/<id>/<slot>\"` (supports checksum-verified v1 `echp1...` and v0 hex).

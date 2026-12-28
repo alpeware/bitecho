@@ -16,7 +16,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.browser :as browser]
-            [clojure.string :as str]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -74,11 +74,11 @@
 
 (deftest d1b-lumen-715-l2-authenticate-before-pin-and-canonical-root-test
   (let [kp (crypto/generate-keypair)
-        spki-hex (str/lower-case (fressian/bytes->hex (:public-key kp)))
+        spki-hex (fressian/bytes->hex (:public-key kp))
         raw-hex (subs spki-hex 24)
         echp1-id (principal/canonical-principal-id spki-hex {:allow-v0? true})
         kp2 (crypto/generate-keypair)
-        rotated-spki (str/lower-case (fressian/bytes->hex (:public-key kp2)))
+        rotated-spki (fressian/bytes->hex (:public-key kp2))
         rot-reg {:aliases {rotated-spki echp1-id}}
         base-node {:light-state {:epoch 360200
                                  :finalized-epoch 360200
@@ -122,7 +122,7 @@
 (defspec ^{:doc "Generative invariant: unauthenticated :v2/:v1 frames never bump :env2-rx-count or :env2-v1-wire-retired."}
   prop-d1b-unauthenticated-frames-never-pin-or-spoof-downgrade 30
   (let [kp (crypto/generate-keypair)
-        spki-hex (str/lower-case (fressian/bytes->hex (:public-key kp)))
+        spki-hex (fressian/bytes->hex (:public-key kp))
         raw-hex (subs spki-hex 24)]
     (prop/for-all [ops (gen/vector
                         (gen/tuple (gen/elements [:v2 :v1 :rejected])

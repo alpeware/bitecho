@@ -36,7 +36,7 @@
 
 (defn- make-ed-kp [seed]
   (let [kp (crypto/generate-keypair seed)
-        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
+        pk-hex (basalt/bytes->hex (:public kp))]
     {:alg :ed25519
      :public (:public kp)
      :private (:private kp)
@@ -52,8 +52,8 @@
     {:alg :mldsa65
      :public raw-pk
      :private (:private-key kp)
-     :raw-hex (str/lower-case (basalt/bytes->hex raw-pk))
-     :pub-hex (str/lower-case (basalt/bytes->hex spki-bytes))}))
+     :raw-hex (basalt/bytes->hex raw-pk)
+     :pub-hex (basalt/bytes->hex spki-bytes)}))
 
 (defn- make-locked-bond
   [payer-pub escrow-cid created-ep expires-ep amount]

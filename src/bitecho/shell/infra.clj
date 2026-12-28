@@ -23,6 +23,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.schema :as schema]
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
@@ -52,8 +53,6 @@
 ;; =============================================================================
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
 ;; =============================================================================
-
-(defn- long0 [x] (long (or x 0)))
 
 (def init-shell-state
   "Single-authority alias for `bitecho.core.infra/init-shell-state` (Wave 23A)."
@@ -417,7 +416,7 @@
   (when-let [state-dir (:state-dir rt)]
     (let [writer-atom (:pointer-writer-atom rt)
           sub-snap @(:subnet-atom rt)
-          ep (long0 (current-runtime-epoch rt))]
+          ep (schema/long0 (current-runtime-epoch rt))]
       (if writer-atom
         (let [diag! #(apply-shell-event! (:shell-atom rt) (assoc % :type :diagnose))
               effs (server-shared/step-atom-pair!
@@ -577,7 +576,7 @@
   "Applies an inbound peer replication, blob-fetch, or heartbeat message to `rt`.
    Strictly evaluates `:dac` against local `(current-runtime-epoch rt)`, never trusting remote `:epoch` (`F-B1`)."
   [rt msg]
-  (let [now-ms (long (or (:now-ms msg) (System/currentTimeMillis)))
+  (let [now-ms (schema/long0 (:now-ms msg) (System/currentTimeMillis))
         local-ep (current-runtime-epoch rt)]
     (case (:type msg)
       :peer-heartbeat
@@ -680,7 +679,7 @@
   "Convenience helper: stores `blob`, signs `Pointer` at `path` (attaching current `:leader-term` if needed),
    and submits `:publish-pointer` to `rt`."
   [rt {:keys [blob path authority-pubkey authority-privkey proof expires dac epoch now-ms] seq-num :seq}]
-  (let [t (long (or now-ms (System/currentTimeMillis)))
+  (let [t (schema/long0 now-ms (System/currentTimeMillis))
         put-res (put-blob! rt blob (cond-> {:sender authority-pubkey :now-ms t}
                                      dac (assoc :dac dac)
                                      (some? epoch) (assoc :epoch epoch)))]
@@ -692,7 +691,7 @@
             ptr-map (cond-> {:pointer/authority authority-pubkey
                              :pointer/subnet sid
                              :pointer/path path
-                             :pointer/seq (long (or seq-num 1))
+                             :pointer/seq (schema/long0 seq-num 1)
                              :pointer/target (:blob/cid blob)
                              :pointer/proof (or proof {:proof/type :self})}
                       (some? le-term) (assoc :pointer/leader-term (long le-term))
@@ -792,8 +791,8 @@
             sid (or (get-in opts [:policy :subnet/id]) "bitecho.org/infra")
             persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
                                 (get-in snap [:pointers [sid "subnet/policy"]]))
-            persisted-floor (long0 (when (and snap (= sid (:subnet-id snap)))
-                                     (:policy-seq-floor snap)))
+            persisted-floor (schema/long0 (when (and snap (= sid (:subnet-id snap)))
+                                            (:policy-seq-floor snap)))
             seed-pol (or (:seed-genesis-policy opts)
                          (when-let [p (:seed-genesis-policy-path opts)]
                            (let [f (File. (str p))]
@@ -838,7 +837,7 @@
                                    (first (get-in (:policy opts) [:subnet/gate :gate/trust-anchors])))
                 validator-bootstrap (:validator-bootstrap opts)
                 val-node (:validator-node opts)
-                poll-ms (long (or (:validator-poll-interval-ms opts) 10000))
+                poll-ms (schema/long0 (:validator-poll-interval-ms opts) 10000)
                 last-poll-atom (server-shared/make-atom-cursor runtime-root-atom [:last-poll])
                 ticker (when (or (:heartbeat-ticker? opts) (some? validator-bootstrap) (some? val-node))
                          (Executors/newSingleThreadScheduledExecutor))
@@ -1198,7 +1197,7 @@
                                          (let [conn (get @peer-conns-atom pid)
                                                dc (:node conn)
                                                st (when dc (try (api/get-state dc) (catch Exception _ nil)))
-                                               age (- now (long0 (:created-at conn)))]
+                                               age (- now (schema/long0 (:created-at conn)))]
                                            (when (or (nil? conn)
                                                      (= st :closed)
                                                      (and (not (contains? healthy pid)) (>= age hb-timeout)))
@@ -1270,7 +1269,7 @@
   (let [inst @(:subnet-atom rt)
         sid (:subnet-id inst)
         existing (get-in inst [:data :pointers [sid path]])]
-    (inc (long0 (:pointer/seq existing)))))
+    (inc (schema/long0 (:pointer/seq existing)))))
 
 (defn migrate-clj-web-state!
   "Idempotently migrates a `clj-web` node's disk state (`certs/`, `mail/*.eml`, authored `:content-root`
@@ -1284,7 +1283,7 @@
          auth-pub (:default-sender rt)
          auth-priv (:node-privkey rt)
          tls-secret (or (resolve-tls-secret opts) (:tls-secret rt))
-         max-asset-bytes (long (or (:max-asset-bytes opts) (* 8 1024 1024)))
+         max-asset-bytes (schema/long0 (:max-asset-bytes opts) (* 8 1024 1024))
          now-ms (System/currentTimeMillis)
          sid (:subnet-id @(:subnet-atom rt))
          tls-migrated? (volatile! false)

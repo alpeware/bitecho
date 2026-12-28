@@ -5,7 +5,8 @@
    lease tracking keyed by arbitrary tuples.
    - 0 atoms, 0 I/O, 0 wall-clock (caller passes `now-ms`), 0 unseeded rand (Rule 2).
    - Strictly bounded memory: `<= max-keys`.
-   - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5).")
+   - Zero silent drops: every rejection emits a counted `:fx/diagnose` (Rule 5)."
+  (:require [bitecho.fx :as fx]))
 
 (def ^:const max-safe-milli-tokens
   "Maximum safe integer token burst/cost so `tokens * 1000 <= Number.MAX_SAFE_INTEGER` (Axiom 2846 L1)."
@@ -49,13 +50,6 @@
       :tokens {}
       :token-order []
       :leases {}})))
-
-(defn- diag-fx
-  [code detail]
-  (merge {:fx/type :fx/diagnose
-          :code code
-          :severity :error}
-         detail))
 
 (defn- put-token-entry
   [buckets k entry]
@@ -103,14 +97,14 @@
         :buckets buckets
         :remaining-tokens (quot refilled-milli 1000)
         :error :bucket-invalid-cost
-        :effects [(diag-fx :bucket-invalid-cost {:key bucket-key :cost cost})]}
+        :effects [(fx/diag-fx :bucket-invalid-cost {:key bucket-key :cost cost})]}
 
        (> cost max-safe-milli-tokens)
        {:ok? false
         :buckets buckets
         :remaining-tokens (quot refilled-milli 1000)
         :error :bucket-cost-overflow
-        :effects [(diag-fx :bucket-cost-overflow {:key bucket-key :cost cost :max max-safe-milli-tokens})]}
+        :effects [(fx/diag-fx :bucket-cost-overflow {:key bucket-key :cost cost :max max-safe-milli-tokens})]}
 
        :else
        (let [cost-milli (* (long cost) 1000)]
@@ -120,9 +114,9 @@
               :buckets b'
               :remaining-tokens (quot refilled-milli 1000)
               :error :bucket-rate-limited
-              :effects [(diag-fx :bucket-rate-limited {:key bucket-key
-                                                       :cost (long cost)
-                                                       :remaining-tokens (quot refilled-milli 1000)})]})
+              :effects [(fx/diag-fx :bucket-rate-limited {:key bucket-key
+                                                          :cost (long cost)
+                                                          :remaining-tokens (quot refilled-milli 1000)})]})
            (let [after-milli (- refilled-milli cost-milli)
                  b' (put-token-entry buckets bucket-key {:milli-tokens after-milli :last-ms next-ms})]
              {:ok? true
@@ -146,34 +140,34 @@
        :buckets buckets
        :active-count (count active)
        :error :bucket-invalid-lease-id
-       :effects [(diag-fx :bucket-invalid-lease-id {:key bucket-key})]}
+       :effects [(fx/diag-fx :bucket-invalid-lease-id {:key bucket-key})]}
 
       (and (not key-present?) (>= (count leases) max-k))
       {:ok? false
        :buckets buckets
        :active-count 0
        :error :bucket-max-keys-exceeded
-       :effects [(diag-fx :bucket-max-keys-exceeded {:key bucket-key
-                                                     :lease-id lease-id
-                                                     :active-keys (count leases)
-                                                     :max-keys max-k})]}
+       :effects [(fx/diag-fx :bucket-max-keys-exceeded {:key bucket-key
+                                                        :lease-id lease-id
+                                                        :active-keys (count leases)
+                                                        :max-keys max-k})]}
 
       (contains? active lease-id)
       {:ok? false
        :buckets buckets
        :active-count (count active)
        :error :bucket-duplicate-lease
-       :effects [(diag-fx :bucket-duplicate-lease {:key bucket-key :lease-id lease-id})]}
+       :effects [(fx/diag-fx :bucket-duplicate-lease {:key bucket-key :lease-id lease-id})]}
 
       (>= (count active) max-c)
       {:ok? false
        :buckets buckets
        :active-count (count active)
        :error :bucket-concurrency-exceeded
-       :effects [(diag-fx :bucket-concurrency-exceeded {:key bucket-key
-                                                        :lease-id lease-id
-                                                        :active-count (count active)
-                                                        :max-concurrency max-c})]}
+       :effects [(fx/diag-fx :bucket-concurrency-exceeded {:key bucket-key
+                                                           :lease-id lease-id
+                                                           :active-count (count active)
+                                                           :max-concurrency max-c})]}
 
       :else
       (let [next-active (conj active lease-id)]
@@ -192,7 +186,7 @@
        :buckets buckets
        :active-count (count active)
        :error :bucket-unknown-lease
-       :effects [(diag-fx :bucket-unknown-lease {:key bucket-key :lease-id lease-id})]}
+       :effects [(fx/diag-fx :bucket-unknown-lease {:key bucket-key :lease-id lease-id})]}
       (let [next-active (disj active lease-id)
             b' (if (empty? next-active)
                  (update buckets :leases dissoc bucket-key)

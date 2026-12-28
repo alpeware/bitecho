@@ -12,7 +12,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -161,7 +160,7 @@
                          (gen/choose 0 180)) ;; dt-ep advance
                         4 25)]
                 (let [kp (crypto/generate-keypair)
-                      pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+                      pub-hex (basalt/bytes->hex (:public kp))
                       max-skew 120
                       init-st (assoc (relay/init-relay-state)
                                      :max-nonces max-n
@@ -205,7 +204,7 @@
 (deftest wave9c-poll-nonce-cap-fail-closed-and-post-expiry-recovery-test
   (testing "At max-nonces cap with fresh nonces, fails closed :poll-rate-limited without evicting fresh nonces; after epoch expiry, prunes and admits cleanly"
     (let [kp (crypto/generate-keypair)
-          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+          pub-hex (basalt/bytes->hex (:public kp))
           st0 (assoc (relay/init-relay-state) :max-nonces 3 :max-skew-epochs 10)
           do-poll (fn [st nonce ep]
                     (relay/reduce-relay

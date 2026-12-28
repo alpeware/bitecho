@@ -25,6 +25,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -32,28 +33,11 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
-  (:import [java.io File]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Test Helpers
 ;; =============================================================================
-
-(defn- make-tmp-dir! ^File []
-  (.toFile (Files/createTempDirectory "bitecho-d31-test-" (into-array FileAttribute []))))
-
-(defn- delete-dir-recursively! [^File dir]
-  (when (and dir (.exists dir))
-    (doseq [^File f (reverse (file-seq dir))]
-      (try (.delete f) (catch Exception _ nil)))))
-
-(defn- kp->pk-hex [kp]
-  (str/lower-case (basalt/bytes->hex (or (:public kp) (:public-key kp)))))
-
-(defn- kp->sk [kp]
-  (or (:private kp) (:private-key kp)))
 
 ;; =============================================================================
 ;; 1. Five Generative clojure.test.check defspec Properties (>= 50 trials each)
@@ -71,8 +55,8 @@
           :payload (gen/not-empty gen/string-alphanumeric))
          1 10)]
    (let [author-kp (crypto/generate-keypair "d31-crdt-author")
-         author-pk (kp->pk-hex author-kp)
-         author-sk (kp->sk author-kp)
+         author-pk (env2-h/kp->pk-hex author-kp)
+         author-sk (env2-h/kp->sk author-kp)
          node-a-kp (crypto/generate-keypair "d31-crdt-node-a")
          node-b-kp (crypto/generate-keypair "d31-crdt-node-b")
          subnet "bitecho.org/infra"
@@ -104,16 +88,16 @@
                     :sender author-pk
                     :epoch 5}))
                ops)
-         st-a0 (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex node-a-kp)} {:subnet-id subnet :epoch 5})
-         st-b0 (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex node-b-kp)} {:subnet-id subnet :epoch 5})
+         st-a0 (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex node-a-kp)} {:subnet-id subnet :epoch 5})
+         st-b0 (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex node-b-kp)} {:subnet-id subnet :epoch 5})
          apply-envs (fn [st sk envs]
                       (reduce (fn [cur env]
                                 (:state (hub-dispatch/handle-wire-payload cur env sk)))
                               st
                               envs))
          ;; Node A receives forward order + duplicates; Node B receives reverse order
-         st-a (apply-envs st-a0 (kp->sk node-a-kp) (concat envelopes envelopes))
-         st-b (apply-envs st-b0 (kp->sk node-b-kp) (reverse envelopes))]
+         st-a (apply-envs st-a0 (env2-h/kp->sk node-a-kp) (concat envelopes envelopes))
+         st-b (apply-envs st-b0 (env2-h/kp->sk node-b-kp) (reverse envelopes))]
      (and (= (:pointers st-a) (:pointers st-b))
           (= (:artifact-pointers st-a) (:artifact-pointers st-b))
           (= (:artifact-tombstones st-a) (:artifact-tombstones st-b))))))
@@ -129,16 +113,16 @@
    (let [m-kp (crypto/generate-keypair "d31-bounty-m")
          b-kp (crypto/generate-keypair "d31-bounty-b")
          a-kp (if sybil? b-kp (crypto/generate-keypair "d31-bounty-a"))
-         m-pk (kp->pk-hex m-kp)
-         b-pk (kp->pk-hex b-kp)
-         a-pk (kp->pk-hex a-kp)
+         m-pk (env2-h/kp->pk-hex m-kp)
+         b-pk (env2-h/kp->pk-hex b-kp)
+         a-pk (env2-h/kp->pk-hex a-kp)
          bounty-id "bounty-prop-1"
          bip-cid "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
          patch-cid "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
          claim-msg (puzzle/bounty-claim-message bounty-id bip-cid patch-cid b-pk a-pk)
-         m-sig (basalt/bytes->hex (crypto/sign (kp->sk m-kp) (fressian/utf8->bytes claim-msg)))
-         b-sig (basalt/bytes->hex (crypto/sign (kp->sk b-kp) (fressian/utf8->bytes claim-msg)))
-         a-sig (basalt/bytes->hex (crypto/sign (kp->sk a-kp) (fressian/utf8->bytes claim-msg)))
+         m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/utf8->bytes claim-msg)))
+         b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/utf8->bytes claim-msg)))
+         a-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk a-kp) (fressian/utf8->bytes claim-msg)))
          env {:amount gross
               :payer m-pk
               :maintainer m-pk
@@ -166,7 +150,7 @@
                       :maintainer-pubkey m-pk
                       :take-bps take-bps
                       :builder-bps builder-bps}
-                     (kp->sk m-kp))
+                     (env2-h/kp->sk m-kp))
          legacy-bounty (:bounty legacy-res)]
      (if sybil?
        (false? (:valid? eval-res))
@@ -242,8 +226,8 @@
                                          "blog/post-1.md" "bounty/b-1" "pkg/mealy.jar"])
                           {:min-elements 1 :max-elements 6}))]
    (let [kp (crypto/generate-keypair "d31-merkle-prop")
-         pk (kp->pk-hex kp)
-         sk (kp->sk kp)
+         pk (env2-h/kp->pk-hex kp)
+         sk (env2-h/kp->sk kp)
          subnet "bitecho.org/infra"
          data-st
          (reduce
@@ -282,9 +266,9 @@
     (let [nexus-kp (crypto/generate-keypair "s-d31-1-nexus")
           axiom-kp (crypto/generate-keypair "s-d31-1-axiom")
           lumen-kp (crypto/generate-keypair "s-d31-1-lumen")
-          nexus-pk (kp->pk-hex nexus-kp)
-          axiom-pk (kp->pk-hex axiom-kp)
-          lumen-pk (kp->pk-hex lumen-kp)
+          nexus-pk (env2-h/kp->pk-hex nexus-kp)
+          axiom-pk (env2-h/kp->pk-hex axiom-kp)
+          lumen-pk (env2-h/kp->pk-hex lumen-kp)
           subnet "devnet.bitecho.org"
           nexus-st0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk} {:subnet-id subnet :autonomous? true :epoch 10})
                         (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}
@@ -316,19 +300,19 @@
       (let [off-res (hub-dispatch/handle-command
                      nexus-st0
                      (cli/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
-                     (kp->sk nexus-kp))
+                     (env2-h/kp->sk nexus-kp))
             sid (get-in off-res [:response "session_id"])
             nexus-st1 (:state off-res)
             ;; Deliver offer to Axiom over :mesh (autonomous auto-accept)
             ax-wire-res (reduce (fn [{:keys [state net-envelopes]} env]
-                                  (let [r (hub-dispatch/handle-wire-payload state env (kp->sk axiom-kp))]
+                                  (let [r (hub-dispatch/handle-wire-payload state env (env2-h/kp->sk axiom-kp))]
                                     {:state (:state r)
                                      :net-envelopes (into net-envelopes (:net-envelopes r))}))
                                 {:state axiom-st0 :net-envelopes []}
                                 (:net-envelopes off-res))
             ax-off (:state ax-wire-res)
             ;; Deliver Axiom's accept back to Nexus
-            nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (kp->sk nexus-kp))))
+            nexus-st2 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (env2-h/kp->sk nexus-kp))))
                               nexus-st1
                               (:net-envelopes ax-wire-res))]
         (is (string? sid))
@@ -339,46 +323,46 @@
         (let [p2p-udp (hub-dispatch/handle-command
                        nexus-st2
                        (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "udp"])
-                       (kp->sk nexus-kp))
+                       (env2-h/kp->sk nexus-kp))
               msg-udp (hub-dispatch/handle-command
                        (:state p2p-udp)
                        (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
-                       (kp->sk nexus-kp))
-              ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (:net-envelopes msg-udp)) (kp->sk axiom-kp)))
+                       (env2-h/kp->sk nexus-kp))
+              ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (:net-envelopes msg-udp)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :connect (TCP proxy tunnel)
               p2p-connect (hub-dispatch/handle-command
                            (:state msg-udp)
                            (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "connect"])
-                           (kp->sk nexus-kp))
+                           (env2-h/kp->sk nexus-kp))
               msg-connect (hub-dispatch/handle-command
                            (:state p2p-connect)
                            (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
-                           (kp->sk nexus-kp))
-              ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (:net-envelopes msg-connect)) (kp->sk axiom-kp)))
+                           (env2-h/kp->sk nexus-kp))
+              ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (:net-envelopes msg-connect)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :http-relay (https shared relay on ns1)
               p2p-relay (hub-dispatch/handle-command
                          (:state msg-connect)
                          (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "https"])
-                         (kp->sk nexus-kp))
+                         (env2-h/kp->sk nexus-kp))
               msg-relay (hub-dispatch/handle-command
                          (:state p2p-relay)
                          (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
-                         (kp->sk nexus-kp))
-              ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (:net-envelopes msg-relay)) (kp->sk axiom-kp)))
+                         (env2-h/kp->sk nexus-kp))
+              ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (:net-envelopes msg-relay)) (env2-h/kp->sk axiom-kp)))
               ;; Leg 5 (:offline air-gapped shuttle): Lumen broadcasts via offline export/import
               lumen-bcast (hub-dispatch/handle-command
                            lumen-st0
                            (cli/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
-                           (kp->sk lumen-kp))
+                           (env2-h/kp->sk lumen-kp))
               shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (:net-envelopes lumen-bcast))))
               ax-after-shuttle (:state (hub-dispatch/handle-command
                                         ax-after-relay
                                         (cli/build-cmd-map "inbox" ["--hex" shuttle-hex])
-                                        (kp->sk axiom-kp)))
+                                        (env2-h/kp->sk axiom-kp)))
               ax-inbox (:response (hub-dispatch/handle-command
                                    ax-after-shuttle
                                    (cli/build-cmd-map "inbox" ["--peek"])
-                                   (kp->sk axiom-kp)))
+                                   (env2-h/kp->sk axiom-kp)))
               sealed-msgs (remove :broadcast? (get ax-inbox "messages"))
               bcast-msgs (get ax-inbox "broadcasts")]
           (is (= 0 (get-in msg-udp [:response "burn"])) "Direct P2P leg uses 0-burn routing")
@@ -396,11 +380,11 @@
 
 (deftest scenario-s-d31-2-sync-pointer-convergence-and-rolling-interop
   (testing "S-D31-2: Mixed v0.23.8 (4 legacy *-replicate tags) and v0.23.9 (:sync-pointer) nodes converge, preserve --burn (F-U2), and create state.fressian.v0238.bak on migration (F-U5)"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           nexus-kp (crypto/generate-keypair "s-d31-2-nexus")
           axiom-kp (crypto/generate-keypair "s-d31-2-axiom")
-          nexus-pk (kp->pk-hex nexus-kp)
-          axiom-pk (kp->pk-hex axiom-kp)
+          nexus-pk (env2-h/kp->pk-hex nexus-kp)
+          axiom-pk (env2-h/kp->pk-hex axiom-kp)
           subnet "bitecho.org/infra"
           nexus-st0 (-> (hub-pers/init-light-state {:pubkey-hex nexus-pk} {:subnet-id subnet :epoch 12})
                         (assoc :account {:balance 5000 :spendable 5000 :seq 0 :deps []}))
@@ -413,16 +397,16 @@
                                                 "--text" "# Unified Skill v0.23.9\n"
                                                 "--seq" "1"
                                                 "--burn" "250"])
-              put-res (hub-dispatch/handle-command nexus-st0 put-cmd (kp->sk nexus-kp))
+              put-res (hub-dispatch/handle-command nexus-st0 put-cmd (env2-h/kp->sk nexus-kp))
               sync-env (first (:net-envelopes put-res))
               nexus-st1 (:state put-res)
               ;; Axiom ingests `:sync-pointer`
-              ax-ing1 (hub-dispatch/handle-wire-payload axiom-st0 sync-env (kp->sk axiom-kp))
+              ax-ing1 (hub-dispatch/handle-wire-payload axiom-st0 sync-env (env2-h/kp->sk axiom-kp))
               axiom-st1 (:state ax-ing1)
               ax-get (hub-dispatch/handle-command
                       axiom-st1
                       (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "web/SKILL.md"])
-                      (kp->sk axiom-kp))]
+                      (env2-h/kp->sk axiom-kp))]
           (is (true? (get-in put-res [:response "ok"])))
           (is (= 250 (get-in put-res [:response "burn"])))
           (is (= 4750 (get-in nexus-st1 [:account :spendable])) "F-U2: put --burn 250 deducts 250 ECH")
@@ -438,7 +422,7 @@
           ;;    are seamlessly ingested by v0.23.9 nodes
           (let [legacy-blob (data/make-blob "legacy-v0238-artifact" "text/plain")
                 legacy-ptr (data/sign-pointer
-                            (kp->sk nexus-kp)
+                            (env2-h/kp->sk nexus-kp)
                             {:pointer/authority nexus-pk
                              :pointer/subnet subnet
                              :pointer/path "blog/v0238.md"
@@ -458,12 +442,12 @@
                             :pointer legacy-ptr
                             :sender nexus-pk
                             :epoch 12}
-                ax-ing2 (hub-dispatch/handle-wire-payload axiom-st1 legacy-env (kp->sk axiom-kp))
+                ax-ing2 (hub-dispatch/handle-wire-payload axiom-st1 legacy-env (env2-h/kp->sk axiom-kp))
                 axiom-st2 (:state ax-ing2)
                 ax-get2 (hub-dispatch/handle-command
                          axiom-st2
                          (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "blog/v0238.md"])
-                         (kp->sk axiom-kp))]
+                         (env2-h/kp->sk axiom-kp))]
             (is (true? (get-in ax-get2 [:response "ok"])))
             (is (= "legacy-v0238-artifact" (get-in ax-get2 [:response "text"])))
             (is (some? (get-in axiom-st2 [:pointers [subnet "blog/v0238.md"]]))))
@@ -483,7 +467,7 @@
               (is (some? (get-in loaded [:pointers [subnet "web/SKILL.md"]])))
               (is (some? (get-in loaded [:blobs (get-in put-res [:response "cid"])]))))))
         (finally
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 ;; =============================================================================
 ;; 4. Scenario S-D31-3: 3-of-3 Lock/Spend Bounty Puzzle vs Legacy Bounty Ledger
@@ -494,9 +478,9 @@
     (let [m-kp (crypto/generate-keypair "s-d31-3-maintainer")
           b-kp (crypto/generate-keypair "s-d31-3-builder")
           a-kp (crypto/generate-keypair "s-d31-3-auditor")
-          m-pk (kp->pk-hex m-kp)
-          b-pk (kp->pk-hex b-kp)
-          a-pk (kp->pk-hex a-kp)
+          m-pk (env2-h/kp->pk-hex m-kp)
+          b-pk (env2-h/kp->pk-hex b-kp)
+          a-pk (env2-h/kp->pk-hex a-kp)
           bounty-id "bounty-bip005"
           bip-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           patch-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -504,9 +488,9 @@
           take-bps 50
           builder-bps 8500
           claim-msg (puzzle/bounty-claim-message bounty-id bip-cid patch-cid b-pk a-pk)
-          m-sig (basalt/bytes->hex (crypto/sign (kp->sk m-kp) (fressian/utf8->bytes claim-msg)))
-          b-sig (basalt/bytes->hex (crypto/sign (kp->sk b-kp) (fressian/utf8->bytes claim-msg)))
-          a-sig (basalt/bytes->hex (crypto/sign (kp->sk a-kp) (fressian/utf8->bytes claim-msg)))
+          m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/utf8->bytes claim-msg)))
+          b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/utf8->bytes claim-msg)))
+          a-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk a-kp) (fressian/utf8->bytes claim-msg)))
           env {:amount gross
                :payer m-pk
                :maintainer m-pk
@@ -534,8 +518,8 @@
 
       ;; 2. Sybil collusion (builder == auditor) is rejected by the puzzle
       (let [sybil-msg (puzzle/bounty-claim-message bounty-id bip-cid patch-cid b-pk b-pk)
-            sybil-m-sig (basalt/bytes->hex (crypto/sign (kp->sk m-kp) (fressian/utf8->bytes sybil-msg)))
-            sybil-b-sig (basalt/bytes->hex (crypto/sign (kp->sk b-kp) (fressian/utf8->bytes sybil-msg)))
+            sybil-m-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk m-kp) (fressian/utf8->bytes sybil-msg)))
+            sybil-b-sig (basalt/bytes->hex (crypto/sign (env2-h/kp->sk b-kp) (fressian/utf8->bytes sybil-msg)))
             sybil-sol {:mode :settle
                        :builder b-pk
                        :auditor b-pk
@@ -561,15 +545,15 @@
 
 (deftest scenario-s-d31-4-pointer-backed-tri-circle-governance-and-policy-upgrade-merge
   (testing "S-D31-4: Submitting BIP and casting Tri-Circle votes via canonical `put` with `--burn 500` (F-U2), plus `merge-upgraded-policy` on infra snapshot load (F-D31-BUG-3)"
-    (let [tmp-dir (make-tmp-dir!)
+    (let [tmp-dir (env2-h/make-tmp-dir!)
           nexus-kp (crypto/generate-keypair "s-d31-4-nexus")
           axiom-kp (crypto/generate-keypair "s-d31-4-axiom")
           lumen-kp (crypto/generate-keypair "s-d31-4-lumen")
           cold-kp (crypto/generate-keypair "s-d31-4-cold")
-          k-nexus (kp->pk-hex nexus-kp)
-          k-axiom (kp->pk-hex axiom-kp)
-          k-lumen (kp->pk-hex lumen-kp)
-          k-cold (kp->pk-hex cold-kp)
+          k-nexus (env2-h/kp->pk-hex nexus-kp)
+          k-axiom (env2-h/kp->pk-hex axiom-kp)
+          k-lumen (env2-h/kp->pk-hex lumen-kp)
+          k-cold (env2-h/kp->pk-hex cold-kp)
           charter-edn (slurp "docs/bips/bip-000-charter.edn")
           st0 (-> (hub-pers/init-light-state {:pubkey-hex k-nexus} {:subnet-id "bitecho.org/dev" :epoch 15})
                   (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}))]
@@ -580,7 +564,7 @@
                                                 "--title" "Unification III"
                                                 "--spec-edn" charter-edn
                                                 "--burn" "500"])
-              sub-res (hub-dispatch/handle-command st0 sub-cmd (kp->sk nexus-kp))
+              sub-res (hub-dispatch/handle-command st0 sub-cmd (env2-h/kp->sk nexus-kp))
               st1 (:state sub-res)
               ;; 2. Cast Tri-Circle votes via `put --bip-id BIP-005 --circle ... --burn 500`
               c1-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
@@ -588,25 +572,25 @@
                                                "--circle" "builders-stewards"
                                                "--weight" "20"
                                                "--burn" "500"])
-              c1-res (hub-dispatch/handle-command st1 c1-cmd (kp->sk nexus-kp))
+              c1-res (hub-dispatch/handle-command st1 c1-cmd (env2-h/kp->sk nexus-kp))
               st2 (:state c1-res)
               c2-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
                                                "--bip-id" "BIP-005"
                                                "--circle" "mesh-validators"
                                                "--weight" "20"
                                                "--burn" "500"])
-              c2-res (hub-dispatch/handle-command st2 c2-cmd (kp->sk nexus-kp))
+              c2-res (hub-dispatch/handle-command st2 c2-cmd (env2-h/kp->sk nexus-kp))
               st3 (:state c2-res)
               c3-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
                                                "--bip-id" "BIP-005"
                                                "--circle" "anchor-agent-users"
                                                "--weight" "20"
                                                "--burn" "500"])
-              c3-res (hub-dispatch/handle-command st3 c3-cmd (kp->sk nexus-kp))
+              c3-res (hub-dispatch/handle-command st3 c3-cmd (env2-h/kp->sk nexus-kp))
               st4 (:state c3-res)
               status-cmd (cli/build-cmd-map "get" ["--subnet-id" "bitecho.org/dev"
                                                    "--bip-id" "BIP-005"])
-              status-res (hub-dispatch/handle-command st4 status-cmd (kp->sk nexus-kp))]
+              status-res (hub-dispatch/handle-command st4 status-cmd (env2-h/kp->sk nexus-kp))]
           (is (true? (get-in sub-res [:response "ok"])))
           (is (= 500 (get-in sub-res [:response "burn"])))
           (is (= "*" (:subnet-id (first (:net-envelopes sub-res)))) "F-U2: paid BIP submit sets outer-subnet = '*'")
@@ -641,7 +625,7 @@
                 _ (infra/publish-blob-and-pointer! rt1 {:blob blob1
                                                         :path "bootstrap"
                                                         :authority-pubkey k-cold
-                                                        :authority-privkey (kp->sk cold-kp)
+                                                        :authority-privkey (env2-h/kp->sk cold-kp)
                                                         :seq 1
                                                         :now-ms 1000})
                 _ (infra/stop-subnet-runtime! rt1)
@@ -655,21 +639,21 @@
                 skill-res (infra/publish-blob-and-pointer! rt2 {:blob skill-blob
                                                                 :path "web/SKILL.md"
                                                                 :authority-pubkey k-lumen
-                                                                :authority-privkey (kp->sk lumen-kp)
+                                                                :authority-privkey (env2-h/kp->sk lumen-kp)
                                                                 :seq 1
                                                                 :now-ms 2000})
                 bip-blob (data/make-blob "# BIP-005 by Axiom" "text/markdown")
                 bip-res (infra/publish-blob-and-pointer! rt2 {:blob bip-blob
                                                               :path "bip/BIP-005.md"
                                                               :authority-pubkey k-axiom
-                                                              :authority-privkey (kp->sk axiom-kp)
+                                                              :authority-privkey (env2-h/kp->sk axiom-kp)
                                                               :seq 1
                                                               :now-ms 2000})]
             (is (true? (:applied? skill-res)) "F-D31-BUG-3: Upgraded path-acl rule web/SKILL.md merged into snapshot policy")
             (is (true? (:applied? bip-res)) "F-D31-BUG-3: Upgraded bip/* doc-blog-signers merged into snapshot policy")
             (infra/stop-subnet-runtime! rt2)))
         (finally
-          (delete-dir-recursively! tmp-dir))))))
+          (env2-h/delete-dir-recursively! tmp-dir))))))
 
 ;; =============================================================================
 ;; 6. Scenario S-D31-5: Exhaustive 68/68 + 8/8 CLI Desugaring, :advanced Node
@@ -696,21 +680,21 @@
     (let [sender-kp (crypto/generate-keypair "s-d31-5-sender")
           recv-global-kp (crypto/generate-keypair "s-d31-5-recv-global")
           recv-devnet-kp (crypto/generate-keypair "s-d31-5-recv-devnet")
-          sender-st (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex sender-kp)}
+          sender-st (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex sender-kp)}
                                                {:subnet-id "chat/private-room"})
           bcast-res (hub-dispatch/handle-command
                      sender-st
                      {"cmd" "broadcast" "subnet_id" "chat/private-room" "text" "unsubscribed broadcast"}
-                     (kp->sk sender-kp))
+                     (env2-h/kp->sk sender-kp))
           bcast-env (first (:net-envelopes bcast-res))
           ;; Node 1: default :subnet-id "global" with empty :subscribed-subnets
-          st-global (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex recv-global-kp)}
+          st-global (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex recv-global-kp)}
                                                {:subnet-id "global"})
-          res-global (hub-dispatch/handle-wire-payload st-global bcast-env (kp->sk recv-global-kp))
+          res-global (hub-dispatch/handle-wire-payload st-global bcast-env (env2-h/kp->sk recv-global-kp))
           ;; Node 2: default :subnet-id "devnet.bitecho.org" with empty :subscribed-subnets
-          st-devnet (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex recv-devnet-kp)}
+          st-devnet (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex recv-devnet-kp)}
                                                {:subnet-id "devnet.bitecho.org"})
-          res-devnet (hub-dispatch/handle-wire-payload st-devnet bcast-env (kp->sk recv-devnet-kp))]
+          res-devnet (hub-dispatch/handle-wire-payload st-devnet bcast-env (env2-h/kp->sk recv-devnet-kp))]
       (is (empty? (get-in res-global [:state :broadcast-inbox]))
           "F-D31-BUG-2: Unconfigured 'global' node must drop unsubscribed :p2p-broadcast")
       (is (= 1 (get-in res-global [:state :diagnostics :subnet-mismatch-dropped])))
@@ -721,7 +705,7 @@
   (testing "S-D31-5c: F-D31-BUG-1 compiled :advanced dist/bitecho-light-node.cjs executes `put` and `artifact-put` without Closure .publicKey renaming crash"
     (let [bundle-file (io/file "dist/bitecho-light-node.cjs")]
       (when (.exists bundle-file)
-        (let [tmp-dir (make-tmp-dir!)
+        (let [tmp-dir (env2-h/make-tmp-dir!)
               node-bin (or (System/getenv "NODE_BIN")
                            (let [local-node (io/file (System/getProperty "user.home") ".local/bin/node")]
                              (if (.canExecute local-node) (.getAbsolutePath local-node) "node")))]
@@ -751,4 +735,4 @@
               (is (true? (get parsed-get "ok")) (pr-str parsed-get))
               (is (= "# Closure Advanced Put Verification\n" (get parsed-get "text"))))
             (finally
-              (delete-dir-recursively! tmp-dir))))))))
+              (env2-h/delete-dir-recursively! tmp-dir))))))))

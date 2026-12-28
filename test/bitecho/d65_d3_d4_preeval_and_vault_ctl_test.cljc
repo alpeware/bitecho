@@ -15,15 +15,11 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- kp->pk-hex
-  [kp]
-  (let [pk (:public kp)]
-    (if (string? pk) pk (basalt/bytes->hex pk))))
 
 ;; =============================================================================
 ;; 1. D3 Generative Property: release-intent Local SCI Pre-Eval Gating
@@ -35,8 +31,8 @@
                  amount (gen/choose 100 50000)]
                 (let [payer-kp (crypto/generate-keypair (str "d65-payer-" secret))
                       recv-kp (crypto/generate-keypair (str "d65-recv-" secret))
-                      payer-pk (kp->pk-hex payer-kp)
-                      recv-pk (kp->pk-hex recv-kp)
+                      payer-pk (env2-h/kp->pk-hex payer-kp)
+                      recv-pk (env2-h/kp->pk-hex recv-kp)
                       src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret)
                                ") [[:release (:amount env) (:receiver env)]] []))")
                       ph (puzzle/puzzle-cid src)
@@ -110,9 +106,9 @@
                 (let [issuer-kp (crypto/generate-keypair (str "d65-issuer-" cap))
                       holder-kp (crypto/generate-keypair (str "d65-holder-" cap))
                       merch-kp (crypto/generate-keypair (str "d65-merch-" cap))
-                      issuer-pk (kp->pk-hex issuer-kp)
-                      holder-pk (kp->pk-hex holder-kp)
-                      merch-pk (kp->pk-hex merch-kp)
+                      issuer-pk (env2-h/kp->pk-hex issuer-kp)
+                      holder-pk (env2-h/kp->pk-hex holder-kp)
+                      merch-pk (env2-h/kp->pk-hex merch-kp)
                       st0 (-> (hub-pers/init-light-state {:pubkey-hex issuer-pk} {:subnet-id "devnet.bitecho.org"})
                               (assoc :epoch 10
                                      :account {:balance 5000000 :spendable 5000000 :seq 1}))
@@ -205,7 +201,7 @@
 (deftest d4-vault-status-and-faucet-defaults-test
   (testing "vault-status inspects real bitecho.circles.vault state and verifies 7-bucket conservation"
     (let [root-kp (crypto/generate-keypair "d65-vault-root")
-          root-pk (kp->pk-hex root-kp)
+          root-pk (env2-h/kp->pk-hex root-kp)
           root-ms {:threshold 1 :pubkeys [root-pk]}
           p-hash (puzzle/puzzle-cid (vault/canonical-multisig-treasury-puzzle-source 1 [root-pk]))
           vst0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
@@ -248,13 +244,13 @@
   (testing "spend-dac-issue defaults to Simon's decided 1,000,000 ECH cap and 720-epoch (30-day) expiry"
     (let [issuer-kp (crypto/generate-keypair "d65-def-issuer")
           holder-kp (crypto/generate-keypair "d65-def-holder")
-          st (-> (hub-pers/init-light-state {:pubkey-hex (kp->pk-hex issuer-kp)} {:subnet-id "devnet.bitecho.org"})
+          st (-> (hub-pers/init-light-state {:pubkey-hex (env2-h/kp->pk-hex issuer-kp)} {:subnet-id "devnet.bitecho.org"})
                  (assoc :epoch 100))
           res (hub-dispatch/handle-command st
-                                         {"cmd" "spend-dac-issue"
-                                          "dac_id" "sdac-default"
-                                          "holder" (kp->pk-hex holder-kp)}
-                                         (:private issuer-kp))
+                                           {"cmd" "spend-dac-issue"
+                                            "dac_id" "sdac-default"
+                                            "holder" (env2-h/kp->pk-hex holder-kp)}
+                                           (:private issuer-kp))
           resp (:response res)]
       (is (true? (get resp "ok")))
       (is (= 1000000 (get resp "cap")))

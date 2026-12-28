@@ -11,21 +11,13 @@
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
+            [bitecho.schema :as schema]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.file AtomicMoveNotSupportedException Files Paths StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute PosixFilePermissions]))
-
-(def ^:private max-shell-log-entries 256)
-
-(defn- conj-bounded
-  [v item]
-  (let [v' (conj (or v []) item)]
-    (if (> (count v') max-shell-log-entries)
-      (subvec v' (- (count v') max-shell-log-entries))
-      v')))
 
 (defn- fsync-parent-dir!
   "Fsyncs `parent-path` after `ATOMIC_MOVE` so rename durability survives power loss (`M2`).
@@ -103,7 +95,7 @@
     (do
       (when-let [f (:on-stream-send @jvm-atom)]
         (f fx))
-      (swap! jvm-atom update :sent-stream-frames conj-bounded fx))
+      (swap! jvm-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
     (case (:op fx)
@@ -147,7 +139,7 @@
                                           :detail (:detail dir-res)}}]
                 (when-let [f (:on-telemetry @jvm-atom)]
                   (f diag-fx))
-                (swap! jvm-atom update :telemetry conj-bounded diag-fx)))
+                (swap! jvm-atom update :telemetry schema/conj-bounded diag-fx)))
             (if (and dir-failed? strict-dir?)
               (enqueue-events! [{:op :persist/failed
                                  :ingress :shell
@@ -168,16 +160,16 @@
                                :error :persist-io-failed}])))))
 
     :fx/crypto
-    (swap! jvm-atom update :crypto-requests conj-bounded fx)
+    (swap! jvm-atom update :crypto-requests schema/conj-bounded fx)
 
     :fx/timer
-    (swap! jvm-atom update :timers conj-bounded fx)
+    (swap! jvm-atom update :timers schema/conj-bounded fx)
 
     :fx/telemetry
     (do
       (when-let [f (:on-telemetry @jvm-atom)]
         (f fx))
-      (swap! jvm-atom update :telemetry conj-bounded fx))
+      (swap! jvm-atom update :telemetry schema/conj-bounded fx))
 
     nil))
 

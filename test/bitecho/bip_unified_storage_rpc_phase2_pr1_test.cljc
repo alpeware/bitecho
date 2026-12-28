@@ -11,7 +11,6 @@
    6. Strict read-only public-web HTTP allowlist with clean-path normalization & public CID transitive closure (Axiom Q2)."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.basalt.core :as basalt]
             [bitecho.core.infra :as infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
@@ -22,21 +21,6 @@
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- gen-kp []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
-
-(defn- make-bytes
-  [n fill-byte]
-  #?(:clj (let [arr (byte-array n)]
-            (when (pos? n)
-              (java.util.Arrays/fill arr (unchecked-byte fill-byte)))
-            arr)
-     :cljs (let [arr (js/Uint8Array. n)]
-             (.fill arr (bit-and fill-byte 0xff))
-             arr)))
 
 (defn- bytes-len
   [b]
@@ -64,7 +48,7 @@
                (prop/for-all
                 [sz (gen/elements [1 64 1024 65536 131072 rpc/max-blob-chunk-bytes])
                  fill (gen/choose 0 255)]
-                (let [b (make-bytes sz fill)
+                (let [b (env2-h/make-filled-bytes sz fill)
                       cid (sha256-bytes-hex b)
                       req (rpc/make-rpc-req (str "put-" sz) :blob-put-chunk {:cid cid :bytes b})
                       v (rpc/validate-rpc-req req)]
@@ -72,18 +56,18 @@
       (is (:pass? res) (pr-str res))))
 
   (testing "oversized (> 192 KiB), tampered-CID, empty, or non-byte :blob-put-chunk fail closed with :diagnose"
-    (let [over-b (make-bytes (inc rpc/max-blob-chunk-bytes) 7)
+    (let [over-b (env2-h/make-filled-bytes (inc rpc/max-blob-chunk-bytes) 7)
           over-req (rpc/make-rpc-req "over-1" :blob-put-chunk
                                      {:cid (sha256-bytes-hex over-b) :bytes over-b})
           over-res (rpc/validate-rpc-req over-req)
 
-          good-b (make-bytes 128 42)
-          bad-cid (sha256-bytes-hex (make-bytes 128 43))
+          good-b (env2-h/make-filled-bytes 128 42)
+          bad-cid (sha256-bytes-hex (env2-h/make-filled-bytes 128 43))
           mismatch-req (rpc/make-rpc-req "mis-1" :blob-put-chunk
                                          {:cid bad-cid :bytes good-b})
           mismatch-res (rpc/validate-rpc-req mismatch-req)
 
-          empty-b (make-bytes 0 0)
+          empty-b (env2-h/make-filled-bytes 0 0)
           empty-req (rpc/make-rpc-req "emp-1" :blob-put-chunk
                                       {:cid (sha256-bytes-hex empty-b) :bytes empty-b})
           empty-res (rpc/validate-rpc-req empty-req)
@@ -113,8 +97,8 @@
 
 (deftest encoded-fressian-envelope-192k-sctp-mtu-test
   (testing "Full 192 KiB binary :blob-put-chunk inside signed outer Fressian envelope stays <= 256 KiB SCTP limit"
-    (let [agent (gen-kp)
-          chunk-192k (make-bytes rpc/max-blob-chunk-bytes 0xab)
+    (let [agent (env2-h/gen-kp-hex)
+          chunk-192k (env2-h/make-filled-bytes rpc/max-blob-chunk-bytes 0xab)
           cid (sha256-bytes-hex chunk-192k)
           req (rpc/make-rpc-req "sctp-192k-1" :blob-put-chunk
                                 {:cid cid
@@ -150,7 +134,7 @@
 
 (deftest verified-sender-binding-dispatch-test
   (testing "mutating storage ops fail closed with :rpc-unverified-sender when verified sender is missing"
-    (let [chunk (make-bytes 64 5)
+    (let [chunk (env2-h/make-filled-bytes 64 5)
           cid (sha256-bytes-hex chunk)
           req-put (rpc/make-rpc-req "s1" :blob-put-chunk {:cid cid :bytes chunk :sender "spoofed-in-payload"})
           req-ptr (rpc/make-rpc-req "s2" :pointer-put {:pointer {:pointer/subnet "bitecho.org/dev"
@@ -169,7 +153,7 @@
       (is (= :fx/diagnose (get-in res-ptr [:diagnose :fx/type])))))
 
   (testing "verified outer sender context is delivered to 2-arity handlers and ignores spoofed payload :sender"
-    (let [chunk (make-bytes 32 9)
+    (let [chunk (env2-h/make-filled-bytes 32 9)
           cid (sha256-bytes-hex chunk)
           req (rpc/make-rpc-req "s3" :blob-put-chunk {:cid cid :bytes chunk :sender "spoofed"})
           captured (atom nil)

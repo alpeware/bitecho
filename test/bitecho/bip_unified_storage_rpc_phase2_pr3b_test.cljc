@@ -7,6 +7,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.shell.light-node-shared :as shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -25,15 +26,6 @@
 (defn- byte-len [b]
   #?(:clj (alength ^bytes b)
      :cljs (.-length b)))
-
-(defn- slice-bytes [b start end]
-  #?(:clj (java.util.Arrays/copyOfRange ^bytes b (int start) (int end))
-     :cljs (.slice b start end)))
-
-(defn- make-test-identity []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
 
 (deftest prop-relay-endpoint-normalization-test
   (testing "storage-rpc-relay-endpoint never duplicates /relay/v1 and always ends with /relay/v1/send"
@@ -82,7 +74,7 @@
 
 (deftest prop-storage-rpc-get-blob-multi-slice-reassembly-test
   (testing "storage-rpc-get-blob! reassembles multi-slice blobs over wire with zero HTTP calls and verifies SHA-256"
-    (let [id (make-test-identity)
+    (let [id (env2-h/gen-kp-hex)
           res (tc/quick-check
                15
                (prop/for-all [n (gen/elements [1 17 196608 196609 400000])]
@@ -98,7 +90,7 @@
                                          (let [{:keys [offset length]} (:payload rpc-req)
                                                start (long (or offset 0))
                                                end (min n (+ start (long (or length rpc/max-blob-chunk-bytes))))
-                                               chunk (slice-bytes raw start end)]
+                                               chunk (fressian/slice-bytes raw start end)]
                                            (cb {:ok? true
                                                 :rpc-res (rpc/make-rpc-res
                                                           (:req-id rpc-req)
@@ -127,7 +119,7 @@
                                     (= (byte-seq raw) (byte-seq (:bytes @out-box)))))))]
       (is (:pass? res) (pr-str res))))
   (testing "Bug A regression: storage-rpc-get-blob! reassembles >192 KiB blobs when server returns :total_bytes (underscore)"
-    (let [id (make-test-identity)
+    (let [id (env2-h/gen-kp-hex)
           n 250000
           raw (make-bytes (map #(mod (* % 17) 256) (range n)))
           cid (crypto/sha256-hex raw)]
@@ -141,7 +133,7 @@
                     (let [{:keys [offset length]} (:payload rpc-req)
                           start (long (or offset 0))
                           end (min n (+ start (long (or length rpc/max-blob-chunk-bytes))))
-                          chunk (slice-bytes raw start end)]
+                          chunk (fressian/slice-bytes raw start end)]
                       (cb {:ok? true
                            :rpc-res (rpc/make-rpc-res
                                      (:req-id rpc-req)
@@ -166,7 +158,7 @@
 
 (deftest storage-rpc-get-blob-tampered-bytes-fails-closed-test
   (testing "1-bit mutation in returned slice fails closed with :blob-cid-mismatch + counted diagnostic"
-    (let [id (make-test-identity)
+    (let [id (env2-h/gen-kp-hex)
           raw (make-bytes (range 64))
           cid (crypto/sha256-hex raw)
           tampered (make-bytes (assoc (vec (range 64)) 0 255))
@@ -192,7 +184,7 @@
       (is (some #(= :blob-cid-mismatch (:reason %)) @diags))))
 
   (testing "oversized returned slice (> 192 KiB MTU) fails closed with :blob-slice-exceeds-mtu + counted diagnostic"
-    (let [id (make-test-identity)
+    (let [id (env2-h/gen-kp-hex)
           oversize (make-bytes (repeat (+ rpc/max-blob-chunk-bytes 1) 9))
           cid (crypto/sha256-hex oversize)
           state-atom (atom {:diagnostics {}})
@@ -221,7 +213,7 @@
       (is (some #(= :blob-slice-exceeds-mtu (:reason %)) @diags)))))
 
 (deftest storage-rpc-put-artifact-wire-first-and-oversize-guard-test
-  (let [id (make-test-identity)]
+  (let [id (env2-h/gen-kp-hex)]
     (testing "<= 192 KiB blob + pointer executes :blob-put-chunk then :pointer-put over :wire with zero HTTP calls"
       (let [raw (make-bytes [10 20 30 40])
             cid (crypto/sha256-hex raw)
@@ -318,7 +310,7 @@
 
 (deftest storage-rpc-get-blob-propagates-media-type-test
   (testing "FIX-STORAGE-RPC-BLOB-MEDIA-TYPE: storage-rpc-get-blob! preserves :media-type/:media_type across slices and defaults safely when omitted"
-    (let [id (make-test-identity)
+    (let [id (env2-h/gen-kp-hex)
           raw (make-bytes (map #(mod (* % 17) 256) (range 200000)))
           cid (crypto/sha256-hex raw)]
       (doseq [[label chunk-mt expected-mt]
@@ -337,7 +329,7 @@
                 (let [{:keys [offset length]} (:payload rpc-req)
                       start (long (or offset 0))
                       end (min (byte-len raw) (+ start (long (or length rpc/max-blob-chunk-bytes))))
-                      chunk (slice-bytes raw start end)
+                      chunk (fressian/slice-bytes raw start end)
                       base {:cid cid
                             :offset start
                             :length (byte-len chunk)

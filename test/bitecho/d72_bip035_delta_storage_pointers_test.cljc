@@ -51,7 +51,7 @@
 (defn- make-kp []
   (let [kp (crypto/generate-keypair)]
     {:priv (:private kp)
-     :pub (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub (basalt/bytes->hex (:public kp))}))
 
 ;; =============================================================================
 ;; Gate 1: `bitecho.core.delta` Round-Trip, Determinism & Tamper Rejection
@@ -542,9 +542,9 @@
                        :storage-pointers {["devnet" (str "storage/" pub "/l4")] (:pointer r0)}
                        :storage-min-seqs {["devnet" (str "storage/" pub "/l4")] 1}}
             prep-err (hub-dispatch/prepare-storage-put st-broken
-                                                     {"cmd" "storage-put" "slot" "l4" "mode" "swap"
-                                                      "data" (assoc base-doc :v 3) "burn" 0}
-                                                     priv "devnet")]
+                                                       {"cmd" "storage-put" "slot" "l4" "mode" "swap"
+                                                        "data" (assoc base-doc :v 3) "burn" 0}
+                                                       priv "devnet")]
         (is (false? (:ok? prep-err)))
         (is (= "missing-delta-ancestor" (get-in prep-err [:response "error"])))))
 

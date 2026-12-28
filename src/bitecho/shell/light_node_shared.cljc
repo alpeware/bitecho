@@ -38,6 +38,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
@@ -52,21 +53,11 @@
 
 (declare atom-instance? emit-legacy-artifact-rep-envelopes? close-p2p-peer-entry!)
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 ([x] (long (or x 0))) ([x d] (long (or x d))))
 (defn try-nil
   "Invokes `(f)` or `(f a)` returning `nil` on exception."
   ([f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
   ([f a] (try (f a) (catch #?(:clj Exception :cljs :default) _ nil))))
-(defn non-blank-str?
-  "Returns true iff `x` is a non-blank string."
-  [x]
-  (and (string? x) (not (str/blank? x))))
-(defn- kget
-  "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first truthy value across `ks`)."
-  [m & ks]
-  (when (map? m)
-    (some #(try (get m %) (catch #?(:clj ClassCastException :cljs :default) _ nil)) ks)))
-
+(def non-blank-str? "Re-export of `schema/non-blank-str?`." schema/non-blank-str?)
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
@@ -96,7 +87,7 @@
 (defn- make-diag-recorder [state-atom emit-diag!]
   (fn [diag]
     (when diag
-      (when-let [reason (kget diag :reason :kind)]
+      (when-let [reason (schema/kget diag :reason :kind)]
         (when (atom-instance? state-atom)
           (swap! state-atom core-infra/bump-diagnostic-counter reason)))
       (when (fn? emit-diag!) (emit-diag! diag)))))
@@ -131,16 +122,16 @@
   (try-nil #((:save-state-async! io) state-file @state-atom)))
 
 (defn- identity-pubkey [identity]
-  (kget identity :pubkey-hex :pubkey))
+  (schema/kget identity :pubkey-hex :pubkey))
 
 (defn- event-channel-id [evt]
-  (or (kget evt :channel-id :stream-id) (get-in evt [:channel :id]) 0))
+  (or (schema/kget evt :channel-id :stream-id) (get-in evt [:channel :id]) 0))
 
 (defn- unsupported-verb! [done-one! verb]
   (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
 
 (defn- item-envelope-hex [item]
-  (kget item "envelope_hex" "envelope" :envelope_hex :envelope))
+  (schema/kget item "envelope_hex" "envelope" :envelope_hex :envelope))
 
 (defn- last-relay-seq [msgs since-mseq]
   (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") since-mseq)))
@@ -171,8 +162,8 @@
   [intent identity state-atom cmd-map]
   (let [st (safe-deref-state state-atom)
         snap (when (map? st) (select-keys st env2-snapshot-keys))
-        voucher (kget cmd-map "voucher" :voucher)
-        dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)]
+        voucher (schema/kget cmd-map "voucher" :voucher)
+        dac-id (schema/kget cmd-map "spend_dac_id" :spend-dac-id)]
     (cond-> (assoc intent :blob-auth-identity identity)
       (map? snap) (assoc :storage-rpc-state-snapshot snap)
       (map? voucher) (assoc :voucher voucher)
@@ -302,7 +293,7 @@
   [statusz]
   (if-not (map? statusz)
     false
-    (let [sf (kget statusz :security_flags "security_flags" :security-flags "security-flags")]
+    (let [sf (schema/kget statusz :security_flags "security_flags" :security-flags "security-flags")]
       (boolean
        (and (map? sf)
             (or (true? (get sf :env2_read))
@@ -376,7 +367,7 @@
                                      [:peer-id :relay-url :http-url :peer-id :relay-url :http-url]))
          peer-id (or (when (map? peer-caps) (some #(when (contains? peer-caps %) %) cand-keys))
                      (first cand-keys))
-         ep (or (opt :epoch) (kget st :finalized-epoch :epoch))]
+         ep (or (opt :epoch) (schema/kget st :finalized-epoch :epoch))]
      (into (cond-> {:envelope-v2-emit? emit?
                     :envelope-v2-encoder env2/wrap-agent-event-detailed}
              signer (assoc :mldsa65-signer signer)
@@ -396,7 +387,7 @@
 
 (defn- resolve-mesh-peer-id
   [st conn-res cli-opts explicit-peer-id]
-  (or explicit-peer-id (when (map? conn-res) (or (get-in conn-res [:node :id]) (:relay-url conn-res))) (kget cli-opts :peer-id :relay-url) (:relay-url st)))
+  (or explicit-peer-id (when (map? conn-res) (or (get-in conn-res [:node :id]) (:relay-url conn-res))) (schema/kget cli-opts :peer-id :relay-url) (:relay-url st)))
 
 (defn- assoc-dial-env2-ctx
   [dial-info identity opts peer-id]
@@ -416,7 +407,7 @@
                                 (let [prev (get before-diag k)]
                                   (when (not= prev v)
                                     (if (and (number? v) (or (nil? prev) (number? prev)))
-                                      [:inc k (- (long v) (long0 prev))]
+                                      [:inc k (- (long v) (schema/long0 prev))]
                                       [:set k v]))))
                               after-diag))]
       (swap! state-atom
@@ -655,10 +646,10 @@
                             (when on-done (on-done out))
                             out)))]
                   (if (:auto-register-home-set? conn-opts)
-                    (let [price (long0 (:home-set-price conn-opts) 10)
+                    (let [price (schema/long0 (:home-set-price conn-opts) 10)
                           env2-opts (build-outbound-env2-opts
                                      @state-atom identity conn-opts
-                                     {:relay-url (kget conn-opts :relay-url :http-url)})
+                                     {:relay-url (schema/kget conn-opts :relay-url :http-url)})
                           hs-res (hub-dispatch/handle-command
                                   @state-atom {"cmd" "register-home-set" "price" price} privkey
                                   (merge (light-rt/identity->pqc-cmd-opts identity) env2-opts))
@@ -716,12 +707,12 @@
    `(:fetch-remote-pointer-seq! io)` + pure `hub-storage/merge-artifact-put-remote-seq`
    before `prepare-artifact-put` and `:post-artifact!`."
   [state-atom cmd-map identity art-relay io on-done]
-  (let [sub-str (str (or (kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) "global"))
-        raw-path (kget cmd-map "path" :path)
+  (let [sub-str (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) "global"))
+        raw-path (schema/kget cmd-map "path" :path)
         norm-path (when (not (str/blank? (str raw-path)))
                     (let [p (str/replace (str/trim (str raw-path)) #"^/+" "")]
                       (when-not (str/blank? p) p)))
-        explicit-seq (kget cmd-map "seq" :seq)
+        explicit-seq (schema/kget cmd-map "seq" :seq)
         local-only? (boolean (or (true? (get cmd-map "local_only"))
                                  (true? (get cmd-map "local-only"))
                                  (true? (:local-only cmd-map))
@@ -833,7 +824,7 @@
                                           (let [finish-resp!
                                                 (fn [resp]
                                                   (if (and (contains? #{"offer" "connect" "rendezvous-offer"} verb) (pos? wait-ms))
-                                                    (let [sid (or (kget resp "session_id" "session-id" :session-id) (get-in res [:response "session_id"]))]
+                                                    (let [sid (or (schema/kget resp "session_id" "session-id" :session-id) (get-in res [:response "session_id"]))]
                                                       ((:maybe-wait-open! io) resp sid wait-ms state-atom conn-opts relay-url emit! on-done))
                                                     (finish-immediate! resp)))
                                                 currently-live? (boolean (conn-live? io conn-atom state-atom))
@@ -915,7 +906,7 @@
                                                                                            res
                                                                                            (assoc route-res
                                                                                                   :mesh-submitted? mesh-ok?
-                                                                                                  :mesh-peers-targeted (max (long0 (:mesh-peers-targeted route-res))
+                                                                                                  :mesh-peers-targeted (max (schema/long0 (:mesh-peers-targeted route-res))
                                                                                                                             (if mirror-ok? 1 0))))]
                                                                        (sync-and-save!)
                                                                        (finish-resp! committed-resp)))))]
@@ -1146,8 +1137,8 @@
                                 :else
                                 (run-handle! @state-atom))))))]
                   (if (:directory-fetch? cls)
-                    (let [nick (kget cmd-map "nickname" :nickname "name" :name)
-                          dom (or (kget cmd-map "domain" :domain) "bitecho.org")]
+                    (let [nick (schema/kget cmd-map "nickname" :nickname "name" :name)
+                          dom (or (schema/kget cmd-map "domain" :domain) "bitecho.org")]
                       (if (non-blank-str? nick)
                         ((:fetch-directory-descriptor! io)
                          dom nick
@@ -1180,7 +1171,7 @@
     {:action :missing}
     (let [entry-sid (:session-id entry)
           close-sid (:session-id close-info)
-          entry-gen (long0 (:generation entry))
+          entry-gen (schema/long0 (:generation entry))
           raw-close-gen (:generation close-info)
           close-gen (when (some? raw-close-gen) (long raw-close-gen))]
       (cond
@@ -1288,7 +1279,7 @@
   (fn [_]
     (when (compare-and-set! on-close-fired-atom false true)
       (let [my-gen @assigned-gen-atom
-            cur-gen (long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer-pk :generation])))]
+            cur-gen (schema/long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer-pk :generation])))]
         (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
           (when state-atom
             (swap! state-atom update-in [:diagnostics :ignored-stale] inc0))
@@ -1306,7 +1297,7 @@
    and emits `p2p-channel-state` connected=true."
   [state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
    peer-send! peer-close! extra-peer-meta assigned-gen-atom build-bind-env state-file save-state!]
-  (let [my-gen (inc (long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer-pk :generation]))))
+  (let [my-gen (inc (schema/long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer-pk :generation]))))
         st (when state-atom @state-atom)
         local-pub (or (:pubkey st) "")
         env2-ctx (:env2-ctx extra-peer-meta)
@@ -1476,7 +1467,7 @@
                 eff-domain-verb (:eff-domain-verb cls)
                 art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
                 art-relay-urls (light-rt/extract-cmd-relay-urls cmd-map effective-relay-url)
-                peek? (boolean (or (:peek? opts) (kget cmd-map "peek" :peek)))
+                peek? (boolean (or (:peek? opts) (schema/kget cmd-map "peek" :peek)))
                 explicit-sync? (:sync-wanted? cls)
                 sync-needed? (boolean (and (:sync-account! io)
                                            (or explicit-sync?
@@ -1485,7 +1476,7 @@
                 poll-wanted? (boolean (and (:poll-verb? cls) poll-fn))
                 save-state! (fn [st]
                               (when (and (not peek?) state-file)
-                                (when-let [sf (kget io :save-state-async! :save-state!)]
+                                (when-let [sf (schema/kget io :save-state-async! :save-state!)]
                                   (try-nil #(sf state-file st)))))
                 safe-poll-once!
                 (fn [on-polled]
@@ -1663,7 +1654,7 @@
                                                    (save-fin!)
                                                    (rollback-fin!
                                                     (str (or (when (map? sub-res)
-                                                               (kget sub-res :error "error"))
+                                                               (schema/kget sub-res :error "error"))
                                                              "relay-send-failed")))))))
                                             (save-fin!)))
                                         (if-not needs-network?
@@ -1725,8 +1716,8 @@
                after-sync!)
               (after-sync! nil))))]
     (if (and (:directory-fetch? cls0) (:fetch-directory-descriptor! io))
-      (let [nick (kget raw-cmd-map "nickname" :nickname "name" :name)
-            dom (or (kget raw-cmd-map "domain" :domain) "bitecho.org")]
+      (let [nick (schema/kget raw-cmd-map "nickname" :nickname "name" :name)
+            dom (or (schema/kget raw-cmd-map "domain" :domain) "bitecho.org")]
         (if (non-blank-str? nick)
           ((:fetch-directory-descriptor! io)
            dom nick
@@ -1878,16 +1869,16 @@
    P2P dials, and routing follow-up envelopes. Returns `{:new-mseq :new-bseq :had-items?}`."
   [poll-res since-mseq since-bseq state-atom state-file identity
    p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url io]
-  (let [msgs (or (kget poll-res "messages" :messages) [])
-        bcasts (or (kget poll-res "broadcasts" :broadcasts) [])
-        last-bseq (kget poll-res "last_broadcast_seq" "last-broadcast-seq" :last_broadcast_seq)
+  (let [msgs (or (schema/kget poll-res "messages" :messages) [])
+        bcasts (or (schema/kget poll-res "broadcasts" :broadcasts) [])
+        last-bseq (schema/kget poll-res "last_broadcast_seq" "last-broadcast-seq" :last_broadcast_seq)
         all-items (concat msgs bcasts)
         new-mseq (last-relay-seq msgs since-mseq)
         new-bseq (long (or last-bseq (get (last bcasts) "broadcast_seq") (get (last bcasts) "broadcast-seq") since-bseq))]
     (when (or (not= new-mseq since-mseq) (not= new-bseq since-bseq))
       (swap! state-atom assoc :relay-since-seq new-mseq :relay-since-broadcast-seq new-bseq))
     (doseq [item all-items]
-      (let [env-raw (kget item "envelope_hex" "envelope" :envelope_hex :envelope)
+      (let [env-raw (schema/kget item "envelope_hex" "envelope" :envelope_hex :envelope)
             wire-bytes (when env-raw (try-nil #((:hex->bytes io) (str env-raw))))]
         (when wire-bytes
           (let [st0 @state-atom
@@ -1969,7 +1960,7 @@
     (reset! ingress-peers-atom {}))
   (when peer-ice-pwds (reset! peer-ice-pwds {:order []}))
   (when (and conn-atom apply-conn-event!)
-    (apply-conn-event! conn-atom {:type :shutdown :generation (long0 (:generation @conn-atom))} conn-opts))
+    (apply-conn-event! conn-atom {:type :shutdown :generation (schema/long0 (:generation @conn-atom))} conn-opts))
   (when (and ctrl-svc (:stop! ctrl-svc))
     (try-nil (:stop! ctrl-svc)))
   (when stop-mdns!
@@ -2097,10 +2088,10 @@
   [relay-url identity state-atom state-file opts io on-done]
   (let [pk-hex (identity-pubkey identity)
         priv-bytes (:privkey-bytes identity)
-        since-mseq (long0 (:relay-since-seq @state-atom))
-        since-bseq (long0 (:relay-since-broadcast-seq @state-atom))
+        since-mseq (schema/long0 (:relay-since-seq @state-atom))
+        since-bseq (schema/long0 (:relay-since-broadcast-seq @state-atom))
         poll-ep (let [st @state-atom
-                      ep (long (or (get-in st [:account :finalized-epoch]) (kget st :finalized-epoch :epoch) 0))]
+                      ep (long (or (get-in st [:account :finalized-epoch]) (schema/kget st :finalized-epoch :epoch) 0))]
                   (when (pos? ep) ep))
         subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))]
     ((:poll-relay! io)
@@ -2109,9 +2100,9 @@
        poll-ep (assoc :poll-epoch poll-ep)
        subnets (assoc :subnets subnets))
      (fn [poll-res]
-       (let [msgs (or (kget poll-res "messages" :messages) [])
-             bcasts (or (kget poll-res "broadcasts" :broadcasts) [])
-             last-bseq (kget poll-res "last_broadcast_seq" "last-broadcast-seq" :last_broadcast_seq)
+       (let [msgs (or (schema/kget poll-res "messages" :messages) [])
+             bcasts (or (schema/kget poll-res "broadcasts" :broadcasts) [])
+             last-bseq (schema/kget poll-res "last_broadcast_seq" "last-broadcast-seq" :last_broadcast_seq)
              new-mseq (last-relay-seq msgs since-mseq)
              new-bseq (long (or last-bseq (get (last bcasts) "broadcast_seq") (get (last bcasts) "broadcast-seq") since-bseq))
              all-items (concat msgs bcasts)]
@@ -2147,7 +2138,7 @@
              (save-state-safe! io state-file state-atom))
            (when (and (not (:peek? opts)) (or (seq msgs) (seq bcasts) (> new-bseq since-bseq)))
              (let [ack-ep (let [st @state-atom
-                                ep (long (or (get-in st [:account :finalized-epoch]) (kget st :finalized-epoch :epoch) 0))]
+                                ep (long (or (get-in st [:account :finalized-epoch]) (schema/kget st :finalized-epoch :epoch) 0))]
                             (when (pos? ep) ep))]
                (try-nil #((:ack-relay! io) relay-url pk-hex priv-bytes new-mseq
                                            (cond-> {:ack-broadcast-seq new-bseq :state-atom state-atom}
@@ -2180,22 +2171,22 @@
    artifact verb that must execute off the daemon `cmd-lock`."
   [cmd-or-map]
   (contains? #{"artifact-put-chunked" "artifact-get-chunked"}
-             (str (if (map? cmd-or-map) (kget cmd-or-map "cmd" :cmd) cmd-or-map))))
+             (str (if (map? cmd-or-map) (schema/kget cmd-or-map "cmd" :cmd) cmd-or-map))))
 
 (defn compute-ctl-timeout-ms
   "Pure timeout calculator for `run-ctl!` requests."
   [subverb cmd-map]
-  (let [cmd-v (kget cmd-map "cmd" :cmd)
+  (let [cmd-v (schema/kget cmd-map "cmd" :cmd)
         wait-set #{"wait" "wait-event"}
         eff-verb (if (contains? wait-set cmd-v) cmd-v subverb)
-        raw-timeout (kget cmd-map "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
+        raw-timeout (schema/kget cmd-map "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
         wait? (or (contains? wait-set subverb) (contains? wait-set eff-verb))
         explicit-ms (when-not wait? (parse-optional-timeout-ms raw-timeout))
         with-exp (fn [base] (if explicit-ms (max base (+ 1000 explicit-ms)) base))]
     (cond
-      wait? (if (kget cmd-map "block" :block "until_event" "until-event" :until-event)
+      wait? (if (schema/kget cmd-map "block" :block "until_event" "until-event" :until-event)
               (* 365 24 3600 1000)
-              (+ 5000 (max 0 (long0 raw-timeout 30000))))
+              (+ 5000 (max 0 (schema/long0 raw-timeout 30000))))
       (contains? #{"put" "artifact-put" "get" "artifact-get" "artifact-put-chunked" "artifact-get-chunked"} eff-verb)
       (with-exp (cli/compute-ctl-request-timeout-ms eff-verb cmd-map))
       (contains? #{"export-state" "import-state"} subverb) (with-exp 30000)
@@ -2210,14 +2201,14 @@
    - Otherwise defaults to 30000ms."
   [cmd-map]
   (let [m (when (map? cmd-map) cmd-map)
-        raw-timeout (kget m "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
+        raw-timeout (schema/kget m "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
         explicit-ms (parse-optional-timeout-ms raw-timeout)]
     (if (some? explicit-ms)
       explicit-ms
-      (let [raw-block (kget m "block" :block)
+      (let [raw-block (schema/kget m "block" :block)
             block-flag? (or (true? raw-block)
                             (= "true" raw-block))
-            raw-until (kget m "until_event" "until-event" :until_event :until-event)
+            raw-until (schema/kget m "until_event" "until-event" :until_event :until-event)
             until-flag? (if (string? raw-until)
                           (not (str/blank? raw-until))
                           (boolean raw-until))]
@@ -2264,8 +2255,8 @@
 
       :else
       (let [control-data ((:read-control-json io) state-dir)
-            port (or (:control-port opts) (kget control-data "port" :port))
-            token (kget control-data "token" :token)]
+            port (or (:control-port opts) (schema/kget control-data "port" :port))
+            token (schema/kget control-data "token" :token)]
         (if-not (and port token (or subverb (map? explicit-cmd-map)))
           (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
             (emit! err)
@@ -2278,7 +2269,7 @@
                                (not (contains? base-cmd "sync"))
                                (not (contains? base-cmd :sync)))
                           (assoc "sync" true))
-                eff-subverb (or subverb (kget cmd-map "cmd" :cmd) "ctl")
+                eff-subverb (or subverb (schema/kget cmd-map "cmd" :cmd) "ctl")
                 timeout-ms (compute-ctl-timeout-ms eff-subverb cmd-map)]
             ((:http-post-ctl! io)
              port token cmd-map timeout-ms
@@ -2331,12 +2322,12 @@
    enforces Wave 11A (Axiom Binding M1) epoch monotonicity/freshness when `:enforce-freshness?`
    is true, and applies the verified snapshot to `state-atom`. Returns `{:ok? ...}`."
   [state-atom bootstrap pubkey nonce opts relay-resp]
-  (let [raw-snaps (or (kget relay-resp "snapshots" :snapshots) [])
+  (let [raw-snaps (or (schema/kget relay-resp "snapshots" :snapshots) [])
         signed-snaps (filterv #(or (get % "signature") (get % :signature)) raw-snaps)]
     (if-not (seq signed-snaps)
       {:ok? false
        :error (or (when-not (or (true? (get relay-resp "ok")) (true? (get relay-resp :ok)))
-                    (kget relay-resp "error" :error))
+                    (schema/kget relay-resp "error" :error))
                   "no-verified-relay-snapshots")}
       (let [cur-st @state-atom
             snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
@@ -2348,14 +2339,14 @@
                                :expected-nonce nonce
                                :trusted-validators trusted
                                :min-network-generation (:network-generation cur-st)
-                               :min-finalized-epoch (long0 (:min-finalized-epoch opts)))
+                               :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts)))
             q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
         (if-not (:ok? q-res)
           {:ok? false :error (:error q-res)}
           (let [snap (:snapshot q-res)
                 verified-ep (long (or (:finalized-epoch snap) snap-ep 0))
                 local-ep (long (or (get-in cur-st [:account :finalized-epoch]) (:finalized-epoch cur-st) 0))
-                unchanged (long0 (get-in cur-st [:runtime-ctx :relay-chain-state-unchanged-ticks]))
+                unchanged (schema/long0 (get-in cur-st [:runtime-ctx :relay-chain-state-unchanged-ticks]))
                 fresh (if (:enforce-freshness? opts)
                         (rpc/evaluate-relay-chain-state-freshness
                          {:snap-finalized-epoch verified-ep
@@ -2523,7 +2514,7 @@
   [state-atom opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (make-diag-recorder state-atom emit-diag!)
-        http-url (kget opts :http-url :relay-url)
+        http-url (schema/kget opts :http-url :relay-url)
         peer-keys (env2-peer-keys (or http-url (:peer-id opts)))
         deliver! (fn [res]
                    (when (and (:ok? res)
@@ -2555,7 +2546,7 @@
                            (deliver! {:ok? true
                                       :transport :http
                                       :fallback? (boolean fallback?)
-                                      :statusz (kget http-res :data :statusz)})
+                                      :statusz (schema/kget http-res :data :statusz)})
                            (deliver! {:ok? false
                                       :transport :http
                                       :fallback? (boolean fallback?)
@@ -2575,7 +2566,7 @@
            (deliver! {:ok? true
                       :transport :wire
                       :fallback? false
-                      :statusz (kget wire-res :data :statusz)})
+                      :statusz (schema/kget wire-res :data :statusz)})
            (if (and (= [:wire :http] (:order plan)) http-url)
              (do
                (record-wire-fallback! record-diag! :statusz wire-res)
@@ -2592,11 +2583,6 @@
 ;; =============================================================================
 ;; 5b. BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Transport-Agnostic Client Storage RPC
 ;; =============================================================================
-
-(defn- slice-bytes
-  [raw-bytes start end]
-  #?(:clj (java.util.Arrays/copyOfRange ^bytes raw-bytes (int start) (int end))
-     :cljs (.slice raw-bytes start end)))
 
 (defn- byte-len
   [raw-bytes]
@@ -2681,7 +2667,7 @@
    (e.g. HTTP 400 `:unauthorized-pointer-path`) instead of opaque `:http-rpc-non-2xx`."
   [body-map]
   (when (map? body-map)
-    (let [res-hex (kget body-map "rpc_res_hex" :rpc_res_hex)
+    (let [res-hex (schema/kget body-map "rpc_res_hex" :rpc_res_hex)
           decoded (when (non-blank-str? res-hex)
                     (try
                       (when-let [raw-bytes (fressian/hex->bytes res-hex)]
@@ -2690,9 +2676,9 @@
                         nil)))
           valid-res (when (and (map? decoded) (:ok? (rpc/validate-rpc-res decoded)))
                       decoded)
-          raw-err (or (:error valid-res) (kget body-map "error" :error "rpc_error" :rpc_error))
+          raw-err (or (:error valid-res) (schema/kget body-map "error" :error "rpc_error" :rpc_error))
           norm-err (sanitize-http-rpc-error raw-err)
-          detail (sanitize-http-rpc-detail (kget body-map "detail" :detail))]
+          detail (sanitize-http-rpc-detail (schema/kget body-map "detail" :detail))]
       (cond-> {}
         (some? norm-err) (assoc :rpc-error norm-err)
         (some? detail) (assoc :detail detail)
@@ -2719,7 +2705,7 @@
     {:ok? false :error :invalid-http-rpc-json}
 
     :else
-    (let [res-hex (kget body-map "rpc_res_hex" :rpc_res_hex)
+    (let [res-hex (schema/kget body-map "rpc_res_hex" :rpc_res_hex)
           decoded (when (non-blank-str? res-hex)
                     (try
                       (when-let [raw-bytes (fressian/hex->bytes res-hex)]
@@ -2747,13 +2733,13 @@
    (split-bytes-into-rpc-chunks raw-bytes rpc/max-blob-chunk-bytes))
   ([raw-bytes max-chunk-bytes]
    (let [total (byte-len raw-bytes)
-         step (long (min rpc/max-blob-chunk-bytes (max 1 (long0 max-chunk-bytes rpc/max-blob-chunk-bytes))))]
+         step (long (min rpc/max-blob-chunk-bytes (max 1 (schema/long0 max-chunk-bytes rpc/max-blob-chunk-bytes))))]
      (if (zero? total)
        []
        (loop [off 0 idx 0 acc []]
          (if (< off total)
            (let [end (min total (+ off step))
-                 chunk (slice-bytes raw-bytes off end)
+                 chunk (fressian/slice-bytes raw-bytes off end)
                  cid (crypto/sha256-hex chunk)]
              (recur end (inc idx) (conj acc {:index idx
                                              :cid cid
@@ -2789,7 +2775,7 @@
                 (if (contains? m :envelope-v2-emit?)
                   (boolean (:envelope-v2-emit? m))
                   true))
-        eff-signer (or (kget m :mldsa65-signer :signer) (identity->mldsa65-signer m))]
+        eff-signer (or (schema/kget m :mldsa65-signer :signer) (identity->mldsa65-signer m))]
     (cond-> {:envelope-v2-emit? emit?}
       (map? (:env2-state m)) (assoc :env2-state (:env2-state m))
       (some? (:peer-id m)) (assoc :peer-id (:peer-id m))
@@ -2797,7 +2783,7 @@
       (some? (:subnet-subscriber-ids m)) (assoc :subnet-subscriber-ids (:subnet-subscriber-ids m))
       (some? (:subnet-min-version m)) (assoc :subnet-min-version (:subnet-min-version m))
       (some? (:alias-registry m)) (assoc :alias-registry (:alias-registry m))
-      (kget m :net-uri :network-uri) (assoc :net-uri (kget m :net-uri :network-uri))
+      (schema/kget m :net-uri :network-uri) (assoc :net-uri (schema/kget m :net-uri :network-uri))
       eff-signer (assoc :mldsa65-signer eff-signer)
       (some? (:to m)) (assoc :to (:to m))
       (some? (:epoch m)) (assoc :epoch (:epoch m))
@@ -2815,7 +2801,7 @@
       (not (:ok? v))
       v
 
-      (and (not (kget opts :mldsa65-signer :signer))
+      (and (not (schema/kget opts :mldsa65-signer :signer))
            (or (not (non-blank-str? pubkey-hex)) (nil? privkey-bytes)))
       {:ok? false
        :error :missing-signing-credentials
@@ -2833,11 +2819,11 @@
            :wire-bytes (env2/encode-agent-envelope-wire (:envelope wrapped))
            :wire-version :v2}
           {:ok? false
-           :error (or (kget wrapped :error :reason) :env2-sign-failed)
+           :error (or (schema/kget wrapped :error :reason) :env2-sign-failed)
            :diagnose (or (:diagnose wrapped)
                          {:fx/type :fx/diagnose
                           :type :diagnose
-                          :reason (or (kget wrapped :error :reason) :env2-sign-failed)
+                          :reason (or (schema/kget wrapped :error :reason) :env2-sign-failed)
                           :op (:op rpc-req)})})))))
 
 (defn- run-async-ed25519-sign!
@@ -2888,7 +2874,7 @@
                _ (when (and state-atom (= :v2 (:wire-version built)))
                    (try-nil #(inc-diag! state-atom :env2-tx-count)))
                wire-bytes (:wire-bytes built)
-               http-url (kget opts :http-url :relay-url)
+               http-url (schema/kget opts :http-url :relay-url)
                relay-endpoint (storage-rpc-relay-endpoint http-url)
                wire-available? (boolean (and (fn? (:send-wire-rpc! io))
                                              (if (contains? opts :wire-available?)
@@ -3022,7 +3008,7 @@
   [state-atom {:keys [cid offset length subnet] :as params} opts io on-done]
   (dispatch-storage-rpc!
    state-atom :blob-get-chunk "blob-get" params
-   (cond-> {:cid cid :offset (long0 offset) :length (long0 length rpc/max-blob-chunk-bytes)}
+   (cond-> {:cid cid :offset (schema/long0 offset) :length (schema/long0 length rpc/max-blob-chunk-bytes)}
      subnet (assoc :subnet subnet))
    opts io on-done))
 
@@ -3212,7 +3198,7 @@
                         {:ok? false :stage :plan-chunks :error err :detail (:reason plan)} nil))
           (let [slices (:slices plan)
                 eff-cs (:chunk-size plan)
-                owner-pk (str/lower-case (str (or (kget opts :pubkey-hex :pubkey) (:pointer/authority pointer) "")))
+                owner-pk (str/lower-case (str (or (schema/kget opts :pubkey-hex :pubkey) (:pointer/authority pointer) "")))
                 art-name (if (non-blank-str? ptr-path)
                            (last (str/split ptr-path #"/"))
                            "artifact.bin")]
@@ -3281,7 +3267,7 @@
                                           pointer manifest-blob-cid (:privkey-bytes opts) io finish-manifest-put!)
                                          (finish-manifest-put! nil))))))))))
                         (let [{:keys [index offset size]} (nth slices idx)
-                              ch-bytes (slice-bytes raw-bytes offset (+ offset size))
+                              ch-bytes (fressian/slice-bytes raw-bytes offset (+ offset size))
                               ch-cid (crypto/sha256-hex ch-bytes)]
                           (storage-rpc-put-chunk!
                            state-atom
@@ -3331,7 +3317,7 @@
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (make-diag-recorder state-atom emit-diag!)
         expected-cid (when (string? cid) (str/lower-case (str/trim cid)))
-        slice-limit (long0 max-slices 512)
+        slice-limit (schema/long0 max-slices 512)
         max-b (when (some? max-bytes) (long max-bytes))]
     (cond
       (not (non-blank-str? expected-cid))
@@ -3459,7 +3445,7 @@
         record-diag! (make-diag-recorder state-atom emit-diag!)
         manifest (or (:manifest manifest-val) manifest-val)
         chunks (vec (or (get manifest "chunks") []))
-        total-bytes (long0 (get manifest "total_bytes"))
+        total-bytes (schema/long0 (get manifest "total_bytes"))
         expected-sha (some-> (get manifest "total_sha256") str str/lower-case str/trim)
         fetch-chunk! (or (:fetch-chunk! io)
                          (fn [ch-cid cb]
@@ -3580,7 +3566,7 @@
   (let [explicit-relay (or (when (non-blank-str? (:relay-url opts))
                              (:relay-url opts))
                            (some relay/normalize-valid-relay-url
-                                 (kget opts :relay-urls :relay_urls)))]
+                                 (schema/kget opts :relay-urls :relay_urls)))]
     (if explicit-relay
       (on-done {:ok? true
                 :node nil
@@ -3651,8 +3637,8 @@
         events-path (or (:events-out opts) ((:join-path io) state-dir "events.jsonl"))
         _ (when-let [warn-fn (:warn-events-out-mismatch! io)]
             (warn-fn state-dir events-path))
-        timeout-ms (long0 (:timeout-ms opts) 300000)
-        poll-ms (long0 (:poll-ms opts) 50)
+        timeout-ms (schema/long0 (:timeout-ms opts) 300000)
+        poll-ms (schema/long0 (:poll-ms opts) 50)
         scan-from-start? (or (some? (:min-seq opts)) (some? (:min-broadcast-seq opts)) (some? (:after-ts opts)) (some? (:cursor opts)))
         cursor-mode? (fn? (:read-new-lines-with-cursor! io))
         initial-pos (if cursor-mode?
@@ -3731,7 +3717,7 @@
   {:on-open
    (fn [evt]
      (let [cid (event-channel-id evt)
-           signer-pk (or (kget identity :pubkey-hex :pubkey) pubkey)
+           signer-pk (or (schema/kget identity :pubkey-hex :pubkey) pubkey)
            env2-wrap (or (:env2-wrap-opts io) (resolve-light-node-env2-wrap-opts identity))
            query-env (hub-sync/build-chain-state-query-envelope
                       signer-pk privkey-bytes
@@ -3747,7 +3733,7 @@
              msg (if ((:bytes-pred io) payload)
                    (fressian/decode-wire payload)
                    (fressian/strip-untrusted-crypto-tags payload))]
-         (when (and (map? msg) (= :chain-state-snapshot (kget msg :bitecho/type :type)))
+         (when (and (map? msg) (= :chain-state-snapshot (schema/kget msg :bitecho/type :type)))
            (settle! msg)))))
    :on-error (fn [_] (settle! nil))
    :on-close (fn [_] (settle! nil))})
@@ -3842,7 +3828,7 @@
                               (swap! ingress-peers-atom dissoc peer-key)
                               (when-let [peer (:bound-sender @prev)]
                                 (let [my-gen (:bound-gen @prev)
-                                      cur-gen (long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer :generation])))]
+                                      cur-gen (schema/long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer :generation])))]
                                   (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
                                     (when state-atom
                                       (swap! state-atom update-in [:diagnostics :ignored-stale] inc0))
@@ -3870,7 +3856,7 @@
           :on-data-channel (fn [evt] (swap! ingress-peer-state assoc :peer-cid (event-channel-id evt)))
           :on-message
           (fn [evt]
-            (let [cid (or (kget evt :channel-id :stream-id) (get-in evt [:channel :id]) (:peer-cid @ingress-peer-state) 0)]
+            (let [cid (or (schema/kget evt :channel-id :stream-id) (get-in evt [:channel :id]) (:peer-cid @ingress-peer-state) 0)]
               (swap! ingress-peer-state assoc :peer-cid cid)
               (when-let [payload (:payload evt)]
                 (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
@@ -3906,7 +3892,7 @@
                                       (= norm-sender expected-peer)
                                       (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))]
                       (if valid?
-                        (let [my-gen (inc (long0 (when p2p-peers-atom (get-in @p2p-peers-atom [norm-sender :generation]))))]
+                        (let [my-gen (inc (schema/long0 (when p2p-peers-atom (get-in @p2p-peers-atom [norm-sender :generation]))))]
                           (when state-atom (swap! state-atom update-in [:diagnostics :env2-rx-count] inc0))
                           (swap! ingress-peer-state assoc :bound-sender norm-sender :bound-gen my-gen)
                           (when p2p-peers-atom
@@ -3922,11 +3908,11 @@
                                                (not v2-bind?)
                                                (update-in [:diagnostics :env2-v1-wire-retired] inc0))))))
 
-                    (and (map? inner-ev) (= :query-chain-state (kget inner-ev :type :bitecho/type)))
+                    (and (map? inner-ev) (= :query-chain-state (schema/kget inner-ev :type :bitecho/type)))
                     (let [st (if state-atom @state-atom {})
                           target-pk (or (:pubkey inner-ev) (:agent-pubkey decoded) (:pubkey st) (:pubkey-hex identity))
                           fin-ep (long (or (get-in st [:account :finalized-epoch]) (:epoch st) 0))
-                          bal (long0 (get-in st [:account :balance]))
+                          bal (schema/long0 (get-in st [:account :balance]))
                           spend (long (or (get-in st [:account :spendable]) bal 0))
                           base-snap {:bitecho/type :chain-state-snapshot
                                      :type :chain-state-snapshot
@@ -3935,7 +3921,7 @@
                                      :finalized-epoch fin-ep
                                      :balance bal
                                      :spendable spend
-                                     :seq (long0 (get-in st [:account :seq]))
+                                     :seq (schema/long0 (get-in st [:account :seq]))
                                      :deps (vec (or (get-in st [:account :deps]) []))
                                      :escrows []
                                      :nonce (str (or (:nonce inner-ev) ""))}]
@@ -3944,20 +3930,20 @@
                     :else
                     (when state-atom
                       (let [st @state-atom
-                            st-rej (+ (long0 (get-in st [:diagnostics :p2p-signaling-rejected]))
-                                      (long0 (get-in st [:diagnostics :broadcast-rejected])))
+                            st-rej (+ (schema/long0 (get-in st [:diagnostics :p2p-signaling-rejected]))
+                                      (schema/long0 (get-in st [:diagnostics :broadcast-rejected])))
                             res (hub-dispatch/handle-wire-payload
                                  st payload (:privkey-bytes identity)
                                  {:transport-ip ((:node-transport-ip io) peer-node)
                                   :now-ms (now-ms)})
                             cache-effs (:cache-effects res)
                             new-st (:state res)
-                            new-rej (+ (long0 (get-in new-st [:diagnostics :p2p-signaling-rejected]))
-                                       (long0 (get-in new-st [:diagnostics :broadcast-rejected])))]
+                            new-rej (+ (schema/long0 (get-in new-st [:diagnostics :p2p-signaling-rejected]))
+                                       (schema/long0 (get-in new-st [:diagnostics :broadcast-rejected])))]
                         (when (and (<= new-rej st-rej)
                                    (map? inner-ev)
                                    (contains? #{:p2p-offer :p2p-answer :p2p-broadcast :p2p-hub-relay :sealed-message :session-ack}
-                                              (kget inner-ev :type :bitecho/type)))
+                                              (schema/kget inner-ev :type :bitecho/type)))
                           (when-let [norm-sender (hub-common/normalize-pubkey-hex (:sender inner-ev))]
                             (when (and p2p-peers-atom (get @p2p-peers-atom norm-sender))
                               (swap! ingress-peer-state assoc :bound-sender norm-sender)
@@ -4135,7 +4121,7 @@
   [state-atom bootstrap opts io]
   (when (and (:pending-corrupt-auto-restore? @state-atom)
              (not= (:connect? opts) false))
-    (let [auto-relay (or (kget opts :relay-url :relay_url) (:relay-url bootstrap) (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
+    (let [auto-relay (or (schema/kget opts :relay-url :relay_url) (:relay-url bootstrap) (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
       (if (str/blank? (str auto-relay))
         (do
           (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
@@ -4183,7 +4169,7 @@
                        (cond
                          (keyword? item) item
                          (string? item) (keyword item)
-                         (map? item) (norm-id (kget item :node-id :id :node))
+                         (map? item) (norm-id (schema/kget item :node-id :id :node))
                          :else nil))
         normalized-home (vec (distinct (keep norm-node-id home-set)))
         all-node-keys (vec (sort-by name (keys nodes-map)))
@@ -4221,7 +4207,7 @@
     []
     (let [home-set (:home-set state)
           home-set-envs (if (seq home-set)
-                          (let [price #?(:clj (long0 (get-in state [:rendezvous-policy :price]) 10)
+                          (let [price #?(:clj (schema/long0 (get-in state [:rendezvous-policy :price]) 10)
                                          :cljs (or (get-in state [:rendezvous-policy :price]) 10))
                                 pub (:pubkey state)
                                 curr-epoch (:epoch state)
@@ -4323,12 +4309,12 @@
    lifecycle event (or `nil` if non-lifecycle). Never backfills `:generation`."
   [_ ev]
   (let [wg #(if (contains? ev :generation) (assoc % :generation (:generation ev)) %)]
-    (case (kget ev :type :op)
+    (case (schema/kget ev :type :op)
       (:dial-start :dial-started :connect-start :connect) {:op :dial-start}
       (:reconnect :reconnect-start) {:op :reconnect}
       (:dial-open :dial-ok :connected :open :dc-open) (wg {:op :dial-open})
       (:dial-fail :connect-failed :dial-failed) (wg {:op :dial-fail :error (or (:error ev) :dial-failed)})
-      (:close :closed :on-close :shutdown :disconnect :dc-close) (wg {:op :close :reason (kget ev :reason :error)})
+      (:close :closed :on-close :shutdown :disconnect :dc-close) (wg {:op :close :reason (schema/kget ev :reason :error)})
       :persist-start {:op :persist-start :req-id (:req-id ev)}
       :persist-ack (wg {:op :persist-ack :req-id (:req-id ev)})
       (:persist-fail :persist-failed) (wg {:op :persist-fail :req-id (:req-id ev) :error (or (:error ev) :persist-failed)})
@@ -4383,8 +4369,8 @@
         p? (boolean (some :p2p-direct? outs))
         ok? (or m? p? (empty? envs))]
     {:ok? ok? :mesh-submitted? m? :p2p-direct? p?
-     :mesh-peers-targeted (transduce (map #(long0 (:mesh-peers-targeted %))) + 0 outs)
-     :p2p-peers-targeted (transduce (map #(long0 (:p2p-peers-targeted %))) + 0 outs)
+     :mesh-peers-targeted (transduce (map #(schema/long0 (:mesh-peers-targeted %))) + 0 outs)
+     :p2p-peers-targeted (transduce (map #(schema/long0 (:p2p-peers-targeted %))) + 0 outs)
      :error (when-not ok? (or (some :error outs) "send-routed-failed"))}))
 
 (defn admit-bounded-peer-entry!
@@ -4455,7 +4441,7 @@
            cerr (when-not (and node? open?) (:error c))]
        (when (fn? on-telemetry!)
          (on-telemetry! {:conn-phase (or (:phase c) (if (:ok? c) :open :closed))
-                         :conn-generation (long0 (:generation c) 1)}))
+                         :conn-generation (schema/long0 (:generation c) 1)}))
        (swap! state-atom
               #(-> %
                    (assoc :connected? open? :connection-error cerr :conn-diagnostics diag)
@@ -4474,7 +4460,7 @@
          tm (if nested? (:telemetry cur) cur)
          warn-ms (long (or warn-ms-override (get-in tm [:warn-thresholds :ctl-ms]) (:ctl-ms status-core/default-latency-thresholds)))
          [ring effs] (status-core/record-latency-sample
-                      (:ctl-ms tm) (max 0 (long0 ctl-ms))
+                      (:ctl-ms tm) (max 0 (schema/long0 ctl-ms))
                       {:max-samples status-core/default-latency-ring-max :warn-ms warn-ms :diag-reason :ctl-latency-high})
          upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (update-in [:diagnostics :ctl-latency-high] inc0))]
      (if nested? (swap! runtime-atom update :telemetry upd) (swap! runtime-atom upd))
@@ -4531,7 +4517,7 @@
     (pointer-not-found-rpc-res? rpc-res)
     {:ok? true :seq 0 :found? false :transport (:transport rpc-res)}
     (pointer-seq-rpc-semantic-rejection? rpc-res)
-    (let [re (kget rpc-res :rpc-error :error)]
+    (let [re (schema/kget rpc-res :rpc-error :error)]
       (cond-> {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :error (or re :rpc-rejected)
                :detail {:reason "rpc-rejected" :error re :path clean-path}}
         (some? (:status rpc-res)) (assoc :status (:status rpc-res))))))
@@ -4580,7 +4566,7 @@
   (let [lkg? (boolean (:lkg-recovery? opts))
         mi (when (and state-dir lkg?) (inspect-marker! state-dir))
         pf (:mode-b-floors initial-state)
-        qc (or (kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
+        qc (or (schema/kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
         {:keys [ok? error action floors effects consume-marker?]}
         (state-root/check-floor-release-generation
          pf active-generation
@@ -4594,7 +4580,7 @@
           (when-let [f (:on-save-state! opts)] (f state-file))
           (save-state! state-file st'))
         (when (and consume-marker? (:present? mi))
-          (let [mref (kget mi :marker-path :marker-file)]
+          (let [mref (schema/kget mi :marker-path :marker-file)]
             (when-let [f (:on-unlink-marker! opts)] (f mref))
             (unlink-and-fsync-marker! mref)))
         {:ok? true :action action :state st' :effects effects}))))
@@ -4604,7 +4590,7 @@
   [resp sid wait-ms state-atom conn-opts relay-url emit! done-cb
    {:keys [now-ms-fn delay! sleep-ms! poll-relay!]}]
   (let [reply! #(do (when (and % emit!) (emit! %)) (done-cb %))]
-    (if (and resp (true? (kget resp "ok" :ok)) (string? sid) (pos? (long0 wait-ms)))
+    (if (and resp (true? (schema/kget resp "ok" :ok)) (string? sid) (pos? (schema/long0 wait-ms)))
       (let [clock (or now-ms-fn now-ms)
             deadline (+ (long (clock)) (long wait-ms))
             poll! #(when (and relay-url poll-relay!)
@@ -4748,9 +4734,9 @@
   "Extracts daemon connection metadata, `--sync` / `--auto-sync` command enrichment, and
    verb-aware delegation timeout for `try-delegate-one-shot-to-daemon!`."
   [control-data cmd-map opts]
-  (let [pid (kget control-data "pid" :pid)
-        port (or (:control-port opts) (kget control-data "port" :port))
-        token (kget control-data "token" :token)
+  (let [pid (schema/kget control-data "pid" :pid)
+        port (or (:control-port opts) (schema/kget control-data "port" :port))
+        token (schema/kget control-data "token" :token)
         verb (get cmd-map "cmd")
         eff-cmd (if (and (not (contains? cmd-map "sync"))
                          (not (contains? cmd-map :sync))
@@ -4780,7 +4766,7 @@
        (assoc opts
               :expected-pubkey pubkey
               :trusted-validators trusted
-              :min-finalized-epoch (long0 (:min-finalized-epoch opts)))))))
+              :min-finalized-epoch (schema/long0 (:min-finalized-epoch opts)))))))
 
 (defn resolve-inband-quorum-from-fetcher
   "Invokes injectable `:inband-snapshot-fetcher` and verifies returned snapshots via
@@ -4852,9 +4838,9 @@
   "CPS-capable cross-platform daemon status probe via `<state-dir>/control.json`."
   [state-dir io on-done]
   (let [ctrl (let [c ((:read-control-json io) state-dir)] (when (map? c) c))
-        port (kget ctrl "port" :port)
-        token (kget ctrl "token" :token)
-        pid (kget ctrl "pid" :pid)]
+        port (schema/kget ctrl "port" :port)
+        token (schema/kget ctrl "token" :token)
+        pid (schema/kget ctrl "pid" :pid)]
     (if-not (and port token)
       (on-done nil)
       ((:post-ctl-http! io)
@@ -4896,7 +4882,7 @@
       (or (:timeout? res) (:timed-out? res)) {:ok? false :op op :error :devops-admin-exec-timeout}
       :else (cond-> {:ok? false :op op :error (or (:error res) :devops-admin-exec-failed)
                      :detail (peer-rpc/sanitize-error-detail
-                              (peer-rpc/redact-string-secrets (str (kget res :detail :output))))}
+                              (peer-rpc/redact-string-secrets (str (schema/kget res :detail :output))))}
               (some? (:exit-code res)) (assoc :exit-code (:exit-code res))))))
 
 (defn execute-structured-devops-plan!
@@ -4955,7 +4941,7 @@
 (defn fetch-directory-descriptor-http-fallback!
   "CPS-capable sequential HTTPS + local `devnet/directory/<nick>.json` fallback."
   [domain nickname opts io on-done]
-  (let [timeout-ms (long0 (:timeout-ms opts) 4000)]
+  (let [timeout-ms (schema/long0 (:timeout-ms opts) 4000)]
     (letfn [(step [[u & more]]
               (if u
                 ((:http-get-string! io) u timeout-ms
@@ -4979,7 +4965,7 @@
      {:query-wire-statusz! #(if (fn? wire-fn) (wire-fn %1 %2) (%2 {:ok? false :error :wire-adapter-not-configured}))
       :fetch-http-statusz! (fn [base-url on-res]
                              (if-let [clean (relay/normalize-relay-base-url base-url)]
-                               ((:http-get-json! io) (str clean "/statusz") (long0 (:timeout-ms opts) 5000) on-res)
+                               ((:http-get-json! io) (str clean "/statusz") (schema/long0 (:timeout-ms opts) 5000) on-res)
                                (on-res {:ok? false :error :invalid-http-statusz-url})))}
      on-done)))
 
@@ -5021,7 +5007,7 @@
     (catch #?(:clj Exception :cljs :default) _
       (swap! state-atom core-infra/bump-diagnostic-counter :p2p-ring-tick-error))))
 
-(defn- ok-res? [r] (and (map? r) (true? (kget r "ok" :ok))))
+(defn- ok-res? [r] (and (map? r) (true? (schema/kget r "ok" :ok))))
 
 (defn submit-relay-envelopes-sequential!
   "CPS-capable sequential relay envelope submitter short-circuiting on first failure."
@@ -5033,7 +5019,7 @@
                relay-url e {:timeout-ms 5000}
                #(if (ok-res? %)
                   (step more)
-                  (on-done {:ok? false :error (or (when (map? %) (kget % :error "error")) "relay-send-failed")})))))]
+                  (on-done {:ok? false :error (or (when (map? %) (schema/kget % :error "error")) "relay-send-failed")})))))]
     (step (seq envs))))
 
 (defn mirror-envelopes-to-relay!
@@ -5079,7 +5065,7 @@
   "Extracts `{:pid :token :timestamp-ms}` from parsed `serve.lock` EDN and/or `control.json` map."
   [lock-info ctrl-info]
   (let [lm (when (map? lock-info) lock-info)
-        raw-pid (or (:pid lm) (when (map? ctrl-info) (kget ctrl-info "pid" :pid)))
+        raw-pid (or (:pid lm) (when (map? ctrl-info) (schema/kget ctrl-info "pid" :pid)))
         pid-num (when (some? raw-pid)
                   #?(:clj (try-nil #(Long/parseLong (str raw-pid)))
                      :cljs (let [n (js/Number raw-pid)] (when (and (js/Number.isFinite n) (pos? n)) (long n)))))]
@@ -5104,7 +5090,7 @@
    `(:probe-one! io)`, returning the first ok result or emitting Rule 5 `:on-all-failed!`."
   [stun-servers opts io on-done]
   (let [servers (vec (or stun-servers []))
-        timeout-ms (long0 (:timeout-ms opts) 1500)]
+        timeout-ms (schema/long0 (:timeout-ms opts) 1500)]
     (if (empty? servers)
       (on-done {:ok? false :error :no-stun-servers})
       (letfn [(step [idx]
@@ -5155,14 +5141,14 @@
         remote-sdp ((:build-remote-sdp io) node opts)
         callbacks ((:make-callbacks io) client-node settle!)]
     (when-let [sched (:schedule-timeout! io)]
-      (vreset! timer-cell (sched (long0 (:timeout-ms opts) 4000) #(settle! nil))))
+      (vreset! timer-cell (sched (schema/long0 (:timeout-ms opts) 4000) #(settle! nil))))
     (try
       (if (or (= transport :tcp) (= transport :connect))
         ((:start-tcp! io) client-node remote-sdp callbacks)
         ((:start-udp! io) client-node remote-sdp callbacks))
       ((:set-max-message-size! io) client-node)
       (when-let [await-fn (:await-result! io)]
-        (let [v (await-fn (long0 (:timeout-ms opts) 4000))]
+        (let [v (await-fn (schema/long0 (:timeout-ms opts) 4000))]
           (settle! v)))
       (catch #?(:clj Exception :cljs :default) _
         (settle! nil)))))
@@ -5186,11 +5172,11 @@
   [tm {:keys [cache-summary disk-idx-bytes host-free-bytes os-fd binary-sha256 extra-storage]}]
   (let [cs (or cache-summary (cache/cache-storage-summary (:cache-index tm)))
         storage (cond-> (merge cs
-                               {:state-bytes (long0 (:state-bytes tm))
+                               {:state-bytes (schema/long0 (:state-bytes tm))
                                 :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
-                                :cache-budget-bytes (long0 (:cache-budget-bytes tm) cache/default-max-cache-bytes)
-                                :events-log-bytes (long0 (:events-log-bytes tm))
-                                :events-log-max-bytes (long0 (:events-log-max-bytes tm) cli/default-max-events-log-bytes)}
+                                :cache-budget-bytes (schema/long0 (:cache-budget-bytes tm) cache/default-max-cache-bytes)
+                                :events-log-bytes (schema/long0 (:events-log-bytes tm))
+                                :events-log-max-bytes (schema/long0 (:events-log-max-bytes tm) cli/default-max-events-log-bytes)}
                                extra-storage)
                   (number? host-free-bytes) (assoc :host-free-disk-bytes (long host-free-bytes)))]
     (cond-> {:storage storage
@@ -5276,7 +5262,7 @@
                 (seq sub-coll) (assoc :subnets sub-coll)))
         headers (cond-> (:headers spec)
                   sub-hdr (assoc "X-Bitecho-Subnets" sub-hdr))]
-    ((:send-poll! io) spec headers (+ (or (kget opts :timeout-ms :wait-ms) 0) 5000) on-done)))
+    ((:send-poll! io) spec headers (+ (or (schema/kget opts :timeout-ms :wait-ms) 0) 5000) on-done)))
 
 (defn ack-relay-envelopes!
   "CPS-capable cross-platform HTTP relay acker with strict v2 PoP auth."
@@ -5317,15 +5303,15 @@
       (on-done {:ok? false :error "invalid-artifact-payload"})
 
       :else
-      (let [ptr (kget resp "pointer" :pointer)
-            blob (when is-put? (kget resp "blob" :blob))
+      (let [ptr (schema/kget resp "pointer" :pointer)
+            blob (when is-put? (schema/kget resp "blob" :blob))
             id-map (:blob-auth-identity resp)
             kprov (:key-provider id-map)
             kp-sign-fn (:kp-sign-fn io)
             kp-pk-fn (:kp-pk-fn io)
             blob-signer (or (:privkey-bytes id-map)
                             (when (and kprov kp-sign-fn) #(kp-sign-fn kprov %)))
-            blob-pk (or (kget id-map :pubkey-hex :pubkey) (when (and kprov kp-pk-fn) (kp-pk-fn kprov)))
+            blob-pk (or (schema/kget id-map :pubkey-hex :pubkey) (when (and kprov kp-pk-fn) (kp-pk-fn kprov)))
             rpc-sk (:privkey-bytes id-map)
             raw-bytes (when (map? blob) (:blob/bytes blob))
             bytes-pred (or (:bytes-pred io) some?)
@@ -5405,17 +5391,17 @@
   (let [peek? (boolean (or (true? (get cmd-map "peek"))
                            (true? (:peek cmd-map))
                            (= (get cmd-map "peek") "true")))
-        min-seq (when-let [ms (kget cmd-map "min_seq" "min-seq" :min-seq)]
+        min-seq (when-let [ms (schema/kget cmd-map "min_seq" "min-seq" :min-seq)]
                   (long ms))
-        cursor (when-let [c (kget cmd-map "cursor" :cursor)]
+        cursor (when-let [c (schema/kget cmd-map "cursor" :cursor)]
                  (long c))
-        sub-filter (kget cmd-map "subnet_id" "subnet-id" :subnet-id :subnet)
-        sid-filter (kget cmd-map "session_id" "session-id" :session-id)
-        min-bseq (when-let [mb (kget cmd-map "min_broadcast_seq" "min-broadcast-seq" :min-broadcast-seq)]
+        sub-filter (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id :subnet)
+        sid-filter (schema/kget cmd-map "session_id" "session-id" :session-id)
+        min-bseq (when-let [mb (schema/kget cmd-map "min_broadcast_seq" "min-broadcast-seq" :min-broadcast-seq)]
                    (long mb))
-        after-ts (when-let [at (kget cmd-map "after_ts" "after-ts" :after-ts)]
+        after-ts (when-let [at (schema/kget cmd-map "after_ts" "after-ts" :after-ts)]
                    (long at))
-        until-ev (let [ue (kget cmd-map "until_event" "until-event" :until-event)]
+        until-ev (let [ue (schema/kget cmd-map "until_event" "until-event" :until-event)]
                    (when (non-blank-str? ue)
                      (str/trim ue)))
         has-filter? (boolean (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev))]
@@ -5512,10 +5498,10 @@
     p2p-peers-atom ingress-peers-atom since-mseq since-bseq hex->bytes-fn on-ingested! nil))
   ([state-atom poll-res active-url privkey-bytes emit-event! send-routed-envelopes!
     p2p-peers-atom ingress-peers-atom since-mseq since-bseq hex->bytes-fn on-ingested! env2-ctx]
-   (let [msgs (or (kget poll-res "messages" :messages) [])
-         bcasts (or (kget poll-res "broadcasts" :broadcasts) [])
+   (let [msgs (or (schema/kget poll-res "messages" :messages) [])
+         bcasts (or (schema/kget poll-res "broadcasts" :broadcasts) [])
          new-mseq (last-relay-seq msgs since-mseq)
-         new-bseq (long0 (kget poll-res "last_broadcast_seq" :last_broadcast_seq) since-bseq)
+         new-bseq (schema/long0 (schema/kget poll-res "last_broadcast_seq" :last_broadcast_seq) since-bseq)
          eff-ctx (when (map? env2-ctx)
                    (cond-> env2-ctx (not (:peer-id env2-ctx)) (assoc :peer-id active-url)))
          cnt (volatile! 0)]
@@ -5729,7 +5715,7 @@
           {:lines [] :next-offset safe-off}
           (let [rem (- len safe-off)
                 chunk (read-chunk! p safe-off rem)
-                read-n (long0 (:read-n chunk))]
+                read-n (schema/long0 (:read-n chunk))]
             (if (<= read-n 0)
               {:lines [] :next-offset safe-off}
               (let [byte-at (:byte-at chunk)
@@ -5769,9 +5755,9 @@
         raw-diag! (make-diag-recorder state-atom (:emit-diagnose! io))
         diag! (fn [reason m] (raw-diag! (assoc m :fx/type :fx/diagnose :code reason :reason reason :severity :error)))
         conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb
-                                          (or (kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency))]
+                                          (or (schema/kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency))]
     {:id-map id-map :sub-str sub-str :base-url base-url :owner-pk owner-pk :can-rpc? can-rpc?
-     :voucher (kget cmd-map "voucher" :voucher) :spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)
+     :voucher (schema/kget cmd-map "voucher" :voucher) :spend-dac-id (schema/kget cmd-map "spend_dac_id" :spend-dac-id)
      :rpc-opts rpc-opts :rpc-io rpc-io :diag! diag! :conc-clamp conc-clamp
      :max-conc (max 1 (long (:value conc-clamp)))
      :fail! (fn [err detail & [extra]]
@@ -5785,12 +5771,12 @@
   (let [{:keys [sub-str base-url owner-pk can-rpc? voucher spend-dac-id
                 rpc-opts rpc-io diag! conc-clamp max-conc fail!]}
         (chunked-artifact-ctx cmd-map state-atom id-map relay-url io :chunked-put-failed on-done)
-        file-path (kget cmd-map "file" :file)
-        path-str (kget cmd-map "path" :path)
-        req-chunk (kget cmd-map "chunk_size" :chunk-size)
-        grace-epochs (or (kget cmd-map "grace_epochs" :grace-epochs) chunk-const/min-grace-epochs)
-        max-bytes (kget cmd-map "max_bytes" :max-bytes)
-        req-seq (kget cmd-map "seq" :seq)
+        file-path (schema/kget cmd-map "file" :file)
+        path-str (schema/kget cmd-map "path" :path)
+        req-chunk (schema/kget cmd-map "chunk_size" :chunk-size)
+        grace-epochs (or (schema/kget cmd-map "grace_epochs" :grace-epochs) chunk-const/min-grace-epochs)
+        max-bytes (schema/kget cmd-map "max_bytes" :max-bytes)
+        req-seq (schema/kget cmd-map "seq" :seq)
         finfo (when (non-blank-str? file-path) ((:file-info io) (str file-path)))]
     (cond
       (not (:exists? finfo)) (fail! "missing-file" (str "file-not-found:" file-path))
@@ -5815,7 +5801,7 @@
                                rpc-opts rpc-io
                                (fn [res]
                                  (let [fail-ch! (fn [def-err]
-                                                  (let [en (name (or (kget res :rpc-error :error) def-err))]
+                                                  (let [en (name (or (schema/kget res :rpc-error :error) def-err))]
                                                     (diag! :chunked-put-chunk-failed {:cid expected-cid :attempt n :status (:status res) :error en})
                                                     (cb {:ok? false :status (:status res) :error en})))]
                                    (cond
@@ -5905,7 +5891,7 @@
                                              (if (:ok? pres)
                                                (on-ptr-done! {:ok? true :transport (:transport pres)})
                                                (on-ptr-done! {:ok? false :status (:status pres)
-                                                              :detail (name (or (kget pres :rpc-error :error) :pointer-upload-failed))}))))
+                                                              :detail (name (or (schema/kget pres :rpc-error :error) :pointer-upload-failed))}))))
                                           ((:post-legacy-pointer! io) base-url ptr on-ptr-done!)))))))))))))))))))))))
 
 (defn handle-artifact-get-chunked!
@@ -5915,10 +5901,10 @@
   [cmd-map state-atom identity relay-url io on-done]
   (let [{:keys [sub-str base-url can-rpc? voucher spend-dac-id rpc-opts rpc-io diag! max-conc fail!]}
         (chunked-artifact-ctx cmd-map state-atom identity relay-url io :chunked-get-failed on-done)
-        raw-cid (kget cmd-map "cid" :cid)
-        path-str (kget cmd-map "path" :path)
-        out-file (kget cmd-map "out_file" :out-file "out")
-        max-bytes (kget cmd-map "max_bytes" :max-bytes)
+        raw-cid (schema/kget cmd-map "cid" :cid)
+        path-str (schema/kget cmd-map "path" :path)
+        out-file (schema/kget cmd-map "out_file" :out-file "out")
+        max-bytes (schema/kget cmd-map "max_bytes" :max-bytes)
         fetch-blob!
         (fn [cid cb]
           (let [fail-b! (fn [st err]
@@ -5930,7 +5916,7 @@
                (fn [bres]
                  (if (:ok? bres)
                    (cb {:ok? true :status 200 :bytes (:bytes bres) :transport (:transport bres)})
-                   (fail-b! (:status bres) (name (or (kget bres :rpc-error :error) :blob-fetch-failed))))))
+                   (fail-b! (:status bres) (name (or (schema/kget bres :rpc-error :error) :blob-fetch-failed))))))
               (let [b-path (str "/artifact/v1/blob/" cid)]
                 ((:http-get! io)
                  (str base-url b-path "?subnet=" ((:url-encode io) sub-str)) b-path sub-str 30000
@@ -5979,10 +5965,10 @@
            (fn [pres]
              (if-not (:ok? pres)
                (fail! (or (:pointer-lookup-err io) "pointer-lookup-failed")
-                      (name (or (kget pres :rpc-error :error) :pointer-lookup-failed))
+                      (name (or (schema/kget pres :rpc-error :error) :pointer-lookup-failed))
                       (when (some? (:status pres)) {"status" (:status pres)}))
                (let [raw-ptr (or (get-in pres [:data :pointer]) (:data pres))]
-                 (on-target! (or (kget raw-ptr :cid :pointer/target "target" "cid")
+                 (on-target! (or (schema/kget raw-ptr :cid :pointer/target "target" "cid")
                                  (get-in raw-ptr [:pointer :pointer/target])))))))
           ((:http-get! io)
            (str base-url "/artifact/v1/pointer?subnet=" ((:url-encode io) sub-str) "&path=" ((:url-encode io) (str path-str)))
@@ -6001,8 +5987,8 @@
 (defn extract-cmd-passphrase-opts
   "Extracts `{:passphrase :passphrase-file}` from `cmd-map` with fallback to `opts`."
   [cmd-map opts]
-  (let [pw (or (kget cmd-map "passphrase" :passphrase) (:passphrase opts))
-        pw-file (or (kget cmd-map "passphrase_file" "passphrase-file" "keystore_passphrase_file" "keystore-passphrase-file" :passphrase-file :keystore-passphrase-file) (kget opts :keystore-passphrase-file :passphrase-file))]
+  (let [pw (or (schema/kget cmd-map "passphrase" :passphrase) (:passphrase opts))
+        pw-file (or (schema/kget cmd-map "passphrase_file" "passphrase-file" "keystore_passphrase_file" "keystore-passphrase-file" :passphrase-file :keystore-passphrase-file) (schema/kget opts :keystore-passphrase-file :passphrase-file))]
     {:passphrase pw :passphrase-file pw-file}))
 
 (defn parse-positive-kem-seq
@@ -6029,7 +6015,7 @@
 (defn- extract-list-entries
   [parsed]
   (or (when (map? parsed)
-        (kget parsed "pointers" :pointers "entries" :entries))
+        (schema/kget parsed "pointers" :pointers "entries" :entries))
       (when (sequential? parsed) parsed)
       []))
 
@@ -6079,7 +6065,7 @@
                                   (if (empty? rem)
                                     (done-cb)
                                     (let [e (first rem)
-                                          raw-ptr (or (kget e "pointer" :pointer) e)
+                                          raw-ptr (or (schema/kget e "pointer" :pointer) e)
                                           norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
                                           p-path (when norm-ptr (:pointer/path norm-ptr))
                                           cid (when norm-ptr (:pointer/target norm-ptr))
@@ -6092,8 +6078,8 @@
                                               cached-blob (get-in @state-atom [:capability-blobs cid])]
                                           (cond
                                             (and cached-ptr cached-blob
-                                                 (>= (long0 (:pointer/seq cached-ptr))
-                                                     (long0 (:pointer/seq norm-ptr))))
+                                                 (>= (schema/long0 (:pointer/seq cached-ptr))
+                                                     (schema/long0 (:pointer/seq norm-ptr))))
                                             (step (rest rem))
 
                                             (and cached-blob (bpred (:blob/bytes cached-blob)))
@@ -6176,7 +6162,7 @@
                              ptr-url "/artifact/v1/pointer" (str sub) 10000
                              (fn [body]
                                (let [parsed (parse-json-or-edn-str body parse-json true)
-                                     raw-ptr (when (map? parsed) (or (kget parsed :pointer "pointer") parsed))
+                                     raw-ptr (when (map? parsed) (or (schema/kget parsed :pointer "pointer") parsed))
                                      norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
                                      cid (when norm-ptr (:pointer/target norm-ptr))]
                                  (if-not (and cid (string? cid) (not (str/blank? cid)))
@@ -6220,7 +6206,7 @@
             blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
             blob-signer (or (:privkey-bytes id-map)
                             (when-let [kprov (:key-provider id-map)] #(kp/sign kprov %)))
-            blob-pk (or (kget id-map :pubkey-hex :pubkey) (when-let [kprov (:key-provider id-map)] (kp/public-key kprov)))
+            blob-pk (or (schema/kget id-map :pubkey-hex :pubkey) (when-let [kprov (:key-provider id-map)] (kp/public-key kprov)))
             rpc-sk (:privkey-bytes id-map)
             bpred (or bytes-pred fressian/bytes?)
             can-rpc? (and (non-blank-str? blob-pk) (bpred rpc-sk))
@@ -6263,8 +6249,8 @@
              {:blob blob-map
               :pointer (:pointer pub-art)
               :subnet (or (:subnet pub-art) (get-in pub-art [:pointer :pointer/subnet]))
-              :voucher (kget resp :voucher "voucher")
-              :spend-dac-id (kget resp :spend-dac-id "spend_dac_id")}
+              :voucher (schema/kget resp :voucher "voucher")
+              :spend-dac-id (schema/kget resp :spend-dac-id "spend_dac_id")}
              (merge {:pubkey-hex blob-pk :privkey-bytes rpc-sk :relay-url base
                      :relay-only? true :wire-available? false
                      :state-snapshot (select-keys st env2-snapshot-keys)}
@@ -6277,7 +6263,7 @@
                            :transport (:transport rpc-res) :storage-rpc? true})
 
                  (storage-rpc-payment-or-enforce-error? rpc-res)
-                 (let [eff-rpc-err (or (kget rpc-res :rpc-error :error) :payment-required)]
+                 (let [eff-rpc-err (or (schema/kget rpc-res :rpc-error :error) :payment-required)]
                    (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] inc0)
                    (on-done {:ok? false
                              :status (or (:status rpc-res) 402)
@@ -6309,7 +6295,7 @@
             existing-mldsa (when (:ok? existing-open) (kp/open-keystore-mldsa65 existing-open))
             ed-pub (or (:pubkey-hex id-map) (when-let [p (:key-provider id-map)] (kp/public-key p)))
             ed-priv (or (:privkey-bytes id-map) (get-in id-map [:keypair :private]))
-            epoch (long (or (kget cmd-map "epoch" :epoch) (:epoch st) 0))
+            epoch (long (or (schema/kget cmd-map "epoch" :epoch) (:epoch st) 0))
             sub-target (or (:subnet-id st) "devnet.bitecho.org")
             maybe-submit! (fn [rot-res state-cur err-resp-fn done-sub!]
                             (if-not (:ok? rot-res)
@@ -6382,7 +6368,7 @@
                     verify-open (write-sealed-and-reopen!
                                  enc-file
                                  {:pubkey ed-pub :seed-bytes seed :passphrase passphrase
-                                  :iterations (long0 (:kdf-iterations opts) kp/min-kdf-iterations)
+                                  :iterations (schema/long0 (:kdf-iterations opts) kp/min-kdf-iterations)
                                   :created-ms (long (or (:created-ms existing-open) (now-ms)))
                                   :metadata meta-merged})
                     verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
@@ -6449,13 +6435,13 @@
 
       :else
       (let [existing-ks (try-nil #(edn/read-string (read-utf8! enc-file)))
-            kem-seq-num (parse-positive-kem-seq (kget cmd-map "kem_seq" "kem-seq" :kem-seq :kem_seq))
+            kem-seq-num (parse-positive-kem-seq (schema/kget cmd-map "kem_seq" "kem-seq" :kem-seq :kem_seq))
             prov (cond
                    (= kem-seq-num :invalid) {:ok? false :error :invalid-kem-seq}
                    (not (map? existing-ks)) {:ok? false :error :keystore-unlock-failed}
                    :else ((or (:provision-kem-keys io) kp/provision-keystore-kem-keys)
                           (cond-> {:keystore-map existing-ks :passphrase passphrase
-                                   :iterations (long0 (:kdf-iterations opts) kp/min-kdf-iterations)
+                                   :iterations (schema/long0 (:kdf-iterations opts) kp/min-kdf-iterations)
                                    :rotate? rotate? :now-ms (now-ms)}
                             (some? kem-seq-num) (assoc :kem-seq kem-seq-num))))]
         (if-not (:ok? prov)
@@ -6496,7 +6482,7 @@
   (when (non-blank-str? body)
     (let [parsed (or (safe-read-edn body)
                      (when parse-json (safe-parse-json parse-json body)))]
-      (when (map? parsed) (or (kget parsed :pointer "pointer") parsed)))))
+      (when (map? parsed) (or (schema/kget parsed :pointer "pointer") parsed)))))
 
 (defn- normalize-relay-url-base [relay-url]
   (when (non-blank-str? relay-url)
@@ -6510,7 +6496,7 @@
   (let [base (artifact-endpoint-base-url rurl)
         clean-path (when (string? ptr-path) (str/replace (str/trim ptr-path) #"^/+" ""))
         eff-sub (or (when (non-blank-str? sub-id) (str/trim sub-id)) config/default-network-uri)
-        rpc-pk (kget ident :pubkey-hex :pubkey)
+        rpc-pk (schema/kget ident :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes ident)
         has-creds? (and (non-blank-str? rpc-pk) ((or bytes-pred some?) rpc-sk))]
     (if-not (and base (string? clean-path) (not (str/blank? clean-path)))
@@ -6551,7 +6537,7 @@
     ident :identity
     ts :now-ms}
    on-done]
-  (let [next-seq (inc (long0 (:backup-seq state)))
+  (let [next-seq (inc (schema/long0 (:backup-seq state)))
         eff-sub (or subnet-id "bitecho.org/infra")
         packed (backup/pack-encrypted-backup {:key-provider key-provider :state state :subnet-id eff-sub :slot slot
                                               :seq next-seq :node-role (or node-role :jvm) :now-ms (or ts (now-ms))})]
@@ -6595,7 +6581,7 @@
                             (:ok? rpc-res) (finish-ok! (:transport rpc-res))
                             (storage-rpc-payment-or-enforce-error? rpc-res)
                             (fail-publish! (or (:stage rpc-res) :storage-rpc) (or (:status rpc-res) 402)
-                                           (kget rpc-res :rpc-error :error) nil)
+                                           (schema/kget rpc-res :rpc-error :error) nil)
                             :else (run-legacy!)))
             rpc-req {:blob blob :pointer pointer :subnet (or (:pointer/subnet pointer) eff-sub)
                      :voucher voucher :spend-dac-id spend-dac-id}]
@@ -6632,14 +6618,14 @@
        (if-not (:ok? l-res)
          (on-done {:ok? false :error :backup-fetch-failed :stage :pointer :status (:status l-res)})
          (let [parsed (:parsed l-res)
-               item (first (filter #(= backup-path (get % "path")) (or (kget parsed "pointers" "items") [])))]
+               item (first (filter #(= backup-path (get % "path")) (or (schema/kget parsed "pointers" "items") [])))]
            (if-not (map? item)
              (on-done {:ok? false :error :backup-not-found :stage :pointer :path backup-path})
-             (let [cid (kget item "cid" "target")
-                   dseq (long0 default-seq)
+             (let [cid (schema/kget item "cid" "target")
+                   dseq (schema/long0 default-seq)
                    ptr-map {:pointer/subnet (or (get item "subnet") eff-sub) :pointer/path (get item "path")
-                            :pointer/authority (get item "authority") :pointer/seq (long0 (get item "seq") dseq)
-                            :pointer/leader-term (long0 (get item "leader_term") dseq) :pointer/target cid
+                            :pointer/authority (get item "authority") :pointer/seq (schema/long0 (get item "seq") dseq)
+                            :pointer/leader-term (schema/long0 (get item "leader_term") dseq) :pointer/target cid
                             :pointer/proof {:proof/type :self} :pointer/sig (get item "sig")}]
                (get-blob!
                 cid (str relay-base "/artifact/v1/blob/" (enc (str cid)))
@@ -6654,7 +6640,7 @@
   "CPS cross-platform blob upload with signed auth headers, Retry-After backoff, and fail-closed `expected-cid` check."
   [{:keys [base-url raw-bytes content-type expected-cid max-retries signer owner-pk post-blob! parse-json schedule!]} on-done]
   (let [url (str base-url "/artifact/v1/blob")
-        max-r (long0 max-retries)]
+        max-r (schema/long0 max-retries)]
     (letfn [(attempt! [n]
               (let [auth-hdrs (when (and signer owner-pk expected-cid)
                                 (core-infra/sign-http-blob-auth signer owner-pk expected-cid (now-ms)))
@@ -6664,7 +6650,7 @@
                  (fn [{:keys [status body error retry-after]}]
                    (let [parsed (when (and (non-blank-str? body) parse-json)
                                   (safe-parse-json parse-json body))
-                         got-cid (some-> (kget parsed "cid" :cid) str str/lower-case)
+                         got-cid (some-> (schema/kget parsed "cid" :cid) str str/lower-case)
                          retry-val (or retry-after
                                        (when (and (map? parsed) (or (= 429 status) (= 503 status)))
                                          (when-let [ra (get parsed "retry_after_ms")]
@@ -6705,7 +6691,7 @@
   (let [norm-path (when (string? path) (str/replace (str/trim path) #"^/+" ""))
         norm-sub (when (non-blank-str? subnet) (str/trim subnet))
         urls (vec (remove str/blank? (map normalize-relay-url-base relay-urls)))
-        rpc-pk (kget rpc-opts :pubkey-hex :pubkey)
+        rpc-pk (schema/kget rpc-opts :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes rpc-opts)
         bpred (or bytes-pred some?)
         has-creds? (and (non-blank-str? rpc-pk) (bpred rpc-sk))
@@ -6763,7 +6749,7 @@
    {:keys [bytes-pred send-http-rpc! url-encode legacy-get-blob! write-cache-blob! byte-len compact-bytes]}
    on-done]
   (let [base (normalize-relay-url-base relay-url)
-        rpc-pk (kget rpc-opts :pubkey-hex :pubkey)
+        rpc-pk (schema/kget rpc-opts :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes rpc-opts)
         max-b (when-let [mb (:max-bytes rpc-opts)] (long mb))
         bpred (or bytes-pred some?)
@@ -6891,18 +6877,18 @@
            send-http-rpc! legacy-get-blob-bytes! legacy-get-pointer-str!]}
    on-done]
   (let [base (normalize-relay-url-base relay-url)
-        rpc-pk (kget opts :pubkey-hex :pubkey)
+        rpc-pk (schema/kget opts :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes opts)
         sync-plan (hub-storage/plan-artifact-get-pointer-sync @state-atom cmd-map (boolean base))
         local-only? (boolean (or (true? (get cmd-map "local_only")) (true? (get cmd-map "local-only"))
                                  (true? (:local-only cmd-map)) (true? (:local-only? cmd-map))))
-        raw-cid (kget cmd-map "cid" :cid)
+        raw-cid (schema/kget cmd-map "cid" :cid)
         explicit-cid (when (non-blank-str? raw-cid)
                        (str/lower-case (str/trim raw-cid)))
-        req-path (kget cmd-map "path" :path)
+        req-path (schema/kget cmd-map "path" :path)
         norm-path (when (non-blank-str? req-path)
                     (str/replace (str/trim (str req-path)) #"^/+" ""))
-        req-sub (or (kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) config/default-network-uri)
+        req-sub (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) config/default-network-uri)
         cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
                          (get-in @state-atom [:artifact-pointers [(str req-sub) norm-path] :pointer/target]))
         fallback-cid (or (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map) cached-ptr-cid)
@@ -6922,13 +6908,13 @@
                                 (on-done (vary-meta st assoc :bitecho/sync-completed? true))
                                 (on-done st)))
                             on-done)
-                  sub-for-auth (or (kget cmd-map "subnet_id" :subnet-id) (state-subnet state-atom))
+                  sub-for-auth (or (schema/kget cmd-map "subnet_id" :subnet-id) (state-subnet state-atom))
                   resolved-env2 (build-outbound-env2-opts state-atom (:identity opts) opts {:relay-url base})
                   blob-rpc-opts (merge resolved-env2
                                        {:identity (:identity opts)
                                         :pubkey-hex rpc-pk :privkey-bytes rpc-sk :subnet sub-for-auth
-                                        :voucher (kget cmd-map "voucher" :voucher)
-                                        :spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id)})
+                                        :voucher (schema/kget cmd-map "voucher" :voucher)
+                                        :spend-dac-id (schema/kget cmd-map "spend_dac_id" :spend-dac-id)})
                   blob-io {:send-http-rpc! send-http-rpc! :url-encode enc :compact-bytes compact
                            :write-cache-blob! write-cache-blob!
                            :legacy-get-blob!
@@ -6998,8 +6984,8 @@
       (fetch-and-hydrate-artifact-pointer!
        state-atom [base] (str req-sub) norm-path
        (assoc opts
-              :voucher (kget cmd-map "voucher" :voucher)
-              :spend-dac-id (kget cmd-map "spend_dac_id" :spend-dac-id))
+              :voucher (schema/kget cmd-map "voucher" :voucher)
+              :spend-dac-id (schema/kget cmd-map "spend_dac_id" :spend-dac-id))
        {:send-http-rpc! send-http-rpc!
         :url-encode enc
         :parse-json parse-json
@@ -7084,7 +7070,7 @@
                           (safe-parse-json parse-json body))]
              (if (and status (<= 200 status 299))
                (on-done {:ok? true :status status
-                         :descriptor (when (map? parsed) (kget parsed "descriptor" :descriptor))})
+                         :descriptor (when (map? parsed) (schema/kget parsed "descriptor" :descriptor))})
                (on-done (cond-> {:ok? false :status status
                                  :error (or (when (map? parsed) (get parsed "error"))
                                             error "directory-register-failed")}
@@ -7132,7 +7118,7 @@
   [{:keys [base-url is-put? blob ptr blob-signer blob-pk raw-bytes resp-cid blob-epoch
            max-retries include-confirmed-replicas? parse-json post-http! schedule!]}
    on-done]
-  (let [max-r (long0 max-retries)
+  (let [max-r (schema/long0 max-retries)
         parse-body (fn [b] (when (and (non-blank-str? b) parse-json) (try-nil parse-json b)))
         eval-resp (fn [{:keys [status body error]} eval-fn extra]
                     (let [parsed (parse-body body)]

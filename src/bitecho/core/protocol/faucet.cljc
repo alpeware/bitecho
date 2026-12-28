@@ -55,29 +55,17 @@
       (str/lower-case (basalt/bytes->hex bs)))
     (str/lower-case (basalt/bytes->hex (crypto/random-bytes n-bytes)))))
 
-(defn- slice-bytes
-  [bs start len]
-  #?(:clj (let [out (byte-array len)]
-            (System/arraycopy ^bytes bs (int start) out 0 (int len))
-            out)
-     :cljs (.slice ^js/Uint8Array bs start (+ start len))))
-
-(defn- byte-at
-  [bs idx]
-  #?(:clj (bit-and (int (aget ^bytes bs (int idx))) 0xff)
-     :cljs (bit-and (aget ^js/Uint8Array bs idx) 0xff)))
-
 (defn- u16-be
   [bs idx]
-  (bit-or (bit-shift-left (byte-at bs idx) 8)
-          (byte-at bs (inc idx))))
+  (bit-or (bit-shift-left (fressian/byte-at bs idx) 8)
+          (fressian/byte-at bs (inc idx))))
 
 (defn- u32-be
   [bs idx]
-  (+ (* (byte-at bs idx) 0x1000000)
-     (* (byte-at bs (+ idx 1)) 0x10000)
-     (* (byte-at bs (+ idx 2)) 0x100)
-     (byte-at bs (+ idx 3))))
+  (+ (* (fressian/byte-at bs idx) 0x1000000)
+     (* (fressian/byte-at bs (+ idx 1)) 0x10000)
+     (* (fressian/byte-at bs (+ idx 2)) 0x100)
+     (fressian/byte-at bs (+ idx 3))))
 
 (defn- bytes->uuid-str
   "Formats 16-byte AAGUID into canonical lowercase UUID `8-4-4-4-12`."
@@ -290,23 +278,23 @@
         n (if bs (fressian/count-bytes bs) 0)]
     (if (< n 37)
       {:ok? false :error :faucet-authdata-truncated}
-      (let [rp-id-hash (slice-bytes bs 0 32)
-            flags (byte-at bs 32)
+      (let [rp-id-hash (fressian/slice-bytes-len bs 0 32)
+            flags (fressian/byte-at bs 32)
             sign-count (u32-be bs 33)
             at-flag? (pos? (bit-and flags 0x40))]
         (if (and at-flag? (>= n 55))
-          (let [aaguid-bytes (slice-bytes bs 37 16)
+          (let [aaguid-bytes (fressian/slice-bytes-len bs 37 16)
                 aaguid (bytes->uuid-str aaguid-bytes)
                 cred-len (u16-be bs 53)
                 cose-offset (+ 55 cred-len)]
             (if (< n cose-offset)
               {:ok? false :error :faucet-authdata-truncated}
-              (let [cred-id (slice-bytes bs 55 cred-len)
+              (let [cred-id (fressian/slice-bytes-len bs 55 cred-len)
                     cred-id-hash (str/lower-case (basalt/bytes->hex (crypto/sha256 cred-id)))
                     cose-parsed (when (> n cose-offset)
                                   (try
                                     (parse-cose-public-key
-                                     (cbor/decode (slice-bytes bs cose-offset (- n cose-offset))))
+                                     (cbor/decode (fressian/slice-bytes-len bs cose-offset (- n cose-offset))))
                                     (catch #?(:clj Throwable :cljs :default) _ nil)))]
                 {:ok? true
                  :rp-id-hash-hex (str/lower-case (basalt/bytes->hex rp-id-hash))

@@ -36,6 +36,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.kernel-exec :as kernel-exec]
@@ -78,10 +79,7 @@
 
 (def ^:private cursor rt-adapter/make-atom-cursor)
 (def ^:private inc0 (fnil inc 0))
-(defn- long0 [x] (long (or x 0)))
 (def ^:private non-blank-str? ln-shared/non-blank-str?)
-(defn- err-msg [e] (or (.-message e) (str e)))
-
 (def ^:private make-io-cell rt-adapter/make-io-cell)
 
 (defn- cas!
@@ -152,20 +150,13 @@
 
 (declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node! handle-ctl-service-node! emit-stderr-diagnose!)
 
-(defn normalize-fingerprint
+(def normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
-  [fp]
-  (boot-codec/normalize-fingerprint fp))
+  boot-codec/normalize-fingerprint)
 
-(defn generate-random-ice-creds
-  "Generates cryptographically random ICE credentials via `node:crypto`."
-  ([] (generate-random-ice-creds nil nil))
-  ([_node-id] (generate-random-ice-creds nil nil))
-  ([_node-id _fingerprint]
-   (let [ufrag-buf (.randomBytes node-crypto 4)
-         pwd-buf (.randomBytes node-crypto 12)]
-     {:ufrag (.toString ufrag-buf "hex")
-      :pwd (.toString pwd-buf "hex")})))
+(def generate-random-ice-creds
+  "Re-export of `bitecho.crypto/generate-random-ice-creds`."
+  crypto/generate-random-ice-creds)
 
 (defn parse-bootstrap-edn
   "Parses a `bootstrap.edn` string or map into a validated descriptor map."
@@ -644,7 +635,7 @@
    invoking `(cb {:status int-or-nil :body str-or-nil :error str-or-nil})`."
   [url-str body headers timeout-ms cb]
   (let [{:keys [settled? active-tls-sock done!]} (make-http-settler cb nil)
-        err-done! (fn [st e] (done! {:status st :body nil :error (if (string? e) e (err-msg e))}))]
+        err-done! (fn [st e] (done! {:status st :body nil :error (if (string? e) e (schema/err-msg e))}))]
     (try
       (let [{:keys [https? url-obj target-host target-port proxy-str]} (parse-node-http-target url-str nil)
             body-buf (coerce-node-buf body)
@@ -714,10 +705,9 @@
       (http-get-json!
        (str base "/statusz?format=json") {"Accept" "application/json"} 4000
        (fn [res]
-         (let [ep (long (or (when (map? res)
-                              (or (:finalized_epoch res) (:finalized-epoch res) (:epoch res)
-                                  (get res "finalized_epoch") (get res "finalized-epoch") (get res "epoch")))
-                            0))]
+         (let [ep (schema/long0 (when (map? res)
+                                  (or (:finalized_epoch res) (:finalized-epoch res) (:epoch res)
+                                      (get res "finalized_epoch") (get res "finalized-epoch") (get res "epoch"))))]
            (when (and (pos? ep) state-atom)
              (swap! state-atom assoc :epoch ep))
            (on-ep (when (pos? ep) ep))))))))
@@ -929,9 +919,10 @@
   light-runtime-telemetry-atom
   (cursor process-runtime-atom [:telemetry :runtime]))
 
-(defn- inc-diag!
-  ([k] (inc-diag! light-runtime-telemetry-atom k))
-  ([a k] (when a (swap! a update-in [:diagnostics k] inc0))))
+(def ^:private inc-diag!
+  (fn
+    ([k] (ln-shared/inc-diag! light-runtime-telemetry-atom k))
+    ([a k] (ln-shared/inc-diag! a k))))
 
 (defn- start-light-event-loop-lag-sampler!
   "BIP-025 §5.3: Starts a lightweight 1s `.unref()`'d event-loop lag probe for light-node `serve`."
@@ -939,7 +930,7 @@
   (when-not (:loop-sampler-started? @light-runtime-telemetry-atom)
     (swap! light-runtime-telemetry-atom assoc :loop-sampler-started? true)
     (let [expected-atom (make-io-cell (+ (.now js/Date) 1000))
-          thr (long (or warn-ms (:event-loop-lag-ms status-core/default-latency-thresholds)))
+          thr (schema/long0 warn-ms (:event-loop-lag-ms status-core/default-latency-thresholds))
           iv (js/setInterval
               (fn []
                 (let [now (.now js/Date)
@@ -1060,14 +1051,14 @@
            disk-idx-bytes (try
                             (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")]
                               (when (.existsSync node-fs idx-path)
-                                (long0 (.-size (.statSync node-fs idx-path)))))
+                                (schema/long0 (.-size (.statSync node-fs idx-path)))))
                             (catch :default _ nil))
            host-free (try
                        (when (fn? (.-statfsSync node-fs))
                          (let [st (.statfsSync node-fs state-dir)]
                            (when st
                              (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
-                                (long0 (gobj/get st "bsize"))))))
+                                (schema/long0 (gobj/get st "bsize"))))))
                        (catch :default _ nil))
            seen-abs (js/Set.)
            st-ab-bytes (measure-light-ab-bytes-dedup seen-abs [live-state (:state-snapshot t)])
@@ -1085,11 +1076,11 @@
            read-mem (fn []
                       (try
                         (let [m (.memoryUsage js/process)]
-                          {:rss-bytes (long0 (.-rss m))
-                           :heap-used-bytes (long0 (.-heapUsed m))
-                           :heap-total-bytes (long0 (.-heapTotal m))
-                           :external-bytes (long0 (.-external m))
-                           :array-buffers-bytes (long0 (.-arrayBuffers m))})
+                          {:rss-bytes (schema/long0 (.-rss m))
+                           :heap-used-bytes (schema/long0 (.-heapUsed m))
+                           :heap-total-bytes (schema/long0 (.-heapTotal m))
+                           :external-bytes (schema/long0 (.-external m))
+                           :array-buffers-bytes (schema/long0 (.-arrayBuffers m))})
                         (catch :default _ nil)))
            mem-raw0 (read-mem)
            runtime-base-ab (sample-light-runtime-baseline-ab-bytes
@@ -1097,7 +1088,7 @@
                             app-buckets-sum)
            runtime-base-ab-eff0 (if mem-raw0
                                   (min runtime-base-ab
-                                       (max 0 (- (long0 (:array-buffers-bytes mem-raw0)) app-buckets-sum)))
+                                       (max 0 (- (schema/long0 (:array-buffers-bytes mem-raw0)) app-buckets-sum)))
                                   runtime-base-ab)
            live-attr-sum0 (+ app-buckets-sum runtime-base-ab-eff0)
            gc-anchor (maybe-refresh-light-post-gc-anchor! live-attr-sum0 (:array-buffers-bytes mem-raw0))
@@ -1108,7 +1099,7 @@
                             (true? (:just-ran-gc? gc-anchor)))
            runtime-base-ab-eff (if mem-raw
                                  (min runtime-base-ab
-                                      (max 0 (- (long0 (:array-buffers-bytes mem-raw)) app-buckets-sum)))
+                                      (max 0 (- (schema/long0 (:array-buffers-bytes mem-raw)) app-buckets-sum)))
                                  runtime-base-ab)
            live-attr-sum (+ app-buckets-sum runtime-base-ab-eff)
            pending-gc-ab (state-root/compute-v8-pending-gc-ab-bytes
@@ -1142,8 +1133,8 @@
                       :os-fd os-fd
                       :binary-sha256 @process-binary-sha256
                       :extra-storage {:cache-bytes hot-cache-bytes
-                                      :cache-entries (long (or (:cache-entries cs) (count (or (:entries idx) {}))))
-                                      :cache-evictions (long0 (get-in t [:diagnostics :cache-blob-evicted]))}})]
+                                      :cache-entries (schema/long0 (:cache-entries cs) (count (or (:entries idx) {})))
+                                      :cache-evictions (schema/long0 (get-in t [:diagnostics :cache-blob-evicted]))}})]
        (cond-> base-ctx
          mem-raw
          (assoc :memory (cond-> {:rss_bytes (:rss-bytes mem-raw)
@@ -1210,7 +1201,7 @@
                                                                 % {:type :release-scratch :generation scratch-gen})))))
                            fail! (fn [e]
                                    (release-scratch!)
-                                   (run-writer! (step-writer! {:type :write-failed :generation generation :epoch epoch :error (err-msg e)})))]
+                                   (run-writer! (step-writer! {:type :write-failed :generation generation :epoch epoch :error (schema/err-msg e)})))]
                        (try
                          (let [t0-ns (monotonic-now-ns)
                                encoded (hub-pers/encode-light-state
@@ -1221,8 +1212,7 @@
                                (.then (fn [_]
                                         (release-scratch!)
                                         (let [save-ms (monotonic-elapsed-ms t0-ns)
-                                              warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
-                                                                (:state-save-ms status-core/default-latency-thresholds)))
+                                              warn-ms (schema/long0 (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms]) (:state-save-ms status-core/default-latency-thresholds))
                                               [next-ring slow-effs] (status-core/record-latency-sample
                                                                      (:state-save-ms @light-runtime-telemetry-atom)
                                                                      save-ms
@@ -1236,7 +1226,7 @@
                                           (run-writer! (step-writer! {:type :write-succeeded :generation generation :epoch epoch})))))
                                (.catch fail!)))
                          (catch :default e (fail! e)))))))}))]
-        (run-writer! (step-writer! {:type :request-write :epoch (long0 (:epoch state)) :payload state}))
+        (run-writer! (step-writer! {:type :request-write :epoch (schema/long0 (:epoch state)) :payload state}))
         true))))
 
 (def save-light-state!
@@ -1339,7 +1329,7 @@
       (let [st (.statfsSync node-fs (str dir-path))]
         (when st
           (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
-             (long0 (gobj/get st "bsize"))))))
+             (schema/long0 (gobj/get st "bsize"))))))
     (catch :default _ nil)))
 
 (def ^:private node-sync-cache-io
@@ -1374,7 +1364,7 @@
           (.then (fn [_] {:ok? true :cid norm-cid :path dest}))
           (.catch (fn [e]
                     (inc-diag! :cache-blob-write-failed)
-                    {:ok? false :cid norm-cid :error (err-msg e)}))))
+                    {:ok? false :cid norm-cid :error (schema/err-msg e)}))))
     (js/Promise.resolve {:ok? false :error "invalid-cid"})))
 
 (defn save-cache-index-async!
@@ -1386,7 +1376,7 @@
         (.then (fn [_] {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
         (.catch (fn [e]
                   (inc-diag! :cache-index-write-failed)
-                  {:ok? false :error (err-msg e)})))))
+                  {:ok? false :error (schema/err-msg e)})))))
 
 (defn delete-cache-blob-async!
   "BIP-025 §2.3 (F1/F4): Non-blocking async unlink of evicted blob `<state-dir>/cache/blobs/<2>/<cid>`."
@@ -1436,7 +1426,7 @@
   ([state-file state cache-effects opts]
    (if (or (nil? state-file) (str/blank? (str state-file)) (empty? cache-effects))
      state
-     (let [max-hot (long0 (:max-inline-hot-blobs opts))
+     (let [max-hot (schema/long0 (:max-inline-hot-blobs opts))
            state-atom (:state-atom opts)
            ps-arr #js []
            st2 (apply-cache-effects*
@@ -1826,7 +1816,7 @@
                  :has-legacy-plaintext? has-leg?
                  :passphrase passphrase
                  :ephemeral-keystore? (true? (:ephemeral-keystore? norm-opts))
-                 :kdf-iterations (long (or (:kdf-iterations norm-opts) kp/min-kdf-iterations))
+                 :kdf-iterations (schema/long0 (:kdf-iterations norm-opts) kp/min-kdf-iterations)
                  :initial-diagnostics diagnostics
                  :enc-file-path enc-file
                  :legacy-file-path identity-file
@@ -1885,23 +1875,23 @@
                                                          :status code
                                                          :body-buf buf}))))
                             (.on res "error" (fn [e]
-                                               (finish! {:ok? false :status 0 :error (err-msg e)}))))))]
+                                               (finish! {:ok? false :status 0 :error (schema/err-msg e)}))))))]
       (.on req "timeout" (fn []
                            (.destroy req)
                            (finish! {:ok? false :status 0 :error "timeout"})))
       (.on req "error" (fn [e]
-                         (finish! {:ok? false :status 0 :error (err-msg e)})))
+                         (finish! {:ok? false :status 0 :error (schema/err-msg e)})))
       (.once req "socket"
              (fn [sock]
                (when sock
                  (.once sock "error"
                         (fn [e]
-                          (finish! {:ok? false :status 0 :error (err-msg e)}))))))
+                          (finish! {:ok? false :status 0 :error (schema/err-msg e)}))))))
       (when body-buf
         (.write req body-buf))
       (.end req))
     (catch :default e
-      (cb {:ok? false :status 0 :error (err-msg e)}))))
+      (cb {:ok? false :status 0 :error (schema/err-msg e)}))))
 
 (defn- handle-node-stage-c-verb!
   "Handles Row 6 & Row 11 Phase 1 shell verbs (`backup-put`, `backup-restore`, `identity-migrate`)
@@ -2097,7 +2087,7 @@
                                  :state state
                                  :subnet-id (or subnet-id "bitecho.org/infra")
                                  :slot slot
-                                 :seq (or seq (inc (long0 (:backup-seq state))))
+                                 :seq (or seq (inc (schema/long0 (:backup-seq state))))
                                  :node-role :nodejs
                                  :now-ms (or now-ms (.now js/Date))}))
 
@@ -2289,7 +2279,7 @@
           callbacks (make-client-callbacks client-node channel-id settle! send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
           remote-sdp (light-rt/build-validator-remote-sdp node opts normalize-fingerprint #(resolve-proxy-url nil))]
-      (reset! timer-atom (js/setTimeout #(settle! :timeout) (long (or (:timeout-ms opts) 8000))))
+      (reset! timer-atom (js/setTimeout #(settle! :timeout) (schema/long0 (:timeout-ms opts) 8000)))
       (try
         (if (or (= transport :tcp) (= transport :connect))
           (api/start-tcp! client-node remote-sdp callbacks)
@@ -2526,7 +2516,7 @@
 
           :wire
           (let [now-ms (.now js/Date)
-                sent-gen (long (or (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1))
+                sent-gen (schema/long0 (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1)
                 _ (when runtime-atom
                     (swap! runtime-atom
                            (fn [rt]
@@ -2552,7 +2542,7 @@
 
           :http
           (let [now-ms (.now js/Date)
-                sent-gen (long (or (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1))
+                sent-gen (schema/long0 (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1)
                 _ (when runtime-atom
                     (swap! runtime-atom
                            (fn [rt]
@@ -3085,8 +3075,8 @@
                                                 (or (.dirname ^js node-path (str d)) "."))]
                                 (if (fn? (.-statfsSync node-fs))
                                   (let [st (.statfsSync node-fs probe-dir)
-                                        avail (* (long0 (gobj/get st "bavail"))
-                                                 (long0 (gobj/get st "bsize")))]
+                                        avail (* (schema/long0 (gobj/get st "bavail"))
+                                                 (schema/long0 (gobj/get st "bsize")))]
                                     (if (>= avail req-bytes)
                                       {:ok? true :free-bytes avail}
                                       {:ok? false :error :vcs-enospc :free-bytes avail :required-bytes req-bytes}))
@@ -3153,7 +3143,7 @@
   [total-count max-conc start-item! on-all-done!]
   (if (<= total-count 0)
     (on-all-done!)
-    (let [eff-conc (max 1 (long (or max-conc 1)))
+    (let [eff-conc (max 1 (schema/long0 max-conc 1))
           state #js {:next 0 :inflight 0 :done 0 :failed false}
           cancelled? (fn [] (.-failed state))]
       (letfn [(on-ok! []
@@ -3360,7 +3350,7 @@
                            :else
                            {:ok? true :pre-lst lst}))
                        (catch :default e
-                         {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (err-msg e)}})))
+                         {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (schema/err-msg e)}})))
          open-res (if-not (:ok? pre-check)
                     pre-check
                     (try
@@ -3368,7 +3358,7 @@
                       (catch :default e
                         (if (= "ELOOP" (.-code e))
                           {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
-                          {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (err-msg e)}}))))]
+                          {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (schema/err-msg e)}}))))]
      (if-not (:ok? open-res)
        open-res
        (let [fd (:fd open-res)
@@ -3407,7 +3397,7 @@
                                {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes nt :max-bytes max-b}}
                                (recur (conj acc (.from (.-Buffer js/globalThis) (.subarray chunk 0 n))) nt)))))))))))
            (catch :default e
-             {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (err-msg e)}})
+             {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (schema/err-msg e)}})
            (finally
              (try (.closeSync ^js node-fs fd) (catch :default _ nil)))))))))
 
@@ -3594,7 +3584,7 @@
                  rd
                  {:ok? true :diff (.toString ^js (:buf rd) "utf8")}))))
          (catch :default e
-           {:ok? false :error :vcs-patch-read-failed :detail {:message (err-msg e)}})))}))
+           {:ok? false :error :vcs-patch-read-failed :detail {:message (schema/err-msg e)}})))}))
 
 (defn handle-node-vcs!
   "BIP-052 Phase A Node.js light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
@@ -3958,7 +3948,7 @@
                              (.digest h "hex")))
                          (catch :default _ nil))
            proxy-url (resolve-proxy-url (:proxy opts))
-           poll-ms (max 5000 (long (or (:auto-update-interval-ms opts) 60000)))
+           poll-ms (max 5000 (schema/long0 (:auto-update-interval-ms opts) 60000))
            trusted-auths (if (contains? opts :trusted-deploy-authorities)
                            (:trusted-deploy-authorities opts)
                            config/default-trusted-deploy-authorities)
@@ -4490,7 +4480,7 @@
                                                           pack-res (when (and should-pack? (or (seq (:rpc-services meta-map)) (some? prev-cap)))
                                                                      (pack-cap-fn {:pubkey cap-pk :subnet-id cap-sub :capability-id "rpc-services"
                                                                                    :capability-type :capability/rpc-service :metadata meta-map
-                                                                                   :seq (inc (long0 (:pointer/seq prev-cap)))}))]
+                                                                                   :seq (inc (schema/long0 (:pointer/seq prev-cap)))}))]
                                                       (cond
                                                         (and pack-res (:ok? pack-res))
                                                         (-> rt1
@@ -4577,7 +4567,7 @@
                                    (cond-> {:granted-capabilities caps}
                                      req-sub (assoc :caller-policy {:required-subnet req-sub :allow-dac-scope? true}))))
                     (catch :default e
-                      (err-done "plugin-file-read-failed" {"detail" (peer-rpc/sanitize-error-detail (err-msg e))})))
+                      (err-done "plugin-file-read-failed" {"detail" (peer-rpc/sanitize-error-detail (schema/err-msg e))})))
 
                   :else
                   (err-done "missing-install-args"
@@ -4686,8 +4676,8 @@
                                (let [p-entry (get-in rt-init-snap [:plugin-rpc :registry :plugins svc-name])]
                                  (long (or (get-in p-entry [:pricing-override :price-ech])
                                            (get-in p-entry [:active :manifest :price-ech]) 0))))
-              unregistered-paid? (and (nil? gw-svc) (pos? (long0 manifest-price)))
-              paid-svc? (and (map? gw-svc) (pos? (long0 (:price-ech gw-svc))))
+              unregistered-paid? (and (nil? gw-svc) (pos? (schema/long0 manifest-price)))
+              paid-svc? (and (map? gw-svc) (pos? (schema/long0 (:price-ech gw-svc))))
               wire-payment (let [p (or (get req-evt "payment") (:payment req-evt))] (when (map? p) p))
               cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
               ;; Lumen L1 / Prism L2 / Axiom L2 / Lumen H2: derive channel cap, expiry, faucet status strictly from local verified map-keyed core-st
@@ -5019,7 +5009,7 @@
                       reclaimed (reduce
                                  (fn [acc fname]
                                    (let [fp (.join node-path state-dir fname)
-                                         sz (try (long0 (.-size (.statSync node-fs fp))) (catch :default _ 0))]
+                                         sz (try (schema/long0 (.-size (.statSync node-fs fp))) (catch :default _ 0))]
                                      (try (.unlinkSync node-fs fp) (+ acc sz) (catch :default _ acc))))
                                  0 orphans)]
                   (when (seq orphans)
@@ -5077,7 +5067,7 @@
                                         (stun-proto/extract-bootstrap-stun-servers bootstrap))
                        default-cands (stun-proto/build-light-node-p2p-candidates
                                       {:mdns-host mdns-host :lan-ip lan-ip :udp-port p2p-udp-port :tcp-port ingress-port})
-                       sync-interval-ms (max 1000 (long (or (:sync-interval-ms opts) sync-core/default-sync-interval-ms)))
+                       sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) sync-core/default-sync-interval-ms))
                        init-sync (sync-core/init-sync-state {:interval-ms sync-interval-ms
                                                              :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
                                                              :enabled? (boolean (:auto-sync? opts true))})
@@ -5113,8 +5103,8 @@
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil
-                                                :since-mseq (long0 (:relay-since-seq initial-state))
-                                                :since-bseq (long0 (:relay-since-broadcast-seq initial-state))
+                                                :since-mseq (schema/long0 (:relay-since-seq initial-state))
+                                                :since-bseq (schema/long0 (:relay-since-broadcast-seq initial-state))
                                                 :polling? false :cmd-offset 0}})
                        _ (swap! runtime-atom
                                 (fn [rt]

@@ -19,15 +19,10 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- kp->pk-hex
-  [kp]
-  (let [pk (:public kp)]
-    (if (string? pk) pk (basalt/bytes->hex pk))))
-
 (defn- make-open-session-state
   [self-kp peer-kp sid]
-  (let [self-pk (kp->pk-hex self-kp)
-        peer-pk (kp->pk-hex peer-kp)
+  (let [self-pk (env2-h/kp->pk-hex self-kp)
+        peer-pk (env2-h/kp->pk-hex peer-kp)
         tx-key (basalt/hex->bytes (crypto/sha256-hex (str "tx-" sid)))
         rx-key (basalt/hex->bytes (crypto/sha256-hex (str "rx-" sid)))]
     (-> (hub-pers/init-light-state {:pubkey-hex self-pk} {:subnet-id "devnet.bitecho.org"})
@@ -55,7 +50,7 @@
                 (let [sid (str "sid-tr-" sid-num)
                       self-kp (crypto/generate-keypair (str "d67-self-" sid-num))
                       peer-kp (crypto/generate-keypair (str "d67-peer-" sid-num))
-                      peer-pk (kp->pk-hex peer-kp)
+                      peer-pk (env2-h/kp->pk-hex peer-kp)
                       st0 (make-open-session-state self-kp peer-kp sid)
                       eff-tr (hub-msg/resolve-effective-p2p-transport {:transport tr-kw} (= :https tr-kw))
                       res (hub-dispatch/handle-command st0
@@ -89,7 +84,7 @@
                 (let [sid (str "sid-send-" msg-num)
                       self-kp (crypto/generate-keypair (str "d67-s-self-" msg-num))
                       peer-kp (crypto/generate-keypair (str "d67-s-peer-" msg-num))
-                      peer-pk (kp->pk-hex peer-kp)
+                      peer-pk (env2-h/kp->pk-hex peer-kp)
                       ;; Session intentionally has [:p2p :connected?] = false (reproducing Lumen seq 203!)
                       st0 (assoc-in (make-open-session-state self-kp peer-kp sid)
                                     [:sessions sid :p2p]

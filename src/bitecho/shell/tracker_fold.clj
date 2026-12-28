@@ -11,6 +11,7 @@
      `tracker/canonical-snapshot-edn-path` (`plans/tracker.edn`) and
      `tracker/canonical-snapshot-md-path` (`plans/tracker.md`)."
   (:require [bitecho.core.infra :as core-infra]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.index.tracker :as tracker]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -24,14 +25,7 @@
            [java.net URL URLEncoder]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files]
-           [java.security MessageDigest]
            [java.util.concurrent TimeUnit]))
-
-(defn- sha256-hex
-  [^bytes bs]
-  (let [md (MessageDigest/getInstance "SHA-256")
-        digest (.digest md bs)]
-    (apply str (map #(format "%02x" (bit-and % 0xff)) digest))))
 
 (defonce ^:private read-auth-nonce-seq (atom 0))
 
@@ -130,7 +124,7 @@
   (let [enc-sub (URLEncoder/encode (str subnet) "UTF-8")
         fetch-one (fn [target-cid]
                     (let [^bytes bs (get-bytes-fn (str base "/artifact/v1/blob/" target-cid "?subnet=" enc-sub))
-                          actual (sha256-hex bs)]
+                          actual (crypto/sha256-hex bs)]
                       (when (not= actual target-cid)
                         (throw (ex-info (str "SHA-256 mismatch for " label ": expected " target-cid ", got " actual)
                                         {:label label :expected target-cid :actual actual})))
@@ -152,7 +146,7 @@
                                 {:label label :chunk-cid ch-cid :expected ch-size :actual (alength ch-bs)})))
               (System/arraycopy ch-bs 0 out off ch-size)
               (recur (rest rem) (+ off ch-size)))
-            (let [actual-total-sha (sha256-hex out)]
+            (let [actual-total-sha (crypto/sha256-hex out)]
               (when (not= actual-total-sha expected-sha)
                 (throw (ex-info (str "Assembled SHA-256 mismatch for " label ": expected " expected-sha ", got " actual-total-sha)
                                 {:label label :expected expected-sha :actual actual-total-sha})))
@@ -281,7 +275,7 @@
                 (throw (ex-info (str "Missing or invalid CID in Storage RPC receipt for " label " at " path)
                                 {:label label :path path :response parsed})))
               (let [^bytes bs (Files/readAllBytes (.toPath tmp))
-                    actual-cid (sha256-hex bs)]
+                    actual-cid (crypto/sha256-hex bs)]
                 (when (not= actual-cid expected-cid)
                   (throw (ex-info (str "SHA-256 mismatch for " label ": expected " expected-cid ", got " actual-cid)
                                   {:label label :path path :expected expected-cid :actual actual-cid})))
@@ -537,8 +531,8 @@
         _ (doseq [w warnings]
             (binding [*out* *err*]
               (println "WARN tracker-fold:" (pr-str w))))
-        edn-sha (sha256-hex (.getBytes edn-str "UTF-8"))
-        md-sha (sha256-hex (.getBytes md "UTF-8"))]
+        edn-sha (crypto/sha256-hex (.getBytes edn-str "UTF-8"))
+        md-sha (crypto/sha256-hex (.getBytes md "UTF-8"))]
     (when-let [p (:out-edn opts)]
       (io/make-parents p)
       (spit p edn-str))

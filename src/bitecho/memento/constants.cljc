@@ -3,7 +3,8 @@
    Memento Agent Continuity (Run-2: BIP-A Rolodex, BIP-B Circles, BIP-C Memory Chain).
    Satisfies Axiom's Flag F-1: single source of truth for domain tags, pre-decode ceilings,
    walk-back depth caps, and cold-wake thresholds."
-  (:require [bitecho.fressian :as fressian])
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema])
   #?(:clj (:import [java.nio ByteBuffer])))
 
 ;; =============================================================================
@@ -173,12 +174,7 @@
 ;; Portable Binary & CID Helpers
 ;; =============================================================================
 
-(defn valid-cid64?
-  "Returns true iff s is a 64-character lowercase hexadecimal CID string."
-  [s]
-  (boolean (and (string? s)
-                (= 64 (count s))
-                (re-matches #"[0-9a-f]{64}" s))))
+(def valid-cid64? "Re-export of `schema/valid-cid64-lc?`." schema/valid-cid64-lc?)
 
 ;; =============================================================================
 ;; BIP-016 State Discipline Validators (Retention, Ownership, Bytes-at-Rest)
@@ -302,13 +298,7 @@
      :cljs (let [dv (js/DataView. (.-buffer bs) (+ (.-byteOffset bs) offset) 4)]
              (.getUint32 dv 0 false))))
 
-(defn slice-bytes
-  "Returns a sub-slice of bytes from start (inclusive) of length len."
-  [bs start len]
-  #?(:clj (let [out (byte-array len)]
-            (System/arraycopy ^bytes bs (int start) out 0 (int len))
-            out)
-     :cljs (.slice ^js/Uint8Array bs start (+ start len))))
+(def slice-bytes "Re-export of `fressian/slice-bytes-len`." fressian/slice-bytes-len)
 
 (defn bytes-contain-subseq?
   "Returns true if byte-array haystack contains non-empty byte-array needle."

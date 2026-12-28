@@ -12,8 +12,7 @@
       command sequences.
    6. End-to-end live E2EE session replay test in `light-node/core` proving 0 duplicate
       host executions and secret redaction on cached replay."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
+  (:require [bitecho.config.flags :as flags]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -37,18 +36,6 @@
 
 (def ^:private pk-admin "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")
 (def ^:private pk-peer2 "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-
-(defn- make-node
-  [seed-byte epoch]
-  (let [seed #?(:clj (byte-array 32 (byte seed-byte))
-                :cljs (let [a (js/Uint8Array. 32)] (.fill a seed-byte) a))
-        kp (crypto/pure-ed25519-keypair seed)
-        pk (basalt/bytes->hex (:public kp))
-        sk (:private kp)
-        st (assoc (hub-pers/init-light-state {:pubkey-hex pk} {:epoch epoch :economy-enabled? false})
-                  :finalized-epoch epoch
-                  :epoch epoch)]
-    {:state st :pk pk :sk sk}))
 
 (defn- deliver-envelopes
   ([recv-state recv-sk envs]
@@ -328,8 +315,8 @@
 
 (deftest live-e2ee-devops-replay-executes-once-test
   (testing "Live E2EE session: replaying :devops/service-restart with same req-id returns cached redacted response with 1 host execution total"
-    (let [alice0 (make-node 51 200)
-          bob0 (make-node 52 200)
+    (let [alice0 (env2-h/make-peer-node 51 200)
+          bob0 (env2-h/make-peer-node 52 200)
           {:keys [session-id alice bob]} (establish-e2ee-session alice0 bob0)
           ;; Enable --enable-peer-devops-admin on bob and grant alice :devops/service-restart
           bob-enabled (hub-ops/enable-peer-devops-admin-policy (:state bob))

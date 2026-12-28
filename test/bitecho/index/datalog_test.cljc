@@ -25,7 +25,7 @@
             [datalog.btree :as btree]))
 
 (def ^:private test-kp (crypto/generate-keypair))
-(def ^:private test-pub-hex (str/lower-case (fressian/bytes->hex (:public test-kp))))
+(def ^:private test-pub-hex (fressian/bytes->hex (:public test-kp)))
 (def ^:private test-priv (:private test-kp))
 
 (defn- make-signed-cap
@@ -471,25 +471,25 @@
                                        (swap! unpack-calls inc)
                                        (throw (ex-info "Must not re-verify already indexed capabilities!" {})))]
                          (hub-dispatch/handle-command st {"cmd" "capability-list"
-                                                "subnet_id" "bitecho.org/dev"
-                                                "capability_type" "storage/blob-pinning"
-                                                "max_price_echo" 50}
-                                            nil))
+                                                          "subnet_id" "bitecho.org/dev"
+                                                          "capability_type" "storage/blob-pinning"
+                                                          "max_price_echo" 50}
+                                                      nil))
           cap-resolve-res (with-redefs [storage/unpack-capability-descriptor
                                         (fn [& _]
                                           (swap! unpack-calls inc)
                                           (throw (ex-info "Must not re-verify already indexed capabilities!" {})))]
                             (hub-dispatch/handle-command st {"cmd" "capability-resolve"
-                                                   "subnet_id" "bitecho.org/dev"
-                                                   "capability_id" "pin-cheap"}
-                                               nil))
+                                                             "subnet_id" "bitecho.org/dev"
+                                                             "capability_id" "pin-cheap"}
+                                                         nil))
           art-list-res (hub-dispatch/handle-command st {"cmd" "artifact-list"
-                                              "subnet_id" "bitecho.org/dev"
-                                              "prefix" "plans/"}
-                                          nil)
+                                                        "subnet_id" "bitecho.org/dev"
+                                                        "prefix" "plans/"}
+                                                    nil)
           stor-list-res (hub-dispatch/handle-command st {"cmd" "storage-list"
-                                               "subnet_id" "bitecho.org/dev"}
-                                           nil)]
+                                                         "subnet_id" "bitecho.org/dev"}
+                                                     nil)]
       (is (= 0 @unpack-calls)
           "BIP-034 verified-once invariant: capability-list & capability-resolve MUST NOT re-decode/re-verify indexed capabilities")
       (is (true? (get-in cap-list-res [:response "ok"])))
@@ -555,10 +555,10 @@
                :capability-blobs {(:cid cap) (:blob cap)}}
           st1 (assoc st0 :read-index (ridx/hydrate-read-index st0))
           res (hub-dispatch/handle-command st1 {"cmd" "capability-resolve"
-                                      "subnet_id" "bitecho.org/dev"
-                                      "capability_id" "cap-seq"
-                                      "min_seq" 5}
-                                 nil)]
+                                                "subnet_id" "bitecho.org/dev"
+                                                "capability_id" "cap-seq"
+                                                "min_seq" 5}
+                                           nil)]
       (is (false? (get-in res [:response "ok"])))
       (is (= "stale-pointer-rollback" (get-in res [:response "error"])))))
 

@@ -39,7 +39,7 @@
             :or {subnet-id "bitecho.org/dev"
                  epoch 10}}]]
   (let [kp (crypto/generate-keypair seed)
-        pub (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub (fressian/bytes->hex (:public kp))
         st (hub-pers/init-light-state {:pubkey pub}
                                       {:subnet-id subnet-id
                                        :subscribed-subnets #{subnet-id}

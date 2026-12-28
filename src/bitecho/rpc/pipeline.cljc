@@ -18,6 +18,7 @@
      `0` direct `:diagnostics` updates."
   (:require [bitecho.core.grant :as grant]
             [bitecho.crypto.principal :as principal]
+            [bitecho.fx :as fx]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as gw]
@@ -59,14 +60,6 @@
   "Maximum concurrent in-flight reserves per `[sender service-id]` for `:burn`."
   2)
 
-(defn- diag-fx
-  ([code detail] (diag-fx code :error detail))
-  ([code severity detail]
-   (merge {:fx/type :fx/diagnose
-           :code code
-           :severity severity}
-          detail)))
-
 (defn- send-fx
   [lease extra]
   (merge {:fx/type :fx/send} (select-keys lease [:sender :service-id :op :req-id]) extra))
@@ -75,14 +68,9 @@
   [lease-id rec]
   {:fx/type :fx/persist :op :wal-append-fsync :lease-id lease-id :record rec})
 
-(defn- norm-str
-  [x]
-  (when (and (string? x) (not (str/blank? x)))
-    (str/trim x)))
-
 (defn- norm-cid64
   [x]
-  (when-let [s (norm-str x)]
+  (when-let [s (schema/norm-str x)]
     (let [lc (str/lower-case s)]
       (when (schema/valid-cid64? lc) lc))))
 
@@ -230,7 +218,7 @@
 
       (nil? grant-map)
       {:ok? false :error :rpc-unauthorized
-       :effects [(diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :missing-grant})]}
+       :effects [(fx/diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :missing-grant})]}
 
       :else
       (let [raw-pol (merge {:current-epoch cur-ep} (:grant-policy ctx))
@@ -252,16 +240,16 @@
         (cond
           (not (seq eff-anchors))
           {:ok? false :error :rpc-unauthorized
-           :effects [(diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :missing-trust-anchors})]}
+           :effects [(fx/diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :missing-trust-anchors})]}
 
           (not (schema/nat-int-val? pol-ep))
           {:ok? false :error :rpc-unauthorized
-           :effects [(diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :invalid-current-epoch})]}
+           :effects [(fx/diag-fx :rpc-unauthorized {:service-id (:service-id svc) :op op :detail :invalid-current-epoch})]}
 
           (and budgeted-grant? paid? (= :fuel-ceiling (:pricing-model svc))
                (not (schema/pos-int-val? pay-max)))
           {:ok? false :error :rpc-invalid-price
-           :effects [(diag-fx :rpc-invalid-price {:service-id (:service-id svc) :op op :max-price-ech pay-max})]}
+           :effects [(fx/diag-fx :rpc-invalid-price {:service-id (:service-id svc) :op op :max-price-ech pay-max})]}
 
           :else
           (let [auth-amt (when (and budgeted-grant? paid?)
@@ -281,10 +269,10 @@
               {:ok? true}
               {:ok? false
                :error :rpc-unauthorized
-               :effects (into [(diag-fx :rpc-unauthorized
-                                        {:service-id (:service-id svc)
-                                         :op op
-                                         :grant-error (:error res)})]
+               :effects (into [(fx/diag-fx :rpc-unauthorized
+                                           {:service-id (:service-id svc)
+                                            :op op
+                                            :grant-error (:error res)})]
                               (:effects res))})))))))
 
 (defn admit-call
@@ -294,9 +282,9 @@
    7. `price/reserve (+WAL)` -> 8. `dispatch` (immediate for `:free`, post-WAL-ack for paid)."
   ([state req] (admit-call state req {}))
   ([state req ctx]
-   (let [sid (norm-str (:service-id req))
+   (let [sid (schema/norm-str (:service-id req))
          op (let [o (:op req)] (if (keyword? o) o (when (string? o) (keyword o))))
-         req-id (norm-str (or (:dedup-id req) (:req-id req)))
+         req-id (schema/norm-str (or (:dedup-id req) (:req-id req)))
          raw-now-ms (:now-ms req)
          raw-cur-ep (:current-epoch req)
          now-ms-valid? (or (nil? raw-now-ms) (schema/safe-long-int? raw-now-ms))
@@ -310,7 +298,7 @@
          outer-sender (when (some? raw-outer)
                         (principal/canonical-principal-id raw-outer {:allow-v0? true}))
          payment (gw/normalize-wire-payment (:payment req))
-         fail (fn [c d] [state [(diag-fx c d)]])]
+         fail (fn [c d] [state [(fx/diag-fx c d)]])]
      ;; Stage 1: Validate
      (cond
        (or (nil? sid) (nil? op) (nil? req-id) (not now-ms-valid?) (not cur-ep-valid?))
@@ -349,7 +337,7 @@
                (some? committed-hit)
                (if (= (:payload-sha256 committed-hit) payload-sha)
                  [(update state :replay-hits-count (fnil inc 0))
-                  [(diag-fx :rpc-idempotent-replay-hit :info {:sender sender :service-id sid :op op :req-id req-id})
+                  [(fx/diag-fx :rpc-idempotent-replay-hit :info {:sender sender :service-id sid :op op :req-id req-id})
                    {:fx/type :fx/send :idempotent-replay? true :sender sender :service-id sid :op op :req-id req-id
                     :result (:response committed-hit) :settlement-receipt (:receipt committed-hit)}]]
                  (fail :rpc-idempotency-payload-mismatch {:sender sender :service-id sid :op op :req-id req-id}))
@@ -387,7 +375,7 @@
                              fail-after-bucket (fn [code detail]
                                                  (let [rel (bucket/release-lease (:buckets st-b) bkey lease-id)]
                                                    [(assoc st-b :buckets (:buckets rel))
-                                                    [(diag-fx code (merge {:service-id sid :op op :req-id req-id} detail))]]))
+                                                    [(fx/diag-fx code (merge {:service-id sid :op op :req-id req-id} detail))]]))
                              smode (:settlement-mode svc)
                              pmodel (:pricing-model svc)
                              ttl-ms (long (:reserve-ttl-ms svc))]
@@ -433,8 +421,8 @@
                                  q (:quote-binding payment)
                                  max-p (:max-price-ech payment)
                                  caller-auth (:caller-auth payment)
-                                 ev-ch-id (norm-str (:channel-id req))
-                                 pay-dac-id (norm-str (:dac-id payment))
+                                 ev-ch-id (schema/norm-str (:channel-id req))
+                                 pay-dac-id (schema/norm-str (:dac-id payment))
                                  ch-id (or ev-ch-id pay-dac-id)
                                  has-raw-cap? (schema/nat-int-val? (:channel-raw-cap req))
                                  raw-cap-bad? (and (some? (:channel-raw-cap req)) (not has-raw-cap?))
@@ -603,15 +591,15 @@
   [state {:keys [lease-id kind ok? error]}]
   (let [lease (get-in state [:active-leases lease-id])
         wal-fail #(vector (release-lease-and-bucket state lease-id)
-                          [(diag-fx :wal-write-failed {:lease-id lease-id :kind kind :error error})
+                          [(fx/diag-fx :wal-write-failed {:lease-id lease-id :kind kind :error error})
                            (send-fx lease {:ok? false :error :wal-write-failed})])]
     (cond
       (nil? lease)
-      [state [(diag-fx :wal-ack-unknown-lease {:lease-id lease-id :kind kind})]]
+      [state [(fx/diag-fx :wal-ack-unknown-lease {:lease-id lease-id :kind kind})]]
 
       (= :reserve kind)
       (if (not= :wal-reserve-pending (:phase lease))
-        [state [(diag-fx :wal-ack-phase-mismatch {:lease-id lease-id :kind kind :phase (:phase lease)})]]
+        [state [(fx/diag-fx :wal-ack-phase-mismatch {:lease-id lease-id :kind kind :phase (:phase lease)})]]
         (if (true? ok?)
           [(-> state
                (assoc-in [:active-leases lease-id :phase] :executing)
@@ -627,7 +615,7 @@
 
       (= :commit kind)
       (if (not= :wal-commit-pending (:phase lease))
-        [state [(diag-fx :wal-ack-phase-mismatch {:lease-id lease-id :kind kind :phase (:phase lease)})]]
+        [state [(fx/diag-fx :wal-ack-phase-mismatch {:lease-id lease-id :kind kind :phase (:phase lease)})]]
         (if (true? ok?)
           (let [{:keys [channel-id commit-entry result signed-rcpt] :as staged} (:staged-commit lease)]
             [(-> (release-lease-and-bucket state lease-id)
@@ -639,7 +627,7 @@
           (wal-fail)))
 
       :else
-      [state [(diag-fx :wal-ack-unsupported-kind {:lease-id lease-id :kind kind})]])))
+      [state [(fx/diag-fx :wal-ack-unsupported-kind {:lease-id lease-id :kind kind})]])))
 
 (defn complete-execution
   "Completes an `:executing` lease with per-service + per-lease generation fence (`H2a`/`H2b`):
@@ -655,26 +643,26 @@
         cur-svc-gen (when lease (registry/service-generation (:registry state) (:service-id lease)))]
     (cond
       (or (nil? lease) (not= :executing (:phase lease)))
-      [state [(diag-fx :rpc-late-commit-dropped {:lease-id lease-id :phase (:phase lease)})]]
+      [state [(fx/diag-fx :rpc-late-commit-dropped {:lease-id lease-id :phase (:phase lease)})]]
 
       ;; H2a & H2b: stale or missing generation NEVER releases or mutates a live lease!
       (or (not (and (schema/safe-long-int? lease-generation)
                     (= (long lease-generation) (long (:lease-generation lease)))))
           (not (and (schema/safe-long-int? service-generation)
                     (= (long service-generation) (long (:service-generation lease)) (long cur-svc-gen)))))
-      [state [(diag-fx :rpc-stale-generation-callback
-                       {:lease-id lease-id
-                        :service-id (:service-id lease)
-                        :expected-lease-gen (:lease-generation lease)
-                        :actual-lease-gen lease-generation
-                        :expected-service-gen cur-svc-gen
-                        :actual-service-gen service-generation})]]
+      [state [(fx/diag-fx :rpc-stale-generation-callback
+                          {:lease-id lease-id
+                           :service-id (:service-id lease)
+                           :expected-lease-gen (:lease-generation lease)
+                           :actual-lease-gen lease-generation
+                           :expected-service-gen cur-svc-gen
+                           :actual-service-gen service-generation})]]
 
       ;; Lease expired -> release cleanly (+ WAL :release if paid)
       (>= t (long (:expires-at-ms lease)))
       (let [st' (release-lease-and-bucket state lease-id)
             paid? (not= :free (:settlement-mode lease))
-            fx (cond-> [(diag-fx :rpc-late-commit-dropped {:lease-id lease-id :reason :expired})]
+            fx (cond-> [(fx/diag-fx :rpc-late-commit-dropped {:lease-id lease-id :reason :expired})]
                  paid? (conj (wal-fx lease-id {:kind :release :lease-id lease-id :reason :expired :now-ms t})))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
 
@@ -683,7 +671,7 @@
       (let [st' (release-lease-and-bucket state lease-id)
             paid? (not= :free (:settlement-mode lease))
             err (or error :rpc-handler-failed)
-            fx (cond-> [(diag-fx :rpc-reserve-released {:lease-id lease-id :error err})
+            fx (cond-> [(fx/diag-fx :rpc-reserve-released {:lease-id lease-id :error err})
                         (send-fx lease {:ok? false :error err})]
                  paid? (conj (wal-fx lease-id {:kind :release :lease-id lease-id :reason err :now-ms t})))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
@@ -709,7 +697,7 @@
           [(-> (release-lease-and-bucket state lease-id)
                (update :wal-record-count (fnil inc 0)))
            [(wal-fx lease-id {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms t})
-            (diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
+            (fx/diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
             (send-fx lease {:ok? false :error :rpc-missing-provider-key})]]
           (let [reserved (long (:reserved-ech lease))
                 raw-actual (if (= :flat (:pricing-model lease))
@@ -782,7 +770,7 @@
                   (let [paid? (not= :free (:settlement-mode lease))
                         s' (release-lease-and-bucket st lid)]
                     [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
-                     (cond-> (conj fx (diag-fx :rpc-reserve-expired {:lease-id lid :service-id (:service-id lease)}))
+                     (cond-> (conj fx (fx/diag-fx :rpc-reserve-expired {:lease-id lid :service-id (:service-id lease)}))
                        paid? (conj (wal-fx lid {:kind :release :lease-id lid :reason :expired :now-ms t})))]))
                 [state []]
                 expired-leases)
@@ -800,8 +788,8 @@
                                 {:fx/type :fx/persist
                                  :op :wal-append-fsync
                                  :record {:kind :escrow-settled :idemp-key idemp-k}}
-                                (diag-fx :rpc-escrow-auto-unpinned :info
-                                         {:idemp-key idemp-k :claim-deadline-epoch dl :current-epoch cur-ep}))]
+                                (fx/diag-fx :rpc-escrow-auto-unpinned :info
+                                            {:idemp-key idemp-k :claim-deadline-epoch dl :current-epoch cur-ep}))]
                          [st fx])))
                    [st1 fx1]
                    (:committed-receipts st1))
@@ -852,7 +840,7 @@
             (let [[st2 d2]
                   (reduce (fn [[acc-st acc-d] lid]
                             [(release-lease-and-bucket acc-st lid)
-                             (conj acc-d (diag-fx :rpc-reserve-boot-expired {:lease-id lid :now-ms now-ms}))])
+                             (conj acc-d (fx/diag-fx :rpc-reserve-boot-expired {:lease-id lid :now-ms now-ms}))])
                           [st diags]
                           surviving)]
               {:state st2 :diagnostics d2})))
@@ -863,9 +851,9 @@
                             {:ok? false :err (str e)}))]
           (if-not (:ok? parsed)
             (if last-line?
-              (recur (inc idx) st (conj diags (diag-fx :rpc-wal-torn-tail-trimmed {:line-index idx})))
+              (recur (inc idx) st (conj diags (fx/diag-fx :rpc-wal-torn-tail-trimmed {:line-index idx})))
               {:state (assoc st :paid-admission-halted? true)
-               :diagnostics (conj diags (diag-fx :rpc-receipts-load-failed {:line-index idx :detail (:err parsed)}))})
+               :diagnostics (conj diags (fx/diag-fx :rpc-receipts-load-failed {:line-index idx :detail (:err parsed)}))})
             (let [rec (:val parsed)
                   k (when (map? rec) (:kind rec))
                   valid? (and (contains? frozen-wal-kinds k)
@@ -880,9 +868,9 @@
                                 false))]
               (if-not valid?
                 (if last-line?
-                  (recur (inc idx) st (conj diags (diag-fx :rpc-wal-torn-tail-trimmed {:line-index idx :kind k})))
+                  (recur (inc idx) st (conj diags (fx/diag-fx :rpc-wal-torn-tail-trimmed {:line-index idx :kind k})))
                   {:state (assoc st :paid-admission-halted? true)
-                   :diagnostics (conj diags (diag-fx :rpc-receipts-load-failed {:line-index idx :kind k :detail :unknown-or-malformed-wal-record}))})
+                   :diagnostics (conj diags (fx/diag-fx :rpc-receipts-load-failed {:line-index idx :kind k :detail :unknown-or-malformed-wal-record}))})
                 (let [st' (case k
                             :reserve
                             (let [lease (assoc (:lease rec) :phase :executing)]

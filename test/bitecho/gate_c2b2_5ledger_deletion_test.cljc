@@ -42,7 +42,7 @@
 (defn- kp-from-seed
   [seed-int]
   (let [kp (crypto/generate-keypair (str "gc2b2-seed-" seed-int))
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
+        pub-hex (basalt/bytes->hex (:public kp))]
     (assoc kp :pub-hex pub-hex)))
 
 (defn- assert-zero-legacy-maps?

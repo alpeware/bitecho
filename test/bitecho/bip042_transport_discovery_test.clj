@@ -25,7 +25,7 @@
 (defn- make-kp
   [seed]
   (let [kp (crypto/generate-keypair (str "bip042-" seed))]
-    {:pubkey (str/lower-case (basalt/bytes->hex (:public kp)))
+    {:pubkey (basalt/bytes->hex (:public kp))
      :privkey (:private kp)}))
 
 (defn- make-transport-desc

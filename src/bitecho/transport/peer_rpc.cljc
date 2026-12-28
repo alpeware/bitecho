@@ -17,6 +17,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.util.bucket :as bucket]
@@ -49,17 +50,6 @@
 (def ^:const ^{:doc "Default max peer-RPC requests per minute per peer."} default-rate-limit-per-min 30)
 (def ^:const ^{:doc "Default browser-diag ephemeral grant TTL in ms (30 min)."} default-browser-diag-ttl-ms 1800000)
 (def ^:const ^{:doc "Max browser-diag ephemeral grant TTL in ms (2 hours)."} max-browser-diag-ttl-ms 7200000)
-
-(defn- utf8-bytes
-  [s]
-  #?(:clj (.getBytes ^String s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
-(defn- utf8-byte-len
-  [s]
-  (let [bs (utf8-bytes s)]
-    #?(:clj (alength ^bytes bs)
-       :cljs (.-length bs))))
 
 (defn normalize-op
   "Normalizes an RPC op preserving keyword namespaces (`:mealy/launch` stays `:mealy/launch`).
@@ -111,15 +101,11 @@
             :error error}
      (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch)))))
 
-(defn- diag-fx
-  ([reason] {:fx/type :fx/diagnose :type :diagnose :reason reason})
-  ([reason extra] (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} extra)))
-
 (defn validate-peer-rpc-req
   "Validates a `:peer-rpc-req` frame (op-extensible keyword op, non-blank req-id, map payload,
    and bounded `:expr` for `:sci-eval`). Fails closed with counted `:diagnose`."
   [req]
-  (let [fail (fn [err extra] {:ok? false :error err :diagnose (diag-fx err extra)})
+  (let [fail (fn [err extra] {:ok? false :error err :diagnose (fx/typed-diag-fx err extra)})
         ftype (when (map? req) (or (:bitecho/type req) (:type req)))
         norm-op (when (map? req) (normalize-op (:op req)))]
     (cond
@@ -144,7 +130,7 @@
           (or (not (string? expr)) (str/blank? expr))
           (fail :missing-sci-expr {:op :sci-eval})
 
-          (> (utf8-byte-len expr) max-sci-source-bytes)
+          (> (fressian/utf8-byte-len expr) max-sci-source-bytes)
           (fail :sci-expr-too-large {:op :sci-eval :max-bytes max-sci-source-bytes})
 
           :else
@@ -293,7 +279,7 @@
   [{:keys [sender op tier req-id ok? error duration-ms expr now-ms app-origin capability-scope]}]
   (let [expr-str (when (string? expr) expr)
         expr-hash (when expr-str
-                    (str/lower-case (crypto/sha256-hex (utf8-bytes expr-str))))
+                    (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes expr-str))))
         preview (when expr-str
                   (let [red (redact-string-secrets expr-str)]
                     (if (> (count red) max-audit-preview-chars)
@@ -408,7 +394,7 @@
    (let [norm-op (normalize-op op)
          fail (fn [err extra]
                 (merge {:ok? false :error err :op norm-op
-                        :diagnose (diag-fx err (assoc extra :op norm-op))}
+                        :diagnose (fx/typed-diag-fx err (assoc extra :op norm-op))}
                        extra))]
      (cond
        (and (map? opts) (contains? opts :enable-peer-devops-admin?) (not (true? (:enable-peer-devops-admin? opts))))
@@ -466,7 +452,7 @@
    (let [norm-op (normalize-op op)]
      (if-not (true? (:enable-peer-devops-admin? opts))
        {:ok? false :error :devops-admin-disabled :op norm-op
-        :diagnose (diag-fx :devops-admin-disabled {:op norm-op})}
+        :diagnose (fx/typed-diag-fx :devops-admin-disabled {:op norm-op})}
        (let [v (validate-devops-op norm-op payload opts)]
          (if-not (:ok? v)
            v
@@ -482,7 +468,7 @@
                :devops/disk-free (mk false "/bin/df" ["-h"] 5000 nil)
                :devops/mem-info (mk false "/usr/bin/free" ["-m"] 5000 nil)
                {:ok? false :error :devops-op-not-allowed :op norm-op
-                :diagnose (diag-fx :devops-op-not-allowed {:op norm-op})}))))))))
+                :diagnose (fx/typed-diag-fx :devops-op-not-allowed {:op norm-op})}))))))))
 
 ;; =============================================================================
 ;; 4. Pure Zero-Trust Default-Deny Allowlist Evaluation
@@ -523,14 +509,6 @@
   (boolean (and (string? pk)
                 (str/starts-with? pk "echp1")
                 (:ok? (principal/normalize-principal pk {:allow-v0? false})))))
-
-(defn- principal-in-set?
-  [pk id-set rot-reg]
-  (let [als (when (map? rot-reg) (principal/identity-alias-set pk rot-reg))]
-    (boolean (or (contains? id-set pk)
-                 (and (seq als) (some id-set als))
-                 (and (map? rot-reg)
-                      (some #(principal/principal-equal? pk % rot-reg) id-set))))))
 
 (defn- lookup-peer-grant
   [peers auth-pk rot-reg]
@@ -640,12 +618,12 @@
                         extra))
         fail (fn [err extra]
                {:ok? false :error err
-                :diagnose (diag-fx err (assoc extra :sender auth-pk :op norm-op))})]
+                :diagnose (fx/typed-diag-fx err (assoc extra :sender auth-pk :op norm-op))})]
     (cond
       (nil? auth-pk)
       (fail :peer-rpc-unauthenticated {})
 
-      (and (seq rev-set) (principal-in-set? auth-pk rev-set rot-reg))
+      (and (seq rev-set) (principal/principal-in-set? auth-pk rev-set rot-reg))
       (fail :peer-revoked {})
 
       (and (some? inner-pk) (not (or (= inner-pk auth-pk)
@@ -972,7 +950,7 @@
         etype (:type event)]
     (if (and (integer? ev-gen) (< (long ev-gen) cur-gen))
       [(update-in st [:diagnostics :ignored-stale] (fnil inc 0))
-       [(diag-fx :stale-peer-rpc-generation {:event-type etype :event-generation (long ev-gen) :current-generation cur-gen})]]
+       [(fx/typed-diag-fx :stale-peer-rpc-generation {:event-type etype :event-generation (long ev-gen) :current-generation cur-gen})]]
       (case etype
         :set-policy
         [(-> st
@@ -991,7 +969,7 @@
                       (integer? (:expires-epoch event)) (assoc :expires-epoch (long (:expires-epoch event)))
                       (map? (:rate-limit event)) (assoc :rate-limit (:rate-limit event)))]
           (if (nil? pk)
-            [st [(diag-fx :invalid-peer-pubkey)]]
+            [st [(fx/typed-diag-fx :invalid-peer-pubkey)]]
             [(-> st
                  (assoc-in [:policy :peers pk] grant)
                  (update :generation inc))
@@ -1000,7 +978,7 @@
         :revoke-peer
         (let [pk (normalize-pubkey (:peer event))]
           (if (nil? pk)
-            [st [(diag-fx :invalid-peer-pubkey)]]
+            [st [(fx/typed-diag-fx :invalid-peer-pubkey)]]
             [(-> st
                  (update-in [:policy :peers] dissoc pk)
                  (update :generation inc))
@@ -1015,7 +993,7 @@
                          st idem-key norm-op (:response event) now-ms {:peer sender})]
           (if (:ok? res)
             [st' []]
-            [st' [(diag-fx (:error res) {:sender sender :op norm-op})]]))
+            [st' [(fx/typed-diag-fx (:error res) {:sender sender :op norm-op})]]))
 
         :admit-req
         (let [{:keys [op expr app-origin capability-scope req-ts-ms]} event
@@ -1037,7 +1015,7 @@
               replayed? (and (some? win-chk) (not (:ok? win-chk)))
               seen-base (if replayed? (:window win-chk) seen0)
               auth-res (authorize-peer-rpc (:policy st) event)
-              mk-diag (fn [reason extra] (diag-fx reason (assoc extra :sender sender :req-id req-id)))
+              mk-diag (fn [reason extra] (fx/typed-diag-fx reason (assoc extra :sender sender :req-id req-id)))
               mk-audit (fn [ok? err extra]
                          {:fx/type :fx/emit :op :audit
                           :record (make-audit-record
@@ -1053,7 +1031,7 @@
                                     (on-ok (:buckets rl-res)))))]
           (cond
             (nil? req-id)
-            [(bump-st st :denied :missing-rpc-req-id) [(diag-fx :missing-rpc-req-id {:sender sender})]]
+            [(bump-st st :denied :missing-rpc-req-id) [(fx/typed-diag-fx :missing-rpc-req-id {:sender sender})]]
 
             (not (:ok? auth-res))
             (let [err (:error auth-res)]
@@ -1162,7 +1140,7 @@
                      :rpc-op (:op auth-res) :sci-tier (:sci-tier auth-res)
                      :bounds (:bounds auth-res) :grant-source (:grant-source auth-res)}]])))))
 
-        [st [(diag-fx :unknown-peer-rpc-event {:event-type etype})]]))))
+        [st [(fx/typed-diag-fx :unknown-peer-rpc-event {:event-type etype})]]))))
 
 ;; =============================================================================
 ;; 7. Pure E2EE Session Canonical Envelope v2 Wire Framing (`:rpc/call` / `:rpc/reply`)

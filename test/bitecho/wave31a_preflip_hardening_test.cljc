@@ -17,7 +17,6 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.shell.server-shared :as server-shared]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -29,7 +28,7 @@
     (crypto/pure-ed25519-keypair seed)))
 
 (defonce ^:private test-ed-pub-hex
-  (str/lower-case (basalt/bytes->hex (:public test-ed-kp))))
+  (basalt/bytes->hex (:public test-ed-kp)))
 
 (defonce ^:private test-ed-priv-bytes
   (:private test-ed-kp))

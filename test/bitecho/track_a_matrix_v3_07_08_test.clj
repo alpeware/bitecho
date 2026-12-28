@@ -29,11 +29,11 @@
                  subscribed-subnets #{"devnet.bitecho.org" "bitecho.org/infra" "global"}
                  balance 10000}}]]
   (let [kp (crypto/generate-keypair seed)
-        pub (str/lower-case (fressian/bytes->hex (:public kp)))
+        pub (fressian/bytes->hex (:public kp))
         st (-> (hub-pers/init-light-state {:pubkey pub}
-                                    {:subnet-id subnet-id
-                                     :subscribed-subnets subscribed-subnets
-                                     :epoch 10})
+                                          {:subnet-id subnet-id
+                                           :subscribed-subnets subscribed-subnets
+                                           :epoch 10})
                (assoc :account {:balance (long balance)
                                 :spendable (long balance)
                                 :nonce 0
@@ -52,18 +52,18 @@
                 (let [n (make-node (str "m3-08-" idx "-" burn) {:balance bal})
                       payload-hex (fressian/bytes->hex (fressian/utf8->bytes (str "m3-08-payload-" idx)))
                       prep (hub-dispatch/prepare-artifact-put (:state n)
-                                                    {"cmd" "artifact-put"
-                                                     "subnet_id" "devnet.bitecho.org"
-                                                     "path" (str "plans/m3-08-" idx ".txt")
-                                                     "hex" payload-hex
-                                                     "burn" burn
-                                                     "seq" 1}
-                                                    (:privkey n)
-                                                    "devnet.bitecho.org")
+                                                              {"cmd" "artifact-put"
+                                                               "subnet_id" "devnet.bitecho.org"
+                                                               "path" (str "plans/m3-08-" idx ".txt")
+                                                               "hex" payload-hex
+                                                               "burn" burn
+                                                               "seq" 1}
+                                                              (:privkey n)
+                                                              "devnet.bitecho.org")
                       commit (when (:ok? prep)
                                (hub-storage/commit-artifact-put-outcome (:state n)
-                                                               (:publish-intent prep)
-                                                               {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]}))
+                                                                        (:publish-intent prep)
+                                                                        {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]}))
                       reported-burn (long (get-in commit [:response "burn"] -1))
                       bal-after (long (get-in (:state commit) [:account :balance] -1))
                       spendable-after (long (get-in (:state commit) [:account :spendable] -1))
@@ -80,12 +80,12 @@
     (let [n (make-node "m3-08-edge" {:balance 5000})
           hex (fressian/bytes->hex (fressian/utf8->bytes "edge-payload"))
           prep-omit (hub-dispatch/prepare-artifact-put (:state n)
-                                             {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "plans/omit.txt" "hex" hex "seq" 1}
-                                             (:privkey n) "bitecho.org/dev")
+                                                       {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "plans/omit.txt" "hex" hex "seq" 1}
+                                                       (:privkey n) "bitecho.org/dev")
           commit-omit (hub-storage/commit-artifact-put-outcome (:state n) (:publish-intent prep-omit) {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
           prep-100 (hub-dispatch/prepare-artifact-put (:state n)
-                                            {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org" "path" "plans/b100.txt" "hex" hex "burn" 100 "seq" 1}
-                                            (:privkey n) "devnet.bitecho.org")
+                                                      {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org" "path" "plans/b100.txt" "hex" hex "burn" 100 "seq" 1}
+                                                      (:privkey n) "devnet.bitecho.org")
           fail-100 (hub-storage/commit-artifact-put-outcome (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []})]
       (is (= 0 (get-in commit-omit [:response "burn"])))
       (is (= 5000 (get-in (:state commit-omit) [:account :spendable])))
@@ -108,7 +108,7 @@
                       p-list-explicit (hub-storage/plan-pointer-readthrough (:state n) "capability-list" {"cmd" "capability-list" "subnet_id" sub})
                       p-list-default (hub-storage/plan-pointer-readthrough (:state n) "capability-list" {"cmd" "capability-list"})
                       p-resolve-noauth (hub-storage/plan-pointer-readthrough (:state n) "capability-resolve"
-                                                                    {"cmd" "capability-resolve" "subnet_id" sub "capability_id" cap-id})
+                                                                             {"cmd" "capability-resolve" "subnet_id" sub "capability_id" cap-id})
                       prefixes-explicit (set (:prefixes p-list-explicit))
                       resolve-prefixes (set (:prefixes p-resolve-noauth))]
                   (and (true? (:needed? p-list-explicit))
@@ -148,34 +148,34 @@
           pre-list (hub-dispatch/handle-command (:state consumer) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))
           warmed-st (:state pre-list)
           hyd (hub-storage/hydrate-fetched-pointer-and-blob warmed-st
-                                                   :capability
-                                                   "bitecho.org/infra"
-                                                   (:path packed)
-                                                   (:pointer packed)
-                                                   (get-in packed [:blob :blob/bytes]))
+                                                            :capability
+                                                            "bitecho.org/infra"
+                                                            (:path packed)
+                                                            (:pointer packed)
+                                                            (get-in packed [:blob :blob/bytes]))
           after-list (hub-dispatch/handle-command (:state hyd) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))
           after-resolve-noauth (hub-dispatch/handle-command (:state hyd)
-                                                  {"cmd" "capability-resolve"
-                                                   "subnet_id" "bitecho.org/infra"
-                                                   "capability_id" "transport"}
-                                                  (:privkey consumer))
+                                                            {"cmd" "capability-resolve"
+                                                             "subnet_id" "bitecho.org/infra"
+                                                             "capability_id" "transport"}
+                                                            (:privkey consumer))
           after-resolve-auth (hub-dispatch/handle-command (:state hyd)
-                                                {"cmd" "capability-resolve"
-                                                 "subnet_id" "bitecho.org/infra"
-                                                 "capability_id" "transport"
-                                                 "authority" (:pubkey provider)}
-                                                (:privkey consumer))
+                                                          {"cmd" "capability-resolve"
+                                                           "subnet_id" "bitecho.org/infra"
+                                                           "capability_id" "transport"
+                                                           "authority" (:pubkey provider)}
+                                                          (:privkey consumer))
           plan-after-noauth (hub-storage/plan-pointer-readthrough (:state hyd)
-                                                         "capability-resolve"
-                                                         {"cmd" "capability-resolve"
-                                                          "subnet_id" "bitecho.org/infra"
-                                                          "capability_id" "transport"})
+                                                                  "capability-resolve"
+                                                                  {"cmd" "capability-resolve"
+                                                                   "subnet_id" "bitecho.org/infra"
+                                                                   "capability_id" "transport"})
           plan-after-auth (hub-storage/plan-pointer-readthrough (:state hyd)
-                                                       "capability-resolve"
-                                                       {"cmd" "capability-resolve"
-                                                        "subnet_id" "bitecho.org/infra"
-                                                        "capability_id" "transport"
-                                                        "authority" (:pubkey provider)})]
+                                                                "capability-resolve"
+                                                                {"cmd" "capability-resolve"
+                                                                 "subnet_id" "bitecho.org/infra"
+                                                                 "capability_id" "transport"
+                                                                 "authority" (:pubkey provider)})]
       (is (= 0 (get-in pre-list [:response "count"])))
       (is (true? (:ok? packed)))
       (is (= (str "capability/" (:pubkey provider) "/transport") (:path packed)))
@@ -202,11 +202,11 @@
                                                       :seq 1})
           warmed-st (:state (hub-dispatch/handle-command (:state consumer) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer)))
           bad-hyd (hub-storage/hydrate-fetched-pointer-and-blob warmed-st
-                                                       :capability
-                                                       "bitecho.org/infra"
-                                                       (:path packed)
-                                                       (:pointer packed)
-                                                       (fressian/utf8->bytes "tampered-cap-bytes"))
+                                                                :capability
+                                                                "bitecho.org/infra"
+                                                                (:path packed)
+                                                                (:pointer packed)
+                                                                (fressian/utf8->bytes "tampered-cap-bytes"))
           after-list (hub-dispatch/handle-command (:state bad-hyd) {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))]
       (is (false? (:ok? bad-hyd)))
       (is (= :remote-blob-cid-mismatch (:error bad-hyd)))

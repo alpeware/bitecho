@@ -75,7 +75,7 @@
             :body {:session-id "s1" :counter 0 :ciphertext "abcd"}}
            :cas/chunk
            (let [raw (fressian/utf8->bytes "hello-cas")
-                 cid (str/lower-case (basalt/bytes->hex (crypto/sha256 raw)))]
+                 cid (basalt/bytes->hex (crypto/sha256 raw))]
              {:v 2 :t :cas/chunk :id "cas-1" :net test-net :to {:kind :peer :id "p1"}
               :body {:cid cid :offset 0 :bytes raw}})
            :chain/consensus
@@ -249,7 +249,7 @@
                       mid1 (env2/envelope-v2-msg-id env)
                       mid2 (env2/envelope-v2-msg-id mutated)
                       sb (:bytes (env2/envelope-v2-signing-bytes env))
-                      expected (str/lower-case (basalt/bytes->hex (crypto/sha256 sb)))]
+                      expected (basalt/bytes->hex (crypto/sha256 sb))]
                   (and (= mid1 mid2)
                        (= mid1 expected)
                        (some? (re-matches #"^[0-9a-f]{64}$" mid1))))))

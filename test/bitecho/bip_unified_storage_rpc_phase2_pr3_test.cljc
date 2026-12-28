@@ -15,15 +15,11 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.shell.light-node-shared :as shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
-
-(defn- gen-kp []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
 
 (defn- make-bytes
   [n fill-byte]
@@ -153,7 +149,7 @@
 
 (deftest execute-storage-rpc-wire-first-and-http-fallback-test
   (testing "wire open executes :blob-put-chunk over :wire with 0 HTTP calls and 0 fallback diagnostics"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           st (atom {:diagnostics {}})
           chunk (make-bytes 1024 7)
           cid (crypto/sha256-hex chunk)
@@ -196,7 +192,7 @@
       (is (nil? (get-in @st [:diagnostics :rpc-http-fallback])))))
 
   (testing "wire failure falls back transparently to HTTP POST /relay/v1/send with counted :rpc-http-fallback diagnostic"
-    (let [agent (gen-kp)
+    (let [agent (env2-h/gen-kp-hex)
           st (atom {:diagnostics {}})
           chunk (make-bytes 512 9)
           cid (crypto/sha256-hex chunk)

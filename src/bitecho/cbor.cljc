@@ -9,49 +9,16 @@
      5: map
      6: tagged data item
      7: simple values (true, false, nil)
-   Provides `encode`, `decode`, `decode-first`, and `decode-sequence`.")
-
-(defn- to-byte-seq
-  "Normalizes byte array, Uint8Array, or sequential collection into a vector of unsigned byte ints (0..255)."
-  [bytes-or-seq]
-  #?(:clj
-     (cond
-       (bytes? bytes-or-seq) (mapv #(bit-and (int %) 0xff) ^bytes bytes-or-seq)
-       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
-       :else nil)
-     :cljs
-     (cond
-       (instance? js/Uint8Array bytes-or-seq) (vec (js/Array.from bytes-or-seq))
-       (sequential? bytes-or-seq) (mapv #(bit-and (int %) 0xff) bytes-or-seq)
-       :else nil)))
-
-(defn- to-byte-array
-  "Converts a vector/seq of unsigned byte ints (0..255) into platform byte representation (byte[] on JVM, Uint8Array on CLJS)."
-  [seq-of-ints]
-  #?(:clj  (byte-array (map byte (map #(if (> % 127) (- % 256) %) seq-of-ints)))
-     :cljs (js/Uint8Array. (clj->js seq-of-ints))))
-
-(defn- u16 [b1 b2]
-  (bit-or (bit-shift-left (bit-and (int b1) 0xff) 8)
-          (bit-and (int b2) 0xff)))
-
-(defn- u32 [b1 b2 b3 b4]
-  (+ (* (bit-and (int b1) 0xff) 0x1000000)
-     (* (bit-and (int b2) 0xff) 0x10000)
-     (* (bit-and (int b3) 0xff) 0x100)
-     (bit-and (int b4) 0xff)))
+   Provides `encode`, `decode`, `decode-first`, and `decode-sequence`."
+  (:require [bitecho.fressian :as fressian]))
 
 (defn- u64 [b1 b2 b3 b4 b5 b6 b7 b8]
-  (+ (* (u32 b1 b2 b3 b4) 4294967296)
-     (u32 b5 b6 b7 b8)))
-
-(defn- utf8-bytes [^String s]
-  #?(:clj  (mapv #(bit-and (int %) 0xff) (.getBytes s "UTF-8"))
-     :cljs (vec (js/Array.from (.encode (js/TextEncoder.) s)))))
+  (+ (* (fressian/u32 b1 b2 b3 b4) 4294967296)
+     (fressian/u32 b5 b6 b7 b8)))
 
 (defn- utf8-str [seq-of-ints]
-  #?(:clj  (String. ^bytes (to-byte-array seq-of-ints) "UTF-8")
-     :cljs (.decode (js/TextDecoder. "UTF-8") (to-byte-array seq-of-ints))))
+  #?(:clj  (String. ^bytes (fressian/to-byte-array seq-of-ints) "UTF-8")
+     :cljs (.decode (js/TextDecoder. "UTF-8") (fressian/to-byte-array seq-of-ints))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; CBOR Encoding
@@ -122,15 +89,15 @@
       (encode-header-arg 0 val))
 
     (string? val)
-    (let [bs (utf8-bytes val)]
+    (let [bs (fressian/to-byte-seq (fressian/utf8->bytes val))]
       (into (encode-header-arg 3 (count bs)) bs))
 
     (or (keyword? val) (symbol? val))
-    (let [bs (utf8-bytes (name val))]
+    (let [bs (fressian/to-byte-seq (fressian/utf8->bytes (name val)))]
       (into (encode-header-arg 3 (count bs)) bs))
 
     #?(:clj (bytes? val) :cljs (instance? js/Uint8Array val))
-    (let [bs (to-byte-seq val)]
+    (let [bs (fressian/to-byte-seq val)]
       (into (encode-header-arg 2 (count bs)) bs))
 
     (map? val)
@@ -145,7 +112,7 @@
 (defn encode
   "Encodes a Clojure value into CBOR bytes (byte[] on JVM, Uint8Array on CLJS)."
   [val]
-  (to-byte-array (encode-value-bytes val)))
+  (fressian/to-byte-array (encode-value-bytes val)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; CBOR Decoding
@@ -168,12 +135,12 @@
           (throw (ex-info "CBOR input truncated at 1-byte int" {:offset offset})))
         (= info 25)
         (if (< (+ offset 2) cnt)
-          [major (u16 (nth bytes-seq (inc offset)) (nth bytes-seq (+ offset 2))) (+ offset 3)]
+          [major (fressian/u16 (nth bytes-seq (inc offset)) (nth bytes-seq (+ offset 2))) (+ offset 3)]
           (throw (ex-info "CBOR input truncated at 2-byte int" {:offset offset})))
         (= info 26)
         (if (< (+ offset 4) cnt)
-          [major (u32 (nth bytes-seq (+ offset 1)) (nth bytes-seq (+ offset 2))
-                      (nth bytes-seq (+ offset 3)) (nth bytes-seq (+ offset 4))) (+ offset 5)]
+          [major (fressian/u32 (nth bytes-seq (+ offset 1)) (nth bytes-seq (+ offset 2))
+                               (nth bytes-seq (+ offset 3)) (nth bytes-seq (+ offset 4))) (+ offset 5)]
           (throw (ex-info "CBOR input truncated at 4-byte int" {:offset offset})))
         (= info 27)
         (if (< (+ offset 8) cnt)
@@ -193,7 +160,7 @@
       0 [arg next-offset]
       1 [(- -1 arg) next-offset]
       2 (if (<= (+ next-offset arg) (count bytes-seq))
-          [(to-byte-array (subvec bytes-seq next-offset (+ next-offset arg))) (+ next-offset arg)]
+          [(fressian/to-byte-array (subvec bytes-seq next-offset (+ next-offset arg))) (+ next-offset arg)]
           (throw (ex-info "CBOR byte string truncated" {:needed arg :remaining (- (count bytes-seq) next-offset)})))
       3 (if (<= (+ next-offset arg) (count bytes-seq))
           [(utf8-str (subvec bytes-seq next-offset (+ next-offset arg))) (+ next-offset arg)]
@@ -224,7 +191,7 @@
   ([bytes-or-seq] (decode-first bytes-or-seq 0))
   ([bytes-or-seq offset]
    (try
-     (when-let [b-seq (to-byte-seq bytes-or-seq)]
+     (when-let [b-seq (fressian/to-byte-seq bytes-or-seq)]
        (when (< offset (count b-seq))
          (decode-item b-seq offset)))
      (catch #?(:clj Exception :cljs :default) _
@@ -244,7 +211,7 @@
   ([bytes-or-seq] (decode-sequence bytes-or-seq 0))
   ([bytes-or-seq offset]
    (try
-     (when-let [b-seq (to-byte-seq bytes-or-seq)]
+     (when-let [b-seq (fressian/to-byte-seq bytes-or-seq)]
        (loop [cur offset acc []]
          (if (< cur (count b-seq))
            (let [res (decode-item b-seq cur)

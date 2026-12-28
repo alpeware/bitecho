@@ -9,8 +9,10 @@
    - Fail-closed origin, source-identity, envelope, and subnet validation with counted
      `:diagnose` effects (Rule 5).
    100% pure `.cljc` portable across JVM and ClojureScript."
-  (:require [bitecho.index.artifact-browser :as artifact-browser]
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def mcp-bridge-channel
@@ -400,15 +402,6 @@
   "Fail-closed Content-Security-Policy injected into sandboxed `srcdoc` HTML artifacts."
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none';")
 
-(defn- utf8-byte-len
-  [s]
-  (if (string? s)
-    #?(:clj (alength (.getBytes ^String s "UTF-8"))
-       :cljs (if (exists? js/TextEncoder)
-               (.-length (.encode (js/TextEncoder.) s))
-               (.-length s)))
-    0))
-
 (defn validate-hosted-html-artifact
   "Validates a signed pubkey-hosted `text/html` artifact (BIP-054 §4.2, Axiom M2):
    - Requires verified signature binding authority + path + cid + media-type.
@@ -444,7 +437,7 @@
       (or (not (string? html)) (str/blank? html))
       {:ok? false :error :empty-hosted-html}
 
-      (> (utf8-byte-len html) max-hosted-html-bytes)
+      (> (fressian/utf8-byte-len html) max-hosted-html-bytes)
       {:ok? false :error :hosted-html-too-large}
 
       :else
@@ -841,35 +834,26 @@
 ;; G-D2: Pure Browser MCP App Bridge Sanitizer, Planners & Attributed-App Policy
 ;; =============================================================================
 
-(defn- safe-map-get
-  "CLJS-safe map lookup that never throws `CompareError` on string-keyed `sorted-map`s."
-  ([m k] (safe-map-get m k nil))
-  ([m k not-found]
-   (if-not (map? m)
-     not-found
-     (try (get m k not-found)
-          (catch #?(:clj ClassCastException :cljs :default) _ not-found)))))
-
 (defn sanitize-mcp-bridge-payload
   "Pure sanitizer for MCP JSON-RPC responses: redacts sensitive keys recursively via
    `sanitize-bridge-response` and also parses/sanitizes embedded JSON text items in
    `[\"result\" \"content\"]` via injected `parse-json-fn` and `write-json-fn`."
   [resp-clj parse-json-fn write-json-fn]
   (let [s1 (sanitize-bridge-response resp-clj)
-        res-map (safe-map-get s1 "result")
-        content (safe-map-get res-map "content")]
+        res-map (schema/safe-map-get s1 "result")
+        content (schema/safe-map-get res-map "content")]
     (if-not (sequential? content)
       s1
       (assoc-in s1 ["result" "content"]
                 (mapv (fn [item]
                         (if (and (map? item)
-                                 (= "text" (safe-map-get item "type"))
-                                 (string? (safe-map-get item "text"))
-                                 (let [t (str/trim (safe-map-get item "text"))]
+                                 (= "text" (schema/safe-map-get item "type"))
+                                 (string? (schema/safe-map-get item "text"))
+                                 (let [t (str/trim (schema/safe-map-get item "text"))]
                                    (or (str/starts-with? t "{")
                                        (str/starts-with? t "["))))
                           (try
-                            (let [parsed (parse-json-fn (safe-map-get item "text"))
+                            (let [parsed (parse-json-fn (schema/safe-map-get item "text"))
                                   cleaned (sanitize-bridge-response parsed)]
                               (assoc item "text" (write-json-fn cleaned)))
                             (catch #?(:clj Exception :cljs :default) _ item))
@@ -906,11 +890,11 @@
 
     :execute-rpc
     {:plan :execute-rpc
-     :req-id (safe-map-get (:rpc-req decision) "id")
+     :req-id (schema/safe-map-get (:rpc-req decision) "id")
      :rpc-req (:rpc-req decision)}
 
     :confirm-and-execute
-    (let [req-id (safe-map-get (:rpc-req decision) "id")]
+    (let [req-id (schema/safe-map-get (:rpc-req decision) "id")]
       (if-not has-confirm-fn?
         {:plan :deny
          :req-id req-id
@@ -930,12 +914,12 @@
   "True iff `env-clj` is a same-origin attributed artifact-app BroadcastChannel envelope
    with a valid scoped reply channel."
   [env-clj src-origin self-origin]
-  (let [reply-ch (safe-map-get env-clj "reply_channel")]
+  (let [reply-ch (schema/safe-map-get env-clj "reply_channel")]
     (boolean
      (and (map? env-clj)
-          (= mcp-bridge-channel (safe-map-get env-clj "channel"))
-          (or (some? (safe-map-get env-clj "app_origin"))
-              (some? (safe-map-get env-clj "app_cid")))
+          (= mcp-bridge-channel (schema/safe-map-get env-clj "channel"))
+          (or (some? (schema/safe-map-get env-clj "app_origin"))
+              (some? (schema/safe-map-get env-clj "app_cid")))
           (= src-origin self-origin)
           (valid-bc-reply-channel? reply-ch)))))
 
@@ -957,29 +941,29 @@
    - `{:plan :execute :req-id ... :eff-req ...}`
    - `{:plan :prompt-and-execute :req-id ... :eff-req ... :scope ... :modal-opts ...}`"
   [{:keys [env-clj verify-app-fn allowed-paid-plugin-ops prepare-rpc-fn]}]
-  (let [raw-req (safe-map-get env-clj "payload")
+  (let [raw-req (schema/safe-map-get env-clj "payload")
         shape (artifact-browser/validate-attributed-bc-request raw-req)]
     (case (:action shape)
       :ignore {:plan :ignore}
 
       :reject
       {:plan :deny
-       :req-id (when (map? raw-req) (safe-map-get raw-req "id"))
+       :req-id (when (map? raw-req) (schema/safe-map-get raw-req "id"))
        :code (:code shape)
        :message (:message shape)}
 
       :ok
-      (let [req-id (safe-map-get raw-req "id")
-            app-origin (str (or (safe-map-get env-clj "app_origin") ""))
-            app-cid (str (or (safe-map-get env-clj "app_cid") ""))
+      (let [req-id (schema/safe-map-get raw-req "id")
+            app-origin (str (or (schema/safe-map-get env-clj "app_origin") ""))
+            app-cid (str (or (schema/safe-map-get env-clj "app_cid") ""))
             id-chk (verify-app-fn app-origin app-cid)]
         (if-not (:ok? id-chk)
           {:plan :deny
            :req-id req-id
            :code -32003
            :message (str "App origin verification failed: " (name (:error id-chk)))}
-          (let [method (str (or (safe-map-get raw-req "method") ""))
-                raw-params (or (safe-map-get raw-req "params") {})
+          (let [method (str (or (schema/safe-map-get raw-req "method") ""))
+                raw-params (or (schema/safe-map-get raw-req "params") {})
                 stripped-res (artifact-browser/strip-caller-app-fields raw-params)]
             (if-not (:ok? stripped-res)
               {:plan :deny
@@ -987,18 +971,18 @@
                :code -32003
                :message (name (:error stripped-res))}
               (let [params (:value stripped-res)
-                    tool-name (str (or (safe-map-get params "name") ""))
-                    raw-args (or (safe-map-get params "arguments") {})
+                    tool-name (str (or (schema/safe-map-get params "name") ""))
+                    raw-args (or (schema/safe-map-get params "arguments") {})
                     scope (artifact-browser/classify-app-rpc-scope
                            method tool-name raw-args
                            {:allowed-paid-plugin-ops (or allowed-paid-plugin-ops #{})})
-                    safe-params (if (and (not= :paid-mutation scope) (map? (safe-map-get params "arguments")))
+                    safe-params (if (and (not= :paid-mutation scope) (map? (schema/safe-map-get params "arguments")))
                                   (assoc params "arguments" (artifact-browser/strip-payment-fields raw-args))
                                   params)
-                    cmd (str (or (safe-map-get raw-args "cmd") ""))
-                    nested-args (or (safe-map-get raw-args "args") {})
-                    op (str (or (safe-map-get raw-args "op") (safe-map-get nested-args "op") ""))
-                    peer (str (or (safe-map-get nested-args "peer") (safe-map-get raw-args "peer") ""))
+                    cmd (str (or (schema/safe-map-get raw-args "cmd") ""))
+                    nested-args (or (schema/safe-map-get raw-args "args") {})
+                    op (str (or (schema/safe-map-get raw-args "op") (schema/safe-map-get nested-args "op") ""))
+                    peer (str (or (schema/safe-map-get nested-args "peer") (schema/safe-map-get raw-args "peer") ""))
                     sid-smuggle? (and (= tool-name "bitecho_ctl")
                                       (= cmd "rpc")
                                       (artifact-browser/contains-smuggled-session-key? raw-args))

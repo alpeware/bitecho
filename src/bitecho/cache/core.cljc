@@ -10,7 +10,8 @@
      (`--min-free-disk-bytes`, `--min-free-disk-pct`) guardrails.
    - Reconstructible cache index (`cache/index.fressian`, NEVER inside `state.fressian` per Axiom A2).
    - Migration disk-headroom & Tier 2 spill / fail-closed ENOSPC planner (V2, A1)."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Constants & Defaults
@@ -39,17 +40,9 @@
 (def ^:private one-mib-double 1048576.0)
 (def ^:private ln2 #?(:clj (Math/log 2.0) :cljs (js/Math.log 2.0)))
 
-(defn valid-cid?
-  "Returns true iff `cid` is a 64-character lowercase hexadecimal SHA-256 string."
-  [cid]
-  (boolean (and (string? cid) (re-matches #"[0-9a-f]{64}" cid))))
+(def valid-cid? "Re-export of `schema/valid-cid64-lc?`." schema/valid-cid64-lc?)
 
-(defn normalize-cid
-  "Normalizes `cid` to lowercase trimmed string, or returns nil if invalid."
-  [cid]
-  (when (string? cid)
-    (let [norm (str/lower-case (str/trim cid))]
-      (when (valid-cid? norm) norm))))
+(def normalize-cid "Re-export of `schema/normalize-cid64`." schema/normalize-cid64)
 
 (defn cid-shard-relpath
   "Returns `[shard-dir cid]` for 256-bucket sharded layout `cache/blobs/<cid[0..2]>/<cid>`."

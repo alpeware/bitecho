@@ -34,11 +34,6 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(defn- gen-kp []
-  (let [kp (crypto/generate-keypair)]
-    {:pubkey-hex (basalt/bytes->hex (:public kp))
-     :privkey-bytes (:private kp)}))
-
 ;; =============================================================================
 ;; Gate 1: #20 (dac-attach JSON parsing & 3-DAC-schema separation) & #9 (CLI)
 ;; =============================================================================
@@ -72,8 +67,8 @@
 #?(:clj
    (deftest bip038-gate1-dac-attach-json-and-schema-separation-test
      (testing "#20: dac-attach parses inline JSON anchor DACs and rejects spend-dac schema with explicit error"
-       (let [anchor (gen-kp)
-             agent (gen-kp)
+       (let [anchor (env2-h/gen-kp-hex)
+             agent (env2-h/gen-kp-hex)
              anchor-dac (hub-econ/create-dac (:privkey-bytes anchor)
                                              {:anchor-pubkey (:pubkey-hex anchor)
                                               :agent-pubkey (:pubkey-hex agent)
@@ -140,8 +135,8 @@
 
 (deftest bip038-gate2-local-vs-vault-consensus-reconciliation-test
   (testing "without --vault-id, exec-spend-dac-* explicitly reports mode=local-only and emits 0 envelopes"
-    (let [issuer (gen-kp)
-          holder (gen-kp)
+    (let [issuer (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
           st0 (hub-pers/init-light-state {:pubkey (:pubkey-hex issuer)} {:epoch 10})
           r-iss (hub-dispatch/handle-command st0
                                              {"cmd" "spend-dac-issue" "dac_id" "sd-loc-1" "holder" (:pubkey-hex holder) "cap" 500}
@@ -159,9 +154,9 @@
       (is (empty? (:net-envelopes r-rev)))))
 
   (testing "with --vault-id, exec-spend-dac-{issue,spend,revoke} emit signed consensus envelopes accepted by vault.cljc"
-    (let [root (gen-kp)
-          holder (gen-kp)
-          recv (gen-kp)
+    (let [root (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
+          recv (env2-h/gen-kp-hex)
           vid "vault-faucet-1"
           st-root (hub-pers/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
           st-holder (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
@@ -258,8 +253,8 @@
 
 (deftest bip038-gate4-n4-fail-closed-voucher-defaults-prop-test
   (testing "N4: valid-rpc-voucher? fails closed when :current-epoch or :trusted-dac-anchors are omitted"
-    (let [issuer (gen-kp)
-          holder (gen-kp)
+    (let [issuer (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
           dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
                                          {:dac-id "dac-n4-1" :holder (:pubkey-hex holder) :cap 1000 :issued-epoch 1 :expiry-epoch 100})]
       ;; Omitting opts / current-epoch / trusted-dac-anchors MUST fail closed
@@ -271,8 +266,8 @@
       (is (true? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{(:pubkey-hex issuer)}})))))
 
   (testing "Lumen M2: enforce-rpc-voucher-policy enforces :allowed-ops and wires :voucher-ledger-atom replay protection"
-    (let [issuer (gen-kp)
-          holder (gen-kp)
+    (let [issuer (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
           scoped-dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
                                                 {:dac-id "dac-m2-1"
                                                  :holder (:pubkey-hex holder)
@@ -306,8 +301,8 @@
 
 (deftest bip038-gate4-l3-server-side-voucher-nullifier-and-cap-prop-test
   (testing "L3: pure reduce-rpc-voucher-charge rejects replayed nullifiers and over-cap spends with counted :diagnose"
-    (let [issuer (gen-kp)
-          holder (gen-kp)
+    (let [issuer (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
           res (tc/quick-check
                30
                (prop/for-all
@@ -353,7 +348,7 @@
       (is (= "vault-create" (get cli-res "cmd")))
       (is (= "v-gate3" (get cli-res "vault_id")))
       (is (= 10000 (get cli-res "amount"))))
-    (let [owner (gen-kp)
+    (let [owner (env2-h/gen-kp-hex)
           st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                              {:epoch 100
                                               :network-uri "devnet.bitecho.org"
@@ -395,10 +390,10 @@
 
 (deftest bip038-gate3-snapshot-sync-vault-spend-dacs-test
   (testing "Gate 3 (L1): signed chain-state-snapshot carries :vault-spend-dacs into holder list --dacs & fails closed on tampering"
-    (let [val1 (gen-kp)
-          val2 (gen-kp)
-          owner (gen-kp)
-          holder (gen-kp)
+    (let [val1 (env2-h/gen-kp-hex)
+          val2 (env2-h/gen-kp-hex)
+          owner (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
           val-id-1 {:pubkey-hex (:pubkey-hex val1) :privkey-bytes (:privkey-bytes val1)}
           val-id-2 {:pubkey-hex (:pubkey-hex val2) :privkey-bytes (:privkey-bytes val2)}
           vdac {:dac-id "vdac-sync-1"
@@ -452,9 +447,9 @@
 
 (deftest bip038-gate3-consensus-vault-receipts-strip-unserializable-shell-keys-test
   (testing "Gate 3 live bugfix: staged :vault-create and :vault-spend-dac-* receipts strip :rng/:sender-pubkey-bytes so Fressian & streamlet/hash-block succeed"
-    (let [owner (gen-kp)
-          holder (gen-kp)
-          recip (gen-kp)
+    (let [owner (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
+          recip (env2-h/gen-kp-hex)
           v1 (crypto/generate-keypair)
           v1p (basalt/bytes->hex (:public v1))
           v2 (crypto/generate-keypair)
@@ -526,9 +521,9 @@
 
 (deftest bip038-gate3-vault-resolves-network-uri-from-config-network-keyword-test
   (testing "Gate 3 live bugfix: vault.cljc resolves :network-uri from [:config :network :devnet] when :network-uri is absent on persisted validator state (ns1..ns3)"
-    (let [owner (gen-kp)
-          holder (gen-kp)
-          recip (gen-kp)
+    (let [owner (env2-h/gen-kp-hex)
+          holder (env2-h/gen-kp-hex)
+          recip (env2-h/gen-kp-hex)
           owner-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                   {:subnet-id "devnet.bitecho.org"})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
@@ -556,7 +551,7 @@
 
 (deftest bip038-gate3-sm-passes-state-network-uri-on-legacy-snapshot-test
   (testing "Gate 3 live bugfix (Axiom L4): sm/handle-event aligns vault.cljc with state-network-uri ('devnet.bitecho.org') even when persisted snapshot has :subnet-id 'global' and no :network-uri/:config"
-    (let [owner (gen-kp)
+    (let [owner (env2-h/gen-kp-hex)
           owner-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                                   {:subnet-id "devnet.bitecho.org"})
                        (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
@@ -573,9 +568,9 @@
 
 (deftest gate-hh2a-vault-dac-pre-unlock-hardening-test
   (let [prov (pqc/default-mldsa65-provider)
-        owner (gen-kp)
-        holder (gen-kp)
-        recip (gen-kp)
+        owner (env2-h/gen-kp-hex)
+        holder (env2-h/gen-kp-hex)
+        recip (env2-h/gen-kp-hex)
         net "devnet.bitecho.org"
         ph (apply str (repeat 64 "c"))
         make-pqc (fn [label]
@@ -771,9 +766,9 @@
 
 (deftest gate-hh2b-vault-dac-l1-l2-l3-and-opt-in-test
   (let [prov (pqc/default-mldsa65-provider)
-        owner (gen-kp)
-        holder (gen-kp)
-        recip (gen-kp)
+        owner (env2-h/gen-kp-hex)
+        holder (env2-h/gen-kp-hex)
+        recip (env2-h/gen-kp-hex)
         net "devnet.bitecho.org"
         ph (apply str (repeat 64 "d"))
         make-pqc (fn [label]

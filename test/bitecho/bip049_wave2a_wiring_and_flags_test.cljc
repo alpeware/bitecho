@@ -15,6 +15,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.rollup :as rollup]
+            [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as receipt]
             [bitecho.physics.storage :as pstorage]
             [bitecho.physics.stream :as pstream]
@@ -40,12 +41,8 @@
 (def ^:private w4-ctx {:w4-ms-members [p-s1 p-s2 p-s3] :threshold 2})
 (def ^:private default-split {:burn-bps 2500 :operator-bps 5000 :subnet-bps 2500 :treasury-principal p-treasury})
 
-(defn- utf8-bytes [s]
-  #?(:clj (.getBytes ^String s "UTF-8")
-     :cljs (.encode (js/TextEncoder.) s)))
-
 (defn- make-chunk [s]
-  (let [bs (utf8-bytes s)]
+  (let [bs (fressian/utf8->bytes s)]
     {:bytes bs :cid (str/lower-case (crypto/sha256-hex bs))}))
 
 (deftest wave1a-flags-quorum-floor-pre-activation-delay-and-escrow-cap-test
@@ -158,7 +155,7 @@
                                    cur-gen (:generation o2)
                                    ev-gen (when (some? bad-offset) (+ cur-gen bad-offset))
                                    send-bad (pstream/transition-stream (:state o2) {:type :send :genesis-cid cid-a :stream-id "st-1"
-                                                                                    :generation ev-gen :plaintext-bytes (utf8-bytes "hi")})
+                                                                                    :generation ev-gen :plaintext-bytes (fressian/utf8->bytes "hi")})
                                    close-bad (pstream/transition-stream (:state o2) {:type :close :genesis-cid cid-a :stream-id "st-1"
                                                                                      :generation ev-gen})]
                                (and (= 2 cur-gen)

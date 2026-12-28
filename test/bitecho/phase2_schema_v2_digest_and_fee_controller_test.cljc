@@ -37,18 +37,17 @@
             [bitecho.fressian :as fressian]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            [clojure.string :as str]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
 (defn- hex64 [seed]
-  (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str seed))))))
+  (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes (str seed)))))
 
 (defn- make-validator-fixture
   [label]
   (let [kp (crypto/generate-keypair label)
-        pub (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub (basalt/bytes->hex (:public kp))
         priv (:private kp)
         b (streamlet/->Block 12 "gen" [] pub 12)
         bh (streamlet/hash-block b)
@@ -343,10 +342,10 @@
                 (let [{:keys [pub priv block-hash base]} (make-validator-fixture "v2-rt")
                       alice-kp (crypto/generate-keypair "rt-alice")
                       bob-kp (crypto/generate-keypair "rt-bob")
-                      alice (str/lower-case (basalt/bytes->hex (:public alice-kp)))
-                      bob (str/lower-case (basalt/bytes->hex (:public bob-kp)))
+                      alice (basalt/bytes->hex (:public alice-kp))
+                      bob (basalt/bytes->hex (:public bob-kp))
                       preimage (crypto/sha256 (fressian/utf8->bytes (str "rt-pre-" lock-amt)))
-                      hl (str/lower-case (basalt/bytes->hex (crypto/sha256 preimage)))
+                      hl (basalt/bytes->hex (crypto/sha256 preimage))
                       ;; Lock a real consensus HTLC via bridge/htlc adapter
                       st-seeded (-> base
                                     (assoc-in [:config :snapshot-schema-version] 2)
@@ -428,8 +427,8 @@
 (deftest bip058-fee-controller-default-off-and-optb-state-machine-wiring-test
   (let [v0-kp (crypto/generate-keypair "optb-v0")
         cust-kp (crypto/generate-keypair "optb-custody")
-        v0 (str/lower-case (basalt/bytes->hex (:public v0-kp)))
-        cust (str/lower-case (basalt/bytes->hex (:public cust-kp)))
+        v0 (basalt/bytes->hex (:public v0-kp))
+        cust (basalt/bytes->hex (:public cust-kp))
         base-ledger {cust (account/map->AccountState {:balance 10000000000 :seq 0 :deps []})
                      v0 (account/map->AccountState {:balance 4500000000 :seq 0 :deps []})}]
     (testing "Pre-Option-B default keeps :fee-controller-enabled? FALSE and state 100% untouched"
@@ -535,7 +534,7 @@
 
     (testing "BIP-058 Option B 4.2e15 atomic sub-unit scale (:sub-units-per-ech 100000, :hard-cap-atomic 4.2e15) (M3)"
       (let [t-kp (crypto/generate-keypair "optb-atomic-treasury")
-            t-pub (str/lower-case (basalt/bytes->hex (:public t-kp)))
+            t-pub (basalt/bytes->hex (:public t-kp))
             atomic-cfg (merge config/default-config
                               config/bip058-testnet-genesis-defaults
                               {:validators [v0]

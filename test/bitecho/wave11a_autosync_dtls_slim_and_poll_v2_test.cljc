@@ -20,7 +20,6 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -30,7 +29,7 @@
   (let [kp (crypto/generate-keypair seed)]
     {:public (:public kp)
      :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
+     :pub-hex (basalt/bytes->hex (:public kp))}))
 
 (defn- make-signed-chain-state-snapshot
   [val-kp target-pubkey nonce fin-epoch]

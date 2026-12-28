@@ -18,14 +18,12 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.state.root :as sroot]
-            [clojure.string :as str]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -36,51 +34,18 @@
              (* (.now js/performance) 1000000.0)
              (* (.now js/Date) 1000000.0))))
 
-(defn- make-ed-kp [seed]
-  (let [kp (crypto/generate-keypair seed)]
-    {:alg :ed25519
-     :public (:public kp)
-     :private (:private kp)
-     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
-
-(defn- make-kem-member [seed]
-  (let [ed (make-ed-kp (str "ed-" seed))
-        xkp (sealed/x25519-keypair-from-seed (crypto/sha256 (fressian/utf8->bytes (str "x-" seed))))
-        d (crypto/sha256 (fressian/utf8->bytes (str "md-" seed)))
-        z (crypto/sha256 (fressian/utf8->bytes (str "mz-" seed)))
-        mkp (pqc/mlkem768-keygen-deterministic (fressian/concat-bytes d z))]
-    {:member-id (:pub-hex ed)
-     :ed ed
-     :x25519-pub (:public xkp)
-     :x25519-priv (:private xkp)
-     :mlkem768-ek (:public-key mkp)
-     :mlkem768-dk (:private-key mkp)}))
-
-(defn- make-signed-qc [val-kps epoch]
-  (let [qc-hash (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes (str "qc-" epoch))))
-        tuple (cap-dl/chain-state-qc-signing-tuple "devnet.bitecho.org" epoch)]
-    {:source :validator
-     :verified? true
-     :epoch epoch
-     :qc-hash qc-hash
-     :signatures (mapv (fn [kp]
-                         {:pubkey (:pub-hex kp)
-                          :sig-alg (:alg kp)
-                          :sig (witness/sign-canonical-witness kp tuple)})
-                       val-kps)}))
-
 (defn- setup-witness-chain
   "Builds two chained Wave 1b descriptors:
    - Epoch 1 committee C_1 covering [313206..313334], :min-key-epoch 1
    - Epoch 2 committee C_2 covering [313340..313468], :min-key-epoch 2 (post-rotation)"
   []
-  (let [v1 (make-ed-kp "val-a1") v2 (make-ed-kp "val-a2") v3 (make-ed-kp "val-a3")
+  (let [v1 (env2-h/make-ed-kp "val-a1") v2 (env2-h/make-ed-kp "val-a2") v3 (env2-h/make-ed-kp "val-a3")
         val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
         gen-cid (apply str (repeat 64 "a"))
         net-uri "devnet.bitecho.org"
         subnet-id "bitecho.org/observability"
         make-cand (fn [seed ecid created expires]
-                    (let [kp (make-ed-kp seed)
+                    (let [kp (env2-h/make-ed-kp seed)
                           base {:schema "bitecho.witness-candidate/v1"
                                 :entity/type :witness/candidate
                                 :network-uri net-uri
@@ -111,8 +76,8 @@
         batch2 (mapv #(make-cand (str "c2-" %) (str "esc2-" %) 313330 313490) (range 5))
         escrows (into {} (map (fn [{:keys [esc]}] [(:escrow-id esc) esc]) (concat batch1 batch2)))
         kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) (concat batch1 batch2)))
-        qc1 (make-signed-qc [v1 v2] 313200)
-        qc2 (make-signed-qc [v1 v2] 313335)
+        qc1 (env2-h/make-signed-qc [v1 v2] 313200)
+        qc2 (env2-h/make-signed-qc [v1 v2] 313335)
         e1 (witness/derive-elected-witness-committee
             (mapv :cand batch1)
             {:network-uri net-uri :subnet-id subnet-id :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
@@ -219,7 +184,7 @@
 
 (deftest s-bip050-r3-sealed-archive-caps-and-reconstruct-range-test
   (testing "P-OBS-4 sealing caps (<= 16 KiB pre-seal, ChaCha20-Poly1305 + suite-v2 KEM), :prev-cid continuity & bounded reconstruct-range"
-    (let [reader (make-kem-member "reader-1")
+    (let [reader (env2-h/make-kem-member "reader-1")
           subnet-id "bitecho.org/observability"
           raw-digest (obs/build-telemetry-digest
                       {:node-id "node-obs-1"
@@ -282,9 +247,9 @@
     (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
                   :cljs (js/Uint8Array. (clj->js (vec (range 32)))))
           ks0 (kp/seal-keystore-edn {:pubkey nil :seed-bytes seed :passphrase "test-pass-1" :created-ms 1})
-          steward (make-ed-kp "steward-1")
-          reader (make-kem-member "arch-reader")
-          auth-reader (make-ed-kp "auth-reader-1")
+          steward (env2-h/make-ed-kp "steward-1")
+          reader (env2-h/make-kem-member "arch-reader")
+          auth-reader (env2-h/make-ed-kp "auth-reader-1")
           wchain (setup-witness-chain)
           subnet-id (:subnet-id wchain)
           policy {:subnet/id subnet-id
@@ -366,7 +331,7 @@
                                :trusted-root-anchors {:network-uri (:net-uri wchain)
                                                       :genesis-validator-committee (:val-pks wchain)}})
           ;; Vault-spend-DAC without principal entitlement MUST fail :forbidden-archival-keybox (Axiom L2)
-          rogue (make-ed-kp "rogue-dac-holder")
+          rogue (env2-h/make-ed-kp "rogue-dac-holder")
           rogue-ent (tarchive/sign-reader-entitlement rogue {:subnet-id subnet-id :epoch-range [1 2] :nonce "nonce-rogue"})
           unauth-res (sb/resolve-decrypt-epoch-key
                       (:state r-ap2) subnet-id 1
@@ -396,9 +361,9 @@
   (testing "Mandatory Wave 1b §5(ii) Non-Backdating Proof & Keybox-First crash recovery (0 double-charges)"
     (let [wchain (setup-witness-chain)
           subnet-id (:subnet-id wchain)
-          reader (make-kem-member "sim-reader")
-          author (make-ed-kp "sim-author")
-          auth-reader (make-ed-kp "sim-reader-auth")
+          reader (env2-h/make-kem-member "sim-reader")
+          author (env2-h/make-ed-kp "sim-author")
+          auth-reader (env2-h/make-ed-kp "sim-reader-auth")
           policy {:subnet/id subnet-id
                   :subnet/gate {:gate/mode :permissioned :gate/trust-anchors #{(:pub-hex auth-reader)}}
                   :subnet/path-acl [{:pattern "telemetry/*" :principal {:type :allowlist :signers #{(:pub-hex auth-reader)}}}]}
@@ -481,8 +446,8 @@
   (testing "Axiom L1: 32-snapshot reconstruct-range achieves <= 500 us/snapshot median marginal verify CPU across JVM & Node"
     (let [wchain (setup-witness-chain)
           subnet-id (:subnet-id wchain)
-          reader (make-kem-member "bench-reader")
-          author (make-ed-kp "bench-author")
+          reader (env2-h/make-kem-member "bench-reader")
+          author (env2-h/make-ed-kp "bench-author")
           n-snaps 32
           chain-snaps
           (loop [i 0 prev nil acc []]
@@ -563,9 +528,9 @@
     (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
                   :cljs (js/Uint8Array. (clj->js (vec (range 32)))))
           ks0 (kp/seal-keystore-edn {:pubkey nil :seed-bytes seed :passphrase "test-pass-hard" :created-ms 1})
-          steward (make-ed-kp "steward-hard")
-          reader (make-kem-member "reader-hard")
-          auth-reader (make-ed-kp "auth-reader-hard")
+          steward (env2-h/make-ed-kp "steward-hard")
+          reader (env2-h/make-kem-member "reader-hard")
+          auth-reader (env2-h/make-ed-kp "auth-reader-hard")
           wchain (setup-witness-chain)
           subnet-id (:subnet-id wchain)
           policy {:subnet/id subnet-id

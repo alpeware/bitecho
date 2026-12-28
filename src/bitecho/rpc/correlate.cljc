@@ -8,7 +8,8 @@
      `(bump-generation state peer-key)`.
    - Bounded by `:max-pending` (default `256`), `0` atoms, `0` wall-clock, `0` SCI/Edamame,
      `0` direct `:diagnostics` updates (emits canonical `bitecho.fx` effects only)."
-  (:require [bitecho.schema :as schema]
+  (:require [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:const default-max-pending
@@ -22,14 +23,6 @@
 (def ^:const default-max-peer-generations
   "Default maximum tracked peer generation entries (idle peers evicted FIFO)."
   4096)
-
-(defn- diag-fx
-  ([code detail] (diag-fx code :error detail))
-  ([code severity detail]
-   (merge {:fx/type :fx/diagnose
-           :code code
-           :severity severity}
-          detail)))
 
 (defn- non-blank-key
   [x]
@@ -68,13 +61,13 @@
   ([state]
    (let [next-gen (inc (long (or (:generation state) 1)))
          dropped (vals (:pending state))
-         fx (into [(diag-fx :rpc-global-generation-bumped :info {:generation next-gen :aborted-count (count dropped)})]
+         fx (into [(fx/diag-fx :rpc-global-generation-bumped :info {:generation next-gen :aborted-count (count dropped)})]
                   (mapcat (fn [entry]
-                            [(diag-fx :rpc-pending-aborted-by-reset
-                                      {:peer-key (:peer-key entry)
-                                       :req-id (:req-id entry)
-                                       :op (:op entry)
-                                       :reason :global-reset})
+                            [(fx/diag-fx :rpc-pending-aborted-by-reset
+                                         {:peer-key (:peer-key entry)
+                                          :req-id (:req-id entry)
+                                          :op (:op entry)
+                                          :reason :global-reset})
                              {:fx/type :fx/emit
                               :topic :rpc/error
                               :peer-key (:peer-key entry)
@@ -86,7 +79,7 @@
   ([state peer-key]
    (let [pk (non-blank-key peer-key)]
      (if-not pk
-       [state [(diag-fx :rpc-invalid-peer-key {:peer-key peer-key})]]
+       [state [(fx/diag-fx :rpc-invalid-peer-key {:peer-key peer-key})]]
        (let [next-pgen (inc (long (get-in state [:peer-generations pk] 1)))
              [to-drop to-keep]
              (reduce-kv (fn [[d k] [p _ :as key-pair] entry]
@@ -95,14 +88,14 @@
                             [d (assoc k key-pair entry)]))
                         [[] {}]
                         (:pending state))
-             fx (into [(diag-fx :rpc-peer-generation-bumped :info
-                                {:peer-key pk :peer-generation next-pgen :aborted-count (count to-drop)})]
+             fx (into [(fx/diag-fx :rpc-peer-generation-bumped :info
+                                   {:peer-key pk :peer-generation next-pgen :aborted-count (count to-drop)})]
                       (mapcat (fn [entry]
-                                [(diag-fx :rpc-pending-aborted-by-reset
-                                          {:peer-key pk
-                                           :req-id (:req-id entry)
-                                           :op (:op entry)
-                                           :reason :peer-reset})
+                                [(fx/diag-fx :rpc-pending-aborted-by-reset
+                                             {:peer-key pk
+                                              :req-id (:req-id entry)
+                                              :op (:op entry)
+                                              :reason :peer-reset})
                                  {:fx/type :fx/emit
                                   :topic :rpc/error
                                   :peer-key pk
@@ -150,13 +143,13 @@
           max-p (long (:max-pending state))]
       (cond
         (or (nil? pk) (nil? rid))
-        [state [(diag-fx :rpc-invalid-call-key {:peer-key (:peer-key event) :req-id (:req-id event)})]]
+        [state [(fx/diag-fx :rpc-invalid-call-key {:peer-key (:peer-key event) :req-id (:req-id event)})]]
 
         (contains? (:pending state) key-pair)
-        [state [(diag-fx :rpc-duplicate-pending-req-id {:peer-key pk :req-id rid})]]
+        [state [(fx/diag-fx :rpc-duplicate-pending-req-id {:peer-key pk :req-id rid})]]
 
         (>= (count (:pending state)) max-p)
-        [state [(diag-fx :rpc-pending-table-full {:peer-key pk :req-id rid :max-pending max-p})]]
+        [state [(fx/diag-fx :rpc-pending-table-full {:peer-key pk :req-id rid :max-pending max-p})]]
 
         :else
         (let [gen-tuple (peer-generation state pk)
@@ -189,16 +182,16 @@
           ev-gen (:generation event)]
       (cond
         (nil? entry)
-        [state [(diag-fx :rpc-unmatched-reply {:peer-key pk :req-id rid})]]
+        [state [(fx/diag-fx :rpc-unmatched-reply {:peer-key pk :req-id rid})]]
 
         ;; Axiom 2852 L1 / Rule 4: :generation MUST be present and match (:gen-tuple entry)!
         (or (nil? ev-gen) (not= ev-gen (:gen-tuple entry)))
         ;; Rule 4 / H2a: stale/missing generation callback NEVER drops or mutates a live pending entry!
-        [state [(diag-fx :rpc-stale-reply-dropped
-                         {:peer-key pk
-                          :req-id rid
-                          :expected-generation (:gen-tuple entry)
-                          :actual-generation ev-gen})]]
+        [state [(fx/diag-fx :rpc-stale-reply-dropped
+                            {:peer-key pk
+                             :req-id rid
+                             :expected-generation (:gen-tuple entry)
+                             :actual-generation ev-gen})]]
 
         :else
         [(update state :pending dissoc key-pair)
@@ -223,12 +216,12 @@
                      [[] {}]
                      (:pending state))
           fx (vec (mapcat (fn [entry]
-                            [(diag-fx :rpc-call-timeout
-                                      {:peer-key (:peer-key entry)
-                                       :req-id (:req-id entry)
-                                       :op (:op entry)
-                                       :deadline-ms (:deadline-ms entry)
-                                       :now-ms now-ms})
+                            [(fx/diag-fx :rpc-call-timeout
+                                         {:peer-key (:peer-key entry)
+                                          :req-id (:req-id entry)
+                                          :op (:op entry)
+                                          :deadline-ms (:deadline-ms entry)
+                                          :now-ms now-ms})
                              {:fx/type :fx/emit
                               :topic :rpc/timeout
                               :peer-key (:peer-key entry)
@@ -244,4 +237,4 @@
     :call/reset-all
     (bump-generation state)
 
-    [state [(diag-fx :rpc-unknown-correlate-event {:event-type (:type event)})]]))
+    [state [(fx/diag-fx :rpc-unknown-correlate-event {:event-type (:type event)})]]))

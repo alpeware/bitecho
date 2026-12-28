@@ -7,7 +7,7 @@
    [bitecho.crypto :as crypto]
    [bitecho.crypto.principal :as principal]
    [bitecho.rpc.envelope-v2 :as env2]
-   [clojure.string :as str]
+   #?(:clj [clojure.string :as str])
    [clojure.test :refer [deftest is testing]]
    [clojure.test.check :as tc]
    [clojure.test.check.generators :as gen]
@@ -72,7 +72,7 @@
   (let [seed #?(:clj (byte-array (map unchecked-byte (range 21 53)))
                 :cljs (js/Uint8Array. (clj->js (vec (range 21 53)))))
         kp (crypto/pure-ed25519-keypair seed)
-        pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
+        pub-hex (basalt/bytes->hex (:public kp))
         pid (principal/canonical-principal-id pub-hex {:allow-v0? true})
         env (make-test-consensus-env2 pid)
         wire-bytes (core-mesh/encode-agent-envelope-wire env)]

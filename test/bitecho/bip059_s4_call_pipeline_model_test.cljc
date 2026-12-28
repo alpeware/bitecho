@@ -27,32 +27,17 @@
   (:require #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.basalt.core :as basalt]
             [bitecho.core.grant :as grant]
-            [bitecho.crypto :as crypto]
             [bitecho.rpc.correlate :as correlate]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.util.bucket :as bucket]
-            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
-
-(defn- kp-from-seed
-  [b]
-  (let [seed #?(:clj (let [bs (byte-array 32)]
-                       (dotimes [i 32] (aset bs i (unchecked-byte (mod (+ b (* i 19)) 256))))
-                       bs)
-                :cljs (let [bs (js/Uint8Array. 32)]
-                        (dotimes [i 32] (aset bs i (mod (+ b (* i 19)) 256)))
-                        bs))
-        kp (crypto/generate-keypair seed)
-        spki-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
-    {:public (:public kp)
-     :private (:private kp)
-     :spki-hex spki-hex}))
+            [clojure.test.check.properties :as prop]
+            #?(:clj [clojure.string :as str])))
 
 (defn- make-paid-service
   [sid mode price recipient]
@@ -244,7 +229,7 @@
 
 (deftest registry-per-service-gen-and-role-gates-test
   (testing "Per-service generation fence isolates siblings; :validator forbidden on core.datalog; Fressian hash invariant"
-    (let [prov (kp-from-seed 11)
+    (let [prov (env2-h/kp-from-seed 11)
           r0 (registry/init-registry {:role :validator})
           svc-d (make-paid-service "core.datalog" :burn 10 (:spki-hex prov))
           [r1 _] (registry/register-service r0 svc-d)
@@ -274,8 +259,8 @@
 
 (deftest pipeline-two-phase-wal-and-crash-recovery-test
   (testing "Two-phase WAL barrier: pre-fsync failure leaves RAM unmutated; post-fsync crash replays cached receipt with 0 double-charge"
-    (let [prov (kp-from-seed 21)
-          caller (kp-from-seed 22)
+    (let [prov (env2-h/kp-from-seed 21)
+          caller (env2-h/kp-from-seed 22)
           st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
                                              :signing-configured? true
                                              :role :node
@@ -406,8 +391,8 @@
 
 (deftest pipeline-devops-ring-full-and-escrow-dual-unpin-test
   (testing "Axiom 2847 M1: :durable-ring fails closed when full; :wal-pinned escrow unpins only past BOTH deadline AND replay window"
-    (let [prov (kp-from-seed 31)
-          caller (kp-from-seed 32)
+    (let [prov (env2-h/kp-from-seed 31)
+          caller (env2-h/kp-from-seed 32)
           st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
                                              :signing-configured? true
                                              :durable-ring-cap 2
@@ -464,8 +449,8 @@
       (is (some #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx-rep)))
 
     ;; Escrow dual-bound auto-unpin & max-pinned-escrows ceiling
-    (let [prov (kp-from-seed 33)
-          caller (kp-from-seed 34)
+    (let [prov (env2-h/kp-from-seed 33)
+          caller (env2-h/kp-from-seed 34)
           st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
                                              :signing-configured? true
                                              :max-pinned-escrows 1
@@ -501,8 +486,8 @@
 
 (deftest prop-pipeline-stateful-model-invariants-test
   (testing "Rule 1: 100-trial stateful command model across lifecycle, paid calls, retries, WAL failures, stale gen & pruning"
-    (let [prov (kp-from-seed 41)
-          caller (kp-from-seed 42)
+    (let [prov (env2-h/kp-from-seed 41)
+          caller (env2-h/kp-from-seed 42)
           svc-spec (make-paid-service "core.datalog" :burn 10 (:spki-hex prov))
           res
           (tc/quick-check
@@ -636,8 +621,8 @@
 
 (deftest service-gateway-h2a-h3-h5-regressions-test
   (testing "H2a stale-gen leaves live lease intact; H3 no spent double-subtraction; H5 bounded pinned escrows & safe channel prune"
-    (let [prov (kp-from-seed 51)
-          caller (kp-from-seed 52)
+    (let [prov (env2-h/kp-from-seed 51)
+          caller (env2-h/kp-from-seed 52)
           gw0 (gw/init-gateway-state {:provider-principal (:spki-hex prov)
                                       :signing-configured? true
                                       :max-pinned-escrows 1})
@@ -698,8 +683,8 @@
 
 (deftest s4a1-r2-concurrent-burn-and-cold-hwm-accounting-test
   (testing "Nexus H1: two concurrent :burn reserves acked out-of-order + WAL replay never drop spend or regress seq"
-    (let [prov (kp-from-seed 61)
-          caller (kp-from-seed 62)
+    (let [prov (env2-h/kp-from-seed 61)
+          caller (env2-h/kp-from-seed 62)
           st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov) :signing-configured? true})
           svc-spec (make-paid-service "core.datalog" :burn 40 (:spki-hex prov))
           [st1 _] (pipeline/register-service st0 svc-spec)
@@ -748,8 +733,8 @@
       (is (= 80 (get-in (:state boot-12) [:channel-hwm "ch-b" :spent])))))
 
   (testing "Lumen H1: Cold :channel-hwm preserves core-spent floor in BOTH pipeline & service_gateway (no overdraw)"
-    (let [prov (kp-from-seed 63)
-          caller (kp-from-seed 64)
+    (let [prov (env2-h/kp-from-seed 63)
+          caller (env2-h/kp-from-seed 64)
           ;; Pipeline cold HWM with raw-cap=100, pre-spent=40, price=35
           p0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov) :signing-configured? true})
           [p1 _] (pipeline/register-service p0 (make-paid-service "core.datalog" :escrow 35 (:spki-hex prov)))
@@ -810,8 +795,8 @@
 
 (deftest s4a1-r2-grant-budget-window-spoof-and-caps-test
   (testing "Nexus H2/H3/M1/M2/M3/L1/L2 + Axiom L1/L2 + Lumen M1/M2/L1 fail-closed regressions"
-    (let [prov (kp-from-seed 65)
-          caller (kp-from-seed 66)
+    (let [prov (env2-h/kp-from-seed 65)
+          caller (env2-h/kp-from-seed 66)
           st0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
                                              :signing-configured? true
                                              :durable-ring-cap 1
