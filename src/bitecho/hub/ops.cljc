@@ -225,12 +225,7 @@
          merged-diags (merge (or (:diagnostics state) {})
                              (or (:conn-diagnostics state) {}))
          dt (merge initial-delivery-telemetry (or (:delivery-telemetry state) {}))
-         ev-by-reason (merge (:evicted-by-reason initial-delivery-telemetry)
-                             (or (:evicted-by-reason dt) {}))
-         rx-not-emitted (merge (:received-but-not-emitted initial-delivery-telemetry)
-                               (or (:received-but-not-emitted dt) {}))
-         fanout (merge (:fanout initial-delivery-telemetry)
-                       (or (:fanout dt) {}))
+         m-dt #(kw-map->snake-str-map (merge (% initial-delivery-telemetry) (% dt)))
          ring-buf (vec (or (:ring-buffer dt) []))
          eff-now (long (or now-ms (:now-ms state) 0))
          unacked-aged (compute-unacked-aged-count state eff-now)
@@ -238,20 +233,21 @@
                                   "acked" (long (or (:acked dt) 0))
                                   "unacked_aged" unacked-aged
                                   "unacked_age_threshold_ms" (long (or (:unacked-age-threshold-ms state) default-unacked-age-threshold-ms))
-                                  "evicted_by_reason" (kw-map->snake-str-map ev-by-reason)
-                                  "received_but_not_emitted" (kw-map->snake-str-map rx-not-emitted)
-                                  "fanout" (kw-map->snake-str-map fanout)
+                                  "evicted_by_reason" (m-dt :evicted-by-reason)
+                                  "received_but_not_emitted" (m-dt :received-but-not-emitted)
+                                  "fanout" (m-dt :fanout)
                                   "ring_buffer_count" (count ring-buf)
                                   "ring_buffer_max" delivery-ring-max-entries}
+         wvd (:wire-version-diagnostics state)
          wire-proto {"version" common/current-wire-version
                      "min_supported" common/min-supported-wire-version
                      "max_supported" common/max-supported-wire-version
-                     "unsupported_dropped" (get-in state [:wire-version-diagnostics :unsupported-dropped] 0)
-                     "last_unsupported_version" (get-in state [:wire-version-diagnostics :last-unsupported-version])
+                     "unsupported_dropped" (or (:unsupported-dropped wvd) 0)
+                     "last_unsupported_version" (:last-unsupported-version wvd)
                      "wire_format" common/current-wire-format
                      "supported_formats" ["fressian-v1"]
-                     "unsupported_format_dropped" (get-in state [:wire-version-diagnostics :unsupported-format-dropped] 0)
-                     "last_unsupported_format" (get-in state [:wire-version-diagnostics :last-unsupported-format])}
+                     "unsupported_format_dropped" (or (:unsupported-format-dropped wvd) 0)
+                     "last_unsupported_format" (:last-unsupported-format wvd)}
          eff-rctx (merge {:runtime #?(:clj :jvm :cljs :nodejs)
                           :now-ms eff-now
                           :version config/version
@@ -278,16 +274,15 @@
                               "faucet_spend_dacs" (->> (vals (:faucet-spend-dacs state {}))
                                                        (sort-by #(str (:dac-id %)))
                                                        (mapv (fn [d]
-                                                               (let [drawn (long (or (:drawn d) 0))
-                                                                     rem-cap (hub-econ/faucet-spend-dac-remaining-cap d)]
-                                                                 (cond-> {"dac_id" (:dac-id d)
-                                                                          "drawn" drawn}
-                                                                   (:vault-id d) (assoc "vault_id" (:vault-id d))
-                                                                   (some? (:cap d)) (assoc "cap" (:cap d))
-                                                                   (some? rem-cap) (assoc "remaining_cap" rem-cap)
-                                                                   (:network-uri d) (assoc "network_uri" (:network-uri d))
-                                                                   (:faucet-url d) (assoc "faucet_url" (:faucet-url d)))))))
+                                                               (into {"dac_id" (:dac-id d) "drawn" (long (or (:drawn d) 0))}
+                                                                     (keep (fn [[k v]] (when (some? v) [k v])))
+                                                                     [["vault_id" (:vault-id d)]
+                                                                      ["cap" (:cap d)]
+                                                                      ["remaining_cap" (hub-econ/faucet-spend-dac-remaining-cap d)]
+                                                                      ["network_uri" (:network-uri d)]
+                                                                      ["faucet_url" (:faucet-url d)]]))))
                               "revoked_dacs_count" (count (:revoked-dacs state #{}))
+                              "grant_revocations_count" (count (get-in state [:grant-revocations :revoked-ids]))
                               "directory_cache_count" (count (:directory-cache state {}))
                               "escrows_count" (count (:escrows state {}))
                               "accounting" {"scope" "local-non-consensus"
@@ -297,13 +292,14 @@
                               "p2p_legs" (p2p-ring/project-p2p-legs state eff-rctx)
                               "subnet_keybox_status" (p2p-ring/project-subnet-keybox-status state eff-rctx)
                               "wire_protocol" wire-proto
-                              "envelope_v2" {"env2_tx_count" (long (or (get combined-diags :env2-tx-count) 0))
-                                             "env2_rx_count" (long (or (get combined-diags :env2-rx-count) 0))
-                                             "env2_rejected_count" (long (or (get combined-diags :env2-rejected-count) 0))
-                                             "env2_v1_wire_retired_count" (long (or (get combined-diags :env2-v1-wire-retired) 0))
-                                             "env2_forbidden_wire_backref" (long (or (get combined-diags :env2-forbidden-wire-backref) 0))
-                                             "env2_sign_failed" (long (or (get combined-diags :env2-sign-failed) 0))
-                                             "wire_bounds_exceeded" (long (or (get combined-diags :wire-bounds-exceeded) 0))}})
+                              "envelope_v2" (let [cd #(long (or (get combined-diags %) 0))]
+                                              {"env2_tx_count" (cd :env2-tx-count)
+                                               "env2_rx_count" (cd :env2-rx-count)
+                                               "env2_rejected_count" (cd :env2-rejected-count)
+                                               "env2_v1_wire_retired_count" (cd :env2-v1-wire-retired)
+                                               "env2_forbidden_wire_backref" (cd :env2-forbidden-wire-backref)
+                                               "env2_sign_failed" (cd :env2-sign-failed)
+                                               "wire_bounds_exceeded" (cd :wire-bounds-exceeded)})})
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))
                 (:lan-ip state) (assoc "lan_ip" (:lan-ip state))
@@ -1991,6 +1987,7 @@
             verified-subnets (verified-member-subnets-for-peer state sender)
             rev-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
                                       (:revoked-principals state)
+                                      (:revoked-dacs state)
                                       (get-in state [:grant-revocations :revoked-ids])))
             opt-st #(or (% opts) (% state))
             admit-ev {:type :admit-req

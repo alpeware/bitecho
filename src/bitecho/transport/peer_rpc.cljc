@@ -535,29 +535,10 @@
       (when (and (map? rot-reg) (map? peers))
         (some (fn [[k v]] (when (principal/principal-equal? auth-pk k rot-reg) v)) peers))))
 
-(def ^:private grant-kw-keys #{:bitecho/type :grant/kind :kind :signer-alg :context :sig-alg})
-
-(defn- ->kw
-  [x]
-  (if (string? x)
-    (some-> x str/trim (str/replace #"^:" "") not-empty keyword)
-    x))
-
 (defn normalize-wire-grant-v1
-  "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1` maps."
+  "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1` / `:grant-revocation-v1` maps."
   [x]
-  (cond
-    (map? x)
-    (reduce-kv
-     (fn [acc k v]
-       (let [k' (if (string? k) (->kw (str/replace k "_" "-")) k)]
-         (assoc acc k' (cond
-                         (= :grant/ops k') (if (coll? v) (into #{} (map ->kw) v) v)
-                         (grant-kw-keys k') (->kw v)
-                         :else (normalize-wire-grant-v1 v)))))
-     {} x)
-    (sequential? x) (mapv normalize-wire-grant-v1 x)
-    :else x))
+  (grant/normalize-wire-grant-v1 x))
 
 (defn verify-peer-rpc-grant
   "Cryptographically verifies a signed `:grant-v1` (`0x03` ML-DSA-65 or `0x04` Multisig)
@@ -608,7 +589,7 @@
     {:ok? false :error :plugin-wire-dac-rejected}
     (let [san (dissoc raw-cred :verified? "verified?" :subject "subject" :plugin-scopes "plugin-scopes")]
       (cond
-        (= :grant-v1 (->kw (or (:bitecho/type san) (get san "bitecho/type"))))
+        (= :grant-v1 (:bitecho/type (grant/normalize-wire-grant-v1 {:bitecho/type (or (:bitecho/type san) (get san "bitecho/type"))})))
         (verify-peer-rpc-grant san opts)
 
         (:require-pqc? opts)

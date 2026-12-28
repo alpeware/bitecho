@@ -15,6 +15,7 @@
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -30,6 +31,11 @@
 
 (def ^:private bytes? fressian/bytes?)
 (def ^:private inc0 (fnil inc 0))
+
+(defn- effective-revoked-ids
+  [state]
+  (into (set (or (:revoked-dac-ids state) #{}))
+        (get-in state [:grant-revocations :revoked-ids])))
 
 (defn- normalize-hex
   [s]
@@ -490,7 +496,7 @@
                                        matching-rules))
             eff-anchors (into (set anchors) rule-signers)
             cur-ep (or (:epoch event) (:current-epoch event))
-            revoked (:revoked-dac-ids state)]
+            revoked (effective-revoked-ids state)]
         (when (and path-ok?
                    (data/verify-anchor-dac dac sender eff-anchors cur-ep revoked))
           {:admitted? true :member sender})))))
@@ -579,14 +585,14 @@
 
         :dac
         (if (and sender (or (principal-in-set? sender anchors rot-reg)
-                            (verify-dac-credential (:dac event) sender anchors (:epoch event) (:revoked-dac-ids state))))
+                            (verify-dac-credential (:dac event) sender anchors (:epoch event) (effective-revoked-ids state))))
           {:admitted? true :member sender}
           {:admitted? false :error :invalid-or-missing-dac})
 
         :mtls-cert
         (let [cert-pub (normalize-hex (or (:mtls-client-pubkey event) sender))]
           (if (and cert-pub (or (principal-in-set? cert-pub anchors rot-reg)
-                                (verify-dac-credential (:dac event) cert-pub anchors (:epoch event) (:revoked-dac-ids state))))
+                                (verify-dac-credential (:dac event) cert-pub anchors (:epoch event) (effective-revoked-ids state))))
             {:admitted? true :member cert-pub}
             {:admitted? false :error :mtls-admission-denied}))
 
@@ -621,6 +627,7 @@
                      :policy policy
                      :data (data/init-data-state opts)
                      :admitted-members anchors
+                     :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations opts))
                      :leader-election le-state
                      :burned-ech 0
                      :physics-receipt-policy (receipt/init-physics-receipt-policy (or (:physics-receipt-policy opts) {}))
@@ -646,45 +653,37 @@
    (pointer-verify-ctx instance admitted-member now-ms nil))
   ([instance admitted-member now-ms event]
    (let [policy (:policy instance)
+         gate (:subnet/gate policy)
          le (:leader-election instance)
-         anchors (set (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
-         event-admitted (cond-> (set (:admitted-members instance anchors))
-                          admitted-member (conj admitted-member))
+         anchors (set (map normalize-hex (or (:gate/trust-anchors gate) #{})))
          dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
          cur-ep (or (:epoch event) (:current-epoch event))
-         revoked (:revoked-dac-ids instance)
+         revoked (effective-revoked-ids instance)
          rot-reg (or (:rotation-registry instance) (:rotation-registry event))
-         circle-signers (resolve-circle-signers-map instance)]
+         circle-signers (resolve-circle-signers-map instance)
+         mldsa-pks (or (:trusted-mldsa65-pubkeys instance) (:gate/trusted-mldsa65-pubkeys gate))
+         acme (:gate/acme-thumbprint gate)
+         dac-caps (:gate/allowed-dac-capabilities gate)]
      (cond-> {:subnet (:subnet/id policy)
               :path-acl (or (:subnet/path-acl policy) [])
               :trust-anchors anchors
-              :admitted-members event-admitted
-              :governance (get-in policy [:subnet/gate :gate/governance])
+              :admitted-members (cond-> (set (:admitted-members instance anchors)) admitted-member (conj admitted-member))
+              :governance (:gate/governance gate)
               :leader-pubkeys anchors
-              :current-leader (when le (:leader-id le))
-              :min-leader-term (when le (:term le))
+              :current-leader (:leader-id le)
+              :min-leader-term (:term le)
               :blobs (get-in instance [:data :blobs])
               :now-ms now-ms}
        (map? rot-reg) (assoc :rotation-registry rot-reg)
-       (seq circle-signers)
-       (assoc :circle-signers circle-signers)
-       (get-in policy [:subnet/gate :gate/acme-thumbprint])
-       (assoc :acme-thumbprint (get-in policy [:subnet/gate :gate/acme-thumbprint]))
-       (get-in policy [:subnet/gate :gate/allowed-dac-capabilities])
-       (assoc :allowed-dac-capabilities (get-in policy [:subnet/gate :gate/allowed-dac-capabilities]))
-       (seq (:subnet/hosted-subnets policy))
-       (assoc :hosted-subnets (into #{} (map str) (:subnet/hosted-subnets policy)))
-       (seq (or (:trusted-mldsa65-pubkeys instance)
-                (get-in policy [:subnet/gate :gate/trusted-mldsa65-pubkeys])))
-       (assoc :trusted-mldsa65-pubkeys
-              (or (:trusted-mldsa65-pubkeys instance)
-                  (get-in policy [:subnet/gate :gate/trusted-mldsa65-pubkeys])))
-       (boolean (or (:require-pqc-identity? instance)
-                    (get-in policy [:subnet/gate :gate/require-pqc-identity?])))
-       (assoc :require-pqc-identity? true)
+       (seq circle-signers) (assoc :circle-signers circle-signers)
+       acme (assoc :acme-thumbprint acme)
+       dac-caps (assoc :allowed-dac-capabilities dac-caps)
+       (seq (:subnet/hosted-subnets policy)) (assoc :hosted-subnets (into #{} (map str) (:subnet/hosted-subnets policy)))
+       (seq mldsa-pks) (assoc :trusted-mldsa65-pubkeys mldsa-pks)
+       (or (:require-pqc-identity? instance) (:gate/require-pqc-identity? gate)) (assoc :require-pqc-identity? true)
        dac (assoc :dac dac)
        (some? cur-ep) (assoc :current-epoch cur-ep)
-       (set? revoked) (assoc :revoked-dac-ids revoked)))))
+       (or (set? (:revoked-dac-ids instance)) (seq revoked)) (assoc :revoked-dac-ids revoked)))))
 
 ;; =============================================================================
 ;; 3. Child State-Root Anchoring (Milestone 12 / UNIFICATION.md §§4-6)
@@ -799,26 +798,20 @@
                               (= child-sid (str (:child-subnet decoded)))
                               (= (str (:pointer/subnet pointer)) (str (:parent-subnet decoded))))
                    {:ok? false :error :invalid-state-root-blob}
-                   (let [prev-decoded (when prev-anchor-entry
+                   (let [pb (:blob prev-anchor-entry)
+                         prev-decoded (when prev-anchor-entry
                                         (cond
                                           (map? (:state-root prev-anchor-entry)) (:state-root prev-anchor-entry)
                                           (integer? (:child-epoch prev-anchor-entry)) prev-anchor-entry
-                                          (integer? (get-in prev-anchor-entry [:blob :child-epoch])) (:blob prev-anchor-entry)
-                                          :else (let [bs (or (get-in prev-anchor-entry [:blob :bytes])
-                                                             (get-in prev-anchor-entry [:blob :blob/bytes])
-                                                             (:bytes prev-anchor-entry)
-                                                             (:blob/bytes prev-anchor-entry))]
+                                          (integer? (:child-epoch pb)) pb
+                                          :else (when-let [bs (or (:bytes pb) (:blob/bytes pb) (:bytes prev-anchor-entry) (:blob/bytes prev-anchor-entry))]
                                                   (when (bytes? bs)
                                                     (try (fressian/decode-wire bs) (catch #?(:clj Exception :cljs :default) _ nil))))))
                          prev-epoch (when (and (map? prev-decoded) (integer? (:child-epoch prev-decoded)))
                                       (long (:child-epoch prev-decoded)))
                          prev-cid (when prev-anchor-entry
-                                    (normalize-hex (or (get-in prev-anchor-entry [:blob :blob/cid])
-                                                       (get-in prev-anchor-entry [:blob :cid])
-                                                       (:blob/cid prev-anchor-entry)
-                                                       (:cid prev-anchor-entry)
-                                                       (get-in prev-anchor-entry [:pointer :pointer/target])
-                                                       (:target prev-anchor-entry))))
+                                    (normalize-hex (or (:blob/cid pb) (:cid pb) (:blob/cid prev-anchor-entry) (:cid prev-anchor-entry)
+                                                       (get-in prev-anchor-entry [:pointer :pointer/target]) (:target prev-anchor-entry))))
                          curr-epoch (long (or (:child-epoch decoded) -1))
                          curr-prev-cid (when-let [p (:prev-anchor-cid decoded)] (normalize-hex p))]
                      (cond
@@ -841,6 +834,19 @@
                         :child-epoch curr-epoch
                         :anchor-seq (long (:anchor-seq decoded 0))
                         :state-root decoded}))))))))))))
+
+(defn- apply-subnet-anchor
+  [inst sid policy anc-cfg creds next-epoch now-ms]
+  (let [parent-sid (or (:parent-subnet creds) (:anchoring/parent-subnet anc-cfg) (:subnet/parent-id policy) "global")
+        anchor (build-subnet-anchor inst (assoc creds :parent-subnet parent-sid :child-epoch next-epoch :now-ms now-ms))
+        sr (:state-root anchor)
+        inst' (assoc inst :anchoring-state {:last-anchor-seq (long (:anchor-seq sr))
+                                            :last-child-epoch (long (:child-epoch sr))
+                                            :last-anchor-cid (get-in anchor [:blob :blob/cid])
+                                            :last-merkle-root (:merkle-root sr)})
+        eff {:effect :anchor-to-parent :child-subnet sid :parent-subnet parent-sid
+             :blob (:blob anchor) :pointer (:pointer anchor) :state-root sr}]
+    {:state inst' :applied? true :anchor anchor :effects [eff]}))
 
 (defn reduce-subnet
   "Pure Sans-IO unified Subnet reducer (`Gate -> Economy -> Replication`):
@@ -866,6 +872,34 @@
            :applied? true
            :effects (:effects le-res)})
         {:state instance :applied? false :effects []})
+
+      :grant-revocation
+      (let [norm-rev (grant/normalize-wire-grant-v1 (or (:revocation event) (:grant-revocation event)))
+            pinned (into (set (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
+                         (keep normalize-hex (:pinned-anchors event)))
+            net-uri (or (:network-uri event) (:network-uri instance) (:subnet/network-uri policy))
+            gen-cid (or (:genesis-cid event) (:network-genesis-cid instance))
+            rot-reg (or (:rotation-registry instance) (:rotation-registry event))
+            opts (cond-> {:finalized-epoch (or (:finalized-epoch event) (:epoch event) (:current-epoch event)
+                                               (:current-epoch instance) (:epoch instance))
+                          :pinned-anchors pinned :subnet sid
+                          :require-pqc-identity? (boolean (or (:require-pqc-identity? event) (:require-pqc-identity? instance)
+                                                              (get-in policy [:subnet/gate :gate/require-pqc-identity?])))}
+                   (string? net-uri) (assoc :network-uri net-uri)
+                   (and (string? gen-cid) (not (str/blank? gen-cid))) (assoc :genesis-cid gen-cid)
+                   (map? rot-reg) (assoc :rotation-registry rot-reg)
+                   (map? (:target-grant event)) (assoc :target-grant (:target-grant event)))
+            {:keys [ok? state status error revocation effects]}
+            (grant/apply-grant-revocation (:grant-revocations instance) norm-rev opts)
+            fxs (vec effects)
+            inst-diag (reduce #(if (and (= :fx/diagnose (:fx/type %2)) (keyword? (:code %2)))
+                                 (update-in %1 [:diagnostics (:code %2)] inc0) %1)
+                              instance fxs)]
+        (if ok?
+          (let [gid (or (:grant/id revocation) (:grant/id norm-rev))]
+            {:state (-> inst-diag (assoc :grant-revocations state) (update :revoked-dac-ids (fnil conj #{}) gid))
+             :applied? true :status status :grant-id gid :effects fxs})
+          {:state inst-diag :applied? false :error error :effects fxs}))
 
       ;; Data / Pointer operations go through Gate -> Economy -> Replication
       (let [adm (check-gate-admission policy instance event)]
@@ -1063,40 +1097,17 @@
                                         anc-cfg (get-in policy [:subnet/anchoring])
                                         anc-trigger (or (:trigger anc-cfg) (:anchoring/trigger anc-cfg) (:anchoring/cadence anc-cfg))
                                         creds (or (:anchoring-creds inst2) anc-cfg)
-                                        anchor-effs (if (and (= anc-trigger :on-change)
-                                                             (or (:authority-privkey creds) (:quorum-signers creds)))
-                                                      (let [curr-root (data/compute-merkle-root inst2 sid now-ms)
-                                                            prev-root (get-in inst2 [:anchoring-state :last-merkle-root])]
-                                                        (if (= curr-root prev-root)
-                                                          []
-                                                          (let [parent-sid (or (:parent-subnet creds)
-                                                                               (:anchoring/parent-subnet anc-cfg)
-                                                                               (:subnet/parent-id policy)
-                                                                               "global")
-                                                                next-epoch (inc (long (or (get-in inst2 [:anchoring-state :last-child-epoch]) 0)))
-                                                                anchor (build-subnet-anchor inst2 (merge creds
-                                                                                                         {:parent-subnet parent-sid
-                                                                                                          :child-epoch next-epoch
-                                                                                                          :now-ms now-ms}))]
-                                                            [{:effect :anchor-to-parent
-                                                              :child-subnet sid
-                                                              :parent-subnet parent-sid
-                                                              :blob (:blob anchor)
-                                                              :pointer (:pointer anchor)
-                                                              :state-root (:state-root anchor)}])))
-                                                      [])
-                                        inst3 (if (seq anchor-effs)
-                                                (let [a-eff (first anchor-effs)
-                                                      sr (:state-root a-eff)]
-                                                  (-> inst2
-                                                      (assoc-in [:anchoring-state :last-anchor-seq] (long (:anchor-seq sr)))
-                                                      (assoc-in [:anchoring-state :last-child-epoch] (long (:child-epoch sr)))
-                                                      (assoc-in [:anchoring-state :last-anchor-cid] (get-in a-eff [:blob :blob/cid]))
-                                                      (assoc-in [:anchoring-state :last-merkle-root] (:merkle-root sr))))
-                                                inst2)]
-                                    {:state inst3
+                                        anc-res (when (and (= anc-trigger :on-change)
+                                                           (or (:authority-privkey creds) (:quorum-signers creds))
+                                                           (not= (data/compute-merkle-root inst2 sid now-ms)
+                                                                 (get-in inst2 [:anchoring-state :last-merkle-root])))
+                                                  (apply-subnet-anchor
+                                                   inst2 sid policy anc-cfg creds
+                                                   (inc (long (or (get-in inst2 [:anchoring-state :last-child-epoch]) 0)))
+                                                   now-ms))]
+                                    {:state (or (:state anc-res) inst2)
                                      :applied? true
-                                     :effects (into (conj (vec (:effects res)) rep-eff) anchor-effs)})
+                                     :effects (into (conj (vec (:effects res)) rep-eff) (:effects anc-res))})
                                   ;; "subnet/policy" cannot be tombstoned and must have its target Blob present & valid BEFORE recording Pointer!
                                   (if (nil? (:pointer/target valid-ptr))
                                     (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
@@ -1177,71 +1188,31 @@
 
                   :anchor-subnet
                   (let [anc-cfg (get-in policy [:subnet/anchoring])
-                        creds (merge anc-cfg (:anchoring-creds inst1) event)
-                        parent-sid (or (:parent-subnet creds)
-                                       (:anchoring/parent-subnet anc-cfg)
-                                       (:subnet/parent-id policy)
-                                       "global")]
+                        creds (merge anc-cfg (:anchoring-creds inst1) event)]
                     (if-not (or (:authority-privkey creds) (:quorum-signers creds))
-                      (let [diag {:effect :diagnose :reason :missing-anchoring-credentials :subnet sid}]
-                        {:state inst1 :applied? false :error :missing-anchoring-credentials :effects [diag]})
-                      (let [next-epoch (long (or (:child-epoch event)
-                                                 (inc (long (or (get-in inst1 [:anchoring-state :last-child-epoch]) 0)))))
-                            anchor (build-subnet-anchor inst1 (merge creds
-                                                                     {:parent-subnet parent-sid
-                                                                      :child-epoch next-epoch
-                                                                      :now-ms now-ms}))
-                            sr (:state-root anchor)
-                            inst2 (-> inst1
-                                      (assoc-in [:anchoring-state :last-anchor-seq] (long (:anchor-seq sr)))
-                                      (assoc-in [:anchoring-state :last-child-epoch] (long (:child-epoch sr)))
-                                      (assoc-in [:anchoring-state :last-anchor-cid] (:blob/cid (:blob anchor)))
-                                      (assoc-in [:anchoring-state :last-merkle-root] (:merkle-root sr)))
-                            eff {:effect :anchor-to-parent
-                                 :child-subnet sid
-                                 :parent-subnet parent-sid
-                                 :blob (:blob anchor)
-                                 :pointer (:pointer anchor)
-                                 :state-root sr}]
-                        {:state inst2 :applied? true :anchor anchor :effects [eff]})))
+                      {:state inst1 :applied? false :error :missing-anchoring-credentials
+                       :effects [{:effect :diagnose :reason :missing-anchoring-credentials :subnet sid}]}
+                      (apply-subnet-anchor
+                       inst1 sid policy anc-cfg creds
+                       (long (or (:child-epoch event)
+                                 (inc (long (or (get-in inst1 [:anchoring-state :last-child-epoch]) 0)))))
+                       now-ms)))
 
                   :epoch-tick
                   (let [anc-cfg (get-in policy [:subnet/anchoring])
                         cadence (or (:cadence anc-cfg) (:anchoring/cadence anc-cfg) (:trigger anc-cfg))
-                        creds (merge anc-cfg (:anchoring-creds inst1))]
+                        creds (merge anc-cfg (:anchoring-creds inst1))
+                        last-ep (long (or (get-in inst1 [:anchoring-state :last-child-epoch]) 0))
+                        next-epoch (long (or (:epoch event) (inc last-ep)))
+                        interval (if (= cadence :on-change)
+                                   1
+                                   (long (or (:interval-epochs event) (:interval-epochs anc-cfg) (:anchoring/interval-epochs anc-cfg) 1)))]
                     (if (and (contains? #{:epoch-tick :epoch :on-change} cadence)
-                             (or (:authority-privkey creds) (:quorum-signers creds)))
-                      (let [interval (if (= cadence :on-change)
-                                       1
-                                       (long (or (:interval-epochs event) (:interval-epochs anc-cfg) (:anchoring/interval-epochs anc-cfg) 1)))
-                            curr-root (data/compute-merkle-root inst1 sid now-ms)
-                            prev-root (get-in inst1 [:anchoring-state :last-merkle-root])
-                            last-ep (long (or (get-in inst1 [:anchoring-state :last-child-epoch]) 0))
-                            next-epoch (long (or (:epoch event) (inc last-ep)))]
-                        (if (and (>= (- next-epoch last-ep) interval)
-                                 (not= curr-root prev-root))
-                          (let [parent-sid (or (:parent-subnet creds)
-                                               (:anchoring/parent-subnet anc-cfg)
-                                               (:subnet/parent-id policy)
-                                               "global")
-                                anchor (build-subnet-anchor inst1 (merge creds
-                                                                         {:parent-subnet parent-sid
-                                                                          :child-epoch next-epoch
-                                                                          :now-ms now-ms}))
-                                sr (:state-root anchor)
-                                inst2 (-> inst1
-                                          (assoc-in [:anchoring-state :last-anchor-seq] (long (:anchor-seq sr)))
-                                          (assoc-in [:anchoring-state :last-child-epoch] (long (:child-epoch sr)))
-                                          (assoc-in [:anchoring-state :last-anchor-cid] (:blob/cid (:blob anchor)))
-                                          (assoc-in [:anchoring-state :last-merkle-root] (:merkle-root sr)))
-                                eff {:effect :anchor-to-parent
-                                     :child-subnet sid
-                                     :parent-subnet parent-sid
-                                     :blob (:blob anchor)
-                                     :pointer (:pointer anchor)
-                                     :state-root sr}]
-                            {:state inst2 :applied? true :anchor anchor :effects [eff]})
-                          {:state inst1 :applied? false :effects []}))
+                             (or (:authority-privkey creds) (:quorum-signers creds))
+                             (>= (- next-epoch last-ep) interval)
+                             (not= (data/compute-merkle-root inst1 sid now-ms)
+                                   (get-in inst1 [:anchoring-state :last-merkle-root])))
+                      (apply-subnet-anchor inst1 sid policy anc-cfg creds next-epoch now-ms)
                       {:state inst1 :applied? false :effects []}))
 
                   (let [diag {:effect :diagnose :reason :unknown-subnet-event :subnet sid :event-type etype}]
@@ -1260,67 +1231,46 @@
   ([pop-m opts]
    (try
      (let [allow-v0? (not (boolean (:require-pqc-identity? opts)))
-           domain (str/lower-case (str/trim (str (or (:domain pop-m) "bitecho.org"))))
-           nick (str/lower-case (str/trim (str (:nickname pop-m))))
-           raw-pk (:pubkey pop-m)
-           v1-pk (when (and (string? raw-pk) (str/starts-with? (str/lower-case (str/trim raw-pk)) "echp1"))
-                   (let [r (principal/normalize-id raw-pk {:allow-v0? false})]
-                     (when (:ok? r) (:principal-id r))))
-           agent-pub (or v1-pk (normalize-hex raw-pk))
+           lc-trim #(str/lower-case (str/trim (str %)))
+           norm-pk (fn [raw]
+                     (let [v1 (when (and (string? raw) (str/starts-with? (lc-trim raw) "echp1"))
+                                (let [r (principal/normalize-id raw {:allow-v0? false})]
+                                  (when (:ok? r) (:principal-id r))))]
+                       [(or v1 (normalize-hex raw)) (some? v1)]))
+           verify-sig (fn [pub v1? pproof sig-hex canon-bytes]
+                        (cond
+                          (and (string? pub) (map? pproof))
+                          (let [ver (principal/verify-principal-proof
+                                     pub canon-bytes pproof (pqc/default-mldsa65-provider)
+                                     {:context :pointer :allow-v0? allow-v0?})]
+                            (and (true? (:ok? ver))
+                                 (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+                          (and allow-v0? (not v1?) pub (string? sig-hex))
+                          (let [pb (basalt/hex->bytes pub) sb (basalt/hex->bytes sig-hex)]
+                            (boolean (and pb sb (crypto/verify pb canon-bytes sb))))
+
+                          :else false))
+           domain (lc-trim (or (:domain pop-m) "bitecho.org"))
+           nick (lc-trim (:nickname pop-m))
+           [agent-pub v1-pk?] (norm-pk (:pubkey pop-m))
            hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
            ep (long (or (:epoch pop-m) 0))
            raw-prev (:prev-pubkey pop-m)
-           prev-v1 (when (and (string? raw-prev) (str/starts-with? (str/lower-case (str/trim raw-prev)) "echp1"))
-                     (let [r (principal/normalize-id raw-prev {:allow-v0? false})]
-                       (when (:ok? r) (:principal-id r))))
-           prev-pub (or prev-v1 (normalize-hex raw-prev))
+           [prev-pub prev-v1?] (norm-pk raw-prev)
            rot-sig (:rotation-signature pop-m)
            rot-pproof (or (:rotation-principal-proof pop-m) (get pop-m "rotation_principal_proof"))
-           suites (:crypto-suites pop-m)
-           suites-str (when (seq suites)
-                        (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
+           suites-str (when-let [s (seq (:crypto-suites pop-m))]
+                        (str/join "," (map #(if (keyword? %) (name %) (str %)) s)))
            base-canonical (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
                                (str/join "," hs) "|" ep "|" (or prev-pub ""))
-           canonical-str (if (seq suites-str)
-                           (str base-canonical "|" suites-str)
-                           base-canonical)
-           canon-bytes (fressian/utf8->bytes canonical-str)
-           pproof (or (:principal-proof pop-m) (get pop-m "principal_proof"))
-           pop-ok? (cond
-                     (and (string? agent-pub) (map? pproof))
-                     (let [ver (principal/verify-principal-proof
-                                agent-pub canon-bytes pproof
-                                (pqc/default-mldsa65-provider)
-                                {:context :pointer :allow-v0? allow-v0?})]
-                       (and (true? (:ok? ver))
-                            (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
-
-                     (and allow-v0? (nil? v1-pk) agent-pub (string? (:pop-signature pop-m)))
-                     (let [pub-bytes (basalt/hex->bytes agent-pub)
-                           sig-bytes (basalt/hex->bytes (:pop-signature pop-m))]
-                       (boolean (and pub-bytes sig-bytes
-                                     (crypto/verify pub-bytes canon-bytes sig-bytes))))
-
-                     :else false)]
-       (if-not pop-ok?
+           canon-bytes (fressian/utf8->bytes (if (seq suites-str) (str base-canonical "|" suites-str) base-canonical))
+           pproof (or (:principal-proof pop-m) (get pop-m "principal_proof"))]
+       (if-not (verify-sig agent-pub v1-pk? pproof (:pop-signature pop-m) canon-bytes)
          false
          (if (or raw-prev rot-sig rot-pproof)
-           (cond
-             (and (string? prev-pub) (map? rot-pproof) (not= prev-pub agent-pub))
-             (let [ver (principal/verify-principal-proof
-                        prev-pub canon-bytes rot-pproof
-                        (pqc/default-mldsa65-provider)
-                        {:context :pointer :allow-v0? allow-v0?})]
-               (and (true? (:ok? ver))
-                    (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
-
-             (and allow-v0? (nil? prev-v1) prev-pub (string? rot-sig) (not= prev-pub agent-pub))
-             (let [prev-bytes (basalt/hex->bytes prev-pub)
-                   rot-bytes (basalt/hex->bytes rot-sig)]
-               (boolean (and prev-bytes rot-bytes
-                             (crypto/verify prev-bytes canon-bytes rot-bytes))))
-
-             :else false)
+           (and (not= prev-pub agent-pub)
+                (verify-sig prev-pub prev-v1? rot-pproof rot-sig canon-bytes))
            true)))
      (catch #?(:clj Exception :cljs :default) _ false))))
 

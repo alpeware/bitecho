@@ -8,6 +8,7 @@
   (:require [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.executor :as executor]
+            [bitecho.core.grant :as grant]
             [bitecho.core.record :as record]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
@@ -176,6 +177,12 @@
        (let [t (or (:type entry) (get entry "type"))]
          (or (= t "broadcast") (= t :broadcast)))))
 
+(defn- normalize-persisted-inbox-and-ptrs
+  [state]
+  [(merge (or (:artifact-pointers state) {}) (or (:pointers state) {}))
+   (when (sequential? (:inbox state))
+     (vec (remove broadcast-inbox-entry? (:inbox state))))])
+
 (defn dedup-light-state-for-persistence
   "Pure helper (BIP-033 Item 2). Removes redundant duplicated collections before persisting
    `state.fressian` so only one canonical copy is stored on disk:
@@ -186,19 +193,17 @@
   [state]
   (if-not (map? state)
     state
-    (let [merged-ptrs (merge (or (:artifact-pointers state) {})
-                             (or (:pointers state) {}))
-          direct-inbox (if (sequential? (:inbox state))
-                         (vec (remove broadcast-inbox-entry? (:inbox state)))
-                         (:inbox state))
+    (let [[merged-ptrs direct-inbox] (normalize-persisted-inbox-and-ptrs state)
           seen-order (cond
                        (sequential? (:broadcast-seen-order state)) (vec (:broadcast-seen-order state))
                        (set? (:broadcast-seen state)) (vec (:broadcast-seen state))
                        :else nil)]
       (-> state
-          (cond-> (sequential? (:inbox state)) (assoc :inbox direct-inbox)
+          (cond-> (some? direct-inbox) (assoc :inbox direct-inbox)
                   (seq merged-ptrs) (assoc :pointers merged-ptrs)
-                  (some? seen-order) (assoc :broadcast-seen-order seen-order))
+                  (some? seen-order) (assoc :broadcast-seen-order seen-order)
+                  (contains? state :grant-revocations)
+                  (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state))))
           (dissoc :event-history :artifact-pointers :broadcast-seen :read-index :storage-read-cache :kernel)))))
 
 (defn hydrate-light-state-after-decode
@@ -212,19 +217,16 @@
   [state]
   (if-not (map? state)
     state
-    (let [merged-ptrs (merge (or (:artifact-pointers state) {})
-                             (or (:pointers state) {}))
-          direct-inbox (if (sequential? (:inbox state))
-                         (vec (remove broadcast-inbox-entry? (:inbox state)))
-                         (:inbox state))
+    (let [[merged-ptrs direct-inbox] (normalize-persisted-inbox-and-ptrs state)
           seen-set (cond
                      (set? (:broadcast-seen state)) (:broadcast-seen state)
                      (sequential? (:broadcast-seen-order state)) (set (:broadcast-seen-order state))
                      :else nil)
           sub-set (when (contains? state :subscribed-subnets)
                     (into #{} (remove str/blank? (map str (or (:subscribed-subnets state) #{})))))
-          hydrated (cond-> state
-                     (sequential? (:inbox state)) (assoc :inbox direct-inbox)
+          hydrated (cond-> (assoc state
+                                  :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
+                     (some? direct-inbox) (assoc :inbox direct-inbox)
                      (seq merged-ptrs) (assoc :pointers merged-ptrs
                                               :artifact-pointers merged-ptrs)
                      (some? seen-set) (assoc :broadcast-seen seen-set)
@@ -530,7 +532,10 @@
   "Initializes a pure light node state map from an identity public map and options.
    Private keys are never stored in the returned state map."
   [identity-pub-map opts]
-  (let [st {:pubkey (or (:pubkey-hex identity-pub-map) (:pubkey identity-pub-map))
+  (let [canon-pid #(principal/canonical-principal-id % {:allow-v0? true})
+        dir-pk (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
+        boot-dir-pk (get-in opts [:bootstrap :directory-pubkey])
+        st {:pubkey (or (:pubkey-hex identity-pub-map) (:pubkey identity-pub-map))
             :keystore-security-tier (or (:keystore-security-tier identity-pub-map)
                                         (:keystore-security-tier opts)
                                         :ephemeral-memory)
@@ -541,28 +546,14 @@
             :epoch (long (:epoch opts 0))
             :epoch-initialized? (contains? opts :epoch)
             :bootstrap (:bootstrap opts)
-            :trusted-directory-pubkey (or (:directory-pubkey opts)
-                                          (get-in opts [:bootstrap :directory-pubkey])
-                                          (:trusted-directory-pubkey opts))
+            :trusted-directory-pubkey (or (:directory-pubkey opts) boot-dir-pk (:trusted-directory-pubkey opts))
             :trusted-directory-pubkeys (cond
                                          (contains? opts :trusted-directory-pubkeys)
-                                         (set (keep #(principal/canonical-principal-id % {:allow-v0? true})
-                                                    (:trusted-directory-pubkeys opts)))
-
-                                         (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
-                                         (let [p (principal/canonical-principal-id
-                                                  (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
-                                                  {:allow-v0? true})]
-                                           (if p #{p} #{}))
-
-                                         :else
-                                         (let [bp (principal/canonical-principal-id
-                                                   (get-in opts [:bootstrap :directory-pubkey])
-                                                   {:allow-v0? true})]
-                                           (cond-> config/default-trusted-directory-pubkeys
-                                             bp (conj bp))))
-            :trusted-dac-anchors (set (keep #(principal/canonical-principal-id % {:allow-v0? true})
-                                            (:trusted-dac-anchors opts)))
+                                         (set (keep canon-pid (:trusted-directory-pubkeys opts)))
+                                         dir-pk (if-let [p (canon-pid dir-pk)] #{p} #{})
+                                         :else (cond-> config/default-trusted-directory-pubkeys
+                                                 (canon-pid boot-dir-pk) (conj (canon-pid boot-dir-pk))))
+            :trusted-dac-anchors (set (keep canon-pid (:trusted-dac-anchors opts)))
             :behavior-cid (or (executor/normalize-cid64 (:behavior-cid opts))
                               (executor/compute-behavior-cid {:runtime-role :light-node
                                                               :version config/version
@@ -572,6 +563,7 @@
             :dac nil
             :dac-spend nil
             :revoked-dacs #{}
+            :grant-revocations {:by-grant-id {} :revoked-ids #{}}
             :directory-cache {}
             :sessions {}
             :pending-offers {}

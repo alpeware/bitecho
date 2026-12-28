@@ -573,7 +573,8 @@
             "mode-b-floors" "known-head-floors" "pointer-floor" "floor-epoch"
             "release-generation" "recovered-from-gen"
             "archival-entitlement-receipts" "pending-archival-keybox-refetches"
-            "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"}
+            "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"
+            "grant-revocations" "by-grant-id" "revoked-ids"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)
@@ -760,7 +761,7 @@
         (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
         (is (not (contains? pqc-sanitized :privkey-bytes)))
         ;; All 58 top-level init-light-state keys (57 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
-        (is (= 58 (count (keys base-light))))
+        (is (= 59 (count (keys base-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
         (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)

@@ -183,6 +183,7 @@
             [bitecho.p1a-chain-mount-and-hub-ratchet-test]
             [bitecho.p1b-kernel-exec-collapse-test]
             [bitecho.p1c-persistent-kernel-and-chain-live-test]
+            [bitecho.p2a-grant-revocation-persistence-test]
             [bitecho.p6a-envelope-rule5-hygiene-test]
             [bitecho.p6b-v2-native-ingress-and-r4-test]
             [bitecho.p7a-payment-ledger-and-window-bucket-test]
@@ -527,6 +528,7 @@
                'bitecho.p1c-persistent-kernel-and-chain-live-test
                'bitecho.p6a-envelope-rule5-hygiene-test
                'bitecho.p6b-v2-native-ingress-and-r4-test
+               'bitecho.p2a-grant-revocation-persistence-test
                'bitecho.p7a-payment-ledger-and-window-bucket-test
                'bitecho.p7b-datalog-call-pipeline-test
                'bitecho.safety-gate-0a-cell-hardening-test

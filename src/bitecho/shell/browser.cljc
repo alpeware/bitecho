@@ -1599,7 +1599,8 @@
     "mode-b-floors" "known-head-floors" "pointer-floor" "floor-epoch"
     "release-generation" "recovered-from-gen"
     "archival-entitlement-receipts" "pending-archival-keybox-refetches"
-    "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"})
+    "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"
+    "grant-revocations" "by-grant-id" "revoked-ids"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))

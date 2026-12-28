@@ -1383,30 +1383,52 @@
                        "expires_epoch" (long0 (cmd-get dac :expires-epoch "expires_epoch"))})))))))
 
 (defn exec-dac-revoke
-  "Validates and records a signed DAC revocation."
+  "Validates and records a signed `:grant-revocation-v1` (via `grant/apply-grant-revocation`)
+   or legacy `bitecho-dac-revoke-v1` DAC revocation."
   [state cmd-map]
   (let [raw-input (or (cmd-get cmd-map "revocation" :revocation) cmd-map)
         raw-rev (or (parse-dac-payload-map raw-input) raw-input)
-        rev-map (normalize-wire-map raw-rev)
-        rev-anchor (:anchor-pubkey rev-map)
-        attached-dac (:dac state)
-        attached-id (cmd-get attached-dac :dac-id "dac_id" "dac-id")
-        attached-anchor (cmd-get attached-dac :anchor-pubkey "anchor_pubkey" "anchor-pubkey")
-        trusted-anchors (:trusted-dac-anchors state)
-        dac-id (:dac-id rev-map)
-        anchor-matches-attached? (or (nil? attached-dac)
-                                     (not= attached-id dac-id)
-                                     (nil? attached-anchor)
-                                     (principal/principal-equal? rev-anchor attached-anchor))
-        anchor-trusted? (or (empty? trusted-anchors)
-                            (boolean (some #(principal/principal-equal? rev-anchor %) trusted-anchors)))]
-    (cond
-      (not (and (map? raw-rev) (verify-dac-revocation raw-rev))) (err-reply state "invalid-dac-revocation")
-      (not (and anchor-matches-attached? anchor-trusted?)) (err-reply state "unauthorized-dac-revocation")
-      :else
-      (ok-reply (cond-> (assoc state :revoked-dacs (conj (set (:revoked-dacs state)) dac-id))
-                  (= attached-id dac-id) (assoc :dac nil))
-                {"ok" true "revoked" true "dac_id" dac-id}))))
+        norm-rev (when (map? raw-rev) (grant/normalize-wire-grant-v1 raw-rev))
+        attached (:dac state)]
+    (if (= :grant-revocation-v1 (:bitecho/type norm-rev))
+      (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
+            ag? (= :grant-v1 (:bitecho/type attached))
+            aid (if ag? (or (:grant/id attached) (grant/grant-id attached))
+                    (cmd-get attached :dac-id "dac_id" "dac-id"))
+            opts (cond-> {:finalized-epoch (max (long0 state :finalized-epoch) (effective-chain-epoch state))
+                          :pinned-anchors (:trusted-dac-anchors state)
+                          :network-uri network-uri
+                          :require-pqc-identity? (boolean (or (:require-pqc-identity? state) (:require-pqc? state)))}
+                   (not (str/blank? network-genesis-cid)) (assoc :genesis-cid network-genesis-cid)
+                   (map? (:rotation-registry state)) (assoc :rotation-registry (:rotation-registry state))
+                   (and ag? (= aid (:grant/id norm-rev))) (assoc :target-grant attached))
+            {:keys [ok? status error revocation effects] rev-st :state}
+            (grant/apply-grant-revocation (:grant-revocations state) norm-rev opts)
+            fxs (vec effects)
+            st-d (reduce #(if (and (= :fx/diagnose (:fx/type %2)) (keyword? (:code %2)))
+                            (common/bump-diag %1 (:code %2)) %1)
+                         state fxs)]
+        (if ok?
+          (let [gid (or (:grant/id revocation) (:grant/id norm-rev))
+                st' (cond-> (assoc st-d :grant-revocations rev-st
+                                   :revoked-dacs (conj (set (:revoked-dacs state)) gid))
+                      (= aid gid) (assoc :dac nil))]
+            (assoc (ok-reply st' {"ok" true "revoked" true "status" (name status) "grant_id" gid}) :effects fxs))
+          (assoc (err-reply st-d (name (or error :invalid-grant-revocation))) :effects fxs)))
+      (let [{:keys [anchor-pubkey dac-id]} (normalize-wire-map raw-rev)
+            aid (cmd-get attached :dac-id "dac_id" "dac-id")
+            a-anc (cmd-get attached :anchor-pubkey "anchor_pubkey" "anchor-pubkey")
+            anchors (:trusted-dac-anchors state)]
+        (cond
+          (not (and (map? raw-rev) (verify-dac-revocation raw-rev))) (err-reply state "invalid-dac-revocation")
+          (not (and (or (nil? attached) (not= aid dac-id) (nil? a-anc)
+                        (principal/principal-equal? anchor-pubkey a-anc))
+                    (or (empty? anchors) (boolean (some #(principal/principal-equal? anchor-pubkey %) anchors)))))
+          (err-reply state "unauthorized-dac-revocation")
+          :else
+          (ok-reply (cond-> (assoc state :revoked-dacs (conj (set (:revoked-dacs state)) dac-id))
+                      (= aid dac-id) (assoc :dac nil))
+                    {"ok" true "revoked" true "dac_id" dac-id}))))))
 
 (defn handle-wire-transfer
   "Verifies and credits an inbound wire transfer, rejecting cross-network replay."

@@ -568,12 +568,16 @@
                          0))
         sid-default (or (get-in subnet-st [:policy :subnet/id]) (:subnet-id subnet-st) "global")
         trusted-anchors (transport-rpc/resolve-trusted-dac-anchors config subnet-st)
-        revoked-dacs (set (cfg-or-sub config subnet-st :revoked-dacs []))
+        revoked-dacs (into (set (cfg-or-sub config subnet-st :revoked-dacs []))
+                           (concat (:revoked-dac-ids subnet-st)
+                                   (get-in subnet-st [:grant-revocations :revoked-ids])
+                                   (get-in config [:grant-revocations :revoked-ids])))
         paid-reads? (boolean (:paid-reads-enabled? config))
         meter-policy (transport-rpc/resolve-storage-metering-policy config)
         v-opts (cond-> {:current-epoch cur-ep
                         :trusted-dac-anchors trusted-anchors
                         :revoked-dacs revoked-dacs
+                        :revoked-ids revoked-dacs
                         :require-verified-sender? paid-reads?}
                  (map? rot-reg) (assoc :rotation-registry rot-reg))
         read-v #(ensure-voucher-st (or (when unified-pl? (:voucher (payment-ledger-read-fn)))
@@ -1029,6 +1033,7 @@
                     :current-epoch cur-ep
                     :trusted-dac-anchors trusted-anchors
                     :revoked-dacs revoked-dacs
+                    :revoked-ids revoked-dacs
                     :voucher-ledger-read-fn read-v
                     :voucher-charge-fn (or (when (fn? voucher-step-fn) voucher-step-fn)
                                            (when unified-pl?

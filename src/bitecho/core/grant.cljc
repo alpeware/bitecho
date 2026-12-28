@@ -1036,33 +1036,21 @@
                        nil
                        {:revoked-at-epoch rev-ep :finalized-epoch fin-ep :max-skew max-skew})
 
-           (and (string? (:network-uri opts)) (not= (:network-uri opts) (:grant/network-uri norm-rev)))
+           (or (and (string? (:network-uri opts)) (not= (:network-uri opts) (:grant/network-uri norm-rev)))
+               (and (some? target) (not= (:grant/network-uri target) (:grant/network-uri norm-rev))))
            (fail-grant :grant-revocation-network-mismatch)
 
-           (and (string? (:genesis-cid opts))
-                (not (str/blank? (:genesis-cid opts)))
-                (not= (normalize-hex-lc (:genesis-cid opts)) (:grant/genesis-cid norm-rev)))
+           (or (and (string? (:genesis-cid opts)) (not (str/blank? (:genesis-cid opts)))
+                    (not= (normalize-hex-lc (:genesis-cid opts)) (:grant/genesis-cid norm-rev)))
+               (and (some? target) (not= (normalize-hex-lc (:grant/genesis-cid target)) (:grant/genesis-cid norm-rev))))
            (fail-grant :grant-revocation-genesis-mismatch)
 
-           (and (some? (:subnet opts)) (not (subnet-subset? (:grant/subnet norm-rev) (:subnet opts))))
+           (or (and (some? (:subnet opts)) (not (subnet-subset? (:grant/subnet norm-rev) (:subnet opts))))
+               (and (some? target) (not (subnet-subset? (:grant/subnet norm-rev) (:grant/subnet target)))))
            (fail-grant :grant-revocation-subnet-mismatch)
 
-           (and (some? target)
-                (or (nil? target-gid) (not= target-gid (:grant/id norm-rev))))
-           (fail-grant :grant-revocation-id-mismatch
-                       nil
-                       {:expected target-gid :actual (:grant/id norm-rev)})
-
-           (and (some? target) (not= (:grant/network-uri target) (:grant/network-uri norm-rev)))
-           (fail-grant :grant-revocation-network-mismatch)
-
-           (and (some? target)
-                (not= (normalize-hex-lc (:grant/genesis-cid target)) (:grant/genesis-cid norm-rev)))
-           (fail-grant :grant-revocation-genesis-mismatch)
-
-           (and (some? target)
-                (not (subnet-subset? (:grant/subnet norm-rev) (:grant/subnet target))))
-           (fail-grant :grant-revocation-subnet-mismatch)
+           (and (some? target) (or (nil? target-gid) (not= target-gid (:grant/id norm-rev))))
+           (fail-grant :grant-revocation-id-mismatch nil {:expected target-gid :actual (:grant/id norm-rev)})
 
            (not authorized-issuer?)
            (fail-grant :grant-revocation-unauthorized-issuer
@@ -1091,41 +1079,71 @@
              norm-rev (:revocation v-res)
              gid (:grant/id norm-rev)
              rid (:revocation-id v-res)
-             existing (get-in st [:by-grant-id gid])]
+             existing (get-in st [:by-grant-id gid])
+             ep (:grant/revoked-at-epoch norm-rev)
+             ex-ep (:grant/revoked-at-epoch existing)
+             ok (fn [status rev st' fxs] {:ok? true :status status :revocation rev :state st' :effects fxs})
+             diag (fn [code sev extra] [(merge {:fx/type :fx/diagnose :code code :reason code :severity sev :grant-id gid :epoch ep} extra)])]
          (cond
            (nil? existing)
-           {:ok? true
-            :status :revoked
-            :revocation norm-rev
-            :state (-> st
-                       (assoc-in [:by-grant-id gid] norm-rev)
-                       (update :revoked-ids (fnil conj #{}) gid))
-            :effects []}
+           (ok :revoked norm-rev (-> st (assoc-in [:by-grant-id gid] norm-rev) (update :revoked-ids (fnil conj #{}) gid)) [])
 
            (= rid (revocation-id existing))
-           {:ok? true :status :duplicate :revocation existing :state st :effects []}
+           (ok :duplicate existing st [])
 
-           (exact> (:grant/revoked-at-epoch norm-rev) (:grant/revoked-at-epoch existing))
-           {:ok? true
-            :status :updated
-            :revocation norm-rev
-            :state (assoc-in st [:by-grant-id gid] norm-rev)
-            :effects []}
+           (exact> ep ex-ep)
+           (ok :updated norm-rev (assoc-in st [:by-grant-id gid] norm-rev) [])
 
-           (not (exact> (:grant/revoked-at-epoch existing) (:grant/revoked-at-epoch norm-rev)))
-           {:ok? true
-            :status :ignored-same-epoch-conflict
-            :revocation existing
-            :state st
-            :effects [{:fx/type :fx/diagnose
-                       :code :grant-revocation-same-epoch-conflict
-                       :reason :grant-revocation-same-epoch-conflict
-                       :severity :warn
-                       :grant-id gid
-                       :epoch (:grant/revoked-at-epoch norm-rev)}]}
+           (not (exact> ex-ep ep))
+           (ok :ignored-same-epoch-conflict existing st (diag :grant-revocation-same-epoch-conflict :warn nil))
 
            :else
-           {:ok? true :status :ignored-stale :revocation existing :state st :effects []}))))))
+           (ok :ignored-stale existing st (diag :grant-revocation-ignored-stale :info {:existing-epoch ex-ep}))))))))
+
+(defn hydrate-grant-revocations
+  "Purely hydrates a `:grant-revocations` map, deriving `:revoked-ids` from `:by-grant-id`
+   so persisted or legacy snapshots never drift on reload."
+  [rev-state]
+  (let [raw (when (map? rev-state) (:by-grant-id rev-state))
+        m (if (map? raw) raw {})]
+    {:by-grant-id m :revoked-ids (set (keys m))}))
+
+(defn replay-grant-revocations
+  "Purely folds a sequence of `:grant-revocation-v1` records monotonically via
+   `apply-grant-revocation`, aggregating all `:effects`."
+  ([rev-state revs] (replay-grant-revocations rev-state revs {}))
+  ([rev-state revs opts]
+   (reduce
+    (fn [acc rev]
+      (let [{:keys [ok? state effects]} (apply-grant-revocation (:state acc) rev opts)]
+        (-> acc
+            (update :effects into effects)
+            (update (if ok? :applied-count :rejected-count) inc)
+            (cond-> ok? (assoc :state (or state (:state acc)))))))
+    {:state (hydrate-grant-revocations rev-state) :effects [] :applied-count 0 :rejected-count 0}
+    revs)))
+
+(def ^:private wire-grant-kw-keys
+  #{:bitecho/type :grant/kind :grant/reason :kind :signer-alg :context :sig-alg})
+
+(defn- ->wire-kw [x]
+  (if (string? x) (some-> x str/trim (str/replace #"^:" "") not-empty keyword) x))
+
+(defn normalize-wire-grant-v1
+  "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1`
+   and `:grant-revocation-v1` maps."
+  [x]
+  (cond
+    (map? x)
+    (reduce-kv
+     (fn [acc k v]
+       (let [k' (if (string? k) (->wire-kw (str/replace k "_" "-")) k)]
+         (assoc acc k' (cond (= :grant/ops k') (if (coll? v) (into #{} (map ->wire-kw) v) v)
+                             (wire-grant-kw-keys k') (->wire-kw v)
+                             :else (normalize-wire-grant-v1 v)))))
+     {} x)
+    (sequential? x) (mapv normalize-wire-grant-v1 x)
+    :else x))
 
 (defn issue-grant
   "Pure Wave A root `:grant-v1` issuer wrapping `validate-grant-schema` + P2 `:context :grant`.

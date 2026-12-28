@@ -235,9 +235,14 @@
       :else
       (let [raw-pol (merge {:current-epoch cur-ep} (:grant-policy ctx))
             eff-anchors (or (:trust-anchors raw-pol) (:trusted-dac-anchors ctx))
+            eff-revoked (into (set (or (:revoked-ids raw-pol) #{}))
+                              (concat (:revoked-ids ctx)
+                                      (:revoked-dacs ctx)
+                                      (get-in ctx [:grant-revocations :revoked-ids])))
             pol (-> raw-pol
                     (dissoc :allow-self-signed-root?)
-                    (assoc :trust-anchors eff-anchors))
+                    (assoc :trust-anchors eff-anchors
+                           :revoked-ids eff-revoked))
             pol-ep (:current-epoch pol)
             budget-kind (get-in grant-map [:grant/budget :kind])
             budgeted-grant? (or (contains? #{:spend :vault-spend} (:grant/kind grant-map))

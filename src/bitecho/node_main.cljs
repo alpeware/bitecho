@@ -4695,6 +4695,7 @@
           member-subs (set (hub-ops/verified-member-subnets-for-peer core-st sender))
           revoked-ids (into #{} (concat (:revoked-principals core-st)
                                         (get-in core-st [:grant-revocations :revoked-ids])
+                                        (:revoked-dacs core-st)
                                         (:revoked-ids core-st)))
           reply-for! (fn [target-sid target-req-id target-op-str ok? data err-kw rcpt]
                        (send-reply-fn!
