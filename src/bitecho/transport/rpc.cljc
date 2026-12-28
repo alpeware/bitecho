@@ -2061,10 +2061,15 @@
                        (and (not (contains? opts :envelope-v2-read?))
                             (contains? rpc-ctx :envelope-v2-read?))
                        (assoc :envelope-v2-read? (boolean (:envelope-v2-read? rpc-ctx))))
-         inner (when (some? raw-input)
-                 (core-mesh/unwrap-authenticated-agent-event raw-input unwrap-opts))]
+         u-res (when (some? raw-input)
+                 (core-mesh/unwrap-authenticated-agent-event-detailed raw-input unwrap-opts))
+         inner (when (:ok? u-res) (:event u-res))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
-       {:handled? false}
+       (cond-> {:handled? false}
+         (and (map? u-res) (not (:ok? u-res)))
+         (assoc :error (:error u-res)
+                :diagnose (:diagnose u-res)
+                :effects (:effects u-res)))
        (let [sender (or (:sender inner) (when (map? raw-input) (:sender raw-input)))
              norm-ctx (-> (normalize-rpc-ctx-handlers (or rpc-ctx {}))
                           (assoc :verified-sender sender

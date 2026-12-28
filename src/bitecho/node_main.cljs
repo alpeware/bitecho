@@ -2533,6 +2533,19 @@
                                  {:type :transport-reset :reason (or reason :link-closed)})]
                (assoc rt :rpc rpc'))))))
 
+(defn- wrap-v2-detailed-or-diag!
+  [req pk priv sa ident opts]
+  (let [r (hub-dispatch/wrap-agent-event-with-opts
+           core-mesh/wrap-agent-event-detailed req pk priv nil
+           (ln-shared/build-outbound-env2-opts sa ident opts opts))]
+    (when-not (:ok? r)
+      (let [d (or (:diagnose r) {:effect :diagnose :type :diagnose :reason (or (:error r) :env2-sign-failed)})]
+        (when sa (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
+        (if-let [od! (:on-diagnose! opts)]
+          (od! d)
+          (.write (.-stderr js/process) (str (js/JSON.stringify (clj->js d)) "\n")))))
+    r))
+
 (defn send-rpc!
   "BIP-039 Wave C (Pillar 1): Pluggable transport-agnostic RPC client adapter.
    Uses `bitecho.transport.rpc/select-transport-route` + `reduce-rpc-client` on the
@@ -2604,35 +2617,37 @@
                                            [pub-hex priv-bytes]
                                            (let [kp (crypto/generate-keypair)]
                                              [(basalt/bytes->hex (:public kp)) (:private kp)]))
-                signed-env (hub-dispatch/wrap-agent-event-with-opts
-                            core-mesh/wrap-agent-event req signer-pub signer-priv nil
-                            (ln-shared/build-outbound-env2-opts (:state-atom opts) (:identity opts) opts opts))
-                wire-bytes (core-mesh/encode-agent-envelope-wire signed-env)
-                body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
-            (http-post-json!
-             endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
-             (fn [resp-body]
-               (let [final-res (if (string? resp-body)
-                                 (let [parsed (parse-json-safe resp-body)
-                                       res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
-                                       decoded (when (string? res-hex)
-                                                 (try (fressian/decode-wire (basalt/hex->bytes res-hex))
-                                                      (catch :default _ nil)))]
-                                   (cond
-                                     (and (map? decoded) (:ok? (transport-rpc/validate-rpc-res decoded)))
-                                     decoded
+                w-res (wrap-v2-detailed-or-diag! req signer-pub signer-priv (:state-atom opts) (:identity opts) opts)]
+            (if-not (:ok? w-res)
+              (let [final-res (transport-rpc/make-rpc-res (:req-id req) false {} (or (:error w-res) :env2-sign-failed))]
+                (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
+                (cb final-res))
+              (let [wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w-res))
+                    body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
+                (http-post-json!
+                 endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
+                 (fn [resp-body]
+                   (let [final-res (if (string? resp-body)
+                                     (let [parsed (parse-json-safe resp-body)
+                                           res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
+                                           decoded (when (string? res-hex)
+                                                     (try (fressian/decode-wire (basalt/hex->bytes res-hex))
+                                                          (catch :default _ nil)))]
+                                       (cond
+                                         (and (map? decoded) (:ok? (transport-rpc/validate-rpc-res decoded)))
+                                         decoded
 
-                                     (map? parsed)
-                                     (let [norm (transport-rpc/json-map->rpc-res parsed)]
-                                       (if (:ok? norm)
-                                         (:res norm)
-                                         (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-res)))
+                                         (map? parsed)
+                                         (let [norm (transport-rpc/json-map->rpc-res parsed)]
+                                           (if (:ok? norm)
+                                             (:res norm)
+                                             (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-res)))
 
-                                     :else
-                                     (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json)))
-                                 (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed))]
-                 (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
-                 (cb final-res))))))))))
+                                         :else
+                                         (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json)))
+                                     (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed))]
+                     (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
+                     (cb final-res))))))))))))
 
 (def fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for `nickname` under `domain`.
@@ -4110,10 +4125,10 @@
                                                           (try
                                                             (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
                                                                   pk-hex (or (:pubkey-hex identity) (:pubkey identity))
-                                                                  wire (hub-dispatch/wrap-agent-event-with-opts
-                                                                        core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
-                                                                        (ln-shared/build-outbound-env2-opts (:state-atom opts) identity opts opts))]
-                                                              (send-fn wire))
+                                                                  w-res (wrap-v2-detailed-or-diag! req pk-hex (:privkey-bytes identity) (:state-atom opts) identity opts)]
+                                                              (if (:ok? w-res)
+                                                                (send-fn (:envelope w-res))
+                                                                (fail! (or (:error w-res) :env2-sign-failed))))
                                                             (catch :default _ (fail! :mesh-send-failed))))
                                             on-chunk-res (fn [res]
                                                            (when (and (not @settled?) (= req-id (:req-id res)))
@@ -5278,10 +5293,13 @@
                                                        (js/clearTimeout t)
                                                        (done! res-map))))
                                             (try
-                                              (let [wrapped (hub-dispatch/wrap-agent-event-with-opts
-                                                             core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity) nil
-                                                             (ln-shared/build-outbound-env2-opts state-atom identity opts opts))]
-                                                (send-fn (core-mesh/encode-agent-envelope-wire wrapped)))
+                                              (let [w-res (wrap-v2-detailed-or-diag! req pk-hex (:privkey-bytes identity) state-atom identity opts)]
+                                                (if (:ok? w-res)
+                                                  (send-fn (core-mesh/encode-agent-envelope-wire (:envelope w-res)))
+                                                  (when (cas! settled false true)
+                                                    (js/clearTimeout t)
+                                                    (swap! process-runtime-atom update :rpc-wire-callbacks dissoc rid)
+                                                    (done! (transport-rpc/make-rpc-res rid false {} (or (:error w-res) :env2-sign-failed))))))
                                               (catch :default _
                                                 (when (cas! settled false true)
                                                   (js/clearTimeout t)

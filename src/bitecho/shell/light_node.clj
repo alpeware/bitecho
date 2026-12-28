@@ -133,32 +133,42 @@
               (if (<= remaining 0)
                 {:ok? false :reason :mesh-total-timeout}
                 (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
-                      wire (core-mesh/encode-agent-envelope-wire
-                            (hub-dispatch/wrap-agent-event-with-opts
-                             core-mesh/wrap-agent-event req pk-hex priv-bs nil
-                             (ln-shared/build-outbound-env2-opts (:state-atom eff) (:identity eff) eff eff)))
-                      sent-ok? (try (send-fn wire) true (catch Exception _ false))]
-                  (if-not sent-ok?
-                    {:ok? false :reason :mesh-send-failed}
-                    (let [resp (.poll q (min wait-ms remaining) TimeUnit/MILLISECONDS)]
-                      (if (nil? resp)
-                        (if-not retried?
-                          (recur asm offset length chunk-ms true)
-                          {:ok? false :reason :mesh-chunk-timeout})
-                        (let [step (deploy/reduce-mesh-chunk-response asm resp)]
-                          (cond
-                            (not (:ok? step))
-                            {:ok? false :reason (or (:error step) :mesh-chunk-error)}
+                      w-res (hub-dispatch/wrap-agent-event-with-opts
+                             core-mesh/wrap-agent-event-detailed req pk-hex priv-bs nil
+                             (ln-shared/build-outbound-env2-opts (:state-atom eff) (:identity eff) eff eff))]
+                  (if-not (:ok? w-res)
+                    (let [err (or (:error w-res) :env2-sign-failed)
+                          diag (or (:diagnose w-res)
+                                   {:effect :diagnose :type :diagnose :reason err})]
+                      (when-let [sa (:state-atom eff)]
+                        (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
+                      (if-let [od! (:on-diagnose! eff)]
+                        (od! diag)
+                        (binding [*out* *err*] (println (json/write-str diag))))
+                      {:ok? false :reason err :diagnose diag})
+                    (let [wire (core-mesh/encode-agent-envelope-wire (:envelope w-res))
+                          sent-ok? (try (send-fn wire) true (catch Exception _ false))]
+                      (if-not sent-ok?
+                        {:ok? false :reason :mesh-send-failed}
+                        (let [resp (.poll q (min wait-ms remaining) TimeUnit/MILLISECONDS)]
+                          (if (nil? resp)
+                            (if-not retried?
+                              (recur asm offset length chunk-ms true)
+                              {:ok? false :reason :mesh-chunk-timeout})
+                            (let [step (deploy/reduce-mesh-chunk-response asm resp)]
+                              (cond
+                                (not (:ok? step))
+                                {:ok? false :reason (or (:error step) :mesh-chunk-error)}
 
-                            (:done? step)
-                            {:ok? true :bytes (:bytes step)}
+                                (:done? step)
+                                {:ok? true :bytes (:bytes step)}
 
-                            :else
-                            (recur (:state step)
-                                   (long (get-in step [:next-req :offset]))
-                                   (long (get-in step [:next-req :length]))
-                                   chunk-ms
-                                   false))))))))))
+                                :else
+                                (recur (:state step)
+                                       (long (get-in step [:next-req :offset]))
+                                       (long (get-in step [:next-req :length]))
+                                       chunk-ms
+                                       false))))))))))))
           (finally
             (swap! jvm-light-runtime-atom update :mesh-chunk-handlers dissoc req-id)))))))
 

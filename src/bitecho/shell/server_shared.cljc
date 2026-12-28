@@ -2325,43 +2325,29 @@
     {:v2-ev v2-ev :ev-type ev-type :gossip-msg gossip-msg :sub-id sub-id}))
 
 (defn unwrap-server-agent-event-and-track
-  "Unwraps an inbound `:v 2` agent envelope via `core-mesh/unwrap-authenticated-agent-event`
+  "Unwraps an inbound `:v 2` agent envelope in a single bounded pass via
+   `core-mesh/unwrap-authenticated-agent-event-detailed` (zero double-decode)
    and unconditionally rejects retired `:v 1` agent wire frames with `:env2-v1-wire-retired`
-   and a counted Rule 5 `:diagnose` map (zero silent drops)."
+   and a counted Rule 5 `:diagnose` map + `:effects` (zero silent drops)."
   [raw-msg unwrap-opts]
-  (let [u (try (core-mesh/unwrap-authenticated-agent-event raw-msg unwrap-opts)
-               (catch #?(:clj Exception :cljs :default) _ nil))]
-    (if (and (map? u) (= 2 (:envelope-version u)))
-      (let [snd (:sender u)
-            auth-snd? (boolean (non-blank-str? snd))]
-        {:unwrapped u
-         :wire-version :v2
-         :metric-event {:type :rx-v2 :peer-id snd :authenticated? auth-snd?}})
-      (let [probe (when (or (fressian/bytes? raw-msg) (map? raw-msg))
-                    (try (env2/decode-inbound-wire-v1-or-v2 raw-msg (assoc (or unwrap-opts {}) :agent-only? true))
-                         (catch #?(:clj Exception :cljs :default) _ nil)))
-            err-kw (when (and (map? probe) (not (:ok? probe))) (:error probe))]
-        (cond
-          (= :env2-v1-wire-retired err-kw)
-          {:unwrapped nil
-           :wire-version :v1
-           :error :env2-v1-wire-retired
-           :metric-event {:type :rejected-v2 :error :env2-v1-wire-retired}
-           :diagnose {:effect :diagnose :type :diagnose :reason :env2-v1-wire-retired}}
-
-          (env2-rejection-error? err-kw)
-          {:unwrapped nil
-           :wire-version :v2
-           :error err-kw
-           :metric-event {:type :rejected-v2 :error err-kw}
-           :diagnose {:effect :diagnose :type :diagnose :reason err-kw}}
-
-          :else
-          {:unwrapped nil
-           :wire-version :v2
-           :error :wire-malformed
-           :metric-event {:type :rejected-v2 :error :wire-malformed}
-           :diagnose {:effect :diagnose :type :diagnose :reason :wire-malformed}})))))
+  (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed raw-msg unwrap-opts)
+        u (:event u-res)]
+    (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
+      (let [snd (:sender u)]
+        {:unwrapped u :wire-version :v2 :effects (:effects u-res)
+         :metric-event {:type :rx-v2 :peer-id snd :authenticated? (boolean (non-blank-str? snd))}})
+      (let [err-kw (:error u-res)
+            retired? (= :env2-v1-wire-retired err-kw)
+            eff-err (cond retired? :env2-v1-wire-retired
+                          (env2-rejection-error? err-kw) err-kw
+                          :else :wire-malformed)
+            diag (or (:diagnose u-res) {:effect :diagnose :type :diagnose :reason eff-err})]
+        {:unwrapped nil
+         :wire-version (if retired? :v1 :v2)
+         :error eff-err
+         :metric-event {:type :rejected-v2 :error eff-err}
+         :diagnose diag
+         :effects (vec (or (seq (:effects u-res)) [diag]))}))))
 
 (defn make-relay-send-v2-verifier
   "Shared JVM/Node Wave 39 H2 `:verify-v2-fn` builder for `relay/extract-authenticated-relay-send-source`:

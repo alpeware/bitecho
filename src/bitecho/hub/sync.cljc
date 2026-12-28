@@ -190,44 +190,10 @@
   relay/canonical-vault-spend-dac-entry-str)
 
 (defn canonical-chain-state-snapshot-str
-  "Computes deterministic canonical representation of a chain state snapshot:
-   bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>[|vdacs:<canonical-vdacs-str>]"
+  "Computes deterministic canonical representation of a chain state snapshot.
+   Delegates to `relay/canonical-chain-state-snapshot-str` (single source of truth)."
   [snapshot]
-  (let [val-pub (or (snap-get snapshot :validator-pubkey "validator_pubkey") "")
-        pk (or (snap-get snapshot :pubkey) "")
-        fin-ep (long (or (snap-get snapshot :finalized-epoch "finalized_epoch") 0))
-        bal (long (or (snap-get snapshot :balance) 0))
-        spd (long (or (snap-get snapshot :spendable) 0))
-        seq-num (long (or (snap-get snapshot :seq) 0))
-        deps (vec (or (snap-get snapshot :deps) []))
-        deps-str (str/join "," deps)
-        raw-escrows (or (snap-get snapshot :escrows) [])
-        escrows-vec (if (map? raw-escrows) (vals raw-escrows) (vec raw-escrows))
-        sorted-escrows (sort-by #(str (or (snap-get % :escrow-id :escrow_id "escrow_id") "")) escrows-vec)
-        escrows-str (str/join ";" (map canonical-escrow-entry-str sorted-escrows))
-        raw-vdacs (or (snap-get snapshot :vault-spend-dacs "vault_spend_dacs") [])
-        vdacs-vec (if (map? raw-vdacs) (vals raw-vdacs) (vec raw-vdacs))
-        sorted-vdacs (sort-by #(str (or (snap-get % :dac-id :dac_id "dac_id") "")) vdacs-vec)
-        vdacs-str (when (seq sorted-vdacs)
-                    (str/join ";" (map canonical-vault-spend-dac-entry-str sorted-vdacs)))
-        nonce (or (snap-get snapshot :nonce) "")
-        snap-gen (common/parse-long-safe (snap-get snapshot :network-generation "network_generation") 1)
-        raw-gcid (snap-get snapshot :network-genesis-cid "network_genesis_cid")
-        snap-gcid (when (and (some? raw-gcid) (not (str/blank? (str raw-gcid))))
-                    (str/lower-case (str/trim (str raw-gcid))))]
-    (str "bitecho-chain-state-snapshot-v1|"
-         val-pub "|"
-         pk "|"
-         fin-ep "|"
-         bal "|"
-         spd "|"
-         seq-num "|"
-         deps-str "|"
-         escrows-str "|"
-         nonce
-         (when (seq vdacs-str) (str "|vdacs:" vdacs-str))
-         (when (> snap-gen 1) (str "|gen:" snap-gen))
-         (when (seq snap-gcid) (str "|gcid:" snap-gcid)))))
+  (relay/canonical-chain-state-snapshot-str snapshot))
 
 (defn sign-chain-state-snapshot
   "Signs a chain state snapshot map using validator private key bytes.

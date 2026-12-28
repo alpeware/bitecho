@@ -123,17 +123,19 @@
                    :mldsa65-seed-bytes dsa-seed
                    :epoch 240700}
                   prov)
-          env (hub-dispatch/build-principal-rotate-envelope
-               ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle)
-               {:mldsa65-signer {:signer-alg :mldsa65
-                                 :signer-pk (:public-key bundle)
-                                 :signer-sk (:private-key bundle)
-                                 :principal-id (:principal-id bundle)}})
+          env-res (hub-dispatch/build-principal-rotate-envelope
+                   ed-pub-hex (:private ed-kp) "devnet.bitecho.org" (:record bundle)
+                   {:mldsa65-signer {:signer-alg :mldsa65
+                                     :signer-pk (:public-key bundle)
+                                     :signer-sk (:private-key bundle)
+                                     :principal-id (:principal-id bundle)}})
+          env (:envelope env-res)
           unwrapped (core-mesh/unwrap-authenticated-agent-event env)
           relay-st (relay/init-relay-state {})
           relay-res (relay/reduce-relay relay-st {:type :relay-submit :envelope env :now-ms 1796942000000})
           st0 (sm/init-state [ed-pub-hex] ed-pub-hex {:basalt-max-view-size 4})
           sm-res (sm/handle-event st0 (assoc unwrapped :dsa-provider prov))]
+      (is (true? (:ok? env-res)))
       (is (contains? core-mesh/allowed-agent-events :principal-rotate))
       (is (contains? core-mesh/allowed-network-events :principal-rotate))
       (is (some? unwrapped))

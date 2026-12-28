@@ -3935,29 +3935,32 @@
          (if-not (:ok? pre)
            (js/Promise.resolve (record-rotation-failure! na (:error pre) (:message pre)))
            (let [subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
-                 finish-bundle! (fn [bundle rot-env]
-                                  (let [send-res (send-to-all-channels! na rot-env)
-                                        mesh-submitted? (boolean (:mesh-submitted? send-res))]
-                                    (swap! na
-                                           (fn [st]
-                                             (-> st
-                                                 (assoc-in [:light-state :principal-id] (:principal-id bundle))
-                                                 (assoc-in [:light-state :sig-alg] "mldsa65")
-                                                 (update-in [:light-state :diagnostics :principal-rotated] inc0)
-                                                 (assoc :live-mldsa65 {:principal-id (:principal-id bundle)
-                                                                       :sig-alg "mldsa65"
-                                                                       :mldsa65-pk-hex (:mldsa65-pk-hex bundle)
-                                                                       :mldsa65-privkey-bytes (:private-key bundle)}))))
-                                    ;; Persist sanitized public state ONLY (:principal-id + :sig-alg);
-                                    ;; sanitize-state-for-persistence strips :live-mldsa65 & :keypair.
-                                    (persist-na! na)
-                                    (notify-ui-listeners!)
-                                    #js {"ok" true
-                                         "principal_id" (:principal-id bundle)
-                                         "prev_principal_id" (:prev-principal-id bundle)
-                                         "sig_alg" "mldsa65"
-                                         "epoch" (:epoch bundle)
-                                         "mesh_submitted" mesh-submitted?}))
+                 finish-bundle! (fn [bundle rot-res]
+                                  (if-not (:ok? rot-res)
+                                    (record-rotation-failure! na (or (:error rot-res) :env2-sign-failed)
+                                                              "Failed to sign Envelope v2 rotation frame.")
+                                    (let [send-res (send-to-all-channels! na (:envelope rot-res))
+                                          mesh-submitted? (boolean (:mesh-submitted? send-res))]
+                                      (swap! na
+                                             (fn [st]
+                                               (-> st
+                                                   (assoc-in [:light-state :principal-id] (:principal-id bundle))
+                                                   (assoc-in [:light-state :sig-alg] "mldsa65")
+                                                   (update-in [:light-state :diagnostics :principal-rotated] inc0)
+                                                   (assoc :live-mldsa65 {:principal-id (:principal-id bundle)
+                                                                         :sig-alg "mldsa65"
+                                                                         :mldsa65-pk-hex (:mldsa65-pk-hex bundle)
+                                                                         :mldsa65-privkey-bytes (:private-key bundle)}))))
+                                      ;; Persist sanitized public state ONLY (:principal-id + :sig-alg);
+                                      ;; sanitize-state-for-persistence strips :live-mldsa65 & :keypair.
+                                      (persist-na! na)
+                                      (notify-ui-listeners!)
+                                      #js {"ok" true
+                                           "principal_id" (:principal-id bundle)
+                                           "prev_principal_id" (:prev-principal-id bundle)
+                                           "sig_alg" "mldsa65"
+                                           "epoch" (:epoch bundle)
+                                           "mesh_submitted" mesh-submitted?})))
                  process-assertion! (fn [assertion]
                                       (let [prf-derived (webauthn/derive-mldsa65-from-prf assertion)]
                                         (if-not (:ok? prf-derived)

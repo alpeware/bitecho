@@ -253,23 +253,18 @@
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
          verify-v2 (fn [candidate raw-orig]
-                     (let [u (try (core-mesh/unwrap-authenticated-agent-event (or raw-orig candidate) eff-opts)
-                                  (catch #?(:clj Exception :cljs :default) _ nil))]
-                       (if (and (map? u) (= 2 (:envelope-version u)))
-                         (let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
-                           (if (map? unwrapped)
-                             {:ok? true
-                              :msg unwrapped
-                              :wire-version :v2
-                              :peer-id (:sender u)}
-                             {:ok? false
-                              :error :wire-ingress-decode-dropped
-                              :wire-version :v2
-                              :diagnose {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}}))
-                         {:ok? false
-                          :error :env2-invalid-signed-envelope
-                          :wire-version :v2
-                          :diagnose {:effect :diagnose :type :diagnose :reason :env2-invalid-signed-envelope}})))]
+                     (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed (or raw-orig candidate) eff-opts)
+                           u (:event u-res)]
+                       (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
+                         (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
+                           {:ok? true :msg unwrapped :wire-version :v2 :peer-id (:sender u) :effects (:effects u-res)}
+                           (let [d {:effect :diagnose :type :diagnose :reason :wire-ingress-decode-dropped}]
+                             {:ok? false :error :wire-ingress-decode-dropped :wire-version :v2
+                              :diagnose d :effects (conj (vec (:effects u-res)) d)}))
+                         (let [err (or (:error u-res) :env2-invalid-signed-envelope)
+                               d (or (:diagnose u-res) {:effect :diagnose :type :diagnose :reason err})]
+                           {:ok? false :error err :wire-version :v2
+                            :diagnose d :effects (vec (or (seq (:effects u-res)) [d]))}))))]
      (cond
        (bytes? raw-payload-or-event)
        (let [thawed (hub-common/thaw-payload-detailed raw-payload-or-event)]

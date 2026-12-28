@@ -72,9 +72,14 @@
                                              (principal/apply-rotation-binding
                                               (principal/init-rotation-registry)
                                               (:record b-raw)))
-                                   env (when (:ok? b-raw)
-                                         (hub-dispatch/build-principal-rotate-envelope
-                                          ed-spki-hex (:private ed-kp) "devnet.bitecho.org" (:record b-raw)))]
+                                   env-res (when (:ok? b-raw)
+                                             (hub-dispatch/build-principal-rotate-envelope
+                                              ed-spki-hex (:private ed-kp) "devnet.bitecho.org" (:record b-raw)
+                                              {:mldsa65-signer {:signer-alg :mldsa65
+                                                                :signer-pk (or (:public-key b-raw) (basalt/hex->bytes (:mldsa65-pk-hex b-raw)))
+                                                                :signer-sk (:private-key b-raw)
+                                                                :principal-id (:principal-id b-raw)}}))
+                                   env (:envelope env-res)]
                                (and (true? (:ok? prf-derived))
                                     (true? (:ok? b-raw))
                                     (true? (:ok? b-async))
@@ -94,9 +99,11 @@
                                     (true? (:ok? reg-res))
                                     (= (:principal-id b-raw)
                                        (get-in reg-res [:registry :prev->new ed-spki-hex :v1-id]))
-                                    (= :principal-rotate (get-in env [:event :type]))
-                                    (string? (:signature env))
-                                    (not (str/blank? (:signature env)))))))]
+                                    (true? (:ok? env-res))
+                                    (= 2 (:v env))
+                                    (= :principal-rotate (get-in env [:body :payload :event :type]))
+                                    (map? (:proof env))
+                                    (some? (get-in env [:proof :sig]))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest test-prf-mldsa65-rotation-fail-closed-guards

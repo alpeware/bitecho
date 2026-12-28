@@ -3877,8 +3877,14 @@
               (when-let [payload (:payload evt)]
                 (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
                       bind-info (hub-dispatch/unwrap-p2p-link-bind-frame decoded)
-                      v2-unwrapped (when (and (not bind-info) (map? decoded) (= 2 (:v decoded)))
-                                     (core-mesh/unwrap-authenticated-agent-event decoded {:envelope-v2-read? true}))
+                      v2-res (when (and (not bind-info) (map? decoded) (= 2 (:v decoded)))
+                               (core-mesh/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true}))
+                      _ (when (and (map? v2-res) (not (:ok? v2-res)) state-atom)
+                          (let [err (:error v2-res)]
+                            (swap! state-atom
+                                   #(cond-> (update-in % [:diagnostics :env2-rejected-count] inc0)
+                                      (keyword? err) (update-in [:diagnostics err] inc0)))))
+                      v2-unwrapped (when (:ok? v2-res) (:event v2-res))
                       inner-ev (cond
                                  bind-info (:event bind-info)
                                  (map? v2-unwrapped) v2-unwrapped
@@ -6532,10 +6538,16 @@
             ed-priv (or (:privkey-bytes id-map) (get-in id-map [:keypair :private]))
             epoch (long (or (kget cmd-map "epoch" :epoch) (:epoch st) 0))
             sub-target (or (:subnet-id st) "devnet.bitecho.org")
-            maybe-submit! (fn [rot-env done-sub!]
-                            (if (non-blank-str? relay-url)
-                              (submit-envelope! relay-url rot-env done-sub!)
-                              (done-sub! false)))]
+            maybe-submit! (fn [rot-res state-cur err-resp-fn done-sub!]
+                            (if-not (:ok? rot-res)
+                              (let [err (or (:error rot-res) :env2-sign-failed)
+                                    st-err (update-in state-cur [:diagnostics :env2-sign-failed] inc0)]
+                                (when (and on-diagnostics! (:diagnose rot-res))
+                                  (on-diagnostics! [(:diagnose rot-res)]))
+                                (on-done {:ok? false :state st-err :response (err-resp-fn err)}))
+                              (if (non-blank-str? relay-url)
+                                (submit-envelope! relay-url (:envelope rot-res) done-sub!)
+                                (done-sub! false))))]
         (cond
           (and enc-exists? (not (:ok? existing-open)))
           (on-done {:ok? false :state st :response (format-error "existing-keystore-unlock-failed")})
@@ -6553,11 +6565,13 @@
                                            "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
                                            "principal_id" (:principal-id existing-mldsa)}
                                     jvm-cmd-format? (assoc "cmd" "rotate-principal"))})
-              (let [rot-env (hub-dispatch/build-principal-rotate-envelope
+              (let [rot-res (hub-dispatch/build-principal-rotate-envelope
                              ed-pub ed-priv sub-target (:record rebuilt)
                              {:mldsa65-signer (light-rt/mldsa-rec->signer existing-mldsa)})]
                 (maybe-submit!
-                 rot-env
+                 rot-res st
+                 #(cond-> {"ok" false "error" (name %) "principal_id" (:principal-id existing-mldsa)}
+                    jvm-cmd-format? (assoc "cmd" "rotate-principal"))
                  (fn [submitted?]
                    (when-let [la (:live-mldsa65-atom id-map)]
                      (reset! la {:principal-id (:principal-id existing-mldsa)
@@ -6609,11 +6623,14 @@
                                            :principal-id (:principal-id bundle)
                                            :sig-alg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65"))
                               (not jvm-cmd-format?) (update-in [:diagnostics :principal-rotated] inc0))
-                        rot-env (hub-dispatch/build-principal-rotate-envelope
+                        rot-res (hub-dispatch/build-principal-rotate-envelope
                                  ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
                                  {:mldsa65-signer (light-rt/mldsa-rec->signer verify-mldsa)})]
                     (maybe-submit!
-                     rot-env
+                     rot-res st'
+                     #(if jvm-cmd-format?
+                        {"ok" false "cmd" "rotate-principal" "error" (name %)}
+                        (format-error (name %)))
                      (fn [submitted?]
                        (when-let [la (:live-mldsa65-atom id-map)]
                          (reset! la {:principal-id (:principal-id verify-mldsa)

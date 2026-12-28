@@ -257,9 +257,29 @@
 
 (def transition-mesh-conn "Alias for `core-mesh/transition-mesh-conn`." core-mesh/transition-mesh-conn)
 
+(defn default-mesh-conn-diagnose!
+  "Default non-silent diagnostic sink for `execute-mesh-conn-effects!` (Rule 5 / Slice P6-A):
+   records every `:diagnose` / `:ignore-stale` effect into `jvm-mesh-runtime-atom` via
+   `push-mesh-diagnostic` (bounded ring) and logs non-silently via `log-mesh-error`."
+  [diag]
+  (when (some? diag)
+    (swap! jvm-mesh-runtime-atom
+           (fn [st]
+             (update st :conn-diagnostics
+                     (fn [cur]
+                       (push-mesh-diagnostic (or cur {}) diag)))))
+    (log-mesh-error (str "Mesh conn diagnostic: " (pr-str diag)) nil)
+    diag))
+
+(defn recent-mesh-conn-diagnostics
+  "Returns the bounded vector of recent mesh connection diagnostics recorded by `default-mesh-conn-diagnose!`."
+  []
+  (vec (get-in @jvm-mesh-runtime-atom [:conn-diagnostics :diagnostics] [])))
+
 (defn execute-mesh-conn-effects!
   "Executes boundary side-effects resulting from mesh connection state transitions.
-   Handles :close-node, :diagnose, and :ignore-stale effects."
+   Handles :close-node, :diagnose, and :ignore-stale effects.
+   Defaults `:on-diagnose!` to `default-mesh-conn-diagnose!` so diagnostics are never dropped silently (Rule 5)."
   ([effects]
    (execute-mesh-conn-effects! effects nil))
   ([effects opts]
@@ -272,7 +292,7 @@
                                (instance? clojure.lang.IAtom (:selector n)))
                       (reset! (:selector n) nil))
                     (api/close! n))
-     :on-diagnose! (:diagnose-fn opts)
+     :on-diagnose! (or (:diagnose-fn opts) (:on-diagnose! opts) default-mesh-conn-diagnose!)
      :diagnostics-atom (when (instance? clojure.lang.IAtom (:diagnostics-atom opts))
                          (:diagnostics-atom opts))})))
 
@@ -998,7 +1018,16 @@
      :apply-event! apply-mesh-conn-event!
      :rebind-sender! apply-agent-sender-rebind!
      :replay-gossip! #(replay-cached-gossip-to-agent! shell-node agent-conns %)
-     :unwrap-event! #(unwrap-authenticated-agent-event % (server-shared/build-agent-unwrap-opts (:config shell-node)))
+     :unwrap-event! (fn [payload]
+                      (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed
+                                   payload (server-shared/build-agent-unwrap-opts (:config shell-node)))]
+                        (if (:ok? u-res)
+                          (:event u-res)
+                          (do
+                            (default-mesh-conn-diagnose!
+                             (or (:diagnose u-res)
+                                 {:effect :diagnose :type :diagnose :reason (or (:error u-res) :wire-malformed)}))
+                            nil))))
      :on-ice-evict-diag! #(log-mesh-error (str "peer-ice-pwds evicted: " (pr-str %)) nil)
      :on-ignored-stale-rpc! (fn [ck evt-type gen]
                               (record-ignored-stale-rpc! agent-conns ck evt-type gen)

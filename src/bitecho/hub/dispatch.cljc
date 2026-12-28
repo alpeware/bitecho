@@ -74,10 +74,11 @@
       (and (= 2 (:v decoded))
            (= :bitecho.env2/agent-event (get-in decoded [:body :op]))
            (= :p2p-link-bind (get-in decoded [:body :payload :event :type])))
-      (let [u (try (core-mesh/unwrap-authenticated-agent-event decoded {:envelope-v2-read? true})
-                   (catch #?(:clj Throwable :cljs :default) _ nil))
-            ok? (and (map? u) (= 2 (:envelope-version u)))]
-        {:v2? true :valid-v2? ok? :event (when ok? u)})
+      (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true})
+            u (:event u-res)
+            ok? (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))]
+        (cond-> {:v2? true :valid-v2? ok? :event (when ok? u) :effects (:effects u-res)}
+          (not ok?) (assoc :error (:error u-res) :diagnose (:diagnose u-res))))
 
       :else
       (let [ev (if (map? (:event decoded)) (:event decoded) decoded)]
@@ -124,17 +125,18 @@
 
 (defn build-principal-rotate-envelope
   "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record.
-   Gate G-A (Wave 49b): 5-arity accepts `opts` with `:mldsa65-signer` (or `:signer`) and wraps
-   as signed Envelope v2 (`:v 2`) via `core-mesh/wrap-agent-event`."
+   Slice P6-A (`N9`): unconditionally delegates to `core-mesh/wrap-agent-event-detailed` with
+   `:envelope-v2-emit? true` (no retired v1 fallback), returning `{:ok? true :envelope ...}` or
+   fail-closed `{:ok? false :envelope nil :error ... :diagnose ...}`."
   ([sender-pub-hex sender-priv-bytes subnet-id record]
    (build-principal-rotate-envelope sender-pub-hex sender-priv-bytes subnet-id record nil))
   ([sender-pub-hex sender-priv-bytes subnet-id record opts]
    (let [ev {:type :principal-rotate
              :subnet-id (str (or subnet-id "devnet.bitecho.org"))
              :record record}]
-     (if (and (map? opts) (or (:mldsa65-signer opts) (:signer opts)))
-       (core-mesh/wrap-agent-event ev sender-pub-hex sender-priv-bytes nil opts)
-       (hub-common/wrap-agent-event ev sender-pub-hex sender-priv-bytes)))))
+     (core-mesh/wrap-agent-event-detailed
+      ev sender-pub-hex sender-priv-bytes nil
+      (assoc (when (map? opts) opts) :envelope-v2-emit? true)))))
 
 (defn effective-subscribed-subnets
   "Returns the set of subnets a light node accepts broadcasts for."

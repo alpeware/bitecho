@@ -1007,36 +1007,51 @@
                            verified-sender)]
           (finalize base-event eff-sender))))))
 
-(defn unwrap-authenticated-agent-event
+(defn unwrap-authenticated-agent-event-detailed
   "Unwraps and verifies an authenticated `:v 2` agent envelope in a single bounded pass
    through `env2/decode-inbound-wire-v1-or-v2` (`:agent-only? true`).
-   Unconditionally rejects `:v 1` agent wire frames fail-closed (`:env2-v1-wire-retired`).
+   Returns `{:ok? true :event ev :envelope env :verified-sender s :wire-version :v2 :effects [...]}`
+   or `{:ok? false :error err :wire-version v :diagnose d :effects [...]}` (Rule 5)."
+  ([raw-msg] (unwrap-authenticated-agent-event-detailed raw-msg nil))
+  ([raw-msg opts]
+   (let [fail-u (fn [err ver in-effs extra]
+                  (let [d (or (when-not extra (first (filter #(= :diagnose (or (:effect %) (:type %))) in-effs)))
+                              (merge {:effect :diagnose :type :diagnose :reason err} extra))]
+                    {:ok? false :error err :wire-version ver :diagnose d
+                     :effects (if (and (seq in-effs) (not extra)) in-effs (conj (vec in-effs) d))}))]
+     (try
+       (let [m? (map? opts)
+             inbound (env2/decode-inbound-wire-v1-or-v2
+                      raw-msg
+                      {:envelope-v2-read? (if (and m? (contains? opts :envelope-v2-read?)) (boolean (:envelope-v2-read? opts)) true)
+                       :agent-only? true
+                       :net-uri (or (when m? (or (:net-uri opts) (:network-uri opts))) env2/default-net-uri)
+                       :channel (when m? (:channel opts))
+                       :allow-v0? (boolean (when m? (:allow-v0? opts)))
+                       :dsa-provider (when m? (:dsa-provider opts))})
+             in-effs (vec (:effects inbound))
+             in-ver (case (:wire-version inbound) (2 :v2) :v2 (1 :v1) :v1 (when (= :env2-v1-wire-retired (:error inbound)) :v1))
+             v1-msg (:v1-message inbound)]
+         (if-not (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? v1-msg))
+           (fail-u (or (:error inbound) :wire-malformed) in-ver in-effs nil)
+           (let [ev-type (:type v1-msg)]
+             (if-not (contains? allowed-agent-events ev-type)
+               (fail-u :disallowed-agent-event :v2 in-effs {:event-type ev-type})
+               (if-let [ev (validate-v2-agent-event v1-msg (:verified-sender inbound) opts)]
+                 {:ok? true :event ev :envelope (:envelope inbound)
+                  :verified-sender (:verified-sender inbound) :wire-version :v2 :effects in-effs}
+                 (fail-u :invalid-agent-event :v2 in-effs {:event-type ev-type}))))))
+       (catch #?(:clj Exception :cljs :default) e
+         (fail-u :unwrap-agent-event-exception nil []
+                 {:error #?(:clj (or (.getMessage e) (str e)) :cljs (or (.-message e) (str e)))}))))))
+
+(defn unwrap-authenticated-agent-event
+  "Compatibility shim delegating to `unwrap-authenticated-agent-event-detailed`.
    Returns sanitized event with bound `:sender` and `:envelope-version 2` if valid, or `nil`."
   ([raw-msg]
-   (unwrap-authenticated-agent-event raw-msg nil))
+   (:event (unwrap-authenticated-agent-event-detailed raw-msg nil)))
   ([raw-msg opts]
-   (try
-     (let [read-v2? (if (and (map? opts) (contains? opts :envelope-v2-read?))
-                      (boolean (:envelope-v2-read? opts))
-                      true)
-           eff-net (or (when (map? opts) (or (:net-uri opts) (:network-uri opts)))
-                       env2/default-net-uri)
-           inbound (env2/decode-inbound-wire-v1-or-v2
-                    raw-msg
-                    {:envelope-v2-read? read-v2?
-                     :agent-only? true
-                     :net-uri eff-net
-                     :channel (when (map? opts) (:channel opts))
-                     :allow-v0? (if (and (map? opts) (contains? opts :allow-v0?))
-                                  (boolean (:allow-v0? opts))
-                                  false)
-                     :dsa-provider (when (map? opts) (:dsa-provider opts))})]
-       (when (and (:ok? inbound)
-                  (= 2 (:wire-version inbound))
-                  (map? (:v1-message inbound))
-                  (contains? allowed-agent-events (:type (:v1-message inbound))))
-         (validate-v2-agent-event (:v1-message inbound) (:verified-sender inbound) opts)))
-     (catch #?(:clj Exception :cljs :default) _ nil))))
+   (:event (unwrap-authenticated-agent-event-detailed raw-msg opts))))
 
 ;; =============================================================================
 ;; 4. Pure State Initialization & Snapshot Rebinding
