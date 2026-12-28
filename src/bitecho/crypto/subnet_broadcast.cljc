@@ -1707,29 +1707,12 @@
         (str principal/mldsa65-spki-prefix-hex s))
       :else nil)))
 
-(defn- pqc-archival-pubkey?
-  [pk]
-  (boolean (when-let [n (norm-archival-pubkey pk)]
-             (= (* 2 pqc/mldsa65-spki-pk-bytes) (count n)))))
-
 (defn- verify-archival-tuple-sig
   [pk tuple sig require-pqc? dsa-provider]
-  (let [norm-pk (norm-archival-pubkey pk)
-        sig-b (principal/coerce-sig-bytes sig)]
-    (cond
-      (or (nil? norm-pk) (nil? sig-b)) false
-      (pqc-archival-pubkey? norm-pk)
-      (let [stripped (principal/strip-mldsa65-spki norm-pk)]
-        (boolean
-         (and (:ok? stripped)
-              (= pqc/mldsa65-sig-bytes (fressian/count-bytes sig-b))
-              (:ok? (pqc/mldsa65-verify (or dsa-provider (pqc/default-mldsa65-provider))
-                                        (:bytes stripped)
-                                        (crypto/canonical-signing-bytes tuple)
-                                        sig-b)))))
-      (true? require-pqc?) false
-      :else (try (crypto/verify-canonical norm-pk tuple sig-b)
-                 (catch #?(:clj Exception :cljs :default) _ false)))))
+  (let [pqc? (boolean require-pqc?)]
+    (boolean (when-let [norm-pk (norm-archival-pubkey pk)]
+               (:ok? (principal/verify norm-pk (crypto/canonical-signing-bytes tuple) sig
+                                       {:pqc-only? pqc? :allow-v0? (not pqc?) :dsa-provider dsa-provider}))))))
 
 (defn- reader-authorized-by-subnet-policy?
   [subnet-policy norm-reader]
@@ -1816,24 +1799,6 @@
                              (safe-get mp :steps))]
             (= fold (normalize-hex-id expected-root))))))))
 
-(defn- count-valid-archival-sigs
-  [sigs allowed-pks tuple require-pqc? dsa-provider]
-  (let [allowed (set (keep norm-archival-pubkey allowed-pks))]
-    (count
-     (reduce
-      (fn [seen entry]
-        (let [pk (norm-archival-pubkey (or (safe-get entry :pubkey) (when (vector? entry) (first entry))))
-              sig (or (safe-get entry :sig) (when (vector? entry) (second entry)))]
-          (if (and pk (contains? allowed pk) (not (contains? seen pk))
-                   (verify-archival-tuple-sig pk tuple sig require-pqc? dsa-provider))
-            (conj seen pk)
-            seen)))
-      #{}
-      (cond
-        (map? sigs) (mapv (fn [[k v]] {:pubkey k :sig v}) sigs)
-        (sequential? sigs) sigs
-        :else [])))))
-
 (defn- archival-desc-core
   [desc]
   (dissoc desc
@@ -1872,12 +1837,10 @@
         qc-ep (when (and (map? qc) (= :validator (safe-get qc :source)) (integer? (safe-get qc :epoch)))
                 (long (safe-get qc :epoch)))
         req-qc (when (seq val-pks) (max 1 (long (Math/ceil (/ (* 2.0 (count val-pks)) 3.0)))))
+        th-opts {:pqc-only? req-pqc? :allow-v0? (not req-pqc?) :dsa-provider dsa-prov :rotation-registry (safe-get opts :rotation-registry)}
         qc-valid? (and qc-ep (seq val-pks)
-                       (>= (count-valid-archival-sigs
-                            (safe-get qc :signatures) val-pks
-                            ["bitecho-chain-state-qc-v1" net-uri qc-ep]
-                            req-pqc? dsa-prov)
-                           req-qc))]
+                       (:ok? (principal/verify-threshold
+                              val-pks ["bitecho-chain-state-qc-v1" net-uri qc-ep] (safe-get qc :signatures) req-qc th-opts)))]
     (if-not (and (map? proof) (string? snap-cid) (= 64 (count snap-cid))
                  (sequential? w-chain) (seq w-chain)
                  qc-valid?
@@ -1901,14 +1864,11 @@
                       q-th (long (or (safe-get d :quorum-threshold) 0))
                       dtuple (archival-desc-tuple d)
                       out-ok? (when prev
-                                (>= (count-valid-archival-sigs
-                                     (safe-get d :signatures) (map :pubkey (safe-get prev :committee))
-                                     dtuple req-pqc? dsa-prov)
-                                    (long (safe-get prev :quorum-threshold))))
-                      val-ok? (>= (count-valid-archival-sigs
-                                   (safe-get d :signatures) val-pks
-                                   dtuple req-pqc? dsa-prov)
-                                  req-qc)]
+                                (:ok? (principal/verify-threshold
+                                       (map :pubkey (safe-get prev :committee)) dtuple (safe-get d :signatures)
+                                       (long (safe-get prev :quorum-threshold)) th-opts)))
+                      val-ok? (:ok? (principal/verify-threshold
+                                     val-pks dtuple (safe-get d :signatures) req-qc th-opts))]
                   (when (and (map? d)
                              (= "bitecho.witness-committee-descriptor/v1" (safe-get d :schema))
                              (= (normalize-subnet-id (safe-get d :subnet-id)) norm-sub)
@@ -1938,12 +1898,12 @@
                    (= (safe-get rot :valid-until-epoch) (safe-get c-hist :valid-until-epoch))
                    (>= ep-k (long (safe-get c-hist :min-key-epoch)))
                    (<= (count (or (safe-get qp :signatures) [])) (+ (long (safe-get c-hist :quorum-threshold)) 2))
-                   (>= (count-valid-archival-sigs
-                        (safe-get qp :signatures)
-                        (map :pubkey (safe-get c-hist :committee))
-                        ["bitecho-subnet-merkle-witness-v1" norm-sub w-ep m-root]
-                        req-pqc? dsa-prov)
-                       (long (safe-get c-hist :quorum-threshold)))
+                   (:ok? (principal/verify-threshold
+                          (map :pubkey (safe-get c-hist :committee))
+                          ["bitecho-subnet-merkle-witness-v1" norm-sub w-ep m-root]
+                          (safe-get qp :signatures)
+                          (long (safe-get c-hist :quorum-threshold))
+                          th-opts))
                    (verify-archival-merkle-inclusion mp m-root norm-sub snap-cid))
           true)))))
 

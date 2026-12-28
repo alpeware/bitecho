@@ -30,31 +30,6 @@
     (long (or (get m "now_ms") (:now-ms m) (get m "timestamp") (:timestamp m) 0))
     0))
 
-(defn- normalize-wire-map
-  "Normalizes map keys to hyphenated keywords. Handles string or keyword keys.
-   Returns nil if m is not a map."
-  [m]
-  (when (map? m)
-    (into {}
-          (for [[k v] m]
-            (let [k-norm (cond
-                           (keyword? k)
-                           (if-let [ns (namespace k)]
-                             (keyword ns (str/replace (name k) #"_" "-"))
-                             (keyword (str/replace (name k) #"_" "-")))
-                           (string? k)
-                           (let [cleaned (str/replace (str/replace k #"^:+" "") #"_" "-")]
-                             (if (str/includes? cleaned "/")
-                               (let [[ns n] (str/split cleaned #"/" 2)]
-                                 (keyword ns n))
-                               (keyword cleaned)))
-                           :else (keyword (str/replace (str k) #"_" "-")))]
-              [k-norm v])))))
-
-(defn- verify-dac-local
-  [dac opts]
-  (data/verify-dac (if (map? dac) (normalize-wire-map dac) dac) opts))
-
 (defn- math-ceil [n]
   #?(:clj (long (Math/ceil (double n)))
      :cljs (long (js/Math.ceil (double n)))))
@@ -87,10 +62,10 @@
   [state amount required-scopes]
   (if-let [dac (:dac state)]
     (let [curr-epoch (effective-chain-epoch state)
-          dac-res (verify-dac-local dac {:expected-agent-pubkey (:pubkey state)
-                                         :current-epoch curr-epoch
-                                         :revoked-dac-ids (:revoked-dacs state)
-                                         :required-scope required-scopes})]
+          dac-res (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
+                                        :current-epoch curr-epoch
+                                        :revoked-dac-ids (:revoked-dacs state)
+                                        :required-scope required-scopes})]
       (if-not (:ok? dac-res)
         (let [err (:error dac-res)]
           {:ok? false :error (if (= err "dac-scope-not-permitted") "dac-scope-denied" err)})
@@ -1540,9 +1515,9 @@
                                                  (attach-event-principal-proof base-lock opts)
                                                  base-lock)
                                   active-dac (when-let [d (:dac state)]
-                                               (when (:ok? (verify-dac-local d {:expected-agent-pubkey (:pubkey state)
-                                                                                :current-epoch curr-ep
-                                                                                :revoked-dac-ids (:revoked-dacs state)}))
+                                               (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                               :current-epoch curr-ep
+                                                                               :revoked-dac-ids (:revoked-dacs state)}))
                                                  d))
                                   lock-env (common/wrap-agent-event lock-payload (:pubkey state) privkey-bytes active-dac)
                                   cap-path (str "bounty/" bounty-id)
@@ -1806,9 +1781,9 @@
                                     (attach-event-principal-proof base-release opts)
                                     base-release)
                       active-dac (when-let [d (:dac state)]
-                                   (when (:ok? (verify-dac-local d {:expected-agent-pubkey (:pubkey state)
-                                                                    :current-epoch curr-ep
-                                                                    :revoked-dac-ids (:revoked-dacs state)}))
+                                   (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                   :current-epoch curr-ep
+                                                                   :revoked-dac-ids (:revoked-dacs state)}))
                                      d))
                       rel-env (common/wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac)
                       cap-path (str "bounty/" bounty-id)

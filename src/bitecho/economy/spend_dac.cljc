@@ -10,6 +10,7 @@
    - Supports `A2 -> A1` migration (`migrate-a2-allowance-to-a1`) registering an outstanding `A2` allowance
      on-chain at its remaining cap attested by co-signed receipts."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
@@ -278,17 +279,20 @@
         burn-fee (long (or (:burn-fee spend-event) 0))
         total-debit (+ amount burn-fee)
         op (keyword (or (:op spend-event) :transfer))
-        reject (fn [reason]
-                 (let [diag {:effect :diagnose
-                             :type :diagnose
-                             :reason reason
-                             :dac-id dac-id
-                             :epoch cur-ep}
-                       st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
-                   {:ok? false
-                    :error reason
-                    :state st'
-                    :effects [diag]}))]
+        reject (fn reject
+                 ([reason] (reject reason nil))
+                 ([reason extra]
+                  (let [diag (merge {:effect :diagnose
+                                     :type :diagnose
+                                     :reason reason
+                                     :dac-id dac-id
+                                     :epoch cur-ep}
+                                    extra)
+                        st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
+                    {:ok? false
+                     :error reason
+                     :state st'
+                     :effects [diag]})))]
     (cond
       (nil? allowance)
       (reject :allowance-not-found)
@@ -296,67 +300,85 @@
       (not= :spend-dac (:type allowance))
       (reject :not-a-spend-dac)
 
-      (true? (:revoked? allowance))
-      (reject :allowance-revoked)
-
-      (>= cur-ep (long (:expiry-epoch allowance 0)))
-      (reject :allowance-expired)
-
-      (and (some? (:allowed-ops allowance))
-           (not (contains? (normalize-allowed-ops (:allowed-ops allowance)) op)))
-      (let [diag {:effect :diagnose
-                  :type :diagnose
-                  :reason :spend-dac-op-not-permitted
-                  :dac-id dac-id
-                  :op op
-                  :epoch cur-ep}
-            st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
-        {:ok? false
-         :error :spend-dac-op-not-permitted
-         :state st'
-         :effects [diag]})
-
-      (or (<= amount 0) (neg? burn-fee))
-      (reject :invalid-spend-amount)
-
-      (not (verify-spend-dac-intent-signature spend-event (:holder allowance)))
-      (reject :invalid-holder-signature)
-
-      (> (+ (long (:spent allowance 0)) total-debit) (long (:cap allowance 0)))
-      (reject :allowance-cap-exceeded)
-
       :else
-      (let [issuer-pk (normalize-pubkey-hex (:issuer allowance))
-            issuer-acct (get-in ledger-state [:ledger issuer-pk])
-            issuer-bal (long (or (:balance issuer-acct) 0))]
-        (if (< issuer-bal total-debit)
-          (reject :issuer-insufficient-liquid-balance)
-          (let [new-spent (+ (long (:spent allowance 0)) total-debit)
-                updated-allowance (assoc allowance :spent new-spent)
-                new-issuer-acct (assoc (or issuer-acct (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                                       :balance (- issuer-bal total-debit))
-                recip-pk (normalize-pubkey-hex (or (:recipient spend-event) (:holder allowance)))
-                st1 (-> ledger-state
-                        (assoc-in [:spend-dacs dac-id] updated-allowance)
-                        (assoc-in [:ledger issuer-pk] new-issuer-acct)
-                        (update-in [:epoch-burns cur-ep] (fnil + 0)
-                                   (if (= op :burn-for-credit)
-                                     total-debit
-                                     burn-fee)))
-                st2 (if (= op :transfer)
-                      (let [r-acct (get-in st1 [:ledger recip-pk]
-                                           (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                            new-r-acct (assoc r-acct :balance (+ (long (or (:balance r-acct) 0)) amount))]
-                        (assoc-in st1 [:ledger recip-pk] new-r-acct))
-                      (update-in st1 [:signaling-credits (:holder allowance)] (fnil + 0) amount))]
-            {:ok? true
-             :dac-id dac-id
-             :total-debit total-debit
-             :spent new-spent
-             :remaining-cap (- (long (:cap allowance)) new-spent)
-             :spend-dac updated-allowance
-             :state st2
-             :effects []}))))))
+      (let [g-res (grant/spend-dac->grant allowance)
+            auth-res (when (:ok? g-res)
+                       (grant/authorized?
+                        {:grant (:grant g-res)
+                         :request {:subnet "global"
+                                   :path "spend-dac/v1"
+                                   :actor (:holder allowance)
+                                   :op op
+                                   :amount amount
+                                   :burn-fee burn-fee}
+                         :policy {:allow-legacy-adapter? true
+                                  :allow-self-signed-root? true
+                                  :ignore-not-before? true
+                                  :current-epoch cur-ep
+                                  :rotation-registry (:rotation-registry ledger-state)}}))
+            grant-err (cond
+                        (not (:ok? g-res))
+                        (cond
+                          (true? (:revoked? allowance)) :allowance-revoked
+                          (>= cur-ep (long (:expiry-epoch allowance 0))) :allowance-expired
+                          (= :grant-empty-ops-forbidden (:error g-res)) :spend-dac-op-not-permitted
+                          :else :allowance-cap-exceeded)
+
+                        (not (:ok? auth-res))
+                        (case (:error auth-res)
+                          :grant-revoked :allowance-revoked
+                          :grant-expired :allowance-expired
+                          :grant-op-denied :spend-dac-op-not-permitted
+                          :grant-invalid-spend-amount :invalid-spend-amount
+                          :grant-budget-exceeded :allowance-cap-exceeded
+                          (:error auth-res))
+
+                        :else nil)]
+        (cond
+          (contains? #{:allowance-revoked :allowance-expired :invalid-spend-amount} grant-err)
+          (reject grant-err)
+
+          (= :spend-dac-op-not-permitted grant-err)
+          (reject :spend-dac-op-not-permitted {:op op})
+
+          (not (verify-spend-dac-intent-signature spend-event (:holder allowance)))
+          (reject :invalid-holder-signature)
+
+          (some? grant-err)
+          (reject grant-err)
+
+          :else
+          (let [issuer-pk (normalize-pubkey-hex (:issuer allowance))
+                issuer-acct (get-in ledger-state [:ledger issuer-pk])
+                issuer-bal (long (or (:balance issuer-acct) 0))]
+            (if (< issuer-bal total-debit)
+              (reject :issuer-insufficient-liquid-balance)
+              (let [new-spent (+ (long (:spent allowance 0)) total-debit)
+                    updated-allowance (assoc allowance :spent new-spent)
+                    new-issuer-acct (assoc (or issuer-acct (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                           :balance (- issuer-bal total-debit))
+                    recip-pk (normalize-pubkey-hex (or (:recipient spend-event) (:holder allowance)))
+                    st1 (-> ledger-state
+                            (assoc-in [:spend-dacs dac-id] updated-allowance)
+                            (assoc-in [:ledger issuer-pk] new-issuer-acct)
+                            (update-in [:epoch-burns cur-ep] (fnil + 0)
+                                       (if (= op :burn-for-credit)
+                                         total-debit
+                                         burn-fee)))
+                    st2 (if (= op :transfer)
+                          (let [r-acct (get-in st1 [:ledger recip-pk]
+                                               (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                new-r-acct (assoc r-acct :balance (+ (long (or (:balance r-acct) 0)) amount))]
+                            (assoc-in st1 [:ledger recip-pk] new-r-acct))
+                          (update-in st1 [:signaling-credits (:holder allowance)] (fnil + 0) amount))]
+                {:ok? true
+                 :dac-id dac-id
+                 :total-debit total-debit
+                 :spent new-spent
+                 :remaining-cap (- (long (:cap allowance)) new-spent)
+                 :spend-dac updated-allowance
+                 :state st2
+                 :effects []}))))))))
 
 (defn canonical-a2-receipt-signing-payload
   "Canonical signing payload for an `A2` co-signed faucet spend receipt."

@@ -102,22 +102,6 @@
       0
       base-floor)))
 
-(defn- normalize-wire-map
-  [m]
-  (if (map? m)
-    (reduce-kv (fn [acc k v]
-                 (assoc acc
-                        (if (string? k) (keyword k) k)
-                        (if (map? v) (normalize-wire-map v) v)))
-               {}
-               m)
-    m))
-
-(defn verify-dac
-  "Verifies a Delegated Agent Certificate (DAC) via canonical `bitecho.core.data/verify-dac`."
-  [dac opts]
-  (data/verify-dac (if (map? dac) (normalize-wire-map dac) dac) opts))
-
 (defn invalidate-stale-p2p-sessions
   "Pure helper (`F-BCAST-1` / `BIP-013`): clears transient runtime P2P liveness flags
    (`:connected?`, `:channel-open?`, `:direct-route?`) from all sessions' `:p2p` and `:p2p-meta`
@@ -945,16 +929,16 @@
              explicit-dac (or (get cmd-map "dac") (:dac cmd-map))
              dac (or explicit-dac
                      (when-let [d (:dac state)]
-                       (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
-                                                  :current-epoch epoch
-                                                  :revoked-dac-ids (:revoked-dacs state)
-                                                  :required-scope "broadcast"}))
+                       (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                       :current-epoch epoch
+                                                       :revoked-dac-ids (:revoked-dacs state)
+                                                       :required-scope "broadcast"}))
                          d)))
              has-valid-dac? (boolean (when (map? dac)
-                                       (:ok? (verify-dac dac {:expected-agent-pubkey (:pubkey state)
-                                                              :current-epoch epoch
-                                                              :revoked-dac-ids (:revoked-dacs state)
-                                                              :required-scope "broadcast"}))))
+                                       (:ok? (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
+                                                                   :current-epoch epoch
+                                                                   :revoked-dac-ids (:revoked-dacs state)
+                                                                   :required-scope "broadcast"}))))
              floor (long (effective-broadcast-burn-floor state sub-id has-valid-dac?))
              raw-burn (or (get cmd-map "burn") (:burn cmd-map))
              parsed-burn (if (some? raw-burn) (parse-long-safe raw-burn :invalid) nil)
@@ -2100,10 +2084,10 @@
                trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
                requires-dac? (boolean (seq trusted-anchors))
                dac-check (when (and sig-valid? (map? wire-dac))
-                           (verify-dac wire-dac {:expected-agent-pubkey norm-sender
-                                                 :current-epoch (:epoch state)
-                                                 :revoked-dac-ids (:revoked-dacs state)
-                                                 :required-scope "broadcast"}))
+                           (data/verify-dac wire-dac {:expected-agent-pubkey norm-sender
+                                                      :current-epoch (:epoch state)
+                                                      :revoked-dac-ids (:revoked-dacs state)
+                                                      :required-scope "broadcast"}))
                dac-anchor (when (map? wire-dac)
                             (or (get-in dac-check [:dac :anchor-pubkey])
                                 (:anchor-pubkey wire-dac)
@@ -2294,10 +2278,10 @@
                trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
                requires-dac? (boolean (seq trusted-anchors))
                dac-check (when (map? wire-dac)
-                           (verify-dac wire-dac {:expected-agent-pubkey norm-sender
-                                                 :current-epoch (:epoch state)
-                                                 :revoked-dac-ids (:revoked-dacs state)
-                                                 :required-scope "broadcast"}))
+                           (data/verify-dac wire-dac {:expected-agent-pubkey norm-sender
+                                                      :current-epoch (:epoch state)
+                                                      :revoked-dac-ids (:revoked-dacs state)
+                                                      :required-scope "broadcast"}))
                dac-anchor (when (map? wire-dac)
                             (or (get-in dac-check [:dac :anchor-pubkey])
                                 (:anchor-pubkey wire-dac)

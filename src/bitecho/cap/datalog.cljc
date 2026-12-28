@@ -9,6 +9,7 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
@@ -194,24 +195,6 @@
   [pk]
   (or (circle/normalize-spki-pubkey pk)
       (normalize-hex pk)))
-
-(defn- count-valid-sigs
-  [sigs allowed-pubkeys tuple]
-  (let [allowed (set (keep norm-pubkey allowed-pubkeys))]
-    (count
-     (reduce
-      (fn [seen {:keys [pubkey sig]}]
-        (let [raw-pk (normalize-hex pubkey)
-              canon-pk (norm-pubkey pubkey)]
-          (if (and canon-pk
-                   (contains? allowed canon-pk)
-                   (not (contains? seen canon-pk))
-                   (some? sig)
-                   (crypto/verify-canonical (or raw-pk canon-pk) tuple sig))
-            (conj seen canon-pk)
-            seen)))
-      #{}
-      sigs))))
 
 (defn- resolve-active-validator-committee
   "Starts from `C_0` (`:genesis-validator-committee`) and verifies any rotated
@@ -471,7 +454,9 @@
                                (chain-state-qc-signing-tuple net-uri subnet-id qc-epoch)
                                (chain-state-qc-signing-tuple net-uri qc-epoch))
                     req-qc (max 1 (long (Math/ceil (* (/ 2.0 3.0) (count val-comm)))))
-                    valid-qc (count-valid-sigs (:signatures chain-state-qc) val-comm qc-tuple)]
+                    valid-qc (long (or (:verified-count (principal/verify-threshold val-comm qc-tuple (:signatures chain-state-qc) req-qc
+                                                                                    {:rotation-registry (:rotation-registry root-ctx)}))
+                                       0))]
                 (if (< valid-qc req-qc)
                   (mode-b-fail :chain-state-quorum-epoch-missing :mode-b-verify generation
                                {:valid-qc valid-qc :required-qc req-qc :network-uri net-uri})
@@ -530,8 +515,13 @@
                                                              (if (:ok? vres)
                                                                (assoc vres :buckets (:buckets cad))
                                                                vres))))
-                                                       (let [cnt (count-valid-sigs w-sigs pinned-witnesses
-                                                                                   (witness-signing-tuple subnet-id w-ep w-root))]
+                                                       (let [cnt (long (or (:verified-count (principal/verify-threshold
+                                                                                             pinned-witnesses
+                                                                                             (witness-signing-tuple subnet-id w-ep w-root)
+                                                                                             w-sigs
+                                                                                             2
+                                                                                             {:rotation-registry (:rotation-registry root-ctx)}))
+                                                                           0))]
                                                          (if (>= cnt 2)
                                                            {:ok? true :buckets (:buckets acc)}
                                                            {:ok? false :error :untrusted-witness-committee :valid-witness-sigs cnt}))))

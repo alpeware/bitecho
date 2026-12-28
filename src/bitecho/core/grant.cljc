@@ -237,7 +237,8 @@
             sub :grant/subject} grant
            depth (:grant/depth grant 0)
            bkind (:kind budget)
-           win-bad? (or (not (nonneg-int? nb)) (not (exact-pos-int? exp)) (exact<= exp nb)
+           win-bad? (or (not (nonneg-int? nb)) (not (exact-pos-int? exp))
+                        (if (and allow-legacy? (:legacy-expiry-inclusive? grant)) (exact> nb exp) (exact<= exp nb))
                         (not (nonneg-int? depth)) (> depth default-max-attenuation-depth))
            path-req? (or (contains? #{:read :write} kind)
                          (and (coll? ops) (some #{:pointer-put :pointer-get} ops)))
@@ -264,7 +265,7 @@
              (and (some? pglob) (not (valid-path-glob? pglob))))
          (fail-grant :grant-invalid-path-glob nil {:path-glob pglob})
          (not (map? budget)) (fail-grant :grant-missing-budget)
-         (and (contains? non-spend-kinds kind) (or (not= :none bkind) (some spend-ops ops)))
+         (and (contains? non-spend-kinds kind) (or (not= :none bkind) (and (not allow-legacy?) (some spend-ops ops))))
          (fail-grant :grant-kind-forbids-spend nil {:kind kind :budget-kind bkind})
          (and (contains? spend-kinds kind) (= :none bkind))
          (fail-grant :grant-spend-missing-budget nil {:kind kind})
@@ -547,10 +548,10 @@
   ([dac {:keys [network-uri genesis-cid subnet path-glob] :or {network-uri "devnet.bitecho.org" genesis-cid "" subnet "global"}}]
    (if-not (map? dac)
      (fail-grant :malformed-dac "malformed-dac")
-     (let [raw-exp (or (:expires-epoch dac) (get dac "expires_epoch") 0)
-           raw-iss (or (:issued-epoch dac) (get dac "issued_epoch") 0)
+     (let [raw-exp (or (:expires-epoch dac) (get dac "expires_epoch") (get dac "expires-epoch") 0)
+           raw-iss (or (:issued-epoch dac) (get dac "issued_epoch") (get dac "issued-epoch") 0)
            raw-scopes (or (:scopes dac) (get dac "scopes"))
-           ops (when (sequential? raw-scopes) (coerce-kw-set raw-scopes true))]
+           ops (when (coll? raw-scopes) (coerce-kw-set raw-scopes true))]
        (cond
          (or (not (nonneg-int? raw-exp)) (not (nonneg-int? raw-iss)))
          (fail-grant :malformed-dac "malformed-dac")
@@ -560,7 +561,7 @@
 
          :else
          (legacy-grant
-          {:grant/id (or (:dac-id dac) (get dac "dac_id"))
+          {:grant/id (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id"))
            :grant/kind :admission
            :grant/issuer (canon-id-or (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
            :grant/subject (canon-id-or (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
@@ -570,7 +571,8 @@
            :grant/not-before raw-iss
            :grant/expires (if (zero? raw-exp) 2147483647 raw-exp)
            :grant/nonce-policy {:mode :epoch-nullifier}
-           :legacy-kind :dac-v1 :legacy-never-expires? (zero? raw-exp) :legacy-expiry-inclusive? true :legacy-raw dac}))))))
+           :legacy-kind :dac-v1 :legacy-never-expires? (zero? raw-exp) :legacy-expiry-inclusive? true
+           :legacy-max-future-skew-epochs 2 :legacy-raw dac}))))))
 
 (defn spend-dac->grant
   "Read-only adapter translating a `bitecho-spend-dac-v1` voucher into canonical `:spend` grant."
@@ -579,7 +581,8 @@
    (if-not (map? sdac)
      (fail-grant :malformed-spend-dac)
      (let [raw-ops (:allowed-ops sdac)
-           ops (if (nil? raw-ops)
+           unconstrained? (nil? raw-ops)
+           ops (if unconstrained?
                  #{:transfer :burn-for-credit :blob-get-chunk :blob-put-chunk :pointer-get :pointer-put}
                  (coerce-kw-set raw-ops false))
            cap (:cap sdac)
@@ -593,13 +596,15 @@
          (or (nil? ops) (empty? ops)) (fail-grant :grant-empty-ops-forbidden)
          :else
          (legacy-grant
-          {:grant/id (:dac-id sdac) :grant/kind :spend
-           :grant/issuer (canon-id-or (:issuer sdac)) :grant/subject (canon-id-or (:holder sdac))
-           :grant/network-uri network-uri :grant/genesis-cid genesis-cid :grant/subnet subnet :grant/path-glob "*"
-           :grant/ops ops :grant/budget {:kind :cap-ech :cap cap :spent spent}
-           :grant/not-before iss :grant/expires exp
-           :grant/nonce-policy {:mode :epoch-nullifier}
-           :legacy-kind :spend-dac :legacy-expiry-inclusive? false :legacy-raw sdac}))))))
+          (cond-> {:grant/id (:dac-id sdac) :grant/kind :spend
+                   :grant/issuer (canon-id-or (:issuer sdac)) :grant/subject (canon-id-or (:holder sdac))
+                   :grant/network-uri network-uri :grant/genesis-cid genesis-cid :grant/subnet subnet :grant/path-glob "*"
+                   :grant/ops ops :grant/budget {:kind :cap-ech :cap cap :spent spent}
+                   :grant/not-before iss :grant/expires exp
+                   :grant/nonce-policy {:mode :epoch-nullifier}
+                   :legacy-kind :spend-dac :legacy-revoked? (true? (:revoked? sdac))
+                   :legacy-expiry-inclusive? false :legacy-raw sdac}
+            unconstrained? (assoc :legacy-unconstrained-ops? true))))))))
 
 (defn faucet-spend-dac->grant
   "Read-only adapter translating a faucet-issued holder-bound Spend-DAC into canonical `:spend` grant."
@@ -737,6 +742,8 @@
   [{:keys [grant parent-chain request policy]}]
   (let [pol (or policy {})
         req (or request {})
+        legacy? (and (true? (:allow-legacy-adapter? pol)) (true? (:legacy-adapter? grant)))
+        allow-missing-clock? (and legacy? (true? (:allow-missing-clock? pol)))
         cur-ep (:current-epoch pol)
         max-stale (:max-revocation-staleness-epochs pol default-max-revocation-staleness-epochs)
         sync-ep (:revocation-sync-epoch pol)
@@ -744,12 +751,15 @@
         sub-id (grant-subject-principal-id (:grant/subject grant))]
     (cond
       (not (:ok? chain-res)) chain-res
-      (or (not (nonneg-int? cur-ep))
+      (or (and (nil? cur-ep) (not allow-missing-clock?))
+          (and (some? cur-ep) (not (nonneg-int? cur-ep)))
           (not (nonneg-int? max-stale))
           (and (some? sync-ep) (not (nonneg-int? sync-ep))))
       (fail-grant :grant-missing-clock nil {:grant-id (:grant/id grant)})
       (true? (:legacy-revoked? grant)) (fail-grant :grant-revoked nil {:grant-id (:grant/id grant)})
-      (and (some? sync-ep) (exact> (exact- cur-ep sync-ep) max-stale))
+      (and (true? (:disallow-never-expires? pol)) (true? (:legacy-never-expires? grant)))
+      (fail-grant :grant-expired nil {:grant-id (:grant/id grant)})
+      (and (some? cur-ep) (some? sync-ep) (exact> (exact- cur-ep sync-ep) max-stale))
       (fail-grant :revocation-state-stale nil {:current-epoch cur-ep :sync-epoch sync-ep :max-staleness max-stale})
       (and (string? (:network-uri pol)) (not= (:network-uri pol) (:grant/network-uri grant))) (fail-grant :grant-network-mismatch)
       (and (string? (:genesis-cid pol)) (not (str/blank? (:genesis-cid pol))) (not= (:genesis-cid pol) (:grant/genesis-cid grant)))
@@ -762,15 +772,32 @@
       :else
       (let [nb (:grant/not-before grant)
             exp (:grant/expires grant)
-            in-win? (and (exact<= nb cur-ep) (if (:legacy-expiry-inclusive? grant) (exact<= cur-ep exp) (exact> exp cur-ep)))
-            {:keys [subnet op path actor amount burn-fee]} req
+            skew (when legacy? (:legacy-max-future-skew-epochs grant))
+            ignore-nb? (and legacy? (true? (:ignore-not-before? pol)))
+            exp-ok? (or (nil? cur-ep)
+                        (true? (:legacy-never-expires? grant))
+                        (if (:legacy-expiry-inclusive? grant) (exact<= cur-ep exp) (exact> exp cur-ep)))
+            nb-ok? (or (nil? cur-ep)
+                       ignore-nb?
+                       (if skew
+                         (exact<= nb (exact+ cur-ep skew))
+                         (exact<= nb cur-ep)))
+            {:keys [subnet op ops path actor amount burn-fee]} req
             burn (or burn-fee 0)
             op-kw (cond (keyword? op) op (or (string? op) (symbol? op)) (keyword (str op)) :else nil)
+            req-ops (when (coll? ops) (coerce-kw-set ops true))
+            unconstrained-ops? (and legacy? (true? (:legacy-unconstrained-ops? grant)))
+            op-ok? (cond
+                     (seq req-ops) (or unconstrained-ops? (boolean (some (:grant/ops grant) req-ops)))
+                     (some? op-kw) (or unconstrained-ops? (contains? (:grant/ops grant) op-kw))
+                     :else false)
             b (:grant/budget grant)]
         (cond
-          (not in-win?) (fail-grant :grant-expired nil {:current-epoch cur-ep :not-before nb :expires exp})
+          (not exp-ok?) (fail-grant :grant-expired nil {:current-epoch cur-ep :not-before nb :expires exp})
+          (and (not nb-ok?) (some? skew)) (fail-grant :grant-future-epoch nil {:current-epoch cur-ep :not-before nb :max-skew skew})
+          (not nb-ok?) (fail-grant :grant-expired nil {:current-epoch cur-ep :not-before nb :expires exp})
           (or (nil? subnet) (not (subnet-subset? subnet (:grant/subnet grant)))) (fail-grant :grant-subnet-denied nil {:subnet subnet})
-          (or (nil? op-kw) (not (contains? (:grant/ops grant) op-kw))) (fail-grant :grant-op-denied nil {:op op})
+          (not op-ok?) (fail-grant :grant-op-denied nil {:op (or op ops)})
           (and (or (some? path) (some? (:grant/path-glob grant)))
                (or (nil? (:grant/path-glob grant))
                    (nil? path)
@@ -799,9 +826,113 @@
                 (if (exact> new-ep-spent ep-cap)
                   (fail-grant :grant-vault-bps-exceeded nil {:cap (exact->num ep-cap) :spent (exact->num new-ep-spent)})
                   {:ok? true :grant grant :remaining-budget (exact->num (exact- ep-cap new-ep-spent)) :effects []}))))
-          (or (some? amount) (contains? spend-ops op-kw))
+          (and (not legacy?) (or (some? amount) (contains? spend-ops op-kw)))
           (fail-grant :grant-kind-forbids-spend nil {:kind (:grant/kind grant) :op op})
           :else {:ok? true :grant grant :effects []})))))
+
+(defn- valid-dac-v1-hex?
+  [s]
+  (when-let [h (normalize-hex-lc s)]
+    (boolean (and (re-matches #"[0-9a-f]+" h) (or (= 64 (count h)) (= 88 (count h)))))))
+
+(defn verify-dac-v1
+  "Canonical `bitecho-dac-v1` verifier (`Slice P2-B`): combines canonical
+   `\"bitecho-dac-v1|...\"` SHA-256 `dac_id` + Ed25519 signature verification with
+   `dac-v1->grant` + `authorized?`, preserving exact legacy error strings & return map shape."
+  ([dac] (verify-dac-v1 dac {}))
+  ([dac {:keys [expected-agent-pubkey trust-anchors current-epoch revoked-dac-ids
+                required-scope disallow-never-expires? rotation-registry]}]
+   (let [err (fn ([e] {:ok? false :valid? false :error e})
+               ([e eid] {:ok? false :valid? false :error e :expected_dac_id eid}))]
+     (try
+       (if-not (map? dac)
+         (err "malformed-dac")
+         (let [g (fn [k1 k2 k3 k4] (or (get dac k1) (get dac k2) (get dac k3) (get dac k4)))
+               raw-anchor (g :anchor-pubkey "anchor_pubkey" "anchor-pubkey" :anchor_pubkey)
+               raw-agent (g :agent-pubkey "agent_pubkey" "agent-pubkey" :agent_pubkey)
+               raw-id (g :dac-id "dac_id" "dac-id" :dac_id)
+               raw-sig (or (:signature dac) (get dac "signature"))
+               raw-iss (g :issued-epoch "issued_epoch" "issued-epoch" :issued_epoch)
+               raw-exp (g :expires-epoch "expires_epoch" "expires-epoch" :expires_epoch)
+               raw-max (cond (contains? dac :max-spend-per-epoch) (:max-spend-per-epoch dac)
+                             (contains? dac :max_spend_per_epoch) (:max_spend_per_epoch dac)
+                             :else (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
+               raw-scopes (or (:scopes dac) (get dac "scopes"))
+               valid-agent? #(boolean (or (valid-dac-v1-hex? %) (principal/canonical-principal-id % {:allow-v0? false})))]
+           (cond
+             (or (some #(or (not (string? %)) (str/blank? %)) [raw-anchor raw-agent raw-id raw-sig])
+                 (not (integer? raw-iss)) (not (integer? raw-exp))
+                 (not (integer? raw-max)) (neg? (long raw-max))
+                 (and (some? current-epoch) (not (integer? current-epoch)))
+                 (and (some? expected-agent-pubkey) (not (string? expected-agent-pubkey)))
+                 (not (coll? raw-scopes)) (empty? raw-scopes)
+                 (not (every? #(and (or (string? %) (keyword? %) (symbol? %)) (not (str/blank? (name %)))) raw-scopes)))
+             (err "malformed-dac")
+
+             (or (not (valid-dac-v1-hex? raw-anchor))
+                 (not (valid-agent? raw-agent))
+                 (and (valid-dac-v1-hex? raw-agent) (principal/principal-equal? raw-anchor raw-agent)))
+             (err "invalid-dac-keys")
+
+             (and expected-agent-pubkey (not (valid-agent? expected-agent-pubkey)))
+             (err "dac-agent-mismatch")
+
+             :else
+             (let [norm-anchor (normalize-hex-lc raw-anchor)
+                   norm-agent (normalize-hex-lc raw-agent)
+                   iss-ep (long raw-iss)
+                   exp-ep (long raw-exp)
+                   max-spend (long raw-max)
+                   sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes))))
+                   g-res (dac-v1->grant {:dac-id (normalize-hex-lc raw-id) :anchor-pubkey norm-anchor
+                                         :agent-pubkey norm-agent :issued-epoch iss-ep
+                                         :expires-epoch exp-ep :scopes sorted-scopes})
+                   req-ops (when required-scope
+                             (map #(keyword (str/lower-case (name %)))
+                                  (if (coll? required-scope) required-scope [required-scope])))
+                   auth-res (when (:ok? g-res)
+                              (authorized?
+                               {:grant (:grant g-res)
+                                :request {:subnet "global" :path "dac/v1"
+                                          :actor (or expected-agent-pubkey norm-agent)
+                                          :op (when-not req-ops (keyword (first sorted-scopes)))
+                                          :ops req-ops}
+                                :policy (cond-> {:allow-legacy-adapter? true :allow-missing-clock? true
+                                                 :current-epoch current-epoch
+                                                 :disallow-never-expires? (boolean disallow-never-expires?)
+                                                 :revoked-ids revoked-dac-ids :rotation-registry rotation-registry}
+                                          (some? trust-anchors) (assoc :trust-anchors trust-anchors)
+                                          (nil? trust-anchors) (assoc :allow-self-signed-root? true))}))]
+               (cond
+                 (or (neg? exp-ep) (and (pos? exp-ep) (< exp-ep iss-ep))) (err "dac-expired")
+                 (not (:ok? g-res)) (err "malformed-dac")
+                 (not (:ok? auth-res))
+                 (err (case (:error auth-res)
+                        :grant-actor-mismatch "dac-agent-mismatch"
+                        :grant-untrusted-root "dac-anchor-untrusted"
+                        :grant-expired "dac-expired"
+                        :grant-future-epoch "dac-future-epoch"
+                        :grant-revoked "dac-revoked"
+                        :grant-op-denied "dac-scope-not-permitted"
+                        "malformed-dac"))
+                 :else
+                 (let [canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
+                       expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
+                       anchor-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
+                       sig-bytes (try (basalt/hex->bytes (normalize-hex-lc raw-sig)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                   (cond
+                     (not= (normalize-hex-lc raw-id) expected-id) (err "invalid-dac-id" expected-id)
+                     (not (and anchor-bytes sig-bytes
+                               (try (crypto/verify anchor-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
+                                    (catch #?(:clj Exception :cljs :default) _ false))))
+                     (err "invalid-dac-signature")
+                     :else
+                     (let [base {:dac-id expected-id :anchor-pubkey norm-anchor :agent-pubkey norm-agent
+                                 :issued-epoch iss-ep :expires-epoch exp-ep
+                                 :max-spend-per-epoch max-spend :scopes sorted-scopes}]
+                       (assoc base :ok? true :valid? true
+                              :dac (assoc base :bitecho/type :dac :signature (normalize-hex-lc raw-sig)))))))))))
+       (catch #?(:clj Exception :cljs :default) _ (err "malformed-dac"))))))
 
 ;; =============================================================================
 ;; BIP-059-S5b-1 Wave A: Signed `:grant-revocation-v1` & Non-Vault Grant Builders

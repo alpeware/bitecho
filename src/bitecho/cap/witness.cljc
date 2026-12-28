@@ -11,8 +11,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
-            [clojure.string :as str])
-  #?(:clj (:import [java.util HexFormat])))
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Constants, Defaults & SCI Bond Slash Puzzle (`0` State Machine Edits)
@@ -114,33 +113,6 @@
                  (recur (inc i))
                  false)))))))
 
-(defn- fast-hex->bytes
-  "Decodes valid hex string into exact bytes without regex backtracking."
-  [s]
-  (when (string? s)
-    (let [t (str/trim s)
-          n (count t)]
-      (when (and (pos? n) (even? n))
-        #?(:clj (try (.parseHex (HexFormat/of) t)
-                     (catch IllegalArgumentException _ nil))
-           :cljs (let [out (js/Uint8Array. (bit-shift-right n 1))]
-                   (loop [i 0 j 0]
-                     (if (>= i n)
-                       out
-                       (let [c1 (.charCodeAt t i)
-                             c2 (.charCodeAt t (inc i))
-                             h1 (cond (<= 48 c1 57) (- c1 48)
-                                      (<= 97 c1 102) (- c1 87)
-                                      (<= 65 c1 70) (- c1 55)
-                                      :else -1)
-                             h2 (cond (<= 48 c2 57) (- c2 48)
-                                      (<= 97 c2 102) (- c2 87)
-                                      (<= 65 c2 70) (- c2 55)
-                                      :else -1)]
-                         (when (and (>= h1 0) (>= h2 0))
-                           (aset out j (bit-or (bit-shift-left h1 4) h2))
-                           (recur (+ i 2) (inc j))))))))))))
-
 (defn- normalize-hex
   [x]
   (cond
@@ -195,14 +167,6 @@
                       :dropped 1}
                      detail)]}))
 
-(defn- coerce-sig-bytes
-  [sig]
-  (cond
-    (fressian/bytes? sig) sig
-    (string? sig) (fast-hex->bytes sig)
-    (and (map? sig) (:sig sig)) (fast-hex->bytes (:sig sig))
-    :else nil))
-
 (defn sign-canonical-witness
   "Signs canonical Fressian bytes of `tuple` with either `:ed25519` or `:mldsa65` keypair."
   ([kp tuple]
@@ -220,31 +184,16 @@
            (throw (ex-info "ML-DSA-65 witness signing failed" res))))
        (str/lower-case (basalt/bytes->hex (crypto/sign (:private kp) msg-bytes)))))))
 
+(defn- witness-th-opts
+  [{:keys [require-pqc-identity? dsa-provider rotation-registry]}]
+  (let [pqc? (boolean require-pqc-identity?)]
+    {:pqc-only? pqc? :allow-v0? (not pqc?) :dsa-provider dsa-provider :rotation-registry rotation-registry}))
+
 (defn- verify-norm-bytes-witness
-  [norm-pk msg-bytes sig {:keys [require-pqc-identity? dsa-provider]}]
-  (let [sig-bytes (coerce-sig-bytes sig)]
-    (cond
-      (or (nil? norm-pk) (nil? sig-bytes) (not (fressian/bytes? msg-bytes)))
-      false
-
-      (= (* 2 pqc/mldsa65-spki-pk-bytes) (count norm-pk))
-      (let [raw-pk-bytes (fast-hex->bytes (subs norm-pk (count principal/mldsa65-spki-prefix-hex)))]
-        (boolean
-         (and (fressian/bytes? raw-pk-bytes)
-              (= pqc/mldsa65-pk-bytes (fressian/count-bytes raw-pk-bytes))
-              (= pqc/mldsa65-sig-bytes (fressian/count-bytes sig-bytes))
-              (:ok? (pqc/mldsa65-verify (or dsa-provider (pqc/default-mldsa65-provider))
-                                        raw-pk-bytes
-                                        msg-bytes
-                                        sig-bytes)))))
-
-      (true? require-pqc-identity?)
-      false
-
-      :else
-      (try
-        (boolean (crypto/verify norm-pk msg-bytes sig-bytes))
-        (catch #?(:clj Throwable :cljs :default) _ false)))))
+  [norm-pk msg-bytes sig opts]
+  (let [eff-sig (if (and (map? sig) (:sig sig) (not (contains? sig :signer-alg))) (:sig sig) sig)]
+    (boolean (and norm-pk (fressian/bytes? msg-bytes)
+                  (:ok? (principal/verify norm-pk msg-bytes eff-sig (witness-th-opts opts)))))))
 
 (defn verify-canonical-bytes-witness
   "Verifies pre-encoded canonical signing bytes against `pubkey` (`Ed25519` or `ML-DSA-65`).
@@ -260,50 +209,6 @@
    (verify-canonical-witness pubkey tuple sig {}))
   ([pubkey tuple sig opts]
    (verify-norm-bytes-witness (normalize-witness-pubkey pubkey) (crypto/canonical-signing-bytes tuple) sig opts)))
-
-(defn- count-valid-witness-sigs
-  [sigs allowed-pubkeys tuple {:keys [require-pqc-identity? dsa-provider]}]
-  (let [allowed (set (keep normalize-witness-pubkey allowed-pubkeys))
-        msg-bytes (crypto/canonical-signing-bytes tuple)
-        eff-dsa (or dsa-provider (pqc/default-mldsa65-provider))
-        v-opts {:require-pqc-identity? require-pqc-identity?
-                :dsa-provider eff-dsa}
-        raw-entries (cond
-                      (map? sigs) (mapv (fn [[k v]] {:pubkey k :sig v}) sigs)
-                      (sequential? sigs) sigs
-                      :else [])
-        candidates (loop [xs raw-entries
-                          seen-pks #{}
-                          acc []]
-                     (if (empty? xs)
-                       acc
-                       (let [entry (first xs)
-                             raw-pk (or (:pubkey entry) (:signer-pk entry) (when (vector? entry) (first entry)))
-                             sig (or (:sig entry) (when (vector? entry) (second entry)))
-                             canon-pk (normalize-witness-pubkey raw-pk)]
-                         (if (and canon-pk
-                                  (contains? allowed canon-pk)
-                                  (not (contains? seen-pks canon-pk)))
-                           (recur (rest xs) (conj seen-pks canon-pk) (conj acc {:canon-pk canon-pk :sig sig}))
-                           (recur (rest xs) seen-pks acc)))))
-        verified (if #?(:clj (> (count candidates) 1) :cljs false)
-                   #?(:clj (let [head (first candidates)
-                                 futs (mapv (fn [item]
-                                              (future
-                                                (when (verify-norm-bytes-witness (:canon-pk item) msg-bytes (:sig item) v-opts)
-                                                  item)))
-                                            (rest candidates))
-                                 head-ok (when (verify-norm-bytes-witness (:canon-pk head) msg-bytes (:sig head) v-opts)
-                                           head)]
-                             (into (if head-ok [head-ok] []) (keep deref) futs))
-                      :cljs candidates)
-                   (filterv #(verify-norm-bytes-witness (:canon-pk %) msg-bytes (:sig %) v-opts) candidates))]
-    (reduce (fn [acc {:keys [canon-pk sig]}]
-              (-> acc
-                  (update :seen conj canon-pk)
-                  (assoc-in [:valid-entries canon-pk] {:pubkey canon-pk :sig sig :tuple tuple})))
-            {:seen #{} :valid-entries {}}
-            verified)))
 
 ;; =============================================================================
 ;; 3. Governance Activation Policy (`bitecho.org/infra @ params/witness-election`)
@@ -334,18 +239,15 @@
    - Enforces non-backdating `activation-epoch >= (+ finalized-epoch effective-lead)`."
   ([policy]
    (verify-witness-election-params-policy policy {}))
-  ([policy {:keys [governance prev-params finalized-epoch min-activation-lead
-                   require-pqc-identity? dsa-provider]}]
+  ([policy {:keys [governance prev-params finalized-epoch min-activation-lead] :as opts}]
    (if-not (map? policy)
      (witness-fail :invalid-witness-election-params :governance {})
      (let [gov-signers (set (keep normalize-witness-pubkey (:signers governance)))
            thresh (long (or (:threshold governance)
                             (max 1 (long (Math/ceil (* (/ 2.0 3.0) (max 1 (count gov-signers))))))))
            tuple (witness-election-params-signing-tuple policy)
-           sig-res (count-valid-witness-sigs (:signatures policy) gov-signers tuple
-                                             {:require-pqc-identity? require-pqc-identity?
-                                              :dsa-provider dsa-provider})
-           valid-cnt (count (:seen sig-res))
+           sig-res (principal/verify-threshold gov-signers tuple (:signatures policy) thresh (witness-th-opts opts))
+           valid-cnt (long (or (:verified-count sig-res) 0))
            act-ep (:wave1b-election-activation-epoch policy)
            prev-ep (when (map? prev-params) (:wave1b-election-activation-epoch prev-params))
            eff-lead (max 3 (long (or min-activation-lead 3)))]
@@ -737,12 +639,10 @@
        (if (and bad-pk
                 in-comm?
                 (or batch-eq? desc-eq?)
-                (verify-canonical-witness bad-pk m1 s1
-                                          {:require-pqc-identity? require-pqc-identity?
-                                           :dsa-provider dsa-provider})
-                (verify-canonical-witness bad-pk m2 s2
-                                          {:require-pqc-identity? require-pqc-identity?
-                                           :dsa-provider dsa-provider}))
+                (:ok? (principal/verify-equivocation
+                       bad-pk m1 s1 m2 s2
+                       {:require-pqc-identity? require-pqc-identity?
+                        :dsa-provider dsa-provider})))
          {:ok? true
           :bad-pubkey bad-pk
           :operator-id (:operator-id comm-entry)
@@ -793,21 +693,11 @@
               gov-pks (vec (keep normalize-witness-pubkey governance-signers))
               gov-thresh (when (seq gov-pks) (max 1 (long (Math/ceil (* (/ 2.0 3.0) (count gov-pks))))))
               tuple (committee-descriptor-signing-tuple desc)
-              out-res (when prev-desc
-                        (count-valid-witness-sigs sigs outgoing-pks tuple
-                                                  {:require-pqc-identity? require-pqc-identity?
-                                                   :dsa-provider dsa-provider}))
-              val-res (when val-thresh
-                        (count-valid-witness-sigs sigs val-pks tuple
-                                                  {:require-pqc-identity? require-pqc-identity?
-                                                   :dsa-provider dsa-provider}))
-              gov-res (when gov-thresh
-                        (count-valid-witness-sigs sigs gov-pks tuple
-                                                  {:require-pqc-identity? require-pqc-identity?
-                                                   :dsa-provider dsa-provider}))
-              auth-ok? (or (and prev-desc (>= (count (:seen out-res)) outgoing-thresh))
-                           (and val-thresh (>= (count (:seen val-res)) val-thresh))
-                           (and gov-thresh (>= (count (:seen gov-res)) gov-thresh)))]
+              th-opts (witness-th-opts {:require-pqc-identity? require-pqc-identity? :dsa-provider dsa-provider})
+              out-res (when prev-desc (principal/verify-threshold outgoing-pks tuple sigs outgoing-thresh th-opts))
+              val-res (when val-thresh (principal/verify-threshold val-pks tuple sigs val-thresh th-opts))
+              gov-res (when gov-thresh (principal/verify-threshold gov-pks tuple sigs gov-thresh th-opts))
+              auth-ok? (or (:ok? out-res) (:ok? val-res) (:ok? gov-res))]
           (cond
             (not (contains? #{:scheduled-election :equivocation-ejection} rkind))
             (witness-fail :untrusted-witness-committee :descriptor {:rotation-kind rkind})
@@ -892,7 +782,7 @@
                      :committee expected-surv
                      :disqualified-candidates (conj (vec existing-disqualified) ban-entry)
                      :slashed-record ban-entry
-                     :valid-signers (:seen out-res)
+                     :valid-signers (set (:verified-signers out-res))
                      :effects []}))))
 
             :else ;; :scheduled-election
@@ -933,7 +823,7 @@
                    :quorum-threshold q-thresh
                    :committee (:committee desc)
                    :disqualified-candidates (vec existing-disqualified)
-                   :valid-signers (into (or (:seen out-res) #{}) (:seen val-res))
+                   :valid-signers (into (set (:verified-signers out-res)) (:verified-signers val-res))
                    :effects []}))
 
               :else
@@ -951,7 +841,7 @@
                    :quorum-threshold q-thresh
                    :committee (:committee desc)
                    :disqualified-candidates (vec existing-disqualified)
-                   :valid-signers (into (or (:seen out-res) #{}) (:seen val-res))
+                   :valid-signers (into (set (:verified-signers out-res)) (:verified-signers val-res))
                    :effects []})))))))))
 
 (defn verify-committee-descriptor-chain
@@ -1007,8 +897,9 @@
             tuple-a (committee-descriptor-signing-tuple da)
             tuple-b (committee-descriptor-signing-tuple db)
             allowed (set (keep normalize-witness-pubkey (map :pubkey (:committee prev-desc))))
-            sigs-a (:valid-entries (count-valid-witness-sigs (:signatures da) allowed tuple-a ctx))
-            sigs-b (:valid-entries (count-valid-witness-sigs (:signatures db) allowed tuple-b ctx))
+            th-opts (witness-th-opts ctx)
+            sigs-a (:verified-entries (principal/verify-threshold allowed tuple-a (:signatures da) 1 th-opts))
+            sigs-b (:verified-entries (principal/verify-threshold allowed tuple-b (:signatures db) 1 th-opts))
             both-pks (filter #(contains? sigs-b %) (keys sigs-a))
             eq-proofs (mapv (fn [pk]
                               {:type :committee-descriptor-equivocation
@@ -1063,7 +954,7 @@
    batch against committee descriptor `desc` with pre-crypto signature-count budgeting (`Axiom L1`)."
   ([subnet-id witness-epoch merkle-root sigs desc]
    (verify-witness-batch-quorum subnet-id witness-epoch merkle-root sigs desc {}))
-  ([subnet-id witness-epoch merkle-root sigs desc {:keys [require-pqc-identity? dsa-provider] :as opts}]
+  ([subnet-id witness-epoch merkle-root sigs desc opts]
    (if-not (and (map? desc) (integer? witness-epoch) (schema/non-blank-string? merkle-root))
      (witness-fail :untrusted-witness-committee :batch-verify {:subnet-id subnet-id})
      (let [q-thresh (long (or (:quorum-threshold desc) 4))
@@ -1082,17 +973,15 @@
                           w-ep
                           (normalize-hex merkle-root)]
                    comm-pks (mapv :pubkey (:committee desc))
-                   res (count-valid-witness-sigs sigs comm-pks tuple
-                                                 {:require-pqc-identity? require-pqc-identity?
-                                                  :dsa-provider (or dsa-provider (:dsa-provider opts))})
-                   valid-n (count (:seen res))]
+                   res (principal/verify-threshold comm-pks tuple sigs q-thresh (witness-th-opts opts))
+                   valid-n (long (or (:verified-count res) 0))]
                (if (< valid-n q-thresh)
                  (witness-fail :untrusted-witness-committee :batch-verify
                                {:valid-witness-sigs valid-n :required q-thresh})
                  {:ok? true
                   :valid-witness-sigs valid-n
                   :quorum-threshold q-thresh
-                  :signers (:seen res)
+                  :signers (set (:verified-signers res))
                   :effects []})))))))))
 
 (defn normalize-witness-subnet-id

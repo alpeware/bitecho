@@ -850,6 +850,18 @@
                   (recur next-id (conj visited cur) (inc hops))
                   cur))))))
 
+(defn- mldsa65-raw-or-spki-alias
+  [id]
+  (when (string? id)
+    (let [s (str/lower-case (str/trim id))
+          n (count s)]
+      (cond
+        (and (= n (* 2 pqc/mldsa65-spki-pk-bytes)) (str/starts-with? s mldsa65-spki-prefix-hex))
+        {:raw-hex (subs s (count mldsa65-spki-prefix-hex)) :spki-hex s}
+        (= n (* 2 pqc/mldsa65-pk-bytes))
+        {:raw-hex s :spki-hex (str mldsa65-spki-prefix-hex s)}
+        :else nil))))
+
 (defn identity-alias-set
   "Returns the set of canonical alias identifiers for `id` across:
    - normalized v0 (`88-hex` SPKI from `ech1`/`ECH1`/`64-hex`/`88-hex`) and lowercase v1 (`echp1`)
@@ -861,7 +873,13 @@
    (identity-alias-set id nil))
   ([id registry]
    (let [res (normalize-principal id {:allow-v0? true})]
-     (when (:ok? res)
+     (if-not (:ok? res)
+       (when-let [{:keys [raw-hex spki-hex]} (mldsa65-raw-or-spki-alias id)]
+         (when (re-matches #"[0-9a-f]+" raw-hex)
+           (if (seq (:prev->new registry))
+             (into #{raw-hex spki-hex}
+                   (identity-alias-set (:principal-id (derive-principal-id :mldsa65 (fressian/hex->bytes raw-hex))) registry))
+             #{raw-hex spki-hex})))
        (let [pid (:principal-id res)
              fwd (if (seq (:prev->new registry))
                    (or (resolve-authoritative-id registry pid) pid)
@@ -1073,21 +1091,62 @@
                (fail-diag :pqc-signer-required {:signer-alg (:signer-alg ver)})
                ver))))
 
-       (and eff-allow-v0?
-            (string? exp-canon)
-            (not (str/starts-with? exp-canon "echp1")))
+       (and (not (map? proof)) (mldsa65-raw-or-spki-alias expected-id))
+       (let [{:keys [raw-hex spki-hex]} (mldsa65-raw-or-spki-alias expected-id)
+             ctx-res (if skip-context-wrap? {:ok? true :bytes payload-bytes} (wrap-context-bytes context payload-bytes))
+             sig-bytes (coerce-sig-bytes proof)
+             raw-pk (when (re-matches #"[0-9a-f]+" raw-hex) (fressian/hex->bytes raw-hex))
+             vres (if (and (:ok? ctx-res) raw-pk sig-bytes (= pqc/mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
+                    (pqc/mldsa65-verify dsa-prov raw-pk (:bytes ctx-res) sig-bytes)
+                    (fail-diag :pqc-dsa-invalid-sig {:principal-id spki-hex}))]
+         (if (:ok? vres)
+           {:ok? true :principal-id spki-hex :version :v1 :signer-alg :mldsa65}
+           vres))
+
+       eff-allow-v0?
        (let [ctx-res (if skip-context-wrap?
                        {:ok? true :bytes payload-bytes}
                        (wrap-context-bytes context payload-bytes))
-             sig-bytes (coerce-sig-bytes proof)]
-         (if (and (:ok? ctx-res)
-                  sig-bytes
-                  (crypto/verify (fressian/hex->bytes exp-canon) (:bytes ctx-res) sig-bytes))
-           {:ok? true :principal-id exp-canon :version :v0 :signer-alg :ed25519}
-           (fail-diag :ed25519-signature-invalid {:principal-id exp-canon})))
+             sig-bytes (coerce-sig-bytes proof)
+             v0-cands (filter #(and (string? %) (= 88 (count %)) (not (str/starts-with? % "echp1")))
+                              expected-aliases)]
+         (if-let [matched-v0 (when (and (:ok? ctx-res) sig-bytes (seq v0-cands))
+                               (some (fn [pk88]
+                                       (when (crypto/verify (fressian/hex->bytes pk88) (:bytes ctx-res) sig-bytes)
+                                         pk88))
+                                     v0-cands))]
+           {:ok? true :principal-id matched-v0 :version :v0 :signer-alg :ed25519}
+           (fail-diag :ed25519-signature-invalid {:principal-id (or exp-canon expected-id)})))
 
        :else
        (fail-diag :invalid-principal-proof {:principal-id expected-id})))))
+
+(defn verify-equivocation
+  "Canonical P2 equivocation proof verifier (`Slice P2-B`):
+   Verifies that `signer` (or any alias in `rotation-registry`) signed two distinct
+   messages (`msg1 != msg2` at canonical byte level) with `sig1` and `sig2`.
+   Supports Ed25519, ML-DSA-65, Hybrid, `rotation-registry`, and `:require-pqc-identity?`."
+  ([signer msg1 sig1 msg2 sig2]
+   (verify-equivocation signer msg1 sig1 msg2 sig2 {}))
+  ([signer msg1 sig1 msg2 sig2 {:keys [require-pqc-identity? pqc-only? allow-v0?] :as opts}]
+   (if (or (nil? msg1) (nil? msg2))
+     (fail-diag :equivocation-invalid-messages)
+     (let [b1 (if (fressian/bytes? msg1) msg1 (crypto/canonical-signing-bytes msg1))
+           b2 (if (fressian/bytes? msg2) msg2 (crypto/canonical-signing-bytes msg2))]
+       (if (= (fressian/bytes->hex b1) (fressian/bytes->hex b2))
+         (fail-diag :equivocation-identical-messages)
+         (let [eff-pqc? (boolean (or pqc-only? require-pqc-identity?))
+               eff-v0? (if (some? allow-v0?) (and (boolean allow-v0?) (not eff-pqc?)) (not eff-pqc?))
+               v-opts (assoc opts :pqc-only? eff-pqc? :allow-v0? eff-v0?)
+               v1 (verify signer b1 sig1 v-opts)
+               v2 (when (:ok? v1) (verify signer b2 sig2 v-opts))]
+           (cond
+             (not (:ok? v1)) v1
+             (not (:ok? v2)) v2
+             :else {:ok? true
+                    :principal-id (:principal-id v1)
+                    :signer-alg (:signer-alg v1)
+                    :effects []})))))))
 
 (defn verify-threshold
   "Single canonical P2 k-of-n threshold signature verifier.
@@ -1106,7 +1165,8 @@
          alias->allowed (reduce (fn [m pk]
                                   (if-let [als (identity-alias-set pk rotation-registry)]
                                     (let [eqk (first (sort als))
-                                          cid (canonical-principal-id pk {:allow-v0? true})]
+                                          cid (or (canonical-principal-id pk {:allow-v0? true})
+                                                  (:spki-hex (mldsa65-raw-or-spki-alias pk)))]
                                       (reduce #(assoc %1 %2 {:eqk eqk :canon-id cid}) m als))
                                     m))
                                 {}
@@ -1141,7 +1201,10 @@
        (fail-diag :empty-allowed-members)
 
        :else
-       (let [verified-eqs
+       (let [msg-bytes (if (or legacy-verify-fn (fressian/bytes? payload-bytes))
+                         payload-bytes
+                         (crypto/canonical-signing-bytes payload-bytes))
+             verified-eqs
              (reduce
               (fn [acc {:keys [signer sig-or-proof]}]
                 (let [signer-als (or (identity-alias-set signer rotation-registry)
@@ -1154,10 +1217,12 @@
                     (alias-hits-set? signer rev-set rotation-registry) acc
                     :else
                     (let [allowed-id (:canon-id matched)
-                          canon-id (canonical-principal-id signer {:allow-v0? true})
+                          canon-id (or (canonical-principal-id signer {:allow-v0? true})
+                                       (:spki-hex (mldsa65-raw-or-spki-alias signer)))
                           verify-id (if (and (string? sig-or-proof)
                                              (not pqc-only?)
                                              allow-v0?
+                                             (not (mldsa65-raw-or-spki-alias signer))
                                              (string? allowed-id)
                                              (not (str/starts-with? allowed-id "echp1")))
                                       allowed-id
@@ -1168,7 +1233,7 @@
 
                                 :else
                                 (true? (:ok? (verify verify-id
-                                                     payload-bytes
+                                                     msg-bytes
                                                      sig-or-proof
                                                      {:context context
                                                       :allow-v0? allow-v0?
@@ -1179,19 +1244,25 @@
                                                       :dsa-provider dsa-provider
                                                       :skip-context-wrap? skip-context-wrap?}))))]
                       (if ok?
-                        (assoc acc (:eqk matched) (or verify-id canon-id))
+                        (let [sid (or verify-id canon-id)]
+                          (assoc acc (:eqk matched) {:signer sid :sig sig-or-proof}))
                         acc)))))
               {}
               entries)
-             cnt (count verified-eqs)]
+             cnt (count verified-eqs)
+             verified-signers (mapv :signer (vals verified-eqs))
+             verified-entries (into {} (map (fn [{:keys [signer sig]}] [signer {:signer signer :sig sig}])) (vals verified-eqs))]
          (if (>= cnt th)
            {:ok? true
             :verified-count cnt
-            :verified-signers (vec (vals verified-eqs))
+            :verified-signers verified-signers
+            :verified-entries verified-entries
             :threshold th}
            {:ok? false
             :error :insufficient-quorum
             :verified-count cnt
+            :verified-signers verified-signers
+            :verified-entries verified-entries
             :threshold th
             :effects [{:fx/type :fx/diagnose
                        :code :insufficient-quorum

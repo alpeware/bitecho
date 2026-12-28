@@ -251,21 +251,6 @@
 
        :else false))))
 
-(defn- count-valid-multisig-sigs
-  ([sigs allowed-pubkeys tuple twin-set]
-   (count-valid-multisig-sigs sigs allowed-pubkeys tuple twin-set false))
-  ([sigs allowed-pubkeys tuple twin-set allow-v0?]
-   (let [res (principal/verify-threshold
-              allowed-pubkeys
-              tuple
-              sigs
-              1
-              {:allow-v0? (boolean allow-v0?)
-               :advisory-twins twin-set
-               :legacy-verify-fn (fn [sid sig]
-                                   (verify-vault-sig sid tuple sig allow-v0?))})]
-     (long (or (:verified-count res) 0)))))
-
 (defn- vault-authority-multisig
   "Resolves the authorizing `:owner-multisig` for a vault (vault-level, entity-descriptor, or root-owner-multisig)."
   [state v]
@@ -333,7 +318,12 @@
       (and (map? ms) (seq (:pubkeys ms)) (map? sig-map))
       (let [th (long (or (:threshold ms) 1))]
         (and (>= th 1)
-             (>= (count-valid-multisig-sigs sig-map (:pubkeys ms) tuple twin-set allow-v0?) th)))
+             (:ok? (principal/verify-threshold
+                    (:pubkeys ms) tuple sig-map th
+                    {:allow-v0? allow-v0?
+                     :advisory-twins twin-set
+                     :rotation-registry rot
+                     :legacy-verify-fn #(verify-vault-sig %1 tuple %2 allow-v0? {:rotation-registry rot})}))))
 
       (and single-pk (or (map? principal-proof) (string? signature)) (not (circle/advisory-twin? twin-set single-pk)))
       (let [allowed? (or (and vault-payer (principal/principal-equal? single-pk vault-payer rot))
@@ -427,11 +417,16 @@
                            (verify-vault-sig root-pid tuple principal-proof allow-v0?
                                              (cond-> {:rotation-registry (:rotation-registry state)}
                                                (not allow-v0?) (assoc :require-multisig-0x04? true))))
-            valid-cnt (if (and (map? root-ms) (seq (:pubkeys root-ms)))
-                        (count-valid-multisig-sigs sigs (:pubkeys root-ms) tuple twin-set allow-v0?) 0)
+            valid-ok? (and (map? root-ms) (seq (:pubkeys root-ms)) (>= th 1)
+                           (:ok? (principal/verify-threshold
+                                  (:pubkeys root-ms) tuple sigs th
+                                  {:allow-v0? allow-v0?
+                                   :advisory-twins twin-set
+                                   :rotation-registry (:rotation-registry state)
+                                   :legacy-verify-fn #(verify-vault-sig %1 tuple %2 allow-v0? {:rotation-registry (:rotation-registry state)})})))
             unalloc (long0 state :root-unallocated)]
         (cond
-          (not (or proof-ok? (and (map? root-ms) (>= th 1) (>= valid-cnt th)))) (fail :unauthorized-vault-create {:vault-id vault-id})
+          (not (or proof-ok? valid-ok?)) (fail :unauthorized-vault-create {:vault-id vault-id})
           (< unalloc bal) (fail :insufficient-funds {:vault-id vault-id :available unalloc :required bal})
           :else (commit-vault (update state :root-unallocated (fnil - 0) bal)
                               (cond-> base-entry
@@ -801,45 +796,64 @@
                           :epoch ep}
                    nonce-str (assoc :nonce nonce-str))))
         fail #(diag-fail state %1 %2)
-        dd {:dac-id dac-id}]
+        dd {:dac-id dac-id}
+        g-vault (when v
+                  (if (or (:owner-principal-id v) (:payer v) (:root-principal-id state)
+                          (get-in state [:config :root-principal-id]) (first (get-in v [:owner-multisig :pubkeys])))
+                    v
+                    (assoc v :payer (str principal/ed25519-spki-prefix-hex (apply str (repeat 64 "0"))))))
+        g-res (when (and dac g-vault) (grant/vault-dac->grant g-vault dac state))
+        auth-res (when (:ok? g-res)
+                   (grant/authorized?
+                    {:grant (:grant g-res)
+                     :request {:subnet (or (:entity-uri v) "global")
+                               :actor (or eff-holder holder-pk)
+                               :op :vault-spend-dac-spend
+                               :amount amt}
+                     :policy {:allow-legacy-adapter? true
+                              :allow-self-signed-root? true
+                              :ignore-not-before? true
+                              :current-epoch ep
+                              :vault-balance (long (or (:balance v) 0))
+                              :spent-by-epoch (or (:epoch-spent dac) {})
+                              :rotation-registry rot}}))
+        g-err (when (and auth-res (not (:ok? auth-res))) (:error auth-res))]
     (cond
       (nil? dac) (fail :vault-dac-not-found dd)
-      (:revoked? dac) (fail :vault-dac-revoked dd)
-      (>= ep (long (:expires-epoch dac))) (fail :vault-dac-expired dd)
+      (or (= :grant-revoked g-err) (and (nil? auth-res) (:revoked? dac))) (fail :vault-dac-revoked dd)
+      (or (= :grant-expired g-err) (and (nil? auth-res) (>= ep (long (:expires-epoch dac))))) (fail :vault-dac-expired dd)
       (and require-nonce? (not valid-str-nonce?)) (fail :vault-spend-dac-missing-nonce dd)
       (and nonce-str (contains? (or (:used-nonces dac) {}) nonce-str)) (fail :vault-dac-nonce-replay (assoc dd :nonce nonce-str))
       (or (nil? v) (not= :active (:status v))) (fail :vault-not-active {:vault-id (:vault-id dac)})
-      (<= amt 0) (diag-fail state :invalid-dac-spend-amount)
+      (or (= :grant-invalid-spend-amount g-err) (<= amt 0)) (diag-fail state :invalid-dac-spend-amount)
       (or (nil? holder-pk)
           (circle/advisory-twin? twin-set holder-pk)
           (circle/advisory-twin? twin-set eff-holder)
           (not (verify-vault-sig holder-pk tuple (or principal-proof signature) allow-v0? {:rotation-registry rot})))
       (fail :unauthorized-dac-spend (assoc dd :vault-id (:vault-id dac)))
+      (= :grant-vault-bps-exceeded g-err)
+      (fail :vault-dac-epoch-cap-exceeded (select-keys (first (:effects auth-res)) [:spent :cap]))
+      g-err (fail g-err dd)
+      (> amt (long (:balance v))) (diag-fail state :insufficient-vault-balance)
       :else
-      (let [already-spent (long (get-in dac [:epoch-spent ep] 0))
-            epoch-cap (grant/safe-mul-quot-10000 (+ (long (:balance v)) already-spent) (long (:max-per-epoch-bps dac)))]
-        (cond
-          (> (+ already-spent amt) epoch-cap) (fail :vault-dac-epoch-cap-exceeded {:spent (+ already-spent amt) :cap epoch-cap})
-          (> amt (long (:balance v))) (diag-fail state :insufficient-vault-balance)
-          :else
-          (let [rr (if cutover?
-                     (cell-shadow/direct-relock-cell
-                      state {:origin-kind :vault :origin-id (:vault-id dac) :spend-kind :spend
-                             :new-amount (- (long (:balance v)) amt) :epoch ep})
-                     {:ok? true :state (update-in state [:vaults (:vault-id dac) :balance] - amt)})]
-            (if-not (:ok? rr)
-              (fail (or (:error rr) :vault-cell-relock-failed) (assoc dd :vault-id (:vault-id dac)))
-              (let [take-amt (escrow/calculate-escrow-settlement-take amt take-bps)
-                    net-amt (- amt take-amt)
-                    rec (or (circle/normalize-spki-pubkey receiver) receiver)
-                    st' (-> (:state rr)
-                            (update-in [:vault-spend-dacs dac-id :epoch-spent ep] (fnil + 0) amt)
-                            (cond-> nonce-str (update-in [:vault-spend-dacs dac-id :used-nonces] #(assoc (prune-used-nonces % ep) nonce-str ep)))
-                            (update-in [:ledger rec :balance] (fnil + 0) net-amt)
-                            (update :total-burned (fnil + 0) take-amt)
-                            (cond-> (and (nil? (:custody-bucket v)) (pos? take-amt))
-                              (update-in [:epoch-settlement-takes ep] (fnil + 0) take-amt)))]
-                {:ok? true :state st' :net-amount net-amt :take-amount take-amt :effects []}))))))))
+      (let [rr (if cutover?
+                 (cell-shadow/direct-relock-cell
+                  state {:origin-kind :vault :origin-id (:vault-id dac) :spend-kind :spend
+                         :new-amount (- (long (:balance v)) amt) :epoch ep})
+                 {:ok? true :state (update-in state [:vaults (:vault-id dac) :balance] - amt)})]
+        (if-not (:ok? rr)
+          (fail (or (:error rr) :vault-cell-relock-failed) (assoc dd :vault-id (:vault-id dac)))
+          (let [take-amt (escrow/calculate-escrow-settlement-take amt take-bps)
+                net-amt (- amt take-amt)
+                rec (or (circle/normalize-spki-pubkey receiver) receiver)
+                st' (-> (:state rr)
+                        (update-in [:vault-spend-dacs dac-id :epoch-spent ep] (fnil + 0) amt)
+                        (cond-> nonce-str (update-in [:vault-spend-dacs dac-id :used-nonces] #(assoc (prune-used-nonces % ep) nonce-str ep)))
+                        (update-in [:ledger rec :balance] (fnil + 0) net-amt)
+                        (update :total-burned (fnil + 0) take-amt)
+                        (cond-> (and (nil? (:custody-bucket v)) (pos? take-amt))
+                          (update-in [:epoch-settlement-takes ep] (fnil + 0) take-amt)))]
+            {:ok? true :state st' :net-amount net-amt :take-amount take-amt :effects []}))))))
 
 (defn apply-bootstrap-sunset
   "At `current-epoch >= bootstrap-sunset-epoch` (default 26,280 for 1h epochs, scaled by

@@ -325,19 +325,6 @@
 ;; 3. Gate Admission & `reduce-subnet` Unified Reducer
 ;; =============================================================================
 
-(defn- verify-dac-credential
-  "Verifies a DAC map against `:gate/trust-anchors` and expected `sender-pubkey`.
-   Delegates directly to the single canonical `bitecho.core.data/verify-dac` (BIP-040 Wave A1)."
-  ([dac sender-pubkey trust-anchors current-epoch]
-   (verify-dac-credential dac sender-pubkey trust-anchors current-epoch nil))
-  ([dac sender-pubkey trust-anchors current-epoch revoked-dac-ids]
-   (boolean
-    (and (integer? current-epoch)
-         (:ok? (data/verify-dac dac {:expected-agent-pubkey sender-pubkey
-                                     :trust-anchors trust-anchors
-                                     :current-epoch current-epoch
-                                     :revoked-dac-ids revoked-dac-ids}))))))
-
 (defn- path-acl-signers
   [policy]
   (into #{}
@@ -585,14 +572,22 @@
 
         :dac
         (if (and sender (or (principal-in-set? sender anchors rot-reg)
-                            (verify-dac-credential (:dac event) sender anchors (:epoch event) (effective-revoked-ids state))))
+                            (and (integer? (:epoch event))
+                                 (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey sender
+                                                                      :trust-anchors anchors
+                                                                      :current-epoch (:epoch event)
+                                                                      :revoked-dac-ids (effective-revoked-ids state)})))))
           {:admitted? true :member sender}
           {:admitted? false :error :invalid-or-missing-dac})
 
         :mtls-cert
         (let [cert-pub (normalize-hex (or (:mtls-client-pubkey event) sender))]
           (if (and cert-pub (or (principal-in-set? cert-pub anchors rot-reg)
-                                (verify-dac-credential (:dac event) cert-pub anchors (:epoch event) (effective-revoked-ids state))))
+                                (and (integer? (:epoch event))
+                                     (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey cert-pub
+                                                                          :trust-anchors anchors
+                                                                          :current-epoch (:epoch event)
+                                                                          :revoked-dac-ids (effective-revoked-ids state)})))))
             {:admitted? true :member cert-pub}
             {:admitted? false :error :mtls-admission-denied}))
 
@@ -1491,7 +1486,11 @@
            (let [dac (try (fressian/decode-wire (:blob/bytes blob))
                           (catch #?(:clj Exception :cljs :default) _ nil))]
              (if (and (map? dac)
-                      (verify-dac-credential dac (:agent-pubkey dac) #{norm-anchor} current-epoch revoked-dac-ids))
+                      (integer? current-epoch)
+                      (:ok? (data/verify-dac dac {:expected-agent-pubkey (:agent-pubkey dac)
+                                                  :trust-anchors #{norm-anchor}
+                                                  :current-epoch current-epoch
+                                                  :revoked-dac-ids revoked-dac-ids})))
                {:ok? true :valid? true :dac dac :pointer (:pointer v-ptr)}
                {:ok? false :error :invalid-dac}))))))))
 

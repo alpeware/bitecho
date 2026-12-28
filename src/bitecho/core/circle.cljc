@@ -7,7 +7,6 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
@@ -245,45 +244,22 @@
        parent-sigs (assoc :parent-admission-proof parent-sigs)))))
 
 (defn- verify-circle-sig
-  "Verifies a single Circle signer signature: either a ML-DSA-65 / 0x04 `:principal-proof` map
-   (verified under `:context :dac`) or a classical Ed25519 hex string (when `allow-v0?` is true).
-   Defaults to `:allow-v0? false` (fail-closed): callers must explicitly opt into classical
-   verification when `:require-pqc-identity?` is false."
+  "Verifies a single Circle signer signature via canonical `principal/verify` (`Slice P2-B`)."
   [signer-id tuple sig {:keys [allow-v0? context] :or {allow-v0? false context :dac}}]
-  (cond
-    (map? sig)
-    (let [ver (principal/verify-principal-proof
-               signer-id
-               (crypto/canonical-signing-bytes tuple)
-               sig
-               (pqc/default-mldsa65-provider)
-               {:context context :allow-v0? (boolean allow-v0?)})]
-      (and (true? (:ok? ver))
-           (or (boolean allow-v0?)
-               (principal/pqc-signer-alg? (:signer-alg ver)))))
+  (boolean
+   (:ok? (principal/verify signer-id (crypto/canonical-signing-bytes tuple) sig
+                           {:context context :skip-context-wrap? true
+                            :allow-v0? (boolean allow-v0?) :pqc-only? (not (boolean allow-v0?))}))))
 
-    (and allow-v0?
-         (string? sig)
-         (string? signer-id)
-         (not (str/starts-with? signer-id "echp1")))
-    (crypto/verify-canonical signer-id tuple sig)
-
-    :else false))
-
-(defn- count-valid-multisig-signatures
-  ([sigs allowed-pubkeys tuple twin-set]
-   (count-valid-multisig-signatures sigs allowed-pubkeys tuple twin-set {:allow-v0? false}))
-  ([sigs allowed-pubkeys tuple twin-set opts]
-   (let [res (principal/verify-threshold
-              allowed-pubkeys
-              tuple
-              sigs
-              1
-              {:allow-v0? true
-               :advisory-twins twin-set
-               :legacy-verify-fn (fn [sid sig]
-                                   (verify-circle-sig sid tuple sig opts))})]
-     (long (or (:verified-count res) 0)))))
+(defn- circle-quorum-count
+  [pks tuple sigs twins ctx]
+  (let [pqc? (boolean (:require-pqc-identity? ctx))]
+    (long (or (:verified-count
+               (principal/verify-threshold
+                pks tuple sigs 1
+                {:context :dac :skip-context-wrap? true :allow-v0? (not pqc?) :pqc-only? pqc?
+                 :advisory-twins twins :rotation-registry (:rotation-registry ctx)}))
+              0))))
 
 (defn- valid-hierarchy-and-containment?
   [desc]
@@ -383,7 +359,7 @@
          signing-pks (dedup-spki-pubkeys (:pubkeys signing-ms))
          signing-th (long (or (:threshold signing-ms) 1))
          sig-opts {:allow-v0? (not (boolean (:require-pqc-identity? ctx))) :context :dac}
-         valid-sig-count (count-valid-multisig-signatures (:owner-signatures desc) signing-pks tuple twin-set sig-opts)
+         valid-sig-count (circle-quorum-count signing-pks tuple (:owner-signatures desc) twin-set ctx)
          prev-pks-set (if prev (set (dedup-spki-pubkeys (get-in prev [:owner-multisig :pubkeys]))) #{})
          newly-added-pks (if prev (vec (remove prev-pks-set pks)) [])
          pop-sigs (or (:incoming-pop-signatures desc) {})
@@ -604,7 +580,7 @@
         th (long (or (:threshold rp) 0))
         tl (long (or (:timelock-epochs rp) 0))
         tuple ["bitecho-recovery-v1" (:uri descriptor) (normalize-owner-multisig new-owner-multisig) (long current-epoch)]
-        valid-g (count-valid-multisig-signatures guardian-signatures guardians tuple #{} {:allow-v0? (not (boolean require-pqc-identity?))})]
+        valid-g (circle-quorum-count guardians tuple guardian-signatures #{} {:require-pqc-identity? require-pqc-identity?})]
     (cond
       (or (empty? guardians) (< th 1))
       (diag-fail :recovery-policy-not-configured)
@@ -637,9 +613,9 @@
   (let [owner-ms (:owner-multisig descriptor)
         owners (dedup-spki-pubkeys (:pubkeys owner-ms))
         th (long (or (:threshold owner-ms) 1))
-        valid-sigs (count-valid-multisig-signatures
-                    owner-signatures owners (cancel-recovery-signing-tuple descriptor pending-recovery)
-                    (or advisory-twin-pubkeys #{}) {:allow-v0? (not (boolean require-pqc-identity?))})]
+        valid-sigs (circle-quorum-count owners (cancel-recovery-signing-tuple descriptor pending-recovery)
+                                        owner-signatures (or advisory-twin-pubkeys #{})
+                                        {:require-pqc-identity? require-pqc-identity?})]
     (cond
       (not= :pending (:status pending-recovery)) (diag-fail :recovery-not-pending)
       (or (empty? owners) (< valid-sigs th)) (diag-fail :unauthorized-recovery-cancel {:valid valid-sigs :required th})
@@ -723,10 +699,8 @@
         owners (when (map? ms) (dedup-spki-pubkeys (:pubkeys ms)))
         th (long (or (when (map? ms) (:threshold ms)) 0))
         valid-sigs (if (and (seq owners) (pos? th))
-                     (count-valid-multisig-signatures (:owner-signatures envelope) owners
-                                                      (encrypted-envelope-signing-tuple envelope)
-                                                      (or (:advisory-twin-pubkeys ctx) #{})
-                                                      {:allow-v0? (not (boolean (:require-pqc-identity? ctx)))})
+                     (circle-quorum-count owners (encrypted-envelope-signing-tuple envelope)
+                                          (:owner-signatures envelope) (or (:advisory-twin-pubkeys ctx) #{}) ctx)
                      0)
         nh (:nonce-hex envelope)
         ch (:ciphertext-hex envelope)]
@@ -831,21 +805,23 @@
 
 (defn verify-equivocation-proof?
   "Verifies a fast-ejection equivocation proof: two distinct conflicting signed votes/proposals
-   by the same validator pubkey in the same epoch."
-  [proof]
-  (let [pk (normalize-spki-pubkey (:validator-pubkey proof))
-        ep (:epoch proof)
-        m1 (:message-1 proof)
-        s1 (:sig-1 proof)
-        m2 (:message-2 proof)
-        s2 (:sig-2 proof)]
-    (boolean
-     (and pk
-          (integer? ep)
-          (some? m1) (some? m2) (not= m1 m2)
-          (string? s1) (string? s2)
-          (crypto/verify-canonical pk m1 s1)
-          (crypto/verify-canonical pk m2 s2)))))
+   by the same validator pubkey in the same epoch. Delegates signature verification to canonical
+   `bitecho.crypto.principal/verify-equivocation` (`Slice P2-B`)."
+  ([proof] (verify-equivocation-proof? proof {}))
+  ([proof opts]
+   (let [pk (normalize-spki-pubkey (:validator-pubkey proof))
+         ep (:epoch proof)
+         m1 (:message-1 proof)
+         s1 (:sig-1 proof)
+         m2 (:message-2 proof)
+         s2 (:sig-2 proof)]
+     (boolean
+      (and pk
+           (integer? ep)
+           (some? m1) (some? m2)
+           (or (string? s1) (map? s1))
+           (or (string? s2) (map? s2))
+           (:ok? (principal/verify-equivocation pk m1 s1 m2 s2 opts)))))))
 
 (def min-validator-activation-lead-epochs
   "Minimum activation lead time in epochs for normal scheduled validator-set rotations
@@ -877,7 +853,7 @@
                   (inc ep-fin)
                   (max ep-nb (+ ep-fin effective-lead)))
         tuple (validator-set-signing-tuple desc)
-        valid-sigs (count-valid-multisig-signatures (:root-signatures desc) root-pks tuple twin-set {:allow-v0? (not (boolean (:require-pqc-identity? ctx)))})
+        valid-sigs (circle-quorum-count root-pks tuple (:root-signatures desc) twin-set ctx)
         disc (mem-const/validate-pointer-discipline (assoc desc :owner-multisig root-ms))]
     (cond
       (not= :root/validator-set-descriptor (:bitecho/type desc))
@@ -960,7 +936,7 @@
         root-th (long (or (:threshold root-ms) 1))
         twin-set (or (:advisory-twin-pubkeys ctx) #{})
         tuple (cold-root-recovery-signing-tuple bundle)
-        valid-sigs (count-valid-multisig-signatures (:root-signatures bundle) root-pks tuple twin-set {:allow-v0? (not (boolean (:require-pqc-identity? ctx)))})
+        valid-sigs (circle-quorum-count root-pks tuple (:root-signatures bundle) twin-set ctx)
         comm-pks (dedup-spki-pubkeys (map :pubkey (:committee bundle)))]
     (cond
       (not= :cold-root-recovery (:bitecho/type bundle))
