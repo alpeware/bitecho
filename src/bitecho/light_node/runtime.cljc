@@ -20,6 +20,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.light-node.cli :as cli]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
@@ -164,16 +165,9 @@
     (when (non-blank-str? raw)
       (relay/normalize-relay-base-url raw))))
 
-(defn effective-artifact-domain-verb
-  "Maps canonical alias verbs (`put`/`get`/`list`) with artifact/storage targets
-   to their domain verb string."
-  [verb cmd-map]
-  (let [v (str (or verb (when (map? cmd-map) (get cmd-map "cmd")) ""))]
-    (case v
-      "put" (if (kget cmd-map "path" :path) "artifact-put" "storage-put")
-      "get" (if (kget cmd-map "path" :path "cid" :cid) "artifact-get" "storage-get")
-      "list" (if (kget cmd-map "prefix" :prefix) "artifact-list" "storage-list")
-      v)))
+(def effective-artifact-domain-verb
+  "Delegates to `cli/effective-artifact-domain-verb` (single-source CLI alias resolution)."
+  cli/effective-artifact-domain-verb)
 
 (def shuttle-verbs
   "Set of offline shuttle/airgap CLI verbs."

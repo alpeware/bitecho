@@ -3,9 +3,11 @@
    Verifies CLI and daemon protocol verbs: `ctl`, `export-poll`, `import-poll`, `import`,
    `export-offer`, `export-send`, `export-ack`, `wait`, `retransmit-outbox`, and flags:
    `--since-seq`, `--since-broadcast-seq`, `--control-port`, `--max-epoch-skew`, etc."
-  (:require [bitecho.hub.dispatch :as hub-dispatch]
+  (:require [bitecho.browser-cli :as browser-cli]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.shell.light-node :as shell]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -361,63 +363,25 @@
       (is (= "homebrew-cafe" (get in3 "subnet_id")))
       (is (= "homebrew-cafe" (get in4 "subnet_id"))))
     ;; Milestone D22: offer --wait-open-ms and 6 governance/bounty verbs
-    (let [o1 (shell/build-one-shot-cmd-map "offer" ["--callee" "bob" "--price" "10" "--burn" "500" "--wait-open-ms" "2500"])
-          o2 (cli/build-cmd-map "offer" ["--callee" "bob" "--price" "10" "--burn" "500" "--wait-open-ms" "2500"])]
-      (is (= 2500 (get o1 "wait_open_ms")))
-      (is (= 2500 (get o2 "wait_open_ms"))))
-    (let [bs1 (shell/build-one-shot-cmd-map "bip-submit" ["--bip-id" "BIP-001" "--title" "Pareto v2.2" "--subnet-id" "bitecho-dev" "--policy-edn" "{:k-bps 4582}" "--activate-at-epoch" "50" "--defspec-vars" "v1,v2" "--burn" "100"])
-          bs2 (cli/build-cmd-map "bip-submit" ["--bip-id" "BIP-001" "--title" "Pareto v2.2" "--subnet-id" "bitecho-dev" "--policy-edn" "{:k-bps 4582}" "--activate-at-epoch" "50" "--defspec-vars" "v1,v2" "--burn" "100"])]
-      (is (= "BIP-001" (get bs1 "bip_id")))
-      (is (= "Pareto v2.2" (get bs1 "title")))
-      (is (= "bitecho-dev" (get bs1 "subnet_id")))
-      (is (= "{:k-bps 4582}" (get bs1 "policy_edn")))
-      (is (= 50 (get bs1 "activate_at_epoch")))
-      (is (= "v1,v2" (get bs1 "defspec_vars")))
-      (is (= 100 (get bs1 "burn")))
-      (is (= bs1 bs2)))
-    (let [bc1 (shell/build-one-shot-cmd-map "bip-consent" ["--bip-id" "BIP-001" "--circle" "builders-stewards" "--subnet-id" "bitecho-dev" "--weight" "15" "--comment" "LGTM" "--burn" "100"])
-          bc2 (cli/build-cmd-map "bip-consent" ["--bip-id" "BIP-001" "--circle" "builders-stewards" "--subnet-id" "bitecho-dev" "--weight" "15" "--comment" "LGTM" "--burn" "100"])]
-      (is (= "BIP-001" (get bc1 "bip_id")))
-      (is (= "builders-stewards" (get bc1 "circle")))
-      (is (= "bitecho-dev" (get bc1 "subnet_id")))
-      (is (= 15 (get bc1 "weight")))
-      (is (= "LGTM" (get bc1 "comment")))
-      (is (= 100 (get bc1 "burn")))
-      (is (= bc1 bc2)))
-    (let [bo1 (shell/build-one-shot-cmd-map "bip-object" ["--bip-id" "BIP-001-draft" "--circle" "mesh-validators" "--counterexample-edn" "{:type :vopr-seed :seed 7 :failing-invariant :INV-1}" "--subnet-id" "bitecho-dev" "--weight" "10" "--burn" "100"])
-          bo2 (cli/build-cmd-map "bip-object" ["--bip-id" "BIP-001-draft" "--circle" "mesh-validators" "--counterexample-edn" "{:type :vopr-seed :seed 7 :failing-invariant :INV-1}" "--subnet-id" "bitecho-dev" "--weight" "10" "--burn" "100"])]
-      (is (= "BIP-001-draft" (get bo1 "bip_id")))
-      (is (= "mesh-validators" (get bo1 "circle")))
-      (is (= "{:type :vopr-seed :seed 7 :failing-invariant :INV-1}" (get bo1 "counterexample_edn")))
-      (is (= "bitecho-dev" (get bo1 "subnet_id")))
-      (is (= 10 (get bo1 "weight")))
-      (is (= 100 (get bo1 "burn")))
-      (is (= bo1 bo2)))
-    (let [st1 (shell/build-one-shot-cmd-map "bip-status" ["--bip-id" "BIP-001" "--subnet-id" "bitecho-dev"])
-          st2 (cli/build-cmd-map "bip-status" ["--bip-id" "BIP-001" "--subnet-id" "bitecho-dev"])]
-      (is (= "BIP-001" (get st1 "bip_id")))
-      (is (= "bitecho-dev" (get st1 "subnet_id")))
-      (is (= st1 st2)))
-    (let [bcr1 (shell/build-one-shot-cmd-map "bounty-create" ["--bounty-id" "b-1" "--bip-id" "BIP-001" "--amount" "10000" "--subnet-id" "bitecho-dev" "--builder-bps" "8500" "--auditor-bps" "1500" "--burn" "100"])
-          bcr2 (cli/build-cmd-map "bounty-create" ["--bounty-id" "b-1" "--bip-id" "BIP-001" "--amount" "10000" "--subnet-id" "bitecho-dev" "--builder-bps" "8500" "--auditor-bps" "1500" "--burn" "100"])]
-      (is (= "b-1" (get bcr1 "bounty_id")))
-      (is (= "BIP-001" (get bcr1 "bip_id")))
-      (is (= 10000 (get bcr1 "amount")))
-      (is (= "bitecho-dev" (get bcr1 "subnet_id")))
-      (is (= 8500 (get bcr1 "builder_bps")))
-      (is (= 1500 (get bcr1 "auditor_bps")))
-      (is (= 100 (get bcr1 "burn")))
-      (is (= bcr1 bcr2)))
-    (let [bst1 (shell/build-one-shot-cmd-map "bounty-settle" ["--bounty-id" "b-1" "--builder" "euler" "--auditor" "noether" "--patch-cid" "cid123" "--sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "--subnet-id" "bitecho-dev" "--burn" "100"])
-          bst2 (cli/build-cmd-map "bounty-settle" ["--bounty-id" "b-1" "--builder" "euler" "--auditor" "noether" "--patch-cid" "cid123" "--sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "--subnet-id" "bitecho-dev" "--burn" "100"])]
-      (is (= "b-1" (get bst1 "bounty_id")))
-      (is (= "euler" (get bst1 "builder")))
-      (is (= "noether" (get bst1 "auditor")))
-      (is (= "cid123" (get bst1 "patch_cid")))
-      (is (= "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" (get bst1 "sha256")))
-      (is (= "bitecho-dev" (get bst1 "subnet_id")))
-      (is (= 100 (get bst1 "burn")))
-      (is (= bst1 bst2)))))
+    (doseq [[v args expected]
+            [["offer" ["--callee" "bob" "--price" "10" "--burn" "500" "--wait-open-ms" "2500"]
+              {"wait_open_ms" 2500}]
+             ["bip-submit" ["--bip-id" "BIP-001" "--title" "Pareto v2.2" "--subnet-id" "bitecho-dev" "--policy-edn" "{:k-bps 4582}" "--activate-at-epoch" "50" "--defspec-vars" "v1,v2" "--burn" "100"]
+              {"bip_id" "BIP-001" "title" "Pareto v2.2" "subnet_id" "bitecho-dev" "policy_edn" "{:k-bps 4582}" "activate_at_epoch" 50 "defspec_vars" "v1,v2" "burn" 100}]
+             ["bip-consent" ["--bip-id" "BIP-001" "--circle" "builders-stewards" "--subnet-id" "bitecho-dev" "--weight" "15" "--comment" "LGTM" "--burn" "100"]
+              {"bip_id" "BIP-001" "circle" "builders-stewards" "subnet_id" "bitecho-dev" "weight" 15 "comment" "LGTM" "burn" 100}]
+             ["bip-object" ["--bip-id" "BIP-001-draft" "--circle" "mesh-validators" "--counterexample-edn" "{:type :vopr-seed :seed 7 :failing-invariant :INV-1}" "--subnet-id" "bitecho-dev" "--weight" "10" "--burn" "100"]
+              {"bip_id" "BIP-001-draft" "circle" "mesh-validators" "counterexample_edn" "{:type :vopr-seed :seed 7 :failing-invariant :INV-1}" "subnet_id" "bitecho-dev" "weight" 10 "burn" 100}]
+             ["bip-status" ["--bip-id" "BIP-001" "--subnet-id" "bitecho-dev"]
+              {"bip_id" "BIP-001" "subnet_id" "bitecho-dev"}]
+             ["bounty-create" ["--bounty-id" "b-1" "--bip-id" "BIP-001" "--amount" "10000" "--subnet-id" "bitecho-dev" "--builder-bps" "8500" "--auditor-bps" "1500" "--burn" "100"]
+              {"bounty_id" "b-1" "bip_id" "BIP-001" "amount" 10000 "subnet_id" "bitecho-dev" "builder_bps" 8500 "auditor_bps" 1500 "burn" 100}]
+             ["bounty-settle" ["--bounty-id" "b-1" "--builder" "euler" "--auditor" "noether" "--patch-cid" "cid123" "--sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "--subnet-id" "bitecho-dev" "--burn" "100"]
+              {"bounty_id" "b-1" "builder" "euler" "auditor" "noether" "patch_cid" "cid123" "sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "subnet_id" "bitecho-dev" "burn" 100}]]]
+      (let [m1 (shell/build-one-shot-cmd-map v args)
+            m2 (cli/build-cmd-map v args)]
+        (is (= m1 m2))
+        (is (= expected (select-keys m1 (keys expected))))))))
 
 ;; =============================================================================
 ;; 5. Generative Property Checks (Rule 1 Strict TDD)
@@ -514,67 +478,28 @@
 
     (testing "D30 BIP-004 artifact-put, artifact-get, artifact-list, and artifact-revoke CLI flag parity"
       (let [flags (set cli/known-command-flags)]
-        (is (contains? flags "--path"))
-        (is (contains? flags "--file"))
-        (is (contains? flags "--text"))
-        (is (contains? flags "--hex"))
-        (is (contains? flags "--seq"))
-        (is (contains? flags "--burn"))
-        (is (contains? flags "--relay-url"))
-        (is (contains? flags "--authority"))
-        (is (contains? flags "--subnet-id")))
-      (let [ap1 (shell/build-one-shot-cmd-map "artifact-put" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--text" "# Skill" "--seq" "5" "--burn" "0" "--relay-url" "https://bitecho.org"])
-            ap2 (cli/build-cmd-map "artifact-put" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--text" "# Skill" "--seq" "5" "--burn" "0" "--relay-url" "https://bitecho.org"])]
-        (is (= "artifact-put" (get ap1 "cmd")))
-        (is (= "bitecho.org/infra" (get ap1 "subnet_id")))
-        (is (= "web/SKILL.md" (get ap1 "path")))
-        (is (= "# Skill" (get ap1 "text")))
-        (is (= 5 (get ap1 "seq")))
-        (is (= 0 (get ap1 "burn")))
-        (is (= "https://bitecho.org" (get ap1 "relay_url")))
-        (is (= ap1 ap2)))
-      (let [ag1 (shell/build-one-shot-cmd-map "artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1" "--no-sync" "--local-only"])
-            ag2 (cli/build-cmd-map "artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1" "--no-sync" "--local-only"])]
-        (is (contains? (set cli/known-command-flags) "--no-sync"))
-        (is (contains? (set cli/known-command-flags) "--local-only"))
-        (is (= "artifact-get" (get ag1 "cmd")))
-        (is (= "bitecho.org/infra" (get ag1 "subnet_id")))
-        (is (= "web/SKILL.md" (get ag1 "path")))
-        (is (= "pk1" (get ag1 "authority")))
-        (is (true? (get ag1 "no_sync")))
-        (is (true? (get ag1 "local_only")))
-        (is (= ag1 ag2)))
-      (let [al1 (shell/build-one-shot-cmd-map "artifact-list" ["--subnet-id" "bitecho.org/infra" "--authority" "pk1"])
-            al2 (cli/build-cmd-map "artifact-list" ["--subnet-id" "bitecho.org/infra" "--authority" "pk1"])]
-        (is (= "artifact-list" (get al1 "cmd")))
-        (is (= "bitecho.org/infra" (get al1 "subnet_id")))
-        (is (= "pk1" (get al1 "authority")))
-        (is (= al1 al2)))
-      (let [ar1 (shell/build-one-shot-cmd-map "artifact-revoke" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--seq" "6" "--relay-url" "https://bitecho.org"])
-            ar2 (cli/build-cmd-map "artifact-revoke" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--seq" "6" "--relay-url" "https://bitecho.org"])]
-        (is (= "artifact-revoke" (get ar1 "cmd")))
-        (is (= "bitecho.org/infra" (get ar1 "subnet_id")))
-        (is (= "web/SKILL.md" (get ar1 "path")))
-        (is (= 6 (get ar1 "seq")))
-        (is (= "https://bitecho.org" (get ar1 "relay_url")))
-        (is (= ar1 ar2)))
-      (let [ag-cid1 (shell/build-one-shot-cmd-map "get" ["--cid" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"])
-            ag-cid2 (cli/build-cmd-map "get" ["--cid" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"])]
-        (is (contains? (set cli/known-command-flags) "--cid"))
-        (is (contains? (set cli/known-command-flags) "--mcp"))
-        (is (= "artifact-get" (get ag-cid1 "cmd")))
-        (is (= "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" (get ag-cid1 "cid")))
-        (is (= ag-cid1 ag-cid2)))
-      (let [mcp1 (shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-flag-test"])
-            mcp2 (shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-flag-test"])
-            p2p1 (shell/build-one-shot-cmd-map "p2p-offer" ["--to" "nexus" "--endpoint" "https://ns1.bitecho.org/relay/v1"])
-            p2p2 (cli/build-cmd-map "p2p-offer" ["--to" "nexus" "--endpoint" "https://ns1.bitecho.org/relay/v1"])]
-        (is (= :mcp (:mode mcp1)))
-        (is (= :mcp (:mode mcp2)))
-        (is (contains? (set cli/known-command-flags) "--endpoint"))
-        (is (= ["https://ns1.bitecho.org/relay/v1"] (get p2p1 "candidates")))
-        (is (= "nexus" (get p2p1 "to")))
-        (is (= p2p1 p2p2))))
+        (doseq [f ["--path" "--file" "--text" "--hex" "--seq" "--burn" "--relay-url"
+                   "--authority" "--subnet-id" "--no-sync" "--local-only" "--cid" "--mcp" "--endpoint"]]
+          (is (contains? flags f))))
+      (doseq [[v args expected]
+              [["artifact-put" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--text" "# Skill" "--seq" "5" "--burn" "0" "--relay-url" "https://bitecho.org"]
+                {"cmd" "artifact-put" "subnet_id" "bitecho.org/infra" "path" "web/SKILL.md" "text" "# Skill" "seq" 5 "burn" 0 "relay_url" "https://bitecho.org"}]
+               ["artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1" "--no-sync" "--local-only"]
+                {"cmd" "artifact-get" "subnet_id" "bitecho.org/infra" "path" "web/SKILL.md" "authority" "pk1" "no_sync" true "local_only" true}]
+               ["artifact-list" ["--subnet-id" "bitecho.org/infra" "--authority" "pk1"]
+                {"cmd" "artifact-list" "subnet_id" "bitecho.org/infra" "authority" "pk1"}]
+               ["artifact-revoke" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--seq" "6" "--relay-url" "https://bitecho.org"]
+                {"cmd" "artifact-revoke" "subnet_id" "bitecho.org/infra" "path" "web/SKILL.md" "seq" 6 "relay_url" "https://bitecho.org"}]
+               ["get" ["--cid" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+                {"cmd" "artifact-get" "cid" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]
+               ["p2p-offer" ["--to" "nexus" "--endpoint" "https://ns1.bitecho.org/relay/v1"]
+                {"candidates" ["https://ns1.bitecho.org/relay/v1"] "to" "nexus"}]]]
+        (let [m1 (shell/build-one-shot-cmd-map v args)
+              m2 (cli/build-cmd-map v args)]
+          (is (= m1 m2))
+          (is (= expected (select-keys m1 (keys expected))))))
+      (is (= :mcp (:mode (shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-flag-test"]))))
+      (is (= :mcp (:mode (shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-flag-test"])))))
 
     (testing "BIP-017b web-release-publish, web-release-rollback, web-release-verify verbs and flags"
       (let [flags (set cli/known-command-flags)
@@ -710,3 +635,57 @@
           (is (= "mldsa65" (:sig-alg parsed)))
           (is (true? (:require-pqc-identity? parsed)))
           (is (true? (:require-pqc? parsed))))))))
+
+;; =============================================================================
+;; 7. BIP-060 Wave 4A: Single-Source `schema/cli-verb-catalog` Parity & Roundtrip
+;; =============================================================================
+
+(deftest test-single-source-cli-verb-catalog-parity
+  (let [cat schema/cli-verb-catalog
+        proj (fn [grp]
+               (into {} (keep (fn [[v e]]
+                                (when (= grp (:group e))
+                                  [v (select-keys e [:canonical :domain-cmd])]))
+                              cat)))
+        group-tables [[:legacy cli/legacy-verb-desugar-table]
+                      [:runner cli/runner-alias-desugar-table]
+                      [:memento cli/memento-verb-desugar-table]
+                      [:chunked cli/chunked-artifact-verb-desugar-table]
+                      [:web-release cli/web-release-verb-desugar-table]
+                      [:backup cli/backup-identity-verb-desugar-table]
+                      [:faucet cli/faucet-verb-desugar-table]
+                      [:statusz cli/statusz-verb-desugar-table]
+                      [:telemetry cli/telemetry-archive-verb-desugar-table]
+                      [:vcs cli/vcs-verb-desugar-table]
+                      [:peer-rpc cli/peer-rpc-verb-desugar-table]
+                      [:htlc cli/htlc-verb-desugar-table]]]
+    (is (map? cat))
+    (is (pos? (count cat)))
+    (doseq [[grp tbl] group-tables]
+      (is (= (proj grp) tbl) (str "Drift in desugar table for group " grp)))
+    (is (= (into #{} (keep (fn [[v e]] (when (not= :schema-alias (:group e)) v)) cat))
+           cli/all-recognized-cli-verbs-set))
+    (is (= (vec (sort (keep (fn [[v e]] (when (:supported? e) v)) cat)))
+           schema/supported-cli-verbs))
+    (is (= (into {} (keep (fn [[v e]] (when (:schema-op e) [v (:schema-op e)])) cat))
+           schema/cli-verb->schema-op))
+    (doseq [v cli/all-recognized-cli-verbs-set]
+      (is (= (get-in cat [v :canonical])
+             (get-in browser-cli/browser-cli-verb-inventory [v :canonical]))
+          (str "browser-cli-verb-inventory :canonical drift for " v)))))
+
+(defspec ^{:doc "BIP-060 W4-A: Canonical and legacy verbs in schema/cli-verb-catalog round-trip cleanly through parse-cli-command, build-cmd-map, and desugar-cli-cmd-map."}
+  prop-cli-verb-catalog-roundtrip 60
+  (let [verbs (vec (sort (keep (fn [[v e]] (when (not= :schema-alias (:group e)) v))
+                               schema/cli-verb-catalog)))]
+    (prop/for-all [v (gen/elements verbs)]
+                  (let [expected-canon (get-in schema/cli-verb-catalog [v :canonical])
+                        parsed (cli/parse-cli-command [v])
+                        built (cli/build-cmd-map v [])
+                        desug (cli/desugar-cli-cmd-map built)]
+                    (and (:ok? parsed)
+                         (map? built)
+                         (string? (get built "cmd"))
+                         (contains? cli/canonical-cli-verbs-set (get desug "canonical_cmd"))
+                         (= expected-canon (get desug "canonical_cmd"))
+                         (= expected-canon (get-in parsed [:cmd-map "canonical_cmd"])))))))

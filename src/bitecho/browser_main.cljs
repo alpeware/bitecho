@@ -4967,90 +4967,66 @@
                                             (some? (:truncated? eval-res)) (assoc "truncated" (boolean (:truncated? eval-res)))
                                             (integer? (:duration-ms eval-res)) (assoc "duration_ms" (:duration-ms eval-res)))))))))))
 
+(defn- set-js-pairs!
+  [obj pairs]
+  (doseq [[k v] (partition 2 pairs)]
+    (gobj/set obj k v))
+  obj)
+
 (def api
   "Global BitechoBrowser API object with Closure :advanced-safe string property exports (Priority 4 & BIP-006 Part 2)."
-  #js {"initNode" init-node
-       "ctl" ctl
-       "execCommand" exec-command
-       "grantPeerRpc" grant-peer-rpc
-       "revokePeerRpc" revoke-peer-rpc
-       "listPeerRpcGrants" list-peer-rpc-grants
-       "sendPeerRpc" send-peer-rpc
-       "evalPeerRepl" eval-peer-repl
-       "handlePeerRpcSciRequest" handle-peer-rpc-sci-request!
-       "getSupportedVerbs" get-supported-verbs
-       "getState" get-state
-       "getStatus" get-status
-       "stopNode" stop-node
-       "connect" connect
-       "connectMesh" connect-mesh
-       "disconnectMesh" disconnect-mesh
-       "openChannel" open-channel
-       "acceptChannelOffer" accept-channel-offer
-       "p2pOffer" p2p-offer
-       "p2pAnswer" p2p-answer
-       "setP2pChannelState" set-p2p-channel-state
-       "broadcastMessage" broadcast-message
-       "sendMessage" send-message
-       "closeSession" close-session
-       "getChatHistory" get-chat-history
-       "getSessions" get-sessions
-       "resolvePeer" resolve-peer
-       "onStateChange" on-state-change
-       "handleVisibilityChange" handle-visibility-change!
-       "saveStateToIndexedDB" save-state-to-indexed-db
-       "loadStateFromIndexedDB" load-state-from-indexed-db
-       "loadStateFromIndexedDb" load-state-from-indexed-db
-       "restoreFromIndexedDB" restore-from-indexed-db!
-       "restoreFromIndexedDb" restore-from-indexed-db!
-       "createOffer" create-offer
-       "acceptOffer" accept-offer
-       "sendSealedMessage" send-sealed-message
-       "runSubnetDemo" run-subnet-demo
-       "runZeroBurnSubnetDemo" run-zero-burn-subnet-demo
-       "runFederationDemo" run-federation-demo
-       "runThreeWayP2pBroadcastDemo" run-three-way-p2p-broadcast-demo
-       "initAnchor" init-anchor
-       "getAnchorDashboard" get-anchor-dashboard
-       "registerYubiKey" register-yubikey
-       "recoverFromYubiKey" recover-from-yubikey
-       "recoverFromWebCrypto" recover-from-webcrypto
-       "createDiscoverableCredential" create-discoverable-credential
-       "getDiscoverableCredential" get-discoverable-credential
-       "derivePrfMldsa65Seat" derive-prf-mldsa65-seat
-       "signPrfMldsa65Proof" sign-prf-mldsa65-proof
-       "rotatePrincipal" rotate-principal!
-       "provisionKemKeys" provision-kem-keys!
-       "rotateKemKeys" rotate-kem-keys!
-       "queueOffer" queue-offer
-       "generateNonExtractableKey" generate-non-extractable-key
-       "approveOffer" approve-offer-cmd
-       "denyOffer" deny-offer-cmd
-       "superviseAgent" supervise-agent-cmd
-       "revokeAgentDac" revoke-agent-dac-cmd
-       "encodeBech32m" encode-bech32m-cmd
-       "decodeBech32m" decode-bech32m-cmd
-       "runAnchorEndToEndDemo" run-anchor-end-to-end-demo
-       "submitBip" submit-bip-cmd
-       "consentBip" consent-bip-cmd
-       "objectBip" object-bip-cmd
-       "getBipStatus" get-bip-status-cmd
-       "claimHardwareKeyFaucet" claim-hardware-key-faucet!
-       "submitRelayEnvelope" submit-relay-envelope!
-       "pollRelayEnvelopes" poll-relay-envelopes!
-       "ackRelayEnvelopes" ack-relay-envelopes!
-       "fetchRelayChainState" fetch-relay-chain-state!
-       "queryStatusz" query-statusz!
-       "checkBundleFreshness" (fn [remote-ver]
-                                (let [na @active-node-atom
-                                      st (if na @na {:diagnostics {}})
-                                      res (browser/check-browser-bundle-freshness st config/version remote-ver)]
-                                  (when (and na (not (:fresh? res)))
-                                    (swap! na update-in [:conn :diagnostics :stale-browser-bundle] inc0))
-                                  (clj->js res)))
-       "startAutoUpdater" start-browser-auto-updater!
-       "getAutoUpdaterStatus" (fn [] (clj->js (or (:updater @browser-runtime-atom) {})))
-       "version" config/version})
+  (set-js-pairs!
+   #js {}
+   ["initNode" init-node "ctl" ctl "execCommand" exec-command
+    "grantPeerRpc" grant-peer-rpc "revokePeerRpc" revoke-peer-rpc
+    "listPeerRpcGrants" list-peer-rpc-grants "sendPeerRpc" send-peer-rpc
+    "evalPeerRepl" eval-peer-repl "handlePeerRpcSciRequest" handle-peer-rpc-sci-request!
+    "getSupportedVerbs" get-supported-verbs "getState" get-state "getStatus" get-status
+    "stopNode" stop-node "connect" connect "connectMesh" connect-mesh
+    "disconnectMesh" disconnect-mesh "openChannel" open-channel
+    "acceptChannelOffer" accept-channel-offer "p2pOffer" p2p-offer "p2pAnswer" p2p-answer
+    "setP2pChannelState" set-p2p-channel-state "broadcastMessage" broadcast-message
+    "sendMessage" send-message "closeSession" close-session "getChatHistory" get-chat-history
+    "getSessions" get-sessions "resolvePeer" resolve-peer "onStateChange" on-state-change
+    "handleVisibilityChange" handle-visibility-change!
+    "saveStateToIndexedDB" save-state-to-indexed-db
+    "loadStateFromIndexedDB" load-state-from-indexed-db
+    "loadStateFromIndexedDb" load-state-from-indexed-db
+    "restoreFromIndexedDB" restore-from-indexed-db!
+    "restoreFromIndexedDb" restore-from-indexed-db!
+    "createOffer" create-offer "acceptOffer" accept-offer
+    "sendSealedMessage" send-sealed-message "runSubnetDemo" run-subnet-demo
+    "runZeroBurnSubnetDemo" run-zero-burn-subnet-demo "runFederationDemo" run-federation-demo
+    "runThreeWayP2pBroadcastDemo" run-three-way-p2p-broadcast-demo
+    "initAnchor" init-anchor "getAnchorDashboard" get-anchor-dashboard
+    "registerYubiKey" register-yubikey "recoverFromYubiKey" recover-from-yubikey
+    "recoverFromWebCrypto" recover-from-webcrypto
+    "createDiscoverableCredential" create-discoverable-credential
+    "getDiscoverableCredential" get-discoverable-credential
+    "derivePrfMldsa65Seat" derive-prf-mldsa65-seat "signPrfMldsa65Proof" sign-prf-mldsa65-proof
+    "rotatePrincipal" rotate-principal! "provisionKemKeys" provision-kem-keys!
+    "rotateKemKeys" rotate-kem-keys! "queueOffer" queue-offer
+    "generateNonExtractableKey" generate-non-extractable-key
+    "approveOffer" approve-offer-cmd "denyOffer" deny-offer-cmd
+    "superviseAgent" supervise-agent-cmd "revokeAgentDac" revoke-agent-dac-cmd
+    "encodeBech32m" encode-bech32m-cmd "decodeBech32m" decode-bech32m-cmd
+    "runAnchorEndToEndDemo" run-anchor-end-to-end-demo
+    "submitBip" submit-bip-cmd "consentBip" consent-bip-cmd
+    "objectBip" object-bip-cmd "getBipStatus" get-bip-status-cmd
+    "claimHardwareKeyFaucet" claim-hardware-key-faucet!
+    "submitRelayEnvelope" submit-relay-envelope! "pollRelayEnvelopes" poll-relay-envelopes!
+    "ackRelayEnvelopes" ack-relay-envelopes! "fetchRelayChainState" fetch-relay-chain-state!
+    "queryStatusz" query-statusz!
+    "checkBundleFreshness" (fn [remote-ver]
+                             (let [na @active-node-atom
+                                   st (if na @na {:diagnostics {}})
+                                   res (browser/check-browser-bundle-freshness st config/version remote-ver)]
+                               (when (and na (not (:fresh? res)))
+                                 (swap! na update-in [:conn :diagnostics :stale-browser-bundle] inc0))
+                               (clj->js res)))
+    "startAutoUpdater" start-browser-auto-updater!
+    "getAutoUpdaterStatus" (fn [] (clj->js (or (:updater @browser-runtime-atom) {})))
+    "version" config/version]))
 
 (defn- js-params->clj-map
   "Safely converts a JS object (including null-prototype or cross-realm objects) or CLJ map
@@ -7009,28 +6985,21 @@
    `recoverYubiKey`, `saveIdentity`, `getChunkedArtifact`), `exec`, `cli`, `help`, `verbs`,
    `peers`, `reconnect`, and `autoUpdaterStatus`."
   []
-  (let [obj #js {"apiVersion" browser-cli/api-version
-                 "exec" exec-light-node-verb
-                 "cli" exec-light-node-cli
-                 "verbs" (fn [] (p-js browser-cli/browser-cli-verb-inventory))
-                 "peers" (fn [] (get-peers-status @active-node-atom))
-                 "reconnect" (fn [& [opts]] (reconnect-browser-node! opts))
-                 "disconnect" (fn [] (js/Promise.resolve (disconnect-mesh @active-node-atom)))
-                 "autoUpdaterStatus" (fn [] (p-js (or (:updater @browser-runtime-atom) {:status "not-started"})))
-                 "initNode" init-node
-                 "stopNode" stop-node
-                 "getState" get-state
-                 "getStatus" get-light-node-status
-                 "onEvent" on-event
-                 "listPetnames" list-petnames-v1
-                 "setPetname" set-petname-v1
-                 "listSessions" list-sessions-v1
-                 "listSubnets" list-subnets-v1
-                 "subscribeSubnets" subscribe-subnets-v1
-                 "sendMessage" send-message-v1
-                 "sendBroadcast" send-broadcast-v1
-                 "getArtifact" get-artifact-v1
-                 "version" config/version}]
+  (let [obj (set-js-pairs!
+             #js {}
+             ["apiVersion" browser-cli/api-version
+              "exec" exec-light-node-verb "cli" exec-light-node-cli
+              "verbs" (fn [] (p-js browser-cli/browser-cli-verb-inventory))
+              "peers" (fn [] (get-peers-status @active-node-atom))
+              "reconnect" (fn [& [opts]] (reconnect-browser-node! opts))
+              "disconnect" (fn [] (js/Promise.resolve (disconnect-mesh @active-node-atom)))
+              "autoUpdaterStatus" (fn [] (p-js (or (:updater @browser-runtime-atom) {:status "not-started"})))
+              "initNode" init-node "stopNode" stop-node "getState" get-state
+              "getStatus" get-light-node-status "onEvent" on-event
+              "listPetnames" list-petnames-v1 "setPetname" set-petname-v1
+              "listSessions" list-sessions-v1 "listSubnets" list-subnets-v1
+              "sendMessage" send-message-v1 "sendBroadcast" send-broadcast-v1
+              "getArtifact" get-artifact-v1 "version" config/version])]
     ;; Attach every recognized CLI verb as a Closure :advanced-safe camelCase JS method
     (doseq [[verb {:keys [js-method]}] browser-cli/browser-cli-verb-inventory]
       (gobj/set obj js-method
@@ -7038,80 +7007,72 @@
                   (exec-light-node-verb verb params opts))))
     ;; Attach additive BIP-017a v1.1.0 + backup + PQC top-level camelCase facade methods
     (let [with-node! (fn [f] (if-let [na @active-node-atom] (f na) (node-not-initialized-promise)))]
-      (doseq [[k v] {"subscribeSubnets" subscribe-subnets-v1
-                     "openChannel" open-channel-v11
-                     "openSession" open-session-v11
-                     "acceptOffer" accept-offer-v11
-                     "approveOffer" approve-offer-v11
-                     "denyOffer" deny-offer-v11
-                     "listPendingOffers" list-pending-offers-v11
-                     "registerYubiKey" register-yubikey-v11
-                     "recoverYubiKey" recover-yubikey-v11
-                     "recoverFromWebCrypto" recover-from-webcrypto
-                     "rotatePrincipal" rotate-principal!
-                     "saveIdentity" save-identity-v11
-                     "getChunkedArtifact" get-chunked-artifact-v11
-                     "queryStatusz" query-statusz!
-                     "backupPut" browser-backup-put-v1
-                     "backupRestore" browser-backup-restore-v1
-                     "backupStatus" browser-backup-status-v1
-                     "provisionKemKeys" provision-kem-keys!
-                     "rotateKemKeys" rotate-kem-keys!
-                     "keyProviderStatus"
-                     (fn []
-                       (with-node!
-                         (fn [na]
-                           (let [provider (active-browser-key-provider @na)
-                                 tier (kp/security-tier provider)]
-                             (p-js {"ok" true
-                                    "pubkey" (kp/public-key provider)
-                                    "keystore_security_tier" (name tier)
-                                    "non_extractable" (contains? #{:webcrypto-non-extractable :webauthn-prf-non-extractable} tier)
-                                    "webcrypto_available" (browser-webcrypto-available?)
-                                    "webauthn_available" (browser-webauthn-available?)
-                                    "async_sign_supported" (satisfies? kp/IAsyncKeyProvider provider)})))))
-                     "initWebCryptoKeyProvider"
-                     (fn []
-                       (with-node!
-                         (fn [na]
-                           (-> (create-browser-webcrypto-key-provider! na)
-                               (.then (fn [res]
-                                        (clj->js {"ok" (boolean (:ok? res))
-                                                  "pubkey" (:pubkey res)
-                                                  "keystore_security_tier" (name (or (:tier res) :ephemeral-memory))
-                                                  "persisted_idb" (boolean (:persisted-idb? res))
-                                                  "error" (when (:error res) (name (:error res)))})))))))
-                     "signAsync"
-                     (fn [msg]
-                       (with-node!
-                         (fn [na]
-                           (let [provider (active-browser-key-provider @na)
-                                 msg-u8 (cond
-                                          (instance? js/Uint8Array msg) msg
-                                          (string? msg) (fressian/utf8->bytes msg)
-                                          :else (fressian/utf8->bytes (str (or msg ""))))]
-                             (-> (kp/sign-async provider msg-u8)
-                                 (.then #(format-sign-async-result-js provider %)))))))
-                     "signQuorumPointer"
-                     (fn [req]
-                       (with-node!
-                         (fn [na]
-                           (let [m (opts-obj->clj req)
-                                 subnet (str (or (browser/kget m :subnet :subnet-id) ""))
-                                 path (str (or (:path m) ""))
-                                 seq-num (long0 (:seq m))
-                                 target-cid (browser/kget m :targetCid :target-cid :target_cid)
-                                 provider (active-browser-key-provider @na)
-                                 msg-u8 (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)]
-                             (if (or (str/blank? subnet) (str/blank? path) (not (pos? seq-num)))
-                               (js/Promise.resolve (js-err "invalid-quorum-pointer-params"))
-                               (-> (kp/sign-async provider msg-u8)
-                                   (.then #(format-sign-async-result-js
-                                            provider %
-                                            {"subnet" subnet "path" path "seq" seq-num
-                                             "target_cid" (or target-cid "tombstone")
-                                             "signing_bytes_hex" (fressian/bytes->hex msg-u8)}))))))))}]
-        (gobj/set obj k v)))
+      (set-js-pairs!
+       obj
+       ["subscribeSubnets" subscribe-subnets-v1 "openChannel" open-channel-v11
+        "openSession" open-session-v11 "acceptOffer" accept-offer-v11
+        "approveOffer" approve-offer-v11 "denyOffer" deny-offer-v11
+        "listPendingOffers" list-pending-offers-v11 "registerYubiKey" register-yubikey-v11
+        "recoverYubiKey" recover-yubikey-v11 "recoverFromWebCrypto" recover-from-webcrypto
+        "rotatePrincipal" rotate-principal! "saveIdentity" save-identity-v11
+        "getChunkedArtifact" get-chunked-artifact-v11 "queryStatusz" query-statusz!
+        "backupPut" browser-backup-put-v1 "backupRestore" browser-backup-restore-v1
+        "backupStatus" browser-backup-status-v1 "provisionKemKeys" provision-kem-keys!
+        "rotateKemKeys" rotate-kem-keys!
+        "keyProviderStatus"
+        (fn []
+          (with-node!
+            (fn [na]
+              (let [provider (active-browser-key-provider @na)
+                    tier (kp/security-tier provider)]
+                (p-js {"ok" true
+                       "pubkey" (kp/public-key provider)
+                       "keystore_security_tier" (name tier)
+                       "non_extractable" (contains? #{:webcrypto-non-extractable :webauthn-prf-non-extractable} tier)
+                       "webcrypto_available" (browser-webcrypto-available?)
+                       "webauthn_available" (browser-webauthn-available?)
+                       "async_sign_supported" (satisfies? kp/IAsyncKeyProvider provider)})))))
+        "initWebCryptoKeyProvider"
+        (fn []
+          (with-node!
+            (fn [na]
+              (-> (create-browser-webcrypto-key-provider! na)
+                  (.then (fn [res]
+                           (clj->js {"ok" (boolean (:ok? res))
+                                     "pubkey" (:pubkey res)
+                                     "keystore_security_tier" (name (or (:tier res) :ephemeral-memory))
+                                     "persisted_idb" (boolean (:persisted-idb? res))
+                                     "error" (when (:error res) (name (:error res)))})))))))
+        "signAsync"
+        (fn [msg]
+          (with-node!
+            (fn [na]
+              (let [provider (active-browser-key-provider @na)
+                    msg-u8 (cond
+                             (instance? js/Uint8Array msg) msg
+                             (string? msg) (fressian/utf8->bytes msg)
+                             :else (fressian/utf8->bytes (str (or msg ""))))]
+                (-> (kp/sign-async provider msg-u8)
+                    (.then #(format-sign-async-result-js provider %)))))))
+        "signQuorumPointer"
+        (fn [req]
+          (with-node!
+            (fn [na]
+              (let [m (opts-obj->clj req)
+                    subnet (str (or (browser/kget m :subnet :subnet-id) ""))
+                    path (str (or (:path m) ""))
+                    seq-num (long0 (:seq m))
+                    target-cid (browser/kget m :targetCid :target-cid :target_cid)
+                    provider (active-browser-key-provider @na)
+                    msg-u8 (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)]
+                (if (or (str/blank? subnet) (str/blank? path) (not (pos? seq-num)))
+                  (js/Promise.resolve (js-err "invalid-quorum-pointer-params"))
+                  (-> (kp/sign-async provider msg-u8)
+                      (.then #(format-sign-async-result-js
+                               provider %
+                               {"subnet" subnet "path" path "seq" seq-num
+                                "target_cid" (or target-cid "tombstone")
+                                "signing_bytes_hex" (fressian/bytes->hex msg-u8)}))))))))]))
     obj))
 
 (def light-node-api

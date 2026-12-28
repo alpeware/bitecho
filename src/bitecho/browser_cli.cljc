@@ -9,6 +9,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]))
 
@@ -64,15 +65,7 @@
   (into (sorted-map)
         (map (fn [verb]
                (let [unsupported? (contains? browser-unsupported-verbs verb)
-                     canonical (or (get-in cli/legacy-verb-desugar-table [verb :canonical])
-                                   (get-in cli/runner-alias-desugar-table [verb :canonical])
-                                   (get-in cli/memento-verb-desugar-table [verb :canonical])
-                                   (get-in cli/chunked-artifact-verb-desugar-table [verb :canonical])
-                                   (get-in cli/web-release-verb-desugar-table [verb :canonical])
-                                   (get-in cli/backup-identity-verb-desugar-table [verb :canonical])
-                                   (get-in cli/htlc-verb-desugar-table [verb :canonical])
-                                   (when (contains? cli/canonical-cli-verbs-set verb) verb)
-                                   verb)]
+                     canonical (or (get-in schema/cli-verb-catalog [verb :canonical]) verb)]
                  [verb (cond-> {:verb verb
                                 :js-method (verb->js-method-name verb)
                                 :canonical canonical

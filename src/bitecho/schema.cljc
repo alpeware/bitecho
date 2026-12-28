@@ -529,17 +529,127 @@
           :dispatch-fn :any
           :now-ms :nat-int}}})
 
+(def ^:private cli-verb-schema-ops
+  {"get" :storage/get "storage-get" :storage/get "artifact-get" :storage/get
+   "put" :storage/put "storage-put" :storage/put "artifact-put" :storage/put
+   "send" :stream/send "broadcast" :stream/send "send-message" :stream/send
+   "query" :cap/invoke "status" :node/status})
+
+(def ^:private cli-verb-legacy-alias-set
+  #{"artifact-put" "artifact-get" "broadcast" "send-message" "status" "put" "get" "send" "query"})
+
+(def ^:private cli-verb-unsupported-legacy-set
+  #{"datalog-query" "repl" "rpc" "rpc-policy" "rpc-respond" "unsubscribe-subnets"})
+
+(def ^:private cli-verb-signing-set
+  #{"anchor-subnet" "artifact-put" "artifact-revoke" "bip-consent" "bip-object" "bip-submit"
+    "bounty-create" "bounty-publish" "bounty-settle" "broadcast" "capability-publish" "close"
+    "dac-revoke" "directory-register" "export-ack" "export-offer" "export-poll" "export-send"
+    "lock-intent" "offer" "p2p-answer" "p2p-offer" "petname-remove" "petname-set"
+    "refund-intent" "register-home-set" "release-intent" "rendezvous-accept" "rendezvous-offer"
+    "repl" "rpc" "rpc-respond" "send" "settle-intent" "spend-dac-issue" "spend-dac-revoke"
+    "spend-dac-spend" "storage-put" "submit-vouchers" "transfer" "vault-create"
+    "export-p2p-offer" "export-p2p-answer" "export-reveal"
+    "rolodex-put" "rolodex-rotate" "memento-put"
+    "artifact-put-chunked" "web-release-publish" "web-release-rollback"
+    "backup-put" "rotate-principal" "htlc-lock" "htlc-claim" "htlc-refund"})
+
+(def ^:private cli-verb-hub-routes
+  (into {}
+        (for [[route vs]
+              {:hub.storage/exec ["artifact-get" "artifact-list" "artifact-put" "artifact-revoke"
+                                  "capability-list" "capability-publish" "capability-resolve"
+                                  "storage-get" "storage-list" "storage-put"
+                                  "artifact-put-chunked" "artifact-get-chunked" "artifact-manifest-verify"
+                                  "web-release-publish" "web-release-rollback" "web-release-verify"]
+               :hub.sync/exec ["account" "bip-consent" "bip-object" "bip-status" "bip-submit"
+                               "bounties" "bounty-create" "bounty-list" "bounty-publish" "bounty-settle"
+                               "epoch-tick" "query-chain-state" "sync-account" "faucet-claim"]
+               :hub.msg/exec ["ack" "broadcast" "inbox" "send" "subscribe-subnets" "unsubscribe-subnets"]
+               :hub.session/exec ["accept" "close" "offer" "p2p-answer" "p2p-channel-state" "p2p-offer"
+                                  "register-home-set" "rendezvous-accept" "rendezvous-offer" "rendezvous-policy"
+                                  "retransmit-outbox"]
+               :hub.economy/exec ["dac-attach" "dac-revoke" "escrows" "lock-intent" "refund-intent"
+                                  "release-intent" "settle-intent" "spend-dac-issue" "spend-dac-list"
+                                  "spend-dac-revoke" "spend-dac-spend" "submit-vouchers" "transfer"
+                                  "vault-create" "vault-status" "htlc-lock" "htlc-claim" "htlc-refund"]
+               :hub.identity/exec ["directory-lookup" "directory-register" "directory-verify" "identity"
+                                   "petname-list" "petname-remove" "petname-resolve" "petname-set"
+                                   "rolodex-status" "rolodex-put" "rolodex-rotate" "rolodex-restore"
+                                   "memento-head" "memento-put" "memento-walk"
+                                   "backup-put" "backup-restore" "backup-status" "export-state" "import-state"
+                                   "identity-migrate" "rotate-principal" "provision-kem-keys" "rotate-kem-keys"]
+               :hub.ops/exec ["datalog-query" "discover" "help" "protocols" "puzzle-eval" "puzzle-hash"
+                              "repl" "rpc" "rpc-policy" "rpc-respond" "status" "wait"
+                              "statusz" "telemetry-reconstruct" "vcs" "rpc-responses" "plugin"]
+               :hub.airgap/exec ["anchor-subnet" "export-ack" "export-offer" "export-poll" "export-send"
+                                 "import" "import-poll" "verify-subnet-anchor"
+                                 "export-p2p-offer" "export-p2p-answer" "export-reveal" "import-envelope"]}
+              v vs]
+          [v route])))
+
+(def cli-verb-catalog
+  "BIP-060 Wave 4A single-source declarative catalog of all Bitecho CLI verbs across
+   all 12 desugar groups, canonical verbs, and schema aliases.
+   Derives `legacy-cli-aliases`, `cli-verb->schema-op`, `supported-cli-verbs`,
+   `command-specs`, all 12 `cli/*-desugar-table` projections, and `browser-cli-verb-inventory`."
+  (into {}
+        (for [[grp pairs]
+              {:canonical ["connect" "connect" "get" "get" "list" "list" "lock" "lock"
+                           "put" "put" "query" "query" "spend" "spend"]
+               :legacy ["accept" "connect" "account" "get" "ack" "inbox" "anchor-subnet" "put"
+                        "artifact-get" "get" "artifact-list" "list" "artifact-put" "put" "artifact-revoke" "put"
+                        "bip-consent" "put" "bip-object" "put" "bip-status" "get" "bip-submit" "put"
+                        "bounties" "list" "bounty-create" "lock" "bounty-list" "list" "bounty-publish" "lock"
+                        "bounty-settle" "spend" "broadcast" "send" "capability-list" "list" "capability-publish" "put"
+                        "capability-resolve" "get" "close" "connect" "dac-attach" "ctl" "dac-revoke" "ctl"
+                        "datalog-query" "query" "directory-lookup" "get" "directory-register" "put" "directory-verify" "query"
+                        "discover" "query" "epoch-tick" "ctl" "escrows" "list" "export-ack" "inbox"
+                        "export-offer" "connect" "export-poll" "inbox" "export-send" "send" "help" "ctl"
+                        "identity" "get" "import" "inbox" "import-poll" "inbox" "inbox" "inbox"
+                        "lock-intent" "lock" "offer" "connect" "p2p-answer" "connect" "p2p-channel-state" "connect"
+                        "p2p-offer" "connect" "petname-list" "list" "petname-remove" "put" "petname-resolve" "get"
+                        "petname-set" "put" "protocols" "query" "puzzle-eval" "query" "puzzle-hash" "query"
+                        "query-chain-state" "query" "refund-intent" "spend" "register-home-set" "connect" "release-intent" "spend"
+                        "rendezvous-accept" "connect" "rendezvous-offer" "connect" "rendezvous-policy" "connect" "repl" "send"
+                        "retransmit-outbox" "send" "rpc" "send" "rpc-policy" "ctl" "rpc-respond" "send"
+                        "send" "send" "settle-intent" "spend" "spend-dac-issue" "put" "spend-dac-list" "list"
+                        "spend-dac-revoke" "ctl" "spend-dac-spend" "spend" "status" "get" "storage-get" "get"
+                        "storage-list" "list" "storage-put" "put" "submit-vouchers" "spend" "subscribe-subnets" "connect"
+                        "sync-account" "get" "transfer" "transfer" "unsubscribe-subnets" "connect"
+                        "vault-create" "lock" "vault-status" "get" "verify-subnet-anchor" "query" "wait" "wait"]
+               :runner ["serve" "serve" "mcp" "serve" "ctl" "ctl" "wait-event" "wait"
+                        "export-p2p-offer" "connect" "export-p2p-answer" "connect"
+                        "export-reveal" "connect" "import-envelope" "inbox"]
+               :memento ["rolodex-status" "get" "rolodex-put" "put" "rolodex-rotate" "ctl"
+                         "rolodex-restore" "put" "memento-head" "get" "memento-put" "put" "memento-walk" "get"]
+               :chunked ["artifact-put-chunked" "put" "artifact-get-chunked" "get" "artifact-manifest-verify" "get"]
+               :web-release ["web-release-publish" "put" "web-release-rollback" "put" "web-release-verify" "get"]
+               :backup ["backup-put" "put" "backup-restore" "get" "backup-status" "get"
+                        "export-state" "get" "import-state" "put" "identity-migrate" "ctl"
+                        "rotate-principal" "ctl" "provision-kem-keys" "ctl" "rotate-kem-keys" "ctl"]
+               :faucet ["faucet-claim" "ctl"]
+               :statusz ["statusz" "get"]
+               :telemetry ["telemetry-reconstruct" "get"]
+               :vcs ["vcs" "get"]
+               :peer-rpc ["rpc-responses" "get" "plugin" "ctl"]
+               :htlc ["htlc-lock" "lock" "htlc-claim" "spend" "htlc-refund" "spend"]
+               :schema-alias ["send-message" "send"]}
+              [v canon] (partition 2 pairs)
+              :let [dom-cmd (if (= v "wait-event") "wait" v)
+                    op (get cli-verb-schema-ops v)]]
+          [v (cond-> {:canonical canon
+                      :domain-cmd dom-cmd
+                      :group grp
+                      :supported? (and (= grp :legacy) (not (contains? cli-verb-unsupported-legacy-set v)))
+                      :signing? (contains? cli-verb-signing-set v)
+                      :hub-route (get cli-verb-hub-routes v)}
+               op (assoc :schema-op op)
+               (contains? cli-verb-legacy-alias-set v) (assoc :legacy-alias? true))])))
+
 (def legacy-cli-aliases
-  "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops."
-  {"artifact-put" :storage/put
-   "artifact-get" :storage/get
-   "broadcast"    :stream/send
-   "send-message" :stream/send
-   "status"       :node/status
-   "put"          :storage/put
-   "get"          :storage/get
-   "send"         :stream/send
-   "query"        :cap/invoke})
+  "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops (derived from `cli-verb-catalog`)."
+  (into {} (keep (fn [[v e]] (when (:legacy-alias? e) [v (:schema-op e)])) cli-verb-catalog)))
 
 (defn resolve-cli-verb
   "Resolves a CLI verb string via `verb-registry` or `legacy-cli-aliases`.
@@ -702,18 +812,8 @@
     "--media-type" "--mealy-workspace-roots" "--mealy-dev-members"})
 
 (def cli-verb->schema-op
-  "Canonical mapping from CLI verbs to `verb-registry` ops (all values must exist in `verb-registry`)."
-  {"get"          :storage/get
-   "storage-get"  :storage/get
-   "artifact-get" :storage/get
-   "put"          :storage/put
-   "storage-put"  :storage/put
-   "artifact-put" :storage/put
-   "send"         :stream/send
-   "broadcast"    :stream/send
-   "send-message" :stream/send
-   "query"        :cap/invoke
-   "status"       :node/status})
+  "Canonical mapping from CLI verbs to `verb-registry` ops (derived from `cli-verb-catalog`)."
+  (into {} (keep (fn [[v e]] (when (:schema-op e) [v (:schema-op e)])) cli-verb-catalog)))
 
 (defn single-dash-flag-token?
   "Returns true iff `t` is a single-dash flag token (e.g. `-x`, `-h`, `-x=1`),
@@ -792,84 +892,8 @@
 ;; =============================================================================
 
 (def supported-cli-verbs
-  "Canonical sorted vector of all 73 supported CLI verbs across Bitecho shells."
-  ["accept"
-   "account"
-   "ack"
-   "anchor-subnet"
-   "artifact-get"
-   "artifact-list"
-   "artifact-put"
-   "artifact-revoke"
-   "bip-consent"
-   "bip-object"
-   "bip-status"
-   "bip-submit"
-   "bounties"
-   "bounty-create"
-   "bounty-list"
-   "bounty-publish"
-   "bounty-settle"
-   "broadcast"
-   "capability-list"
-   "capability-publish"
-   "capability-resolve"
-   "close"
-   "dac-attach"
-   "dac-revoke"
-   "directory-lookup"
-   "directory-register"
-   "directory-verify"
-   "discover"
-   "epoch-tick"
-   "escrows"
-   "export-ack"
-   "export-offer"
-   "export-poll"
-   "export-send"
-   "help"
-   "identity"
-   "import"
-   "import-poll"
-   "inbox"
-   "lock-intent"
-   "offer"
-   "p2p-answer"
-   "p2p-channel-state"
-   "p2p-offer"
-   "petname-list"
-   "petname-remove"
-   "petname-resolve"
-   "petname-set"
-   "protocols"
-   "puzzle-eval"
-   "puzzle-hash"
-   "query-chain-state"
-   "refund-intent"
-   "register-home-set"
-   "release-intent"
-   "rendezvous-accept"
-   "rendezvous-offer"
-   "rendezvous-policy"
-   "retransmit-outbox"
-   "send"
-   "settle-intent"
-   "spend-dac-issue"
-   "spend-dac-list"
-   "spend-dac-revoke"
-   "spend-dac-spend"
-   "status"
-   "storage-get"
-   "storage-list"
-   "storage-put"
-   "submit-vouchers"
-   "subscribe-subnets"
-   "sync-account"
-   "transfer"
-   "vault-create"
-   "vault-status"
-   "verify-subnet-anchor"
-   "wait"])
+  "Canonical sorted vector of all 77 supported CLI verbs across Bitecho shells (derived from `cli-verb-catalog`)."
+  (vec (sort (keep (fn [[v e]] (when (:supported? e) v)) cli-verb-catalog))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
@@ -970,93 +994,47 @@
        pre-check
        (validate-cli-flags verb post-tokens ctl-allowed-flags-set)))))
 
+(defn- build-command-spec
+  [cmd flag-rows]
+  {:cmd cmd
+   :flags (mapv (fn [row]
+                  (if (string? row)
+                    {:key row :flags [(str "--" (str/replace row "_" "-"))] :type :string}
+                    (if (keyword? row)
+                      {:key (name row) :flags [(str "--" (str/replace (name row) "_" "-"))] :type :long}
+                      (let [[k t & fls] row
+                            [ks also] (if (vector? k) [(first k) (vec (rest k))] [k nil])]
+                        (cond-> {:key ks :flags (vec fls) :type t}
+                          also (assoc :also-keys also))))))
+                flag-rows)})
+
 (def command-specs
   "Declarative core command-spec table (`BIP-037` Wave 2 #2 & Wave 4 §C7/§C10) mapping
-   every supported domain verb to typed CLI flag definitions and parser metadata.
+   every supported domain verb to typed CLI flag definitions and parser metadata (derived from `cli-verb-catalog`).
    `spend-dac-issue` maps `--cap`/`--max-amount` strictly to canonical `\"cap\"` and
    `--expiry-epoch`/`--expires-epoch` strictly to canonical `\"expiry_epoch\"` (no parallel keys)."
   (merge
+   (into {} (map (fn [v] [v {:cmd v :parser :build-cmd-map}]) supported-cli-verbs))
    (into {}
-         (map (fn [v]
-                [v {:cmd v :parser :build-cmd-map}])
-              ["accept" "account" "ack" "anchor-subnet" "artifact-get" "artifact-list"
-               "artifact-put" "artifact-revoke" "bip-consent" "bip-object" "bip-status"
-               "bip-submit" "bounties" "bounty-create" "bounty-list" "bounty-publish" "bounty-settle" "broadcast"
-               "capability-list" "capability-resolve" "close" "dac-attach" "dac-revoke"
-               "directory-lookup" "directory-verify" "discover" "epoch-tick" "escrows"
-               "export-ack" "export-offer" "export-poll" "export-send" "help" "identity"
-               "import" "import-poll" "inbox" "lock-intent" "offer" "p2p-answer"
-               "p2p-channel-state" "p2p-offer" "petname-list" "petname-remove"
-               "petname-resolve" "petname-set" "puzzle-eval" "puzzle-hash"
-               "query-chain-state" "refund-intent" "register-home-set" "release-intent"
-               "rendezvous-accept" "rendezvous-offer" "rendezvous-policy"
-               "retransmit-outbox" "send" "settle-intent" "status" "storage-get"
-               "storage-list" "submit-vouchers" "subscribe-subnets" "sync-account"
-               "transfer" "vault-status" "verify-subnet-anchor" "wait"]))
-   {"vault-create"
-    {:cmd "vault-create"
-     :flags [{:key "vault"          :flags ["--vault"] :type :bool}
-             {:key "vault_id"       :flags ["--vault-id"] :type :string}
-             {:key "amount"         :flags ["--amount" "--balance"] :type :long}
-             {:key "entity_uri"     :flags ["--entity-uri"] :type :string}
-             {:key "custody_bucket" :flags ["--custody-bucket"] :type :string}
-             {:key "puzzle_hash"    :flags ["--puzzle-hash"] :type :string}]}
-    "spend-dac-issue"
-    {:cmd "spend-dac-issue"
-     :flags [{:key "dac_id"            :flags ["--dac-id"] :type :string}
-             {:key "vault_id"          :flags ["--vault-id"] :type :string}
-             {:key "holder"            :flags ["--holder" "--holder-pubkey"] :type :string}
-             {:key "cap"               :flags ["--cap" "--max-amount"] :type :long}
-             {:key "max_per_epoch_bps" :flags ["--max-per-epoch-bps"] :type :long}
-             {:key "ttl_epochs"        :flags ["--ttl-epochs"] :type :long}
-             {:key "expiry_epoch"      :flags ["--expiry-epoch" "--expires-epoch"] :type :long}
-             {:key "allowed_ops"       :flags ["--allowed-ops"] :type :csv}]}
-    "spend-dac-spend"
-    {:cmd "spend-dac-spend"
-     :flags [{:key "dac_id"             :flags ["--dac-id"] :type :string}
-             {:key "vault_id"           :flags ["--vault-id"] :type :string}
-             {:key "op"                 :flags ["--op"] :type :string}
-             {:key "recipient"          :flags ["--recipient" "--receiver" "--to"] :type :string}
-             {:key "amount"             :flags ["--amount"] :type :long}
-             {:key "burn_fee"           :flags ["--burn-fee" "--burn"] :type :long}
-             {:key "nonce"              :flags ["--nonce"] :type :string}
-             {:key "holder_privkey_hex" :flags ["--holder-privkey-hex"] :type :string}]}
-    "spend-dac-revoke"
-    {:cmd "spend-dac-revoke"
-     :flags [{:key "dac_id"   :flags ["--dac-id"] :type :string}
-             {:key "vault_id" :flags ["--vault-id"] :type :string}]}
-    "spend-dac-list"
-    {:cmd "spend-dac-list"
-     :flags []}
-    "storage-put"
-    {:cmd "storage-put"
-     :flags [{:key "subnet_id"  :flags ["--subnet-id" "--subnet"] :type :string}
-             {:key "slot"       :flags ["--slot-id" "--slot"] :type :string :also-keys ["slot_id"]}
-             {:key "data"       :flags ["--data"] :type :string}
-             {:key "text"       :flags ["--text" "--message"] :type :string}
-             {:key "file"       :flags ["--file"] :type :string}
-             {:key "data_hex"   :flags ["--data-hex"] :type :string}
-             {:key "seq"        :flags ["--seq"] :type :long}
-             {:key "min_seq"    :flags ["--min-seq"] :type :long}
-             {:key "mode"       :flags ["--mode"] :type :string}
-             {:key "burn"       :flags ["--burn"] :type :long}
-             {:key "local_only" :flags ["--local-only"] :type :bool}]}
-    "directory-register"
-    {:cmd "directory-register"
-     :flags [{:key "nickname" :flags ["--nickname" "--name"] :type :string}
-             {:key "domain"   :flags ["--domain"] :type :string}]}
-    "capability-publish"
-    {:cmd "capability-publish"
-     :flags [{:key "subnet_id"       :flags ["--subnet-id" "--subnet"] :type :string}
-             {:key "capability_id"   :flags ["--capability-id"] :type :string}
-             {:key "capability_type" :flags ["--capability-type"] :type :string}
-             {:key "price_echo"      :flags ["--price-echo"] :type :long}
-             {:key "burn_floor"      :flags ["--burn-floor"] :type :long}
-             {:key "burn"            :flags ["--burn"] :type :long}
-             {:key "seq"             :flags ["--seq"] :type :long}]}
-    "protocols"
-    {:cmd "protocols"
-     :flags [{:key "subnet_id" :flags ["--subnet-id" "--subnet"] :type :string}]}}))
+         (map (fn [[cmd rows]] [cmd (build-command-spec cmd rows)]))
+         {"vault-create" [["vault" :bool "--vault"] "vault_id" ["amount" :long "--amount" "--balance"]
+                          "entity_uri" "custody_bucket" "puzzle_hash"]
+          "spend-dac-issue" ["dac_id" "vault_id" ["holder" :string "--holder" "--holder-pubkey"]
+                             ["cap" :long "--cap" "--max-amount"] :max_per_epoch_bps :ttl_epochs
+                             ["expiry_epoch" :long "--expiry-epoch" "--expires-epoch"]
+                             ["allowed_ops" :csv "--allowed-ops"]]
+          "spend-dac-spend" ["dac_id" "vault_id" "op" ["recipient" :string "--recipient" "--receiver" "--to"]
+                             :amount ["burn_fee" :long "--burn-fee" "--burn"] "nonce" "holder_privkey_hex"]
+          "spend-dac-revoke" ["dac_id" "vault_id"]
+          "spend-dac-list" []
+          "storage-put" [["subnet_id" :string "--subnet-id" "--subnet"]
+                         [["slot" "slot_id"] :string "--slot-id" "--slot"]
+                         "data" ["text" :string "--text" "--message"] "file" "data_hex"
+                         :seq :min_seq "mode" :burn ["local_only" :bool "--local-only"]]
+          "directory-register" [["nickname" :string "--nickname" "--name"] "domain"]
+          "capability-publish" [["subnet_id" :string "--subnet-id" "--subnet"]
+                                "capability_id" "capability_type" :price_echo :burn_floor :burn :seq]
+          "protocols" [["subnet_id" :string "--subnet-id" "--subnet"]]})))
 
 (defn supported-command-specs
   "Returns the core-declared command-spec map for shell/Hive introspection (`BIP-037`)."
