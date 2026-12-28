@@ -1999,6 +1999,56 @@
 ;; BIP-059-S6-3: Canonical Hub Step Reducer & `fx/mount`
 ;; =============================================================================
 
+(defn exec-sync-account
+  "Handles `account` / `sync-account` commands (quorum snapshot verification, manual sync, or local read)."
+  [state cmd-map]
+  (let [g (fn [m & ks] (some #(get m %) ks))]
+    (if-let [raw-snapshots (or (g cmd-map "snapshots" :snapshots)
+                               (when-let [s (g cmd-map "snapshot" :snapshot)] [s]))]
+      (let [snap-ep (reduce max 0 (map #(long (or (g % :finalized-epoch "finalized-epoch" "finalized_epoch") 0))
+                                       (if (map? raw-snapshots) [raw-snapshots] raw-snapshots)))
+            q-res (verify-chain-state-quorum
+                   raw-snapshots
+                   {:expected-pubkey (:pubkey state)
+                    :trusted-validators (trusted-validators-for-epoch state snap-ep)
+                    :min-finalized-epoch (get-in state [:account :finalized-epoch] 0)})]
+        (if (:ok? q-res)
+          (let [snap (:snapshot q-res)]
+            {:state (assoc-in (apply-verified-chain-state-snapshot state snap)
+                              [:chain-state-snapshots (:validator-pubkey snap)] snap)
+             :response {"ok" true "synced" true "pubkey" (:pubkey state)
+                        "balance" (:balance snap) "spendable" (:spendable snap)
+                        "seq" (:seq snap) "deps" (vec (:deps snap))
+                        "finalized_epoch" (:finalized-epoch snap)
+                        "escrows_count" (count (:escrows snap))
+                        "quorum_count" (:quorum-count q-res) "validators" (:validators q-res)}})
+          {:state state :response {"ok" false "error" (:error q-res)}}))
+      (if (or (some #(contains? cmd-map %) ["balance" :balance "seq" :seq "spendable" :spendable])
+              (map? (g cmd-map "account" :account)))
+        (let [acct (or (when-let [a (g cmd-map "account" :account)] (when (map? a) a)) cmd-map)
+              bal (long (or (g acct "balance" :balance) (get-in state [:account :balance]) 0))
+              spendable (long (or (g cmd-map "spendable" :spendable) (g acct "spendable" :spendable) bal))
+              seq-num (long (or (g acct "seq" :seq) (:transfer-seq state) 0))
+              deps (mapv str (or (g acct "deps" :deps) (when-let [h (:last-transfer-hash state)] [h]) []))
+              fin-ep (long (or (g cmd-map "finalized_epoch" :finalized-epoch) (get acct "finalized_epoch") (:epoch state) 0))]
+          {:state (cond-> (-> state
+                              (assoc :account {:balance bal :spendable spendable :seq seq-num :deps deps :finalized-epoch fin-ep}
+                                     :transfer-seq seq-num :last-transfer-hash (last deps)
+                                     :epoch (max (long (or (:epoch state) 0)) fin-ep))
+                              (update :credited-tx-ids #(into (or % #{}) (map str deps))))
+                    (pos? fin-ep) (assoc :epoch-initialized? true))
+           :response {"ok" true "pubkey" (:pubkey state) "balance" bal "spendable" spendable
+                      "seq" seq-num "deps" deps "finalized_epoch" fin-ep "synced" true}})
+        (let [acct (:account state)
+              bal (long (or (:balance acct) 0))]
+          {:state state
+           :response {"ok" true "pubkey" (:pubkey state) "balance" bal
+                      "spendable" (long (or (:spendable acct) bal))
+                      "seq" (long (or (:seq acct) (:transfer-seq state 0)))
+                      "deps" (vec (or (:deps acct) (when-let [h (:last-transfer-hash state)] [h]) []))
+                      "finalized_epoch" (long (or (:finalized-epoch acct) (:epoch state 0)))
+                      "synced" (some? acct)}})))))
+
 (defn step-sync-hub
   "Pure canonical hub step reducer `(step-sync-hub slice event) -> [slice' canonical-fx]`.
    Routes `:hub.sync/*` ops (or `:action` keywords via `:hub.sync/exec`) onto the extracted
@@ -2064,13 +2114,30 @@
           (exec-bip-status st0 cmd-with-ts sub-id)
 
           :hub.sync/exec-bounty-create
-          (exec-bounty-create st0 cmd-with-ts priv sub-id opts)
+          ((if (generalized-bounty-create-cmd? cmd-with-ts)
+             exec-generalized-bounty-create
+             exec-bounty-create)
+           st0 cmd-with-ts priv sub-id opts)
 
           :hub.sync/exec-bounty-settle
-          (exec-bounty-settle st0 cmd-with-ts priv sub-id opts)
+          ((if (generalized-bounty-settle-cmd? st0 cmd-with-ts sub-id)
+             exec-generalized-bounty-settle
+             exec-bounty-settle)
+           st0 cmd-with-ts priv sub-id opts)
 
           :hub.sync/exec-bounties
           (exec-bounties st0 (if (and (map? cmd-with-ts) (nil? (get cmd-with-ts "subnet_id")) (nil? (:subnet-id cmd-with-ts))) (assoc cmd-with-ts :subnet-id sub-id) cmd-with-ts))
+
+          :hub.sync/exec-sync-account
+          (exec-sync-account st0 cmd-with-ts)
+
+          :hub.sync/exec-query-chain-state
+          {:state st0
+           :response {"ok" true "query_sent" true}
+           :net-envelopes [(build-chain-state-query-envelope (:pubkey st0) priv cmd-with-ts)]}
+
+          :hub.sync/exec-faucet-claim
+          (dissoc (prepare-faucet-claim st0 cmd-with-ts) :ok?)
 
           {:state st0
            :effects [{:fx/type :fx/diagnose

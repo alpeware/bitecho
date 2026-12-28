@@ -215,7 +215,7 @@
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
           calls (volatile! 0)
           [_ fx-fallback] (kernel-light-cmd
-                           k0 state {"cmd" "discover"} privkey {}
+                           k0 state {"cmd" "custom-non-routed-verb-8c"} privkey {}
                            (fn [st _ _ _]
                              (vswap! calls inc)
                              {:state st
@@ -223,7 +223,7 @@
                               :net-envelopes []
                               :stdout-events []}))
           reply-fb (first (filter #(= :light/command-result (:op %)) fx-fallback))]
-      (is (= 1 @calls) "Non-routed verb 'discover' MUST still call :dispatch-fn")
+      (is (= 1 @calls) "Non-routed custom verb MUST still call :dispatch-fn when provided")
       (is (true? (get-in reply-fb [:payload :response "from_fallback"]))))
     (let [{:keys [state privkey]} (fresh-light-state)
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
@@ -232,7 +232,7 @@
       (is (= false (get-in reply-unk [:payload :response "ok"])))
       (is (= "unknown-command" (get-in reply-unk [:payload :response "error"])))
       (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :unknown-light-command (:code %)))
+                      (= :protocol-mismatch (:code %)))
                 fx-unk))
       (is (= (get-in k1 [:diagnostics :dropped])
              (reduce + 0 (vals (get-in k1 [:diagnostics :causes]))))))))

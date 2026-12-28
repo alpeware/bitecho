@@ -4,8 +4,10 @@
    `export-offer`, `export-send`, `export-ack`, `wait`, `retransmit-outbox`, and flags:
    `--since-seq`, `--since-broadcast-seq`, `--control-port`, `--max-epoch-skew`, etc."
   (:require [bitecho.browser-cli :as browser-cli]
+            [bitecho.crypto :as crypto]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node :as shell]
@@ -23,57 +25,26 @@
 ;; =============================================================================
 
 (deftest test-ctl-verb-dispatch
-  (testing "ctl status"
-    (let [parsed (shell/parse-light-node-args ["ctl" "status"])]
-      (is (= :ctl (:mode parsed)))
-      (is (= "status" (:ctl-subverb parsed)))
-      (is (= [] (:ctl-args parsed)))))
-
-  (testing "ctl send with subargs"
-    (let [parsed (shell/parse-light-node-args ["ctl" "send" "--to" "alice" "--text" "hello daemon"])]
-      (is (= :ctl (:mode parsed)))
-      (is (= "send" (:ctl-subverb parsed)))
-      (is (= ["--to" "alice" "--text" "hello daemon"] (:ctl-args parsed)))))
-
-  (testing "ctl wait with timeout"
-    (let [parsed (shell/parse-light-node-args ["ctl" "wait" "--timeout-ms" "3000"])]
-      (is (= :ctl (:mode parsed)))
-      (is (= "wait" (:ctl-subverb parsed)))
-      (is (= ["--timeout-ms" "3000"] (:ctl-args parsed)))))
-
-  (testing "ctl flag ordering flexibility: --state-dir and --control-port before or after subverb"
-    (let [p1 (shell/parse-light-node-args ["ctl" "--state-dir" "/tmp/st1" "status"])]
-      (is (= :ctl (:mode p1)))
-      (is (= "status" (:ctl-subverb p1)))
-      (is (= "/tmp/st1" (:state-dir p1)))
-      (is (= [] (:ctl-args p1))))
-    (let [p2 (shell/parse-light-node-args ["ctl" "status" "--state-dir" "/tmp/st2"])]
-      (is (= :ctl (:mode p2)))
-      (is (= "status" (:ctl-subverb p2)))
-      (is (= "/tmp/st2" (:state-dir p2)))
-      (is (= [] (:ctl-args p2))))
-    (let [p3 (shell/parse-light-node-args ["ctl" "--state-dir" "/tmp/st3" "ensure"])]
-      (is (= :daemon (:mode p3)))
-      (is (= "ensure" (:daemon-action p3)))
-      (is (= "/tmp/st3" (:state-dir p3))))
-    (let [p4 (shell/parse-light-node-args ["daemon" "--state-dir" "/tmp/st4" "status"])]
-      (is (not= :daemon (:mode p4))
-          "Retired 'daemon' alias must not dispatch :daemon mode (BIP-046 W1c 4.1)"))
-    (let [p5 (shell/parse-light-node-args ["ctl" "--state-dir" "/tmp/st5" "send" "--to" "alice" "--text" "hi"])]
-      (is (= :ctl (:mode p5)))
-      (is (= "send" (:ctl-subverb p5)))
-      (is (= ["--to" "alice" "--text" "hi"] (:ctl-args p5)))))
+  (testing "ctl subverbs and flag ordering flexibility"
+    (doseq [[argv expected]
+            [[["ctl" "status"] {:mode :ctl :ctl-subverb "status" :ctl-args []}]
+             [["ctl" "send" "--to" "alice" "--text" "hello daemon"] {:mode :ctl :ctl-subverb "send" :ctl-args ["--to" "alice" "--text" "hello daemon"]}]
+             [["ctl" "wait" "--timeout-ms" "3000"] {:mode :ctl :ctl-subverb "wait" :ctl-args ["--timeout-ms" "3000"]}]
+             [["ctl" "--state-dir" "/tmp/st1" "status"] {:mode :ctl :ctl-subverb "status" :state-dir "/tmp/st1" :ctl-args []}]
+             [["ctl" "status" "--state-dir" "/tmp/st2"] {:mode :ctl :ctl-subverb "status" :state-dir "/tmp/st2" :ctl-args []}]
+             [["ctl" "--state-dir" "/tmp/st3" "ensure"] {:mode :daemon :daemon-action "ensure" :state-dir "/tmp/st3"}]
+             [["ctl" "--state-dir" "/tmp/st5" "send" "--to" "alice" "--text" "hi"] {:mode :ctl :ctl-subverb "send" :ctl-args ["--to" "alice" "--text" "hi"]}]]]
+      (let [p (shell/parse-light-node-args argv)]
+        (is (= expected (select-keys p (keys expected))))))
+    (is (not= :daemon (:mode (shell/parse-light-node-args ["daemon" "--state-dir" "/tmp/st4" "status"])))
+        "Retired 'daemon' alias must not dispatch :daemon mode (BIP-046 W1c 4.1)"))
 
   (testing "ctl wait --block and --until-event flags"
-    (let [cmd1 (shell/build-one-shot-cmd-map "wait" ["--block"])]
-      (is (= "wait" (get cmd1 "cmd")))
-      (is (true? (get cmd1 "block"))))
-    (let [cmd2 (shell/build-one-shot-cmd-map "wait" ["--until-event"])]
-      (is (= "wait" (get cmd2 "cmd")))
-      (is (true? (get cmd2 "block"))))
-    (let [cmd3 (shell/build-one-shot-cmd-map "wait" ["--min-seq" "100" "--block"])]
-      (is (= 100 (get cmd3 "min_seq")))
-      (is (true? (get cmd3 "block"))))))
+    (doseq [[args expected] [[["--block"] {"cmd" "wait" "block" true}]
+                             [["--until-event"] {"cmd" "wait" "block" true}]
+                             [["--min-seq" "100" "--block"] {"cmd" "wait" "min_seq" 100 "block" true}]]]
+      (let [c (shell/build-one-shot-cmd-map "wait" args)]
+        (is (= expected (select-keys c (keys expected))))))))
 
 (deftest test-jvm-control-server-e2e
   (testing "JVM start-control-server! handles real HTTP requests without hanging or slurp errors"
@@ -310,61 +281,29 @@
       (is (= 30000 (get cmd-def "timeout_ms")))))
 
   (testing "one-shot parsing for storage-list, capability-list, puzzle-hash, and puzzle-eval"
-    (let [c1 (shell/build-one-shot-cmd-map "storage-list" ["--subnet-id" "nexus"])]
-      (is (= "storage-list" (get c1 "cmd")))
-      (is (= "nexus" (get c1 "subnet_id"))))
-    (let [c2 (shell/build-one-shot-cmd-map "capability-list" ["--subnet-id" "nexus" "--capability-type" "compute/uop-kernel" "--authority" "pk1"])]
-      (is (= "capability-list" (get c2 "cmd")))
-      (is (= "nexus" (get c2 "subnet_id")))
-      (is (= "compute/uop-kernel" (get c2 "capability_type")))
-      (is (= "pk1" (get c2 "authority"))))
-    (let [c3 (shell/build-one-shot-cmd-map "puzzle-hash" ["--puzzle-source" "(+ 1 2)"])]
-      (is (= "puzzle-hash" (get c3 "cmd")))
-      (is (= "(+ 1 2)" (get c3 "puzzle_source"))))
-    (let [c4 (shell/build-one-shot-cmd-map "puzzle-eval" ["--puzzle-source" "(+ 1 2)" "--solution" "[3]" "--amount" "100"])]
-      (is (= "puzzle-eval" (get c4 "cmd")))
-      (is (= "(+ 1 2)" (get c4 "puzzle_source")))
-      (is (= "[3]" (get c4 "solution")))
-      (is (= 100 (get c4 "amount"))))
-    (let [c5 (shell/build-one-shot-cmd-map "lock-intent" ["--to" "bob" "--amount" "10" "--puzzle-source" "(= 1 1)"])]
-      (is (= "(= 1 1)" (get c5 "puzzle_source"))))
-    (let [c6 (shell/build-one-shot-cmd-map "storage-get" ["--min-expected-seq" "4"])]
-      (is (= 4 (get c6 "min_seq")))
-      (is (= 4 (get c6 "min_expected_seq"))))
-    (let [c7 (shell/build-one-shot-cmd-map "capability-publish" ["--burn-floor" "15" "--target-cid" "cid1" "--seq" "3" "--metadata" "{\"a\":1}"])]
-      (is (= 15 (get c7 "burn_floor")))
-      (is (= "cid1" (get c7 "target_cid")))
-      (is (= 3 (get c7 "seq")))
-      (is (= "{\"a\":1}" (get c7 "metadata"))))
-    (let [c8 (shell/build-one-shot-cmd-map "capability-resolve" ["--path" "cap/1" "--min-expected-seq" "2"])]
-      (is (= "cap/1" (get c8 "path")))
-      (is (= 2 (get c8 "min_seq")))
-      (is (= 2 (get c8 "min_expected_seq"))))
-    (let [b1 (shell/build-one-shot-cmd-map "broadcast" ["--subnet-id" "homebrew-cafe" "--text" "hi" "--burn" "100"])
-          b2 (cli/build-cmd-map "broadcast" ["--subnet-id" "homebrew-cafe" "--text" "hi" "--burn" "100"])]
-      (is (= 100 (get b1 "burn")))
-      (is (= "homebrew-cafe" (get b1 "subnet_id")))
-      (is (= 100 (get b2 "burn")))
-      (is (= "homebrew-cafe" (get b2 "subnet_id"))))
-    (let [s1 (shell/build-one-shot-cmd-map "storage-put" ["--slot-id" "notes" "--data" "v1" "--burn" "100"])
-          s2 (cli/build-cmd-map "storage-put" ["--slot-id" "notes" "--data" "v1" "--burn" "100"])]
-      (is (= 100 (get s1 "burn")))
-      (is (= 100 (get s2 "burn"))))
-    (let [cp1 (shell/build-one-shot-cmd-map "capability-publish" ["--capability-id" "cap1" "--price" "50" "--burn" "100"])
-          cp2 (cli/build-cmd-map "capability-publish" ["--capability-id" "cap1" "--price" "50" "--burn" "100"])]
-      (is (= 100 (get cp1 "burn")))
-      (is (= 100 (get cp2 "burn"))))
-    (let [in1 (shell/build-one-shot-cmd-map "inbox" ["--subnet-id" "homebrew-cafe"])
-          in2 (shell/build-one-shot-cmd-map "inbox" ["--subnet" "homebrew-cafe"])
-          in3 (cli/build-cmd-map "inbox" ["--subnet-id" "homebrew-cafe"])
-          in4 (cli/build-cmd-map "inbox" ["--subnet" "homebrew-cafe"])]
-      (is (= "homebrew-cafe" (get in1 "subnet_id")))
-      (is (= "homebrew-cafe" (get in2 "subnet_id")))
-      (is (= "homebrew-cafe" (get in3 "subnet_id")))
-      (is (= "homebrew-cafe" (get in4 "subnet_id"))))
-    ;; Milestone D22: offer --wait-open-ms and 6 governance/bounty verbs
     (doseq [[v args expected]
-            [["offer" ["--callee" "bob" "--price" "10" "--burn" "500" "--wait-open-ms" "2500"]
+            [["storage-list" ["--subnet-id" "nexus"] {"cmd" "storage-list" "subnet_id" "nexus"}]
+             ["capability-list" ["--subnet-id" "nexus" "--capability-type" "compute/uop-kernel" "--authority" "pk1"]
+              {"cmd" "capability-list" "subnet_id" "nexus" "capability_type" "compute/uop-kernel" "authority" "pk1"}]
+             ["puzzle-hash" ["--puzzle-source" "(+ 1 2)"] {"cmd" "puzzle-hash" "puzzle_source" "(+ 1 2)"}]
+             ["puzzle-eval" ["--puzzle-source" "(+ 1 2)" "--solution" "[3]" "--amount" "100"]
+              {"cmd" "puzzle-eval" "puzzle_source" "(+ 1 2)" "solution" "[3]" "amount" 100}]
+             ["lock-intent" ["--to" "bob" "--amount" "10" "--puzzle-source" "(= 1 1)"] {"puzzle_source" "(= 1 1)"}]
+             ["storage-get" ["--min-expected-seq" "4"] {"min_seq" 4 "min_expected_seq" 4}]
+             ["capability-publish" ["--burn-floor" "15" "--target-cid" "cid1" "--seq" "3" "--metadata" "{\"a\":1}"]
+              {"burn_floor" 15 "target_cid" "cid1" "seq" 3 "metadata" "{\"a\":1}"}]
+             ["capability-resolve" ["--path" "cap/1" "--min-expected-seq" "2"]
+              {"path" "cap/1" "min_seq" 2 "min_expected_seq" 2}]]]
+      (let [c (shell/build-one-shot-cmd-map v args)]
+        (is (= expected (select-keys c (keys expected))))))
+    (doseq [[v args expected]
+            [["broadcast" ["--subnet-id" "homebrew-cafe" "--text" "hi" "--burn" "100"] {"burn" 100 "subnet_id" "homebrew-cafe"}]
+             ["storage-put" ["--slot-id" "notes" "--data" "v1" "--burn" "100"] {"burn" 100}]
+             ["capability-publish" ["--capability-id" "cap1" "--price" "50" "--burn" "100"] {"burn" 100}]
+             ["inbox" ["--subnet-id" "homebrew-cafe"] {"subnet_id" "homebrew-cafe"}]
+             ["inbox" ["--subnet" "homebrew-cafe"] {"subnet_id" "homebrew-cafe"}]
+             ;; Milestone D22: offer --wait-open-ms and 6 governance/bounty verbs
+             ["offer" ["--callee" "bob" "--price" "10" "--burn" "500" "--wait-open-ms" "2500"]
               {"wait_open_ms" 2500}]
              ["bip-submit" ["--bip-id" "BIP-001" "--title" "Pareto v2.2" "--subnet-id" "bitecho-dev" "--policy-edn" "{:k-bps 4582}" "--activate-at-epoch" "50" "--defspec-vars" "v1,v2" "--burn" "100"]
               {"bip_id" "BIP-001" "title" "Pareto v2.2" "subnet_id" "bitecho-dev" "policy_edn" "{:k-bps 4582}" "activate_at_epoch" 50 "defspec_vars" "v1,v2" "burn" 100}]
@@ -501,140 +440,85 @@
       (is (= :mcp (:mode (shell/parse-light-node-args ["--mcp" "--state-dir" "/tmp/mcp-flag-test"]))))
       (is (= :mcp (:mode (shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-flag-test"])))))
 
-    (testing "BIP-017b web-release-publish, web-release-rollback, web-release-verify verbs and flags"
-      (let [flags (set cli/known-command-flags)
-            verbs cli/all-recognized-cli-verbs-set]
+    (let [flags (set cli/known-command-flags)]
+      (testing "BIP-017b web-release-publish, web-release-rollback, web-release-verify verbs and flags"
         (doseq [f ["--release-cid" "--genesis-anchor-cid" "--lkg-release-cid" "--headers-config-cid"]]
           (is (contains? flags f)))
         (doseq [v ["web-release-publish" "web-release-rollback" "web-release-verify"]]
-          (is (contains? verbs v)))
-        (let [rcid (apply str (repeat 64 "a"))
-              gcid (apply str (repeat 64 "b"))
-              lcid (apply str (repeat 64 "c"))
-              hcid (apply str (repeat 64 "d"))
+          (is (contains? cli/all-recognized-cli-verbs-set v)))
+        (let [[rcid gcid lcid hcid] (map #(apply str (repeat 64 %)) ["a" "b" "c" "d"])
               pub1 (cli/build-cmd-map "web-release-publish"
                                       ["--release-cid" rcid "--genesis-anchor-cid" gcid
-                                       "--lkg-release-cid" lcid "--headers-config-cid" hcid
-                                       "--seq" "2" "--max-bytes" "1048576"])
-              rb1 (cli/build-cmd-map "web-release-rollback"
-                                     ["--release-cid" rcid "--lkg-release-cid" lcid "--seq" "3"])
-              ver1 (cli/build-cmd-map "web-release-verify"
-                                      ["--release-cid" rcid "--genesis-anchor-cid" gcid "--headers-config-cid" hcid])]
-          (is (= "web-release-publish" (get pub1 "cmd")))
-          (is (= rcid (get pub1 "release_cid")))
-          (is (= gcid (get pub1 "genesis_anchor_cid")))
-          (is (= lcid (get pub1 "lkg_release_cid")))
-          (is (= hcid (get pub1 "headers_config_cid")))
-          (is (= 2 (get pub1 "seq")))
-          (is (= "put" (get (cli/desugar-cli-cmd-map pub1) "canonical_cmd")))
-          (is (= "web-release-rollback" (get rb1 "cmd")))
-          (is (= 3 (get rb1 "seq")))
-          (is (= "put" (get (cli/desugar-cli-cmd-map rb1) "canonical_cmd")))
+                                       "--lkg-release-cid" lcid "--headers-config-cid" hcid "--seq" "2" "--max-bytes" "1048576"])
+              rb1 (cli/build-cmd-map "web-release-rollback" ["--release-cid" rcid "--lkg-release-cid" lcid "--seq" "3"])
+              ver1 (cli/build-cmd-map "web-release-verify" ["--release-cid" rcid "--genesis-anchor-cid" gcid "--headers-config-cid" hcid])]
+          (is (= {"cmd" "web-release-publish" "release_cid" rcid "genesis_anchor_cid" gcid
+                  "lkg_release_cid" lcid "headers_config_cid" hcid "seq" 2}
+                 (select-keys pub1 ["cmd" "release_cid" "genesis_anchor_cid" "lkg_release_cid" "headers_config_cid" "seq"])))
+          (is (= {"cmd" "web-release-rollback" "seq" 3} (select-keys rb1 ["cmd" "seq"])))
           (is (= "web-release-verify" (get ver1 "cmd")))
-          (is (= "get" (get (cli/desugar-cli-cmd-map ver1) "canonical_cmd")))))
+          (is (= ["put" "put" "get"] (mapv #(get (cli/desugar-cli-cmd-map %) "canonical_cmd") [pub1 rb1 ver1])))))
 
       (testing "BIP-020 wait cursor, subnet, min-broadcast-seq, and --non-destructive flags"
-        (let [flags (set cli/known-command-flags)
-              w (cli/build-cmd-map "wait"
-                                   ["--cursor" "12" "--min-broadcast-seq" "5"
-                                    "--subnet-id" "bitecho.org/dev"
-                                    "--session-id" "sess-1"
-                                    "--after-ts" "1795000000000"
-                                    "--non-destructive"])]
+        (let [w (cli/build-cmd-map "wait" ["--cursor" "12" "--min-broadcast-seq" "5" "--subnet-id" "bitecho.org/dev"
+                                           "--session-id" "sess-1" "--after-ts" "1795000000000" "--non-destructive"])]
           (is (contains? flags "--non-destructive"))
-          (is (= "wait" (get w "cmd")))
-          (is (= 12 (get w "cursor")))
-          (is (= 5 (get w "min_broadcast_seq")))
-          (is (= "bitecho.org/dev" (get w "subnet_id")))
-          (is (= "sess-1" (get w "session_id")))
-          (is (= 1795000000000 (get w "after_ts")))
-          (is (true? (get w "non_destructive")))))
+          (is (= {"cmd" "wait" "cursor" 12 "min_broadcast_seq" 5 "subnet_id" "bitecho.org/dev"
+                  "session_id" "sess-1" "after_ts" 1795000000000 "non_destructive" true}
+                 (select-keys w ["cmd" "cursor" "min_broadcast_seq" "subnet_id" "session_id" "after_ts" "non_destructive"])))))
 
       (testing "BIP-021 --trusted-deploy-authorities flag parsing (CSV pubkeys, empty string, and 'none' -> #{})"
-        (let [flags (set cli/known-command-flags)
-              pk1 (apply str (repeat 64 "a"))
-              pk2 (apply str (repeat 64 "b"))
-              p-csv (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" (str pk1 "," pk2)])
-              p-empty (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" ""])
-              p-none (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" "none"])
-              p-omitted (shell/parse-light-node-args ["serve"])]
+        (let [[pk1 pk2] (map #(apply str (repeat 64 %)) ["a" "b"])]
           (is (contains? flags "--trusted-deploy-authorities"))
-          (is (= #{pk1 pk2} (:trusted-deploy-authorities p-csv)))
-          (is (= #{} (:trusted-deploy-authorities p-empty)))
-          (is (= #{} (:trusted-deploy-authorities p-none)))
-          (is (not (contains? p-omitted :trusted-deploy-authorities)))))
+          (is (= #{pk1 pk2} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" (str pk1 "," pk2)]))))
+          (is (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" ""]))))
+          (is (= #{} (:trusted-deploy-authorities (shell/parse-light-node-args ["serve" "--trusted-deploy-authorities" "none"]))))
+          (is (not (contains? (shell/parse-light-node-args ["serve"]) :trusted-deploy-authorities)))))
 
       (testing "BIP-022 Stage C backup/identity verbs and --keystore-passphrase-file / --slot flags"
-        (let [flags (set cli/known-command-flags)
-              p-ks (shell/parse-light-node-args ["serve" "--keystore-passphrase-file" "/etc/bitecho/ks.pw" "--slot" "state-backup-v1"])]
-          (is (contains? flags "--keystore-passphrase-file"))
-          (is (contains? flags "--slot"))
-          (is (= "/etc/bitecho/ks.pw" (:keystore-passphrase-file p-ks)))
-          (is (= "state-backup-v1" (:slot p-ks)))
+        (let [p-ks (shell/parse-light-node-args ["serve" "--keystore-passphrase-file" "/etc/bitecho/ks.pw" "--slot" "state-backup-v1"])]
+          (is (every? flags ["--keystore-passphrase-file" "--slot"]))
+          (is (= {:keystore-passphrase-file "/etc/bitecho/ks.pw" :slot "state-backup-v1"}
+                 (select-keys p-ks [:keystore-passphrase-file :slot])))
           (doseq [v ["backup-put" "backup-restore" "backup-status" "identity-migrate" "rotate-principal"]]
             (is (contains? cli/all-recognized-cli-verbs-set v))
             (is (some? (get (cli/desugar-cli-cmd-map {"cmd" v}) "canonical_cmd"))))))
 
       (testing "BIP-022 Stage D.1 --auto-update-force-http flag inventory & parsing"
-        (let [flags (set cli/known-command-flags)
-              p-force (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn" "--auto-update-force-http"])
-              p-default (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"])]
-          (is (contains? flags "--auto-update-force-http"))
-          (is (true? (:auto-update-force-http? p-force)))
-          (is (not (:auto-update-force-http? p-default)))))
+        (is (contains? flags "--auto-update-force-http"))
+        (is (true? (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn" "--auto-update-force-http"]))))
+        (is (not (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"])))))
 
       (testing "BIP-024 --cold-root-recovery-cid & Option B --network-genesis-cid flag inventory & parsing"
-        (let [flags (set cli/known-command-flags)
-              cid (apply str (repeat 64 "c"))
+        (let [cid (apply str (repeat 64 "c"))
               p-rec (shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid "--network-genesis-cid" cid])
-              p-default (shell/parse-light-node-args ["serve"])]
-          (is (contains? flags "--cold-root-recovery-cid"))
-          (is (contains? flags "--network-genesis-cid"))
-          (is (= cid (:cold-root-recovery-cid p-rec)))
-          (is (= cid (:network-genesis-cid p-rec)))
-          (is (not (contains? p-default :cold-root-recovery-cid)))
-          (is (not (contains? p-default :network-genesis-cid)))))
+              p-def (shell/parse-light-node-args ["serve"])]
+          (is (every? flags ["--cold-root-recovery-cid" "--network-genesis-cid"]))
+          (is (= {:cold-root-recovery-cid cid :network-genesis-cid cid}
+                 (select-keys p-rec [:cold-root-recovery-cid :network-genesis-cid])))
+          (is (not-any? p-def [:cold-root-recovery-cid :network-genesis-cid]))))
 
       (testing "BIP-025 cache, events-log rotation, and latency warning threshold flags"
-        (let [flags (set cli/known-command-flags)
-              parsed (shell/parse-light-node-args
-                      ["serve"
-                       "--max-cache-bytes" "536870912"
-                       "--min-free-disk-bytes" "268435456"
-                       "--min-free-disk-pct" "10"
-                       "--max-events-log-bytes" "16777216"
-                       "--state-save-warn-ms" "200"
-                       "--ctl-warn-ms" "150"
-                       "--event-loop-lag-warn-ms" "400"
-                       "--snapshot-encode-warn-ms" "220"])]
-          (doseq [f ["--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
-                     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
-                     "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"]]
-            (is (contains? flags f)))
-          (is (= 536870912 (:max-cache-bytes parsed)))
-          (is (= 268435456 (:min-free-disk-bytes parsed)))
-          (is (= 10 (:min-free-disk-pct parsed)))
-          (is (= 16777216 (:max-events-log-bytes parsed)))
-          (is (= 200 (:state-save-warn-ms parsed)))
-          (is (= 150 (:ctl-warn-ms parsed)))
-          (is (= 400 (:event-loop-lag-warn-ms parsed)))
-          (is (= 220 (:snapshot-encode-warn-ms parsed)))))
+        (let [parsed (shell/parse-light-node-args
+                      ["serve" "--max-cache-bytes" "536870912" "--min-free-disk-bytes" "268435456"
+                       "--min-free-disk-pct" "10" "--max-events-log-bytes" "16777216"
+                       "--state-save-warn-ms" "200" "--ctl-warn-ms" "150"
+                       "--event-loop-lag-warn-ms" "400" "--snapshot-encode-warn-ms" "220"])
+              exp {:max-cache-bytes 536870912 :min-free-disk-bytes 268435456 :min-free-disk-pct 10
+                   :max-events-log-bytes 16777216 :state-save-warn-ms 200 :ctl-warn-ms 150
+                   :event-loop-lag-warn-ms 400 :snapshot-encode-warn-ms 220}]
+          (is (every? flags ["--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
+                             "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
+                             "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"]))
+          (is (= exp (select-keys parsed (keys exp))))))
 
       (testing "Step 3 Ceremony Window 1 PQC identity & CNDL purge flags"
-        (let [flags (set cli/known-command-flags)
+        (let [pid "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
               parsed (shell/parse-light-node-args
-                      ["serve"
-                       "--principal-id" "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
-                       "--sig-alg" "mldsa65"
-                       "--require-pqc-identity"
-                       "--require-pqc"])]
-          (doseq [f ["--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc"]]
-            (is (contains? flags f)))
-          (is (= "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
-                 (:principal-id parsed)))
-          (is (= "mldsa65" (:sig-alg parsed)))
-          (is (true? (:require-pqc-identity? parsed)))
-          (is (true? (:require-pqc? parsed))))))))
+                      ["serve" "--principal-id" pid "--sig-alg" "mldsa65" "--require-pqc-identity" "--require-pqc"])]
+          (is (every? flags ["--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc"]))
+          (is (= {:principal-id pid :sig-alg "mldsa65" :require-pqc-identity? true :require-pqc? true}
+                 (select-keys parsed [:principal-id :sig-alg :require-pqc-identity? :require-pqc?]))))))))
 
 ;; =============================================================================
 ;; 7. BIP-060 Wave 4A: Single-Source `schema/cli-verb-catalog` Parity & Roundtrip
@@ -689,3 +573,52 @@
                          (contains? cli/canonical-cli-verbs-set (get desug "canonical_cmd"))
                          (= expected-canon (get desug "canonical_cmd"))
                          (= expected-canon (get-in parsed [:cmd-map "canonical_cmd"])))))))
+
+;; =============================================================================
+;; 8. BIP-060 Wave 4B: Single-Source Hub Routes, Signing Set & Zero Fallback
+;; =============================================================================
+
+(let [w4b-st (hub-pers/init-light-state {:pubkey-hex "0000000000000000000000000000000000000000000000000000000000000001"}
+                                        {:subnet-id "devnet.bitecho.org"})
+      w4b-k0 (kernel/init-kernel-state {:genesis-cid kernel/zero-genesis-cid})
+      w4b-priv (:private (crypto/generate-keypair))
+      hub-ns-set #{"hub.storage" "hub.economy" "hub.msg" "hub.sync" "hub.identity" "hub.ops" "hub.session" "hub.airgap"}]
+  (defspec ^{:doc "BIP-060 W4-B: Every verb in schema/cli-verb-catalog with a :hub-route dispatches natively through kernel :light/command with zero :dispatch-fn fallback."}
+    prop-catalog-hub-routes-dispatch-without-fallback 120
+    (prop/for-all [v (gen/elements (vec (sort (keep (fn [[k e]] (when (:hub-route e) k)) schema/cli-verb-catalog))))]
+                  (let [route (get-in schema/cli-verb-catalog [v :hub-route])
+                        [_ fx] (kernel/step-one w4b-k0 {:op :light/command :genesis-cid kernel/zero-genesis-cid
+                                                        :light-state w4b-st :cmd-map {"cmd" v}
+                                                        :privkey-bytes w4b-priv :subnet-id "devnet.bitecho.org"})
+                        reply (some #(when (= :light/command-result (:op %)) %) fx)]
+                    (and (keyword? route)
+                         (contains? hub-ns-set (namespace route))
+                         (some? reply)
+                         (not= "unknown-command" (get-in reply [:payload :response "error"]))
+                         (not (some #(and (= :fx/diagnose (:fx/type %)) (keyword? (:code %))
+                                          (.endsWith (name (:code %)) "-hub-op"))
+                                    fx))))))
+
+  (defspec ^{:doc "BIP-060 W4-B: Every :signing? true verb in schema/cli-verb-catalog fails closed with keystore-locked and counted :keystore-locked-write-rejected diagnose effect when privkey-bytes is nil."}
+    prop-catalog-signing-verbs-fail-closed-when-locked 60
+    (prop/for-all [v (gen/elements (vec (sort (keep (fn [[k e]] (when (:signing? e) k)) schema/cli-verb-catalog))))]
+                  (let [res (hub-dispatch/handle-command w4b-st {"cmd" v} nil)]
+                    (and (= {"ok" false "error" "keystore-locked"} (select-keys (:response res) ["ok" "error"]))
+                         (= 1 (get-in res [:state :diagnostics :keystore-locked-write-rejected]))
+                         (boolean (some #(= :keystore-locked-write-rejected (:reason %)) (:effects res)))))))
+
+  (defspec ^{:doc "BIP-060 W4-B: Unknown verbs fail closed with unknown-command, protocol-mismatch, and counted :protocol-mismatch diagnose effect."}
+    prop-unknown-verbs-fail-closed-with-protocol-mismatch 40
+    (prop/for-all [suffix gen/string-alphanumeric]
+                  (let [v (str "unknown-w4b-" suffix)
+                        res (hub-dispatch/handle-command w4b-st {"cmd" v} nil)
+                        [k1 fx] (kernel/step-one w4b-k0 {:op :light/command :genesis-cid kernel/zero-genesis-cid
+                                                         :light-state w4b-st :cmd-map {"cmd" v}})
+                        reply (some #(when (= :light/command-result (:op %)) %) fx)
+                        exp {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch"}]
+                    (and (= exp (select-keys (:response res) ["ok" "error" "failure_type"]))
+                         (= 1 (get-in res [:state :diagnostics :protocol-mismatch]))
+                         (boolean (some #(= :protocol-mismatch (:reason %)) (:effects res)))
+                         (= exp (select-keys (get-in reply [:payload :response]) ["ok" "error" "failure_type"]))
+                         (= 1 (get-in k1 [:ephemeral :light/last-state :diagnostics :protocol-mismatch]))
+                         (boolean (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx)))))))

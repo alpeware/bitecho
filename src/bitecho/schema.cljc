@@ -542,51 +542,60 @@
   #{"datalog-query" "repl" "rpc" "rpc-policy" "rpc-respond" "unsubscribe-subnets"})
 
 (def ^:private cli-verb-signing-set
-  #{"anchor-subnet" "artifact-put" "artifact-revoke" "bip-consent" "bip-object" "bip-submit"
-    "bounty-create" "bounty-publish" "bounty-settle" "broadcast" "capability-publish" "close"
-    "dac-revoke" "directory-register" "export-ack" "export-offer" "export-poll" "export-send"
-    "lock-intent" "offer" "p2p-answer" "p2p-offer" "petname-remove" "petname-set"
-    "refund-intent" "register-home-set" "release-intent" "rendezvous-accept" "rendezvous-offer"
-    "repl" "rpc" "rpc-respond" "send" "settle-intent" "spend-dac-issue" "spend-dac-revoke"
-    "spend-dac-spend" "storage-put" "submit-vouchers" "transfer" "vault-create"
-    "export-p2p-offer" "export-p2p-answer" "export-reveal"
-    "rolodex-put" "rolodex-rotate" "memento-put"
-    "artifact-put-chunked" "web-release-publish" "web-release-rollback"
-    "backup-put" "rotate-principal" "htlc-lock" "htlc-claim" "htlc-refund"})
+  #{"register-home-set" "offer" "accept" "p2p-offer" "p2p-answer"
+    "broadcast" "rendezvous-offer" "rendezvous-accept" "send" "close"
+    "rpc" "repl" "rpc-respond"
+    "transfer" "settle-intent" "lock-intent" "release-intent" "refund-intent"
+    "htlc-lock" "htlc-claim" "htlc-refund"
+    "query-chain-state" "submit-vouchers" "dac-attach" "dac-revoke"
+    "vault-create" "spend-dac-issue" "spend-dac-spend" "spend-dac-revoke"
+    "directory-register" "anchor-subnet" "epoch-tick"
+    "export-poll" "export-offer" "export-reveal" "export-p2p-offer"
+    "export-p2p-answer" "export-send" "ack" "export-ack" "faucet-claim"
+    "storage-put" "artifact-put" "artifact-revoke" "capability-publish"
+    "bip-submit" "bip-consent" "bip-object" "bounty-create" "bounty-settle"})
 
 (def ^:private cli-verb-hub-routes
-  (into {}
-        (for [[route vs]
-              {:hub.storage/exec ["artifact-get" "artifact-list" "artifact-put" "artifact-revoke"
-                                  "capability-list" "capability-publish" "capability-resolve"
-                                  "storage-get" "storage-list" "storage-put"
-                                  "artifact-put-chunked" "artifact-get-chunked" "artifact-manifest-verify"
-                                  "web-release-publish" "web-release-rollback" "web-release-verify"]
-               :hub.sync/exec ["account" "bip-consent" "bip-object" "bip-status" "bip-submit"
-                               "bounties" "bounty-create" "bounty-list" "bounty-publish" "bounty-settle"
-                               "epoch-tick" "query-chain-state" "sync-account" "faucet-claim"]
-               :hub.msg/exec ["ack" "broadcast" "inbox" "send" "subscribe-subnets" "unsubscribe-subnets"]
-               :hub.session/exec ["accept" "close" "offer" "p2p-answer" "p2p-channel-state" "p2p-offer"
-                                  "register-home-set" "rendezvous-accept" "rendezvous-offer" "rendezvous-policy"
-                                  "retransmit-outbox"]
-               :hub.economy/exec ["dac-attach" "dac-revoke" "escrows" "lock-intent" "refund-intent"
-                                  "release-intent" "settle-intent" "spend-dac-issue" "spend-dac-list"
-                                  "spend-dac-revoke" "spend-dac-spend" "submit-vouchers" "transfer"
-                                  "vault-create" "vault-status" "htlc-lock" "htlc-claim" "htlc-refund"]
-               :hub.identity/exec ["directory-lookup" "directory-register" "directory-verify" "identity"
-                                   "petname-list" "petname-remove" "petname-resolve" "petname-set"
-                                   "rolodex-status" "rolodex-put" "rolodex-rotate" "rolodex-restore"
-                                   "memento-head" "memento-put" "memento-walk"
-                                   "backup-put" "backup-restore" "backup-status" "export-state" "import-state"
-                                   "identity-migrate" "rotate-principal" "provision-kem-keys" "rotate-kem-keys"]
-               :hub.ops/exec ["datalog-query" "discover" "help" "protocols" "puzzle-eval" "puzzle-hash"
-                              "repl" "rpc" "rpc-policy" "rpc-respond" "status" "wait"
-                              "statusz" "telemetry-reconstruct" "vcs" "rpc-responses" "plugin"]
-               :hub.airgap/exec ["anchor-subnet" "export-ack" "export-offer" "export-poll" "export-send"
-                                 "import" "import-poll" "verify-subnet-anchor"
-                                 "export-p2p-offer" "export-p2p-answer" "export-reveal" "import-envelope"]}
-              v vs]
-          [v route])))
+  (merge
+   (into {}
+         (for [[hub-ns vs]
+               {"hub.storage" ["storage-put" "storage-get" "storage-list" "artifact-put" "artifact-get"
+                               "artifact-list" "artifact-revoke" "capability-publish" "capability-resolve"
+                               "capability-list"]
+                "hub.msg" ["broadcast" "p2p-channel-state"]
+                "hub.sync" ["bip-submit" "bip-consent" "bip-object" "bip-status" "bounties"
+                            "bounty-create" "bounty-settle" "sync-account" "query-chain-state" "faucet-claim"]
+                "hub.economy" ["transfer" "settle-intent" "lock-intent" "release-intent" "refund-intent"
+                               "escrows" "submit-vouchers" "vault-status" "vault-create"
+                               "htlc-lock" "htlc-claim" "htlc-refund"
+                               "spend-dac-issue" "spend-dac-list" "spend-dac-spend" "spend-dac-revoke"
+                               "dac-attach" "dac-revoke"]
+                "hub.identity" ["identity" "petname-set" "petname-list" "petname-remove" "petname-resolve"
+                                "directory-verify" "directory-register" "directory-lookup"
+                                "subscribe-subnets" "unsubscribe-subnets"
+                                "rolodex-put" "rolodex-status" "rolodex-restore"
+                                "backup-status" "export-state" "import-state"]
+                "hub.ops" ["status" "wait" "protocols" "puzzle-hash" "puzzle-eval" "datalog-query"
+                           "telemetry-reconstruct" "vcs" "statusz" "discover" "service"
+                           "unsupported-cli-flag" "help"]
+                "hub.session" ["register-home-set" "offer" "accept" "p2p-offer" "p2p-answer"
+                               "rendezvous-policy" "rendezvous-offer" "rendezvous-accept"
+                               "send" "inbox" "close" "retransmit-outbox"]
+                "hub.airgap" ["export-poll" "import-poll" "import" "export-offer" "export-reveal"
+                              "export-p2p-offer" "export-p2p-answer" "export-send" "ack" "export-ack"
+                              "anchor-subnet" "epoch-tick" "verify-subnet-anchor"]}
+               v vs]
+           [v (keyword hub-ns (str "exec-" v))]))
+   {"p2p_channel_state" :hub.msg/exec-p2p-channel-state
+    "bounty-list" :hub.sync/exec-bounties
+    "bounty-publish" :hub.sync/exec-bounty-create
+    "account" :hub.sync/exec-sync-account
+    "rpc" :hub.ops/exec-peer-rpc-send
+    "repl" :hub.ops/exec-peer-rpc-send
+    "rpc-responses" :hub.ops/exec-peer-rpc-responses
+    "rpc-policy" :hub.ops/exec-peer-rpc-policy
+    "rpc-respond" :hub.ops/exec-peer-rpc-respond
+    "import-envelope" :hub.airgap/exec-import}))
 
 (def cli-verb-catalog
   "BIP-060 Wave 4A single-source declarative catalog of all Bitecho CLI verbs across
@@ -634,7 +643,10 @@
                :vcs ["vcs" "get"]
                :peer-rpc ["rpc-responses" "get" "plugin" "ctl"]
                :htlc ["htlc-lock" "lock" "htlc-claim" "spend" "htlc-refund" "spend"]
-               :schema-alias ["send-message" "send"]}
+               :schema-alias ["send-message" "send"
+                              "p2p_channel_state" "connect"
+                              "service" "query"
+                              "unsupported-cli-flag" "ctl"]}
               [v canon] (partition 2 pairs)
               :let [dom-cmd (if (= v "wait-event") "wait" v)
                     op (get cli-verb-schema-ops v)]]

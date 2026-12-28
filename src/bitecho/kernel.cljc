@@ -487,101 +487,8 @@
                  :op :hub.storage/seed-policies}]]))))
 
 (def ^:private light-command-hub-routes
-  "BIP-059-S6-5a / S6-5d / S6-7 / Slice P1-A: Direct hub routes owned natively by `bitecho.kernel`
-   mapping command strings to namespaced hub actions dispatched via the 8 mounted hubs."
-  {"storage-put"           :hub.storage/exec-storage-put
-   "storage-get"           :hub.storage/exec-storage-get
-   "storage-list"          :hub.storage/exec-storage-list
-   "artifact-put"          :hub.storage/exec-artifact-put
-   "artifact-get"          :hub.storage/exec-artifact-get
-   "artifact-list"         :hub.storage/exec-artifact-list
-   "artifact-revoke"       :hub.storage/exec-artifact-revoke
-   "capability-publish"    :hub.storage/exec-capability-publish
-   "capability-resolve"    :hub.storage/exec-capability-resolve
-   "capability-list"       :hub.storage/exec-capability-list
-   "p2p-channel-state"     :hub.msg/exec-p2p-channel-state
-   "p2p_channel_state"     :hub.msg/exec-p2p-channel-state
-   "broadcast"             :hub.msg/exec-broadcast
-   "bip-submit"            :hub.sync/exec-bip-submit
-   "bip-consent"           :hub.sync/exec-bip-consent
-   "bip-object"            :hub.sync/exec-bip-object
-   "bip-status"            :hub.sync/exec-bip-status
-   "bounties"              :hub.sync/exec-bounties
-   "bounty-list"           :hub.sync/exec-bounties
-   "transfer"              :hub.economy/exec-transfer
-   "settle-intent"         :hub.economy/exec-settle-intent
-   "lock-intent"           :hub.economy/exec-lock-intent
-   "release-intent"        :hub.economy/exec-release-intent
-   "refund-intent"         :hub.economy/exec-refund-intent
-   "escrows"               :hub.economy/exec-escrows
-   "submit-vouchers"       :hub.economy/exec-submit-vouchers
-   "vault-status"          :hub.economy/exec-vault-status
-   "vault-create"          :hub.economy/exec-vault-create
-   "htlc-lock"             :hub.economy/exec-htlc-lock
-   "htlc-claim"            :hub.economy/exec-htlc-claim
-   "htlc-refund"           :hub.economy/exec-htlc-refund
-   "spend-dac-issue"       :hub.economy/exec-spend-dac-issue
-   "spend-dac-list"        :hub.economy/exec-spend-dac-list
-   "spend-dac-spend"       :hub.economy/exec-spend-dac-spend
-   "spend-dac-revoke"      :hub.economy/exec-spend-dac-revoke
-   "dac-attach"            :hub.economy/exec-dac-attach
-   "dac-revoke"            :hub.economy/exec-dac-revoke
-   "identity"              :hub.identity/exec-identity
-   "petname-set"           :hub.identity/exec-petname-set
-   "petname-list"          :hub.identity/exec-petname-list
-   "petname-remove"        :hub.identity/exec-petname-remove
-   "petname-resolve"       :hub.identity/exec-petname-resolve
-   "directory-verify"      :hub.identity/exec-directory-verify
-   "directory-register"    :hub.identity/exec-directory-register
-   "directory-lookup"      :hub.identity/exec-directory-lookup
-   "subscribe-subnets"     :hub.identity/exec-subscribe-subnets
-   "unsubscribe-subnets"   :hub.identity/exec-unsubscribe-subnets
-   "rolodex-put"           :hub.identity/exec-rolodex-put
-   "rolodex-status"        :hub.identity/exec-rolodex-status
-   "rolodex-restore"       :hub.identity/exec-rolodex-restore
-   "backup-status"         :hub.identity/exec-backup-status
-   "export-state"          :hub.identity/exec-export-state
-   "import-state"          :hub.identity/exec-import-state
-   "status"                :hub.ops/exec-status
-   "wait"                  :hub.ops/exec-wait
-   "protocols"             :hub.ops/exec-protocols
-   "puzzle-hash"           :hub.ops/exec-puzzle-hash
-   "puzzle-eval"           :hub.ops/exec-puzzle-eval
-   "datalog-query"         :hub.ops/exec-datalog-query
-   "telemetry-reconstruct" :hub.ops/exec-telemetry-reconstruct
-   "vcs"                   :hub.ops/exec-vcs
-   "rpc"                   :hub.ops/exec-peer-rpc-send
-   "repl"                  :hub.ops/exec-peer-rpc-send
-   "rpc-responses"         :hub.ops/exec-peer-rpc-responses
-   "rpc-policy"            :hub.ops/exec-peer-rpc-policy
-   "rpc-respond"           :hub.ops/exec-peer-rpc-respond
-   "statusz"               :hub.ops/exec-statusz
-   "register-home-set"     :hub.session/exec-register-home-set
-   "offer"                 :hub.session/exec-offer
-   "accept"                :hub.session/exec-accept
-   "p2p-offer"             :hub.session/exec-p2p-offer
-   "p2p-answer"            :hub.session/exec-p2p-answer
-   "rendezvous-policy"     :hub.session/exec-rendezvous-policy
-   "rendezvous-offer"      :hub.session/exec-rendezvous-offer
-   "rendezvous-accept"     :hub.session/exec-rendezvous-accept
-   "send"                  :hub.session/exec-send
-   "inbox"                 :hub.session/exec-inbox
-   "close"                 :hub.session/exec-close
-   "retransmit-outbox"     :hub.session/exec-retransmit-outbox
-   "export-poll"           :hub.airgap/exec-export-poll
-   "import-poll"           :hub.airgap/exec-import-poll
-   "import"                :hub.airgap/exec-import
-   "import-envelope"       :hub.airgap/exec-import
-   "export-offer"          :hub.airgap/exec-export-offer
-   "export-reveal"         :hub.airgap/exec-export-reveal
-   "export-p2p-offer"      :hub.airgap/exec-export-p2p-offer
-   "export-p2p-answer"     :hub.airgap/exec-export-p2p-answer
-   "export-send"           :hub.airgap/exec-export-send
-   "ack"                   :hub.airgap/exec-ack
-   "export-ack"            :hub.airgap/exec-export-ack
-   "anchor-subnet"         :hub.airgap/exec-anchor-subnet
-   "epoch-tick"            :hub.airgap/exec-epoch-tick
-   "verify-subnet-anchor"  :hub.airgap/exec-verify-subnet-anchor})
+  "BIP-060 Wave 4B: Single-source direct hub routes derived from `schema/cli-verb-catalog`."
+  (into {} (keep (fn [[v e]] (when-let [r (:hub-route e)] [v r])) schema/cli-verb-catalog)))
 
 (def ^:const zero-genesis-cid
   "Fallback 64-hex genesis CID when a state map has not yet bound `:genesis-anchor-cid`."
@@ -682,6 +589,9 @@
           (assoc (dissoc prep :ok?)
                  :response (assoc (:response prep) "ok" true "pending_delivery" true))))
 
+      :hub.sync/exec-faucet-claim
+      (dissoc (hub-sync/prepare-faucet-claim light-st cmd-with-ts) :ok?)
+
       :hub.ops/exec-statusz
       {:state light-st
        :response {"ok" true "cmd" "statusz" "prepared" true
@@ -728,10 +638,10 @@
                       (dispatch-fn light-st cmd-map privkey-bytes (:opts event))
 
                       :else
-                      {:state light-st
-                       :response {"ok" false "error" "unknown-command" "cmd" cmd-name}
+                      {:state (hub-common/bump-diag light-st :protocol-mismatch)
+                       :response {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name}
                        :net-envelopes [] :stdout-events []
-                       :effects [{:fx/type :fx/diagnose :code :unknown-light-command :cmd cmd-name}]})
+                       :effects [{:fx/type :fx/diagnose :type :diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]})
             new-light-st (or (:state raw-res) light-st)
             safe-resp (hub-common/strip-secret-keys (:response raw-res) privkey-bytes)
             safe-envs (hub-common/strip-secret-keys (vec (or (:net-envelopes raw-res) [])) privkey-bytes)

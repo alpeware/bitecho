@@ -54,9 +54,9 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 333778
-   :max-sexprs-per-cap 8344.5
-   :min-cljc-share 0.7870
+   :max-total-sexprs 333736
+   :max-sexprs-per-cap 8343.4
+   :min-cljc-share 0.7873
    :max-ns-sexprs 14900
    :min-live-capabilities 40
    ;; P4: Per-target shell s-exprs
@@ -92,12 +92,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 365974
-   :max-test-prod-sexpr-ratio 1.0999
+   :max-test-sexprs 365957
+   :max-test-prod-sexpr-ratio 1.0966
    :max-historical-test-files 316
    :max-test-slurp-calls 777
    :max-test-private-var-pokes 123
-   :min-defspec-share 0.280})
+   :min-defspec-share 0.282})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

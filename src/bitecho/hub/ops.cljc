@@ -2082,8 +2082,61 @@
       {:state state :net-envelopes (if ack-env [ack-env] []) :stdout-events []})))
 
 ;; =============================================================================
-;; 7. BIP-059-S6-5d: Canonical Ops Hub Step Reducer & `fx/mount`
+;; 7. BIP-059-S6-5d / BIP-060 W4-B: Discover, Service, Help & Ops Hub Step Reducer
 ;; =============================================================================
+
+(defn exec-discover
+  "Returns bootstrap network metadata and validator node list."
+  [state]
+  (let [bs (:bootstrap state)
+        opt-ks [[:agent-tcp-port "agent_tcp_port"] [:pubkey "pubkey"] [:ingress-host "ingress_host"] [:ingress-port "ingress_port"]]]
+    {:state state
+     :response {"ok" true "network" (name (or (:network bs) :devnet))
+                "treasury_pubkey" (:treasury-pubkey bs) "custody_pubkey" (:custody-pubkey bs)
+                "validators" (mapv (fn [[k v]]
+                                     (reduce (fn [m [src dst]] (if-let [x (get v src)] (assoc m dst x) m))
+                                             {"node_id" (name k) "ip" (:ip v) "port" (:port v)
+                                              "agent_port" (:agent-port v) "fingerprint" (:fingerprint v)}
+                                             opt-ks))
+                                   (:nodes bs))}}))
+
+(defn exec-service
+  "Handles `service list` and `service quote` remote-RPC discovery commands."
+  [state cmd-map]
+  (let [g #(some cmd-map %&)
+        sub (str/lower-case (str (or (g "subcommand" :subcommand) "list")))
+        peer (g "peer" :peer)
+        sid (g "service_id" "service" :service-id)
+        sub-filter (g "subnet_id" "subnet-id" :subnet-id)]
+    {:state state
+     :response (case sub
+                 "list" (let [svcs (common/resolve-remote-rpc-services state {:peer peer :subnet-id sub-filter})]
+                          {"ok" true "count" (count svcs)
+                           "services" (mapv #(common/format-service-wire % {:advertise-override true}) svcs)})
+                 "quote" (common/format-quote-response-wire
+                          (common/dry-run-quote-remote-service
+                           state {:peer peer :service-id sid :op (g "op" :op) :subnet-id sub-filter
+                                  :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+                                  :ttl-epochs common/max-quote-ttl-epochs})
+                          sid)
+                 {"ok" false "error" "unknown-service-subcommand" "subcommand" sub})}))
+
+(defn exec-unsupported-cli-flag
+  "Fails closed with counted `:unsupported-cli-flag` diagnose effect (Rule 5)."
+  [state cmd-map]
+  (let [v (or (get cmd-map "canonical_cmd") "get")
+        fl (or (get cmd-map "unsupported_flag") "--domain")]
+    {:state (common/bump-diag state :unsupported-cli-flag)
+     :response {"ok" false "error" "unsupported-cli-flag" "verb" v "flag" fl
+                "hint" (or (get cmd-map "hint")
+                           "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
+     :effects [{:fx/type :fx/diagnose :reason :unsupported-cli-flag :verb v :flag fl}]}))
+
+(defn exec-help
+  "Returns canonical public CLI help payload (via injected `:public-help-fn` or schema fallback)."
+  [state opts]
+  {:state state
+   :response (if-let [f (:public-help-fn opts)] (f) {"ok" true "help" true "flags" schema/known-command-flags})})
 
 (defn step-ops-hub
   "Pure canonical hub step reducer `(step-ops-hub slice event) -> [slice' canonical-fx]`.
@@ -2144,6 +2197,18 @@
 
           :hub.ops/exec-peer-rpc-responses
           (exec-peer-rpc-responses st0 cmd)
+
+          :hub.ops/exec-discover
+          (exec-discover st0)
+
+          :hub.ops/exec-service
+          (exec-service st0 cmd)
+
+          :hub.ops/exec-unsupported-cli-flag
+          (exec-unsupported-cli-flag st0 cmd)
+
+          :hub.ops/exec-help
+          (exec-help st0 eff-opts)
 
           {:state st0
            :effects [{:fx/type :fx/diagnose

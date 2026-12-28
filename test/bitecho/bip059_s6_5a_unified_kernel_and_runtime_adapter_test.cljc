@@ -197,7 +197,7 @@
                        :light-state state
                        :cmd-map {"cmd" "totally-unknown-verb-xyz"}
                        :privkey-bytes sentinel})]
-        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :unknown-light-command (:code %))) fx1))
+        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx1))
         (is (not (tree-contains-privkey-leak? fx1 sentinel)))
         (is (not (tree-contains-privkey-leak? k1 sentinel))))
       ;; 2) Untrusted ingress path
@@ -282,7 +282,7 @@
           (is (= (:response direct) (get-in reply [:payload :response]))
               (str "Response parity mismatch for " (get cmd "cmd")))
           (is (map? (get-in k1 [:ephemeral :light/last-state]))))))
-    (testing "Unknown verb fails closed with :unknown-light-command diagnostic and ok=false response"
+    (testing "Unknown verb fails closed with :protocol-mismatch diagnostic and ok=false response"
       (let [{:keys [state]} (fresh-light-state)
             k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
             [_ fx] (kernel/step-one
@@ -292,7 +292,7 @@
                      :light-state state
                      :cmd-map {"cmd" "nonexistent-op-999"}})
             reply (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx))
-            diag (first (filter #(and (= :fx/diagnose (:fx/type %)) (= :unknown-light-command (:code %))) fx))]
+            diag (first (filter #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx))]
         (is (some? diag))
         (is (= false (get-in reply [:payload :response "ok"])))
         (is (= "unknown-command" (get-in reply [:payload :response "error"])))))))

@@ -21,6 +21,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (defn- now-utc-ms []
@@ -264,19 +265,6 @@
   ([st resp] {:state st :response resp :net-envelopes [] :stdout-events []})
   ([st resp fx] {:state st :response resp :effects fx :net-envelopes [] :stdout-events []}))
 
-(defn- exec-discover [state]
-  (let [bs (:bootstrap state)
-        opt-ks [[:agent-tcp-port "agent_tcp_port"] [:pubkey "pubkey"] [:ingress-host "ingress_host"] [:ingress-port "ingress_port"]]
-        nodes (mapv (fn [[k v]]
-                      (reduce (fn [m [src dst]] (if-let [x (get v src)] (assoc m dst x) m))
-                              {"node_id" (name k) "ip" (:ip v) "port" (:port v)
-                               "agent_port" (:agent-port v) "fingerprint" (:fingerprint v)}
-                              opt-ks))
-                    (or (:nodes bs) {}))]
-    (plain-res state {"ok" true "network" (name (or (:network bs) :devnet))
-                      "treasury_pubkey" (:treasury-pubkey bs) "custody_pubkey" (:custody-pubkey bs)
-                      "validators" nodes})))
-
 (defn- math-pow-2 [n]
   #?(:clj (long (Math/pow 2.0 (double n)))
      :cljs (long (js/Math.pow 2 n))))
@@ -499,55 +487,8 @@
        st1))))
 
 ;; -----------------------------------------------------------------------------
-;; Account Sync & Hub Delegators (with default wall-clock injection)
+;; Hub Delegators (with default wall-clock injection)
 ;; -----------------------------------------------------------------------------
-
-(defn- exec-sync-account [state cmd-map]
-  (if-let [raw-snapshots (or (cmd-get cmd-map "snapshots" :snapshots)
-                             (when-let [s (cmd-get cmd-map "snapshot" :snapshot)] [s]))]
-    (let [snap-ep (reduce max 0 (map #(long (or (cmd-get % :finalized-epoch "finalized-epoch" "finalized_epoch") 0))
-                                     (if (map? raw-snapshots) [raw-snapshots] raw-snapshots)))
-          q-res (hub-sync/verify-chain-state-quorum
-                 raw-snapshots
-                 {:expected-pubkey (:pubkey state)
-                  :trusted-validators (hub-sync/trusted-validators-for-epoch state snap-ep)
-                  :min-finalized-epoch (get-in state [:account :finalized-epoch] 0)})]
-      (if (:ok? q-res)
-        (let [snap (:snapshot q-res)
-              new-state (assoc-in (hub-sync/apply-verified-chain-state-snapshot state snap)
-                                  [:chain-state-snapshots (:validator-pubkey snap)] snap)]
-          (plain-res new-state
-                     {"ok" true "synced" true "pubkey" (:pubkey state)
-                      "balance" (:balance snap) "spendable" (:spendable snap)
-                      "seq" (:seq snap) "deps" (vec (:deps snap))
-                      "finalized_epoch" (:finalized-epoch snap)
-                      "escrows_count" (count (:escrows snap))
-                      "quorum_count" (:quorum-count q-res) "validators" (:validators q-res)}))
-        (plain-res state {"ok" false "error" (:error q-res)})))
-    (if (or (some #(contains? cmd-map %) ["balance" :balance "seq" :seq "spendable" :spendable])
-            (map? (cmd-get cmd-map "account" :account)))
-      (let [acct (or (when-let [a (cmd-get cmd-map "account" :account)] (when (map? a) a)) cmd-map)
-            bal (long (or (cmd-get acct "balance" :balance) (get-in state [:account :balance]) 0))
-            spendable (long (or (cmd-get cmd-map "spendable" :spendable) (cmd-get acct "spendable" :spendable) bal))
-            seq-num (long (or (cmd-get acct "seq" :seq) (:transfer-seq state) 0))
-            deps (mapv str (or (cmd-get acct "deps" :deps) (when-let [h (:last-transfer-hash state)] [h]) []))
-            fin-ep (long (or (cmd-get cmd-map "finalized_epoch" :finalized-epoch) (get acct "finalized_epoch") (:epoch state) 0))
-            new-state (cond-> (-> state
-                                  (assoc :account {:balance bal :spendable spendable :seq seq-num :deps deps :finalized-epoch fin-ep}
-                                         :transfer-seq seq-num :last-transfer-hash (last deps)
-                                         :epoch (max (long (or (:epoch state) 0)) fin-ep))
-                                  (update :credited-tx-ids #(into (or % #{}) (map str deps))))
-                        (pos? fin-ep) (assoc :epoch-initialized? true))]
-        (plain-res new-state {"ok" true "pubkey" (:pubkey state) "balance" bal "spendable" spendable
-                              "seq" seq-num "deps" deps "finalized_epoch" fin-ep "synced" true}))
-      (let [acct (:account state)
-            bal (long (or (:balance acct) 0))]
-        (plain-res state {"ok" true "pubkey" (:pubkey state) "balance" bal
-                          "spendable" (long (or (:spendable acct) bal))
-                          "seq" (long (or (:seq acct) (:transfer-seq state 0)))
-                          "deps" (vec (or (:deps acct) (when-let [h (:last-transfer-hash state)] [h]) []))
-                          "finalized_epoch" (long (or (:finalized-epoch acct) (:epoch state 0)))
-                          "synced" (some? acct)})))))
 
 (defn enqueue-actionable-events
   "Delegates to `bitecho.hub.ops/enqueue-actionable-events`, injecting `(now-utc-ms)` when `ts-ms` is omitted."
@@ -617,21 +558,10 @@
 ;; -----------------------------------------------------------------------------
 
 (def ^:private signing-command-verbs
-  "Set of protocol command verbs that require signing private key bytes.
+  "Set of protocol command verbs that require signing private key bytes (derived from `schema/cli-verb-catalog`).
    Invoking any of these with `nil` `privkey-bytes` fails closed with `keystore-locked`
    and a counted `:keystore-locked-write-rejected` `:diagnose` effect (Rule 5)."
-  #{"register-home-set" "offer" "accept" "p2p-offer" "p2p-answer"
-    "broadcast" "rendezvous-offer" "rendezvous-accept" "send" "close"
-    "rpc" "repl" "rpc-respond"
-    "transfer" "settle-intent" "lock-intent" "release-intent" "refund-intent"
-    "htlc-lock" "htlc-claim" "htlc-refund"
-    "query-chain-state" "submit-vouchers" "dac-attach" "dac-revoke"
-    "vault-create" "spend-dac-issue" "spend-dac-spend" "spend-dac-revoke"
-    "directory-register" "anchor-subnet" "epoch-tick"
-    "export-poll" "export-offer" "export-reveal" "export-p2p-offer"
-    "export-p2p-answer" "export-send" "ack" "export-ack" "faucet-claim"
-    "storage-put" "artifact-put" "artifact-revoke" "capability-publish"
-    "bip-submit" "bip-consent" "bip-object" "bounty-create" "bounty-settle"})
+  (into #{} (keep (fn [[v e]] (when (:signing? e) v)) schema/cli-verb-catalog)))
 
 (defn handle-command
   "Dispatches a parsed JSON command map to its corresponding protocol verb reducer.
@@ -688,57 +618,7 @@
              {:state (enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev])
               :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
               :net-envelopes [] :stdout-events [ev]})
-           (let [fallback-dispatch
-                 (fn [state effective-map privkey-bytes opts]
-                   (case (cmd-get effective-map "cmd" :cmd)
-                     "discover" (exec-discover state)
-                     ("account" "sync-account") (exec-sync-account state effective-map)
-                     "query-chain-state" {:state state :response {"ok" true "query_sent" true}
-                                          :net-envelopes [(hub-sync/build-chain-state-query-envelope (:pubkey state) privkey-bytes effective-map)]
-                                          :stdout-events []}
-                     "service"
-                     (let [sub (str/lower-case (str (or (cmd-get effective-map "subcommand" :subcommand) "list")))
-                           peer (cmd-get effective-map "peer" :peer)
-                           sid (cmd-get effective-map "service_id" "service" :service-id)
-                           op (cmd-get effective-map "op" :op)
-                           sub-filter (cmd-get effective-map "subnet_id" "subnet-id" :subnet-id)
-                           cur-ep (long (or (:finalized-epoch state) (:epoch state) 0))]
-                       (case sub
-                         "list" (let [svcs (hub-common/resolve-remote-rpc-services state {:peer peer :subnet-id sub-filter})]
-                                  (plain-res state {"ok" true "count" (count svcs)
-                                                    "services" (mapv #(hub-common/format-service-wire % {:advertise-override true}) svcs)}))
-                         "quote" (plain-res state
-                                            (hub-common/format-quote-response-wire
-                                             (hub-common/dry-run-quote-remote-service
-                                              state {:peer peer :service-id sid :op op :subnet-id sub-filter
-                                                     :current-epoch cur-ep :ttl-epochs hub-common/max-quote-ttl-epochs})
-                                             sid))
-                         (plain-res state {"ok" false "error" "unknown-service-subcommand" "subcommand" sub})))
-                     ("bounty-create" "bounty-publish")
-                     ((if (hub-sync/generalized-bounty-create-cmd? effective-map)
-                        hub-sync/exec-generalized-bounty-create
-                        hub-sync/exec-bounty-create)
-                      state (with-default-now-ms effective-map) privkey-bytes sub-id-str opts)
-                     "bounty-settle"
-                     ((if (hub-sync/generalized-bounty-settle-cmd? state effective-map sub-id-str)
-                        hub-sync/exec-generalized-bounty-settle
-                        hub-sync/exec-bounty-settle)
-                      state (with-default-now-ms effective-map) privkey-bytes sub-id-str opts)
-                     "unsupported-cli-flag"
-                     (let [v (or (get effective-map "canonical_cmd") "get")
-                           fl (or (get effective-map "unsupported_flag") "--domain")]
-                       (plain-res (hub-common/bump-diag state :unsupported-cli-flag)
-                                  {"ok" false "error" "unsupported-cli-flag" "verb" v "flag" fl
-                                   "hint" (or (get effective-map "hint")
-                                              "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
-                                  [{:fx/type :fx/diagnose :reason :unsupported-cli-flag :verb v :flag fl}]))
-                     "help" (plain-res state (cli/public-help-payload))
-                     "faucet-claim" (dissoc (hub-sync/prepare-faucet-claim state effective-map) :ok?)
-                     (plain-res (hub-common/bump-diag state :protocol-mismatch)
-                                {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch"}
-                                [{:fx/type :fx/diagnose :type :diagnose :reason :protocol-mismatch
-                                  :cmd (cmd-get effective-map "cmd" :cmd)}])))
-                 res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
+           (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
                        (hub-econ/keystore-locked-result state cmd-name)
                        (let [[k0 gcid eff-scope eff-gen] (kernel/resolve-kernel-root
                                                           (or (:kernel opts) (:kernel state))
@@ -760,7 +640,8 @@
                                                 :subnet-id sub-id-str
                                                 :opts (assoc (if (map? opts) opts {})
                                                              :retransmit-fn retransmit-unacked-outbox
-                                                             :sync-account-fn exec-sync-account
+                                                             :sync-account-fn hub-sync/exec-sync-account
+                                                             :public-help-fn cli/public-help-payload
                                                              :encode-fn hub-pers/encode-light-state
                                                              :decode-fn hub-pers/decode-light-state
                                                              :send-fn hub-session/exec-send
@@ -770,8 +651,7 @@
                                                              :enqueue-actionable-events-fn enqueue-actionable-events
                                                              :bump-peer-rpc-generation-fn bump-peer-rpc-generation
                                                              :dispatch-multiplexed-command dispatch-multiplexed-command)
-                                                :now-ms eff-now
-                                                :dispatch-fn fallback-dispatch}
+                                                :now-ms eff-now}
                                          (integer? (:schema-version opts))
                                          (assoc :schema-version (long (:schema-version opts)))))
                              k1-clean (update k1 :ephemeral dissoc :light/last-state)
