@@ -71,12 +71,17 @@
   "Single-authority alias for `bitecho.core.infra/shell-status-summary` (Wave 23A)."
   core-infra/shell-status-summary)
 
+(defn- default-shell-diagnose!
+  [eff]
+  (when (some? eff) (binding [*out* *err*] (println "[infra-shell-diagnostic]" (pr-str eff)))))
+
 (defn apply-shell-event!
-  "Atomically applies `transition-shell` to `shell-atom` and executes `:close-resources` effects outside `swap!`."
-  ([shell-atom event]
-   (server-shared/apply-shell-event! shell-atom event nil nil))
-  ([shell-atom event close-fn]
-   (server-shared/apply-shell-event! shell-atom event close-fn nil)))
+  "Atomically applies `transition-shell` to `shell-atom` and executes `:close-resources`
+   and `:diagnose` effects outside `swap!` with a non-silent default `on-diagnose-fn`."
+  ([shell-atom event] (apply-shell-event! shell-atom event nil default-shell-diagnose!))
+  ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn default-shell-diagnose!))
+  ([shell-atom event close-fn on-diagnose-fn]
+   (server-shared/apply-shell-event! shell-atom event close-fn (or on-diagnose-fn default-shell-diagnose!))))
 
 ;; =============================================================================
 ;; 2. AES-256-GCM TLS Key Bundle Encryption & Shared Secret Resolution (`F-B2`)

@@ -4315,85 +4315,79 @@
 ;; BIP-059-S6-5a: Live IShell / runtime-adapter Lifecycle Bridge (Rules 4 & 5)
 ;; =============================================================================
 
+(defn- fx-diag? [x] (= :fx/diagnose (:fx/type x)))
+
+(defn- init-lc [m peer-id]
+  (or (:shell-lifecycle m) (rt-adapter/init-shell-lifecycle {:peer-id (or peer-id :default)})))
+
 (defn conn-event->shell-lifecycle-event
   "Maps a shell connection transition event onto a canonical `runtime-adapter`
-   lifecycle event (or `nil` if the event is non-lifecycle telemetry).
-   `Lumen 462 L1 / Axiom 2901 L2`: NEVER backfills `cur-gen` — omits `:generation`
-   whenever absent on `event` so `runtime-adapter/transition-shell-lifecycle` fails
-   closed with `:missing-or-stale-generation`."
-  [_conn-state event]
-  (let [ev-type (kget event :type :op)
-        has-gen? (contains? event :generation)
-        ev-gen (:generation event)
-        with-gen (fn [m] (if has-gen? (assoc m :generation ev-gen) m))]
-    (case ev-type
+   lifecycle event (or `nil` if non-lifecycle). Never backfills `:generation`."
+  [_ ev]
+  (let [wg #(if (contains? ev :generation) (assoc % :generation (:generation ev)) %)]
+    (case (kget ev :type :op)
       (:dial-start :dial-started :connect-start :connect) {:op :dial-start}
       (:reconnect :reconnect-start) {:op :reconnect}
-      (:dial-open :dial-ok :connected :open :dc-open) (with-gen {:op :dial-open})
-      (:dial-fail :connect-failed :dial-failed) (with-gen {:op :dial-fail :error (or (:error event) :dial-failed)})
-      (:close :closed :on-close :shutdown :disconnect :dc-close) (with-gen {:op :close :reason (kget event :reason :error)})
-      :persist-start {:op :persist-start :req-id (:req-id event)}
-      :persist-ack (with-gen {:op :persist-ack :req-id (:req-id event)})
-      (:persist-fail :persist-failed) (with-gen {:op :persist-fail :req-id (:req-id event) :error (or (:error event) :persist-failed)})
+      (:dial-open :dial-ok :connected :open :dc-open) (wg {:op :dial-open})
+      (:dial-fail :connect-failed :dial-failed) (wg {:op :dial-fail :error (or (:error ev) :dial-failed)})
+      (:close :closed :on-close :shutdown :disconnect :dc-close) (wg {:op :close :reason (kget ev :reason :error)})
+      :persist-start {:op :persist-start :req-id (:req-id ev)}
+      :persist-ack (wg {:op :persist-ack :req-id (:req-id ev)})
+      (:persist-fail :persist-failed) (wg {:op :persist-fail :req-id (:req-id ev) :error (or (:error ev) :persist-failed)})
       nil)))
 
+(defn- default-shell-diagnose!
+  [a d]
+  (when (some? d)
+    (when (and (atom-instance? a) (map? @a) (not-any? #{d} (:diagnostics @a)))
+      (swap! a conn-core/push-diagnostic d))
+    #?(:clj (binding [*out* *err*] (println "[conn-diag]" (pr-str d)))
+       :cljs (when (exists? js/console) (.warn js/console "[conn-diag]" (pr-str d))))
+    d))
+
+(defn- noop2 [_ _])
+
+(defn- exec-shell-lifecycle-effects!
+  [emitted a {:keys [handlers on-diagnose!]}]
+  (let [df (if (fn? on-diagnose!) on-diagnose! #(default-shell-diagnose! a %))
+        enq! #(run! df %)
+        [diags sh-fx] ((juxt filter remove) fx-diag? emitted)]
+    (enq! diags)
+    (when (seq sh-fx)
+      (shell/exec-effects!
+       (rt-adapter/make-platform-shell
+        (merge {:stream noop2 :persist noop2 :telemetry noop2} handlers))
+       sh-fx enq!))))
+
 (defn apply-shell-lifecycle-event!
-  "BIP-059-S6-5a: Drives the single-authority `:shell-lifecycle` submap inside
-   an existing shell state atom (`conn-atom` / `node-atom`) via
-   `rt-adapter/transition-shell-lifecycle`, then executes canonical `:fx/*`
-   effects outside the `swap!` via `rt-adapter/make-platform-shell` ->
-   `shell/exec-effects!`. Introduces zero new atoms."
-  ([target-atom peer-id conn-event]
-   (apply-shell-lifecycle-event! target-atom peer-id conn-event nil))
-  ([target-atom peer-id conn-event {:keys [handlers on-diagnose!]}]
-   (when (and (atom-instance? target-atom) (map? conn-event))
-     (let [lc-ev (conn-event->shell-lifecycle-event @target-atom conn-event)]
-       (when lc-ev
-         (let [fx-ref (volatile! [])]
-           (swap! target-atom
-                  (fn [cur]
-                    (let [base (or (:shell-lifecycle cur)
-                                   (rt-adapter/init-shell-lifecycle {:peer-id (or peer-id :default)}))
-                          [next-lc fx] (rt-adapter/transition-shell-lifecycle base lc-ev)]
-                      (vreset! fx-ref fx)
-                      (assoc cur :shell-lifecycle next-lc))))
-           (let [emitted @fx-ref
-                 diag-fx (filter #(= :fx/diagnose (:fx/type %)) emitted)
-                 shell-fx (remove #(= :fx/diagnose (:fx/type %)) emitted)
-                 enq! (fn [evts]
-                        (when (fn? on-diagnose!)
-                          (doseq [d evts] (on-diagnose! d))))]
-             (when (seq diag-fx) (enq! diag-fx))
-             (when (seq shell-fx)
-               (let [platform-shell (rt-adapter/make-platform-shell
-                                     (merge {:stream (fn [_ _] nil)
-                                             :persist (fn [_ _] nil)
-                                             :telemetry (fn [_ _] nil)}
-                                            handlers))]
-                 (shell/exec-effects! platform-shell shell-fx enq!))))
-           (:shell-lifecycle @target-atom)))))))
+  "BIP-059-S6-5a: Drives `:shell-lifecycle` inside `a` via `rt-adapter/transition-shell-lifecycle`
+   and executes canonical `:fx/*` effects outside `swap!` with non-silent diagnostics."
+  ([a peer-id ev] (apply-shell-lifecycle-event! a peer-id ev nil))
+  ([a peer-id ev opts]
+   (when (and (atom-instance? a) (map? ev))
+     (when-let [lc-ev (conn-event->shell-lifecycle-event @a ev)]
+       (exec-shell-lifecycle-effects!
+        (state-root/swap-transition!
+         a #(let [[nlc e] (rt-adapter/transition-shell-lifecycle (init-lc % peer-id) lc-ev)]
+              [(reduce conn-core/push-diagnostic (assoc % :shell-lifecycle nlc) (filter fx-diag? e)) e]))
+        a opts)
+       (:shell-lifecycle @a)))))
 
 ;; =============================================================================
 ;; 14. Canonical Shared Shell Helpers (Wave 20B Northstar S6 Deduplication)
 ;; =============================================================================
 
 (defn send-routed-envelopes!
-  "Routes a sequence of outgoing network envelopes via `route-net-envelope!` and returns
-   an aggregated delivery outcome map `{:ok? :mesh-submitted? :p2p-direct? :mesh-peers-targeted :p2p-peers-targeted :error}`."
+  "Routes outgoing envelopes via `route-net-envelope!` and returns aggregated delivery outcome."
   [envs send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes]
-  (let [outcomes (mapv #(route-net-envelope! % send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes)
-                       envs)
-        mesh-ok? (boolean (some :mesh-submitted? outcomes))
-        p2p-ok? (boolean (some :p2p-direct? outcomes))
-        mesh-peers (reduce + 0 (map #(long0 (:mesh-peers-targeted %)) outcomes))
-        p2p-peers (reduce + 0 (map #(long0 (:p2p-peers-targeted %)) outcomes))]
-    {:ok? (or mesh-ok? p2p-ok? (empty? envs))
-     :mesh-submitted? mesh-ok?
-     :p2p-direct? p2p-ok?
-     :mesh-peers-targeted mesh-peers
-     :p2p-peers-targeted p2p-peers
-     :error (when-not (or mesh-ok? p2p-ok? (empty? envs))
-              (or (some :error outcomes) "send-routed-failed"))}))
+  (let [outs (mapv #(route-net-envelope! % send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes) envs)
+        m? (boolean (some :mesh-submitted? outs))
+        p? (boolean (some :p2p-direct? outs))
+        ok? (or m? p? (empty? envs))]
+    {:ok? ok? :mesh-submitted? m? :p2p-direct? p?
+     :mesh-peers-targeted (transduce (map #(long0 (:mesh-peers-targeted %))) + 0 outs)
+     :p2p-peers-targeted (transduce (map #(long0 (:p2p-peers-targeted %))) + 0 outs)
+     :error (when-not ok? (or (some :error outs) "send-routed-failed"))}))
 
 (defn admit-bounded-peer-entry!
   "Canonical bounded peer-registry admission (`state-root/swap-transition!` +
@@ -4438,18 +4432,16 @@
                             (assoc-in [:diagnostics :last-diagnostic]
                                       {:effect :diagnose :tag tag :info info}))))))
 
+(defn- deref-if [x]
+  (if #?(:clj (instance? clojure.lang.IDeref x) :cljs (satisfies? IDeref x)) @x x))
+
 (defn connection-live?
   "Checks if connection is marked ok and open, channel-id is present, and state is connected."
   [conn state]
   (and (boolean (:ok? conn))
        (or (nil? (:phase conn)) (= :open (:phase conn)))
        (not (false? (:connected? state)))
-       (if-let [cid (:channel-id conn)]
-         (if #?(:clj (instance? clojure.lang.IDeref cid)
-                :cljs (satisfies? IDeref cid))
-           (some? @cid)
-           (some? cid))
-         true)))
+       (if-let [cid (:channel-id conn)] (some? (deref-if cid)) true)))
 
 (defn sync-conn-diagnostics!
   "Synchronizes derived runtime liveness, conn-diagnostics summary, and live `:runtime-ctx`
@@ -4459,55 +4451,36 @@
    (when (and state-atom conn-atom)
      (let [c @conn-atom
            diag (conn-diagnostics-summary c)
-           mesh-summary (when (fn? mesh-summary-fn) (mesh-summary-fn c))
-           open? (if (= :nodejs runtime)
-                   (boolean (or (true? (:ok? c)) (#{:open :connected} (:phase c))))
-                   (boolean (:ok? c)))
-           conn-err (if (= :nodejs runtime)
-                      (when-not open? (:error c))
-                      (:error c))]
+           ms (when (fn? mesh-summary-fn) (mesh-summary-fn c))
+           node? (= :nodejs runtime)
+           open? (boolean (or (:ok? c) (and node? (#{:open :connected} (:phase c)))))
+           cerr (when-not (and node? open?) (:error c))]
        (when (fn? on-telemetry!)
          (on-telemetry! {:conn-phase (or (:phase c) (if (:ok? c) :open :closed))
                          :conn-generation (long0 (:generation c) 1)}))
-       (swap! state-atom (fn [st]
-                           (-> st
-                               (assoc :connected? open?
-                                      :connection-error conn-err
-                                      :conn-diagnostics diag)
-                               (update :runtime-ctx merge
-                                       (cond-> {:conn (assoc c :diagnostics diag)
-                                                :connected? open?}
-                                         runtime (assoc :runtime runtime)
-                                         (some? mesh-summary) (assoc :mesh-summary mesh-summary))))))))))
+       (swap! state-atom
+              #(-> %
+                   (assoc :connected? open? :connection-error cerr :conn-diagnostics diag)
+                   (update :runtime-ctx merge
+                           (cond-> {:conn (assoc c :diagnostics diag) :connected? open?}
+                             runtime (assoc :runtime runtime)
+                             (some? ms) (assoc :mesh-summary ms)))))))))
 
 (defn record-ctl-latency!
-  "BIP-025 §5.3 / F3: Records a `/ctl` latency sample in `runtime-atom` (supporting both
-   flat telemetry maps and nested `:telemetry` submaps) and emits a counted
-   `:ctl-latency-high` diagnostic when exceeding threshold."
+  "BIP-025 §5.3 / F3: Records a `/ctl` latency sample in `runtime-atom` and emits `:ctl-latency-high`."
   ([runtime-atom ctl-ms] (record-ctl-latency! runtime-atom ctl-ms nil nil))
   ([runtime-atom ctl-ms state-atom] (record-ctl-latency! runtime-atom ctl-ms state-atom nil))
   ([runtime-atom ctl-ms state-atom warn-ms-override]
    (let [cur @runtime-atom
          nested? (contains? cur :telemetry)
          tm (if nested? (:telemetry cur) cur)
-         ms (max 0 (long0 ctl-ms))
-         warn-ms (long (or warn-ms-override
-                           (get-in tm [:warn-thresholds :ctl-ms])
-                           (:ctl-ms status-core/default-latency-thresholds)))
-         [next-ring effs] (status-core/record-latency-sample
-                           (:ctl-ms tm)
-                           ms
-                           {:max-samples status-core/default-latency-ring-max
-                            :warn-ms warn-ms
-                            :diag-reason :ctl-latency-high})
-         upd (fn [m]
-               (cond-> (assoc m :ctl-ms next-ring)
-                 (seq effs) (update-in [:diagnostics :ctl-latency-high] inc0)))]
-     (if nested?
-       (swap! runtime-atom update :telemetry upd)
-       (swap! runtime-atom upd))
-     (when (and state-atom (seq effs))
-       (swap! state-atom update-in [:diagnostics :ctl-latency-high] inc0))
+         warn-ms (long (or warn-ms-override (get-in tm [:warn-thresholds :ctl-ms]) (:ctl-ms status-core/default-latency-thresholds)))
+         [ring effs] (status-core/record-latency-sample
+                      (:ctl-ms tm) (max 0 (long0 ctl-ms))
+                      {:max-samples status-core/default-latency-ring-max :warn-ms warn-ms :diag-reason :ctl-latency-high})
+         upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (update-in [:diagnostics :ctl-latency-high] inc0))]
+     (if nested? (swap! runtime-atom update :telemetry upd) (swap! runtime-atom upd))
+     (when (and state-atom (seq effs)) (swap! state-atom update-in [:diagnostics :ctl-latency-high] inc0))
      effs)))
 
 ;; =============================================================================
@@ -4547,83 +4520,55 @@
         (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} re))))
 
 (defn classify-pointer-get-rpc-res
-  "Pure classifier for Storage RPC `:pointer-get` responses shared by Node & JVM light nodes.
-   Returns a terminal result map `{:ok? ...}` or `nil` when caller should fall back to HTTP."
+  "Pure classifier for Storage RPC `:pointer-get` responses shared by Node & JVM light nodes."
   [rpc-res eff-sub clean-path]
   (cond
     (:ok? rpc-res)
-    (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))
-          v (hub-storage/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
+    (let [v (hub-storage/extract-verified-remote-pointer-seq
+             (or (get-in rpc-res [:data :pointer]) (:data rpc-res)) eff-sub clean-path)]
       (if (:ok? v)
         (assoc v :transport (:transport rpc-res))
-        {:ok? false
-         :error-kw :vcs-pointer-seq-lookup-failed
-         :error (:error v)
-         :detail {:reason "invalid-pointer-signature"
-                  :verify-error (:error v)
-                  :path clean-path}}))
-
+        {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :error (:error v)
+         :detail {:reason "invalid-pointer-signature" :verify-error (:error v) :path clean-path}}))
     (pointer-not-found-rpc-res? rpc-res)
     {:ok? true :seq 0 :found? false :transport (:transport rpc-res)}
-
     (pointer-seq-rpc-semantic-rejection? rpc-res)
-    (cond-> {:ok? false
-             :error-kw :vcs-pointer-seq-lookup-failed
-             :error (or (kget rpc-res :rpc-error :error) :rpc-rejected)
-             :detail {:reason "rpc-rejected"
-                      :error (kget rpc-res :rpc-error :error)
-                      :path clean-path}}
-      (some? (:status rpc-res)) (assoc :status (:status rpc-res)))
-
-    :else nil))
+    (let [re (kget rpc-res :rpc-error :error)]
+      (cond-> {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :error (or re :rpc-rejected)
+               :detail {:reason "rpc-rejected" :error re :path clean-path}}
+        (some? (:status rpc-res)) (assoc :status (:status rpc-res))))))
 
 (defn discover-peer-transports!
-  "BIP-042 Stage 1: Feeds fetched `{:pointer :blob :seed-id}` capability descriptor responses
-   for `peer-pk` into `conn-atom`'s single-authority `:disco` sub-reducer via `apply-conn-event!`."
+  "BIP-042 Stage 1: Feeds fetched capability descriptor responses into `conn-atom`."
   [apply-conn-event! conn-atom peer-pk responses t-ms opts]
-  (doseq [{:keys [pointer blob seed-id]} responses]
-    (apply-conn-event!
-     conn-atom
-     (disco/ingest-capability-pointer-response
-      {:peer-pk peer-pk
-       :pointer pointer
-       :blob blob
-       :now-ms t-ms
-       :seed-id seed-id})
-     opts))
+  (doseq [r responses]
+    (apply-conn-event! conn-atom
+                       (disco/ingest-capability-pointer-response
+                        (assoc (select-keys r [:pointer :blob :seed-id]) :peer-pk peer-pk :now-ms t-ms))
+                       opts))
   (:disco @conn-atom))
 
 (defn format-devops-rpc-reply
   "Formats a canonical `rpc-respond` command map for a completed `:devops/*` execution."
-  [sid-wire req-id op-str op-kw idem-key res]
-  (cond-> {"cmd" "rpc-respond"
-           "session_id" sid-wire
-           "req_id" req-id
-           "op" op-str
-           "ok" (boolean (:ok? res))
-           "now_ms" (now-ms)}
+  [sid-wire req-id op-str op-kw idem-key {:keys [ok? error idempotency-key output]}]
+  (cond-> {"cmd" "rpc-respond" "session_id" sid-wire "req_id" req-id "op" op-str
+           "ok" (boolean ok?) "now_ms" (now-ms)}
     idem-key (assoc "idempotency_key" idem-key)
-    (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
-                                {:op op-kw
-                                 :idempotency-key (:idempotency-key res)
-                                 :output (:output res)}))
-    (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
-                                      (name (:error res))
-                                      (str (or (:error res) "devops-admin-exec-failed"))))))
+    ok? (assoc "result" (peer-rpc/redact-devops-response {:op op-kw :idempotency-key idempotency-key :output output}))
+    (not ok?) (assoc "error" (if (keyword? error) (name error) (str (or error "devops-admin-exec-failed"))))))
 
 (defn handle-devops-rpc-exec-request!
-  "Opt-in shell executor for `:devops/*` `peer-rpc-exec-request` events (BIP-053 M1).
-   ONLY runs when `(:enable-peer-devops-admin? opts)` is explicitly `true` (default OFF)."
+  "Opt-in shell executor for `:devops/*` `peer-rpc-exec-request` events (BIP-053 M1)."
   [opts send-reply-fn! req-evt execute-plan!]
   (when (true? (:enable-peer-devops-admin? opts))
-    (let [op-str (str (or (get req-evt "op") ""))
+    (let [op-str (str (get req-evt "op"))
           op-kw (peer-rpc/normalize-op op-str)
-          sid-wire (get req-evt "session_id")
-          req-id (get req-evt "req_id")
-          idem-key (get req-evt "idempotency_key")
-          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
-          res (execute-plan! opts op-kw raw-payload req-id idem-key)]
-      (send-reply-fn! (format-devops-rpc-reply sid-wire req-id op-str op-kw idem-key res)))))
+          sid (get req-evt "session_id")
+          rid (get req-evt "req_id")
+          ik (get req-evt "idempotency_key")
+          p (get req-evt "payload")]
+      (send-reply-fn! (format-devops-rpc-reply sid rid op-str op-kw ik
+                                               (execute-plan! opts op-kw (if (map? p) p {}) rid ik))))))
 
 (defn reconcile-archival-startup!
   "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery shared by Node & JVM."
@@ -4631,85 +4576,54 @@
   (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
 
 (defn reconcile-boot-mode-b-floors!
-  "Reconciles durable `:mode-b-floors` at light-node boot (`W2.3`, `Prism seq 51 L1/L2`).
-   Persists reset floors via `(:save-state! io)` STRICTLY BEFORE unlinking recovery marker."
+  "Reconciles durable `:mode-b-floors` at light-node boot (`W2.3`)."
   [state-file state-dir initial-state active-generation opts
    {:keys [inspect-marker! file-exists? save-state! unlink-and-fsync-marker!]}]
-  (let [lkg-flag? (boolean (:lkg-recovery? opts))
-        marker-info (when (and state-dir lkg-flag?) (inspect-marker! state-dir))
-        persisted-floors (:mode-b-floors initial-state)
-        eff-qc (or (kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
-        chk (state-root/check-floor-release-generation
-             persisted-floors
-             active-generation
-             (cond-> {:lkg-recovery? lkg-flag?
-                      :chain-state-qc eff-qc}
-               marker-info (assoc :marker-mode (:marker-mode marker-info)
-                                  :marker-fsynced? (:marker-fsynced? marker-info))))]
-    (if-not (:ok? chk)
-      {:ok? false
-       :error (:error chk)
-       :state initial-state
-       :effects (:effects chk)}
-      (let [next-floors (:floors chk)
-            st' (if (some? next-floors)
-                  (assoc initial-state :mode-b-floors next-floors)
-                  initial-state)
-            must-save? (boolean (and state-file
-                                     (or (= :lkg-reset (:action chk))
-                                         (and (= :missing-floors (:action chk))
-                                              (file-exists? (str state-file)))
-                                         (not= persisted-floors next-floors))))]
-        (when must-save?
+  (let [lkg? (boolean (:lkg-recovery? opts))
+        mi (when (and state-dir lkg?) (inspect-marker! state-dir))
+        pf (:mode-b-floors initial-state)
+        qc (or (kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
+        {:keys [ok? error action floors effects consume-marker?]}
+        (state-root/check-floor-release-generation
+         pf active-generation
+         (cond-> {:lkg-recovery? lkg? :chain-state-qc qc}
+           mi (merge (select-keys mi [:marker-mode :marker-fsynced?]))))]
+    (if-not ok?
+      {:ok? false :error error :state initial-state :effects effects}
+      (let [st' (if (some? floors) (assoc initial-state :mode-b-floors floors) initial-state)]
+        (when (and state-file (or (= :lkg-reset action) (not= pf floors)
+                                  (and (= :missing-floors action) (file-exists? (str state-file)))))
           (when-let [f (:on-save-state! opts)] (f state-file))
           (save-state! state-file st'))
-        (when (and (:consume-marker? chk)
-                   marker-info
-                   (:present? marker-info))
-          (let [mref (kget marker-info :marker-path :marker-file)]
+        (when (and consume-marker? (:present? mi))
+          (let [mref (kget mi :marker-path :marker-file)]
             (when-let [f (:on-unlink-marker! opts)] (f mref))
             (unlink-and-fsync-marker! mref)))
-        {:ok? true
-         :action (:action chk)
-         :state st'
-         :effects (:effects chk)}))))
+        {:ok? true :action action :state st' :effects effects}))))
 
 (defn maybe-wait-open!
-  "Shared session `--wait-open-ms` polling loop for Node (async `:delay!`) and JVM
-   (iterative `:sleep-ms!`), delegating outcome classification to `cli/evaluate-wait-open-outcome`."
+  "Shared session `--wait-open-ms` polling loop for Node (async `:delay!`) and JVM (`:sleep-ms!`)."
   [resp sid wait-ms state-atom conn-opts relay-url emit! done-cb
    {:keys [now-ms-fn delay! sleep-ms! poll-relay!]}]
-  (if (and resp (true? (kget resp "ok" :ok)) (string? sid) (pos? (long0 wait-ms)))
-    (let [clock (or now-ms-fn now-ms)
-          deadline (+ (long (clock)) (long wait-ms))
-          poll-once! (fn []
-                       (when (and relay-url poll-relay!)
-                         (try
-                           (let [pk (or (:pubkey-hex (:identity conn-opts)) (:pubkey @state-atom))
-                                 sk (or (:privkey-bytes (:identity conn-opts)) (:privkey @state-atom))]
-                             (when (and pk sk) (poll-relay! relay-url pk sk)))
-                           (catch #?(:clj Exception :cljs :default) _ nil))))
-          finish! (fn [st timed-out?]
-                    (let [final-resp (cli/evaluate-wait-open-outcome resp st timed-out?)]
-                      (when emit! (emit! final-resp))
-                      (done-cb final-resp)))]
-      (if sleep-ms!
-        (loop []
-          (let [st (get-in @state-atom [:sessions sid :state])]
-            (cond
-              (= st "open") (finish! st false)
-              (>= (long (clock)) deadline) (finish! st true)
-              :else (do (sleep-ms! 50) (poll-once!) (recur)))))
-        (letfn [(step! []
-                  (let [st (get-in @state-atom [:sessions sid :state])]
-                    (cond
-                      (= st "open") (finish! st false)
-                      (>= (long (clock)) deadline) (finish! st true)
-                      :else (do (poll-once!) (delay! 50 step!)))))]
-          (step!))))
-    (do
-      (when (and resp emit!) (emit! resp))
-      (done-cb resp))))
+  (let [reply! #(do (when (and % emit!) (emit! %)) (done-cb %))]
+    (if (and resp (true? (kget resp "ok" :ok)) (string? sid) (pos? (long0 wait-ms)))
+      (let [clock (or now-ms-fn now-ms)
+            deadline (+ (long (clock)) (long wait-ms))
+            poll! #(when (and relay-url poll-relay!)
+                     (try-nil (fn []
+                                (let [id (:identity conn-opts)
+                                      pk (or (:pubkey-hex id) (:pubkey @state-atom))
+                                      sk (or (:privkey-bytes id) (:privkey @state-atom))]
+                                  (when (and pk sk) (poll-relay! relay-url pk sk))))))
+            check! (fn []
+                     (let [st (get-in @state-atom [:sessions sid :state])]
+                       (cond
+                         (= st "open") (do (reply! (cli/evaluate-wait-open-outcome resp st false)) true)
+                         (>= (long (clock)) deadline) (do (reply! (cli/evaluate-wait-open-outcome resp st true)) true))))]
+        (if sleep-ms!
+          (loop [] (when-not (check!) (sleep-ms! 50) (poll!) (recur)))
+          (letfn [(step! [] (when-not (check!) (poll!) (delay! 50 step!)))] (step!))))
+      (reply! resp))))
 
 (defn init-conn-state
   "Shared connection-state initializer attaching the single-authority `runtime-adapter`
@@ -4718,108 +4632,110 @@
   (assoc (conn-core/init-conn-state)
          :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id peer-id})))
 
+(defn transition-conn-with-lifecycle
+  "Pure single-authority reducer (`P1-2A`) transitioning conn state and `:shell-lifecycle`
+   under one `:generation` authority."
+  [peer-id conn ev]
+  (let [cur (if (map? conn) conn (init-conn-state peer-id))
+        cg (long (:generation cur 0))
+        [nc cfx] (conn-core/transition-conn cur ev)
+        ng (long (:generation nc 0))
+        blc (assoc (init-lc cur peer-id) :generation cg)
+        lc-ev (when (map? ev) (conn-event->shell-lifecycle-event cur ev))
+        op (:op lc-ev)
+        [nlc lfx] (cond
+                    (nil? lc-ev) [(assoc blc :generation ng) []]
+                    (and (some #(= :ignore-stale (:effect %)) cfx) (#{:dial-start :reconnect :persist-start} op))
+                    [(-> blc (assoc :generation ng) (update :ignored-stale inc0) (update :dropped inc0))
+                     [{:fx/type :fx/diagnose :code :stale-generation-ignored :op op :expected-generation cg :actual-generation (:generation ev)}]]
+                    :else
+                    (let [[l1 f1] (rt-adapter/transition-shell-lifecycle
+                                   (if (and (= :dial-open op) (> ng cg)) (assoc blc :generation ng) blc) lc-ev)]
+                      [(assoc l1 :generation ng)
+                       (mapv #(if (= [:fx/stream :dial] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
+        lds (filter fx-diag? lfx)
+        fc (reduce conn-core/push-diagnostic (assoc nc :shell-lifecycle nlc) lds)]
+    [(if (and (seq lds) (some #{:diagnose :ignore-stale} (map :effect cfx)))
+       (assoc fc :last-diagnostic (:last-diagnostic nc))
+       fc)
+     [cfx lfx]]))
+
 (defn apply-conn-event!
-  "Atomically transitions `conn-atom` via `conn-core/transition-conn`, executes effects
-   outside the swap, drives the live `runtime-adapter` lifecycle slot, and returns `@conn-atom`."
-  ([peer-id close-node! conn-atom event]
-   (apply-conn-event! peer-id close-node! conn-atom event nil))
-  ([peer-id close-node! conn-atom event opts]
-   (let [effects (state-root/swap-transition! conn-atom #(conn-core/transition-conn % event))]
-     (execute-conn-effects! effects (assoc (or opts {}) :close-node! close-node!))
-     (apply-shell-lifecycle-event! conn-atom peer-id event)
+  "Atomically transitions `conn-atom` and `:shell-lifecycle` in ONE `swap-transition!`
+   and executes effects outside the swap with a non-silent `:on-diagnose!` handler."
+  ([peer-id close-node! conn-atom ev] (apply-conn-event! peer-id close-node! conn-atom ev nil))
+  ([peer-id close-node! conn-atom ev opts]
+   (let [df (or (:on-diagnose! opts) (:diagnose-fn opts) #(default-shell-diagnose! conn-atom %))
+         [cfx lfx] (state-root/swap-transition! conn-atom #(transition-conn-with-lifecycle peer-id % ev))]
+     (execute-conn-effects! cfx (assoc opts :close-node! close-node! :on-diagnose! df))
+     (exec-shell-lifecycle-effects! lfx conn-atom {:handlers (:handlers opts) :on-diagnose! df})
      @conn-atom)))
 
 (defn send-all-envelopes!
   "Transmits all envelopes using `send-fn` and returns true only if all succeeded.
    3-arity chains sequential async delivery via `(send-fn env cb)`."
   ([send-fn envelopes]
-   (if (empty? envelopes)
-     true
-     (and (fn? send-fn)
-          (every? true? (mapv #(boolean (send-fn %)) envelopes)))))
+   (or (empty? envelopes) (and (fn? send-fn) (every? #(boolean (send-fn %)) envelopes))))
   ([send-fn envelopes cb]
-   (if (empty? envelopes)
-     (when (fn? cb) (cb true))
-     (letfn [(step [rem]
-               (if-let [env (first rem)]
-                 (if (fn? send-fn)
-                   (send-fn env (fn [ok?]
-                                  (if ok?
-                                    (step (rest rem))
-                                    (when (fn? cb) (cb false)))))
-                   (when (fn? cb) (cb false)))
-                 (when (fn? cb) (cb true))))]
-       (step (vec envelopes))))))
+   (let [done #(when (fn? cb) (cb %))]
+     (letfn [(step [[e & more]]
+               (cond
+                 (nil? e) (done true)
+                 (fn? send-fn) (send-fn e #(if % (step more) (done false)))
+                 :else (done false)))]
+       (step (seq envelopes))))))
 
 (defn dispatch-auto-reply!
   "Sends auto-reply envelopes, attempting reconnect (`:sync` on JVM or `:cps` on Node)
    if connection is lost, or failing closed with counted Rule 5 diagnostics."
   [envelopes send-fn-atom state-atom conn-atom event-out reconnect-fn conn-opts
    {:keys [apply-conn-event! sync-conn-diagnostics! reconnect-mode]}]
-  (let [live? (and @send-fn-atom (not (false? (:connected? @state-atom))))
-        sent? (when live? (send-all-envelopes! @send-fn-atom envelopes))
-        record-fail! (fn [err]
+  (let [record-fail! (fn [err]
                        (when conn-atom (apply-conn-event! conn-atom {:type :send-failed :error err} conn-opts))
                        (when state-atom (swap! state-atom assoc :connected? false :connection-error err))
                        (sync-conn-diagnostics! state-atom conn-atom)
-                       (when event-out (event-out {"event" "connection-failed" "connected" false "error" err})))]
-    (when-not sent?
-      (if reconnect-fn
-        (if (= :cps reconnect-mode)
-          (reconnect-fn
-           (fn [reconn]
-             (when-not (and (:ok? reconn) (send-all-envelopes! (:send-fn reconn) envelopes))
-               (record-fail! (or (:error reconn) "connection-closed")))))
-          (let [reconn (reconnect-fn)]
-            (when-not (and (:ok? reconn) (send-all-envelopes! (:send-fn reconn) envelopes))
-              (record-fail! (or (:error reconn) "connection-closed")))))
-        (record-fail! "connection-closed")))))
+                       (when event-out (event-out {"event" "connection-failed" "connected" false "error" err})))
+        finish! #(when-not (and (:ok? %) (send-all-envelopes! (:send-fn %) envelopes))
+                   (record-fail! (or (:error %) "connection-closed")))]
+    (when-not (and @send-fn-atom (not (false? (:connected? @state-atom))) (send-all-envelopes! @send-fn-atom envelopes))
+      (cond
+        (not reconnect-fn) (record-fail! "connection-closed")
+        (= :cps reconnect-mode) (reconnect-fn finish!)
+        :else (finish! (reconnect-fn))))))
 
 (defn check-fd-pressure!
-  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
-   Updates `telemetry-atom` at `telemetry-path` (`[]` for Node, `[:telemetry]` for JVM),
-   bumps `:diagnostics :fd-pressure-high` in telemetry & `state-atom`, and emits to `event-out`."
+  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`."
   [telemetry-atom telemetry-path state-atom event-out os-fd]
   (when os-fd
-    (let [update-tm (fn [m]
-                      (let [[t-st effs] (status-core/evaluate-os-thresholds (:os-threshold-state m) os-fd)
-                            fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
-                        (cond-> (assoc m :os-threshold-state t-st :last-fd-pressure-fire? fp?)
-                          fp? (update-in [:diagnostics :fd-pressure-high] inc0))))
+    (let [upd #(let [[t-st effs] (status-core/evaluate-os-thresholds (:os-threshold-state %) os-fd)
+                     fp? (boolean (some (fn [e] (= :fd-pressure-high (:reason e))) effs))]
+                 (cond-> (assoc % :os-threshold-state t-st :last-fd-pressure-fire? fp?)
+                   fp? (update-in [:diagnostics :fd-pressure-high] inc0)))
           updated (if (seq telemetry-path)
-                    (get-in (swap! telemetry-atom update-in telemetry-path update-tm) telemetry-path)
-                    (swap! telemetry-atom update-tm))]
+                    (get-in (swap! telemetry-atom update-in telemetry-path upd) telemetry-path)
+                    (swap! telemetry-atom upd))]
       (when (:last-fd-pressure-fire? updated)
-        (when state-atom
-          (swap! state-atom update-in [:diagnostics :fd-pressure-high] inc0))
-        (when event-out
-          (when-let [ev (status-core/build-fd-pressure-event os-fd)]
-            (event-out ev))))
+        (when state-atom (swap! state-atom update-in [:diagnostics :fd-pressure-high] inc0))
+        (when-let [ev (and event-out (status-core/build-fd-pressure-event os-fd))] (event-out ev)))
       os-fd)))
 
 (defn parse-cmd-file-chunk
-  "Pure cross-platform parser for newly read `--cmd-file` bytes (newline-delimited + balanced
-   trailing JSON commands) shared by Node & JVM `read-new-cmd-file-lines!`."
+  "Pure cross-platform parser for newly read `--cmd-file` bytes."
   [safe-off read-n last-nl slice-utf8 utf8-byte-len]
-  (let [nl-consumed (if (neg? last-nl) 0 (inc last-nl))
-        nl-text (when (pos? nl-consumed) (slice-utf8 0 nl-consumed))
-        nl-lines (if nl-text (mapcat cli/split-jsonl-commands (str/split-lines nl-text)) [])
-        trailing-len (- read-n nl-consumed)
-        trailing-text (when (pos? trailing-len) (slice-utf8 nl-consumed read-n))
-        trailing-cmds (when (seq trailing-text) (cli/split-jsonl-commands trailing-text))
-        trailing-consumed (if (seq trailing-cmds)
-                            (let [last-cmd (last trailing-cmds)
-                                  last-idx (str/last-index-of trailing-text last-cmd)]
-                              (if (and (some? last-idx) (>= last-idx 0))
-                                (utf8-byte-len (subs trailing-text 0 (+ last-idx (count last-cmd))))
-                                0))
-                            0)
-        total-consumed (+ nl-consumed trailing-consumed)
-        all-lines (vec (concat nl-lines (when (pos? trailing-consumed) trailing-cmds)))]
-    (if (zero? total-consumed)
+  (let [nl-n (if (neg? last-nl) 0 (inc last-nl))
+        nl-lines (when (pos? nl-n) (mapcat cli/split-jsonl-commands (str/split-lines (slice-utf8 0 nl-n))))
+        tr-text (when (> read-n nl-n) (slice-utf8 nl-n read-n))
+        tr-cmds (when (seq tr-text) (cli/split-jsonl-commands tr-text))
+        tr-n (if-let [lc (last tr-cmds)]
+               (if-let [idx (str/last-index-of tr-text lc)]
+                 (utf8-byte-len (subs tr-text 0 (+ idx (count lc))))
+                 0)
+               0)
+        tot (+ nl-n tr-n)]
+    (if (zero? tot)
       {:lines [] :next-offset safe-off}
-      {:lines (->> all-lines (map str/trim) (remove str/blank?) vec)
-       :next-offset (+ safe-off total-consumed)})))
+      {:lines (into [] (comp (map str/trim) (remove str/blank?)) (concat nl-lines (when (pos? tr-n) tr-cmds)))
+       :next-offset (+ safe-off tot)})))
 
 (defn daemon-control-unreachable-error
   "Canonical fail-closed response when a live serve daemon's `/ctl` endpoint is unreachable."
@@ -4895,41 +4811,23 @@
         (when warn-fn! (try-nil #(warn-fn! err)))))))
 
 (defn cleanup-partial-serve-startup!
-  "Idempotent serve teardown helper (Wave 22B L1): dissocs serve-conn registry, stops
-   optional updater + transport floor save, and delegates resource cleanup to
-   `cleanup-serve-resources!` across both normal shutdown and early-throw startup failures."
+  "Idempotent serve teardown helper (Wave 22B L1)."
   [{:keys [cleaned-flag on-dissoc-serve-conn! save-floor! stop-updater!] :as res-map}]
-  (let [proceed? (cond
-                   (nil? cleaned-flag) true
-                   #?(:clj (instance? clojure.lang.IAtom cleaned-flag)
-                      :cljs (or (instance? cljs.core/Atom cleaned-flag)
-                                (satisfies? ISwap cleaned-flag)))
-                   (let [prev (volatile! false)]
-                     (swap! cleaned-flag (fn [c] (vreset! prev (boolean c)) true))
-                     (not @prev))
-                   :else (when-not @cleaned-flag
-                           (vreset! cleaned-flag true)
-                           true))]
-    (when proceed?
-      (when on-dissoc-serve-conn! (try-nil on-dissoc-serve-conn!))
-      (when save-floor! (try-nil save-floor!))
-      (when stop-updater! (try-nil stop-updater!))
-      (cleanup-serve-resources! res-map))))
+  (when (cond
+          (nil? cleaned-flag) true
+          (atom-instance? cleaned-flag) (not (first (swap-vals! cleaned-flag (constantly true))))
+          :else (when-not @cleaned-flag (vreset! cleaned-flag true) true))
+    (run! #(when % (try-nil %)) [on-dissoc-serve-conn! save-floor! stop-updater!])
+    (cleanup-serve-resources! res-map)))
 
 ;; =============================================================================
 ;; Wave 24B: Cross-Platform Light-Node Twins Consolidated from node_main & light_node
 ;; =============================================================================
 
 (defn node-transport-ip
-  "Extracts normalized transport IP string from a DataChannel node's `:remote-addr`
-   (plain string, derefable ref, or JVM `InetSocketAddress`) or fallback `:routing-key`."
+  "Extracts normalized transport IP string from a DataChannel node."
   [dc-node]
-  (let [raw (or (when-let [ra (:remote-addr dc-node)]
-                  (if #?(:clj (instance? clojure.lang.IDeref ra)
-                         :cljs (satisfies? IDeref ra))
-                    @ra
-                    ra))
-                (:routing-key dc-node))
+  (let [raw (or (some-> (:remote-addr dc-node) deref-if) (:routing-key dc-node))
         addr #?(:clj (if (instance? java.net.InetSocketAddress raw)
                        (or (some-> ^java.net.InetSocketAddress raw .getAddress .getHostAddress)
                            (.getHostString ^java.net.InetSocketAddress raw))
@@ -4940,147 +4838,104 @@
 (defn- default-env-getter
   [k]
   #?(:clj (System/getenv (str k))
-     :cljs (when (and (exists? js/process) (.-env js/process))
-             (aget (.-env js/process) k))))
+     :cljs (when (and (exists? js/process) (.-env js/process)) (aget (.-env js/process) k))))
 
 (defn resolve-proxy-url
   "Cross-platform proxy URL resolver delegating to `bitecho.light-node.args/resolve-proxy-url`."
-  ([explicit-proxy]
-   (resolve-proxy-url explicit-proxy default-env-getter))
-  ([explicit-proxy getenv-fn]
-   (light-args/resolve-proxy-url explicit-proxy getenv-fn)))
+  ([explicit-proxy] (light-args/resolve-proxy-url explicit-proxy default-env-getter))
+  ([explicit-proxy getenv-fn] (light-args/resolve-proxy-url explicit-proxy getenv-fn)))
 
 (defn resolve-relay-url
   "Cross-platform relay URL resolver delegating to `bitecho.light-node.args/resolve-relay-url`."
-  ([explicit-relay]
-   (resolve-relay-url explicit-relay default-env-getter))
-  ([explicit-relay getenv-fn]
-   (light-args/resolve-relay-url explicit-relay getenv-fn)))
+  ([explicit-relay] (light-args/resolve-relay-url explicit-relay default-env-getter))
+  ([explicit-relay getenv-fn] (light-args/resolve-relay-url explicit-relay getenv-fn)))
 
 (defn check-daemon-status!
-  "CPS-capable cross-platform daemon status probe via `<state-dir>/control.json` and
-   loopback `POST /ctl {\"cmd\" \"get\"}`. Invokes `(on-done status-map-or-nil)`."
+  "CPS-capable cross-platform daemon status probe via `<state-dir>/control.json`."
   [state-dir io on-done]
-  (let [ctrl ((:read-control-json io) state-dir)
-        port (when (map? ctrl) (kget ctrl "port" :port))
-        token (when (map? ctrl) (kget ctrl "token" :token))
-        pid (when (map? ctrl) (kget ctrl "pid" :pid))]
+  (let [ctrl (let [c ((:read-control-json io) state-dir)] (when (map? c) c))
+        port (kget ctrl "port" :port)
+        token (kget ctrl "token" :token)
+        pid (kget ctrl "pid" :pid)]
     (if-not (and port token)
       (on-done nil)
       ((:post-ctl-http! io)
        port token {"cmd" "get"} 2000
        (fn [{:keys [ok? status body]}]
-         (if (and ok? (= 200 status))
-           (let [st (when (string? body) ((:parse-json io) body))]
-             (if (and (map? st) (get st "ok"))
-               (on-done (assoc st "running" true "pid" pid "control_port" port))
-               (on-done nil)))
-           (on-done nil)))))))
+         (let [st (when (and ok? (= 200 status) (string? body)) ((:parse-json io) body))]
+           (on-done (when (and (map? st) (get st "ok"))
+                      (assoc st "running" true "pid" pid "control_port" port)))))))))
 
 (defn try-delegate-one-shot-to-daemon!
-  "CPS-capable cross-platform one-shot delegation to a running serve daemon via
-   `<state-dir>/control.json` (Rule 4), failing closed with `daemon-control-unreachable`
-   if the daemon PID is alive but unreachable."
+  "CPS-capable cross-platform one-shot delegation to a running serve daemon."
   [state-dir cmd-map opts io on-done]
-  (if-not (and state-dir (map? cmd-map) (contains? cmd-map "cmd"))
-    (on-done nil)
-    (let [ctrl ((:read-control-json io) state-dir)]
-      (if-not (map? ctrl)
-        (on-done nil)
-        (let [{:keys [pid port token eff-cmd timeout-ms]}
-              ((or (:prepare-delegation io) prepare-daemon-delegation) ctrl cmd-map opts)
-              fail-or-nil (fn []
-                            (when (and pid ((:pid-alive? io) pid))
-                              (daemon-control-unreachable-error pid port)))]
-          (if-not (and port token)
-            (on-done (fail-or-nil))
-            ((:post-ctl-http! io)
-             port token eff-cmd timeout-ms
-             (fn [{:keys [ok? status body]}]
-               (if-not ok?
-                 (on-done (fail-or-nil))
-                 (let [parsed (when (string? body) ((:parse-json io) body))]
-                   (cond
-                     (map? parsed) (on-done parsed)
-                     (= 200 status) (on-done (fail-or-nil))
-                     :else (on-done {"ok" false "status" status "error" body}))))))))))))
+  (if-let [ctrl (let [c (when (and state-dir (map? cmd-map) (contains? cmd-map "cmd"))
+                          ((:read-control-json io) state-dir))]
+                  (when (map? c) c))]
+    (let [{:keys [pid port token eff-cmd timeout-ms]}
+          ((or (:prepare-delegation io) prepare-daemon-delegation) ctrl cmd-map opts)
+          fail! #(on-done (when (and pid ((:pid-alive? io) pid)) (daemon-control-unreachable-error pid port)))]
+      (if-not (and port token)
+        (fail!)
+        ((:post-ctl-http! io)
+         port token eff-cmd timeout-ms
+         (fn [{:keys [ok? status body]}]
+           (let [parsed (when (and ok? (string? body)) ((:parse-json io) body))]
+             (cond
+               (not ok?) (fail!)
+               (map? parsed) (on-done parsed)
+               (= 200 status) (fail!)
+               :else (on-done {"ok" false "status" status "error" body})))))))
+    (on-done nil)))
 
 (defn finalize-devops-plan-result
   "Redacts and normalizes a raw platform subprocess result map against `plan`."
   [plan res]
-  (cond
-    (:ok? res)
-    {:ok? true
-     :op (:op plan)
-     :idempotency-key (:idempotency-key plan)
-     :output (peer-rpc/redact-string-secrets (str (or (:output res) "")))}
-
-    (or (:timeout? res) (:timed-out? res))
-    {:ok? false
-     :op (:op plan)
-     :error :devops-admin-exec-timeout}
-
-    :else
-    (cond-> {:ok? false
-             :op (:op plan)
-             :error (or (:error res) :devops-admin-exec-failed)
-             :detail (peer-rpc/sanitize-error-detail
-                      (peer-rpc/redact-string-secrets (str (or (kget res :detail :output) ""))))}
-      (some? (:exit-code res)) (assoc :exit-code (:exit-code res)))))
+  (let [op (:op plan)]
+    (cond
+      (:ok? res) {:ok? true :op op :idempotency-key (:idempotency-key plan)
+                  :output (peer-rpc/redact-string-secrets (str (:output res)))}
+      (or (:timeout? res) (:timed-out? res)) {:ok? false :op op :error :devops-admin-exec-timeout}
+      :else (cond-> {:ok? false :op op :error (or (:error res) :devops-admin-exec-failed)
+                     :detail (peer-rpc/sanitize-error-detail
+                              (peer-rpc/redact-string-secrets (str (kget res :detail :output))))}
+              (some? (:exit-code res)) (assoc :exit-code (:exit-code res))))))
 
 (defn execute-structured-devops-plan!
-  "BIP-053 M1 shared structured host-ops executor (Rule 5). Strictly gated behind
-   `:enable-peer-devops-admin? true` (default OFF). Validates via
-   `peer-rpc/build-structured-devops-plan`, runs platform `exec-plan!`, and redacts secrets."
+  "BIP-053 M1 shared structured host-ops executor (Rule 5)."
   [opts op payload req-id idem-key exec-plan!]
   (let [plan (peer-rpc/build-structured-devops-plan
-              op
-              payload
-              {:enable-peer-devops-admin? (true? (:enable-peer-devops-admin? opts))
-               :req-id req-id
-               :idempotency-key idem-key})]
+              op payload {:enable-peer-devops-admin? (true? (:enable-peer-devops-admin? opts))
+                          :req-id req-id :idempotency-key idem-key})]
     (if-not (:ok? plan)
       plan
       (try
         (finalize-devops-plan-result plan (exec-plan! plan))
         (catch #?(:clj Exception :cljs :default) e
-          {:ok? false
-           :op (:op plan)
-           :error :devops-admin-exec-failed
-           :detail (peer-rpc/sanitize-error-detail
-                    (peer-rpc/redact-string-secrets
-                     (or #?(:clj (.getMessage e) :cljs (.-message e)) (str e))))})))))
+          (finalize-devops-plan-result plan {:error :devops-admin-exec-failed
+                                             :detail (or #?(:clj (.getMessage e) :cljs (.-message e)) (str e))}))))))
 
 (defn check-events-out-mismatch!
-  "Checks `<state-dir>/control.json` for `events_out` mismatch against `events-path`
-   and emits a loud warning via `(:warn! io)` when canonical paths differ (BIP-020 Catch 4)."
+  "Checks `<state-dir>/control.json` for `events_out` mismatch against `events-path`."
   [state-dir events-path io]
   (when-let [ctrl ((:read-control-json io) state-dir)]
     (when (and (map? ctrl) (contains? ctrl "events_out"))
-      (let [daemon-ev (get ctrl "events_out")
-            canon-fn (:canonical-path io)
-            canon-target (canon-fn (str events-path))
-            canon-daemon (when (non-blank-str? daemon-ev)
-                           (canon-fn daemon-ev))]
-        (when (not= canon-target canon-daemon)
-          (try
-            ((:warn! io)
-             (str "WARN: events-out-mismatch: wait targeting " canon-target
-                  " but daemon control.json has events_out=" (pr-str canon-daemon)))
-            (catch #?(:clj Exception :cljs :default) _ nil)))))))
+      (let [cf (:canonical-path io)
+            ct (cf (str events-path))
+            cd (when-let [d (get ctrl "events_out")] (when (non-blank-str? d) (cf d)))]
+        (when (not= ct cd)
+          (try-nil #((:warn! io) (str "WARN: events-out-mismatch: wait targeting " ct
+                                      " but daemon control.json has events_out=" (pr-str cd)))))))))
 
 (defn resolve-directory-target
   "Parses a directory lookup target, supporting qualified `<domain>/<nickname>` strings (`P-SOAK-2`)."
   [domain nickname]
-  (let [raw-nick (str/trim (str (or nickname "")))
-        slash-idx (str/last-index-of raw-nick "/")]
-    (if (and slash-idx (pos? slash-idx))
-      {:domain (subs raw-nick 0 slash-idx)
-       :nickname (subs raw-nick (inc slash-idx))
-       :raw-nickname raw-nick}
-      {:domain domain
-       :nickname raw-nick
-       :raw-nickname raw-nick})))
+  (let [raw (str/trim (str nickname))
+        idx (str/last-index-of raw "/")
+        q? (and idx (pos? idx))]
+    {:domain (if q? (subs raw 0 idx) domain)
+     :nickname (if q? (subs raw (inc idx)) raw)
+     :raw-nickname raw}))
 
 (defn parse-custom-directory-result
   "Normalizes the return value of an injectable `:directory-fetcher` into a parsed descriptor map or nil."
@@ -5100,77 +4955,49 @@
      (str "https://" dom "/" nickname)]))
 
 (defn fetch-directory-descriptor-http-fallback!
-  "CPS-capable sequential HTTPS + local `devnet/directory/<nick>.json` fallback for
-   directory descriptor lookup shared across Node.js and JVM light nodes."
+  "CPS-capable sequential HTTPS + local `devnet/directory/<nick>.json` fallback."
   [domain nickname opts io on-done]
-  (let [urls (build-directory-fallback-urls domain (:network-uri opts) nickname)
-        timeout-ms (long0 (:timeout-ms opts) 4000)]
-    (letfn [(step [rem-urls]
-              (if-let [u (first rem-urls)]
-                ((:http-get-string! io)
-                 u timeout-ms
-                 (fn [body]
-                   (if-let [parsed (when body (hub-identity/parse-directory-descriptor-text body))]
-                     (on-done parsed)
-                     (step (rest rem-urls)))))
-                (let [local-body (when-let [rf (:read-local-file io)] (try-nil #(rf nickname)))]
-                  (on-done (when local-body
-                             (hub-identity/parse-directory-descriptor-text local-body))))))]
-      (step urls))))
+  (let [timeout-ms (long0 (:timeout-ms opts) 4000)]
+    (letfn [(step [[u & more]]
+              (if u
+                ((:http-get-string! io) u timeout-ms
+                                        #(if-let [p (when % (hub-identity/parse-directory-descriptor-text %))] (on-done p) (step more)))
+                (on-done (some-> (:read-local-file io) (#(try-nil (fn [] (% nickname)))) hub-identity/parse-directory-descriptor-text))))]
+      (step (build-directory-fallback-urls domain (:network-uri opts) nickname)))))
 
 (defn query-statusz-with-validator!
-  "Shared wire-first `:statusz` adapter builder delegating to `query-statusz-wire-first!`.
-   Prefers explicit `:wire-send!` or `(:query-validator-statusz! io)` when `:identity` & `:node`
-   are supplied, falling back to normalized `<base-url>/statusz` HTTP GET with counted diagnostics."
+  "Shared wire-first `:statusz` adapter builder delegating to `query-statusz-wire-first!`."
   [state-atom opts io on-done]
-  (let [wire-fn (or (:wire-send! opts)
-                    (when (and (:identity opts) (:node opts) (fn? (:query-validator-statusz! io)))
+  (let [qv (:query-validator-statusz! io)
+        wire-fn (or (:wire-send! opts)
+                    (when (and (:identity opts) (:node opts) (fn? qv))
                       (fn [req on-res]
-                        ((:query-validator-statusz! io)
-                         (:identity opts) (:node opts) req opts
-                         (fn [res]
-                           (if (and (map? res) (:ok? res))
-                             (on-res {:ok? true :data (:data res)})
-                             (on-res {:ok? false :error (or (:error res) :statusz-wire-timeout)})))))))]
+                        (qv (:identity opts) (:node opts) req opts
+                            #(on-res (if (and (map? %) (:ok? %))
+                                       {:ok? true :data (:data %)}
+                                       {:ok? false :error (or (:error %) :statusz-wire-timeout)}))))))]
     (query-statusz-wire-first!
-     state-atom
-     (assoc opts :wire-available? (boolean (and (not (:relay-only? opts))
-                                                (fn? wire-fn))))
-     {:query-wire-statusz! (fn [req on-res]
-                             (if (fn? wire-fn)
-                               (wire-fn req on-res)
-                               (on-res {:ok? false :error :wire-adapter-not-configured})))
+     state-atom (assoc opts :wire-available? (boolean (and (not (:relay-only? opts)) (fn? wire-fn))))
+     {:query-wire-statusz! #(if (fn? wire-fn) (wire-fn %1 %2) (%2 {:ok? false :error :wire-adapter-not-configured}))
       :fetch-http-statusz! (fn [base-url on-res]
-                             (let [clean (relay/normalize-relay-base-url base-url)
-                                   url (when clean (str clean "/statusz"))]
-                               (if-not url
-                                 (on-res {:ok? false :error :invalid-http-statusz-url})
-                                 ((:http-get-json! io)
-                                  url (long0 (:timeout-ms opts) 5000) on-res))))}
+                             (if-let [clean (relay/normalize-relay-base-url base-url)]
+                               ((:http-get-json! io) (str clean "/statusz") (long0 (:timeout-ms opts) 5000) on-res)
+                               (on-res {:ok? false :error :invalid-http-statusz-url})))}
      on-done)))
 
 (defn extract-unlocked-kem-member-keys
   "Returns unlocked `:kem-member-keys` map from `identity`, preferring `:live-kem-keys-atom`."
   [identity]
-  (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys)
-      (:kem-member-keys identity)))
+  (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys) (:kem-member-keys identity)))
 
 (defn commit-keybox-bundle-outcome!
-  "Atomically commits a `:http/fetch-keybox-bundle` fetch outcome into `state-atom`,
-   emits resulting stdout events via `event-out`, and triggers `save-state-async!`."
+  "Atomically commits a `:http/fetch-keybox-bundle` fetch outcome into `state-atom`."
   [state-atom eff outcome event-out state-file save-state-async!]
-  (let [res-cell (volatile! nil)]
-    (swap! state-atom
-           (fn [st]
-             (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome st eff outcome)]
-               (vreset! res-cell c)
-               (:state c))))
-    (when-let [c @res-cell]
-      (doseq [ev (:stdout-events c)]
-        (when event-out (event-out ev)))
-      (when (and state-file save-state-async!)
-        (try-nil #(save-state-async! state-file @state-atom))))
-    @res-cell))
+  (when-let [c (state-root/swap-transition!
+                state-atom #(let [r (hub-dispatch/commit-keybox-bundle-fetch-outcome % eff outcome)] [(:state r) r]))]
+    (when event-out (run! event-out (:stdout-events c)))
+    (when (and state-file save-state-async!) (try-nil #(save-state-async! state-file @state-atom)))
+    c))
 
 (defn run-p2p-ring-tick!
   "Shared P2P ring maintenance tick for Node.js `node_main.cljs` and JVM `shell/light_node.clj`."
@@ -5196,77 +5023,53 @@
     (catch #?(:clj Exception :cljs :default) _
       (swap! state-atom core-infra/bump-diagnostic-counter :p2p-ring-tick-error))))
 
+(defn- ok-res? [r] (and (map? r) (true? (kget r "ok" :ok))))
+
 (defn submit-relay-envelopes-sequential!
   "CPS-capable sequential relay envelope submitter short-circuiting on first failure."
   [relay-url envs submit-one! on-done]
-  (letfn [(step [rem]
-            (if (empty? rem)
+  (letfn [(step [[e & more]]
+            (if-not e
               (on-done {:ok? true})
               (submit-one!
-               relay-url (first rem) {:timeout-ms 5000}
-               (fn [res]
-                 (let [ok? (and (map? res)
-                                (or (true? (:ok res))
-                                    (true? (get res "ok"))))]
-                   (if ok?
-                     (step (rest rem))
-                     (on-done {:ok? false
-                               :error (or (when (map? res) (kget res :error "error"))
-                                          "relay-send-failed")})))))))]
-    (step (vec envs))))
+               relay-url e {:timeout-ms 5000}
+               #(if (ok-res? %)
+                  (step more)
+                  (on-done {:ok? false :error (or (when (map? %) (kget % :error "error")) "relay-send-failed")})))))]
+    (step (seq envs))))
 
 (defn mirror-envelopes-to-relay!
-  "Mirrors non-P2P-direct envelopes to `relay-url` when primary transport is not `:http-relay`,
-   recording counted `:relay-mirror-failed` diagnostics on every failure (Rule 5).
-   When `fire-and-forget?` is true, submits asynchronously and invokes `(on-done false)` immediately;
-   otherwise waits for submissions and invokes `(on-done any-mirrored?)`."
+  "Mirrors non-P2P-direct envelopes to `relay-url` when primary transport is not `:http-relay`."
   ([relay-url conn-atom state-atom envs submit-one! on-done]
    (mirror-envelopes-to-relay! relay-url conn-atom state-atom envs submit-one! on-done false))
   ([relay-url conn-atom state-atom envs submit-one! on-done fire-and-forget?]
-   (if-not (and (string? relay-url)
-                (not (str/blank? relay-url))
-                (not= :http-relay (:transport @conn-atom)))
-     (on-done false)
-     (let [non-direct (vec (remove #(hub-dispatch/env-routing-hint % :p2p-direct?) envs))]
-       (if (empty? non-direct)
-         (on-done false)
-         (let [inc-fail! #(swap! state-atom update-in [:diagnostics :relay-mirror-failed] inc0)]
-           (if fire-and-forget?
-             (do
-               (doseq [env non-direct]
-                 (try
-                   (submit-one!
-                    relay-url env {:timeout-ms 5000}
-                    (fn [r]
-                      (when-not (and (map? r) (or (true? (get r "ok")) (true? (:ok r))))
-                        (inc-fail!))))
-                   (catch #?(:clj Exception :cljs :default) _ (inc-fail!))))
+   (let [non-direct (when (and (non-blank-str? relay-url) (not= :http-relay (:transport @conn-atom)))
+                      (seq (remove #(hub-dispatch/env-routing-hint % :p2p-direct?) envs)))]
+     (if-not non-direct
+       (on-done false)
+       (let [inc-fail! #(swap! state-atom update-in [:diagnostics :relay-mirror-failed] inc0)]
+         (if fire-and-forget?
+           (do (doseq [env non-direct]
+                 (try (submit-one! relay-url env {:timeout-ms 5000} #(when-not (ok-res? %) (inc-fail!)))
+                      (catch #?(:clj Exception :cljs :default) _ (inc-fail!))))
                (on-done false))
-             (letfn [(step [rem any-ok?]
-                       (if (empty? rem)
-                         (on-done (boolean any-ok?))
-                         (let [failed-sync? (volatile! false)]
-                           (try
-                             (submit-one!
-                              relay-url (first rem) {:timeout-ms 5000}
-                              (fn [r]
-                                (let [ok? (boolean (and (map? r)
-                                                        (or (true? (get r "ok")) (true? (:ok r)))))]
-                                  (when-not ok? (inc-fail!))
-                                  (step (rest rem) (or any-ok? ok?)))))
-                             (catch #?(:clj Exception :cljs :default) _
-                               (vreset! failed-sync? true)))
-                           (when @failed-sync?
-                             (inc-fail!)
-                             (step (rest rem) any-ok?)))))]
-               (step non-direct false)))))))))
+           (letfn [(step [[env & more] any-ok?]
+                     (if-not env
+                       (on-done (boolean any-ok?))
+                       (let [failed? (volatile! false)]
+                         (try
+                           (submit-one! relay-url env {:timeout-ms 5000}
+                                        #(let [ok? (ok-res? %)]
+                                           (when-not ok? (inc-fail!))
+                                           (step more (or any-ok? ok?))))
+                           (catch #?(:clj Exception :cljs :default) _ (vreset! failed? true)))
+                         (when @failed? (inc-fail!) (step more any-ok?)))))]
+             (step non-direct false))))))))
 
 (defn trusted-root-boot-error-payload
   "Canonical JSON diagnostic payload emitted when boot trusted-root verification fails closed."
   [err-code tr-boot]
-  {"ok" false
-   "event" "diagnose"
-   "reason" (name err-code)
+  {"ok" false "event" "diagnose" "reason" (name err-code)
    "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
    "lkg_available" (boolean (:lkg-available? tr-boot))})
 
@@ -5277,16 +5080,13 @@
 (defn read-existing-lock-holder
   "Extracts `{:pid :token :timestamp-ms}` from parsed `serve.lock` EDN and/or `control.json` map."
   [lock-info ctrl-info]
-  (let [raw-pid (or (when (map? lock-info) (:pid lock-info))
-                    (when (map? ctrl-info) (kget ctrl-info "pid" :pid)))
+  (let [lm (when (map? lock-info) lock-info)
+        raw-pid (or (:pid lm) (when (map? ctrl-info) (kget ctrl-info "pid" :pid)))
         pid-num (when (some? raw-pid)
-                  #?(:clj (try (Long/parseLong (str raw-pid)) (catch Exception _ nil))
-                     :cljs (let [n (js/Number raw-pid)]
-                             (when (and (js/Number.isFinite n) (pos? n)) (long n)))))]
-    (when (or (map? lock-info) (some? pid-num))
-      {:pid pid-num
-       :token (when (map? lock-info) (:token lock-info))
-       :timestamp-ms (when (map? lock-info) (:timestamp-ms lock-info))})))
+                  #?(:clj (try-nil #(Long/parseLong (str raw-pid)))
+                     :cljs (let [n (js/Number raw-pid)] (when (and (js/Number.isFinite n) (pos? n)) (long n)))))]
+    (when (or lm (some? pid-num))
+      {:pid pid-num :token (:token lm) :timestamp-ms (:timestamp-ms lm)})))
 
 (defn acquire-serve-lock!
   "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner

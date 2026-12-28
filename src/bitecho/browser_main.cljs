@@ -3312,14 +3312,17 @@
    (let [na (active-na node-atom)
          opts-map (js-opts->map opts)
          target-url (or (browser/kget opts-map :target-url :targetUrl) "rtc://default")
+         rec! #(ln-shared/record-conn-diagnostic! na (or (:code %) (:reason %) :conn-diagnose) %)
          [new-conn effects] (browser/transition-conn (:conn @na)
                                                      {:type :dial :target-url target-url})]
      (swap! na assoc :conn new-conn)
-     (ln-shared/apply-shell-lifecycle-event! na (:peer-id @na) {:type :dial-start})
+     (ln-shared/apply-shell-lifecycle-event! na (:peer-id @na) {:type :dial-start}
+                                             {:on-diagnose! rec!})
      (kernel-exec/exec-effects!
       effects
-      {:diagnose (constantly nil)
-       :close-transport #(when-let [t (:transport %)] (.close t))})
+      {:diagnose rec!
+       :close-transport #(when-let [t (:transport %)] (.close t))}
+      {:on-diagnose! rec!})
      (clj->js {:conn (get-status na)
                :effects effects}))))
 
