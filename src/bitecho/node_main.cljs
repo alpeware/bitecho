@@ -2587,7 +2587,7 @@
                                      (let [parsed (parse-json-safe resp-body)
                                            res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
                                            decoded (when (string? res-hex)
-                                                     (try (fressian/decode-wire (basalt/hex->bytes res-hex))
+                                                     (try (transport-rpc/decode-rpc-res-wire (basalt/hex->bytes res-hex))
                                                           (catch :default _ nil)))]
                                        (cond
                                          (and (map? decoded) (:ok? (transport-rpc/validate-rpc-res decoded)))

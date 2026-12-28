@@ -309,15 +309,11 @@
       (is (<= (count (:result-str r)) 1024))
       (is (not (clojure.string/includes? (:result-str r) "SUPERSECRET1234567890")))))
 
-  (testing "PR 2 wire framing: BPR1 encode/decode round-trips peer-rpc frames and ignores normal chat text"
-    (let [req {:bitecho/type :peer-rpc-req :req-id "req-1" :op :status :ts-ms 12345}
-          wire (peer-rpc/encode-peer-rpc-frame req)
-          decoded (peer-rpc/decode-peer-rpc-frame wire)]
-      (is (string? wire))
-      (is (clojure.string/starts-with? wire "BPR1:"))
-      (is (= req decoded))
-      (is (nil? (peer-rpc/decode-peer-rpc-frame "Hello normal chat message!")))
-      (is (nil? (peer-rpc/decode-peer-rpc-frame "BPR1:{:not-a-valid-type true}")))))
+  (testing "W3-B canonical v2 wire framing: encode/decode round-trips peer-rpc frames and ignores normal chat text / legacy BPR1:"
+    (let [decoded (peer-rpc/decode-peer-rpc-v2-bytes
+                   (peer-rpc/encode-peer-rpc-v2-bytes {:bitecho/type :peer-rpc-req :req-id "req-1" :op :status :ts-ms 12345 :payload {}}))]
+      (is (= [:peer-rpc-req "req-1" :status 12345] [(:bitecho/type decoded) (:req-id decoded) (:op decoded) (:ts-ms decoded)]))
+      (is (= [nil nil] (mapv peer-rpc/decode-peer-rpc-v2-bytes ["Hello normal chat message!" "BPR1:{:not-a-valid-type true}"])))))
 
   (testing "Gate HH-4a (V-HH4-4): SCI REPL :classes {} lockdown and expanded :deny symbols"
     (doseq [expr ["(System/exit 1)"

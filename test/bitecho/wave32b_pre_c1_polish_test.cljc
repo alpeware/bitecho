@@ -4,7 +4,6 @@
    2. `light_node_shared.cljc` (`31B L2`) monotonic `:seq` replay guard on `apply-config-pointer-env2-override`.
    3. `light_node/cli.cljc` (`31B L1`) CLI `--help` wired to `flags/active-cli-flag-names` (hiding unwired pin flags)."
   (:require [bitecho.config.flags :as flags]
-            [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -18,52 +17,21 @@
 ;; =============================================================================
 
 (deftest hub-common-v1-compat-bounded-decode-test
-  (testing "accepts legitimate v1 payloads exceeding strict v2 4096-node / 1024-coll caps"
-    (let [large-vec (vec (range 2500))
-          payload {:type :chain-state-sync
-                   :epoch 345389
-                   :items large-vec
-                   :sym-val 'bitecho/v1-sym}
-          ba (hub-common/freeze-payload payload)
-          res (hub-common/thaw-payload-detailed ba)]
-      (is (true? (:ok? res)) (str "Expected v1-compat decode to succeed, got: " (pr-str res)))
-      (is (= 345389 (get-in res [:value :epoch])))
-      (is (= 2500 (count (get-in res [:value :items]))))
-      (is (= 'bitecho/v1-sym (get-in res [:value :sym-val])))))
-
-  (testing "still strictly blocks depth bombs (>64) and emits counted :diagnose"
-    (let [deep-payload (reduce (fn [acc _] [acc]) :leaf (range 75))
-          ba (hub-common/freeze-payload deep-payload)
-          res (hub-common/thaw-payload-detailed ba)]
-      (is (false? (:ok? res)))
-      (is (= :wire-depth-exceeded (:error res)))
-      (is (= :diagnose (get-in res [:diagnose :type])))
-      (is (= :wire-depth-exceeded (get-in res [:diagnose :reason])))))
-
-  (testing "explicit caller opts override (e.g. strict v2 bounds) remain respected"
-    (let [medium-vec (vec (range 1200))
-          ba (hub-common/freeze-payload {:items medium-vec})
-          res-strict-v2 (hub-common/thaw-payload-detailed ba fressian/default-bounded-decode-opts)
-          res-coll-cap (hub-common/thaw-payload-detailed ba {:max-collection-len 1024})]
-      (is (false? (:ok? res-strict-v2)))
-      (is (contains? #{:wire-collection-len-exceeded :env2-forbidden-wire-backref}
-                     (:error res-strict-v2)))
-      (is (false? (:ok? res-coll-cap)))
-      (is (= :wire-collection-len-exceeded (:error res-coll-cap)))))
-
-  (testing "generative (Rule 1): arbitrary v1 maps round-trip through freeze-payload -> thaw-payload-detailed"
-    (let [gen-v1-map (gen/hash-map
-                      :type (gen/elements [:broadcast :query-chain-state :sync-reply :ping])
-                      :epoch (gen/choose 0 500000)
-                      :entries (gen/vector (gen/choose 0 10000) 0 40)
-                      :tag (gen/elements ["v1" "devnet" "bitecho.org/dev"]))
+  (testing "W3-B strict v2 bounded decode rejects oversized collections/depth bombs and round-trips canonical maps"
+    (let [deep-res (hub-common/thaw-payload-detailed (hub-common/freeze-payload (reduce (fn [acc _] [acc]) :leaf (range 40))))
+          big-res (hub-common/thaw-payload-detailed (hub-common/freeze-payload {:items (vec (range 1200))}))]
+      (is (= :wire-depth-exceeded (:error deep-res)))
+      (is (= :wire-collection-len-exceeded (:error big-res))))
+    (let [gen-map (gen/hash-map
+                   :type (gen/elements [:broadcast :query-chain-state :sync-reply :ping])
+                   :epoch (gen/choose 0 500000)
+                   :entries (gen/vector (gen/choose 0 10000) 0 40)
+                   :tag (gen/elements ["v2" "devnet" "bitecho.org/dev"]))
           result (tc/quick-check
                   30
-                  (prop/for-all [m gen-v1-map]
-                                (let [ba (hub-common/freeze-payload m)
-                                      res (hub-common/thaw-payload-detailed ba)]
-                                  (and (true? (:ok? res))
-                                       (= m (:value res))))))]
+                  (prop/for-all [m gen-map]
+                                (let [res (hub-common/thaw-payload-detailed (hub-common/freeze-payload m))]
+                                  (and (true? (:ok? res)) (= m (:value res))))))]
       (is (:pass? result) (pr-str result)))))
 
 ;; =============================================================================

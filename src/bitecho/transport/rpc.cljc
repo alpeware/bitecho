@@ -110,9 +110,11 @@
 (defn- fail-diagnose
   [error extra]
   (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason error} extra)]
-    {:ok? false
-     :error error
-     :diagnose diag}))
+    {:ok? false :error error :diagnose diag}))
+
+(defn- bump-diag
+  ([st k] (update-in st [:diagnostics k] (fnil inc 0)))
+  ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
 
 (defn- byte-array?
   [x]
@@ -130,98 +132,52 @@
    + SHA-256(:bytes) == :cid, zero partial reassembly buffers), `:pointer-put`, and `:pointer-get`.
    Fails closed with counted `:diagnose`."
   [req]
-  (cond
-    (not (map? req))
+  (if-not (map? req)
     (fail-diagnose :invalid-rpc-frame {:detail "not-a-map"})
-
-    (not= :rpc-req (:type req))
-    (fail-diagnose :invalid-rpc-frame {:detail "expected-type-rpc-req" :got (:type req)})
-
-    (or (not (string? (:req-id req))) (str/blank? (:req-id req)))
-    (fail-diagnose :missing-rpc-req-id {})
-
-    (not (contains? supported-rpc-ops (:op req)))
-    (fail-diagnose :unsupported-rpc-op {:op (:op req)})
-
-    (not (map? (:payload req)))
-    (fail-diagnose :invalid-rpc-payload {:op (:op req)})
-
-    (= :blob-get-chunk (:op req))
-    (let [{:keys [cid offset length]} (:payload req)]
+    (let [{:keys [type req-id op payload]} req]
       (cond
-        (not (hex64? cid))
-        (fail-diagnose :invalid-chunk-cid {:cid cid})
-
-        (or (not (integer? offset)) (neg? (long offset)))
-        (fail-diagnose :invalid-chunk-range {:offset offset :length length})
-
-        (or (not (integer? length)) (<= (long length) 0))
-        (fail-diagnose :invalid-chunk-range {:offset offset :length length})
-
-        (> (long length) max-blob-chunk-bytes)
-        (fail-diagnose :chunk-length-exceeds-mtu
-                       {:length (long length) :max-bytes max-blob-chunk-bytes})
-
-        :else
-        {:ok? true :req req}))
-
-    (= :blob-put-chunk (:op req))
-    (let [{:keys [cid bytes]} (:payload req)]
-      (cond
-        (not (hex64? cid))
-        (fail-diagnose :invalid-chunk-cid {:cid cid})
-
-        (or (not (byte-array? bytes)) (<= (byte-array-len bytes) 0))
-        (fail-diagnose :invalid-chunk-bytes {:cid cid})
-
-        (> (byte-array-len bytes) max-blob-chunk-bytes)
-        (fail-diagnose :chunk-length-exceeds-mtu
-                       {:cid cid
-                        :length (byte-array-len bytes)
-                        :max-bytes max-blob-chunk-bytes})
-
-        (not= (str/lower-case cid)
-              (str/lower-case (crypto/sha256-hex bytes)))
-        (fail-diagnose :chunk-cid-mismatch
-                       {:cid (str/lower-case cid)
-                        :length (byte-array-len bytes)})
-
-        :else
-        {:ok? true :req req}))
-
-    (= :pointer-put (:op req))
-    (let [{:keys [pointer]} (:payload req)]
-      (if (map? pointer)
-        {:ok? true :req req}
-        (fail-diagnose :invalid-pointer-payload {:op :pointer-put})))
-
-    (= :pointer-get (:op req))
-    (let [{:keys [path]} (:payload req)]
-      (if (and (string? path) (not (str/blank? path)))
-        {:ok? true :req req}
-        (fail-diagnose :invalid-pointer-query {:op :pointer-get :path path})))
-
-    :else
-    {:ok? true :req req}))
+        (not= :rpc-req type) (fail-diagnose :invalid-rpc-frame {:detail "expected-type-rpc-req" :got type})
+        (or (not (string? req-id)) (str/blank? req-id)) (fail-diagnose :missing-rpc-req-id {})
+        (not (supported-rpc-ops op)) (fail-diagnose :unsupported-rpc-op {:op op})
+        (not (map? payload)) (fail-diagnose :invalid-rpc-payload {:op op})
+        (= :blob-get-chunk op)
+        (let [{:keys [cid offset length]} payload]
+          (cond
+            (not (hex64? cid)) (fail-diagnose :invalid-chunk-cid {:cid cid})
+            (or (not (integer? offset)) (neg? (long offset)) (not (integer? length)) (<= (long length) 0))
+            (fail-diagnose :invalid-chunk-range {:offset offset :length length})
+            (> (long length) max-blob-chunk-bytes)
+            (fail-diagnose :chunk-length-exceeds-mtu {:length (long length) :max-bytes max-blob-chunk-bytes})
+            :else {:ok? true :req req}))
+        (= :blob-put-chunk op)
+        (let [{:keys [cid bytes]} payload
+              blen (when (byte-array? bytes) (byte-array-len bytes))]
+          (cond
+            (not (hex64? cid)) (fail-diagnose :invalid-chunk-cid {:cid cid})
+            (or (nil? blen) (<= blen 0)) (fail-diagnose :invalid-chunk-bytes {:cid cid})
+            (> blen max-blob-chunk-bytes)
+            (fail-diagnose :chunk-length-exceeds-mtu {:cid cid :length blen :max-bytes max-blob-chunk-bytes})
+            (not= (str/lower-case cid) (str/lower-case (crypto/sha256-hex bytes)))
+            (fail-diagnose :chunk-cid-mismatch {:cid (str/lower-case cid) :length blen})
+            :else {:ok? true :req req}))
+        (= :pointer-put op)
+        (if (map? (:pointer payload)) {:ok? true :req req} (fail-diagnose :invalid-pointer-payload {:op :pointer-put}))
+        (= :pointer-get op)
+        (let [p (:path payload)]
+          (if (and (string? p) (not (str/blank? p))) {:ok? true :req req} (fail-diagnose :invalid-pointer-query {:op :pointer-get :path p})))
+        :else {:ok? true :req req}))))
 
 (defn validate-rpc-res
   "Validates a `:rpc-res` frame."
   [res]
-  (cond
-    (not (map? res))
+  (if-not (map? res)
     (fail-diagnose :invalid-rpc-response {:detail "not-a-map"})
-
-    (not= :rpc-res (:type res))
-    (fail-diagnose :invalid-rpc-response {:detail "expected-type-rpc-res" :got (:type res)})
-
-    (or (not (string? (:req-id res))) (str/blank? (:req-id res)))
-    (fail-diagnose :missing-rpc-req-id {})
-
-    (not (boolean? (:ok? res)))
-    (fail-diagnose :invalid-rpc-response {:detail "missing-ok-bool"})
-
-    :else
-    {:ok? true :res res}))
+    (let [{:keys [type req-id ok?]} res]
+      (cond
+        (not= :rpc-res type) (fail-diagnose :invalid-rpc-response {:detail "expected-type-rpc-res" :got type})
+        (or (not (string? req-id)) (str/blank? req-id)) (fail-diagnose :missing-rpc-req-id {})
+        (not (boolean? ok?)) (fail-diagnose :invalid-rpc-response {:detail "missing-ok-bool"})
+        :else {:ok? true :res res}))))
 
 ;; =============================================================================
 ;; 2b. Canonical JSON Wire Serialization / Deserialization (H2.3)
@@ -291,28 +247,26 @@
     (sequential? v) (mapv keywordize-json-keys v)
     :else v))
 
+(defn- get-any-key
+  [m & ks]
+  (some #(when (contains? m %) (get m %)) ks))
+
 (defn json-map->rpc-req
   "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-req` frame,
    recursively keywordizing `:payload` and `:voucher` maps (BIP-039 Wave C H1)."
   [raw]
   (when (map? raw)
-    (let [get-any (fn [& ks] (some #(get raw %) ks))
-          raw-op (get-any :op "op")
-          op-kw (cond
-                  (keyword? raw-op) raw-op
-                  (and (string? raw-op) (not (str/blank? raw-op))) (keyword (str/replace raw-op #"_" "-"))
-                  :else nil)
-          req-id (get-any :req-id :req_id "req_id" "req-id")
-          raw-payload (or (get-any :payload "payload") {})
-          payload (if (map? raw-payload) (keywordize-json-keys raw-payload) raw-payload)
-          raw-voucher (get-any :voucher "voucher")
-          voucher (if (map? raw-voucher) (keywordize-json-keys raw-voucher) raw-voucher)
-          raw-payment (get-any :payment "payment")]
+    (let [raw-op (get-any-key raw :op "op")
+          req-id (get-any-key raw :req-id :req_id "req_id" "req-id")
+          raw-payload (or (get-any-key raw :payload "payload") {})
+          raw-voucher (get-any-key raw :voucher "voucher")
+          raw-payment (get-any-key raw :payment "payment")]
       (cond-> {:type :rpc-req
                :req-id (if (some? req-id) (str req-id) "")
-               :op op-kw
-               :payload payload}
-        (some? voucher) (assoc :voucher voucher)
+               :op (cond (keyword? raw-op) raw-op
+                         (and (string? raw-op) (not (str/blank? raw-op))) (keyword (str/replace raw-op #"_" "-")))
+               :payload (if (map? raw-payload) (keywordize-json-keys raw-payload) raw-payload)}
+        (some? raw-voucher) (assoc :voucher (if (map? raw-voucher) (keywordize-json-keys raw-voucher) raw-voucher))
         (map? raw-payment) (assoc :payment raw-payment)))))
 
 (defn json-map->rpc-res
@@ -321,20 +275,17 @@
   [raw]
   (if-not (map? raw)
     (fail-diagnose :invalid-rpc-response {:detail "not-a-map"})
-    (let [get-any (fn [& ks]
-                    (some (fn [k] (when (contains? raw k) (get raw k))) ks))
-          req-id (get-any :req-id :req_id "req_id" "req-id")
-          ok-val (get-any :ok? :ok "ok" "ok?")
-          raw-data (or (get-any :data "data") {})
-          data (if (map? raw-data) (keywordize-json-keys raw-data) raw-data)
-          err-raw (get-any :error "error")
-          err-kw (cond
-                   (nil? err-raw) nil
-                   (keyword? err-raw) err-raw
-                   (and (string? err-raw) (not (str/blank? err-raw))) (keyword err-raw)
-                   :else :rpc-error)
-          res (make-rpc-res (or req-id "") (boolean ok-val) data err-kw)]
-      (validate-rpc-res res))))
+    (let [raw-data (or (get-any-key raw :data "data") {})
+          err-raw (get-any-key raw :error "error")]
+      (validate-rpc-res
+       (make-rpc-res
+        (or (get-any-key raw :req-id :req_id "req_id" "req-id") "")
+        (boolean (get-any-key raw :ok? :ok "ok" "ok?"))
+        (if (map? raw-data) (keywordize-json-keys raw-data) raw-data)
+        (cond (nil? err-raw) nil
+              (keyword? err-raw) err-raw
+              (and (string? err-raw) (not (str/blank? err-raw))) (keyword err-raw)
+              :else :rpc-error))))))
 
 ;; =============================================================================
 ;; 3. Tier 2 `:voucher` Cryptographic Spend-DAC Parity & Legacy HTTP Sunset (L3/L4)
@@ -368,21 +319,14 @@
   [voucher]
   (when (map? voucher)
     (let [m (normalize-voucher-keys voucher)
-          raw-ops (:allowed-ops m)
-          norm-ops (when (some? raw-ops) (into #{} (keep norm-kw-token) raw-ops))]
-      (cond-> {:dac-id (:dac-id m)
-               :type (norm-kw-token (:type m))
-               :issuer (:issuer m)
-               :holder (:holder m)
-               :cap (:cap m)
-               :issued-epoch (or (:issued-epoch m) 0)
-               :expiry-epoch (or (:expiry-epoch m) 0)
-               :spent (or (:spent m) 0)
-               :revoked? (boolean (if (contains? m :revoked?) (:revoked? m) (:revoked m)))
-               :signature (:signature m)}
-        (some? norm-ops) (assoc :allowed-ops norm-ops)
-        (some? (:nonce m)) (assoc :nonce (:nonce m))
-        (some? (:seq m)) (assoc :seq (:seq m))))))
+          raw-ops (:allowed-ops m)]
+      (cond-> (merge {:dac-id (:dac-id m) :type (norm-kw-token (:type m))
+                      :issuer (:issuer m) :holder (:holder m) :cap (:cap m)
+                      :issued-epoch (or (:issued-epoch m) 0) :expiry-epoch (or (:expiry-epoch m) 0)
+                      :spent (or (:spent m) 0) :signature (:signature m)
+                      :revoked? (boolean (if (contains? m :revoked?) (:revoked? m) (:revoked m)))}
+                     (select-keys m [:nonce :seq]))
+        (some? raw-ops) (assoc :allowed-ops (into #{} (keep norm-kw-token) raw-ops))))))
 
 (defn valid-rpc-voucher?
   "BIP-039 Wave D (L3) + BIP-038 Gate 4 (N4): Real cryptographic Spend-DAC validator
@@ -568,20 +512,16 @@
   (let [st (or ledger-state (init-voucher-ledger-state))
         chk (evaluate-rpc-voucher-check st req (assoc opts :defer? false))]
     (if-not (:ok? chk)
-      [(cond-> (update-in st [:diagnostics (:diag-key chk)] (fnil inc 0))
+      [(cond-> (bump-diag st (:diag-key chk))
          (:pruned-buckets chk) (assoc :seen-nullifiers-by-epoch (:pruned-buckets chk)))
        (:result chk)]
       [(cond-> (-> st
                    (assoc :seen-nullifiers-by-epoch
                           (assoc (:pruned-buckets chk) (:cur-ep chk) (conj (:epoch-seen chk) (:nullifier chk))))
                    (assoc-in [:spent (:dac-id chk)] (:next-spent chk))
-                   (update-in [:diagnostics :charged] (fnil inc 0)))
+                   (bump-diag :charged))
          (some? (:vseq chk)) (assoc-in [:seen-seq-hwm (:dac-id chk)] (:vseq chk)))
-       {:ok? true
-        :dac-id (:dac-id chk)
-        :epoch (:cur-ep chk)
-        :spent (:next-spent chk)
-        :remaining (:remaining chk)}])))
+       {:ok? true :dac-id (:dac-id chk) :epoch (:cur-ep chk) :spent (:next-spent chk) :remaining (:remaining chk)}])))
 
 (defn enforce-rpc-voucher-policy-pure
   "BIP-059 S0: 100% pure Sans-IO RPC voucher policy evaluator returning `[new-ledger-state result]`.
@@ -666,10 +606,8 @@
    When `:paid-reads-enabled?` is true, `/artifact/v1/blob/*` (Tier 2 paid blobs) is
    rejected fail-closed so legacy HTTP can never bypass `:voucher` checks."
   [path {:keys [paid-reads-enabled?]}]
-  (let [p (str (or path ""))]
-    (if (true? paid-reads-enabled?)
-      (boolean (some #(str/starts-with? p %) tier-1-core-protocol-legacy-prefixes))
-      true)))
+  (or (not (true? paid-reads-enabled?))
+      (boolean (some #(str/starts-with? (str path) %) tier-1-core-protocol-legacy-prefixes))))
 
 (def permanent-relay-tunnel-paths
   "BIP-039 Wave E (Gate 2): HTTP relay wire-tunnel endpoints permanently exempt
@@ -700,35 +638,16 @@
         is-legacy-proto? (and (not is-relay-tunnel?)
                               (boolean (some #(str/starts-with? p %) legacy-http-protocol-prefixes)))
         sunset-active? (or (true? legacy-http-sunset-enforced?)
-                           (and (integer? legacy-http-sunset-epoch)
-                                (integer? current-epoch)
-                                (>= (long current-epoch) (long legacy-http-sunset-epoch))))]
+                           (and (integer? legacy-http-sunset-epoch) (integer? current-epoch)
+                                (>= (long current-epoch) (long legacy-http-sunset-epoch))))
+        deny (fn [st err hint]
+               {:allowed? false :status st :error err :hint hint
+                :diagnose {:fx/type :fx/diagnose :type :diagnose :reason err :path p}})]
     (cond
-      (not is-legacy-proto?)
-      {:allowed? true :exempt? true}
-
-      sunset-active?
-      {:allowed? false
-       :status 410
-       :error :legacy-http-sunset
-       :hint "Legacy HTTP protocol routes are sunset; use POST /relay/v1/send (:rpc-req) or UDP wire RPC."
-       :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
-                  :reason :legacy-http-sunset
-                  :path p}}
-
-      (not (tier-1-legacy-http-allowed? p opts))
-      {:allowed? false
-       :status 402
-       :error :voucher-required
-       :hint "Use POST /relay/v1/send (:rpc-req) or UDP wire RPC with a signed Spend-DAC :voucher."
-       :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
-                  :reason :voucher-required
-                  :path p}}
-
-      :else
-      {:allowed? true :exempt? false})))
+      (not is-legacy-proto?) {:allowed? true :exempt? true}
+      sunset-active? (deny 410 :legacy-http-sunset "Legacy HTTP protocol routes are sunset; use POST /relay/v1/send (:rpc-req) or UDP wire RPC.")
+      (not (tier-1-legacy-http-allowed? p opts)) (deny 402 :voucher-required "Use POST /relay/v1/send (:rpc-req) or UDP wire RPC with a signed Spend-DAC :voucher.")
+      :else {:allowed? true :exempt? false})))
 
 ;; =============================================================================
 ;; 4. Pluggable Transport Route Selector (Zero HTTP Sockets When Wire Open)
@@ -744,35 +663,20 @@
   [{:keys [wire-open? http-url relay-only?]}]
   (cond
     (and (true? wire-open?) (not (true? relay-only?)))
-    {:route :wire
-     :http-sockets-opened 0}
-
+    {:route :wire :http-sockets-opened 0}
     (and (string? http-url) (not (str/blank? http-url)))
-    {:route :http
-     :endpoint (str (str/replace http-url #"/+$" "") "/relay/v1/send")
-     :http-sockets-opened 1
-     :legacy-sunset-releases legacy-http-sunset-releases}
-
+    {:route :http :endpoint (str (str/replace http-url #"/+$" "") "/relay/v1/send")
+     :http-sockets-opened 1 :legacy-sunset-releases legacy-http-sunset-releases}
     :else
-    {:route :none
-     :http-sockets-opened 0
-     :error :no-transport-available
-     :diagnose {:fx/type :fx/diagnose
-                :type :diagnose
-                :reason :no-transport-available}}))
+    {:route :none :http-sockets-opened 0 :error :no-transport-available
+     :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :no-transport-available}}))
 
 (defn make-http-fallback-diagnose
   "Pure Rule 5 counted diagnostic for wire -> HTTP fallback on `:chain-state` / `:statusz`."
   [op cause]
-  (let [reason (case op
-                 :statusz :statusz-http-fallback
-                 :chain-state :chain-state-http-fallback
-                 :rpc-http-fallback)]
-    {:fx/type :fx/diagnose
-     :type :diagnose
-     :reason reason
-     :op op
-     :cause (or cause :wire-unavailable)}))
+  {:fx/type :fx/diagnose :type :diagnose
+   :reason (case op :statusz :statusz-http-fallback :chain-state :chain-state-http-fallback :rpc-http-fallback)
+   :op op :cause (or cause :wire-unavailable)})
 
 (def ^:const default-max-relay-unchanged-ticks
   "Wave 11A (Axiom Binding M1): Maximum consecutive periodic relay chain-state sync ticks
@@ -799,61 +703,31 @@
         snap-gen (long (or snap-network-generation 1))
         local-gen (long (or local-network-generation 1))
         prev-unchanged (max 0 (long (or consecutive-unchanged 0)))
-        cap (max 1 (long (or max-unchanged-ticks default-max-relay-unchanged-ticks)))]
+        cap (max 1 (long (or max-unchanged-ticks default-max-relay-unchanged-ticks)))
+        stale (fn [detail next-u extra]
+                {:fresh? false :reason :relay-chain-state-stale-quorum :detail detail :next-unchanged next-u
+                 :diagnose (merge {:fx/type :fx/diagnose :type :diagnose :reason :relay-chain-state-stale-quorum
+                                   :detail detail :snap-finalized-epoch snap-ep :local-finalized-epoch local-ep}
+                                  extra)})]
     (cond
       (< snap-gen local-gen)
-      {:fresh? false
-       :reason :relay-chain-state-stale-quorum
-       :detail :network-generation-regression
-       :next-unchanged prev-unchanged
-       :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
-                  :reason :relay-chain-state-stale-quorum
-                  :detail :network-generation-regression
-                  :snap-network-generation snap-gen
-                  :local-network-generation local-gen
-                  :snap-finalized-epoch snap-ep
-                  :local-finalized-epoch local-ep}}
+      (stale :network-generation-regression prev-unchanged
+             {:snap-network-generation snap-gen :local-network-generation local-gen})
 
       (> snap-gen local-gen)
-      {:fresh? true
-       :next-unchanged 0
-       :diagnose nil}
+      {:fresh? true :next-unchanged 0 :diagnose nil}
 
       (and (pos? local-ep) (< snap-ep local-ep))
-      {:fresh? false
-       :reason :relay-chain-state-stale-quorum
-       :detail :epoch-regression
-       :next-unchanged prev-unchanged
-       :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
-                  :reason :relay-chain-state-stale-quorum
-                  :detail :epoch-regression
-                  :snap-finalized-epoch snap-ep
-                  :local-finalized-epoch local-ep}}
+      (stale :epoch-regression prev-unchanged nil)
 
       (and (pos? local-ep) (= snap-ep local-ep))
       (let [next-u (inc prev-unchanged)]
         (if (>= next-u cap)
-          {:fresh? false
-           :reason :relay-chain-state-stale-quorum
-           :detail :epoch-pinned
-           :next-unchanged next-u
-           :diagnose {:fx/type :fx/diagnose
-                      :type :diagnose
-                      :reason :relay-chain-state-stale-quorum
-                      :detail :epoch-pinned
-                      :snap-finalized-epoch snap-ep
-                      :local-finalized-epoch local-ep
-                      :consecutive-unchanged next-u}}
-          {:fresh? true
-           :next-unchanged next-u
-           :diagnose nil}))
+          (stale :epoch-pinned next-u {:consecutive-unchanged next-u})
+          {:fresh? true :next-unchanged next-u :diagnose nil}))
 
       :else
-      {:fresh? true
-       :next-unchanged 0
-       :diagnose nil})))
+      {:fresh? true :next-unchanged 0 :diagnose nil})))
 
 (defn choose-rpc-transport-order
   "Pure Sans-IO transport-preference planner for `:chain-state` and `:statusz` across
@@ -943,36 +817,22 @@
    timeout eviction, transport-reset fail-loud cleanup, and zero silent drops (Rules 4 & 5)."
   [state event]
   (let [st (or state (init-rpc-client-state))
-        cur-gen (long (or (:generation st) 1))]
+        cur-gen (long (or (:generation st) 1))
+        diag (fn [reason m] (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} m))]
     (case (:type event)
       :send-req
       (let [{:keys [req-id op route now-ms timeout-ms]} event
             rid (str req-id)]
         (if (contains? (:pending st) rid)
-          [(update-in st [:diagnostics :duplicate-req-id] (fnil inc 0))
-           [{:fx/type :fx/diagnose
-             :type :diagnose
-             :reason :duplicate-rpc-req-id
-             :req-id rid
-             :op op}]]
+          [(bump-diag st :duplicate-req-id) [(diag :duplicate-rpc-req-id {:req-id rid :op op})]]
           (let [now (long (or now-ms 0))
                 tout (long (or timeout-ms 15000))
-                route-key (if (= route :http) :http-routed :wire-routed)
                 st' (-> st
-                        (assoc-in [:pending rid] {:req-id rid
-                                                  :op op
-                                                  :route (or route :wire)
-                                                  :gen cur-gen
-                                                  :sent-ms now
-                                                  :deadline-ms (+ now tout)})
-                        (update-in [:diagnostics :sent] (fnil inc 0))
-                        (update-in [:diagnostics route-key] (fnil inc 0)))]
-            [st' [{:fx/type :fx/send
-                   :op :transmit-rpc
-                   :route (or route :wire)
-                   :gen cur-gen
-                   :req-id rid
-                   :rpc-op op}]])))
+                        (assoc-in [:pending rid] {:req-id rid :op op :route (or route :wire) :gen cur-gen
+                                                  :sent-ms now :deadline-ms (+ now tout)})
+                        (bump-diag :sent)
+                        (bump-diag (if (= route :http) :http-routed :wire-routed)))]
+            [st' [{:fx/type :fx/send :op :transmit-rpc :route (or route :wire) :gen cur-gen :req-id rid :rpc-op op}]])))
 
       :recv-res
       (let [raw-gen (:gen event)
@@ -980,93 +840,42 @@
             rid (str (:req-id res))]
         (cond
           (nil? raw-gen)
-          [(update-in st [:diagnostics :dropped] (fnil inc 0))
-           [{:fx/type :fx/diagnose
-             :type :diagnose
-             :reason :missing-rpc-gen
-             :req-id rid}]]
-
+          [(bump-diag st :dropped) [(diag :missing-rpc-gen {:req-id rid})]]
           (< (long raw-gen) cur-gen)
-          [(update-in st [:diagnostics :stale-ignored] (fnil inc 0))
-           [{:fx/type :fx/diagnose
-             :type :diagnose
-             :reason :stale-rpc-response
-             :req-id rid
-             :event-gen (long raw-gen)
-             :current-gen cur-gen}]]
-
+          [(bump-diag st :stale-ignored) [(diag :stale-rpc-response {:req-id rid :event-gen (long raw-gen) :current-gen cur-gen})]]
           (not (contains? (:pending st) rid))
-          [(update-in st [:diagnostics :dropped] (fnil inc 0))
-           [{:fx/type :fx/diagnose
-             :type :diagnose
-             :reason :unknown-rpc-req-id
-             :req-id rid
-             :gen (long raw-gen)}]]
-
+          [(bump-diag st :dropped) [(diag :unknown-rpc-req-id {:req-id rid :gen (long raw-gen)})]]
           :else
-          (let [entry (get-in st [:pending rid])
-                st' (-> st
-                        (update :pending dissoc rid)
-                        (update-in [:diagnostics :completed] (fnil inc 0)))]
-            [st' [{:fx/type :fx/emit
-                   :op :complete-rpc
-                   :req-id rid
-                   :rpc-op (:op entry)
-                   :gen cur-gen
-                   :res res}]])))
+          (let [entry (get-in st [:pending rid])]
+            [(-> st (update :pending dissoc rid) (bump-diag :completed))
+             [{:fx/type :fx/emit :op :complete-rpc :req-id rid :rpc-op (:op entry) :gen cur-gen :res res}]])))
 
       :tick-timeout
       (let [now (long (or (:now-ms event) 0))
             expired (filter (fn [[_ v]] (>= now (long (:deadline-ms v)))) (:pending st))]
         (if (empty? expired)
           [st []]
-          (let [expired-ids (mapv first expired)
-                st' (-> (reduce (fn [s rid] (update s :pending dissoc rid)) st expired-ids)
-                        (update-in [:diagnostics :timed-out] (fnil + 0) (count expired-ids)))
-                effs (vec (mapcat (fn [[rid entry]]
-                                    [{:fx/type :fx/emit
-                                      :op :complete-rpc
-                                      :req-id rid
-                                      :rpc-op (:op entry)
-                                      :gen (:gen entry)
-                                      :res (make-rpc-res rid false {} :rpc-timeout)}
-                                     {:fx/type :fx/diagnose
-                                      :type :diagnose
-                                      :reason :rpc-timeout
-                                      :req-id rid
-                                      :op (:op entry)}])
-                                  expired))]
-            [st' effs])))
+          (let [expired-ids (mapv first expired)]
+            [(-> (reduce (fn [s rid] (update s :pending dissoc rid)) st expired-ids)
+                 (bump-diag :timed-out (count expired-ids)))
+             (vec (mapcat (fn [[rid entry]]
+                            [{:fx/type :fx/emit :op :complete-rpc :req-id rid :rpc-op (:op entry)
+                              :gen (:gen entry) :res (make-rpc-res rid false {} :rpc-timeout)}
+                             (diag :rpc-timeout {:req-id rid :op (:op entry)})])
+                          expired))])))
 
       :transport-reset
       (let [reason (or (:reason event) :transport-reset)
             pending-entries (vec (:pending st))
-            next-gen (inc cur-gen)
-            st' (-> st
-                    (assoc :generation next-gen :pending {})
-                    (update-in [:diagnostics :reset-failed] (fnil + 0) (count pending-entries)))
-            effs (vec (mapcat (fn [[rid entry]]
-                                [{:fx/type :fx/emit
-                                  :op :complete-rpc
-                                  :req-id rid
-                                  :rpc-op (:op entry)
-                                  :gen cur-gen
-                                  :res (make-rpc-res rid false {} reason)}
-                                 {:fx/type :fx/diagnose
-                                  :type :diagnose
-                                  :reason :rpc-transport-reset
-                                  :req-id rid
-                                  :op (:op entry)
-                                  :old-gen cur-gen
-                                  :new-gen next-gen}])
-                              pending-entries))]
-        [st' effs])
+            next-gen (inc cur-gen)]
+        [(-> st (assoc :generation next-gen :pending {}) (bump-diag :reset-failed (count pending-entries)))
+         (vec (mapcat (fn [[rid entry]]
+                        [{:fx/type :fx/emit :op :complete-rpc :req-id rid :rpc-op (:op entry)
+                          :gen cur-gen :res (make-rpc-res rid false {} reason)}
+                         (diag :rpc-transport-reset {:req-id rid :op (:op entry) :old-gen cur-gen :new-gen next-gen})])
+                      pending-entries))])
 
-      [(update-in st [:diagnostics :dropped] (fnil inc 0))
-       [{:fx/type :fx/diagnose
-         :type :diagnose
-         :reason :unknown-rpc-client-event
-         :event-type (:type event)}]])))
+      [(bump-diag st :dropped) [(diag :unknown-rpc-client-event {:event-type (:type event)})]])))
 
 ;; =============================================================================
 ;; 6. Multisig Pointer Sender Authorization & Idempotent Storage Metering (Phase 2)
@@ -1739,87 +1548,60 @@
    Fails closed (`ex-info`) on missing or invalid `--storage-rpc-metering-mode` values (Axiom M1)."
   [argv]
   (let [v (vec (or argv []))
-        n (count v)]
-    (loop [i 0
-           result {}]
+        n (count v)
+        mk (fn [m] {:storage-rpc-enforce? (= m :enforce) :storage-rpc-metering-mode m})]
+    (loop [i 0 result {}]
       (if (>= i n)
         result
         (let [arg (str (nth v i))]
           (cond
-            (= arg "--storage-rpc-enforce")
-            (recur (inc i)
-                   {:storage-rpc-enforce? true
-                    :storage-rpc-metering-mode :enforce})
-
+            (= arg "--storage-rpc-enforce") (recur (inc i) (mk :enforce))
             (= arg "--storage-rpc-metering-mode")
             (if (>= (inc i) n)
               (throw (ex-info "Missing value for --storage-rpc-metering-mode (expected shadow or enforce)"
-                              {:error :invalid-storage-rpc-metering-mode
-                               :flag "--storage-rpc-metering-mode"}))
-              (let [raw (str/lower-case (str/trim (str (nth v (inc i)))))
-                    m (normalize-storage-metering-mode raw)]
-                (recur (+ i 2)
-                       {:storage-rpc-enforce? (= m :enforce)
-                        :storage-rpc-metering-mode m})))
-
+                              {:error :invalid-storage-rpc-metering-mode :flag "--storage-rpc-metering-mode"}))
+              (recur (+ i 2) (mk (normalize-storage-metering-mode (str/lower-case (str/trim (str (nth v (inc i)))))))))
             (str/starts-with? arg "--storage-rpc-metering-mode=")
-            (let [raw (str/lower-case (str/trim (subs arg (count "--storage-rpc-metering-mode="))))
-                  m (normalize-storage-metering-mode raw)]
-              (recur (inc i)
-                     {:storage-rpc-enforce? (= m :enforce)
-                      :storage-rpc-metering-mode m}))
-
-            :else
-            (recur (inc i) result)))))))
+            (recur (inc i) (mk (normalize-storage-metering-mode (str/lower-case (str/trim (subs arg (count "--storage-rpc-metering-mode=")))))))
+            :else (recur (inc i) result)))))))
 
 (defn storage-metering-status-summary
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4: Pure, bounded, CLJS `sorted-map`-safe projection
    of storage RPC metering state (and optional voucher ledger state) for `/statusz`
    telemetry export (Node + JVM parity). Emits zero voucher/signature/secret fields."
-  ([meter-state]
-   (storage-metering-status-summary meter-state nil nil))
-  ([meter-state policy]
-   (storage-metering-status-summary meter-state policy nil))
+  ([meter-state] (storage-metering-status-summary meter-state nil nil))
+  ([meter-state policy] (storage-metering-status-summary meter-state policy nil))
   ([meter-state policy voucher-ledger-state]
    (let [st (when (map? meter-state) meter-state)
-         diag (when (map? st) (safe-map-get st :diagnostics))
-         vdiag (when (map? voucher-ledger-state) (safe-map-get voucher-ledger-state :diagnostics))
+         diag (safe-map-get st :diagnostics)
+         vdiag (safe-map-get voucher-ledger-state :diagnostics)
          raw-mode (when (map? policy)
                     (or (when (true? (safe-map-get policy :storage-rpc-enforce?)) :enforce)
                         (safe-map-get policy :metering-mode)
                         (safe-map-get policy :storage-rpc-metering-mode)))
-         mode (if (or (= raw-mode :enforce) (= raw-mode "enforce")) :enforce :shadow)
-         nn (fn [v] (long (max 0 (long (if (number? v) v 0)))))
-         charged (nn (safe-map-get diag :charged))
-         shadow-logged (nn (safe-map-get diag :shadow-logged))
-         shadow-covered (nn (safe-map-get diag :shadow-covered))
-         idempotent-hits (nn (safe-map-get diag :idempotent-hits))
-         rejected-unpaid (nn (safe-map-get diag :rejected-insufficient))
-         total-requests (+ charged shadow-logged shadow-covered idempotent-hits rejected-unpaid)
-         dedupe-entries (long (if-let [sk (safe-map-get st :seen-keys)]
-                                (if (counted? sk) (count sk) 0)
-                                0))
-         voucher-ok (+ (nn (safe-map-get vdiag :charged))
-                       (nn (safe-map-get diag :voucher-auth-ok)))
-         voucher-failed (+ (nn (safe-map-get vdiag :invalid-voucher))
-                           (nn (safe-map-get vdiag :replayed))
-                           (nn (safe-map-get vdiag :cap-exceeded))
-                           (nn (safe-map-get diag :voucher-auth-failed)))
-         total-would-charge-ech (nn (safe-map-get diag :total-would-charge-ech))
-         total-charged-ech (nn (safe-map-get diag :total-charged-ech))]
+         mode (if (#{:enforce "enforce"} raw-mode) :enforce :shadow)
+         nn (fn [m k] (let [v (safe-map-get m k)] (long (max 0 (long (if (number? v) v 0))))))
+         charged (nn diag :charged)
+         shadow-logged (nn diag :shadow-logged)
+         shadow-covered (nn diag :shadow-covered)
+         idempotent-hits (nn diag :idempotent-hits)
+         rejected-unpaid (nn diag :rejected-insufficient)
+         sk (safe-map-get st :seen-keys)
+         total-would (nn diag :total-would-charge-ech)
+         total-charged (nn diag :total-charged-ech)]
      {:mode (name mode)
       :enforce_enabled (= mode :enforce)
-      :total_requests total-requests
+      :total_requests (+ charged shadow-logged shadow-covered idempotent-hits rejected-unpaid)
       :would_charge_count shadow-logged
       :charged_count charged
       :rejected_unpaid_count rejected-unpaid
       :dedupe_hits idempotent-hits
-      :dedupe_entries dedupe-entries
-      :voucher_auth_ok voucher-ok
-      :voucher_auth_failed voucher-failed
-      :total_would_charge_ech total-would-charge-ech
-      :total_charged_ech total-charged-ech
-      :total_ech_metered (if (= mode :enforce) total-charged-ech total-would-charge-ech)})))
+      :dedupe_entries (long (if (counted? sk) (count sk) 0))
+      :voucher_auth_ok (+ (nn vdiag :charged) (nn diag :voucher-auth-ok))
+      :voucher_auth_failed (+ (nn vdiag :invalid-voucher) (nn vdiag :replayed) (nn vdiag :cap-exceeded) (nn diag :voucher-auth-failed))
+      :total_would_charge_ech total-would
+      :total_charged_ech total-charged
+      :total_ech_metered (if (= mode :enforce) total-charged total-would)})))
 
 (defn- sender-prefix
   [sender]
@@ -1877,74 +1659,41 @@
         max-entries (:max-dedupe-entries policy)]
     (cond
       idempotent-hit?
-      [(if commit?
-         (update-in st [:diagnostics :idempotent-hits] (fnil inc 0))
-         st)
-       {:ok? true
-        :mode mode
-        :idempotent-hit? true
-        :charged-ech 0
-        :would-charge-ech 0}]
+      [(if commit? (bump-diag st :idempotent-hits) st)
+       {:ok? true :mode mode :idempotent-hit? true :charged-ech 0 :would-charge-ech 0}]
 
       (= mode :shadow)
       (let [would-charge (if covered-by-voucher? 0 raw-cost)
-            diag {:fx/type :fx/diagnose
-                  :type :diagnose
-                  :reason :storage-rpc-meter-shadow
-                  :op op
-                  :sender-prefix (sender-prefix norm-sender)
-                  :cid norm-cid
-                  :would-charge-ech would-charge
-                  :voucher-verified? v-ok?
-                  :idempotent-hit? false}
+            diag {:fx/type :fx/diagnose :type :diagnose :reason :storage-rpc-meter-shadow
+                  :op op :sender-prefix (sender-prefix norm-sender) :cid norm-cid
+                  :would-charge-ech would-charge :voucher-verified? v-ok? :idempotent-hit? false}
             st' (if commit?
                   (cond-> (record-dedupe-key st dedupe-key max-entries)
-                    v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0))
-                    v-failed? (update-in [:diagnostics :voucher-auth-failed] (fnil inc 0))
-                    covered-by-voucher? (update-in [:diagnostics :shadow-covered] (fnil inc 0))
-                    (not covered-by-voucher?) (-> (update-in [:diagnostics :shadow-logged] (fnil inc 0))
-                                                  (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost)))
+                    v-ok? (bump-diag :voucher-auth-ok)
+                    v-failed? (bump-diag :voucher-auth-failed)
+                    covered-by-voucher? (bump-diag :shadow-covered)
+                    (not covered-by-voucher?) (-> (bump-diag :shadow-logged) (bump-diag :total-would-charge-ech raw-cost)))
                   st)]
-        [st' {:ok? true
-              :mode :shadow
-              :idempotent-hit? false
-              :charged-ech 0
-              :would-charge-ech would-charge
-              :voucher-verified? v-ok?
-              :diagnose diag}])
+        [st' {:ok? true :mode :shadow :idempotent-hit? false :charged-ech 0
+              :would-charge-ech would-charge :voucher-verified? v-ok? :diagnose diag}])
 
       :else
       (if (or v-failed? (< bal raw-cost))
-        [(cond-> (update-in st [:diagnostics :rejected-insufficient] (fnil inc 0))
-           v-failed? (update-in [:diagnostics :voucher-auth-failed] (fnil inc 0)))
+        [(cond-> (bump-diag st :rejected-insufficient) v-failed? (bump-diag :voucher-auth-failed))
          (fail-diagnose :storage-voucher-insufficient
-                        {:op op
-                         :sender-prefix (sender-prefix norm-sender)
-                         :cid norm-cid
-                         :required-ech raw-cost
-                         :balance-ech bal
-                         :voucher-failed? v-failed?})]
+                        {:op op :sender-prefix (sender-prefix norm-sender) :cid norm-cid
+                         :required-ech raw-cost :balance-ech bal :voucher-failed? v-failed?})]
         (let [split-res (when (map? (:split-policy policy))
-                          (phys-receipt/split-rollup-charge
-                           raw-cost
-                           (:split-policy policy)
-                           {:asset-id (or (:asset-id policy) :ECHO)}))
+                          (phys-receipt/split-rollup-charge raw-cost (:split-policy policy) {:asset-id (or (:asset-id policy) :ECHO)}))
               split-invalid? (and (map? split-res) (false? (:ok? split-res)))]
           [(if commit?
              (cond-> (-> (record-dedupe-key st dedupe-key max-entries)
-                         (update-in [:diagnostics :charged] (fnil inc 0))
-                         (update-in [:diagnostics :total-charged-ech] (fnil + 0) raw-cost)
-                         (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
-               v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0))
-               split-invalid? (update-in [:diagnostics :invalid-receipt-split-policy] (fnil inc 0)))
-             (cond-> st
-               split-invalid? (update-in [:diagnostics :invalid-receipt-split-policy] (fnil inc 0))))
-           (cond-> {:ok? true
-                    :mode :enforce
-                    :idempotent-hit? false
-                    :charged-ech raw-cost
-                    :would-charge-ech raw-cost
-                    :voucher-verified? v-ok?}
+                         (bump-diag :charged) (bump-diag :total-charged-ech raw-cost) (bump-diag :total-would-charge-ech raw-cost))
+               v-ok? (bump-diag :voucher-auth-ok)
+               split-invalid? (bump-diag :invalid-receipt-split-policy))
+             (cond-> st split-invalid? (bump-diag :invalid-receipt-split-policy)))
+           (cond-> {:ok? true :mode :enforce :idempotent-hit? false
+                    :charged-ech raw-cost :would-charge-ech raw-cost :voucher-verified? v-ok?}
              (some? split-res)
              (assoc :receipt-split split-res))])))))
 
@@ -1970,48 +1719,32 @@
   [transport req ctx]
   (let [v (validate-rpc-req req)]
     (if-not (:ok? v)
-      (assoc (make-rpc-res (or (:req-id req) "") false {} (:error v))
-             :diagnose (:diagnose v))
-      (let [op (:op req)
-            verified-sender (norm-identity-str (or (get-in ctx [:auth-ctx :sender])
-                                                   (:verified-sender ctx)))
-            require-sender? (or (true? (:require-verified-sender? ctx))
-                                (contains? ctx :auth-ctx))
+      (assoc (make-rpc-res (or (:req-id req) "") false {} (:error v)) :diagnose (:diagnose v))
+      (let [{:keys [req-id op payload voucher payment]} req
+            ac (:auth-ctx ctx)
+            verified-sender (norm-identity-str (or (:sender ac) (:verified-sender ctx)))
             auth-ctx {:sender verified-sender
-                      :principal-id (or (get-in ctx [:auth-ctx :principal-id])
-                                        (:verified-principal-id ctx))
-                      :trusted-socket-addr (or (get-in ctx [:auth-ctx :trusted-socket-addr])
-                                               (:trusted-socket-addr ctx))
-                      :transport transport
-                      :req-id (:req-id req)
-                      :voucher (:voucher req)
-                      :payment (:payment req)
-                      :now-ms (or (get-in ctx [:auth-ctx :now-ms])
-                                  (:now-ms ctx))
-                      :complete-now-ms (or (get-in ctx [:auth-ctx :complete-now-ms])
-                                           (:complete-now-ms ctx))}]
-        (if (and require-sender?
-                 (contains? mutating-storage-rpc-ops op)
-                 (nil? verified-sender))
+                      :principal-id (or (:principal-id ac) (:verified-principal-id ctx))
+                      :trusted-socket-addr (or (:trusted-socket-addr ac) (:trusted-socket-addr ctx))
+                      :transport transport :req-id req-id :voucher voucher :payment payment
+                      :now-ms (or (:now-ms ac) (:now-ms ctx))
+                      :complete-now-ms (or (:complete-now-ms ac) (:complete-now-ms ctx))}]
+        (if (and (or (true? (:require-verified-sender? ctx)) (contains? ctx :auth-ctx))
+                 (mutating-storage-rpc-ops op) (nil? verified-sender))
           (let [err (fail-diagnose :rpc-unverified-sender {:op op :transport transport})]
-            (assoc (make-rpc-res (:req-id req) false {} (:error err))
-                   :diagnose (:diagnose err)))
+            (assoc (make-rpc-res req-id false {} (:error err)) :diagnose (:diagnose err)))
           (let [vp (enforce-rpc-voucher-policy transport req (assoc ctx :verified-sender verified-sender))]
             (if-not (:ok? vp)
-              (assoc (make-rpc-res (:req-id req) false {} (:error vp))
-                     :diagnose (:diagnose vp))
+              (assoc (make-rpc-res req-id false {} (:error vp)) :diagnose (:diagnose vp))
               (let [handler (get-in ctx [:handlers op])]
                 (if-not (fn? handler)
-                  (assoc (make-rpc-res (:req-id req) false {} :rpc-handler-not-configured)
-                         :diagnose {:fx/type :fx/diagnose
-                                    :type :diagnose
-                                    :reason :rpc-handler-not-configured
-                                    :op op})
-                  (let [hres (invoke-rpc-handler handler (:payload req) auth-ctx)]
+                  (assoc (make-rpc-res req-id false {} :rpc-handler-not-configured)
+                         :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :rpc-handler-not-configured :op op})
+                  (let [hres (invoke-rpc-handler handler payload auth-ctx)]
                     (if (:ok? hres)
-                      (cond-> (make-rpc-res (:req-id req) true (:data hres) nil)
+                      (cond-> (make-rpc-res req-id true (:data hres) nil)
                         (:settlement-receipt hres) (assoc :settlement-receipt (:settlement-receipt hres)))
-                      (cond-> (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed))
+                      (cond-> (make-rpc-res req-id false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed))
                         (:diagnose hres) (assoc :diagnose (:diagnose hres))))))))))))))
 
 (defn- normalize-rpc-ctx-handlers
@@ -2041,6 +1774,34 @@
       :else nil)
     (catch #?(:clj Throwable :cljs :default) _ nil)))
 
+(defn encode-rpc-res-v2-bytes
+  "BIP-060 W3-B: Encodes `:rpc-res` into canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes."
+  ([rpc-res] (encode-rpc-res-v2-bytes rpc-res nil))
+  ([rpc-res opts]
+   (let [req-id (let [s (str (or (:req-id rpc-res) ""))] (if (str/blank? s) "unknown" s))
+         op (let [o (or (:op opts) (:op rpc-res) :rpc-reply)] (if (keyword? o) o (keyword (str o))))]
+     (env2/canonical-envelope-v2-bytes
+      {:v 2 :t :rpc/reply :id req-id :net (or (:net opts) env2/default-net-uri)
+       :to {:kind :peer :id (or (:to-id opts) "client")}
+       :body (merge {:in-reply-to req-id :op op :ok? (boolean (:ok? rpc-res))}
+                    (select-keys rpc-res [:data :error :settlement-receipt :diagnose]))}))))
+
+(defn decode-rpc-res-wire
+  "BIP-060 W3-B: Decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes (or bounded N-1 `:rpc-res`)."
+  [raw-bytes]
+  (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
+    (let [{:keys [ok? envelope]} (env2/decode-envelope-v2-wire raw-bytes {:class :cas-chunk})]
+      (if (and ok? (= :rpc/reply (:t envelope)))
+        (let [b (:body envelope)
+              res (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (get b :data {}) (:error b))
+                         (select-keys b [:settlement-receipt :diagnose]))]
+          (when (:ok? (validate-rpc-res res)) res))
+        (let [{v :value raw-ok? :ok?} (fressian/decode-wire-bounded
+                                       raw-bytes
+                                       (assoc fressian/default-bounded-decode-opts
+                                              :class :cas-chunk :allow-backrefs? true :allow-scalar-backrefs-only? true))]
+          (when (and raw-ok? (map? v) (:ok? (validate-rpc-res v))) v))))))
+
 (defn try-dispatch-relay-rpc-envelope
   "BIP-039 Wave E (Gate 3) + BIP-059-S5-1b r2 Dual-Read: Pure Sans-IO interceptor for signed
    Fressian `:rpc-req` (v1) and `:rpc/call` (Envelope v2) envelopes submitted to `POST /relay/v1/send`.
@@ -2056,50 +1817,38 @@
    (try-dispatch-relay-rpc-envelope raw-env rpc-ctx {}))
   ([raw-env rpc-ctx {:keys [async?] :as opts}]
    (let [raw-input (normalize-relay-rpc-input raw-env)
-         unwrap-opts (cond-> (assoc (or opts {}) :channel :http :envelope-v2-read? true)
-                       (and (nil? (:net-uri opts))
-                            (or (:network-uri rpc-ctx) (:net-uri rpc-ctx)))
-                       (assoc :net-uri (or (:network-uri rpc-ctx) (:net-uri rpc-ctx)))
-                       (contains? opts :envelope-v2-read?)
-                       (assoc :envelope-v2-read? (boolean (:envelope-v2-read? opts)))
-                       (and (not (contains? opts :envelope-v2-read?))
-                            (contains? rpc-ctx :envelope-v2-read?))
-                       (assoc :envelope-v2-read? (boolean (:envelope-v2-read? rpc-ctx))))
+         net-uri (or (:net-uri opts) (:network-uri rpc-ctx) (:net-uri rpc-ctx))
+         unwrap-opts (cond-> (assoc (or opts {}) :channel :http
+                                    :envelope-v2-read? (boolean (if (contains? opts :envelope-v2-read?)
+                                                                  (:envelope-v2-read? opts)
+                                                                  (get rpc-ctx :envelope-v2-read? true))))
+                       net-uri (assoc :net-uri net-uri))
          u-res (when (some? raw-input)
                  (env2/unwrap-authenticated-agent-event-detailed raw-input unwrap-opts))
          inner (when (:ok? u-res) (:event u-res))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        (cond-> {:handled? false}
          (and (map? u-res) (not (:ok? u-res)))
-         (assoc :error (:error u-res)
-                :diagnose (:diagnose u-res)
-                :effects (:effects u-res)))
+         (merge (select-keys u-res [:error :diagnose :effects])))
        (let [sender (or (:sender inner) (when (map? raw-input) (:sender raw-input)))
-             norm-ctx (-> (normalize-rpc-ctx-handlers (or rpc-ctx {}))
-                          (assoc :verified-sender sender
-                                 :require-verified-sender? true))
-             rpc-res (dispatch-rpc-request :http inner norm-ctx)
-             res-bytes (fressian/encode-wire rpc-res)
+             rpc-res (dispatch-rpc-request :http inner
+                                           (assoc (normalize-rpc-ctx-handlers (or rpc-ctx {}))
+                                                  :verified-sender sender :require-verified-sender? true))
+             res-bytes (encode-rpc-res-v2-bytes rpc-res {:op (:op inner) :net (or net-uri env2/default-net-uri)})
              async-mode? (boolean (or async? (:async? inner)))
+             err (:error rpc-res)
              status (cond
                       (:ok? rpc-res) 200
-                      (contains? #{:voucher-required :storage-voucher-insufficient :datalog-fuel-exceeded
-                                   :rpc-payment-required :rpc-price-exceeded :rpc-insufficient-balance
-                                   :rpc-quote-expired :rpc-late-commit-dropped} (:error rpc-res)) 402
-                      (contains? #{:rpc-unverified-sender :validator-forbidden-capability :unauthorized-pointer-sender
-                                   :forbidden-witness-descriptor-publish :unauthorized-chain-state-cosign} (:error rpc-res)) 403
-                      (contains? #{:rate-limited :datalog-session-cap-exceeded :datalog-principal-session-limit
-                                   :datalog-anon-budget-exhausted :datalog-principal-cooldown
-                                   :witness-cadence-exceeded} (:error rpc-res)) 429
-                      (= :not-found (:error rpc-res)) 404
+                      (#{:voucher-required :storage-voucher-insufficient :datalog-fuel-exceeded
+                         :rpc-payment-required :rpc-price-exceeded :rpc-insufficient-balance
+                         :rpc-quote-expired :rpc-late-commit-dropped} err) 402
+                      (#{:rpc-unverified-sender :validator-forbidden-capability :unauthorized-pointer-sender
+                         :forbidden-witness-descriptor-publish :unauthorized-chain-state-cosign} err) 403
+                      (#{:rate-limited :datalog-session-cap-exceeded :datalog-principal-session-limit
+                         :datalog-anon-budget-exhausted :datalog-principal-cooldown
+                         :witness-cadence-exceeded} err) 429
+                      (= :not-found err) 404
                       :else 400)]
-         {:handled? true
-          :replicate? false
-          :inline? (not async-mode?)
-          :enqueue-poll? async-mode?
-          :sender sender
-          :status status
-          :rpc-res rpc-res
-          :rpc-res-bytes res-bytes
-          :rpc-res-hex (when-not async-mode?
-                         (basalt/bytes->hex res-bytes))})))))
+         {:handled? true :replicate? false :inline? (not async-mode?) :enqueue-poll? async-mode?
+          :sender sender :status status :rpc-res rpc-res :rpc-res-bytes res-bytes
+          :rpc-res-hex (when-not async-mode? (basalt/bytes->hex res-bytes))})))))

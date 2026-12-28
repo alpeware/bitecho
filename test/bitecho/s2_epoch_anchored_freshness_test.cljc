@@ -54,7 +54,7 @@
                                               :req-ts-ms req-ts})]
                                (and (= :execute-peer-rpc (:op (first fx)))
                                     (= 1 (get-in st1 [:diagnostics :allowed]))
-                                    (= 0 (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback]))
+                                    (nil? (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback]))
                                     (not-any? #(= :peer-rpc-wallclock-fallback (:reason %)) fx)))))]
       (is (:pass? res) (pr-str res)))))
 
@@ -89,33 +89,12 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest peer-rpc-legacy-wallclock-fallback-counted-diagnose-test
-  (testing "legacy peer-RPC without :epoch falls back to bounded wall-clock AND emits counted :peer-rpc-wallclock-fallback diagnose"
+  (testing "peer-RPC without :epoch enforces bounded timestamp skew without retired :peer-rpc-wallclock-fallback diag"
     (let [now-ms 1798400000000
           st0 (make-server-state-with-peer {})
-          [st1 fx-ok] (peer-rpc/reduce-peer-rpc-server
-                       st0
-                       {:type :admit-req
-                        :req-id "legacy-ok-1"
-                        :authenticated-sender pk-peer
-                        :op :peer-diag
-                        :current-epoch 500
-                        :now-ms now-ms
-                        :req-ts-ms (- now-ms 5000)})
-          [st2 fx-stale] (peer-rpc/reduce-peer-rpc-server
-                          st1
-                          {:type :admit-req
-                           :req-id "legacy-stale-2"
-                           :authenticated-sender pk-peer
-                           :op :peer-diag
-                           :current-epoch 500
-                           :now-ms now-ms
-                           :req-ts-ms (- now-ms 600000)})]
-      (is (= :execute-peer-rpc (:op (first fx-ok))))
-      (is (some #(= :peer-rpc-wallclock-fallback (:reason %)) fx-ok))
-      (is (= 1 (get-in st1 [:diagnostics :peer-rpc-wallclock-fallback])))
-      (is (= :peer-rpc-stale-timestamp (:reason (first fx-stale))))
-      (is (some #(= :peer-rpc-wallclock-fallback (:reason %)) fx-stale))
-      (is (= 2 (get-in st2 [:diagnostics :peer-rpc-wallclock-fallback]))))))
+          base {:type :admit-req :authenticated-sender pk-peer :op :peer-diag :current-epoch 500 :now-ms now-ms}]
+      (is (= :execute-peer-rpc (:op (first (second (peer-rpc/reduce-peer-rpc-server st0 (assoc base :req-id "legacy-ok-1" :req-ts-ms (- now-ms 5000))))))))
+      (is (= :peer-rpc-stale-timestamp (:reason (first (second (peer-rpc/reduce-peer-rpc-server st0 (assoc base :req-id "legacy-stale-2" :req-ts-ms (- now-ms 600000)))))))))))
 
 (deftest peer-rpc-grant-expiry-epoch-primary-test
   (testing "peer-RPC grant with :expires-epoch ignores wall-clock :expires-at-ms skew when current-epoch > 0"
@@ -152,12 +131,12 @@
                          :sync-fn (fn [st _] st)
                          :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}
           send-fn (fn [st cmd _]
-                    (reset! sent-wire (get cmd "text"))
+                    (reset! sent-wire (get cmd "payload_hex"))
                     {:state st :response {"ok" true} :net-envelopes [] :stdout-events []})
           out (hub-ops/exec-peer-rpc-send
                state {"session_id" "s1" "op" "peer-diag"} nil
                {:send-fn send-fn :correlate-ops correlate-ops})
-          decoded (peer-rpc/decode-peer-rpc-frame @sent-wire)]
+          decoded (peer-rpc/decode-peer-rpc-v2-bytes (fressian/hex->bytes @sent-wire))]
       (is (true? (get-in out [:response "ok"])))
       (is (= 12345 (:epoch decoded))))
     ;; Inbound handle-peer-rpc-frame-in-session passes :req-epoch so -600s wall-clock skew PASSES
@@ -175,7 +154,7 @@
           res (hub-ops/handle-peer-rpc-frame-in-session
                state "s1" pk-peer 1 frame nil nil {:now-ms now-ms} {:send-fn send-fn})]
       (is (= 1 (get-in res [:state :peer-rpc-state :diagnostics :allowed])))
-      (is (= 0 (get-in res [:state :peer-rpc-state :diagnostics :peer-rpc-wallclock-fallback]))))))
+      (is (nil? (get-in res [:state :peer-rpc-state :diagnostics :peer-rpc-wallclock-fallback]))))))
 
 (deftest data-pointer-resolve-and-apply-epoch-freshness-test
   (testing "resolve-pointer and apply-pointer are epoch-primary (immune to +600s wall-clock skew) and count wall-clock fallback"

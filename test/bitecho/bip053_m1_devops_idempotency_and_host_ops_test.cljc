@@ -743,30 +743,19 @@
          (is (str/includes? (str (:output res)) "parent-done") (pr-str res))))))
 
 (deftest gate-hh4b-w1-exec-peer-rpc-send-forwards-grant-test
-  (testing "V-HH4b-W1: exec-peer-rpc-send forwards :grant / \"grant\" / \"grant_v1\" onto outbound BPR1: frame"
+  (testing "V-HH4b-W1: exec-peer-rpc-send forwards :grant / \"grant\" / \"grant_v1\" onto outbound canonical v2 :rpc/call frame"
     (let [captured (atom [])
           st {:sessions {"sess-w1" {:state "open" :peer pk-peer2}}}
           dummy-grant {:bitecho/type :grant-v1 :grant/id "g-w1-1" :grant/kind :peer-rpc}
-          opts {:send-fn (fn [s cmd _]
-                           (swap! captured conj {:sid (get cmd "session_id") :msg (get cmd "text")})
-                           {:state s :response {"ok" true} :net-envelopes []})
-                :correlate-ops {:ensure-fn (fn [_] {:pending {} :generation 1})
-                                :sync-fn (fn [s _] s)
+          opts {:send-fn (fn [s cmd _] (swap! captured conj (get cmd "payload_hex")) {:state s :response {"ok" true} :net-envelopes []})
+                :correlate-ops {:ensure-fn (constantly {:pending {} :generation 1}) :sync-fn (fn [s _] s)
                                 :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}}
-          r1 (hub-ops/exec-peer-rpc-send
-              st {"session_id" "sess-w1" "op" "devops/service-status"
-                  "req_id" "req-w1-1" "now_ms" 1000000 "grant" dummy-grant}
-              nil opts)
-          r2 (hub-ops/exec-peer-rpc-send
-              st {"session_id" "sess-w1" "op" "devops/service-status"
-                  "req_id" "req-w1-2" "now_ms" 1000001 "grant_v1" dummy-grant}
-              nil opts)
-          f1 (peer-rpc/decode-peer-rpc-frame (:msg (first @captured)))
-          f2 (peer-rpc/decode-peer-rpc-frame (:msg (second @captured)))]
-      (is (true? (get-in r1 [:response "ok"])) (pr-str r1))
-      (is (true? (get-in r2 [:response "ok"])) (pr-str r2))
-      (is (= dummy-grant (:grant f1)) (pr-str f1))
-      (is (= dummy-grant (:grant f2)) (pr-str f2)))))
+          base {"session_id" "sess-w1" "op" "devops/service-status" "now_ms" 1000000}
+          rs (mapv #(hub-ops/exec-peer-rpc-send st (assoc base "req_id" %1 %2 dummy-grant) nil opts)
+                   ["req-w1-1" "req-w1-2"] ["grant" "grant_v1"])
+          fs (mapv #(peer-rpc/decode-peer-rpc-v2-bytes (fressian/hex->bytes %)) @captured)]
+      (is (every? #(true? (get-in % [:response "ok"])) rs))
+      (is (= [dummy-grant dummy-grant] (mapv :grant fs))))))
 
 (deftest gate-hh4b-w2-rotated-ed25519-session-pqc-grant-test
   (testing "V-HH4b-W2: unrotated classical fails closed; rotated 302a30...->echp1... requires & passes with signed 0x03 :grant-v1"

@@ -125,7 +125,7 @@
               :epoch 366200
               :finalized-epoch 366200
               :diagnostics {}}
-          res (wire-ingress/handle-wire-payload st (fressian/encode-wire v1-env) 1798263000000 {:transport :wire})]
+          res (wire-ingress/handle-wire-payload st (fressian/encode-canonical v1-env) 1798263000000 {:transport :wire})]
       (is (empty? (:net-envelopes res)))
       (is (= "env2-v1-wire-retired" (get-in res [:stdout-events 0 "reason"])))
       (is (= 1 (long (get-in res [:state :diagnostics :env2-rejected-count] 0)))))))

@@ -2685,7 +2685,7 @@
           decoded (when (non-blank-str? res-hex)
                     (try
                       (when-let [raw-bytes (fressian/hex->bytes res-hex)]
-                        (fressian/decode-wire raw-bytes))
+                        (rpc/decode-rpc-res-wire raw-bytes))
                       (catch #?(:clj Throwable :cljs :default) _
                         nil)))
           valid-res (when (and (map? decoded) (:ok? (rpc/validate-rpc-res decoded)))
@@ -2723,7 +2723,7 @@
           decoded (when (non-blank-str? res-hex)
                     (try
                       (when-let [raw-bytes (fressian/hex->bytes res-hex)]
-                        (fressian/decode-wire raw-bytes))
+                        (rpc/decode-rpc-res-wire raw-bytes))
                       (catch #?(:clj Throwable :cljs :default) _
                         nil)))]
       (cond

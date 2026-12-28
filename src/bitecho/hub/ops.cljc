@@ -1664,10 +1664,7 @@
              dac (gv "dac" :dac)
              g (or (gv "grant" :grant) (gv "grant_v1" :grant-v1))
              cur-epoch (resolve-peer-rpc-epoch state cmd-map opts)
-             frame (cond-> {:bitecho/type :peer-rpc-req
-                            :req-id req-id
-                            :op op
-                            :ts-ms now-ms}
+             frame (cond-> {:bitecho/type :peer-rpc-req :req-id req-id :op op :ts-ms now-ms}
                      (pos? cur-epoch) (assoc :epoch cur-epoch)
                      (some? expr) (assoc :expr expr)
                      (some? payload) (assoc :payload payload)
@@ -1677,77 +1674,54 @@
                      (get cmd-map "app_origin") (assoc :app-origin (get cmd-map "app_origin"))
                      (get cmd-map "app_cid") (assoc :app-cid (get cmd-map "app_cid"))
                      (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
-             wire-str (peer-rpc/encode-peer-rpc-frame frame)]
-         (if-not wire-str
+             wire-bytes (peer-rpc/encode-peer-rpc-v2-bytes frame)]
+         (if-not wire-bytes
            (peer-rpc-err state "peer-rpc-frame-too-large")
-           (let [timeout-ms (long (max 1000 (or (common/parse-long-safe (or (get cmd-map "timeout_ms") (:timeout-ms cmd-map)) nil)
+           (let [timeout-ms (long (max 1000 (or (common/parse-long-safe (gv "timeout_ms" :timeout-ms) nil)
                                                 default-peer-rpc-timeout-ms)))
                  swept (sweep-expired-peer-rpc-pending state now-ms correlate-ops)
-                 corr0 (ensure-fn (:state swept))
                  [corr1 corr-fx] (transition-fn
-                                  corr0 {:type :call/send
-                                         :peer-key session-id
-                                         :req-id req-id
-                                         :op op
-                                         :payload payload
-                                         :now-ms now-ms
-                                         :timeout-ms timeout-ms
-                                         :meta {:session-id session-id
-                                                :peer (:peer session)
-                                                :ts-ms now-ms
-                                                :timeout-ms timeout-ms}})
-                 admitted? (boolean (some #(= :fx/send (:fx/type %)) corr-fx))
-                 corr-diag (first (filter #(= :fx/diagnose (:fx/type %)) corr-fx))
-                 corr-diag-evts (mapv (fn [d]
-                                        {"event" "diagnostic"
-                                         "reason" (name (:code d))
-                                         "session_id" session-id
-                                         "req_id" req-id})
-                                      (filter #(= :fx/diagnose (:fx/type %)) corr-fx))]
-             (if-not admitted?
+                                  (ensure-fn (:state swept))
+                                  {:type :call/send :peer-key session-id :req-id req-id :op op :payload payload
+                                   :now-ms now-ms :timeout-ms timeout-ms
+                                   :meta {:session-id session-id :peer (:peer session) :ts-ms now-ms :timeout-ms timeout-ms}})
+                 diags (filter #(= :fx/diagnose (:fx/type %)) corr-fx)
+                 corr-diag (first diags)
+                 corr-diag-evts (mapv (fn [d] {"event" "diagnostic" "reason" (name (:code d)) "session_id" session-id "req_id" req-id}) diags)]
+             (if-not (some #(= :fx/send (:fx/type %)) corr-fx)
                {:state (sync-fn (:state swept) corr1)
-                :response {"ok" false
-                           "error" (if (:code corr-diag) (name (:code corr-diag)) "rpc-correlate-rejected")
-                           "session_id" session-id
-                           "req_id" req-id}
-                :net-envelopes []
-                :stdout-events (into (vec (:events swept)) corr-diag-evts)}
+                :response {"ok" false "error" (if (:code corr-diag) (name (:code corr-diag)) "rpc-correlate-rejected")
+                           "session_id" session-id "req_id" req-id}
+                :net-envelopes [] :stdout-events (into (vec (:events swept)) corr-diag-evts)}
                (let [send-res (send-fn (:state swept)
-                                       (assoc cmd-map
-                                              "cmd" "send"
-                                              "session_id" session-id
-                                              "text" wire-str
-                                              "now_ms" now-ms)
+                                       (assoc (dissoc cmd-map "text" "message" :text :message)
+                                              "cmd" "send" "session_id" session-id
+                                              "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
                                        privkey-bytes)]
                  (if-not (true? (get-in send-res [:response "ok"]))
                    (update send-res :stdout-events #(into (vec (:events swept)) %))
-                   (let [cur-gen (:generation corr1)
-                         st' (-> (sync-fn (:state send-res) corr1)
-                                 (assoc :peer-rpc-req-seq next-seq))]
-                     (assoc send-res
-                            :state st'
-                            :stdout-events (into (into (vec (:events swept)) (:stdout-events send-res)) corr-diag-evts)
-                            :response (assoc (:response send-res)
-                                             "req_id" req-id
-                                             "timeout_ms" timeout-ms
-                                             "generation" cur-gen
-                                             "op" (format-peer-rpc-op-str op))))))))))))))
+                   (assoc send-res
+                          :state (assoc (sync-fn (:state send-res) corr1) :peer-rpc-req-seq next-seq)
+                          :stdout-events (into (into (vec (:events swept)) (:stdout-events send-res)) corr-diag-evts)
+                          :response (assoc (:response send-res)
+                                           "req_id" req-id "timeout_ms" timeout-ms
+                                           "generation" (:generation corr1) "op" (format-peer-rpc-op-str op)))))))))))))
 
 (defn exec-peer-rpc-respond
   "Pure Sans-IO E2EE peer-RPC response encoder & devops idempotency recorder."
   ([state cmd-map privkey-bytes]
    (exec-peer-rpc-respond state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [send-fn (:send-fn opts)
+   (let [gv #(or (get cmd-map %1) (get cmd-map %2))
+         send-fn (:send-fn opts)
          session-id (resolve-peer-rpc-session-id state cmd-map)
-         req-id (or (get cmd-map "req_id") (:req-id cmd-map))
-         op (parse-peer-rpc-op-keyword (or (get cmd-map "op") (:op cmd-map)))
+         req-id (gv "req_id" :req-id)
+         op (parse-peer-rpc-op-keyword (gv "op" :op))
          ok? (boolean (if (contains? cmd-map "ok") (get cmd-map "ok") (:ok? cmd-map)))
          raw-res (if (contains? cmd-map "result") (get cmd-map "result") (:result cmd-map))
-         err-val (or (get cmd-map "error") (:error cmd-map))
-         now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map) (:now-ms opts)) nil)
-                          (common/parse-long-safe (:now-ms state) nil)
-                          0))]
+         err-val (gv "error" :error)
+         now-ms (long (or (common/parse-long-safe (or (gv "now_ms" :now-ms) (:now-ms opts)) nil)
+                          (common/parse-long-safe (:now-ms state) nil) 0))]
      (cond
        (not (and session-id (string? req-id) (not (str/blank? req-id))))
        (peer-rpc-err state "invalid-rpc-respond-args")
@@ -1758,73 +1732,44 @@
 
        :else
        (let [is-devops? (peer-rpc/devops-op? op)
-             sanitized-res (when ok?
-                             (if is-devops?
-                               (peer-rpc/redact-devops-response raw-res)
-                               (peer-rpc/sanitize-repl-snapshot raw-res)))
+             sanitized-res (when ok? ((if is-devops? peer-rpc/redact-devops-response peer-rpc/sanitize-repl-snapshot) raw-res))
              cur-epoch (resolve-peer-rpc-epoch state cmd-map opts)
-             frame (cond-> {:bitecho/type :peer-rpc-res
-                            :req-id req-id
-                            :ok? ok?
-                            :ts-ms now-ms}
+             trunc (gv "truncated" :truncated?)
+             dur (gv "duration_ms" :duration-ms)
+             rcpt (gv "settlement_receipt" :settlement-receipt)
+             frame (cond-> {:bitecho/type :peer-rpc-res :req-id req-id :ok? ok? :ts-ms now-ms}
                      (pos? cur-epoch) (assoc :epoch cur-epoch)
                      op (assoc :op op)
                      ok? (assoc :result sanitized-res)
                      (not ok?) (assoc :error (if (keyword? err-val) err-val (keyword (str (or err-val "rpc-error")))))
-                     (some? (or (get cmd-map "truncated") (:truncated? cmd-map)))
-                     (assoc :truncated? (boolean (or (get cmd-map "truncated") (:truncated? cmd-map))))
-                     (integer? (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))
-                     (assoc :duration-ms (long (or (get cmd-map "duration_ms") (:duration-ms cmd-map))))
-                     (map? (or (get cmd-map "settlement_receipt") (:settlement-receipt cmd-map)))
-                     (assoc :settlement-receipt (or (get cmd-map "settlement_receipt") (:settlement-receipt cmd-map))))
-             wire-str (peer-rpc/encode-peer-rpc-frame frame)
+                     (some? trunc) (assoc :truncated? (boolean trunc))
+                     (integer? dur) (assoc :duration-ms (long dur))
+                     (map? rcpt) (assoc :settlement-receipt rcpt))
+             wire-bytes (peer-rpc/encode-peer-rpc-v2-bytes frame)
              peer-pk (peer-rpc/normalize-pubkey (get-in state [:sessions session-id :peer]))
-             skip-record? (true? (:skip-devops-record? cmd-map))
              [state1 devops-diag-evts]
-             (if (and is-devops? (not skip-record?) peer-pk)
+             (if (and is-devops? (not (true? (:skip-devops-record? cmd-map))) peer-pk)
                (let [inflight-k [peer-pk op req-id]
-                     idem-key (or (get cmd-map "idempotency_key")
-                                  (:idempotency-key cmd-map)
-                                  (get-in state [:peer-rpc-devops-inflight inflight-k])
-                                  req-id)
-                     rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
-                     cached-payload (cond-> {:ok? ok? :op op}
-                                      ok? (assoc :result sanitized-res)
-                                      (not ok?) (assoc :error (:error frame)))
+                     idem-key (or (gv "idempotency_key" :idempotency-key)
+                                  (get-in state [:peer-rpc-devops-inflight inflight-k]) req-id)
                      [rpc-st' rec-fx] (peer-rpc/reduce-peer-rpc-server
-                                       rpc-st
-                                       {:type :record-devops-response
-                                        :sender peer-pk
-                                        :op op
-                                        :req-id req-id
-                                        :idempotency-key idem-key
-                                        :response cached-payload
-                                        :now-ms now-ms})
-                     diag-evts (mapv (fn [d]
-                                       {"event" "diagnostic"
-                                        "reason" (if (keyword? (:reason d)) (name (:reason d)) (str (:reason d)))
-                                        "session_id" session-id
-                                        "req_id" req-id})
-                                     (filter fx/diagnose? rec-fx))]
-                 [(-> state
-                      (assoc :peer-rpc-state rpc-st')
-                      (update :peer-rpc-devops-inflight dissoc inflight-k))
-                  diag-evts])
+                                       (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+                                       {:type :record-devops-response :sender peer-pk :op op :req-id req-id
+                                        :idempotency-key idem-key :now-ms now-ms
+                                        :response (assoc {:ok? ok? :op op} (if ok? :result :error) (if ok? sanitized-res (:error frame)))})]
+                 [(-> state (assoc :peer-rpc-state rpc-st') (update :peer-rpc-devops-inflight dissoc inflight-k))
+                  (mapv (fn [d] {"event" "diagnostic" "reason" (if (keyword? (:reason d)) (name (:reason d)) (str (:reason d)))
+                                 "session_id" session-id "req_id" req-id})
+                        (filter fx/diagnose? rec-fx))])
                [state []])]
-         (if-not wire-str
-           {:state state1
-            :response {"ok" false "error" "peer-rpc-response-too-large"}
-            :net-envelopes []
-            :stdout-events devops-diag-evts}
+         (if-not wire-bytes
+           {:state state1 :response {"ok" false "error" "peer-rpc-response-too-large"} :net-envelopes [] :stdout-events devops-diag-evts}
            (update (send-fn state1
-                            (assoc cmd-map
-                                   "cmd" "send"
-                                   "session_id" session-id
-                                   "text" wire-str
-                                   "now_ms" now-ms)
+                            (assoc (dissoc cmd-map "text" "message" :text :message)
+                                   "cmd" "send" "session_id" session-id
+                                   "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
                             privkey-bytes)
-                   :stdout-events
-                   #(into (vec devops-diag-evts) %))))))))
+                   :stdout-events #(into (vec devops-diag-evts) %))))))))
 
 (defn exec-peer-rpc-policy
   "Pure Sans-IO peer-RPC allowlist grant/revoke/show command."

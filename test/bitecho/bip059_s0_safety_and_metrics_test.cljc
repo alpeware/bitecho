@@ -16,7 +16,6 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -395,25 +394,13 @@
                (prop/for-all [req-id (gen/fmap #(str "req-" %) (gen/choose 1 9999))
                               val-n gen/small-integer]
                              (let [req (peer-rpc/make-peer-rpc-req req-id :status-summary {:n val-n})
-                                   wire-req (peer-rpc/encode-peer-rpc-frame req)
-                                   dec-req (peer-rpc/decode-peer-rpc-frame wire-req)
-                                   val-res (peer-rpc/validate-peer-rpc-req dec-req)
-                                   res-m (peer-rpc/make-peer-rpc-res req-id true {:ok-n val-n})
-                                   wire-res (peer-rpc/encode-peer-rpc-frame res-m)
-                                   dec-res (peer-rpc/decode-peer-rpc-frame wire-res)
-                                   ;; Legacy :type-only frame accepted on decode
-                                   legacy-wire (str peer-rpc/peer-rpc-wire-prefix
-                                                    (pr-str {:type :peer-rpc-req :req-id req-id :op :status-summary :payload {}}))
-                                   dec-legacy (peer-rpc/decode-peer-rpc-frame legacy-wire)]
-                               (and (= :peer-rpc-req (:bitecho/type req))
-                                    (= :peer-rpc-req (:type req))
-                                    (string? wire-req)
-                                    (str/includes? wire-req ":bitecho/type :peer-rpc-req")
-                                    (= :peer-rpc-req (:bitecho/type dec-req))
-                                    (true? (:ok? val-res))
-                                    (string? wire-res)
-                                    (= :peer-rpc-res (:bitecho/type dec-res))
-                                    (= :peer-rpc-req (:bitecho/type dec-legacy)))))
+                                   dec-req (peer-rpc/decode-peer-rpc-v2-bytes (peer-rpc/encode-peer-rpc-v2-bytes req))
+                                   dec-res (peer-rpc/decode-peer-rpc-v2-bytes (peer-rpc/encode-peer-rpc-v2-bytes (peer-rpc/make-peer-rpc-res req-id true {:ok-n val-n})))]
+                               (and (= [:peer-rpc-req :peer-rpc-req :peer-rpc-req 2 :peer-rpc-res]
+                                       [(:bitecho/type req) (:type req) (:bitecho/type dec-req) (:v dec-req) (:bitecho/type dec-res)])
+                                    (true? (:ok? (peer-rpc/validate-peer-rpc-req dec-req)))
+                                    (nil? (peer-rpc/decode-peer-rpc-v2-bytes
+                                           (str "BPR1:" (pr-str {:type :peer-rpc-req :req-id req-id :op :status-summary :payload {}})))))))
                :seed 20261225)]
       (is (:pass? res) (pr-str res))))
   (testing "S0-5b: reduce-peer-rpc-server fences stale :generation callbacks with counted diagnose (Rule 4)"

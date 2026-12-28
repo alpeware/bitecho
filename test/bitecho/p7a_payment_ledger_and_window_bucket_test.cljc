@@ -303,11 +303,11 @@
                       ;; 4. After 60,000ms receiver-local refill, fresh request is admitted again
                       [st-refill fx-after] (peer-rpc/reduce-peer-rpc-server st-burst (make-ev "r-after" (+ now-ms 60000)))]
                   (and all-ok?
-                       (= 0 (get-in st-burst [:diagnostics :peer-rpc-wallclock-fallback]))
+                       (nil? (get-in st-burst [:diagnostics :peer-rpc-wallclock-fallback]))
                        (= :peer-rpc-replay-detected (:reason (first fx-rep)))
                        (= :peer-rpc-rate-limited (:reason (first fx-rl)))
                        (= :execute-peer-rpc (:op (first fx-after)))
-                       (= 0 (get-in st-refill [:diagnostics :peer-rpc-wallclock-fallback]))
+                       (nil? (get-in st-refill [:diagnostics :peer-rpc-wallclock-fallback]))
                        (<= (count (get-in st-refill [:seen-window :seen-map])) 64)
                        (<= (count (get-in st-refill [:rate-bucket :tokens])) 16)))))
 

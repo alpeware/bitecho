@@ -2201,8 +2201,9 @@
                                                                    (:highest-seq (:window chk) 0))
                          seen-seqs (vec (sort (:seen (:window chk))))
                          ack-env (hub-msg/build-session-ack-envelope state session-id (:sender msg) new-contiguous msg-seq seen-seqs privkey-bytes)
-                         text (try (fressian/bytes->utf8 decrypted) (catch #?(:clj Exception :cljs :default) _ nil))
-                         rpc-frame (peer-rpc/decode-peer-rpc-frame text)
+                         rpc-frame (peer-rpc/decode-peer-rpc-v2-bytes decrypted)
+                         text (when-not rpc-frame
+                                (try (fressian/bytes->utf8 decrypted) (catch #?(:clj Exception :cljs :default) _ nil)))
                          sender-pname (common/pubkey->petname state (:sender msg))
                          next-hashes (-> (or (:rx-ciphertext-hashes session) {})
                                          (assoc msg-seq incoming-ct-sha256)

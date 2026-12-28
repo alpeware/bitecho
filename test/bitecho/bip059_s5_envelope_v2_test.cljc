@@ -18,10 +18,13 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.rpc :as transport-rpc]
             [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?(:clj [clojure.java.io :as io])))
@@ -576,3 +579,39 @@
          (is (not (re-find #"\(pr-str\b" src)))
          (is (not (re-find #"update-in[^\n]*:diagnostics" src)))
          (is (not (re-find #"sci\.core|edamame\.core|bitecho\.economy\.puzzle" src)))))))
+
+;; =============================================================================
+;; 6. BIP-060 Wave 3B: Unified v2 Plane Admission & Canonical :rpc/call/:rpc/reply Framing
+;; =============================================================================
+
+(defspec ^{:doc "BIP-060 W3-B: Per-plane admission modes enforce zero-extra-PQC-CPU admission for :chain/consensus (:dtls-attested), :cas/chunk (:content-addressed), and :session/msg (:session-or-offer)."}
+  prop-env2-per-plane-admission-modes 30
+  (prop/for-all [ep (gen/choose 1 500000) term (gen/choose 0 5000)]
+                (let [c (env2/sample-envelope-v2 :chain/consensus {:epoch ep})
+                      att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
+                      bs (env2/canonical-envelope-v2-bytes c)
+                      opts {:envelope-v2-read? true :net-uri (:net c) :enforce-dtls-attestation? true}
+                      c-ok (env2/decode-inbound-wire-v1-or-v2 bs (assoc opts :dtls-attestation att))]
+                  (and (= [:dtls-attested :content-addressed :session-or-offer]
+                          (mapv #(get-in env2/envelope-v2-type-table [% :admission]) [:chain/consensus :cas/chunk :session/msg]))
+                       (:ok? c-ok) (= att (get-in c-ok [:envelope :dtls-attestation]))
+                       (not (:ok? (env2/decode-inbound-wire-v1-or-v2 bs opts)))
+                       (every? #(:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 % {:epoch ep})) {:class :cas-chunk}))
+                               [:cas/chunk :session/msg])))))
+
+(defspec ^{:doc "BIP-060 W3-B: E2EE peer-RPC & relay RPC frames round-trip over canonical v2 :rpc/call/:rpc/reply bytes and reject legacy BPR1:."}
+  prop-v2-canonical-rpc-and-peer-rpc-framing 30
+  (prop/for-all [n (gen/choose 1 100000) ep (gen/choose 1 500000)
+                 op (gen/elements [:sci-eval :devops/status :peer-diag :plugin.echo/run]) ok? gen/boolean]
+                (let [rid (str "r-" n)
+                      req {:bitecho/type :peer-rpc-req :req-id rid :op op :epoch ep :payload {:a n} :expr "(+ 1 2)"}
+                      res (assoc {:bitecho/type :peer-rpc-res :req-id rid :op op :epoch ep :ok? ok?} (if ok? :result :error) (if ok? {:v n} :denied))
+                      [r-bs s-bs] (mapv peer-rpc/encode-peer-rpc-v2-bytes [req res])
+                      [d-r d-s] (mapv peer-rpc/decode-peer-rpc-v2-bytes [r-bs s-bs])
+                      rr-bs (transport-rpc/encode-rpc-res-v2-bytes (transport-rpc/make-rpc-res rid ok? (if ok? {:h n} {}) (when-not ok? :not-found)) {:op :chain-state})
+                      rr-d (transport-rpc/decode-rpc-res-wire rr-bs)]
+                  (and (= [:rpc/call :rpc/reply :rpc/reply]
+                          (mapv #(get-in (fressian/decode-wire-bounded % fressian/default-bounded-decode-opts) [:value :t]) [r-bs s-bs rr-bs]))
+                       (= [rid op ep "(+ 1 2)" rid ok? rid ok?]
+                          [(:req-id d-r) (:op d-r) (:epoch d-r) (:expr d-r) (:req-id d-s) (:ok? d-s) (:req-id rr-d) (:ok? rr-d)])
+                       (nil? (peer-rpc/decode-peer-rpc-v2-bytes (fressian/utf8->bytes (str "BPR1:" (pr-str req)))))))))

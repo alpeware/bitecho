@@ -51,31 +51,19 @@
                                :caller-auth {:sig mldsa-sig-hex :seq 1}
                                :quote-binding {:schema :bitecho.rpc.quote/v1 :service-id "echo-calc" :max-price-ech 50}}
                      :dac {:dac-id "dac-1" :scopes ["capability-invoke" "plugin:echo-calc"]}}
-          req-wire (peer-rpc/encode-peer-rpc-frame req-frame)
-          req-dec (when req-wire (peer-rpc/decode-peer-rpc-frame req-wire))
-          res-frame {:bitecho/type :peer-rpc-res
-                     :req-id "paid-req-1"
-                     :op :plugin.echo-calc/eval
-                     :ok? true
-                     :ts-ms 1797810000050
+          req-wire (peer-rpc/encode-peer-rpc-v2-bytes req-frame)
+          req-dec (peer-rpc/decode-peer-rpc-v2-bytes req-wire)
+          res-wire (peer-rpc/encode-peer-rpc-v2-bytes
+                    {:bitecho/type :peer-rpc-res :req-id "paid-req-1" :op :plugin.echo-calc/eval :ok? true :ts-ms 1797810000050
                      :result {:sum 30}
-                     :settlement-receipt {:schema :bitecho.rpc.settlement-receipt/v1
-                                          :receipt-id (apply str (repeat 64 "b"))
-                                          :actual-charge-ech 50
-                                          :burn-ech 13
-                                          :provider-credit-ech 37
-                                          :caller-auth {:sig mldsa-sig-hex :seq 1}
-                                          :provider-sig mldsa-sig-hex}}
-          res-wire (peer-rpc/encode-peer-rpc-frame res-frame)
-          res-dec (when res-wire (peer-rpc/decode-peer-rpc-frame res-wire))]
-      (is (string? req-wire))
-      (is (<= (count req-wire) peer-rpc/max-peer-rpc-wire-chars))
-      (is (= {:a 10 :b 20} (:payload req-dec)))
-      (is (= 50 (get-in req-dec [:payment :max-price-ech])))
-      (is (= "dac-1" (get-in req-dec [:dac :dac-id])))
-      (is (string? res-wire))
-      (is (<= (count res-wire) peer-rpc/max-peer-rpc-wire-chars))
-      (is (= 50 (get-in res-dec [:settlement-receipt :actual-charge-ech]))))))
+                     :settlement-receipt {:schema :bitecho.rpc.settlement-receipt/v1 :receipt-id (apply str (repeat 64 "b"))
+                                          :actual-charge-ech 50 :burn-ech 13 :provider-credit-ech 37
+                                          :caller-auth {:sig mldsa-sig-hex :seq 1} :provider-sig mldsa-sig-hex}})
+          res-dec (peer-rpc/decode-peer-rpc-v2-bytes res-wire)]
+      (is (every? #(and (fressian/bytes? %) (<= (fressian/count-bytes %) peer-rpc/max-peer-rpc-wire-bytes)) [req-wire res-wire]))
+      (is (= [{:a 10 :b 20} 50 "dac-1" 50]
+             [(:payload req-dec) (get-in req-dec [:payment :max-price-ech]) (get-in req-dec [:dac :dac-id])
+              (get-in res-dec [:settlement-receipt :actual-charge-ech])])))))
 
 (deftest plugin-rpc-paid-billing-wired-and-ttl-cap-test
   (testing "BIP-057 Phase 1b: validate-plugin-manifest honors :allow-paid-billing? true; resolve-plugin-service-spec enforces operator override & <= 90s TTL cap (Axiom L1)"

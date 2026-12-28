@@ -24,6 +24,10 @@
 
 (def ^:private bytes? fressian/bytes?)
 (def ^:private inc0 (fnil inc 0))
+
+(defn- bump-relay-diag
+  ([st k] (update-in st [:diagnostics k] inc0))
+  ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
 (defn- non-blank-str? [x] (and (string? x) (not (str/blank? x))))
 
 (def ^:private v0-pubkey-hex-pattern
@@ -186,7 +190,7 @@
             new-st (-> (if (empty? remaining)
                          (update state :inboxes dissoc recip)
                          (assoc-in state [:inboxes recip] remaining))
-                       (update-in [:diagnostics :evicted] inc0))]
+                       (bump-relay-diag :evicted))]
         [new-st evicted-entry]))))
 
 (defn- enforce-inbox-byte-cap
@@ -466,8 +470,8 @@
                       :sender sender-key
                       :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] inc0)
-                           (update-in [:diagnostics :welcome-sender-muted] inc0))]
+                           (bump-relay-diag :rejected)
+                           (bump-relay-diag :welcome-sender-muted))]
             {:admitted? false
              :error :welcome-sender-muted
              :state new-st
@@ -501,8 +505,8 @@
                           :now-ms eff-now}
                     new-st (-> st-clock
                                (assoc-in [:welcome-rate-windows sender-key] cur-ts)
-                               (update-in [:diagnostics :rejected] inc0)
-                               (update-in [:diagnostics :welcome-rate-limited] inc0))]
+                               (bump-relay-diag :rejected)
+                               (bump-relay-diag :welcome-rate-limited))]
                 {:admitted? false
                  :error :welcome-rate-limited
                  :retry-after-ms retry-after
@@ -532,9 +536,7 @@
                             [trimmed (+ pruned-evicted (count ordered-old))]))))
                     next-st (cond-> (assoc st-clock :welcome-rate-windows bounded-win)
                               (pos? evicted-cnt)
-                              (update-in [:diagnostics :welcome-rate-windows-evicted]
-                                         (fnil + 0)
-                                         evicted-cnt))]
+                              (bump-relay-diag :welcome-rate-windows-evicted evicted-cnt))]
                 {:admitted? true
                  :state next-st}))))))))
 
@@ -1020,16 +1022,12 @@
       (assoc-in state [:seen-ids envelope-id] now-ms)
       (let [new-order (conj order envelope-id)
             drop-count (max 0 (- (count new-order) max-ids))
-            evicted-ids (when (pos? drop-count) (subvec new-order 0 drop-count))
-            trimmed-order (if (pos? drop-count) (subvec new-order drop-count) new-order)
-            trimmed-seen (if (pos? drop-count)
-                           (assoc (reduce dissoc seen evicted-ids) envelope-id now-ms)
-                           (assoc seen envelope-id now-ms))]
-        (cond-> (assoc state
-                       :seen-ids trimmed-seen
-                       :seen-id-order trimmed-order)
+            trimmed-seen (assoc (if (pos? drop-count) (reduce dissoc seen (subvec new-order 0 drop-count)) seen)
+                                envelope-id now-ms)]
+        (cond-> (assoc state :seen-ids trimmed-seen
+                       :seen-id-order (if (pos? drop-count) (subvec new-order drop-count) new-order))
           (pos? drop-count)
-          (update-in [:diagnostics :seen-ids-evicted] (fnil + 0) drop-count))))))
+          (bump-relay-diag :seen-ids-evicted drop-count))))))
 
 (defn- lookup-cached-spendable
   [cached-chain-state norm-sender]
@@ -1121,7 +1119,7 @@
                                    :unsolicited-p2p-counts next-counts
                                    :unsolicited-p2p-order next-order)
                       (pos? evicted-cnt)
-                      (update-in [:diagnostics :unsolicited-p2p-senders-evicted] (fnil + 0) evicted-cnt))}))))))
+                      (bump-relay-diag :unsolicited-p2p-senders-evicted evicted-cnt))}))))))
 
 (defn- record-envelope-and-gossip-ids
   [state envelope-id gossip-id now-ms]
@@ -1424,8 +1422,8 @@
             reject! (fn [err diag-k extra & [resp-extra]]
                       (let [diag (merge {:fx/type :fx/diagnose :reason err :now-ms now-ms} extra)
                             new-st (-> state
-                                       (update-in [:diagnostics :rejected] inc0)
-                                       (update-in [:diagnostics diag-k] inc0))]
+                                       (bump-relay-diag :rejected)
+                                       (bump-relay-diag diag-k))]
                         {:state new-st :ok? false :error err
                          :response (merge {"ok" false "error" (name err)} resp-extra) :effects [diag]}))]
         (cond
@@ -1438,9 +1436,7 @@
           :else
           (let [inbound (env2/decode-inbound-wire-v1-or-v2
                          wire-bytes
-                         {:envelope-v2-read? (if (contains? state :envelope-v2-read?)
-                                               (boolean (:envelope-v2-read? state))
-                                               true)
+                         {:envelope-v2-read? (boolean (get state :envelope-v2-read? true))
                           :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
                           :channel :http
                           :allow-v0? false})
@@ -1462,29 +1458,20 @@
                                           (merge (select-keys body [:body :msg-id :seq :burn-amount]) base {:type :broadcast :subnet-id sub :from sender}))
                             :session/msg (assoc base :type (if (contains? env2/valid-session-msg-kinds (:kind body)) (:kind body) :session-msg))
                             (assoc base :type (:t v2-env) :subnet-id sub))))
-                plane3-snap? (and (map? raw-env)
-                                  (= :chain-state-snapshot (or (:type raw-env) (:bitecho/type raw-env))))
-                v1-retired? (and (not plane3-snap?) (not (:ok? inbound)) (= :env2-v1-wire-retired (:error inbound)))
+                plane3-snap? (and (map? raw-env) (= :chain-state-snapshot (or (:type raw-env) (:bitecho/type raw-env))))
+                in-err (:error inbound)
+                v1-retired? (and (not plane3-snap?) (not (:ok? inbound)) (= :env2-v1-wire-retired in-err))
                 v2-failed? (and (not plane3-snap?) (not (:ok? inbound)) (not v1-retired?)
                                 (or (= 2 (:wire-version inbound))
-                                    (and (keyword? (:error inbound))
-                                         (or (str/starts-with? (name (:error inbound)) "env2-")
-                                             (str/starts-with? (name (:error inbound)) "pqc-")))))
+                                    (and (keyword? in-err)
+                                         (or (str/starts-with? (name in-err) "env2-") (str/starts-with? (name in-err) "pqc-")))))
                 bounds-err? #{:wire-bounds-exceeded :wire-size-exceeded :wire-depth-exceeded
-                              :wire-nodes-exceeded :wire-collection-len-exceeded
-                              :wire-decompressed-size-exceeded}
-                outer-bounds-err? (conj bounds-err? :wire-container-backref-forbidden
-                                        :env2-forbidden-wire-tag :env2-forbidden-wire-backref)
-                outer-b-err (when (and (not plane3-snap?) (not (:ok? inbound))) (outer-bounds-err? (:error inbound)))
-                decoded (cond
-                          v2-ok? v2-ev
-                          plane3-snap? raw-env
-                          (or v1-retired? v2-failed?) {:v 2}
-                          :else nil)
-                sig-ok? (cond
-                          v2-ok? true
-                          plane3-snap? (verify-chain-state-snapshot-signature decoded)
-                          :else false)]
+                              :wire-nodes-exceeded :wire-collection-len-exceeded :wire-decompressed-size-exceeded}
+                outer-b-err (when (and (not plane3-snap?) (not (:ok? inbound)))
+                              ((conj bounds-err? :wire-container-backref-forbidden
+                                     :env2-forbidden-wire-tag :env2-forbidden-wire-backref) in-err))
+                decoded (cond v2-ok? v2-ev plane3-snap? raw-env (or v1-retired? v2-failed?) {:v 2})
+                sig-ok? (cond v2-ok? true plane3-snap? (verify-chain-state-snapshot-signature decoded) :else false)]
             (cond
               v1-retired? (reject! :env2-v1-wire-retired :env2-v1-wire-retired nil)
               outer-b-err (reject! outer-b-err outer-b-err nil)
@@ -1503,7 +1490,7 @@
                                           (get-in decoded [:event :message :payload])
                                           (get-in decoded [:message :payload]))
                     inner-res (when (bytes? raw-inner-payload)
-                                (fressian/decode-wire-bounded raw-inner-payload fressian/default-v1-compat-decode-opts))
+                                (fressian/decode-wire-bounded raw-inner-payload fressian/default-bounded-decode-opts))
                     inner-b-err (when (and (map? inner-res) (not (:ok? inner-res)))
                                   (bounds-err? (:error inner-res)))
                     inner-msg (when (and (:ok? inner-res) (map? (:value inner-res))) (:value inner-res))]
@@ -1615,7 +1602,7 @@
 
                       dup-id
                       (let [diag {:fx/type :fx/diagnose :reason :duplicate-envelope :envelope-id dup-id :now-ms now-ms}]
-                        {:state (update-in state [:diagnostics :duplicates] inc0)
+                        {:state (bump-relay-diag state :duplicates)
                          :ok? true
                          :duplicate? true
                          :envelope-id dup-id
@@ -1736,8 +1723,8 @@
                                           :reserved (:reserved bal-chk)
                                           :now-ms now-ms}
                                     new-st (-> state
-                                               (update-in [:diagnostics :rejected] inc0)
-                                               (update-in [:diagnostics :insufficient-balance] inc0))]
+                                               (bump-relay-diag :rejected)
+                                               (bump-relay-diag :insufficient-balance))]
                                 {:state new-st
                                  :ok? false
                                  :error :insufficient-balance-at-relay
@@ -1755,8 +1742,8 @@
                                           :limit (:limit p2p-chk)
                                           :now-ms now-ms}
                                     new-st (-> state
-                                               (update-in [:diagnostics :rejected] inc0)
-                                               (update-in [:diagnostics :unsolicited-p2p-limited] inc0))]
+                                               (bump-relay-diag :rejected)
+                                               (bump-relay-diag :unsolicited-p2p-limited))]
                                 {:state new-st
                                  :ok? false
                                  :error :unsolicited-p2p-rate-limited
@@ -1777,8 +1764,8 @@
                                           :validator-pubkey sender
                                           :now-ms now-ms}
                                     new-st (-> state'
-                                               (update-in [:diagnostics :rejected] inc0)
-                                               (update-in [:diagnostics :unknown-validator] inc0))]
+                                               (bump-relay-diag :rejected)
+                                               (bump-relay-diag :unknown-validator))]
                                 {:state new-st
                                  :ok? false
                                  :error :unknown-validator
@@ -1792,7 +1779,7 @@
                                          :envelope-id envelope-id
                                          :broadcast? false}]
                                 {:state (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
-                                            (update-in [:diagnostics :submitted] inc0))
+                                            (bump-relay-diag :submitted))
                                  :ok? true
                                  :duplicate? false
                                  :envelope-id envelope-id
@@ -1826,8 +1813,8 @@
                                               :max max-lobby-bytes
                                               :now-ms now-ms}
                                         new-st (-> state'
-                                                   (update-in [:diagnostics :rejected] inc0)
-                                                   (update-in [:diagnostics :lobby-too-large] inc0))]
+                                                   (bump-relay-diag :rejected)
+                                                   (bump-relay-diag :lobby-too-large))]
                                     {:state new-st
                                      :ok? false
                                      :error :lobby-payload-too-large
@@ -1890,9 +1877,9 @@
                                                           :broadcasts-ts-monotonic? ts-mono?
                                                           :last-broadcast-received-at (max now-ms prev-ts)
                                                           :next-broadcast-seq next-bseq)
-                                                   (update-in [:diagnostics :submitted] inc0)
-                                                   (update-in [:diagnostics :broadcast] inc0)
-                                                   (cond-> (pos? total-evicted) (update-in [:diagnostics :evicted] (fnil + 0) total-evicted)))
+                                                   (bump-relay-diag :submitted)
+                                                   (bump-relay-diag :broadcast)
+                                                   (cond-> (pos? total-evicted) (bump-relay-diag :evicted total-evicted)))
                                         eff {:fx/type :fx/send :op :forward-to-validators
                                              :envelope decoded
                                              :wire-bytes wire-bytes
@@ -1961,10 +1948,10 @@
                                                (assoc-in [:inboxes] (assoc pruned-inboxes recipient trimmed-inbox))
                                                (assoc-in [:mailboxes] (assoc pruned-inboxes recipient trimmed-inbox))
                                                (assoc-in [:inbox-seqs recipient] next-seq)
-                                               (update-in [:diagnostics :submitted] inc0)
-                                               (update-in [:diagnostics :delivered] inc0)
-                                               (cond-> inboxes-full? (update-in [:diagnostics :evicted-recipient-inboxes] inc0))
-                                               (cond-> (pos? evicted-count) (update-in [:diagnostics :evicted] (fnil + 0) evicted-count)))
+                                               (bump-relay-diag :submitted)
+                                               (bump-relay-diag :delivered)
+                                               (cond-> inboxes-full? (bump-relay-diag :evicted-recipient-inboxes))
+                                               (cond-> (pos? evicted-count) (bump-relay-diag :evicted evicted-count)))
                                     eff {:fx/type :fx/send :op :forward-to-validators
                                          :envelope decoded
                                          :wire-bytes wire-bytes
@@ -1993,12 +1980,12 @@
         (if-not (:ok? v)
           (let [diag {:fx/type :fx/diagnose :reason (:error v) :pubkey (:pubkey event) :now-ms now-ms}
                 new-st (-> state
-                           (update-in [:diagnostics :rejected] inc0)
+                           (bump-relay-diag :rejected)
                            (cond->
-                            (= :poll-auth-failed (:error v)) (update-in [:diagnostics :auth-failed] inc0)
-                            (= :poll-skew-exceeded (:error v)) (update-in [:diagnostics :skew-exceeded] inc0)
-                            (= :poll-replay-rejected (:error v)) (update-in [:diagnostics :replay-rejected] inc0)
-                            (= :poll-rate-limited (:error v)) (update-in [:diagnostics :rate-limited] inc0)
+                            (= :poll-auth-failed (:error v)) (bump-relay-diag :auth-failed)
+                            (= :poll-skew-exceeded (:error v)) (bump-relay-diag :skew-exceeded)
+                            (= :poll-replay-rejected (:error v)) (bump-relay-diag :replay-rejected)
+                            (= :poll-rate-limited (:error v)) (bump-relay-diag :rate-limited)
                             (= :poll-epoch-unsynced (:error v)) (update :diagnostics update :epoch-unsynced inc0)
                             (= :legacy-wallclock-auth-retired (:error v)) (update :diagnostics update :legacy-wallclock-auth-retired inc0)))]
             {:state new-st
@@ -2072,9 +2059,9 @@
                 watermark-reset? (or reset-seq? reset-bseq?)
                 new-st (cond-> (update-in state-with-nonce [:diagnostics :polled] inc0)
                          watermark-reset?
-                         (update-in [:diagnostics :watermark-reset] inc0)
+                         (bump-relay-diag :watermark-reset)
                          (pos? denied-count)
-                         (update-in [:diagnostics :subnet-read-denied] (fnil + 0) denied-count))
+                         (bump-relay-diag :subnet-read-denied denied-count))
                 effs (cond-> []
                        watermark-reset?
                        (conj {:fx/type :fx/diagnose
@@ -2150,7 +2137,7 @@
              :effects []})))
 
       (let [diag {:fx/type :fx/diagnose :reason :unknown-relay-event :event-type (:type event) :now-ms now-ms}
-            new-st (update-in state [:diagnostics :rejected] inc0)]
+            new-st (bump-relay-diag state :rejected)]
         {:state new-st
          :ok? false
          :error :unknown-relay-event
@@ -2200,7 +2187,7 @@
                    (assoc-in [:inboxes recipient] trimmed)
                    (assoc-in [:mailboxes recipient] trimmed)
                    (assoc-in [:inbox-seqs recipient] next-seq)
-                   (update-in [:diagnostics :delivered] inc0))]
+                   (bump-relay-diag :delivered))]
     {:state new-st
      :recipient recipient
      :relay-seq next-seq}))
@@ -2314,7 +2301,7 @@
       {:ok? false
        :status 400
        :error :missing-trusted-socket-addr
-       :defense-state (update-in def0 [:diagnostics :missing-trusted-socket-addr] inc0)
+       :defense-state (bump-relay-diag def0 :missing-trusted-socket-addr)
        :effects [{:fx/type :fx/diagnose
                   :code :missing-trusted-socket-addr
                   :phase :chain-state-http}]}
@@ -2344,7 +2331,7 @@
           {:ok? false
            :status 403
            :error :unauthorized-chain-state-cosign
-           :defense-state (update-in def1 [:diagnostics :unauthorized-chain-state-cosign] inc0)
+           :defense-state (bump-relay-diag def1 :unauthorized-chain-state-cosign)
            :effects (conj (vec effs1)
                           {:fx/type :fx/diagnose
                            :code :unauthorized-chain-state-cosign
@@ -2424,7 +2411,7 @@
    bucketing so authenticated principals behind a shared NAT IP get isolated per-principal
    `:zero-burn-relay-authenticated` rate buckets.
    - Wave 17A `r2` (`Vector 1676 M1`) + Wave 41 D1 (`BUG-RELAY-SEND-AUTH-64K-CAP`): uses strictly
-     bounded `fressian/decode-wire-bounded` with `fressian/default-v1-compat-decode-opts` bumped
+     bounded `fressian/decode-wire-bounded` with `fressian/default-bounded-decode-opts` bumped
      to `:class :cas-chunk` (`262,144 B`) so authenticated `<= 192 KiB` Storage RPC `:blob-put-chunk`
      envelopes classify into `:zero-burn-relay-authenticated` while keeping all depth/node/collection/tag
      safety bounds intact and failing closed above `262,144 B`.
@@ -2436,68 +2423,46 @@
   ([raw-env remote-ip]
    (extract-authenticated-relay-send-source raw-env remote-ip nil))
   ([raw-env remote-ip opts]
-   (let [fallback-ip (let [s (str/trim (str (or remote-ip "unknown")))]
-                       (if (str/blank? s) "unknown" s))
-         decode-opts (or (:decode-opts opts)
-                         (assoc fressian/default-v1-compat-decode-opts :class :cas-chunk))
-         max-bytes (long (or (:max-bytes decode-opts)
-                             (:max-raw-bytes decode-opts)
+   (let [fallback-ip (let [s (str/trim (str (or remote-ip "unknown")))] (if (str/blank? s) "unknown" s))
+         decode-opts (or (:decode-opts opts) (assoc fressian/default-bounded-decode-opts :class :cas-chunk))
+         max-bytes (long (or (:max-bytes decode-opts) (:max-raw-bytes decode-opts)
                              (get fressian/wire-class-max-bytes (:class decode-opts))
                              (:cas-chunk fressian/wire-class-max-bytes)))
-         wire-bytes (cond
-                      (bytes? raw-env) raw-env
-                      (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes)))
-                      (try (basalt/hex->bytes raw-env)
-                           (catch #?(:clj Exception :cljs :default) _ nil))
-                      (map? raw-env) (try (fressian/encode-canonical raw-env)
-                                          (catch #?(:clj Exception :cljs :default) _ nil))
-                      :else nil)
+         wire-bytes (try (cond
+                           (bytes? raw-env) raw-env
+                           (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes))) (basalt/hex->bytes raw-env)
+                           (map? raw-env) (fressian/encode-canonical raw-env))
+                         (catch #?(:clj Exception :cljs :default) _ nil))
          size-ok? (boolean (and wire-bytes (<= (fressian/count-bytes wire-bytes) max-bytes)))
          bounded-res (when size-ok?
                        (try (fressian/decode-wire-bounded wire-bytes decode-opts)
                             (catch #?(:clj Exception :cljs :default) _ nil)))
-         decoded (when (and (map? bounded-res) (true? (:ok? bounded-res)) (map? (:value bounded-res)))
-                   (:value bounded-res))
-         v2-candidate? (and (map? decoded) (= 2 (:v decoded)))
-         v2-fn (:verify-v2-fn opts)
-         v2-verified-sender (when (and v2-candidate? (fn? v2-fn))
-                              (let [v2-res (try (v2-fn (or wire-bytes raw-env))
-                                                (catch #?(:clj Exception :cljs :default) _ nil))]
-                                (when (and (map? v2-res)
-                                           (true? (:ok? v2-res))
-                                           (= 2 (:wire-version v2-res)))
-                                  (let [s (or (:verified-sender v2-res)
-                                              (get-in v2-res [:envelope :from])
-                                              (:from v2-res))]
-                                    (when (non-blank-str? s)
-                                      (str/lower-case (str/trim s)))))))
-         valid-v1-sig? (boolean (and (map? decoded)
-                                     (not v2-candidate?)
-                                     (verify-envelope-signature decoded)))
-         v1-ev-type (when valid-v1-sig?
+         decoded (when (and (:ok? bounded-res) (map? (:value bounded-res))) (:value bounded-res))
+         v2? (= 2 (:v decoded))
+         v2-sender (when (and v2? (fn? (:verify-v2-fn opts)))
+                     (let [r (try ((:verify-v2-fn opts) (or wire-bytes raw-env)) (catch #?(:clj Exception :cljs :default) _ nil))
+                           s (when (and (:ok? r) (= 2 (:wire-version r)))
+                               (or (:verified-sender r) (get-in r [:envelope :from]) (:from r)))]
+                       (when (non-blank-str? s) (str/lower-case (str/trim s)))))
+         v1-ok? (and decoded (not v2?) (verify-envelope-signature decoded))
+         v1-ev-type (when v1-ok?
                       (let [et (or (get-in decoded [:event :type]) (:type decoded) (:bitecho/type decoded))]
                         (when (keyword? et) et)))
-         norm-v1-sender (when valid-v1-sig?
-                          (normalize-pubkey-hex (or (:sender decoded)
-                                                    (:agent-pubkey decoded)
-                                                    (get-in decoded [:event :sender])
-                                                    (get-in decoded [:event :pubkey]))))
-         verified-principal (or v2-verified-sender norm-v1-sender)]
-     (if verified-principal
-       (cond-> {:authenticated? true
-                :wire-version (if v2-verified-sender 2 1)
+         v1-sender (when v1-ok?
+                     (normalize-pubkey-hex (or (:sender decoded) (:agent-pubkey decoded)
+                                               (get-in decoded [:event :sender]) (get-in decoded [:event :pubkey]))))
+         verified (or v2-sender v1-sender)]
+     (if verified
+       (cond-> {:authenticated? true :wire-version (if v2-sender 2 1)
                 :traffic-class :zero-burn-relay-authenticated
-                :source-id (str "principal:" verified-principal)
-                :source-pubkey verified-principal}
-         (and (not v2-verified-sender) (keyword? v1-ev-type)) (assoc :event-type v1-ev-type))
-       {:authenticated? false
-        :traffic-class :unauthenticated-ingress
-        :source-id fallback-ip
-        :source-pubkey nil
+                :source-id (str "principal:" verified) :source-pubkey verified}
+         (and (not v2-sender) v1-ev-type) (assoc :event-type v1-ev-type))
+       {:authenticated? false :traffic-class :unauthenticated-ingress
+        :source-id fallback-ip :source-pubkey nil
         :reason (cond
                   (and wire-bytes (not size-ok?)) :payload-too-large
-                  (and (map? bounded-res) (false? (:ok? bounded-res))) (or (:error bounded-res) :malformed-envelope)
-                  (map? decoded) :invalid-signature
+                  (false? (:ok? bounded-res)) (or (:error bounded-res) :malformed-envelope)
+                  decoded :invalid-signature
                   :else :malformed-envelope)}))))
 
 ;; =============================================================================

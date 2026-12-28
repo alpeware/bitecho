@@ -312,17 +312,14 @@
                                 (cond-> {:type :on-message :generation next-gen :node node :peer pid}
                                   (:channel-id evt) (assoc :channel-id (:channel-id evt))))]
                    (when (= node (:node updated))
-                     (let [read-v2? (if (contains? (:config ctx) :envelope-v2-read?)
-                                      (boolean (get-in ctx [:config :envelope-v2-read?]))
-                                      true)
-                           dtls-att (env2/make-dtls-attestation {:peer-fp peer-fp
-                                                                 :peer-pubkey peer-hex
-                                                                 :generation next-gen})
+                     (let [dtls-att (env2/make-dtls-attestation
+                                     {:peer-fp peer-fp :peer-pubkey peer-hex :generation next-gen
+                                      :term (get-in (get-state-map) [:consensus :view] 0)})
                            dec-res (env2/decode-inbound-wire-v1-or-v2
                                     (:payload evt)
-                                    {:envelope-v2-read? read-v2?
-                                     :net-uri (or (get-in ctx [:config :network-uri])
-                                                  env2/default-net-uri)
+                                    {:envelope-v2-read? (get-in ctx [:config :envelope-v2-read?] true)
+                                     :net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
+                                     :enforce-dtls-attestation? true
                                      :dtls-attestation dtls-att})
                            v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
                            msg (if v2?
@@ -334,11 +331,8 @@
                        (cond
                          (not (map? msg))
                          (apply-event! peer-conns peer-hex
-                                       {:type :invalid-frame
-                                        :generation next-gen
-                                        :node node
-                                        :peer pid
-                                        :error (if (:error dec-res) (name (:error dec-res)) "malformed-peer-frame")})
+                                       {:type :invalid-frame :generation next-gen :node node :peer pid
+                                        :error (name (or (:error dec-res) :malformed-peer-frame))})
 
                          v2?
                          (let [body (:body msg)]

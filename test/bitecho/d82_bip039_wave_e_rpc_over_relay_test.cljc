@@ -138,7 +138,7 @@
                          (and (true? (:inline? out))
                               (false? (:enqueue-poll? out))
                               (string? (:rpc-res-hex out))
-                              (let [decoded (fressian/decode-wire (basalt/hex->bytes (:rpc-res-hex out)))]
+                              (let [decoded (rpc/decode-rpc-res-wire (basalt/hex->bytes (:rpc-res-hex out)))]
                                 (= (:rpc-res out) decoded))))))))]
       (is (:pass? res) (pr-str res))))
 
@@ -235,20 +235,17 @@
                  [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state)
                                                 {:type :send-req :req-id "dir-1" :op :directory-lookup :route :http :now-ms 1000 :timeout-ms 5000})
                  resp (post-binary! "/relay/v1/send" wire-bytes)
-                 decoded (fressian/decode-wire (basalt/hex->bytes (get-in resp [:body "rpc_res_hex"])))
+                 decoded (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp [:body "rpc_res_hex"])))
                  [st2 _] (rpc/reduce-rpc-client st1 {:type :recv-res :gen (:generation st1) :res decoded})]
-             (is (= 200 (:status resp)))
-             (is (true? (:ok? decoded)))
-             (is (= "bitecho.org/nexus" (get-in decoded [:data :descriptor :uri])))
-             (is (empty? (:pending st2)))
-             (is (= 0 @replicated-count))
-             (is (= 0 @poll-enqueued-count)))
+             (is (= [200 true "bitecho.org/nexus" true 0 0]
+                    [(:status resp) (:ok? decoded) (get-in decoded [:data :descriptor :uri])
+                     (empty? (:pending st2)) @replicated-count @poll-enqueued-count])))
 
            ;; 2. M1: 192 KiB :blob-put via raw binary application/octet-stream fits <= 262144 (200); > 262144 fails closed (413)
            (let [put-req (rpc/make-rpc-req "put-192k" :blob-put {:bytes chunk-192k})
                  put-wire (fressian/encode-wire (env2-h/wrap-v2 put-req (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-put (post-binary! "/relay/v1/send" put-wire)
-                 dec-put (fressian/decode-wire (basalt/hex->bytes (get-in resp-put [:body "rpc_res_hex"])))
+                 dec-put (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp-put [:body "rpc_res_hex"])))
                  resp-413 (post-binary! "/relay/v1/send" (byte-array 270000))]
              (is (= 200 (:status resp-put)))
              (is (true? (:ok? dec-put)))
@@ -263,7 +260,7 @@
                  req-v (rpc/make-rpc-req "blk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes} valid-dac)
                  wire-v (fressian/encode-wire (env2-h/wrap-v2 req-v (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-200 (post-binary! "/relay/v1/send" wire-v)
-                 dec-200 (fressian/decode-wire (basalt/hex->bytes (get-in resp-200 [:body "rpc_res_hex"])))]
+                 dec-200 (rpc/decode-rpc-res-wire (basalt/hex->bytes (get-in resp-200 [:body "rpc_res_hex"])))]
              (is (= 402 (:status resp-402)))
              (is (= 200 (:status resp-200)))
              (is (true? (:ok? dec-200)))
@@ -276,26 +273,23 @@
                  poll-sig (relay/sign-poll-request (:privkey-bytes agent)
                                                    {:pubkey (:pubkey-hex agent)
                                                     :since-seq 0
-                                                    :timestamp-ms 10050
+                                                    :poll-epoch 50
                                                     :nonce "n-async-1"})
-                 poll-res (relay/reduce-relay @relay-atom
+                 poll-res (relay/reduce-relay (assoc @relay-atom :finalized-epoch 50)
                                               {:type :relay-poll
                                                :pubkey (:pubkey-hex agent)
                                                :since-seq 0
                                                :nonce "n-async-1"
-                                               :timestamp-ms 10050
+                                               :poll-epoch 50
+                                               :current-epoch 50
                                                :signature poll-sig
                                                :now-ms 10050})
                  polled-items (get-in poll-res [:response "messages"])
                  polled-res (when-let [item (first polled-items)]
-                              (fressian/decode-wire (basalt/hex->bytes (or (:envelope item) (get item "envelope")))))]
-             (is (= 200 (:status resp-async)))
-             (is (true? (get-in resp-async [:body "async"])))
-             (is (nil? (get-in resp-async [:body "rpc_res_hex"])))
-             (is (true? (:ok? poll-res)))
-             (is (= 1 (count polled-items)))
-             (is (= "cs-async-1" (:req-id polled-res)))
-             (is (= 50 (get-in polled-res [:data :epoch]))))
+                              (rpc/decode-rpc-res-wire (basalt/hex->bytes (or (:envelope item) (get item "envelope")))))]
+             (is (= [200 true nil true 1 "cs-async-1" 50]
+                    [(:status resp-async) (get-in resp-async [:body "async"]) (get-in resp-async [:body "rpc_res_hex"])
+                     (:ok? poll-res) (count polled-items) (:req-id polled-res) (get-in polled-res [:data :epoch])])))
 
            ;; 5. POST /rpc/v1 is retired (404)
            (let [resp-404 (post-json! "/rpc/v1" {"op" "chain-state"})]
@@ -350,7 +344,7 @@
                            {:status (.statusCode resp)
                             :body body
                             :res (when-let [hx (get body "rpc_res_hex")]
-                                   (fressian/decode-wire (basalt/hex->bytes hx)))}))]
+                                   (rpc/decode-rpc-res-wire (basalt/hex->bytes hx)))}))]
          (try
            (.createContext server "/relay/v1/send"
                            (reify HttpHandler

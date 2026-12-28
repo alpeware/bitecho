@@ -172,23 +172,22 @@
     (keywordize-structured-arg val)))
 
 (defn freeze-payload
-  "Encodes a wire payload using Fressian wire codec (`encode-wire`)."
+  "Encodes a wire payload using deterministic canonical Fressian (`fressian/encode`, zero backrefs)."
   [payload]
-  (fressian/encode-wire payload))
+  (fressian/encode payload))
 
 (defn thaw-payload-detailed
-  "Wave 31B (Risk 10) + Wave 32B: Bounded Fressian wire decode returning `{:ok? true :value v}` or
-   `{:ok? false :error err-kw :diagnose {...}}` so light/browser ingress counts bounds
+  "Wave 31B (Risk 10) + BIP-060 W3-B: Bounded Fressian wire decode returning `{:ok? true :value v}`
+   or `{:ok? false :error err-kw :diagnose {...}}` so light/browser ingress counts bounds
    violations (`:wire-bounds-exceeded`) and never drops frames silently.
-   Bases v1-compat dual-read on `fressian/default-v1-compat-decode-opts` while allowing
-   callers to pass stricter `opts` (e.g. `fressian/default-bounded-decode-opts`)."
+   Uses strict canonical v2 bounds (`fressian/default-bounded-decode-opts`) by default."
   ([payload-bytes] (thaw-payload-detailed payload-bytes nil))
   ([payload-bytes opts]
    (if-not (bytes? payload-bytes)
      {:ok? false
       :error :wire-malformed
       :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :wire-malformed}}
-     (let [decode-opts (merge fressian/default-v1-compat-decode-opts opts)
+     (let [decode-opts (merge fressian/default-bounded-decode-opts opts)
            res (try (fressian/decode-wire-bounded payload-bytes decode-opts)
                     (catch #?(:clj Exception :cljs :default) e
                       {:ok? false :error :wire-malformed :detail (str e)}))]

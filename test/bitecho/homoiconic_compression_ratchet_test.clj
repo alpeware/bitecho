@@ -54,18 +54,18 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 334642
+   :max-total-sexprs 334638
    :max-sexprs-per-cap 9562.0
    :min-cljc-share 0.7870
    :max-ns-sexprs 14900
    :min-live-capabilities 35
    ;; P4: Per-target shell s-exprs
-   :max-shell-total-sexprs 104260
+   :max-shell-total-sexprs 104259
    :max-shell-browser-sexprs 23657
    :max-shell-node-light-sexprs 26598
    :max-shell-jvm-light-sexprs 8201
    :max-shell-node-full-sexprs 20309
-   :max-shell-jvm-full-sexprs 12138
+   :max-shell-jvm-full-sexprs 12137
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 10
@@ -77,7 +77,7 @@
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 17
    :max-duplicate-defn-names 51
-   :max-diag-update-ins 376
+   :max-diag-update-ins 316
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
@@ -89,10 +89,10 @@
    :max-forbidden-node-light 2
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
-   :max-v1-sniffers 3
+   :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 366044
+   :max-test-sexprs 366043
    :max-test-prod-sexpr-ratio 1.0999
    :max-historical-test-files 316
    :max-test-slurp-calls 777
@@ -297,7 +297,10 @@
     "run-relay-poll-v2-with-v1-fallback!"
     "run-node-relay-with-v1-fallback!"
     "run-jvm-relay-with-v1-fallback!"
-    "poll-signing-str"})
+    "poll-signing-str"
+    ;; BIP-060 Wave 3B deletions: retired BPR1: pr-str/edn peer-RPC framing
+    "encode-peer-rpc-frame"
+    "decode-peer-rpc-frame"})
 
 ;; =============================================================================
 ;; Pure AST Scanners (Single-Pass Edamame)
