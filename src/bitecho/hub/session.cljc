@@ -29,8 +29,10 @@
 (defn build-home-set-envelope
   "Builds a signed `:register-home-set` agent envelope across JVM and ClojureScript."
   ([agent-pub-hex agent-priv-bytes candidates price epoch]
-   (build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch nil nil))
+   (build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch nil nil nil))
   ([agent-pub-hex agent-priv-bytes candidates price epoch ice-ufrag ice-pwd]
+   (build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch ice-ufrag ice-pwd nil))
+  ([agent-pub-hex agent-priv-bytes candidates price epoch ice-ufrag ice-pwd opts]
    (let [candidate-maps (mapv (fn [c] (if (map? c) (assoc c :price (or (:price c) price)) {:node-id c :price price})) candidates)
          event (cond-> {:type :register-home-set
                         :callee agent-pub-hex
@@ -40,7 +42,7 @@
                         :epoch epoch}
                  ice-ufrag (assoc :ice-ufrag ice-ufrag)
                  ice-pwd (assoc :ice-pwd ice-pwd))]
-     (common/wrap-agent-event event agent-pub-hex agent-priv-bytes))))
+     (common/wrap-agent-event event agent-pub-hex agent-priv-bytes nil opts))))
 
 (defn- resolve-accept-session-id
   "Resolves an accept session id from cmd-map or caller identifier in pending-offers."
@@ -64,49 +66,32 @@
 
 (defn exec-register-home-set
   "Registers callee rendezvous home-set candidates and returns signed envelopes."
-  [state cmd-map privkey-bytes]
-  (let [p-b (long (or (get cmd-map "price") 0))
-        p-b-max (long (or (get cmd-map "price_max") p-b 0))
-        explicit-nodes (seq (remove str/blank? (map str (get cmd-map "home_nodes"))))]
-    (if explicit-nodes
-      (let [known-nodes (set (keys (get-in state [:bootstrap :nodes])))
-            requested-nodes (mapv keyword explicit-nodes)]
-        (if (or (empty? known-nodes) (not-every? known-nodes requested-nodes))
-          {:state state
-           :response {"ok" false "error" "unknown-home-node"}
-           :net-envelopes []
-           :stdout-events []}
-          (let [candidate-maps (mapv (fn [cid] {:node-id cid :responsive? true :latency-ms 10 :price p-b}) requested-nodes)
-                hs (rendezvous/register-home-set candidate-maps p-b p-b-max)
-                my-pub (:pubkey state)
-                curr-epoch (:epoch state)
-                ice-ufrag (get-in state [:ice-creds :ufrag])
-                ice-pwd (get-in state [:ice-creds :pwd])
-                env-curr (build-home-set-envelope my-pub privkey-bytes requested-nodes p-b curr-epoch ice-ufrag ice-pwd)
-                env-nil (build-home-set-envelope my-pub privkey-bytes requested-nodes p-b nil ice-ufrag ice-pwd)]
-            {:state (assoc state :home-set (:home-nodes hs))
-             :response {"ok" true
-                        "status" (name (:status hs :ok))
-                        "price" (:price hs p-b)
-                        "home_nodes" (vec (for [n (:home-nodes hs)] (name (or (:node-id n) n))))}
-             :net-envelopes [env-curr env-nil]
-             :stdout-events []})))
-      (let [candidates (vec (keys (get-in state [:bootstrap :nodes])))
-            candidate-maps (mapv (fn [cid] {:node-id cid :responsive? true :latency-ms 10 :price p-b}) candidates)
-            hs (rendezvous/register-home-set candidate-maps p-b p-b-max)
-            my-pub (:pubkey state)
-            curr-epoch (:epoch state)
-            ice-ufrag (get-in state [:ice-creds :ufrag])
-            ice-pwd (get-in state [:ice-creds :pwd])
-            env-curr (build-home-set-envelope my-pub privkey-bytes candidates p-b curr-epoch ice-ufrag ice-pwd)
-            env-nil (build-home-set-envelope my-pub privkey-bytes candidates p-b nil ice-ufrag ice-pwd)]
-        {:state (assoc state :home-set (:home-nodes hs))
-         :response {"ok" true
-                    "status" (name (:status hs :ok))
-                    "price" (:price hs p-b)
-                    "home_nodes" (vec (for [n (:home-nodes hs)] (name (or (:node-id n) n))))}
-         :net-envelopes [env-curr env-nil]
-         :stdout-events []}))))
+  ([state cmd-map privkey-bytes]
+   (exec-register-home-set state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes opts]
+   (let [p-b (long (or (get cmd-map "price") 0))
+         p-b-max (long (or (get cmd-map "price_max") p-b 0))
+         explicit-nodes (seq (remove str/blank? (map str (get cmd-map "home_nodes"))))
+         known-nodes (keys (get-in state [:bootstrap :nodes]))
+         nodes (if explicit-nodes (mapv keyword explicit-nodes) (vec known-nodes))]
+     (if (and explicit-nodes (or (empty? known-nodes) (not-every? (set known-nodes) nodes)))
+       {:state state
+        :response {"ok" false "error" "unknown-home-node"}
+        :net-envelopes []
+        :stdout-events []}
+       (let [candidate-maps (mapv (fn [cid] {:node-id cid :responsive? true :latency-ms 10 :price p-b}) nodes)
+             hs (rendezvous/register-home-set candidate-maps p-b p-b-max)
+             my-pub (:pubkey state)
+             ice-ufrag (get-in state [:ice-creds :ufrag])
+             ice-pwd (get-in state [:ice-creds :pwd])]
+         {:state (assoc state :home-set (:home-nodes hs))
+          :response {"ok" true
+                     "status" (name (:status hs :ok))
+                     "price" (:price hs p-b)
+                     "home_nodes" (mapv #(name (or (:node-id %) %)) (:home-nodes hs))}
+          :net-envelopes [(build-home-set-envelope my-pub privkey-bytes nodes p-b (:epoch state) ice-ufrag ice-pwd opts)
+                          (build-home-set-envelope my-pub privkey-bytes nodes p-b nil ice-ufrag ice-pwd opts)]
+          :stdout-events []})))))
 
 (defn resolve-offer-network-uri
   "Pure BIP-040 Wave B2 (`F-D26-2`) helper ensuring newly constructed offers NEVER omit `:network-uri`."
@@ -704,7 +689,7 @@
                                            :price price
                                            :offer-hash offer-hash
                                            :session-id session-id}
-                             header-env (common/wrap-agent-event header-event caller privkey-bytes)
+                             header-env (common/wrap-agent-event header-event caller privkey-bytes nil opts)
                              session-entry (cond-> {:session-id session-id
                                                     :subnet-id sub-id
                                                     :peer callee
@@ -2435,8 +2420,10 @@
    for failover/reconnect replay, reusing existing signed gossip envelopes to preserve
    message-id deduplication and prevent double-burn."
   ([state privkey-bytes]
-   (build-unacked-replay-envelopes state privkey-bytes nil))
+   (build-unacked-replay-envelopes state privkey-bytes nil nil))
   ([state privkey-bytes session-id-filter]
+   (build-unacked-replay-envelopes state privkey-bytes session-id-filter nil))
+  ([state privkey-bytes session-id-filter opts]
    (if-not privkey-bytes
      []
      (let [sessions (into (sorted-map)
@@ -2455,7 +2442,7 @@
             env
             (let [msg (:msg-payload item)
                   burn (or (:burn item) 500)]
-              (common/build-gossip-envelope (:pubkey state) privkey-bytes (common/freeze-payload msg) burn)))))))))
+              (common/build-gossip-envelope (:pubkey state) privkey-bytes (common/freeze-payload msg) burn "global" opts)))))))))
 
 (defn handle-wire-close
   "Handles an incoming signed `:channel-close` wire message and transitions the session to closed."
@@ -2856,7 +2843,7 @@
         sk (:privkey-bytes event)]
     (case action
       :exec-register-home-set
-      (lift-hub-result st (exec-register-home-set st cmd sk) sk)
+      (lift-hub-result st (exec-register-home-set st cmd sk opts) sk)
 
       :exec-rendezvous-policy
       (lift-hub-result st (exec-rendezvous-policy st cmd) sk)

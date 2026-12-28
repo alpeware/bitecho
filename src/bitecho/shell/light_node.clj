@@ -596,28 +596,6 @@
                            (jvm-shell/write-atomic-fsync! (.getAbsolutePath (io/file sf)) encoded)
                            (record-state-save-latency! (max 0 (- (System/currentTimeMillis) t0)) (alength encoded)))))})))
 
-(defn- dispatch-light-writer-effects!
-  [path-key effects]
-  (kernel-exec/exec-effects!
-   effects
-   {:write-snapshot
-    (fn [{:keys [generation epoch payload]}]
-      (.execute ^java.util.concurrent.ExecutorService @light-state-async-executor
-                ^Runnable (fn []
-                            (let [ok? (try (save-light-state! path-key payload) true (catch Exception _ false))
-                                  next-effs (volatile! [])]
-                              (swap! jvm-light-runtime-atom
-                                     update-in [:state-writers path-key]
-                                     (fn [wst]
-                                       (let [[wst' effs] (snap/transition-writer
-                                                          (or wst (snap/init-writer-state {:node-id "light-node"}))
-                                                          (if ok?
-                                                            {:type :write-succeeded :generation generation :epoch epoch}
-                                                            {:type :write-failed :generation generation :epoch epoch :error :io-error}))]
-                                         (vreset! next-effs effs)
-                                         wst')))
-                              (dispatch-light-writer-effects! path-key @next-effs)))))}))
-
 (defn save-light-state-async!
   "Coalesces and offloads runtime `state.fressian` writes onto a dedicated daemon I/O thread
    using `bitecho.snapshot.core/transition-writer` so Netty/WebRTC/relay threads never block on disk I/O
@@ -625,19 +603,32 @@
   [state-file state]
   (when (not (str/blank? (str state-file)))
     (let [path-key (str state-file)
-          ep (long0 (:epoch state))
-          effs-box (volatile! [])]
-      (swap! jvm-light-runtime-atom
-             update-in [:state-writers path-key]
-             (fn [wst]
-               (let [[wst' effs] (snap/transition-writer
-                                  (or wst (snap/init-writer-state {:node-id "light-node"}))
-                                  {:type :request-write
-                                   :epoch ep
-                                   :payload state})]
-                 (vreset! effs-box effs)
-                 wst')))
-      (dispatch-light-writer-effects! path-key @effs-box)
+          step-writer!
+          (fn [ev]
+            (let [effs-box (volatile! [])]
+              (swap! jvm-light-runtime-atom
+                     update-in [:state-writers path-key]
+                     (fn [wst]
+                       (let [[wst' effs] (snap/transition-writer
+                                          (or wst (snap/init-writer-state {:node-id "light-node"}))
+                                          ev)]
+                         (vreset! effs-box effs)
+                         wst')))
+              @effs-box))
+          run-writer!
+          (fn run-writer! [effects]
+            (kernel-exec/exec-writer-effects!
+             effects
+             {:write-snapshot!
+              (fn [{:keys [generation epoch payload]}]
+                (.execute ^java.util.concurrent.ExecutorService @light-state-async-executor
+                          ^Runnable (fn []
+                                      (let [ok? (try (save-light-state! path-key payload) true (catch Exception _ false))]
+                                        (run-writer!
+                                         (step-writer! (if ok?
+                                                         {:type :write-succeeded :generation generation :epoch epoch}
+                                                         {:type :write-failed :generation generation :epoch epoch :error :io-error})))))))}))]
+      (run-writer! (step-writer! {:type :request-write :epoch (long0 (:epoch state)) :payload state}))
       true)))
 
 (declare apply-conn-event!)

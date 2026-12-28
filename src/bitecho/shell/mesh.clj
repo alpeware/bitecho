@@ -1135,7 +1135,7 @@
   (kernel-exec/exec-effects!
    commands
    {:app-event #(async/put! app-out (assoc % :node-pubkey node-pubkey))
-    :diagnose (constantly nil)}
+    :diagnose default-mesh-conn-diagnose!}
    {:default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)}))
 
 (defn- persist-snapshot-step!

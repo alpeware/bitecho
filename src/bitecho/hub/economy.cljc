@@ -349,7 +349,7 @@
                          :signature sig-hex
                          :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" eff-nonce)}
                   pqc-proof (assoc :principal-proof pqc-proof))
-        envelope (common/wrap-agent-event payload (:pubkey state) privkey-bytes)
+        envelope (common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)
         tracked? (contains? (:faucet-spend-dacs state {}) (str dac-id))
         next-st (cond-> (update state :used-spend-dac-nonces (fnil conj #{}) eff-nonce)
                   tracked? (update-in [:faucet-spend-dacs (str dac-id) :drawn] (fnil + 0) amount))]
@@ -471,7 +471,7 @@
                                         {:type :on-deliver
                                          :payload (mapv long (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer res))}))
                                          :message-id (:transfer-hash res)}
-                                        (:pubkey state) privkey-bytes)
+                                        (:pubkey state) privkey-bytes nil opts)
                            new-state (cond-> (-> state
                                                  (assoc :transfer-seq seq-num
                                                         :pending-transfer-seq (max (long0 state :pending-transfer-seq) seq-num)
@@ -569,7 +569,7 @@
                                  (cond-> {"ok" true "receipt_id" rid "payer" payer-id "receiver" receiver
                                           "amount" amount "take" take-amt "net_amount" net-amt}
                                    pname (assoc "receiver_petname" pname))
-                                 [(common/wrap-agent-event signed-ev (:pubkey state) privkey-bytes)])))))))))))))
+                                 [(common/wrap-agent-event signed-ev (:pubkey state) privkey-bytes nil opts)])))))))))))))
 
 (defn exec-lock-intent
   "Executes a signed escrow lock-intent command."
@@ -690,7 +690,7 @@
                                                                                        :current-epoch curr-ep
                                                                                        :revoked-dac-ids (:revoked-dacs state)}))
                                                               d))
-                                               envelope (common/wrap-agent-event intent-payload (:pubkey state) privkey-bytes active-dac)
+                                               envelope (common/wrap-agent-event intent-payload (:pubkey state) privkey-bytes active-dac opts)
                                                local-escrow (cond-> {:escrow-id escrow-id :payer payer-id :receiver receiver-pub
                                                                      :amount amount :deliverable-hash deliverable-hash
                                                                      :created-epoch curr-ep :expires-epoch expires-epoch :status :locked}
@@ -826,7 +826,7 @@
                        release-payload (if (and needs-pqc-proof? has-mldsa?)
                                          (attach-event-principal-proof base-payload opts)
                                          base-payload)
-                       envelope (common/wrap-agent-event release-payload (:pubkey state) privkey-bytes)
+                       envelope (common/wrap-agent-event release-payload (:pubkey state) privkey-bytes nil opts)
                        new-state (if local-escrow (assoc-in state [:escrows escrow-id :status] :release-submitted) state)]
                    (ok-reply new-state {"ok" true "escrow_id" escrow-id "intent_id" escrow-id "status" "release-submitted"} [envelope])))))))))))
 
@@ -861,7 +861,7 @@
                (let [base-payload {:type :refund-intent :escrow-id escrow-id
                                    :epoch current-epoch :receipt-id (str "refund:" escrow-id)}
                      refund-payload (if rotated? (attach-event-principal-proof base-payload opts) base-payload)
-                     envelope (common/wrap-agent-event refund-payload (:pubkey state) privkey-bytes)
+                     envelope (common/wrap-agent-event refund-payload (:pubkey state) privkey-bytes nil opts)
                      new-state (if local-escrow (assoc-in state [:escrows escrow-id :status] :refund-submitted) state)]
                  (ok-reply new-state {"ok" true "escrow_id" escrow-id "intent_id" escrow-id "status" "refund-submitted"} [envelope]))))))))))
 
@@ -901,34 +901,36 @@
 
 (defn exec-submit-vouchers
   "Compacts and submits signed payment vouchers."
-  [state cmd-map privkey-bytes]
-  (let [raw-vouchers (or (get cmd-map "vouchers")
-                         (:vouchers cmd-map)
-                         (:vouchers state)
-                         [])
-        compacted (->> raw-vouchers
-                       (keep (fn [raw]
-                               (let [ack-map (if (record? raw)
-                                               (reduce-kv assoc {} raw)
-                                               {:callee (cmd-get raw "callee" :callee)
-                                                :home-node (cmd-get raw "home_node" "home-node" :home-node)
-                                                :epoch (long (or (cmd-get raw "epoch" :epoch) 0))
-                                                :offer-hash (cmd-get raw "offer_hash" "offer-hash" :offer-hash)
-                                                :seq (long (or (cmd-get raw "seq" :seq) 0))
-                                                :cumulative-debit (long (or (cmd-get raw "cumulative_debit" "cumulative-debit" :cumulative-debit) 0))
-                                                :signature (cmd-get raw "signature" :signature)})
-                                     ack (try (rendezvous/map->DeliveryAck ack-map) (catch #?(:clj Exception :cljs :default) _ nil))]
-                                 (when (and ack (rendezvous/verify-delivery-ack ack))
-                                   ack))))
-                       bundle/compact-vouchers)]
-    (if (empty? compacted)
-      (err-reply state "no-valid-vouchers")
-      (ok-reply (assoc state :vouchers [])
-                {"ok" true "submitted_count" (count compacted)}
-                [(common/wrap-agent-event
-                  {:type :submit-vouchers :vouchers (mapv #(reduce-kv assoc {} %) compacted)
-                   :epoch (effective-chain-epoch state)}
-                  (:pubkey state) privkey-bytes)]))))
+  ([state cmd-map privkey-bytes]
+   (exec-submit-vouchers state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes opts]
+   (let [raw-vouchers (or (get cmd-map "vouchers")
+                          (:vouchers cmd-map)
+                          (:vouchers state)
+                          [])
+         compacted (->> raw-vouchers
+                        (keep (fn [raw]
+                                (let [ack-map (if (record? raw)
+                                                (reduce-kv assoc {} raw)
+                                                {:callee (cmd-get raw "callee" :callee)
+                                                 :home-node (cmd-get raw "home_node" "home-node" :home-node)
+                                                 :epoch (long (or (cmd-get raw "epoch" :epoch) 0))
+                                                 :offer-hash (cmd-get raw "offer_hash" "offer-hash" :offer-hash)
+                                                 :seq (long (or (cmd-get raw "seq" :seq) 0))
+                                                 :cumulative-debit (long (or (cmd-get raw "cumulative_debit" "cumulative-debit" :cumulative-debit) 0))
+                                                 :signature (cmd-get raw "signature" :signature)})
+                                      ack (try (rendezvous/map->DeliveryAck ack-map) (catch #?(:clj Exception :cljs :default) _ nil))]
+                                  (when (and ack (rendezvous/verify-delivery-ack ack))
+                                    ack))))
+                        bundle/compact-vouchers)]
+     (if (empty? compacted)
+       (err-reply state "no-valid-vouchers")
+       (ok-reply (assoc state :vouchers [])
+                 {"ok" true "submitted_count" (count compacted)}
+                 [(common/wrap-agent-event
+                   {:type :submit-vouchers :vouchers (mapv #(reduce-kv assoc {} %) compacted)
+                    :epoch (effective-chain-epoch state)}
+                   (:pubkey state) privkey-bytes nil opts)])))))
 
 (def ^:private default-faucet-spend-dac-cap-ech
   "Confirmed INC-001 faucet Spend-DAC default cap: 1,000,000 ECH."
@@ -1008,7 +1010,7 @@
                       (assoc base :signature
                              (basalt/bytes->hex
                               (crypto/sign privkey-bytes (fressian/encode-canonical base)))))]
-        (ok-reply state resp [(common/wrap-agent-event payload (:pubkey state) privkey-bytes)])))))
+        (ok-reply state resp [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)])))))
 
 (defn- htlc-actor [state opts]
   (let [pid (or (:principal-id state) (:principal-id opts))]
@@ -1135,7 +1137,7 @@
              (ok-reply state
                        {"ok" true "mode" "consensus-vault" "status" "submitted"
                         "vault_id" (str vault-id) "payer" payer-pk "balance" amount "created_epoch" cur-ep}
-                       [(common/wrap-agent-event payload wrap-pk privkey-bytes)]))))))))
+                       [(common/wrap-agent-event payload wrap-pk privkey-bytes nil opts)]))))))))
 
 (defn exec-spend-dac-issue
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler issuing a Spend-DAC.
@@ -1181,7 +1183,7 @@
                     "dac_id" (str dac-id) "vault_id" (str vault-id) "issuer" (:pubkey state)
                     "holder" (str holder-pk) "max_per_epoch_bps" max-bps
                     "issued_epoch" cur-ep "expires_epoch" exp-ep "revoked" false}
-                   [(common/wrap-agent-event payload (:pubkey state) privkey-bytes)]))
+                   [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)]))
 
        (not (pos? cap)) (err-reply state "invalid-cap")
        (and (some? allowed-ops) (empty? allowed-ops)) (err-reply state "empty-allowed-ops")
@@ -1337,7 +1339,7 @@
                        pqc-proof (assoc :principal-proof pqc-proof))]
          (ok-reply state {"ok" true "mode" "consensus-vault" "status" "submitted"
                           "dac_id" (str dac-id) "vault_id" (str vault-id) "pending_revocation" true}
-                   [(common/wrap-agent-event payload (:pubkey state) privkey-bytes)]))
+                   [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)]))
        :else
        (let [res (spend-dac/revoke-spend-dac {:spend-dacs (or (:spend-dacs state) {}) :epoch cur-ep}
                                              (:pubkey state) privkey-bytes (str dac-id) cur-ep)]
@@ -1565,7 +1567,7 @@
               :exec-release-intent (exec-release-intent st cmd sk opts)
               :exec-refund-intent (exec-refund-intent st cmd sk opts)
               :exec-escrows (exec-escrows st cmd opts)
-              :exec-submit-vouchers (exec-submit-vouchers st cmd sk)
+              :exec-submit-vouchers (exec-submit-vouchers st cmd sk opts)
               :exec-vault-status (exec-vault-status st cmd)
               :exec-vault-create (exec-vault-create st cmd sk opts)
               :exec-htlc-lock (exec-htlc-lock st cmd sk opts)

@@ -1169,68 +1169,6 @@
          (map? (:auto-update t))
          (assoc :auto-update (:auto-update t)))))))
 
-(declare dispatch-light-writer-effects!)
-
-(defn- dispatch-light-writer-effects!
-  [path-key writer-atom effects]
-  (kernel-exec/exec-effects!
-   effects
-   {:write-snapshot
-    (fn [{:keys [generation epoch payload]}]
-      (js/setImmediate
-       (fn []
-         (let [acq-res (state-root/swap-transition!
-                        light-snapshot-scratch-guard-atom
-                        (fn [g]
-                          (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
-                                                g {:type :acquire-scratch})]
-                            [g' res])))
-               use-scratch? (boolean (:acquired? acq-res))
-               scratch-gen (:generation acq-res)
-               released? (make-io-cell false)
-               release-scratch! (fn []
-                                  (when (and use-scratch? (cas! released? false true))
-                                    (swap! light-snapshot-scratch-guard-atom
-                                           #(first (state-root/transition-scratch-buffer-guard
-                                                    % {:type :release-scratch :generation scratch-gen})))))
-               fail! (fn [e]
-                       (release-scratch!)
-                       (dispatch-light-writer-effects!
-                        path-key writer-atom
-                        (state-root/swap-transition!
-                         writer-atom
-                         #(snap/transition-writer % {:type :write-failed :generation generation :epoch epoch
-                                                     :error (err-msg e)}))))]
-           (try
-             (let [t0-ns (monotonic-now-ns)
-                   encoded (hub-pers/encode-light-state
-                            (state-root/sanitize-state-root-for-persistence payload)
-                            (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
-                   encoded-len (fressian/count-bytes encoded)]
-               (-> (node-shell/atomic-write-file-async! path-key encoded 0600)
-                   (.then (fn [_]
-                            (release-scratch!)
-                            (let [save-ms (monotonic-elapsed-ms t0-ns)
-                                  warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
-                                                    (:state-save-ms status-core/default-latency-thresholds)))
-                                  [next-ring slow-effs] (status-core/record-latency-sample
-                                                         (:state-save-ms @light-runtime-telemetry-atom)
-                                                         save-ms
-                                                         {:max-samples status-core/default-latency-ring-max
-                                                          :warn-ms warn-ms
-                                                          :diag-reason :state-save-slow})]
-                              (swap! light-runtime-telemetry-atom
-                                     (fn [m]
-                                       (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
-                                         (seq slow-effs) (update-in [:diagnostics :state-save-slow] inc0))))
-                              (dispatch-light-writer-effects!
-                               path-key writer-atom
-                               (state-root/swap-transition!
-                                writer-atom
-                                #(snap/transition-writer % {:type :write-succeeded :generation generation :epoch epoch}))))))
-                   (.catch fail!)))
-             (catch :default e (fail! e)))))))}))
-
 (defn save-light-state-async!
   "Coalesces and offloads runtime `state.fressian` persistence via `bitecho.snapshot.core/transition-writer`
    and `fs.promises` so the Node.js event loop never blocks on disk I/O (BIP-014 / P-ASYNC-2).
@@ -1245,13 +1183,58 @@
             _ (when-not (contains? @light-state-writers-atom path-key)
                 (swap! light-state-writers-atom assoc path-key (snap/init-writer-state {:node-id "light-node"})))
             writer-atom (cursor process-runtime-atom [:writers path-key])
-            ep (long0 (:epoch state))
-            effs (state-root/swap-transition!
-                  writer-atom
-                  #(snap/transition-writer % {:type :request-write
-                                              :epoch ep
-                                              :payload state}))]
-        (dispatch-light-writer-effects! path-key writer-atom effs)
+            step-writer! #(state-root/swap-transition! writer-atom (fn [w] (snap/transition-writer w %)))
+            run-writer!
+            (fn run-writer! [effects]
+              (kernel-exec/exec-writer-effects!
+               effects
+               {:write-snapshot!
+                (fn [{:keys [generation epoch payload]}]
+                  (js/setImmediate
+                   (fn []
+                     (let [acq-res (state-root/swap-transition!
+                                    light-snapshot-scratch-guard-atom
+                                    (fn [g]
+                                      (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
+                                                            g {:type :acquire-scratch})]
+                                        [g' res])))
+                           use-scratch? (boolean (:acquired? acq-res))
+                           scratch-gen (:generation acq-res)
+                           released? (make-io-cell false)
+                           release-scratch! (fn []
+                                              (when (and use-scratch? (cas! released? false true))
+                                                (swap! light-snapshot-scratch-guard-atom
+                                                       #(first (state-root/transition-scratch-buffer-guard
+                                                                % {:type :release-scratch :generation scratch-gen})))))
+                           fail! (fn [e]
+                                   (release-scratch!)
+                                   (run-writer! (step-writer! {:type :write-failed :generation generation :epoch epoch :error (err-msg e)})))]
+                       (try
+                         (let [t0-ns (monotonic-now-ns)
+                               encoded (hub-pers/encode-light-state
+                                        (state-root/sanitize-state-root-for-persistence payload)
+                                        (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
+                               encoded-len (fressian/count-bytes encoded)]
+                           (-> (node-shell/atomic-write-file-async! path-key encoded 0600)
+                               (.then (fn [_]
+                                        (release-scratch!)
+                                        (let [save-ms (monotonic-elapsed-ms t0-ns)
+                                              warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
+                                                                (:state-save-ms status-core/default-latency-thresholds)))
+                                              [next-ring slow-effs] (status-core/record-latency-sample
+                                                                     (:state-save-ms @light-runtime-telemetry-atom)
+                                                                     save-ms
+                                                                     {:max-samples status-core/default-latency-ring-max
+                                                                      :warn-ms warn-ms
+                                                                      :diag-reason :state-save-slow})]
+                                          (swap! light-runtime-telemetry-atom
+                                                 (fn [m]
+                                                   (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
+                                                     (seq slow-effs) (update-in [:diagnostics :state-save-slow] inc0))))
+                                          (run-writer! (step-writer! {:type :write-succeeded :generation generation :epoch epoch})))))
+                               (.catch fail!)))
+                         (catch :default e (fail! e)))))))}))]
+        (run-writer! (step-writer! {:type :request-write :epoch (long0 (:epoch state)) :payload state}))
         true))))
 
 (def save-light-state!

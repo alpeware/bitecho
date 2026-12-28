@@ -383,9 +383,10 @@
 (defn wrap-agent-event
   "Pure portable `.cljc` agent envelope wrapper (identical wire layout across JVM and CLJS,
    zero dependency on `bitecho.core.mesh` or `bitecho.rpc.*`).
-   5-arity accepts optional `opts`; when `:envelope-v2-emit?` is strictly `true` AND a
-   caller-supplied `:envelope-v2-encoder` function returns a signed `:v 2` map with `:proof`,
-   emits that v2 envelope; otherwise remains strictly v1."
+   5-arity accepts optional `opts`; when `:envelope-v2-emit?` is strictly `true`, signs
+   directly as `:v 2` ONCE via `:envelope-v2-encoder` (zero Ed25519 `crypto/sign`) and fails
+   closed without falling back to Ed25519 if v2 encoding fails (or emits canonical deferred
+   `{:fx/type :fx/crypto :op :sign-and-emit ...}` when `privkey` is `nil` / `:defer-crypto`)."
   ([event pubkey privkey]
    (wrap-agent-event event pubkey privkey nil nil))
   ([event pubkey privkey dac]
@@ -394,43 +395,44 @@
    (let [sub-id (str (or (:subnet-id event) "global"))
          clean (dissoc event :sender :sender-pubkey-bytes :rng)
          effective-dac (or dac (:dac event))
-         v2-raw (when (and (map? opts)
-                           (true? (:envelope-v2-emit? opts))
-                           (fn? (:envelope-v2-encoder opts)))
+         v2-emit? (and (map? opts) (true? (:envelope-v2-emit? opts)))
+         v2-raw (when (and v2-emit? (fn? (:envelope-v2-encoder opts)))
                   ((:envelope-v2-encoder opts) clean pubkey privkey effective-dac opts))
-         v2-candidate (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)]
-     (if (and (map? v2-candidate)
-              (= 2 (:v v2-candidate))
-              (map? (:proof v2-candidate)))
-       v2-candidate
-       (if (or (nil? privkey) (= :defer-crypto privkey))
-         (let [base (cond-> {:protocol-version current-wire-version
-                             :wire-format current-wire-format
-                             :subnet-id sub-id
-                             :agent-pubkey pubkey
-                             :event clean}
-                      effective-dac (assoc :dac effective-dac))]
-           (assoc base :crypto-effect {:effect :sign-and-emit
-                                       :sender pubkey
-                                       :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]
-                                       :signature-field :signature
-                                       :envelope base}))
-         (let [sb (crypto/canonical-signing-bytes [(or pubkey "") (crypto/canonicalize-agent-event clean)])
-               sig (crypto/sign privkey sb)
-               sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
-           (cond-> {:protocol-version current-wire-version
-                    :wire-format current-wire-format
-                    :subnet-id sub-id
-                    :agent-pubkey pubkey
-                    :event clean
-                    :signature sig-hex}
-             effective-dac (assoc :dac effective-dac))))))))
+         v2-cand (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)]
+     (cond
+       (and (map? v2-cand) (= 2 (:v v2-cand)) (map? (:proof v2-cand)))
+       v2-cand
+
+       (or (nil? privkey) (= :defer-crypto privkey))
+       (let [base (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
+                           :subnet-id sub-id :agent-pubkey pubkey :event clean}
+                    effective-dac (assoc :dac effective-dac))]
+         (assoc base :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit :effect :sign-and-emit
+                                     :sender pubkey :signature-field :signature :envelope base
+                                     :signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]}))
+
+       v2-emit?
+       (let [reason (or (get-in v2-raw [:diagnose :reason]) (:error v2-raw) (:reason v2-raw)
+                        (when-not (fn? (:envelope-v2-encoder opts)) :env2-encoder-missing)
+                        :env2-sign-failed)]
+         {:ok? false :v2-failed? true :error reason :reason reason
+          :diagnose (or (:diagnose v2-raw) {:fx/type :fx/diagnose :code reason :reason reason :event-type (:type clean)})
+          :subnet-id sub-id :agent-pubkey pubkey :event clean})
+
+       :else
+       (let [sig (crypto/sign privkey (crypto/canonical-signing-bytes [(or pubkey "") (crypto/canonicalize-agent-event clean)]))
+             sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+         (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
+                  :subnet-id sub-id :agent-pubkey pubkey :event clean :signature sig-hex}
+           effective-dac (assoc :dac effective-dac)))))))
 
 (defn build-gossip-envelope
   "Builds and signs a `:receive-gossip` agent envelope purely across JVM and CLJS."
   ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount]
-   (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount "global"))
+   (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount "global" nil))
   ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id]
+   (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id nil))
+  ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id opts]
    (let [pub-bytes (if (fressian/bytes? sender-pub-hex) sender-pub-hex (basalt/hex->bytes sender-pub-hex))
          pub-hex (if (string? sender-pub-hex) sender-pub-hex (basalt/bytes->hex sender-pub-hex))
          sieve-msg (sieve/wrap-message payload-bytes sender-priv-bytes pub-bytes burn-amount)
@@ -438,7 +440,7 @@
          agent-event {:type :receive-gossip
                       :subnet-id (str (or subnet-id "global"))
                       :message (assoc sieve-msg :message-id message-id)}]
-     (wrap-agent-event agent-event pub-hex sender-priv-bytes))))
+     (wrap-agent-event agent-event pub-hex sender-priv-bytes nil opts))))
 
 (def stale-chain-cache-dissoc-keys
   "Chain/consensus cache keys cleared on Option B genesis CID or network-generation reset."

@@ -564,7 +564,7 @@
 ;; 3. Disk-Backed Blob CAS (`blobs/<2>/<cid>`) & Fressian Pointer Snapshot
 ;; =============================================================================
 
-(declare dispatch-cold-blob-write-effects!)
+(declare cold-blob-write-handlers)
 
 (defn- run-cold-blob-write-io!
   [{:keys [ncid dest mdest buf meta-str shell-atom]}]
@@ -582,7 +582,7 @@
               (let [{:keys [effects completed-waiters]} @res-box]
                 (doseq [w completed-waiters]
                   (when (fn? w) (w outcome)))
-                (dispatch-cold-blob-write-effects! effects)))))]
+                (kernel-exec/exec-effects! effects cold-blob-write-handlers)))))]
     (-> (.access node-fsp dest)
         (.catch (fn [_] (node-shell/atomic-write-file-async! dest buf nil)))
         (.then (fn [_]
@@ -599,15 +599,12 @@
                                          :detail msg})
                     (complete-queue! {:ok? false :error :blob-fs-async-write-failed :detail msg})))))))
 
-(defn- dispatch-cold-blob-write-effects!
-  [effects]
-  (kernel-exec/exec-effects!
-   effects
-   {:write-cold-blob #(run-cold-blob-write-io! (:item %))
-    :diagnose (fn [eff]
-                (when (= :cold-blob-write-queue-full (:reason eff))
-                  (inc-diag! :cold-blob-write-queue-full))
-                (log-diagnostic! eff))}))
+(def ^:private cold-blob-write-handlers
+  {:write-cold-blob #(run-cold-blob-write-io! (:item %))
+   :diagnose (fn [eff]
+               (when (= :cold-blob-write-queue-full (:reason eff))
+                 (inc-diag! :cold-blob-write-queue-full))
+               (log-diagnostic! eff))})
 
 (defn- write-disk-blob-async!
   "Zero-Sync-IO async CAS blob persistence (`fs.promises`) bounded by Wave 37
@@ -646,7 +643,7 @@
                              (vreset! res-box r)
                              (:queue r))))
                   (let [r @res-box]
-                    (dispatch-cold-blob-write-effects! (:effects r))
+                    (kernel-exec/exec-effects! (:effects r) cold-blob-write-handlers)
                     (when-not (:accepted? r)
                       (resolve {:ok? false
                                 :error :cold-blob-write-queue-full
@@ -1190,7 +1187,17 @@
              (apply-shell-event! shell-atom diag))
            (finish! {:ok? false :error msg})))))))
 
-(declare dispatch-peer-replication-effects!)
+(declare peer-replication-handlers)
+
+(defn- step-peer-repl!
+  [rt q-fn]
+  (let [eff-box (volatile! nil)]
+    (swap! runtime-metrics-atom update :peer-replication-queue
+           (fn [q]
+             (let [r (q-fn q)]
+               (vreset! eff-box (:effects r))
+               (:queue r))))
+    (kernel-exec/exec-effects! @eff-box (peer-replication-handlers rt))))
 
 (defn- schedule-peer-replication-drain!
   [rt delay-ms]
@@ -1203,17 +1210,9 @@
       (when cur-timer (js/clearTimeout cur-timer))
       (let [t (js/setTimeout
                (fn []
-                 (let [drain-now (.now js/Date)
-                       eff-box (volatile! nil)]
-                   (swap! runtime-metrics-atom
-                          (fn [m]
-                            (let [r (core-infra/drain-peer-replication (:peer-replication-queue m) drain-now)]
-                              (vreset! eff-box (:effects r))
-                              (-> m
-                                  (assoc :peer-replication-queue (:queue r))
-                                  (assoc :peer-repl-drain-timer nil)
-                                  (assoc :peer-repl-drain-at-ms nil)))))
-                   (dispatch-peer-replication-effects! rt @eff-box)
+                 (let [drain-now (.now js/Date)]
+                   (swap! runtime-metrics-atom assoc :peer-repl-drain-timer nil :peer-repl-drain-at-ms nil)
+                   (step-peer-repl! rt #(core-infra/drain-peer-replication % drain-now))
                    (when-let [next-delay (core-infra/next-peer-replication-drain-delay-ms
                                           (:peer-replication-queue @runtime-metrics-atom)
                                           (.now js/Date))]
@@ -1223,36 +1222,28 @@
                :peer-repl-drain-timer t
                :peer-repl-drain-at-ms target-at)))))
 
-(defn- dispatch-peer-replication-effects!
-  [rt effects]
-  (kernel-exec/exec-effects!
-   effects
-   {:diagnose
-    (fn [eff]
-      (when (= :peer-artifact-replicate-perm-rejected (:reason eff))
-        (inc-diag! :peer-artifact-replicate-perm-rejected))
-      (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose)))
+(defn- peer-replication-handlers
+  [rt]
+  {:diagnose
+   (fn [eff]
+     (when (= :peer-artifact-replicate-perm-rejected (:reason eff))
+       (inc-diag! :peer-artifact-replicate-perm-rejected))
+     (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose)))
 
-    :dispatch-peer-replication
-    (fn [{:keys [peer req-id item]}]
-      (let [{:keys [peer-info endpoint headers payload-buf]} item]
-        (post-to-peer!
-         peer-info endpoint headers payload-buf (:shell-atom rt) :peer-artifact-replicate-failed
-         {:agent peer-replication-http-agent
-          :on-complete
-          (fn [outcome]
-            (let [now-ms (.now js/Date)
-                  eff-box (volatile! nil)]
-              (swap! runtime-metrics-atom update :peer-replication-queue
-                     (fn [q]
-                       (let [r (core-infra/complete-peer-replication q peer req-id outcome now-ms)]
-                         (vreset! eff-box (:effects r))
-                         (:queue r))))
-              (dispatch-peer-replication-effects! rt @eff-box)
-              (when-let [next-delay (core-infra/next-peer-replication-drain-delay-ms
-                                     (:peer-replication-queue @runtime-metrics-atom)
-                                     now-ms)]
-                (schedule-peer-replication-drain! rt next-delay))))})))}))
+   :dispatch-peer-replication
+   (fn [{:keys [peer req-id item]}]
+     (let [{:keys [peer-info endpoint headers payload-buf]} item]
+       (post-to-peer!
+        peer-info endpoint headers payload-buf (:shell-atom rt) :peer-artifact-replicate-failed
+        {:agent peer-replication-http-agent
+         :on-complete
+         (fn [outcome]
+           (let [now-ms (.now js/Date)]
+             (step-peer-repl! rt #(core-infra/complete-peer-replication % peer req-id outcome now-ms))
+             (when-let [next-delay (core-infra/next-peer-replication-drain-delay-ms
+                                    (:peer-replication-queue @runtime-metrics-atom)
+                                    now-ms)]
+               (schedule-peer-replication-drain! rt next-delay))))})))})
 
 (defn- replicate-artifact-to-peers!
   [rt kind payload-buf headers]
@@ -1263,18 +1254,8 @@
                  hmac (assoc "X-Bitecho-Artifact-Auth" hmac))
           now-ms (.now js/Date)]
       (doseq [peer (eligible-http-peers (:config rt))]
-        (let [peer-id (:node-id peer)
-              item {:peer-info peer
-                    :endpoint endpoint
-                    :headers hdrs
-                    :payload-buf payload-buf}
-              eff-box (volatile! nil)]
-          (swap! runtime-metrics-atom update :peer-replication-queue
-                 (fn [q]
-                   (let [r (core-infra/enqueue-peer-replication q peer-id item now-ms)]
-                     (vreset! eff-box (:effects r))
-                     (:queue r))))
-          (dispatch-peer-replication-effects! rt @eff-box))))))
+        (let [item {:peer-info peer :endpoint endpoint :headers hdrs :payload-buf payload-buf}]
+          (step-peer-repl! rt #(core-infra/enqueue-peer-replication % (:node-id peer) item now-ms)))))))
 
 (defn- replicate-relay-to-peers!
   [rt endpoint body-buf]
@@ -4021,63 +4002,6 @@
      (doseq [eff (:effects ratio-eval)]
        (log-diagnostic! eff)))))
 
-(declare execute-validator-writer-effects!)
-
-(defn- execute-validator-writer-effects!
-  [state-dir path-key writer-atom effects]
-  (kernel-exec/exec-effects!
-   effects
-   {:diagnose log-diagnostic!
-    :prune-snapshots #(prune-validator-snapshots-async! state-dir writer-atom %)
-    :write-snapshot
-    (fn [{:keys [generation epoch filename payload]}]
-      (let [dest-path (.join node-path state-dir filename)
-            step-writer! (fn [ev]
-                           (execute-validator-writer-effects!
-                            state-dir path-key writer-atom
-                            (state-root/swap-transition! writer-atom #(snap/transition-writer % ev))))
-            fail-writer! #(step-writer! {:type :write-failed :generation generation :epoch epoch :error %})
-            step-guard! (fn [ev]
-                          (let [[res effs] (state-root/swap-transition!
-                                            runtime-metrics-atom
-                                            (fn [rm]
-                                              (let [[g' r es] (state-root/transition-scratch-buffer-guard (:scratch-guard rm) ev)]
-                                                [(assoc rm :scratch-guard g') [r es]])))]
-                            (doseq [e effs] (log-diagnostic! e))
-                            res))
-            acq-res (step-guard! {:type :acquire-scratch})
-            use-scratch? (boolean (:acquired? acq-res))
-            released? (volatile! false)
-            release-scratch! (fn []
-                               (when (and use-scratch? (not @released?))
-                                 (vreset! released? true)
-                                 (step-guard! {:type :release-scratch :generation (:generation acq-res)})))
-            fail-err! (fn [e] (release-scratch!) (fail-writer! (err-msg e)))]
-        (try
-          (encode-snapshot-chunked-async!
-           (-> payload core-mesh/strip-unserializable-state state-root/sanitize-state-root-for-persistence)
-           {:slice-budget-ms 4 :yield-ms 12 :max-items-per-step 128
-            :reusable-writer (when use-scratch? snapshot-scratch-writer)
-            :abort? #(or (true? (:shutting-down? @runtime-metrics-atom))
-                         (not= generation (:generation @writer-atom)))}
-           (fn [encoded-u8 cpu-ms wall-ms]
-             (record-snapshot-encode-telemetry! cpu-ms wall-ms (fressian/count-bytes encoded-u8))
-             (-> (node-shell/atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
-                 (.then (fn [_]
-                          (release-scratch!)
-                          (swap! runtime-metrics-atom update-in [:last-saved-snapshots path-key]
-                                 #(-> (or % {})
-                                      (assoc :saved-at-ms (.now js/Date) :finalized-epoch epoch :filename filename)
-                                      (update :saved-count inc0)))
-                          (step-writer! {:type :write-succeeded :generation generation :epoch epoch :filename filename})))
-                 (.catch fail-err!)))
-           (fn [reason]
-             (release-scratch!)
-             (log-diag! :snapshot-encode-aborted :abort-reason reason :generation generation :epoch epoch)
-             (fail-writer! (name (or reason :aborted))))
-           fail-err!)
-          (catch :default e (fail-err! e)))))}))
-
 (defn- save-validator-state-to-disk!
   "Persists validator state to immutable epoch-addressed Fressian snapshots
    (`snapshot-<node>-epoch-<012d>.fressian`) via `bitecho.snapshot.core` coalescing async writer
@@ -4107,7 +4031,13 @@
                        :now-ms now-ms
                        :min-interval-ms 60000
                        :pressure-state (get-in rm-snap [:defense-state :pressure-state])})
-             should-save? (:persist? dec-res)]
+             should-save? (:persist? dec-res)
+             sanitize-state #(-> % core-mesh/strip-unserializable-state state-root/sanitize-state-root-for-persistence)
+             mark-saved! (fn [ep fname]
+                           (swap! runtime-metrics-atom update-in [:last-saved-snapshots path-key]
+                                  #(-> (or % {})
+                                       (assoc :saved-at-ms (.now js/Date) :finalized-epoch ep :filename fname)
+                                       (update :saved-count inc0))))]
          (if-not should-save?
            (do
              (swap! runtime-metrics-atom
@@ -4131,35 +4061,71 @@
                    true)
                  (let [fname (snap/snapshot-filename nid curr-fin-ep)
                        dest-path (.join node-path state-dir fname)
-                       safe-state (-> state
-                                      core-mesh/strip-unserializable-state
-                                      state-root/sanitize-state-root-for-persistence)
-                       deadline-ms (+ now-ms snap/default-shutdown-flush-deadline-ms)]
+                       log-fail! #(log-diag! :validator-snapshot-save-failed :file dest-path :detail (.-message %))]
                    (encode-snapshot-chunked-async!
-                    safe-state
+                    (sanitize-state state)
                     {:slice-budget-ms 8
-                     :deadline-ms deadline-ms}
+                     :deadline-ms (+ now-ms snap/default-shutdown-flush-deadline-ms)}
                     (fn [encoded-u8 encode-ms]
-                      (let [snap-bytes (fressian/count-bytes encoded-u8)]
-                        (record-snapshot-encode-telemetry! encode-ms snap-bytes)
-                        (-> (node-shell/atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
-                            (.then (fn [_]
-                                     (swap! runtime-metrics-atom update :last-saved-snapshots
-                                            (fn [m]
-                                              (-> m
-                                                  (assoc-in [path-key :saved-at-ms] (.now js/Date))
-                                                  (assoc-in [path-key :finalized-epoch] curr-fin-ep)
-                                                  (assoc-in [path-key :filename] fname)
-                                                  (update-in [path-key :saved-count] inc0))))))
-                            (.catch (fn [e]
-                                      (log-diag! :validator-snapshot-save-failed :file dest-path :detail (.-message e)))))))
-                    (fn [reason]
-                      (log-diag! :snapshot-shutdown-flush-aborted :abort-reason reason :epoch curr-fin-ep))
-                    (fn [e]
-                      (log-diag! :validator-snapshot-save-failed :file dest-path :detail (.-message e))))
+                      (record-snapshot-encode-telemetry! encode-ms (fressian/count-bytes encoded-u8))
+                      (-> (node-shell/atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
+                          (.then (fn [_] (mark-saved! curr-fin-ep fname)))
+                          (.catch log-fail!)))
+                    #(log-diag! :snapshot-shutdown-flush-aborted :abort-reason % :epoch curr-fin-ep)
+                    log-fail!)
                    true)))
              ;; Zero-Sync-IO runtime coalesced async write + retention pruning
              (let [writer-atom (get-validator-writer-atom state-dir nid keep-epochs min-keep)
+                   run-writer!
+                   (fn run-writer! [effects]
+                     (kernel-exec/exec-writer-effects!
+                      effects
+                      {:on-diagnose! log-diagnostic!
+                       :prune-snapshots! #(prune-validator-snapshots-async! state-dir writer-atom %)
+                       :write-snapshot!
+                       (fn [{:keys [generation epoch filename payload]}]
+                         (let [dest-path (.join node-path state-dir filename)
+                               step-writer! (fn [ev]
+                                              (run-writer!
+                                               (state-root/swap-transition! writer-atom #(snap/transition-writer % ev))))
+                               fail-writer! #(step-writer! {:type :write-failed :generation generation :epoch epoch :error %})
+                               step-guard! (fn [ev]
+                                             (let [[res effs] (state-root/swap-transition!
+                                                               runtime-metrics-atom
+                                                               (fn [rm]
+                                                                 (let [[g' r es] (state-root/transition-scratch-buffer-guard (:scratch-guard rm) ev)]
+                                                                   [(assoc rm :scratch-guard g') [r es]])))]
+                                               (doseq [e effs] (log-diagnostic! e))
+                                               res))
+                               acq-res (step-guard! {:type :acquire-scratch})
+                               use-scratch? (boolean (:acquired? acq-res))
+                               released? (volatile! false)
+                               release-scratch! (fn []
+                                                  (when (and use-scratch? (not @released?))
+                                                    (vreset! released? true)
+                                                    (step-guard! {:type :release-scratch :generation (:generation acq-res)})))
+                               fail-err! (fn [e] (release-scratch!) (fail-writer! (err-msg e)))]
+                           (try
+                             (encode-snapshot-chunked-async!
+                              (sanitize-state payload)
+                              {:slice-budget-ms 4 :yield-ms 12 :max-items-per-step 128
+                               :reusable-writer (when use-scratch? snapshot-scratch-writer)
+                               :abort? #(or (true? (:shutting-down? @runtime-metrics-atom))
+                                            (not= generation (:generation @writer-atom)))}
+                              (fn [encoded-u8 cpu-ms wall-ms]
+                                (record-snapshot-encode-telemetry! cpu-ms wall-ms (fressian/count-bytes encoded-u8))
+                                (-> (node-shell/atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
+                                    (.then (fn [_]
+                                             (release-scratch!)
+                                             (mark-saved! epoch filename)
+                                             (step-writer! {:type :write-succeeded :generation generation :epoch epoch :filename filename})))
+                                    (.catch fail-err!)))
+                              (fn [reason]
+                                (release-scratch!)
+                                (log-diag! :snapshot-encode-aborted :abort-reason reason :generation generation :epoch epoch)
+                                (fail-writer! (name (or reason :aborted))))
+                              fail-err!)
+                             (catch :default e (fail-err! e)))))}))
                    effs (state-root/swap-transition!
                          writer-atom
                          #(snap/transition-writer % {:type :request-write
@@ -4167,7 +4133,7 @@
                                                      :payload state
                                                      :force? false
                                                      :node-id nid}))]
-               (execute-validator-writer-effects! state-dir path-key writer-atom effs)
+               (run-writer! effs)
                true))))
        (catch :default e
          (log-diag! :validator-snapshot-save-failed :file filepath :detail (.-message e))

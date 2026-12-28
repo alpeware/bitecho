@@ -180,3 +180,13 @@
      {:close-node #(when (and (:node %) close-node!) (close-node! (:node %)))
       :diagnose diag!
       :ignore-stale diag!})))
+
+(defn exec-writer-effects!
+  "Shared snapshot-writer effect runner (`:write-snapshot`, `:prune-snapshots`, `:diagnose`)."
+  [effects {:keys [write-snapshot! prune-snapshots! on-diagnose!]}]
+  (exec-effects!
+   effects
+   (cond-> {}
+     (fn? write-snapshot!) (assoc :write-snapshot write-snapshot!)
+     (fn? prune-snapshots!) (assoc :prune-snapshots prune-snapshots!)
+     (fn? on-diagnose!) (assoc :diagnose on-diagnose!))))

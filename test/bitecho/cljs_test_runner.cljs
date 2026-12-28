@@ -181,6 +181,7 @@
             [bitecho.option-b-genesis-reset-test]
             [bitecho.option-b-light-genesis-cache-clear-test]
             [bitecho.p1-2a-single-authority-conn-lifecycle-test]
+            [bitecho.p1-2b-n8-and-architectural-ratchets-test]
             [bitecho.p1a-chain-mount-and-hub-ratchet-test]
             [bitecho.p1b-kernel-exec-collapse-test]
             [bitecho.p1c-persistent-kernel-and-chain-live-test]
@@ -542,6 +543,7 @@
                'bitecho.s2-epoch-anchored-freshness-test
                'bitecho.chunked-artifact-put-get-fix-test
                'bitecho.p1-2a-single-authority-conn-lifecycle-test
+               'bitecho.p1-2b-n8-and-architectural-ratchets-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

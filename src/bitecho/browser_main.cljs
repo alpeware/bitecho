@@ -2941,7 +2941,7 @@
                       :auto-sync sync-st'
                       :light-state ls'))))))
 
-(declare execute-browser-auto-sync-effects!)
+(declare browser-auto-sync-handlers)
 
 (defn- step-browser-auto-sync!
   "Steps `sync-core/step-auto-sync` on `node-atom`, commits `:auto-sync` (optionally
@@ -2953,99 +2953,97 @@
        (if apply-sync-state?
          (apply-browser-sync-state! node-atom st')
          (swap! node-atom assoc :auto-sync st'))
-       (execute-browser-auto-sync-effects! node-atom effs)))))
+       (kernel-exec/exec-effects! effs (browser-auto-sync-handlers node-atom))))))
 
-(defn- execute-browser-auto-sync-effects!
-  [node-atom effects]
-  (kernel-exec/exec-effects!
-   effects
-   {:diagnose
-    (fn [eff]
-      (when (deref-safe node-atom)
-        (let [reason (or (:reason eff) :auto-sync-diagnostic)
-              alias-reason (:alias-reason eff)]
-          (swap! node-atom
-                 (fn [n]
-                   (cond-> (update-in n [:light-state :diagnostics reason] inc0)
-                     alias-reason (update-in [:light-state :diagnostics alias-reason] inc0)))))))
+(defn- browser-auto-sync-handlers
+  [node-atom]
+  {:diagnose
+   (fn [eff]
+     (when (deref-safe node-atom)
+       (let [reason (or (:reason eff) :auto-sync-diagnostic)
+             alias-reason (:alias-reason eff)]
+         (swap! node-atom
+                (fn [n]
+                  (cond-> (update-in n [:light-state :diagnostics reason] inc0)
+                    alias-reason (update-in [:light-state :diagnostics alias-reason] inc0)))))))
 
-    :emit-event
-    (fn [_] (when (deref-safe node-atom) (notify-ui-listeners!)))
+   :emit-event
+   (fn [_] (when (deref-safe node-atom) (notify-ui-listeners!)))
 
-    :cancel-timer
-    (fn [_]
-      (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
-      (swap! browser-runtime-atom assoc-in [:auto-sync :timer] nil))
+   :cancel-timer
+   (fn [_]
+     (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
+     (swap! browser-runtime-atom assoc-in [:auto-sync :timer] nil))
 
-    :reschedule-timer
-    (fn [eff]
-      (when-let [interval-ms (:interval-ms eff)]
-        (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
-        (let [new-timer (js/setInterval
-                         (fn []
-                           (when (deref-safe node-atom)
-                             (let [node @node-atom
-                                   now-ms (.now js/Date)
-                                   active? (boolean (or (seq (:active-channels node)) (browser/kget node :relay-url :relay-fallback-active?)))]
-                               (step-browser-auto-sync!
-                                node-atom
-                                {:type :tick :generation (get-in node [:auto-sync :generation] 1)
-                                 :now-ms now-ms :visibility (current-doc-visibility) :active? active?})
-                               (apply-p2p-liveness-event! node-atom {:type :tick :now-ms now-ms}))))
-                         interval-ms)]
-          (when (and new-timer (fn? (aget new-timer "unref")))
-            (.call (aget new-timer "unref") new-timer))
-          (swap! browser-runtime-atom assoc-in [:auto-sync :timer] new-timer))))
+   :reschedule-timer
+   (fn [eff]
+     (when-let [interval-ms (:interval-ms eff)]
+       (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
+       (let [new-timer (js/setInterval
+                        (fn []
+                          (when (deref-safe node-atom)
+                            (let [node @node-atom
+                                  now-ms (.now js/Date)
+                                  active? (boolean (or (seq (:active-channels node)) (browser/kget node :relay-url :relay-fallback-active?)))]
+                              (step-browser-auto-sync!
+                               node-atom
+                               {:type :tick :generation (get-in node [:auto-sync :generation] 1)
+                                :now-ms now-ms :visibility (current-doc-visibility) :active? active?})
+                              (apply-p2p-liveness-event! node-atom {:type :tick :now-ms now-ms}))))
+                        interval-ms)]
+         (when (and new-timer (fn? (aget new-timer "unref")))
+           (.call (aget new-timer "unref") new-timer))
+         (swap! browser-runtime-atom assoc-in [:auto-sync :timer] new-timer))))
 
-    :fetch-quorum-sync
-    (fn [eff]
-      (when (deref-safe node-atom)
-        (let [gen (:generation eff)
-              timeout-ms (or (:timeout-ms eff) sync-core/default-fetch-timeout-ms)
-              node @node-atom
-              explicit-relay (:relay-url node)
-              relay-urls (if (ln-shared/non-blank-str? explicit-relay)
-                           [explicit-relay]
-                           ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"])
-              ctrl (when (exists? js/AbortController) (js/AbortController.))
-              _ (swap! browser-runtime-atom assoc-in [:auto-sync :abort-ctrl] ctrl)
-              timed-out? (volatile! false)
-              to-id (js/setTimeout
-                     (fn []
-                       (vreset! timed-out? true)
-                       (when ctrl
-                         (try (when-let [abort-fn (aget ctrl "abort")] (.call abort-fn ctrl)) (catch :default _ nil)))
-                       (step-browser-auto-sync! node-atom {:type :timeout :generation gen :now-ms (.now js/Date)} true))
-                     timeout-ms)
-              try-relay!
-              (fn try-relay! [idx]
-                (if (>= idx (count relay-urls))
-                  (do
-                    (js/clearTimeout to-id)
-                    (when-not @timed-out?
-                      (step-browser-auto-sync! node-atom {:type :fetch-error :generation gen
-                                                          :now-ms (.now js/Date) :error "all-relays-failed"} true)))
-                  (let [next-relay! #(when-not @timed-out? (try-relay! (inc idx)))]
-                    (-> (fetch-relay-chain-state! (nth relay-urls idx) {:node-atom node-atom})
-                        (.then (fn [res]
-                                 (if (and res (not (:error res)))
-                                   (do
-                                     (js/clearTimeout to-id)
-                                     (when (and (not @timed-out?) (deref-safe node-atom))
-                                       (let [ls (ls-of node-atom)
-                                             fin-ep (long (or (get-in ls [:account :finalized-epoch]) (:epoch ls) 0))
-                                             bal (long0 (get-in ls [:account :balance]))]
-                                         (swap! node-atom #(cond-> (assoc % :relay-fallback-healthy? true)
-                                                             (pos? fin-ep) (assoc :session-synced-epoch fin-ep :epoch-sync-pending? false)))
-                                         (step-browser-auto-sync! node-atom
-                                                                  {:type :fetch-ok :generation gen :now-ms (.now js/Date)
-                                                                   :network-generation (long (or (:network-generation ls) 1))
-                                                                   :finalized-epoch fin-ep :balance bal
-                                                                   :spendable (long (or (get-in ls [:account :spendable]) bal 0))}
-                                                                  true))))
-                                   (next-relay!))))
-                        (.catch (fn [_] (next-relay!)))))))]
-          (try-relay! 0))))}))
+   :fetch-quorum-sync
+   (fn [eff]
+     (when (deref-safe node-atom)
+       (let [gen (:generation eff)
+             timeout-ms (or (:timeout-ms eff) sync-core/default-fetch-timeout-ms)
+             node @node-atom
+             explicit-relay (:relay-url node)
+             relay-urls (if (ln-shared/non-blank-str? explicit-relay)
+                          [explicit-relay]
+                          ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"])
+             ctrl (when (exists? js/AbortController) (js/AbortController.))
+             _ (swap! browser-runtime-atom assoc-in [:auto-sync :abort-ctrl] ctrl)
+             timed-out? (volatile! false)
+             to-id (js/setTimeout
+                    (fn []
+                      (vreset! timed-out? true)
+                      (when ctrl
+                        (try (when-let [abort-fn (aget ctrl "abort")] (.call abort-fn ctrl)) (catch :default _ nil)))
+                      (step-browser-auto-sync! node-atom {:type :timeout :generation gen :now-ms (.now js/Date)} true))
+                    timeout-ms)
+             try-relay!
+             (fn try-relay! [idx]
+               (if (>= idx (count relay-urls))
+                 (do
+                   (js/clearTimeout to-id)
+                   (when-not @timed-out?
+                     (step-browser-auto-sync! node-atom {:type :fetch-error :generation gen
+                                                         :now-ms (.now js/Date) :error "all-relays-failed"} true)))
+                 (let [next-relay! #(when-not @timed-out? (try-relay! (inc idx)))]
+                   (-> (fetch-relay-chain-state! (nth relay-urls idx) {:node-atom node-atom})
+                       (.then (fn [res]
+                                (if (and res (not (:error res)))
+                                  (do
+                                    (js/clearTimeout to-id)
+                                    (when (and (not @timed-out?) (deref-safe node-atom))
+                                      (let [ls (ls-of node-atom)
+                                            fin-ep (long (or (get-in ls [:account :finalized-epoch]) (:epoch ls) 0))
+                                            bal (long0 (get-in ls [:account :balance]))]
+                                        (swap! node-atom #(cond-> (assoc % :relay-fallback-healthy? true)
+                                                            (pos? fin-ep) (assoc :session-synced-epoch fin-ep :epoch-sync-pending? false)))
+                                        (step-browser-auto-sync! node-atom
+                                                                 {:type :fetch-ok :generation gen :now-ms (.now js/Date)
+                                                                  :network-generation (long (or (:network-generation ls) 1))
+                                                                  :finalized-epoch fin-ep :balance bal
+                                                                  :spendable (long (or (get-in ls [:account :spendable]) bal 0))}
+                                                                 true))))
+                                  (next-relay!))))
+                       (.catch (fn [_] (next-relay!)))))))]
+         (try-relay! 0))))})
 
 (defn- start-browser-auto-sync!
   "Starts unified 15s (visible) / 180s (hidden) generation-tagged browser auto-sync loop
@@ -3086,12 +3084,14 @@
         (when-let [add-fn (aget js/window "addEventListener")]
           (.call add-fn js/window "online" online-fn)))
       (swap! browser-runtime-atom update :auto-sync assoc :vis-fn vis-fn :online-fn online-fn)
-      (execute-browser-auto-sync-effects! node-atom [{:effect :reschedule-timer
-                                                      :interval-ms (sync-core/effective-interval-ms st0)
-                                                      :generation gen}]))))
+      (kernel-exec/exec-effects!
+       [{:effect :reschedule-timer
+         :interval-ms (sync-core/effective-interval-ms st0)
+         :generation gen}]
+       (browser-auto-sync-handlers node-atom)))))
 
-(defn- execute-browser-tab-lock-effects!
-  [node-atom effects]
+(defn- browser-tab-lock-handlers
+  [node-atom]
   (let [role! (fn [eff]
                 (when (deref-safe node-atom)
                   (step-browser-auto-sync!
@@ -3100,28 +3100,12 @@
                     :generation (get-in @node-atom [:auto-sync :generation] 1)
                     :role (if (= :activate-leader (:effect eff)) :leader :secondary)})
                   (notify-ui-listeners!)))]
-    (kernel-exec/exec-effects!
-     effects
-     {:diagnose #(when (deref-safe node-atom) (inc-ls-diag! node-atom (or (:reason %) :tab-lock-diagnostic)))
-      :broadcast-channel #(when-let [ch (get-in @browser-runtime-atom [:tab-lock :channel])]
-                            (when-let [post-fn (aget ch "postMessage")]
-                              (.call post-fn ch (clj->js (:message %)))))
-      :activate-leader role!
-      :enter-secondary role!})))
-
-(defn- release-browser-tab-lock!
-  [node-atom]
-  (let [{:keys [release-fn channel]} (:tab-lock @browser-runtime-atom)]
-    (when (and node-atom @node-atom (:instance-lock @node-atom))
-      (let [[st' effs] (lock-core/transition-lock (:instance-lock @node-atom) {:type :release-requested})]
-        (swap! node-atom assoc :instance-lock st')
-        (execute-browser-tab-lock-effects! node-atom effs)))
-    (when (fn? release-fn)
-      (try (release-fn) (catch :default _ nil)))
-    (when channel
-      (when-let [close-fn (aget channel "close")]
-        (try (.call close-fn channel) (catch :default _ nil))))
-    (swap! browser-runtime-atom assoc :tab-lock {:release-fn nil :channel nil :tab-id nil})))
+    {:diagnose #(when (deref-safe node-atom) (inc-ls-diag! node-atom (or (:reason %) :tab-lock-diagnostic)))
+     :broadcast-channel #(when-let [ch (get-in @browser-runtime-atom [:tab-lock :channel])]
+                           (when-let [post-fn (aget ch "postMessage")]
+                             (.call post-fn ch (clj->js (:message %)))))
+     :activate-leader role!
+     :enter-secondary role!}))
 
 (defn- transition-tab-lock!
   "Applies a `lock-core/transition-lock` event onto `node-atom` and executes effects."
@@ -3133,7 +3117,19 @@
                                  :generation (get-in @node-atom [:instance-lock :generation] 1)
                                  :now-ms (.now js/Date)))]
       (swap! node-atom assoc :instance-lock l-st')
-      (execute-browser-tab-lock-effects! node-atom l-effs))))
+      (kernel-exec/exec-effects! l-effs (browser-tab-lock-handlers node-atom)))))
+
+(defn- release-browser-tab-lock!
+  [node-atom]
+  (let [{:keys [release-fn channel]} (:tab-lock @browser-runtime-atom)]
+    (when (and node-atom @node-atom (:instance-lock @node-atom))
+      (transition-tab-lock! node-atom {:type :release-requested}))
+    (when (fn? release-fn)
+      (try (release-fn) (catch :default _ nil)))
+    (when channel
+      (when-let [close-fn (aget channel "close")]
+        (try (.call close-fn channel) (catch :default _ nil))))
+    (swap! browser-runtime-atom assoc :tab-lock {:release-fn nil :channel nil :tab-id nil})))
 
 (defn- start-browser-tab-lock!
   "Two-phase `navigator.locks` + `BroadcastChannel` multi-tab leader election & automatic handoff
@@ -3166,14 +3162,8 @@
                                  (let [msg (js->clj raw-data :keywordize-keys true)]
                                    (when (and (= "leader-elected" (:type msg))
                                               (not= tab-id (:tab-id msg)))
-                                     (let [[l-st' l-effs] (lock-core/transition-lock
-                                                           (:instance-lock @node-atom)
-                                                           {:type :broadcast-leader-heartbeat
-                                                            :generation (get-in @node-atom [:instance-lock :generation] 1)
-                                                            :leader-tab-id (:tab-id msg)
-                                                            :now-ms (.now js/Date)})]
-                                       (swap! node-atom assoc :instance-lock l-st')
-                                       (execute-browser-tab-lock-effects! node-atom l-effs))))))))
+                                     (transition-tab-lock! node-atom {:type :broadcast-leader-heartbeat
+                                                                      :leader-tab-id (:tab-id msg)})))))))
                      ch)
                    (catch :default _ nil))))
           _ (swap! browser-runtime-atom update :tab-lock assoc :channel bc :tab-id tab-id)
@@ -3221,7 +3211,7 @@
        (swap! node-atom assoc :conn new-conn :mesh-conns new-mesh :auto-sync new-as)
        (when (:redial-state @node-atom)
          (dispatch-redial-event! node-atom {:type :visibility-change :state state-str :now-ms now-ms} nil))
-       (execute-browser-auto-sync-effects! node-atom as-effs)
+       (kernel-exec/exec-effects! as-effs (browser-auto-sync-handlers node-atom))
        (clj->js {:visibilityState (:visibility-state new-conn)
                  :effects effects})))))
 
@@ -4476,7 +4466,7 @@
 
 (declare execute-http-post-directory! fetch-remote-directory-fallback! fetch-remote-artifact-fallback!)
 
-(defn- dispatch-cli-http-effects!
+(defn- handle-cli-http-result!
   [node-atom exec-res resp cmd-map verb resolve {:keys [local-only? check-conflicting? record-ptr?]}]
   (let [handled? (volatile! false)]
     (kernel-exec/exec-effects!
@@ -4563,7 +4553,7 @@
                                  (:response exec-res)
                                  (detect-browser-keystore-tier node-snap))]
                        (commit-exec-cli-state! node-atom exec-res hydrated-from-cache?)
-                       (dispatch-cli-http-effects!
+                       (handle-cli-http-result!
                         node-atom exec-res resp cmd-map eff-verb resolve
                         {:local-only? (or (browser/kget cmd-map "local_only" "local-only") (:local-only (:opts parsed-cli)) (get-in parsed-cli [:opts "local-only"]) (get-in parsed-cli [:opts "local_only"]))
                          :check-conflicting? true :record-ptr? true})))
@@ -5174,7 +5164,7 @@
                               (:response exec-res)
                               (detect-browser-keystore-tier node-snap))]
                     (commit-exec-cli-state! node-atom exec-res)
-                    (dispatch-cli-http-effects!
+                    (handle-cli-http-result!
                      node-atom exec-res resp params-clj norm-verb resolve
                      {:local-only? (browser/kget params-clj "local_only" "local-only" "localOnly")})))]
             (if (and (puzzle-ops/command-requires-sci? norm-verb params-clj)

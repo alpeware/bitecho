@@ -1116,7 +1116,7 @@
                                                  (assoc b-rcpt :signature sig))
                                  :else b-rcpt)
                  rcpt-env (when privkey-bytes
-                            (common/wrap-agent-event b-rcpt-signed (:pubkey state) privkey-bytes))
+                            (common/wrap-agent-event b-rcpt-signed (:pubkey state) privkey-bytes nil opts))
                  rep-env (build-governance-replicate-envelope
                           st-after-deduct
                           privkey-bytes
@@ -1256,7 +1256,7 @@
                                                      (assoc settle-rcpt :signature sig))
                                           :else settle-rcpt)
                      rcpt-env (when privkey-bytes
-                                (common/wrap-agent-event settle-rcpt-signed (:pubkey state) privkey-bytes))
+                                (common/wrap-agent-event settle-rcpt-signed (:pubkey state) privkey-bytes nil opts))
                      rep-env (build-governance-replicate-envelope
                               st-after-burn
                               privkey-bytes
@@ -1519,7 +1519,7 @@
                                                                                :current-epoch curr-ep
                                                                                :revoked-dac-ids (:revoked-dacs state)}))
                                                  d))
-                                  lock-env (common/wrap-agent-event lock-payload (:pubkey state) privkey-bytes active-dac)
+                                  lock-env (common/wrap-agent-event lock-payload (:pubkey state) privkey-bytes active-dac opts)
                                   cap-path (str "bounty/" bounty-id)
                                   prev-cap-ptr (or (:pointer (get-in st-after-deduct [:capabilities [subnet cap-path]]))
                                                    (get-in st-after-deduct [:capabilities [subnet cap-path]]))
@@ -1785,7 +1785,7 @@
                                                                    :current-epoch curr-ep
                                                                    :revoked-dac-ids (:revoked-dacs state)}))
                                      d))
-                      rel-env (common/wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac)
+                      rel-env (common/wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac opts)
                       cap-path (str "bounty/" bounty-id)
                       prev-cap-ptr (or (:pointer (get-in st-after-burn [:capabilities [subnet cap-path]]))
                                        (get-in st-after-burn [:capabilities [subnet cap-path]])

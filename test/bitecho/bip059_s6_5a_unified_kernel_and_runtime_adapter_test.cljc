@@ -344,8 +344,8 @@
          (is (not (str/includes? adapter-src "sci.core")))
          (is (not (str/includes? (slurp "src/bitecho/shell.cljc") "sci.core"))))
 
-       (testing "Metrics Ratchet: DIAG_UPDATE_IN <= 710 and ATOMS (grep) <= 286"
+       (testing "Metrics Ratchet: DIAG_UPDATE_IN <= 425 and ATOMS (grep) <= 109"
          (let [diag-count (reduce + 0 (map #(count (re-seq #"update-in[^\n]*:diagnostics" (slurp %))) src-files))
                atom-grep-count (reduce + 0 (map #(count (re-seq #"\(atom " (slurp %))) src-files))]
-           (is (<= diag-count 710) (str "DIAG_UPDATE_IN ratchet exceeded: " diag-count " > 710"))
-           (is (<= atom-grep-count 286) (str "ATOMS ratchet exceeded: " atom-grep-count " > 286")))))))
+           (is (<= diag-count 425) (str "DIAG_UPDATE_IN ratchet exceeded: " diag-count " > 425"))
+           (is (<= atom-grep-count 109) (str "ATOMS ratchet exceeded: " atom-grep-count " > 109")))))))

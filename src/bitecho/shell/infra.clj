@@ -449,107 +449,103 @@
         (submit-async-disk-io! rt :pointers-snapshot-write-failed
                                #(write-jvm-pointers-snapshot! state-dir sub-snap))))))
 
-(defn- execute-subnet-effects!
-  "Executes all 7 `bitecho.core.subnet/reduce-subnet` effects outside the pure state transition
-   via `kernel-exec/exec-effects!` (Rule 4 & Flag F1)."
-  [rt effects event]
+(defn- write-disk-blob-async!
+  [rt blob diag!]
+  (when-let [state-dir (:state-dir rt)]
+    (submit-async-disk-io!
+     rt :blob-fs-async-write-failed
+     #(let [w (blob-fs/write-blob! state-dir blob)]
+        (when-not (:ok? w) (doseq [d (:effects w)] (diag! d)))))))
+
+(defn- subnet-effect-handlers
+  "Builds the `kernel-exec/exec-effects!` handler map for `bitecho.core.subnet/reduce-subnet` effects."
+  [rt event]
   (let [{:keys [state-dir shell-atom subnet-atom on-leader-elected]} rt
         send-fn (active-peer-sender rt)
         fetch-fn (active-blob-fetcher rt)
         diag! #(apply-shell-event! shell-atom (assoc % :type :diagnose))
-        write-disk-blob!
-        (fn [blob]
-          (when state-dir
-            (submit-async-disk-io!
-             rt :blob-fs-async-write-failed
-             #(let [w (blob-fs/write-blob! state-dir blob)]
-                (when-not (:ok? w) (doseq [d (:effects w)] (diag! d)))))))]
-    (when (and (= :put-blob (:type event)) (:blob event))
-      (write-disk-blob! (:blob event)))
-    (kernel-exec/exec-effects!
-     effects
-     {:diagnose diag!
+        write-disk-blob! #(write-disk-blob-async! rt % diag!)]
+    {:diagnose diag!
 
-      :fetch-blob
-      (fn [eff]
-        (let [disk-res (when state-dir (blob-fs/read-blob! state-dir (:cid eff)))]
-          (if (:ok? disk-res)
-            (swap! subnet-atom
-                   #(assoc % :data (:state (data/put-data-blob (:data %) (:blob disk-res) (System/currentTimeMillis)))))
-            (do
-              (doseq [d (:effects disk-res)] (diag! d))
-              (when (fn? fetch-fn) (fetch-fn eff))))))
+     :fetch-blob
+     (fn [eff]
+       (let [disk-res (when state-dir (blob-fs/read-blob! state-dir (:cid eff)))]
+         (if (:ok? disk-res)
+           (swap! subnet-atom
+                  #(assoc % :data (:state (data/put-data-blob (:data %) (:blob disk-res) (System/currentTimeMillis)))))
+           (do
+             (doseq [d (:effects disk-res)] (diag! d))
+             (when (fn? fetch-fn) (fetch-fn eff))))))
 
-      :eager-push-blob
-      (fn [eff]
-        (write-disk-blob! (:blob eff))
-        (when (and (fn? send-fn) (not (:from-peer? event)))
-          (try
-            (send-fn (cond-> {:type :peer-put-blob
-                              :subnet (:subnet eff)
-                              :sender (or (:sender event) (:default-sender rt))
-                              :blob (:blob eff)}
-                       (:dac event) (assoc :dac (:dac event))))
-            (catch Exception e
-              (diag! {:reason :peer-blob-push-failed :message (.getMessage e)})))))
+     :eager-push-blob
+     (fn [eff]
+       (write-disk-blob! (:blob eff))
+       (when (and (fn? send-fn) (not (:from-peer? event)))
+         (try
+           (send-fn (cond-> {:type :peer-put-blob
+                             :subnet (:subnet eff)
+                             :sender (or (:sender event) (:default-sender rt))
+                             :blob (:blob eff)}
+                      (:dac event) (assoc :dac (:dac event))))
+           (catch Exception e
+             (diag! {:reason :peer-blob-push-failed :message (.getMessage e)})))))
 
-      :replicate-pointer
-      (fn [eff]
-        (let [ptr (:pointer eff)]
-          (schedule-async-pointers-save! rt)
-          (when (:tls-manager rt)
-            (server-shared/maybe-hot-reload-tls!
-             rt ptr
-             {:load-cert-key! (fn [r]
-                                (let [res (resolve-path-blob! r "tls/current-cert" (System/currentTimeMillis))]
-                                  (when (:ok? res)
-                                    (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
-                                          enc-key (:encrypted-key decoded)]
-                                      {:cert-pem (:cert-pem decoded)
-                                       :key-pem (when enc-key (decrypt-tls-key-pem (:tls-secret r) enc-key))}))))
-              :apply-cert-key! (fn [c k]
-                                 (when-let [rfn (:reload-fn (:tls-manager rt))]
-                                   (when (fn? rfn) (rfn c k))))
-              :on-error! #(diag! {:reason :tls-hot-reload-failed :message (.getMessage ^Throwable %)})}))
-          (when (and (fn? send-fn) (not (:from-peer? event)))
-            (try
-              (send-fn (cond-> {:type :peer-publish-pointer
-                                :subnet (:subnet eff)
-                                :sender (or (:sender event) (:pointer/authority ptr))
-                                :pointer ptr}
-                         (:dac event) (assoc :dac (:dac event))))
-              (catch Exception e
-                (diag! {:reason :peer-pointer-push-failed :message (.getMessage e)}))))))
+     :replicate-pointer
+     (fn [eff]
+       (let [ptr (:pointer eff)]
+         (schedule-async-pointers-save! rt)
+         (when (:tls-manager rt)
+           (server-shared/maybe-hot-reload-tls!
+            rt ptr
+            {:load-cert-key! (fn [r]
+                               (let [res (resolve-path-blob! r "tls/current-cert" (System/currentTimeMillis))]
+                                 (when (:ok? res)
+                                   (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
+                                         enc-key (:encrypted-key decoded)]
+                                     {:cert-pem (:cert-pem decoded)
+                                      :key-pem (when enc-key (decrypt-tls-key-pem (:tls-secret r) enc-key))}))))
+             :apply-cert-key! (fn [c k]
+                                (when-let [rfn (:reload-fn (:tls-manager rt))]
+                                  (when (fn? rfn) (rfn c k))))
+             :on-error! #(diag! {:reason :tls-hot-reload-failed :message (.getMessage ^Throwable %)})}))
+         (when (and (fn? send-fn) (not (:from-peer? event)))
+           (try
+             (send-fn (cond-> {:type :peer-publish-pointer
+                               :subnet (:subnet eff)
+                               :sender (or (:sender event) (:pointer/authority ptr))
+                               :pointer ptr}
+                        (:dac event) (assoc :dac (:dac event))))
+             (catch Exception e
+               (diag! {:reason :peer-pointer-push-failed :message (.getMessage e)}))))))
 
-      :leader-elected #(when (fn? on-leader-elected) (on-leader-elected %))
+     :leader-elected #(when (fn? on-leader-elected) (on-leader-elected %))
 
-      :broadcast-heartbeat
-      (fn [eff]
-        (when (fn? send-fn)
-          (try
-            (send-fn {:type :peer-heartbeat
-                      :subnet (:subnet-id @subnet-atom)
-                      :from (:from eff)
-                      :term (:term eff)
-                      :leader-id (:leader-id eff)})
-            (catch Exception e
-              (diag! {:reason :heartbeat-send-failed :message (.getMessage e)})))))
+     :broadcast-heartbeat
+     (fn [eff]
+       (when (fn? send-fn)
+         (try
+           (send-fn {:type :peer-heartbeat
+                     :subnet (:subnet-id @subnet-atom)
+                     :from (:from eff)
+                     :term (:term eff)
+                     :leader-id (:leader-id eff)})
+           (catch Exception e
+             (diag! {:reason :heartbeat-send-failed :message (.getMessage e)})))))
 
-      :policy-updated (fn [_] (schedule-async-pointers-save! rt))
+     :policy-updated (fn [_] (schedule-async-pointers-save! rt))
 
-      :anchor-to-parent
-      (fn [eff]
-        (when-let [cb (:on-anchor-to-parent rt)]
-          (try (cb eff) (catch Exception _ nil)))
-        (when-let [p-rt (:parent-runtime rt)]
-          (let [auth (or (get-in eff [:pointer :pointer/authority])
-                         (get-in eff [:pointer :authority]))]
-            (try
-              (submit-event! p-rt {:type :put-blob :blob (:blob eff) :sender auth})
-              (submit-event! p-rt {:type :publish-pointer :pointer (:pointer eff) :sender auth})
-              (catch Exception e
-                (diag! {:reason :parent-anchor-submission-failed :message (.getMessage e)}))))))}
-     {:on-diagnose! diag!})))
+     :anchor-to-parent
+     (fn [eff]
+       (when-let [cb (:on-anchor-to-parent rt)]
+         (try (cb eff) (catch Exception _ nil)))
+       (when-let [p-rt (:parent-runtime rt)]
+         (let [auth (or (get-in eff [:pointer :pointer/authority])
+                        (get-in eff [:pointer :authority]))]
+           (try
+             (submit-event! p-rt {:type :put-blob :blob (:blob eff) :sender auth})
+             (submit-event! p-rt {:type :publish-pointer :pointer (:pointer eff) :sender auth})
+             (catch Exception e
+               (diag! {:reason :parent-anchor-submission-failed :message (.getMessage e)}))))))}))
 
 (defn submit-event!
   "Atomically runs `subnet/reduce-subnet` on `(:subnet-atom rt)` (attaching authoritative runtime `:epoch`
@@ -570,8 +566,11 @@
              (:subnet-atom rt)
              (fn [inst]
                (let [r (subnet/reduce-subnet inst ev)]
-                 [(:state r) r])))]
-    (execute-subnet-effects! rt (:effects res) ev)
+                 [(:state r) r])))
+        diag! #(apply-shell-event! (:shell-atom rt) (assoc % :type :diagnose))]
+    (when (and (= :put-blob (:type ev)) (:blob ev))
+      (write-disk-blob-async! rt (:blob ev) diag!))
+    (kernel-exec/exec-effects! (:effects res) (subnet-effect-handlers rt ev) {:on-diagnose! diag!})
     res))
 
 (defn receive-peer-message!
@@ -722,7 +721,10 @@
                                 (let [g (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms t})]
                                   [(assoc-in cur [:data :blobs] (:store g)) g])))]
                      (when-not (:hit? res)
-                       (execute-subnet-effects! r (:effects res) {:type :get-blob :cid ncid}))
+                       (kernel-exec/exec-effects!
+                        (:effects res)
+                        (subnet-effect-handlers r {:type :get-blob :cid ncid})
+                        {:on-diagnose! #(apply-shell-event! (:shell-atom r) (assoc % :type :diagnose))}))
                      res))
      :fetch-cold-fn (fn [r ncid sid t]
                       (let [r2 (data/get-blob (get-in @(:subnet-atom r) [:data :blobs]) ncid {:subnet sid :now-ms t})]

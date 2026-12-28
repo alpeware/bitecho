@@ -86,39 +86,49 @@
           {:v2? false :valid-v2? false :error :env2-v1-wire-retired :event ev})))))
 
 (defn maybe-upgrade-command-envelopes
-  "Safety Gate 0B (N4): Unconditionally upgrades non-deferred outbound `:net-envelopes` via
-   `:envelope-v2-encoder` while preserving routing hints on Clojure metadata. Fails closed
-   (drops envelope + bumps `:env2-sign-failed` and error reason diagnostic) if PQC signing
-   fails — NEVER emits `:v 1`."
+  "Safety Gate 0B (N4) + N8 (P1-2B): Counts already-signed `:v 2` envelopes in `:env2-tx-count`
+   exact once without re-signing, drops fail-closed `:v2-failed?` envelopes with `:env2-sign-failed`
+   diagnostics, and upgrades any remaining non-deferred outbound `:net-envelopes` via
+   `:envelope-v2-encoder` while preserving routing hints on Clojure metadata. NEVER emits `:v 1`."
   [state envs privkey-bytes opts]
   (if-not (and (map? opts)
-               (fn? (:envelope-v2-encoder opts))
+               (or (fn? (:envelope-v2-encoder opts))
+                   (true? (:envelope-v2-emit? opts)))
                (seq envs))
     {:state state :net-envelopes envs}
-    (let [enc-fn (:envelope-v2-encoder opts)]
+    (let [enc-fn (:envelope-v2-encoder opts)
+          fail-env (fn [st net-envs m]
+                     (let [reason (or (get-in m [:diagnose :reason]) (:error m) (:reason m))]
+                       {:state (cond-> (hub-common/bump-diag st :env2-sign-failed)
+                                 (keyword? reason) (hub-common/bump-diag reason))
+                        :net-envelopes net-envs}))]
       (reduce (fn [{:keys [state net-envelopes]} env]
                 (let [raw-bind? (and (map? env)
                                      (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
                                      (string? (:sender env)))]
-                  (if (and (map? env)
-                           (not= 2 (:v env))
-                           (not (:crypto-effect env))
-                           (or (map? (:event env)) raw-bind?))
-                    (let [inner (if raw-bind? env (:event env))
-                          pk (if raw-bind? (:sender env) (:agent-pubkey env))
-                          w (enc-fn inner pk privkey-bytes (:dac env) opts)]
+                  (cond
+                    (and (map? env) (= 2 (:v env)) (map? (:proof env)))
+                    (if (:bitecho.env2/tx-counted? (meta env))
+                      {:state state :net-envelopes (conj net-envelopes env)}
+                      {:state (hub-common/bump-diag state :env2-tx-count)
+                       :net-envelopes (conj net-envelopes (vary-meta env assoc :bitecho.env2/tx-counted? true))})
+
+                    (and (map? env) (:v2-failed? env))
+                    (fail-env state net-envelopes env)
+
+                    (and (map? env) (fn? enc-fn) (not= 2 (:v env)) (not (:crypto-effect env))
+                         (or (map? (:event env)) raw-bind?))
+                    (let [w (enc-fn (if raw-bind? env (:event env))
+                                    (if raw-bind? (:sender env) (:agent-pubkey env))
+                                    privkey-bytes (:dac env) opts)]
                       (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
                         (let [rm (merge (select-keys (meta env) routing-hint-keys)
-                                        (select-keys env routing-hint-keys))
-                              up-env (if (seq rm)
-                                       (vary-meta (:envelope w) merge rm)
-                                       (:envelope w))]
+                                        (select-keys env routing-hint-keys))]
                           {:state (hub-common/bump-diag state :env2-tx-count)
-                           :net-envelopes (conj net-envelopes up-env)})
-                        (let [reason (or (get-in w [:diagnose :reason]) (:error w) (:reason w))]
-                          {:state (cond-> (hub-common/bump-diag state :env2-sign-failed)
-                                    (keyword? reason) (hub-common/bump-diag reason))
-                           :net-envelopes net-envelopes})))
+                           :net-envelopes (conj net-envelopes (vary-meta (:envelope w) merge rm {:bitecho.env2/tx-counted? true}))})
+                        (fail-env state net-envelopes w)))
+
+                    :else
                     {:state state :net-envelopes (conj net-envelopes env)})))
               {:state state :net-envelopes []}
               envs))))
@@ -782,7 +792,10 @@
                                     :kernel k1-clean)))))
                  res' (cond-> (if (seq (:net-envelopes res))
                                 (let [tagged (mapv (fn [e]
-                                                     (if (or (nil? (:subnet-id e)) (= (:subnet-id e) "global"))
+                                                     (if (and (map? e)
+                                                              (not= 2 (:v e))
+                                                              (not (:v2-failed? e))
+                                                              (or (nil? (:subnet-id e)) (= (:subnet-id e) "global")))
                                                        (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
                                                        e))
                                                    (:net-envelopes res))

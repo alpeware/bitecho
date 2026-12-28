@@ -664,7 +664,7 @@
                           hs-res (hub-dispatch/handle-command
                                   @state-atom {"cmd" "register-home-set" "price" price} privkey
                                   (merge (light-rt/identity->pqc-cmd-opts identity) env2-opts))
-                          raw-replays (hub-session/build-unacked-replay-envelopes @state-atom privkey)
+                          raw-replays (hub-session/build-unacked-replay-envelopes @state-atom privkey nil env2-opts)
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
                                             (:state hs-res) raw-replays privkey env2-opts)
                           next-hs-st (:state upgraded-replays)

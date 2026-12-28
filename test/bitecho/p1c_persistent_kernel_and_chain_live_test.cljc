@@ -270,7 +270,7 @@
          (is (zero? (count (re-seq #"\(atom\s" kexec-src)))
              "shell/kernel_exec.cljc must contain 0 (atom ...) forms"))
 
-       (testing "(e) src/ atom count <= 110 (+0 new atoms)"
+       (testing "(e) src/ atom count <= 109 (+0 new atoms)"
          (let [atom-count (reduce + 0 (map #(count (re-seq #"\(atom\s" (slurp %))) files))]
-           (is (<= atom-count 110)
-               (str "Expected src/ (atom ...) count <= 110, got " atom-count)))))))
+           (is (<= atom-count 109)
+               (str "Expected src/ (atom ...) count <= 109, got " atom-count)))))))
