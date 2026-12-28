@@ -18,7 +18,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.index.datalog :as read-index]
-            [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
@@ -560,7 +560,7 @@
             :behavior-cid (or (executor/normalize-cid64 (:behavior-cid opts))
                               (executor/compute-behavior-cid {:runtime-role :light-node
                                                               :version config/version
-                                                              :verbs cli/supported-cli-verbs}))
+                                                              :verbs schema/supported-cli-verbs}))
             :home-set []
             :petnames {}
             :dac nil

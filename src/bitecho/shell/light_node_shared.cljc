@@ -41,7 +41,6 @@
             [bitecho.shell :as shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -1834,7 +1833,7 @@
             :registry/destroy! (fn [x]
                                  (when peer-ice-pwds-atom
                                    (when-let [u (if (map? x) (:ufrag x) x)]
-                                     (swap! peer-ice-pwds-atom server-shared/dissoc-peer-ice-pwd u))))}]))
+                                     (swap! peer-ice-pwds-atom rt-adapter/dissoc-peer-ice-pwd u))))}]))
 
 (defn run-serve-reconnect!
   "Shared cross-platform CPS-capable validator reconnect step for `run-serve!`.
@@ -5092,14 +5091,14 @@
   "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner
    driven by `bitecho.lifecycle.lock-core/transition-lock` (Rules 4 & 5)."
   [state-dir opts io]
-  (server-shared/acquire-serve-lock!
+  (rt-adapter/acquire-serve-lock!
    state-dir
    (if (:timestamp-ms opts) opts (assoc opts :timestamp-ms (now-ms)))
    io))
 
 (def release-serve-lock!
   "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
-  server-shared/release-serve-lock!)
+  rt-adapter/release-serve-lock!)
 
 (defn probe-stun-srflx!
   "CPS-capable cross-platform STUN retry loop. Probes each server in `stun-servers` via

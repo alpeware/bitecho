@@ -10,10 +10,9 @@
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.runtime :as light-rt]
             [bitecho.runtime :as runtime]
             [bitecho.shell :as shell]
-            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
             [clojure.string :as str]))
@@ -380,14 +379,14 @@
       (catch :default _ nil))))
 
 (defn acquire-node-serve-lock!
-  "Shared Node.js `serve.lock` acquisition delegating to `server-shared/acquire-serve-lock!`.
+  "Shared Node.js `serve.lock` acquisition delegating to `rt-adapter/acquire-serve-lock!`.
    Caller supplies `:timestamp-ms` (zero wall-clock calls in `NodeShell`)."
   [state-dir opts]
   (let [my-pid (long (or (:current-pid opts) (.-pid js/process)))
         tok (or (:token opts)
                 (try (.toString (.randomBytes ^js node-crypto 8) "hex")
                      (catch :default _ (str (:timestamp-ms opts) "-" my-pid))))]
-    (server-shared/acquire-serve-lock!
+    (rt-adapter/acquire-serve-lock!
      state-dir
      (merge {:current-pid my-pid :token tok :pid-alive-fn pid-alive? :duplicate-error "duplicate-instance"} opts)
      {:ensure-dir! (fn [d] (when-not (.existsSync ^js node-fs d)
@@ -401,9 +400,9 @@
       :delete-file! #(.unlinkSync ^js node-fs %)})))
 
 (defn release-node-serve-lock!
-  "Shared Node.js `serve.lock` release delegating to `server-shared/release-serve-lock!`."
+  "Shared Node.js `serve.lock` release delegating to `rt-adapter/release-serve-lock!`."
   [state-dir expected-pid expected-token]
-  (server-shared/release-serve-lock!
+  (rt-adapter/release-serve-lock!
    state-dir expected-pid expected-token
    {:lock-path #(.join ^js node-path % "serve.lock")
     :exists? #(.existsSync ^js node-fs %)
@@ -497,7 +496,7 @@
                    (dispatch! {:type :health-check-result :healthy? false :generation gen}))
                (.execFile ^js node-child-process
                           (.-execPath ^js js/process)
-                          (clj->js (light-rt/build-node-spawn-args (array-seq (.-execArgv ^js js/process)) tmp-p check-args))
+                          (clj->js (rt-adapter/build-node-spawn-args (array-seq (.-execArgv ^js js/process)) tmp-p check-args))
                           #js {:timeout check-timeout-ms}
                           (fn [err stdout stderr]
                             (if-not (check-ok-fn err stdout stderr)

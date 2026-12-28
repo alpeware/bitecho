@@ -19,7 +19,6 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
-            [bitecho.light-node.cli :as cli]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
@@ -740,14 +739,14 @@
         b-cid (or (executor/normalize-cid64 (:behavior-cid state))
                   (executor/compute-behavior-cid {:runtime-role :light-node
                                                   :version config/version
-                                                  :verbs cli/supported-cli-verbs}))]
+                                                  :verbs schema/supported-cli-verbs}))]
     {:state state
      :response {"ok" true
                 "schema_version" "bitecho.protocols/v1"
                 "behavior_cid" b-cid
                 "executor_contract" executor/executor-contract-version
-                "verbs" cli/supported-cli-verbs
-                "command_specs" (vec (sort (keys (cli/supported-command-specs))))
+                "verbs" schema/supported-cli-verbs
+                "command_specs" (vec (sort (keys (schema/supported-command-specs))))
                 "wire_versions" {"min" common/min-supported-wire-version
                                  "max" common/max-supported-wire-version
                                  "current" common/current-wire-version}

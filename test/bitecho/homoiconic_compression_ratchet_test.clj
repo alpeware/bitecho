@@ -69,25 +69,25 @@
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 1187
    :max-effect-executors 10
-   :max-total-atoms 109
+   :max-total-atoms 108
    :max-crypto-atoms 71
-   :max-shell-atoms 38
+   :max-shell-atoms 37
    :max-economy-atoms 1
    :max-volatiles 121
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 17
    :max-duplicate-defn-names 51
-   :max-diag-update-ins 425
+   :max-diag-update-ins 379
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 124
-   :max-reachable-node-light 124
-   :max-reachable-node-full 119
+   :max-reachable-browser 118
+   :max-reachable-node-light 118
+   :max-reachable-node-full 113
    :max-reachable-jvm-light 123
-   :max-forbidden-browser 9
-   :max-forbidden-node-light 9
-   :max-forbidden-node-full 2
+   :max-forbidden-browser 8
+   :max-forbidden-node-light 8
+   :max-forbidden-node-full 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
    :max-test-sexprs 366049

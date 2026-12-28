@@ -4,7 +4,6 @@
    deterministic Git `fast-import` stream exporter, pure `ctl vcs` parser, and
    `BIP-052 §2.3.1` Datalog lifecycle entity projector (`0` atoms, Rule 2)."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.vcs.patch :as vcs-patch]
             #?(:clj [clojure.edn :as edn]
@@ -419,7 +418,7 @@
                                  (or (not (str/starts-with? nxt "--"))
                                      (and val-flag?
                                           (= t "--patch")
-                                          (not (contains? cli/ctl-allowed-flags-set (first (str/split nxt #"=" 2)))))))]
+                                          (not (contains? schema/ctl-allowed-flags-set (first (str/split nxt #"=" 2)))))))]
             (cond
               (and val-flag? takes-next?)
               (recur (subvec xs 2) (assoc opts t nxt) pos false)
@@ -446,7 +445,7 @@
       :else
       (let [sub (second toks)
             rest-toks (subvec toks 2)
-            flag-chk (cli/validate-ctl-flags "ctl" rest-toks)]
+            flag-chk (schema/validate-ctl-flags "ctl" rest-toks)]
         (if-not (:ok? flag-chk)
           {:ok? false :error :vcs-unknown-cli-flag :detail flag-chk}
           (let [split-res (split-vcs-tokens-opts-and-pos rest-toks)]

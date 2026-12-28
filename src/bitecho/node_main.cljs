@@ -41,7 +41,7 @@
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
-            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -76,13 +76,13 @@
 (def ^:private node-child-process (js/require "node:child_process"))
 (def ^:private node-v8 (try (js/require "node:v8") (catch :default _ nil)))
 
-(def ^:private cursor server-shared/make-atom-cursor)
+(def ^:private cursor rt-adapter/make-atom-cursor)
 (def ^:private inc0 (fnil inc 0))
 (defn- long0 [x] (long (or x 0)))
 (def ^:private non-blank-str? ln-shared/non-blank-str?)
 (defn- err-msg [e] (or (.-message e) (str e)))
 
-(def ^:private make-io-cell server-shared/make-io-cell)
+(def ^:private make-io-cell rt-adapter/make-io-cell)
 
 (defn- cas!
   "Single-threaded JS compare-and-set! that works uniformly on atoms, cursors, and IO cells."
@@ -127,7 +127,7 @@
   "BIP-028 Phase 4 (Axiom L4): Periodic 30s post-GC anchor on light-node when `--expose-gc` is available."
   ([attributed-bytes] (maybe-refresh-light-post-gc-anchor! attributed-bytes nil))
   ([attributed-bytes current-ab]
-   (server-shared/refresh-post-gc-anchor!
+   (rt-adapter/refresh-post-gc-anchor!
     #(deref light-post-gc-anchor-atom)
     #(reset! light-post-gc-anchor-atom {:last-post-gc-ab %1 :last-post-gc-attr %2 :last-gc-ms %3})
     #(swap! light-post-gc-anchor-atom assoc :last-post-gc-ab %1 :last-post-gc-attr %2)
@@ -136,13 +136,13 @@
 (defn- sample-light-runtime-baseline-ab-bytes
   ([current-ab app-buckets-bytes] (sample-light-runtime-baseline-ab-bytes current-ab app-buckets-bytes false))
   ([current-ab app-buckets-bytes post-gc?]
-   (server-shared/step-atom-pair!
+   (rt-adapter/step-atom-pair!
     light-runtime-baseline-ab-atom
     #(status-core/sample-runtime-baseline-ab % current-ab app-buckets-bytes 393216 (.now js/Date) post-gc?))))
 
-(defn- sample-light-heap-spaces [] (server-shared/sample-v8-heap-spaces node-v8 true))
+(defn- sample-light-heap-spaces [] (rt-adapter/sample-v8-heap-spaces node-v8 true))
 
-(defn- measure-light-ab-bytes-dedup [seen-bufs roots] (server-shared/measure-ab-bytes-dedup seen-bufs roots 15000))
+(defn- measure-light-ab-bytes-dedup [seen-bufs roots] (rt-adapter/measure-ab-bytes-dedup seen-bufs roots 15000))
 
 (def ^:private bytes? fressian/bytes?)
 
@@ -583,7 +583,7 @@
                                 ^js req (.request
                                          client opts-obj
                                          (fn [^js res]
-                                           (server-shared/attach-node-http-byte-response-handlers!
+                                           (rt-adapter/attach-node-http-byte-response-handlers!
                                             res {:settled?-fn #(deref settled?)
                                                  :done! done!
                                                  :compact-chunks-fn #(crypto/compact-u8 (js/Buffer.concat %))
@@ -4689,12 +4689,12 @@
                           (not ok?) (assoc "error" (if (keyword? err-kw) (name err-kw) (str (or err-kw "plugin-rpc-error")))))))
           fail-req! #(reply-for! sid-wire req-id op-str false nil % nil)
           step-gw! (fn [ev]
-                     (server-shared/step-atom-in!
+                     (rt-adapter/step-atom-in!
                       runtime-atom [:service-gateway]
                       #(service-gw/transition-gateway (or % (service-gw/init-gateway-state {})) ev)))
           first-fx (fn [fxs eff] (first (filter #(= eff (:effect %)) fxs)))]
       (if (= op-kw :plugin/describe)
-        (let [fx (server-shared/step-atom-in!
+        (let [fx (rt-adapter/step-atom-in!
                   runtime-atom [:plugin-rpc :registry]
                   #(plugin-rpc/transition-plugin-registry
                     (or % (plugin-rpc/init-plugin-registry))
@@ -4915,7 +4915,7 @@
                       [[:session-id ["session_id" "session-id"]] [:message ["message"]]
                        [:timeout-ms ["timeout_ms" "timeout-ms"]] [:since-seq ["since_seq" "since-seq"]]
                        [:limit ["limit"]]])))
-        init-fxs (server-shared/step-atom-in!
+        init-fxs (rt-adapter/step-atom-in!
                   runtime-atom [:mealy-rpc :state]
                   #(mealy-rpc/transition
                     (or % (mealy-rpc/init-state {}))
@@ -4944,7 +4944,7 @@
                     start-ms (.now js/Date)
                     finish-turn!
                     (fn [ok? reply err trace]
-                      (let [rfxs (server-shared/step-atom-in!
+                      (let [rfxs (rt-adapter/step-atom-in!
                                   runtime-atom [:mealy-rpc :state]
                                   #(mealy-rpc/transition
                                     (or % (mealy-rpc/init-state {}))
@@ -5126,9 +5126,9 @@
                                       :plugin-rpc (load-plugin-pins-node! state-dir opts)
                                       :service-gateway (load-service-gateway-node! state-dir
                                                                                    (or (:principal-id identity) (:pubkey-hex identity))
-                                                                                   (or (server-shared/identity->server-mldsa65-signer identity)
+                                                                                   (or (id-shared/identity->server-mldsa65-signer identity)
                                                                                        (:privkey-bytes identity)))
-                                      :service-gateway-proof-fn (when-let [ps (server-shared/identity->server-mldsa65-signer identity)]
+                                      :service-gateway-proof-fn (when-let [ps (id-shared/identity->server-mldsa65-signer identity)]
                                                                   (let [s (assoc ps :context :tx)]
                                                                     #(some-> (principal/sign-principal-proof s %) :proof service-gw/hex-normalize-proof)))
                                       :service-gateway-sign-fn (when-let [sk (:privkey-bytes identity)]

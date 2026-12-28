@@ -25,23 +25,22 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.artifact-browser :as artifact-browser]
-            [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.shell.identity-shared :as identity-shared]
             [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.data.json :as json])
             [clojure.edn :as edn]
-            [clojure.string :as str]
-            #?(:cljs [goog.object :as gobj]))
+            [clojure.string :as str])
   #?(:clj (:import [java.nio.charset StandardCharsets]
-                   [java.util.concurrent.atomic AtomicReference]
                    [javax.crypto Cipher]
                    [javax.crypto.spec GCMParameterSpec SecretKeySpec])))
 
@@ -55,130 +54,11 @@
 (def ^:private inc0 (fnil inc 0))
 (defn- long0 [x] (long (or x 0)))
 
-(defn make-atom-cursor
-  "Zero-atom `IDeref`/`IAtom` (JVM) or `IDeref`/`IReset`/`ISwap` (CLJS) lens into a
-   single-authority root atom at nested `path`."
-  [root-atom path]
-  (let [p (vec path)]
-    #?(:clj
-       (reify
-         clojure.lang.IDeref
-         (deref [_] (get-in @root-atom p))
-         clojure.lang.IAtom
-         (reset [_ v] (swap! root-atom assoc-in p v) v)
-         (swap [_ f] (get-in (swap! root-atom update-in p f) p))
-         (swap [_ f a] (get-in (swap! root-atom update-in p f a) p))
-         (swap [_ f a b] (get-in (swap! root-atom update-in p f a b) p))
-         (swap [_ f x y args]
-           (get-in (swap! root-atom
-                          #(assoc-in % p (apply f (get-in % p) x y args)))
-                   p))
-         (compareAndSet [_ o n]
-           (let [ok? (volatile! false)]
-             (swap! root-atom
-                    #(if (= (get-in % p) o)
-                       (do (vreset! ok? true) (assoc-in % p n))
-                       (do (vreset! ok? false) %)))
-             @ok?)))
-       :cljs
-       (reify
-         IDeref
-         (-deref [_] (get-in @root-atom p))
-         IReset
-         (-reset! [_ v] (swap! root-atom assoc-in p v) v)
-         ISwap
-         (-swap! [_ f] (get-in (swap! root-atom update-in p f) p))
-         (-swap! [_ f a] (get-in (swap! root-atom update-in p f a) p))
-         (-swap! [_ f a b] (get-in (swap! root-atom update-in p f a b) p))
-         (-swap! [_ f a b xs]
-           (get-in (swap! root-atom
-                          #(assoc-in % p (apply f (get-in % p) a b xs)))
-                   p))))))
-
-(defn init-atom-cursor!
-  "Initializes `path` in `root-atom` to `initial-val` and returns its cursor lens."
-  [root-atom path initial-val]
-  (swap! root-atom assoc-in (vec path) initial-val)
-  (make-atom-cursor root-atom path))
-
-(defn make-io-cell
-  "Cross-platform ephemeral single-request/single-socket/fallback IO callback cell
-   (`clojure.lang.IDeref`/`clojure.lang.IAtom` backed by `AtomicReference` on JVM;
-   `IDeref`/`IReset`/`ISwap` backed by 1-element array on CLJS). Used strictly for
-   per-request/per-dial/fallback guards (never for persistent domain or daemon lifecycle state)."
-  [init]
-  #?(:clj
-     (let [ref (AtomicReference. init)
-           cas-swap! (fn [f]
-                       (loop []
-                         (let [old (.get ref)
-                               nv (f old)]
-                           (if (.compareAndSet ref old nv) nv (recur)))))]
-       (reify
-         clojure.lang.IDeref
-         (deref [_] (.get ref))
-         clojure.lang.IAtom
-         (reset [_ new-val] (.set ref new-val) new-val)
-         (swap [_ f] (cas-swap! f))
-         (swap [_ f a] (cas-swap! #(f % a)))
-         (swap [_ f a b] (cas-swap! #(f % a b)))
-         (swap [_ f x y args] (cas-swap! #(apply f % x y args)))
-         (compareAndSet [_ o n]
-           (or (.compareAndSet ref o n)
-               (loop []
-                 (let [old (.get ref)]
-                   (if (= old o)
-                     (if (.compareAndSet ref old n) true (recur))
-                     false)))))))
-     :cljs
-     (let [box (array init)]
-       (reify
-         IDeref
-         (-deref [_] (aget box 0))
-         IReset
-         (-reset! [_ new-val]
-           (aset box 0 new-val)
-           new-val)
-         ISwap
-         (-swap! [_ f]
-           (let [nv (f (aget box 0))]
-             (aset box 0 nv)
-             nv))
-         (-swap! [_ f a]
-           (let [nv (f (aget box 0) a)]
-             (aset box 0 nv)
-             nv))
-         (-swap! [_ f a b]
-           (let [nv (f (aget box 0) a b)]
-             (aset box 0 nv)
-             nv))
-         (-swap! [_ f a b xs]
-           (let [nv (apply f (aget box 0) a b xs)]
-             (aset box 0 nv)
-             nv))))))
-
-(defn step-atom-pair!
-  "Applies a pure `[st' res]` transition function `f` atomically to `a` and returns `res`."
-  [a f]
-  (let [box (volatile! nil)]
-    (swap! a (fn [st]
-               (let [[st' r] (f st)]
-                 (vreset! box r)
-                 st')))
-    @box))
-
-(defn step-atom-in!
-  "Applies a pure `[v' res]` transition function `f` atomically at nested `path` inside `a`
-   and returns `res`. `f` MUST be pure and side-effect-free because JVM `swap!` may retry `f`
-   on concurrent CAS contention."
-  [a path f]
-  (let [p (vec path)
-        box (volatile! nil)]
-    (swap! a (fn [st]
-               (let [[v' r] (f (get-in st p))]
-                 (vreset! box r)
-                 (assoc-in st p v'))))
-    @box))
+(def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
+(def init-atom-cursor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/init-atom-cursor!)
+(def make-io-cell "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-io-cell)
+(def step-atom-pair! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-pair!)
+(def step-atom-in! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-in!)
 
 ;; =============================================================================
 ;; 2. Pure HTTP Header Scanner & Relay Replication Auth
@@ -1929,22 +1809,7 @@
 
 (def ^:private max-server-env2-peer-caps 4096)
 
-(defn identity->server-mldsa65-signer
-  "Extracts `{:signer-alg :mldsa65 :signer-pk ... :signer-sk ... :principal-id ...}`
-   from a server identity/runtime map, or `nil` for legacy Ed25519-only identities."
-  [ident]
-  (when (map? ident)
-    (let [kp (or (:mldsa65-keypair ident)
-                 (get-in ident [:peer-identity :mldsa65-keypair])
-                 (when (= :mldsa65 (:signer-alg ident)) ident))
-          pk (when (map? kp) (or (:public-key kp) (:signer-pk kp)))
-          sk (when (map? kp) (or (:private-key kp) (:signer-sk kp)))
-          pid (or (when (map? kp) (:principal-id kp))
-                  (:principal-id ident)
-                  (get-in ident [:peer-identity :principal-id]))]
-      (when (and pk sk)
-        (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
-          (non-blank-str? pid) (assoc :principal-id pid))))))
+(def identity->server-mldsa65-signer "Re-exported from `bitecho.shell.identity-shared`." identity-shared/identity->server-mldsa65-signer)
 
 (defn init-server-env2-metrics
   "Pure initial server Envelope v2 live counters + bounded in-memory peer capability map."
@@ -3025,62 +2890,6 @@
                        fallback-err (assoc :fallback-error fallback-err)))]
            (send-json! (:status resp) (:body resp))))))))
 
-#?(:cljs
-   (defn attach-node-http-byte-response-handlers!
-     "Shared Node.js HTTP byte-stream response handler for `fetch-url-bytes-async!` (`full_node_main.cljs`)
-      and `http-get-bytes!` (`node_main.cljs`). Detects `response-too-large`, `aborted`, `premature-close`,
-      `truncated-body`, and stream `error` with partial byte retention for `206 Range` resume."
-     [^js res {:keys [settled?-fn done! compact-chunks-fn max-bytes on-too-large! include-headers?]}]
-     (let [status-code (.-statusCode res)
-           res-hdrs (.-headers res)
-           cl-raw (gobj/get res-hdrs "content-length")
-           expected-len (when (and cl-raw (not (str/blank? (str cl-raw))))
-                          (let [n (js/parseInt (str cl-raw) 10)]
-                            (when (and (not (js/isNaN n)) (>= n 0)) n)))
-           etag (gobj/get res-hdrs "etag")
-           content-range (gobj/get res-hdrs "content-range")
-           chunks #js []
-           received-len (volatile! 0)
-           partial-u8 #(when (pos? @received-len) (compact-chunks-fn chunks))
-           fail-mid! (fn [err-str aborted-override]
-                       (let [n @received-len]
-                         (done! {:ok? false :status status-code
-                                 :aborted-mid-body? (if (some? aborted-override) aborted-override (pos? n))
-                                 :received-bytes n :total-bytes expected-len
-                                 :partial-bytes (partial-u8) :etag etag :error err-str})))]
-       (if (and max-bytes (number? expected-len) (> (long expected-len) (long max-bytes)))
-         (do
-           (when on-too-large! (on-too-large!))
-           (done! {:ok? false :status status-code :aborted-mid-body? false :received-bytes 0
-                   :total-bytes expected-len :bytes-limit (long max-bytes) :etag etag :error "response-too-large"}))
-         (do
-           (.on res "data"
-                (fn [^js c]
-                  (when-not (settled?-fn)
-                    (let [next-len (+ @received-len (.-length c))]
-                      (if (and max-bytes (> next-len (long max-bytes)))
-                        (do
-                          (when on-too-large! (on-too-large!))
-                          (done! {:ok? false :status status-code :aborted-mid-body? true :received-bytes next-len
-                                  :total-bytes expected-len :bytes-limit (long max-bytes) :etag etag :error "response-too-large"}))
-                        (do (.push chunks c) (vreset! received-len next-len)))))))
-           (.on res "aborted" #(fail-mid! "aborted" nil))
-           (.on res "close" #(when (and (not (settled?-fn)) (not (boolean (gobj/get res "complete"))))
-                               (fail-mid! "premature-close" nil)))
-           (.on res "end"
-                (fn []
-                  (if (and (>= status-code 200) (< status-code 300)
-                           (number? expected-len) (< (long @received-len) (long expected-len)))
-                    (fail-mid! "truncated-body" true)
-                    (done! (cond-> {:ok? (and (>= status-code 200) (< status-code 300))
-                                    :status status-code
-                                    :bytes (compact-chunks-fn chunks)
-                                    :content-range content-range
-                                    :etag etag
-                                    :total-bytes expected-len}
-                             include-headers? (assoc :headers (js->clj res-hdrs)))))))
-           (.on res "error" #(fail-mid! (str %) nil)))))))
-
 (defn forward-colocated-validator-envelope!
   "Shared colocated validator forwarding helper for JVM `shell/http.clj` and Node.js `full_node_main.cljs`."
   [{:keys [env config default-sender fallback-pk dispatch-ev! forward-gossip!
@@ -3134,177 +2943,12 @@
             (on-wake-waiters! recip broadcast?)))))
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
-(defn acquire-serve-lock!
-  "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner
-   driven by `bitecho.lifecycle.lock-core/transition-lock` (Rules 4 & 5)."
-  [state-dir opts io]
-  (let [dir (or state-dir ".")
-        _ ((:ensure-dir! io) dir)
-        lock-path ((:lock-path io) dir)
-        ctrl-path (when-let [f (:ctrl-path io)] (f dir))
-        my-pid (long (:current-pid opts))
-        my-tok (:token opts)
-        alive-fn (:pid-alive-fn opts)
-        now-ms (long0 (:timestamp-ms opts))
-        dup-err (or (:duplicate-error opts) "duplicate-instance")
-        ctrl-holder (when (and ctrl-path (not ((:exists? io) lock-path)) ((:exists? io) ctrl-path))
-                      ((:read-lock-holder io) lock-path ctrl-path))
-        init-st (lock-core/init-lock-state {:mode :pid-file :lock-id lock-path :self-id my-pid
-                                            :token my-tok :runtime (or (:runtime opts) "light-node") :generation 1})
-        [st0 effs0] (lock-core/transition-lock init-st {:type :acquire-requested :now-ms now-ms})]
-    (loop [cur-st st0 effs effs0 all-diags []]
-      (let [next-diags (into all-diags (filter #(= :diagnose (:effect %)) effs))
-            action-eff (first (remove #(= :diagnose (:effect %)) effs))
-            step (fn [ev] (lock-core/transition-lock cur-st (assoc ev :generation (:generation action-eff) :now-ms now-ms)))]
-        (case (:effect action-eff)
-          :fs-create-exclusive
-          (let [live-ctrl? (boolean (and ctrl-holder (some? (:pid ctrl-holder))
-                                         (not= (:pid ctrl-holder) my-pid) (alive-fn (:pid ctrl-holder))))
-                create-res (if live-ctrl? :exists ((:write-exclusive! io) lock-path (:payload action-eff)))]
-            (if (= :created create-res)
-              (let [[st' effs'] (step {:type :create-exclusive-ok})] (recur st' effs' next-diags))
-              (let [holder (or ((:read-lock-holder io) lock-path ctrl-path) ctrl-holder)
-                    h-pid (:pid holder)
-                    alive? (boolean (and h-pid (not= h-pid my-pid) (alive-fn h-pid)))
-                    [st' effs'] (step {:type :create-exclusive-exists :existing-holder holder :holder-alive? alive?})]
-                (recur st' effs' next-diags))))
-
-          :fs-reclaim-stale
-          (do
-            (when ((:exists? io) lock-path)
-              (try ((:delete-file! io) lock-path) (catch #?(:clj Exception :cljs :default) _ nil)))
-            (let [[st' effs'] (if (= :created ((:write-exclusive! io) lock-path (:payload action-eff)))
-                                (step {:type :stale-reclaim-ok :stale-pid (:expected-stale-pid action-eff)})
-                                (step {:type :stale-reclaim-race}))]
-              (recur st' effs' next-diags)))
-
-          :activate-leader
-          (let [reclaimed? (boolean (:reclaimed-stale-lock? cur-st))]
-            (cond-> {:ok? true :locked-pid my-pid :token my-tok :lock-file lock-path
-                     :reclaimed-stale-lock? reclaimed? :lock-state cur-st :effects next-diags}
-              reclaimed? (assoc :stale-pid (:stale-pid cur-st))))
-
-          :reject-duplicate
-          (let [locked-pid (:holder-pid cur-st)
-                diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
-                         (when (:include-fallback-diag? opts)
-                           {:effect :diagnose :type :diagnose :reason :duplicate-serve-instance-rejected
-                            :locked-pid locked-pid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
-                st' (when (:track-state-diags? opts)
-                      (update-in (or (:state opts) {:diagnostics {}}) [:diagnostics :duplicate-serve-instance-rejected] inc0))]
-            (cond-> {:ok? false :error dup-err :canonical-error (:error action-eff)
-                     :locked-pid locked-pid :attempted-pid my-pid :lock-state cur-st
-                     :diagnose diag :effects next-diags}
-              st' (assoc :diagnostics (:diagnostics st') :state st')))
-
-          {:ok? false :error "lock-acquisition-failed" :lock-state cur-st :effects next-diags})))))
-
-(defn release-serve-lock!
-  "Releases `<state-dir>/serve.lock` only if on-disk `:pid` and `:token` match expected owner."
-  [state-dir expected-pid expected-token io]
-  (when state-dir
-    (let [lock-path ((:lock-path io) state-dir)]
-      (when ((:exists? io) lock-path)
-        (let [info ((:read-edn io) lock-path)
-              owner-pid (when (map? info) (:pid info))
-              owner-tok (when (map? info) (:token info))]
-          (when (and (or (nil? expected-pid) (nil? owner-pid) (= (long expected-pid) (long owner-pid)))
-                     (or (nil? expected-token) (nil? owner-tok) (= (str expected-token) (str owner-tok))))
-            (try ((:delete-file! io) lock-path)
-                 (catch #?(:clj Exception :cljs :default) _ false))))))))
-
-(defn dissoc-peer-ice-pwd
-  "Pure updater removing ufrag `u` and `[:owner u]` from bounded `:peer-ice-pwds` map + `:order` vector."
-  [m u]
-  (let [m' (dissoc (or m {}) u [:owner u])]
-    (assoc m' :order (vec (remove #{u} (or (:order m') []))))))
-
+(def acquire-serve-lock! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/acquire-serve-lock!)
+(def release-serve-lock! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/release-serve-lock!)
+(def dissoc-peer-ice-pwd "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/dissoc-peer-ice-pwd)
 #?(:cljs
-   (defn sample-v8-heap-spaces
-     "Samples V8 heap space statistics from `node:v8` (returns keyword or string keys)."
-     [^js node-v8 string-keys?]
-     (try
-       (when (and node-v8 (fn? (.-getHeapSpaceStatistics ^js node-v8)))
-         (mapv (fn [sp]
-                 (let [k #(if string-keys? % (keyword %))]
-                   {(k "space_name") (str (gobj/get sp "space_name"))
-                    (k "space_size") (long0 (gobj/get sp "space_size"))
-                    (k "space_used_size") (long0 (gobj/get sp "space_used_size"))
-                    (k "space_available_size") (long0 (gobj/get sp "space_available_size"))
-                    (k "physical_space_size") (long0 (gobj/get sp "physical_space_size"))}))
-               (array-seq (.getHeapSpaceStatistics ^js node-v8))))
-       (catch :default _ nil))))
-
-#?(:cljs
-   (defn refresh-post-gc-anchor!
-     "Shared Node.js BIP-028 Phase 4 post-GC ArrayBuffer anchor refresher for full & light nodes."
-     ([read-anchor-fn reset-anchor! snap-down! attributed-bytes current-ab]
-      (refresh-post-gc-anchor! read-anchor-fn reset-anchor! snap-down! attributed-bytes current-ab (.now js/Date)))
-     ([read-anchor-fn reset-anchor! snap-down! attributed-bytes current-ab now-ms]
-      (let [gc-fn (when (exists? js/globalThis) (aget js/globalThis "gc"))
-            cur (read-anchor-fn)
-            ran-gc? (and (fn? gc-fn)
-                         (or (nil? (:last-post-gc-ab cur))
-                             (>= (- (long now-ms) (long0 (:last-gc-ms cur))) 30000)))]
-        (cond
-          ran-gc?
-          (try
-            (gc-fn)
-            (gc-fn)
-            (let [ab (if (and (exists? js/process) (fn? (.-memoryUsage ^js js/process)))
-                       (long0 (.-arrayBuffers ^js (.memoryUsage ^js js/process)))
-                       0)]
-              (reset-anchor! ab (long0 attributed-bytes) now-ms))
-            (catch :default _ nil))
-
-          (and (number? current-ab)
-               (number? (:last-post-gc-ab cur))
-               (< (long current-ab) (long (:last-post-gc-ab cur))))
-          (snap-down! (long current-ab) (long0 attributed-bytes))
-
-          :else nil)
-        (assoc (read-anchor-fn) :just-ran-gc? (boolean ran-gc?))))))
-
-#?(:cljs
-   (defn measure-ab-bytes-dedup
-     "Shared bounded, ArrayBuffer-identity-deduplicated walker for Node.js full & light nodes."
-     ([seen-bufs roots] (measure-ab-bytes-dedup seen-bufs roots 25000))
-     ([^js seen-bufs roots max-nodes]
-      (let [total (volatile! 0)
-            visited (volatile! 0)
-            ^js visited-objs (js/Set.)
-            add-ab! (fn [^js ab]
-                      (when (and ab (not (.has ^js seen-bufs ab)))
-                        (.add ^js seen-bufs ab)
-                        (vswap! total + (long0 (.-byteLength ^js ab)))))]
-        (letfn [(walk! [x depth]
-                  (when (and (some? x) (< depth 20) (< @visited max-nodes))
-                    (vswap! visited inc)
-                    (cond
-                      (instance? js/ArrayBuffer x) (add-ab! x)
-                      (js/ArrayBuffer.isView x) (add-ab! (.-buffer ^js x))
-                      (satisfies? IDeref x)
-                      (when-not (.has visited-objs x) (.add visited-objs x) (walk! @x (inc depth)))
-                      (map? x)
-                      (when-not (.has visited-objs x)
-                        (.add visited-objs x)
-                        (doseq [[k v] x]
-                          (when (< @visited max-nodes) (walk! k (inc depth)) (walk! v (inc depth)))))
-                      (coll? x)
-                      (when-not (.has visited-objs x)
-                        (.add visited-objs x)
-                        (doseq [item x] (when (< @visited max-nodes) (walk! item (inc depth)))))
-                      (js/Array.isArray x)
-                      (when-not (.has visited-objs x)
-                        (.add visited-objs x)
-                        (dotimes [i (min 256 (.-length ^js x))]
-                          (when (< @visited max-nodes) (walk! (aget x i) (inc depth)))))
-                      (and (object? x) (not (string? x)) (not (keyword? x)) (not (symbol? x)))
-                      (when-not (.has visited-objs x)
-                        (.add visited-objs x)
-                        (let [^js ks (try (js/Object.keys x) (catch :default _ #js []))]
-                          (dotimes [i (min 64 (.-length ks))]
-                            (when (< @visited max-nodes) (walk! (gobj/get x (aget ks i)) (inc depth))))))
-                      :else nil)))]
-          (doseq [r roots] (walk! r 0))
-          @total)))))
+   (do
+     (def attach-node-http-byte-response-handlers! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/attach-node-http-byte-response-handlers!)
+     (def sample-v8-heap-spaces "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/sample-v8-heap-spaces)
+     (def refresh-post-gc-anchor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/refresh-post-gc-anchor!)
+     (def measure-ab-bytes-dedup "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/measure-ab-bytes-dedup)))

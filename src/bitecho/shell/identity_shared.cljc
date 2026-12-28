@@ -315,3 +315,20 @@
                     :pqc-live (:pqc-live fresh)
                     :kem-live (:kem-live fresh)
                     :diagnostics base-diags})))))))
+
+(defn identity->server-mldsa65-signer
+  "Extracts `{:signer-alg :mldsa65 :signer-pk ... :signer-sk ... :principal-id ...}`
+   from a server identity/runtime map, or `nil` for legacy Ed25519-only identities."
+  [ident]
+  (when (map? ident)
+    (let [kp (or (:mldsa65-keypair ident)
+                 (get-in ident [:peer-identity :mldsa65-keypair])
+                 (when (= :mldsa65 (:signer-alg ident)) ident))
+          pk (when (map? kp) (or (:public-key kp) (:signer-pk kp)))
+          sk (when (map? kp) (or (:private-key kp) (:signer-sk kp)))
+          pid (or (when (map? kp) (:principal-id kp))
+                  (:principal-id ident)
+                  (get-in ident [:peer-identity :principal-id]))]
+      (when (and pk sk)
+        (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
+          (and (string? pid) (not (str/blank? pid))) (assoc :principal-id pid))))))

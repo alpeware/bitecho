@@ -14,85 +14,7 @@
 ;; 1. Canonical Supported CLI Verbs Inventory (Rule 6)
 ;; =============================================================================
 
-(def supported-cli-verbs
-  "Canonical sorted vector of all 73 supported CLI verbs across Bitecho shells."
-  ["accept"
-   "account"
-   "ack"
-   "anchor-subnet"
-   "artifact-get"
-   "artifact-list"
-   "artifact-put"
-   "artifact-revoke"
-   "bip-consent"
-   "bip-object"
-   "bip-status"
-   "bip-submit"
-   "bounties"
-   "bounty-create"
-   "bounty-list"
-   "bounty-publish"
-   "bounty-settle"
-   "broadcast"
-   "capability-list"
-   "capability-publish"
-   "capability-resolve"
-   "close"
-   "dac-attach"
-   "dac-revoke"
-   "directory-lookup"
-   "directory-register"
-   "directory-verify"
-   "discover"
-   "epoch-tick"
-   "escrows"
-   "export-ack"
-   "export-offer"
-   "export-poll"
-   "export-send"
-   "help"
-   "identity"
-   "import"
-   "import-poll"
-   "inbox"
-   "lock-intent"
-   "offer"
-   "p2p-answer"
-   "p2p-channel-state"
-   "p2p-offer"
-   "petname-list"
-   "petname-remove"
-   "petname-resolve"
-   "petname-set"
-   "protocols"
-   "puzzle-eval"
-   "puzzle-hash"
-   "query-chain-state"
-   "refund-intent"
-   "register-home-set"
-   "release-intent"
-   "rendezvous-accept"
-   "rendezvous-offer"
-   "rendezvous-policy"
-   "retransmit-outbox"
-   "send"
-   "settle-intent"
-   "spend-dac-issue"
-   "spend-dac-list"
-   "spend-dac-revoke"
-   "spend-dac-spend"
-   "status"
-   "storage-get"
-   "storage-list"
-   "storage-put"
-   "submit-vouchers"
-   "subscribe-subnets"
-   "sync-account"
-   "transfer"
-   "vault-create"
-   "vault-status"
-   "verify-subnet-anchor"
-   "wait"])
+(def supported-cli-verbs "Re-exported from `bitecho.schema`." schema/supported-cli-verbs)
 
 (def supported-cli-verbs-set
   "Set of all 73 legacy/domain CLI verbs for O(1) membership check."
@@ -235,104 +157,9 @@
       (into canonical-cli-verbs-set)
       (into (keys all-desugar-tables))))
 
-(def known-command-flags
-  "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
-  ["--state-dir" "--seed-genesis-policy" "--control-port" "--bootstrap" "--relay-url" "--relay-urls" "--quorum" "--subnet-id" "--subnet"
-   "--reset-network-state" "--keystore-passphrase-file" "--ephemeral-keystore" "--slot"
-   "--subscribe-subnets" "--subnets" "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
-   "--cmd-file" "--events-out" "--types" "--session-id" "--session" "--min-seq" "--min-broadcast-seq"
-   "--cursor" "--after-ts" "--min-balance" "--non-destructive"
-   "--ingress-tcp-port" "--p2p-udp-port" "--p2p-ring-peers" "--stun-servers" "--trusted-dac-anchors" "--clear-trusted-dac-anchors" "--trusted-deploy-authorities" "--trusted-directory-pubkeys"
-   "--turn-server" "--turn-username"
-   "--turn-password" "--turn-realm" "--turn-force-relay" "--sync-interval-ms" "--price"
-   "--price-max" "--burn" "--to" "--from" "--callee" "--peer" "--receiver" "--recipient"
-   "--amount" "--text" "--message" "--payload-hex" "--peek" "--poll" "--sync" "--no-sync" "--no-poll"
-   "--autonomous" "--auto-sync" "--auto-register-home-set" "--no-auto-register-home-set" "--relay-only"
-   "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
-   "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
-   "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
-   "--media-type" "--enable-peer-devops-admin" "--enable-plugin-rpc" "--plugin-allow-describe" "--advertise" "--no-advertise" "--service" "--price-ech" "--settlement-mode" "--recipient-principal" "--enable-datalog-service-gateway" "--datalog-service-price-ech" "--datalog-service-settlement-mode" "--datalog-service-advertise" "--enable-vault-dac-issuance" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
-   "--allow" "--expr" "--tier" "--ttl-ms"
-   "--nickname" "--name" "--domain"
-   "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
-   "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
-   "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
-   "--cold-root-recovery-cid" "--network-genesis-cid" "--lkg-recovery"
-   "--tree-cid" "--out-dir" "--max-checkout-bytes"
-   "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid"
-   "--head-cid" "--reader-pubkey" "--max-snapshots"
-   "--node-role" "--retention-max-entries" "--retention-max-bytes" "--rotate-every"
-   "--grace-epochs" "--lkg-cid" "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"
-   "--chunk-size" "--concurrency" "--resume-dir" "--max-bytes"
-   "--release-cid" "--genesis-anchor-cid" "--lkg-release-cid" "--headers-config-cid"
-   "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
-   "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
-   "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
-   "--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc" "--require-pqc-validator-qc"
-   "--envelope-v2-read" "--envelope-v2-pin-enforce"
-   "--envelope-v2-pin-persist"
-   "--pre-auth-cookie-enforce" "--pre-auth-cookie-force" "--cell-shadow-mode"
-   "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"
-   "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
-   "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
-   "--pointer-file" "--blob-file" "--anchor-file" "--mode"
-   "--state-hex" "--sha256" "--in"
-   "--faucet-url" "--invite-code"
-   "--passphrase-file" "--passphrase" "--kem-seq" "--rotate"
-   "--claimant" "--claimant-pubkey" "--required-keys" "--min-traces" "--generalized"
-   "--deliverable" "--deliverable-file" "--traces" "--traces-file" "--predicate-source"
-   "--scope" "--cross-subnet" "--caller-subnet"
-   "--htlc-id" "--hashlock" "--timelock-epoch" "--preimage" "--preimage-hex" "--asset-id" "--pair-role"
-   "--keep-alive-eof" "--foreground" "--no-stdio"])
-
-(def ctl-allowed-flags-set
-  "Canonical set of all supported CLI flags for strict `ctl` flag validation (`BIP-048` Wave 1 Patch 2)."
-  (into (set known-command-flags)
-        ["--force" "--after" "--timeout" "--json" "--raw" "--quiet" "--verbose"
-         "--cleartext" "--key-epoch" "--stewards" "--threshold" "--members" "--bundle"
-         "--epoch" "--cap" "--max-amount" "--scopes" "--holder" "--holder-pubkey"
-         "--holder-privkey-hex" "--expiry-epoch" "--expires-epoch" "--ttl-epochs"
-         "--allowed-ops" "--nonce" "--burn-fee" "--data" "--data-hex" "--slot-id"
-         "--capability-id" "--capability-type" "--price-echo" "--burn-floor"
-         "--entity-uri" "--custody-bucket" "--puzzle-hash" "--deliverable-hash"
-         "--escrow-id" "--bounty-id" "--proposal-id" "--vote" "--reason" "--query"
-         "--target" "--home-node" "--auto-accept" "--allowlist" "--min-burn"
-         "--out-file" "--in-file" "--balance" "--op" "--local" "--all" "--limit"
-         "--since" "--after-seq" "--after-event-id" "--include-self" "--no-self"
-         "--wait" "--no-wait" "--format" "--pretty" "--strict" "--dry-run" "--port" "-h"
-         ;; Complete parity with all real domain CLI flags in cli.cljc (BIP-048 Wave 2)
-         "--account" "--ack-broadcast-seq" "--ack-seq" "--activate-at-epoch" "--answer"
-         "--auditor" "--auditor-bps" "--bip-id" "--bounties" "--broadcast-seq"
-         "--builder" "--builder-bps" "--cap-id" "--capabilities" "--capability"
-         "--capability-path" "--capability-terms" "--chain-state" "--child-epoch"
-         "--child-subnet" "--circle" "--claim-edn" "--claim-file" "--close" "--comment"
-         "--connected" "--counterexample-edn" "--daemon" "--datalog" "--defspec-vars"
-         "--directory-pubkey" "--discover" "--error" "--escrows" "--eval-only"
-         "--gross-amount" "--hash-only" "--identity" "--intent-id" "--invariant-diff"
-         "--jurisdiction" "--leave" "--mailbox" "--maintainer-pubkey" "--metadata"
-         "--min-expected-seq" "--nodes" "--now" "--now-ms" "--offer-hash" "--offline"
-         "--oracle-receipts-edn" "--overwrite" "--parent" "--parent-subnet" "--patch-cid"
-         "--payer" "--payload" "--petname" "--petnames" "--policy-edn" "--preimage"
-         "--prev-privkey" "--prev-pubkey" "--protocols" "--pubkey" "--puzzle-eval"
-         "--puzzle-source" "--refund" "--remove" "--retransmit" "--revoke" "--signature"
-         "--since-broadcast-seq" "--since-relay-seq" "--since-seq" "--slots" "--solution"
-         "--spec-edn" "--spec-file" "--status" "--sunset" "--take-bps" "--target-bip-cid"
-         "--target-cid" "--terms" "--timeout-epoch" "--title" "--tombstone" "--topic"
-         "--type" "--up-to-broadcast-seq" "--up-to-seq" "--verify" "--verify-anchor"
-         "--verify-name" "--vouchers" "--weight"]))
-
-(defn validate-ctl-flags
-  "Pure Sans-IO strict CLI flag validator for `ctl` & `one-shot` commands (`BIP-048` Wave 1 Patch 2 + Wave 2 Parity).
-   Delegates to `bitecho.schema/validate-cli-flags` with `ctl-allowed-flags-set`.
-   3-arity validates `pre-tokens` (flags appearing before the subverb) alongside `post-tokens`."
-  ([verb tokens]
-   (schema/validate-cli-flags verb tokens ctl-allowed-flags-set))
-  ([verb pre-tokens post-tokens]
-   (let [pre-check (when (seq pre-tokens)
-                     (schema/validate-cli-flags verb pre-tokens ctl-allowed-flags-set))]
-     (if (and (map? pre-check) (false? (:ok? pre-check)))
-       pre-check
-       (schema/validate-cli-flags verb post-tokens ctl-allowed-flags-set)))))
+(def known-command-flags "Re-exported from `bitecho.schema`." schema/known-command-flags)
+(def ctl-allowed-flags-set "Re-exported from `bitecho.schema`." schema/ctl-allowed-flags-set)
+(def validate-ctl-flags "Re-exported from `bitecho.schema`." schema/validate-ctl-flags)
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)
@@ -719,93 +546,7 @@
              :subargs cleaned-subargs
              :pre-args pre-args}))))))
 
-(def command-specs
-  "Declarative core command-spec table (`BIP-037` Wave 2 #2 & Wave 4 §C7/§C10) mapping
-   every supported domain verb to typed CLI flag definitions and parser metadata.
-   `spend-dac-issue` maps `--cap`/`--max-amount` strictly to canonical `\"cap\"` and
-   `--expiry-epoch`/`--expires-epoch` strictly to canonical `\"expiry_epoch\"` (no parallel keys)."
-  (merge
-   (into {}
-         (map (fn [v]
-                [v {:cmd v :parser :build-cmd-map}])
-              ["accept" "account" "ack" "anchor-subnet" "artifact-get" "artifact-list"
-               "artifact-put" "artifact-revoke" "bip-consent" "bip-object" "bip-status"
-               "bip-submit" "bounties" "bounty-create" "bounty-list" "bounty-publish" "bounty-settle" "broadcast"
-               "capability-list" "capability-resolve" "close" "dac-attach" "dac-revoke"
-               "directory-lookup" "directory-verify" "discover" "epoch-tick" "escrows"
-               "export-ack" "export-offer" "export-poll" "export-send" "help" "identity"
-               "import" "import-poll" "inbox" "lock-intent" "offer" "p2p-answer"
-               "p2p-channel-state" "p2p-offer" "petname-list" "petname-remove"
-               "petname-resolve" "petname-set" "puzzle-eval" "puzzle-hash"
-               "query-chain-state" "refund-intent" "register-home-set" "release-intent"
-               "rendezvous-accept" "rendezvous-offer" "rendezvous-policy"
-               "retransmit-outbox" "send" "settle-intent" "status" "storage-get"
-               "storage-list" "submit-vouchers" "subscribe-subnets" "sync-account"
-               "transfer" "vault-status" "verify-subnet-anchor" "wait"]))
-   {"vault-create"
-    {:cmd "vault-create"
-     :flags [{:key "vault"          :flags ["--vault"] :type :bool}
-             {:key "vault_id"       :flags ["--vault-id"] :type :string}
-             {:key "amount"         :flags ["--amount" "--balance"] :type :long}
-             {:key "entity_uri"     :flags ["--entity-uri"] :type :string}
-             {:key "custody_bucket" :flags ["--custody-bucket"] :type :string}
-             {:key "puzzle_hash"    :flags ["--puzzle-hash"] :type :string}]}
-    "spend-dac-issue"
-    {:cmd "spend-dac-issue"
-     :flags [{:key "dac_id"            :flags ["--dac-id"] :type :string}
-             {:key "vault_id"          :flags ["--vault-id"] :type :string}
-             {:key "holder"            :flags ["--holder" "--holder-pubkey"] :type :string}
-             {:key "cap"               :flags ["--cap" "--max-amount"] :type :long}
-             {:key "max_per_epoch_bps" :flags ["--max-per-epoch-bps"] :type :long}
-             {:key "ttl_epochs"        :flags ["--ttl-epochs"] :type :long}
-             {:key "expiry_epoch"      :flags ["--expiry-epoch" "--expires-epoch"] :type :long}
-             {:key "allowed_ops"       :flags ["--allowed-ops"] :type :csv}]}
-    "spend-dac-spend"
-    {:cmd "spend-dac-spend"
-     :flags [{:key "dac_id"             :flags ["--dac-id"] :type :string}
-             {:key "vault_id"           :flags ["--vault-id"] :type :string}
-             {:key "op"                 :flags ["--op"] :type :string}
-             {:key "recipient"          :flags ["--recipient" "--receiver" "--to"] :type :string}
-             {:key "amount"             :flags ["--amount"] :type :long}
-             {:key "burn_fee"           :flags ["--burn-fee" "--burn"] :type :long}
-             {:key "nonce"              :flags ["--nonce"] :type :string}
-             {:key "holder_privkey_hex" :flags ["--holder-privkey-hex"] :type :string}]}
-    "spend-dac-revoke"
-    {:cmd "spend-dac-revoke"
-     :flags [{:key "dac_id"   :flags ["--dac-id"] :type :string}
-             {:key "vault_id" :flags ["--vault-id"] :type :string}]}
-    "spend-dac-list"
-    {:cmd "spend-dac-list"
-     :flags []}
-    "storage-put"
-    {:cmd "storage-put"
-     :flags [{:key "subnet_id"  :flags ["--subnet-id" "--subnet"] :type :string}
-             {:key "slot"       :flags ["--slot-id" "--slot"] :type :string :also-keys ["slot_id"]}
-             {:key "data"       :flags ["--data"] :type :string}
-             {:key "text"       :flags ["--text" "--message"] :type :string}
-             {:key "file"       :flags ["--file"] :type :string}
-             {:key "data_hex"   :flags ["--data-hex"] :type :string}
-             {:key "seq"        :flags ["--seq"] :type :long}
-             {:key "min_seq"    :flags ["--min-seq"] :type :long}
-             {:key "mode"       :flags ["--mode"] :type :string}
-             {:key "burn"       :flags ["--burn"] :type :long}
-             {:key "local_only" :flags ["--local-only"] :type :bool}]}
-    "directory-register"
-    {:cmd "directory-register"
-     :flags [{:key "nickname" :flags ["--nickname" "--name"] :type :string}
-             {:key "domain"   :flags ["--domain"] :type :string}]}
-    "capability-publish"
-    {:cmd "capability-publish"
-     :flags [{:key "subnet_id"       :flags ["--subnet-id" "--subnet"] :type :string}
-             {:key "capability_id"   :flags ["--capability-id"] :type :string}
-             {:key "capability_type" :flags ["--capability-type"] :type :string}
-             {:key "price_echo"      :flags ["--price-echo"] :type :long}
-             {:key "burn_floor"      :flags ["--burn-floor"] :type :long}
-             {:key "burn"            :flags ["--burn"] :type :long}
-             {:key "seq"             :flags ["--seq"] :type :long}]}
-    "protocols"
-    {:cmd "protocols"
-     :flags [{:key "subnet_id" :flags ["--subnet-id" "--subnet"] :type :string}]}}))
+(def command-specs "Re-exported from `bitecho.schema`." schema/command-specs)
 
 (defn build-cmd-map-from-spec
   "Pure spec-driven CLI argument mapper (`BIP-037` Wave 2 #2). Converts `tokens` into a
@@ -825,10 +566,7 @@
             (:canonical spec) (assoc "canonical_cmd" (:canonical spec)))
           (:flags spec)))
 
-(defn supported-command-specs
-  "Returns the core-declared command-spec map for shell/Hive introspection (`BIP-037`)."
-  []
-  command-specs)
+(def supported-command-specs "Re-exported from `bitecho.schema`." schema/supported-command-specs)
 
 (defn- extract-cmd-fields
   "Declarative CLI flag extractor: applies `[out-keys kind & flags]` specs to `init-map`."

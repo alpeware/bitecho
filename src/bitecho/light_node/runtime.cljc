@@ -20,6 +20,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
             [bitecho.vcs.checkout :as vcs-checkout]
@@ -295,17 +296,7 @@
                  (conj (str/trim (str explicit))))]
     (vec (sort merged))))
 
-(defn build-node-spawn-args
-  "Pure helper constructing Node.js child-process argv (`[...exec-argv script ...subcommand-args]`),
-   forwarding non-blank `process.execArgv` flags (e.g. `--expose-gc`, `--experimental-global-webcrypto`)
-   ahead of `script` so `--daemon` and auto-update spawns inherit runtime flags."
-  [exec-argv script subcommand-args]
-  (let [flags (into []
-                    (comp (remove nil?)
-                          (map str)
-                          (remove str/blank?))
-                    exec-argv)]
-    (into (conj flags (str script)) (or subcommand-args []))))
+(def build-node-spawn-args "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/build-node-spawn-args)
 
 ;; =============================================================================
 ;; 3. P2P Candidate Filtering, mDNS Query Planning & Envelope Routing (`dial-p2p-peer!` + `route-net-envelope!`)

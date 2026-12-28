@@ -45,7 +45,6 @@
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
-            [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
@@ -79,7 +78,7 @@
          :mcp-bridge-stats {}}))
 
 (defn- runtime-cursor [k]
-  (server-shared/make-atom-cursor browser-runtime-atom [k]))
+  (rt-adapter/make-atom-cursor browser-runtime-atom [k]))
 
 (def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
 (def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
@@ -1000,7 +999,7 @@
                                        :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
                                        :polling? false
                                        :poll-gate nil}]
-                        (server-shared/init-atom-cursor! node-atom [:relay-poll] init-poll))
+                        (rt-adapter/init-atom-cursor! node-atom [:relay-poll] init-poll))
             current-relay-url (fn [] (nth relay-urls (mod (:active-relay-idx @poll-atom) (count relay-urls))))
             record-poll-failure!
             (fn [r-url err-msg]
@@ -1911,7 +1910,7 @@
               cand (first udp-candidates)]
           (if-not cand
             (set-p2p-channel-state node-atom sid false {:error "no-valid-candidates"})
-            (let [p2p-conn-atom (server-shared/make-atom-cursor node-atom [:p2p-dial-conns peer-pk])
+            (let [p2p-conn-atom (rt-adapter/make-atom-cursor node-atom [:p2p-dial-conns peer-pk])
                   tr-name (name (or (:transport cand) :udp))
                   target-url (str tr-name "://" (:host cand) ":" (:port cand))
                   answer-sdp (browser/format-p2p-sdp-answer dial-info udp-candidates)
@@ -4886,7 +4885,7 @@
                        (.reload (.-location js/window)))))))}
             dispatch!
             (fn dispatch! [ev]
-              (doseq [eff (server-shared/step-atom-in! browser-runtime-atom [:updater] #(deploy/reduce-light-update-tick % ev))]
+              (doseq [eff (rt-adapter/step-atom-in! browser-runtime-atom [:updater] #(deploy/reduce-light-update-tick % ev))]
                 (deploy/dispatch-updater-effect! eff updater-io dispatch!)))
             t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 5000)
             iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
@@ -6461,7 +6460,7 @@
                     (js/Promise.
                      (fn [resolve _reject]
                        (let [fetch-id (:artifact-fetch-seq (swap! browser-runtime-atom update :artifact-fetch-seq inc))
-                             fetch-atom (server-shared/init-atom-cursor!
+                             fetch-atom (rt-adapter/init-atom-cursor!
                                          browser-runtime-atom [:artifact-fetches fetch-id]
                                          {:st (:state init-res)
                                           :pool (relay-pool/init-relay-pool mirrors {:generation 1})
@@ -7306,8 +7305,8 @@
                                 (.getAttribute iframe-el "sandbox"))
                  sb-check (mcp-bridge/validate-sandbox-flags sandbox-attr pol)
                  confirm-fn (opt-get opts :confirmFn "confirmFn")
-                 stats-atom (server-shared/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :post-message]
-                                                             {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+                 stats-atom (rt-adapter/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :post-message]
+                                                          {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
              (cond
                (nil? iframe-win) (err-js :missing-iframe-content-window)
                (not (:ok? sb-check)) (err-js (:error sb-check))
@@ -7421,8 +7420,8 @@
                                 (when (exists? js/BroadcastChannel) #(js/BroadcastChannel. %)))
                  confirm-fn (opt-get opts :confirmFn "confirmFn")
                  ignore-active? (boolean (opt-get opts :ignoreActiveNodeCheck "ignoreActiveNodeCheck"))
-                 stats-atom (server-shared/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :broadcast-channel]
-                                                             {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+                 stats-atom (rt-adapter/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :broadcast-channel]
+                                                          {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
              (if-not (fn? bc-factory)
                (js-err "broadcast-channel-unavailable")
                (let [bc (bc-factory mcp-bridge/mcp-bridge-channel)
