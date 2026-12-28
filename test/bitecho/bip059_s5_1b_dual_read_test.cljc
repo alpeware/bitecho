@@ -168,15 +168,16 @@
         v1-msg {:version 1 :type :rpc-req :req-id "v1-r1" :op :chain-state
                 :dtls-attestation {:forged true}
                 :nested {"dtls_attestation" {:forged true}}}]
-    (testing "Signed PQC ML-DSA-65 Envelope v2 decodes and projects to v1 by default (Axiom M4)"
+    (testing "Signed PQC ML-DSA-65 Envelope v2 decodes v2-natively without :v1-message projection (Axiom M4, P6-B)"
       (let [res (env2/decode-inbound-wire-v1-or-v2 v2-bytes {:net-uri env2/default-net-uri})]
         (is (true? (:ok? res)))
         (is (= 2 (:wire-version res)))
         (is (= :rpc/call (:type res)))
         (is (= (:principal-id pqc-signer) (:verified-sender res)))
-        (is (= :rpc-req (get-in res [:v1-message :type])))
-        (is (= :chain-state (get-in res [:v1-message :op])))
-        (is (= "req-s5-1b-1" (get-in res [:v1-message :req-id])))))
+        (is (not (contains? res :v1-message)))
+        (is (= :rpc/call (get-in res [:envelope :t])))
+        (is (= :chain-state (get-in res [:envelope :body :op])))
+        (is (= "req-s5-1b-1" (get-in res [:envelope :body :id])))))
 
     (testing "Axiom M4: classical Ed25519 Envelope v2 fails closed by default (:allow-v0? false) unless explicitly opted in"
       (let [r-default (env2/decode-inbound-wire-v1-or-v2 v2-ed-bytes {:net-uri env2/default-net-uri})
@@ -281,14 +282,23 @@
         (is (= 0 (:env2_rx st-bad)))
         (is (not (contains? st-bad :env2_unpin_epoch)))))
 
-    (testing "Axiom L2: envelope-v2->v1-event allowlists :session/msg :kind"
-      (let [ev (env2/envelope-v2->v1-event {:v 2
-                                            :t :session/msg
-                                            :body {:session-id "s1"
-                                                   :counter 1
-                                                   :ciphertext (u8-bytes [1 2 3])
-                                                   :kind :reconfigure-membership}})]
-        (is (= :session-msg (:type ev)))))))
+    (testing "Axiom L2: v2-native agent ingress allowlists :session/msg :kind and fails closed with :diagnose"
+      (let [bad-sess {:v 2
+                      :t :session/msg
+                      :id "sess-l2-1"
+                      :net env2/default-net-uri
+                      :from (:principal-id pqc-signer)
+                      :to {:kind :peer :id "peer-1"}
+                      :cap {:min-v 1 :max-v 2}
+                      :body {:session-id "s1"
+                             :counter 1
+                             :ciphertext (u8-bytes [1 2 3])
+                             :kind :reconfigure-membership}}
+            res (core-mesh/unwrap-authenticated-agent-event-detailed (fr/encode-canonical bad-sess))]
+        (is (false? (:ok? res)))
+        (is (= :env2-invalid-body (:error res)))
+        (is (some? (:diagnose res)))
+        (is (seq (:effects res)))))))
 
 ;; =============================================================================
 ;; 3. Thin Core Adapters: core/mesh & transport/rpc Dual-Read

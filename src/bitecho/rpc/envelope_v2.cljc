@@ -1001,110 +1001,6 @@
     (seq? x) (doall (map strip-forged-dtls-attestation x))
     :else x))
 
-(defn envelope-v2->v1-event
-  "Projects a validated/verified Envelope v2 map into its equivalent Phase-A v1 event map
-   so existing pure v1 reducers (`core/mesh`, `transport/rpc`, `light-node/core`) can
-   consume v2 frames with zero parallel ledger atoms (`BIP-059 S5-1b`)."
-  [env]
-  (when (and (map? env) (= 2 (:v env)) (map? (:body env)))
-    (let [t (:t env)
-          body (:body env)
-          sender (:from env)]
-      (case t
-        :rpc/call
-        (if (= :bitecho.env2/agent-event (:op body))
-          (let [inner-ev (get-in body [:payload :event])]
-            (when (and (map? inner-ev) (contains? v2-generic-agent-event-types (:type inner-ev)))
-              (cond-> (assoc inner-ev :envelope-version 2)
-                (and (string? sender)
-                     (or (not= :p2p-link-bind (:type inner-ev))
-                         (nil? (:sender inner-ev)))) (assoc :sender sender)
-                (and (nil? (:subnet-id inner-ev)) (some? (:subnet env))) (assoc :subnet-id (:subnet env)))))
-          (let [base (internal-call->v1-req (assoc body :t :rpc/call))]
-            (cond-> (assoc base :envelope-version 2)
-              (string? sender) (assoc :sender sender)
-              (and (nil? (:ts-ms base)) (some? (:ts-ms env))) (assoc :ts-ms (:ts-ms env))
-              (some? (:epoch env)) (assoc :epoch (:epoch env))
-              (some? (:subnet env)) (assoc :subnet-id (:subnet env)))))
-
-        :rpc/reply
-        (let [base (internal-reply->v1-res (assoc body :t :rpc/reply))]
-          (cond-> (assoc base :envelope-version 2)
-            (string? sender) (assoc :sender sender)))
-
-        :gossip/msg
-        (if (= :receive-gossip (:kind body))
-          (cond-> {:type :receive-gossip
-                   :subnet-id (:subnet body)
-                   :message (:body body)
-                   :envelope-version 2}
-            (string? sender) (assoc :sender sender :from sender)
-            (some? (or (:epoch body) (:epoch env))) (assoc :epoch (or (:epoch body) (:epoch env))))
-          (cond-> {:type :broadcast
-                   :subnet-id (:subnet body)
-                   :msg-id (:msg-id body)
-                   :seq (:seq body)
-                   :body (:body body)
-                   :envelope-version 2}
-            (string? sender) (assoc :sender sender :from sender)
-            (some? (:key-epoch body)) (assoc :key-epoch (:key-epoch body))
-            (some? (:suite-id body)) (assoc :suite-id (:suite-id body))
-            (some? (:burn-amount body)) (assoc :burn-amount (:burn-amount body))
-            (some? (or (:epoch body) (:epoch env))) (assoc :epoch (or (:epoch body) (:epoch env)))))
-
-        :record/put
-        (cond-> {:type :record-put
-                 :pointer/subnet (:subnet body)
-                 :pointer/path (:path body)
-                 :pointer/seq (:seq body)
-                 :pointer/target (:target-cid body)
-                 :envelope-version 2}
-          (string? sender) (assoc :sender sender)
-          (some? (:mode body)) (assoc :pointer/mode (:mode body))
-          (some? (:leader-term body)) (assoc :pointer/leader-term (:leader-term body)))
-
-        :session/msg
-        (let [k (:kind body)
-              safe-kind (if (contains? valid-session-msg-kinds k) k :session-msg)]
-          (cond-> {:type safe-kind
-                   :session-id (:session-id body)
-                   :counter (:counter body)
-                   :ciphertext (:ciphertext body)
-                   :envelope-version 2}
-            (string? sender) (assoc :sender sender)
-            (some? (:kem-ct body)) (assoc :kem-ct (:kem-ct body))
-            (some? (:suite-id body)) (assoc :suite-id (:suite-id body))))
-
-        :tx/intent
-        (cond-> {:type :tx-intent
-                 :tx-id (:tx-id body)
-                 :sender (or (:sender body) sender)
-                 :ops (:ops body)
-                 :nonce (:nonce body)
-                 :envelope-version 2}
-          (some? (:fee-ech body)) (assoc :fee-ech (:fee-ech body)))
-
-        :chain/consensus
-        (cond-> {:type (:kind body)
-                 :epoch (:epoch body)
-                 :view (:view body)
-                 :block-cid (:block-cid body)
-                 :envelope-version 2}
-          (some? (:qc body)) (assoc :qc (:qc body))
-          (some? (:voter body)) (assoc :voter (:voter body))
-          (dtls-attestation? (:dtls-attestation env)) (assoc :dtls-attestation (:dtls-attestation env)))
-
-        :cas/chunk
-        (cond-> {:type :artifact-blob-chunk-res
-                 :cid (:cid body)
-                 :offset (:offset body)
-                 :bytes (:bytes body)
-                 :envelope-version 2}
-          (some? (:total-bytes body)) (assoc :total-bytes (:total-bytes body))
-          (some? (:eof? body)) (assoc :eof? (:eof? body)))
-
-        nil))))
-
 (defn- build-effective-alias-registry
   [peer-id alias-registry alias-fn]
   (if-not (fn? alias-fn)
@@ -1387,7 +1283,6 @@
                                 :type (:t verified-env)
                                 :envelope verified-env
                                 :verified-sender verified-sender
-                                :v1-message (envelope-v2->v1-event verified-env)
                                 :effects (vec pin-fx)}
                          (map? next-pin) (assoc :pin-state next-pin)))))))))
          ;; Non-v2 wire path: unconditionally reject retired :v 1 agent wire frames;

@@ -9,7 +9,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
@@ -38,7 +37,11 @@
   "Projects either an internal {:event ...} envelope or a Gate G-A :v 2 envelope to its event map."
   [env]
   (if (and (map? env) (= 2 (:v env)))
-    (env2/envelope-v2->v1-event env)
+    (case (:t env)
+      :gossip/msg {:type (if (= :receive-gossip (get-in env [:body :kind])) :receive-gossip :broadcast)
+                   :message (get-in env [:body :body])}
+      :rpc/call (or (get-in env [:body :payload :event]) (:body env))
+      (:body env))
     (:event env)))
 
 (defn- sample-pubkey-hex

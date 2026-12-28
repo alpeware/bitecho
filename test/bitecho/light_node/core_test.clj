@@ -3871,10 +3871,17 @@
       (is (= "devnet.bitecho.org" (get (first events) "subnet_id")))
       (is (some? (get-in st-bob' [:storage-blobs (get-in put-res [:response "cid"])])))
 
-      ;; Stale sequence rejected
-      (let [stale-res (rx-v2 st-bob' rep-env priv-b)]
+      ;; Exact replay is idempotent no-op under R4 record/compare-record-order parity
+      (let [dup-res (rx-v2 st-bob' rep-env priv-b)]
+        (is (empty? (:stdout-events dup-res)))
+        (is (nil? (get-in dup-res [:state :diagnostics :replication-rejected]))))
+
+      ;; Genuinely stale sequence rejected with diagnostic
+      (let [st-bob-adv (update-in st-bob' [:storage-pointers ["devnet.bitecho.org" (str "storage/" (:pubkey-hex alice) "/cfg")] :pointer/seq] inc)
+            stale-res (rx-v2 st-bob-adv rep-env priv-b)]
         (is (= 1 (get-in stale-res [:state :diagnostics :replication-rejected])))
-        (is (= "diagnostic" (get (first (:stdout-events stale-res)) "event")))))))
+        (is (= "diagnostic" (get (first (:stdout-events stale-res)) "event")))
+        (is (= "stale-sequence" (get (first (:stdout-events stale-res)) "cause")))))))
 
 (deftest test-light-node-capability-replicate-wire-and-listing
   (let [alice (test-identity)

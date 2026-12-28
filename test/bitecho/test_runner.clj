@@ -232,6 +232,7 @@
             [bitecho.p1b-kernel-exec-collapse-test]
             [bitecho.p1c-persistent-kernel-and-chain-live-test]
             [bitecho.p6a-envelope-rule5-hygiene-test]
+            [bitecho.p6b-v2-native-ingress-and-r4-test]
             [bitecho.p7a-payment-ledger-and-window-bucket-test]
             [bitecho.p7b-datalog-call-pipeline-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]

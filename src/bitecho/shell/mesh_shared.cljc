@@ -324,14 +324,44 @@
                                      :net-uri (or (get-in ctx [:config :network-uri])
                                                   env2/default-net-uri)
                                      :dtls-attestation dtls-att})
-                           msg (when (:ok? dec-res) (:v1-message dec-res))]
-                       (if-not (map? msg)
+                           v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
+                           msg (when (:ok? dec-res)
+                                 (if v2? (:envelope dec-res) (:v1-message dec-res)))]
+                       (cond
+                         (not (map? msg))
                          (apply-event! peer-conns peer-hex
                                        {:type :invalid-frame
                                         :generation next-gen
                                         :node node
                                         :peer pid
                                         :error (if (:error dec-res) (name (:error dec-res)) "malformed-peer-frame")})
+
+                         v2?
+                         (let [body (:body msg)]
+                           (case (:t msg)
+                             :cas/chunk (when on-chunk-res!
+                                          (on-chunk-res! (assoc body :type :artifact-blob-chunk-res :envelope-version 2)))
+                             :gossip/msg (let [ev (if (= :receive-gossip (:kind body))
+                                                    {:type :receive-gossip :subnet-id (or (:subnet body) (:subnet msg))
+                                                     :message (:body body) :envelope-version 2}
+                                                    {:type :broadcast :subnet-id (or (:subnet body) (:subnet msg))
+                                                     :body (:body body) :msg-id (:msg-id body) :seq (:seq body) :envelope-version 2})]
+                                           (dispatch-peer-event! peer-hex ev)
+                                           (when (= :receive-gossip (:type ev))
+                                             (forward-gossip! agent-conns (fressian/encode-wire ev) nil)))
+                             :chain/consensus (dispatch-peer-event!
+                                               peer-hex
+                                               (cond-> (assoc body :type (:kind body) :envelope-version 2)
+                                                 (env2/dtls-attestation? (:dtls-attestation msg))
+                                                 (assoc :dtls-attestation (:dtls-attestation msg))))
+                             :rpc/call (dispatch-peer-event!
+                                        peer-hex
+                                        (if (= :bitecho.env2/agent-event (:op body))
+                                          (assoc (get-in body [:payload :event]) :envelope-version 2)
+                                          (assoc (env2/internal-call->v1-req (assoc body :t :rpc/call)) :envelope-version 2)))
+                             (dispatch-peer-event! peer-hex msg)))
+
+                         :else
                          (case (:type msg)
                            :keepalive nil
 

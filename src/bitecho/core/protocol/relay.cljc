@@ -1547,7 +1547,24 @@
                           :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
                           :channel :http
                           :allow-v0? false})
-                v2-ok? (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:v1-message inbound)))
+                v2-env (when (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:envelope inbound)))
+                         (:envelope inbound))
+                v2-ok? (map? v2-env)
+                v2-ev (when v2-ok?
+                        (let [body (:body v2-env)
+                              sender (:verified-sender inbound)
+                              sub (or (:subnet body) (:subnet v2-env))
+                              base {:sender sender :envelope-version 2}]
+                          (case (:t v2-env)
+                            :rpc/call (if (= :bitecho.env2/agent-event (:op body))
+                                        (when-let [ev (get-in body [:payload :event])]
+                                          (cond-> (merge ev base) (and (nil? (:subnet-id ev)) sub) (assoc :subnet-id sub)))
+                                        (cond-> (assoc base :type :rpc-req :op (:op body) :payload (:payload body)) sub (assoc :subnet-id sub)))
+                            :gossip/msg (if (= :receive-gossip (:kind body))
+                                          (assoc base :type :receive-gossip :subnet-id sub :message (:body body) :from sender)
+                                          (merge (select-keys body [:body :msg-id :seq :burn-amount]) base {:type :broadcast :subnet-id sub :from sender}))
+                            :session/msg (assoc base :type (if (contains? env2/valid-session-msg-kinds (:kind body)) (:kind body) :session-msg))
+                            (assoc base :type (:t v2-env) :subnet-id sub))))
                 v1-retired? (and (not (:ok? inbound)) (= :env2-v1-wire-retired (:error inbound)))
                 v2-failed? (and (not (:ok? inbound)) (not v1-retired?) (= 2 (:wire-version inbound)))
                 bounds-err? #{:wire-bounds-exceeded :wire-size-exceeded :wire-depth-exceeded
@@ -1561,7 +1578,7 @@
                                 (when (and (map? outer-res) (not (:ok? outer-res)))
                                   (outer-bounds-err? (:error outer-res))))
                 decoded (cond
-                          v2-ok? (assoc (:v1-message inbound) :sender (:verified-sender inbound) :envelope-version 2)
+                          v2-ok? v2-ev
                           (or v1-retired? v2-failed?) {:v 2}
                           outer-b-err nil
                           :else (or (when (:ok? inbound) (:v1-message inbound))
@@ -1579,10 +1596,6 @@
               :else
               (let [rot-reg (or (:rotation-registry event) (:rotation-registry state))
                     state-with-rot (if (map? rot-reg) (assoc state :rotation-registry rot-reg) state)
-                    v2-env (when v2-ok? (:envelope inbound))
-                    v2-ev (when (map? v2-env)
-                            (or (env2/envelope-v2->v1-event v2-env)
-                                (get-in v2-env [:body :payload :event])))
                     ev-type (or (:type v2-ev) (get-in decoded [:event :type]) (:type decoded))
                     gossip-msg (when (= :receive-gossip ev-type)
                                  (or (:message v2-ev) (get-in decoded [:event :message]) (:message decoded)))

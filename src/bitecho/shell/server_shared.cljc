@@ -2310,19 +2310,27 @@
   "Projects a decoded relay envelope (`:v 2` or internal map) into `{:v2-ev :ev-type :gossip-msg :sub-id}`
    for colocated validator forwarding across JVM `http.clj` and Node.js `full_node_main.cljs`."
   [env]
-  (let [v2-ev (when (and (map? env) (= 2 (:v env)))
-                (env2/envelope-v2->v1-event env))
-        ev-type (when (map? env) (or (:type v2-ev) (get-in env [:event :type]) (:type env)))
-        gossip-msg (when (map? env)
-                     (if (= :receive-gossip ev-type)
-                       (or (:message v2-ev) (get-in env [:event :message]) (:message env))
-                       (or (:message v2-ev) (:message env) (get-in env [:event :message]))))
-        sub-id (or (when (map? v2-ev) (:subnet-id v2-ev))
-                   (when (map? env) (:subnet env))
-                   (when (map? env) (:subnet-id env))
-                   (when (map? env) (get-in env [:event :subnet-id]))
+  (let [v2? (and (map? env) (= 2 (:v env)) (map? (:body env)))
+        body (when v2? (:body env))
+        inner (when (and v2? (= :rpc/call (:t env)) (= :bitecho.env2/agent-event (:op body)))
+                (get-in body [:payload :event]))
+        ev-type (if v2?
+                  (case (:t env)
+                    :gossip/msg (if (= :receive-gossip (:kind body)) :receive-gossip :broadcast)
+                    :rpc/call (or (:type inner) :rpc-req)
+                    :session/msg (if (contains? env2/valid-session-msg-kinds (:kind body)) (:kind body) :session-msg)
+                    (:t env))
+                  (when (map? env) (or (get-in env [:event :type]) (:type env))))
+        gossip-msg (if v2?
+                     (case (:t env) :gossip/msg (:body body) :rpc/call (:message inner) nil)
+                     (when (map? env)
+                       (if (= :receive-gossip ev-type)
+                         (or (get-in env [:event :message]) (:message env))
+                         (or (:message env) (get-in env [:event :message])))))
+        sub-id (or (when v2? (or (:subnet body) (:subnet env) (:subnet-id inner)))
+                   (when (map? env) (or (:subnet env) (:subnet-id env) (get-in env [:event :subnet-id])))
                    "global")]
-    {:v2-ev v2-ev :ev-type ev-type :gossip-msg gossip-msg :sub-id sub-id}))
+    {:v2-ev (when v2? (or inner env)) :ev-type ev-type :gossip-msg gossip-msg :sub-id sub-id}))
 
 (defn unwrap-server-agent-event-and-track
   "Unwraps an inbound `:v 2` agent envelope in a single bounded pass via

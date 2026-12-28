@@ -1007,6 +1007,45 @@
                            verified-sender)]
           (finalize base-event eff-sender))))))
 
+(defn- project-v2-agent-event
+  "Projects a verified `:v 2` Envelope into an agent event map (preserving Axiom L2 `:session/msg` `:kind` allowlist)."
+  [env verified-sender]
+  (when (and (map? env) (= 2 (:v env)) (map? (:body env)))
+    (let [body (:body env)
+          sender (or verified-sender (:from env))
+          ep (or (:epoch body) (:epoch env))]
+      (case (:t env)
+        :rpc/call
+        (if (= :bitecho.env2/agent-event (:op body))
+          (let [inner (get-in body [:payload :event])]
+            (when (and (map? inner) (contains? env2/v2-generic-agent-event-types (:type inner)))
+              (cond-> (assoc inner :envelope-version 2)
+                (and (string? sender) (or (not= :p2p-link-bind (:type inner)) (nil? (:sender inner)))) (assoc :sender sender)
+                (and (nil? (:subnet-id inner)) (:subnet env)) (assoc :subnet-id (:subnet env)))))
+          (let [base (env2/internal-call->v1-req (assoc body :t :rpc/call))]
+            (cond-> (assoc base :envelope-version 2)
+              (string? sender) (assoc :sender sender)
+              (and (nil? (:ts-ms base)) (:ts-ms env)) (assoc :ts-ms (:ts-ms env))
+              (:epoch env) (assoc :epoch (:epoch env))
+              (:subnet env) (assoc :subnet-id (:subnet env)))))
+
+        :gossip/msg
+        (cond-> (if (= :receive-gossip (:kind body))
+                  {:type :receive-gossip :subnet-id (:subnet body) :message (:body body) :envelope-version 2}
+                  (merge (select-keys body [:msg-id :seq :body :key-epoch :suite-id :burn-amount])
+                         {:type :broadcast :subnet-id (:subnet body) :envelope-version 2}))
+          (string? sender) (assoc :sender sender :from sender)
+          ep (assoc :epoch ep))
+
+        :session/msg
+        (let [k (:kind body)]
+          (cond-> (merge (select-keys body [:session-id :counter :ciphertext :kem-ct :suite-id])
+                         {:type (if (contains? env2/valid-session-msg-kinds k) k :session-msg)
+                          :envelope-version 2})
+            (string? sender) (assoc :sender sender)))
+
+        nil))))
+
 (defn unwrap-authenticated-agent-event-detailed
   "Unwraps and verifies an authenticated `:v 2` agent envelope in a single bounded pass
    through `env2/decode-inbound-wire-v1-or-v2` (`:agent-only? true`).
@@ -1031,14 +1070,15 @@
                        :dsa-provider (when m? (:dsa-provider opts))})
              in-effs (vec (:effects inbound))
              in-ver (case (:wire-version inbound) (2 :v2) :v2 (1 :v1) :v1 (when (= :env2-v1-wire-retired (:error inbound)) :v1))
-             v1-msg (:v1-message inbound)]
-         (if-not (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? v1-msg))
+             env (when (and (:ok? inbound) (= 2 (:wire-version inbound))) (:envelope inbound))
+             proj-ev (when (map? env) (project-v2-agent-event env (:verified-sender inbound)))]
+         (if-not (map? proj-ev)
            (fail-u (or (:error inbound) :wire-malformed) in-ver in-effs nil)
-           (let [ev-type (:type v1-msg)]
+           (let [ev-type (:type proj-ev)]
              (if-not (contains? allowed-agent-events ev-type)
                (fail-u :disallowed-agent-event :v2 in-effs {:event-type ev-type})
-               (if-let [ev (validate-v2-agent-event v1-msg (:verified-sender inbound) opts)]
-                 {:ok? true :event ev :envelope (:envelope inbound)
+               (if-let [ev (validate-v2-agent-event proj-ev (:verified-sender inbound) opts)]
+                 {:ok? true :event ev :envelope env
                   :verified-sender (:verified-sender inbound) :wire-version :v2 :effects in-effs}
                  (fail-u :invalid-agent-event :v2 in-effs {:event-type ev-type}))))))
        (catch #?(:clj Exception :cljs :default) e

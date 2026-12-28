@@ -191,15 +191,15 @@
                       decoded-v2 (env2/decode-inbound-wire-v1-or-v2
                                   (core-mesh/encode-agent-envelope-wire (:envelope all-v2))
                                   {:net-uri test-net-uri})
-                      v1-proj (:v1-message decoded-v2)]
+                      v2-body (get-in decoded-v2 [:envelope :body])]
                   (and (= :v2 (:wire-version all-v2))
                        (= :gossip/msg (get-in all-v2 [:envelope :t]))
                        (:ok? decoded-v2)
                        (= 2 (:wire-version decoded-v2))
                        (= :gossip/msg (:type decoded-v2))
-                       (= :broadcast (:type v1-proj))
-                       (= (:msg-id bcast) (:msg-id v1-proj))
-                       (= (:body bcast) (:body v1-proj))
+                       (not (contains? decoded-v2 :v1-message))
+                       (= (:msg-id bcast) (:msg-id v2-body))
+                       (= (:body bcast) (:body v2-body))
                        (= test-mldsa-pid (:verified-sender decoded-v2))
                        (= :v1 (:wire-version mixed))
                        (= :env2-peer-v1-only (:fallback-reason mixed))))))
