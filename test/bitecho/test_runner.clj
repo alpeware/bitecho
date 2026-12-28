@@ -231,6 +231,7 @@
             [bitecho.p1a-chain-mount-and-hub-ratchet-test]
             [bitecho.p1b-kernel-exec-collapse-test]
             [bitecho.p1c-persistent-kernel-and-chain-live-test]
+            [bitecho.p7a-payment-ledger-and-window-bucket-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.post-gate-matrix-pqc-unwrap-test]
             [bitecho.post-rotation-unified-test]

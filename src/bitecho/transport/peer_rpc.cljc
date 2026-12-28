@@ -17,6 +17,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.rpc.registry :as rpc-reg]
+            [bitecho.util.bucket :as bucket]
+            [bitecho.util.window :as window]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -106,14 +108,15 @@
             :error error}
      (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch)))))
 
+(defn- diag-fx
+  ([reason] {:effect :diagnose :type :diagnose :reason reason})
+  ([reason extra] (merge {:effect :diagnose :type :diagnose :reason reason} extra)))
+
 (defn validate-peer-rpc-req
   "Validates a `:peer-rpc-req` frame (op-extensible keyword op, non-blank req-id, map payload,
    and bounded `:expr` for `:sci-eval`). Fails closed with counted `:diagnose`."
   [req]
-  (let [fail (fn [err extra]
-               {:ok? false
-                :error err
-                :diagnose (merge {:effect :diagnose :type :diagnose :reason err} extra)})
+  (let [fail (fn [err extra] {:ok? false :error err :diagnose (diag-fx err extra)})
         ftype (when (map? req) (or (:bitecho/type req) (:type req)))
         norm-op (when (map? req) (normalize-op (:op req)))]
     (cond
@@ -317,73 +320,44 @@
   [op-map]
   (let [verb (when (map? op-map) (normalize-op (:verb op-map)))
         idem (when (map? op-map) (:idempotency-key op-map))
-        has-idem? (and (string? idem) (not (str/blank? idem)) (<= (count idem) 128))]
+        has-idem? (and (string? idem) (not (str/blank? idem)) (<= (count idem) 128))
+        req-idem {:ok? false :error :devops-admin-idempotency-key-required :verb verb}]
     (cond
-      (not (map? op-map))
-      {:ok? false :error :invalid-devops-admin-op}
-
-      (not (contains? allowed-devops-admin-verbs verb))
-      {:ok? false :error :devops-admin-verb-not-allowed :verb verb}
-
-      (= verb :service-restart)
-      (let [svc (:service op-map)]
-        (cond
-          (not (contains? allowed-devops-services svc))
-          {:ok? false :error :devops-admin-service-not-allowed :service svc}
-          (not has-idem?)
-          {:ok? false :error :devops-admin-idempotency-key-required :verb verb}
-          :else
-          {:ok? true
-           :verb verb
-           :service svc
-           :idempotency-key (str/trim idem)
-           :argv ["/sbin/rc-service" svc "restart"]}))
-
-      (= verb :gentoo-emerge-check)
-      {:ok? true
-       :verb verb
-       :dry-run? true
-       :argv ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" "@world"]}
-
-      (= verb :gentoo-emerge-sync)
-      (if-not has-idem?
-        {:ok? false :error :devops-admin-idempotency-key-required :verb verb}
-        {:ok? true
-         :verb verb
-         :idempotency-key (str/trim idem)
-         :argv ["/usr/bin/emaint" "sync" "--auto"]})
-
-      (= verb :gentoo-emerge-update)
-      (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)
-            atom-target (or (:target op-map) "@world")]
-        (cond
-          (not (contains? allowed-emerge-atoms atom-target))
-          {:ok? false :error :devops-admin-package-not-allowed :target atom-target}
-          (and (not dry-run?) (not has-idem?))
-          {:ok? false :error :devops-admin-idempotency-key-required :verb verb}
-          :else
-          {:ok? true
-           :verb verb
-           :target atom-target
-           :dry-run? dry-run?
-           :idempotency-key (when has-idem? (str/trim idem))
-           :argv (if dry-run?
-                   ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" atom-target]
-                   ["/usr/bin/emerge" "--update" "--deep" "--newuse" atom-target])}))
-
-      (= verb :blob-gc)
-      (let [max-age-days (clamp-long (:max-age-days op-map) 1 365 30)
-            dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)]
-        (if (and (not dry-run?) (not has-idem?))
-          {:ok? false :error :devops-admin-idempotency-key-required :verb verb}
-          {:ok? true
-           :verb verb
-           :max-age-days max-age-days
-           :dry-run? dry-run?
-           :idempotency-key (when has-idem? (str/trim idem))}))
-
+      (not (map? op-map)) {:ok? false :error :invalid-devops-admin-op}
+      (not (contains? allowed-devops-admin-verbs verb)) {:ok? false :error :devops-admin-verb-not-allowed :verb verb}
       :else
-      {:ok? false :error :devops-admin-verb-not-allowed :verb verb})))
+      (case verb
+        :service-restart
+        (let [svc (:service op-map)]
+          (cond
+            (not (contains? allowed-devops-services svc)) {:ok? false :error :devops-admin-service-not-allowed :service svc}
+            (not has-idem?) req-idem
+            :else {:ok? true :verb verb :service svc :idempotency-key (str/trim idem) :argv ["/sbin/rc-service" svc "restart"]}))
+
+        :gentoo-emerge-check
+        {:ok? true :verb verb :dry-run? true :argv ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" "@world"]}
+
+        :gentoo-emerge-sync
+        (if-not has-idem? req-idem {:ok? true :verb verb :idempotency-key (str/trim idem) :argv ["/usr/bin/emaint" "sync" "--auto"]})
+
+        :gentoo-emerge-update
+        (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)
+              atom-target (or (:target op-map) "@world")]
+          (cond
+            (not (contains? allowed-emerge-atoms atom-target)) {:ok? false :error :devops-admin-package-not-allowed :target atom-target}
+            (and (not dry-run?) (not has-idem?)) req-idem
+            :else {:ok? true :verb verb :target atom-target :dry-run? dry-run?
+                   :idempotency-key (when has-idem? (str/trim idem))
+                   :argv (into ["/usr/bin/emerge"] (concat (when dry-run? ["--pretend"]) ["--update" "--deep" "--newuse" atom-target]))}))
+
+        :blob-gc
+        (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)]
+          (if (and (not dry-run?) (not has-idem?))
+            req-idem
+            {:ok? true :verb verb :max-age-days (clamp-long (:max-age-days op-map) 1 365 30)
+             :dry-run? dry-run? :idempotency-key (when has-idem? (str/trim idem))}))
+
+        {:ok? false :error :devops-admin-verb-not-allowed :verb verb}))))
 
 (defn- valid-idempotency-key?
   [k]
@@ -430,10 +404,8 @@
   ([op payload opts]
    (let [norm-op (normalize-op op)
          fail (fn [err extra]
-                (merge {:ok? false
-                        :error err
-                        :op norm-op
-                        :diagnose (merge {:effect :diagnose :type :diagnose :reason err :op norm-op} extra)}
+                (merge {:ok? false :error err :op norm-op
+                        :diagnose (diag-fx err (assoc extra :op norm-op))}
                        extra))]
      (cond
        (and (map? opts) (contains? opts :enable-peer-devops-admin?) (not (true? (:enable-peer-devops-admin? opts))))
@@ -490,37 +462,24 @@
   ([op payload opts]
    (let [norm-op (normalize-op op)]
      (if-not (true? (:enable-peer-devops-admin? opts))
-       {:ok? false
-        :error :devops-admin-disabled
-        :op norm-op
-        :diagnose {:effect :diagnose :type :diagnose :reason :devops-admin-disabled :op norm-op}}
+       {:ok? false :error :devops-admin-disabled :op norm-op
+        :diagnose (diag-fx :devops-admin-disabled {:op norm-op})}
        (let [v (validate-devops-op norm-op payload opts)]
          (if-not (:ok? v)
            v
-           (let [mk (fn [op-k mut? bin argv cmd-argv timeout-ms extra]
-                      (merge {:ok? true :op op-k :mutating? mut? :idempotency-key (:idempotency-key v)
-                              :bin bin :argv argv :cmd-argv cmd-argv :timeout-ms timeout-ms :max-bytes 65536 :shell false}
+           (let [mk (fn [mut? bin argv timeout-ms extra]
+                      (merge {:ok? true :op (:op v) :mutating? mut? :idempotency-key (:idempotency-key v)
+                              :bin bin :argv argv :cmd-argv (into [(last (str/split bin #"/"))] argv)
+                              :timeout-ms timeout-ms :max-bytes 65536 :shell false}
                              extra))]
              (case (:op v)
-               :devops/service-status
-               (mk :devops/service-status false "/sbin/rc-service" [(:service v) "status"] ["rc-service" (:service v) "status"] 10000 {:service (:service v)})
-
-               :devops/service-restart
-               (mk :devops/service-restart true "/sbin/rc-service" [(:service v) "restart"] ["rc-service" (:service v) "restart"] 10000 {:service (:service v)})
-
-               :devops/portage-dry-run
-               (mk :devops/portage-dry-run false "/usr/bin/emerge" ["-upDN" "--getbinpkgonly" "@world"] ["emerge" "-upDN" "--getbinpkgonly" "@world"] 15000 nil)
-
-               :devops/disk-free
-               (mk :devops/disk-free false "/bin/df" ["-h"] ["df" "-h"] 5000 nil)
-
-               :devops/mem-info
-               (mk :devops/mem-info false "/usr/bin/free" ["-m"] ["free" "-m"] 5000 nil)
-
-               {:ok? false
-                :error :devops-op-not-allowed
-                :op norm-op
-                :diagnose {:effect :diagnose :type :diagnose :reason :devops-op-not-allowed :op norm-op}}))))))))
+               :devops/service-status (mk false "/sbin/rc-service" [(:service v) "status"] 10000 {:service (:service v)})
+               :devops/service-restart (mk true "/sbin/rc-service" [(:service v) "restart"] 10000 {:service (:service v)})
+               :devops/portage-dry-run (mk false "/usr/bin/emerge" ["-upDN" "--getbinpkgonly" "@world"] 15000 nil)
+               :devops/disk-free (mk false "/bin/df" ["-h"] 5000 nil)
+               :devops/mem-info (mk false "/usr/bin/free" ["-m"] 5000 nil)
+               {:ok? false :error :devops-op-not-allowed :op norm-op
+                :diagnose (diag-fx :devops-op-not-allowed {:op norm-op})}))))))))
 
 ;; =============================================================================
 ;; 4. Pure Zero-Trust Default-Deny Allowlist Evaluation
@@ -696,14 +655,8 @@
                                                                1 600 default-rate-limit-per-min)}}
                         extra))
         fail (fn [err extra]
-               {:ok? false
-                :error err
-                :diagnose (merge {:effect :diagnose
-                                  :type :diagnose
-                                  :reason err
-                                  :sender auth-pk
-                                  :op norm-op}
-                                 extra)})]
+               {:ok? false :error err
+                :diagnose (diag-fx err (assoc extra :sender auth-pk :op norm-op))})]
     (cond
       (nil? auth-pk)
       (fail :peer-rpc-unauthenticated {})
@@ -827,34 +780,39 @@
 ;; =============================================================================
 
 (defn init-peer-rpc-server-state
-  "Initializes single-authority server-side peer-RPC state (policy, bounded seen-req-ids,
-   bounded per-peer rate-limit buckets, bounded devops idempotency ring buffer, generation
-   counter, and diagnostics)."
+  "Initializes single-authority server-side peer-RPC state (policy, `util.window` bounded
+   `:seen-window`, `util.bucket` bounded `:rate-bucket`, bounded devops idempotency ring
+   buffer, generation counter, and diagnostics)."
   ([] (init-peer-rpc-server-state nil))
   ([opts]
-   {:generation 1
-    :policy (init-peer-rpc-policy (:policy opts))
-    :seen-req-ids {}
-    :rate-buckets {}
-    :devops-admin-idempotency {}
-    :devops-admin-idempotency-order []
-    :devops-inflight {}
-    :replay-window-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
-    :max-epoch-skew (clamp-long (:max-epoch-skew opts) 1 10000 default-max-epoch-skew)
-    :max-seen-req-ids (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
-    :max-rate-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)
-    :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 1 8192 4096)
-    :diagnostics {:allowed 0
-                  :denied 0
-                  :replayed 0
-                  :rate-limited 0
-                  :expired 0
-                  :peer-rpc-wallclock-fallback 0
-                  :devops-admin-disabled 0
-                  :devops-invalid 0
-                  :devops-idempotency-key-required 0
-                  :devops-idempotency-replayed 0
-                  :last-error nil}}))
+   (let [win-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
+         max-seen (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
+         max-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)]
+     {:generation 1
+      :policy (init-peer-rpc-policy (:policy opts))
+      :seen-window (window/init-window {:max-seen max-seen :ttl-ms win-ms})
+      :rate-bucket (bucket/init-buckets {:capacity (* 60 default-rate-limit-per-min)
+                                         :refill-per-sec default-rate-limit-per-min
+                                         :max-keys max-peers})
+      :devops-admin-idempotency {}
+      :devops-admin-idempotency-order []
+      :devops-inflight {}
+      :replay-window-ms win-ms
+      :max-epoch-skew (clamp-long (:max-epoch-skew opts) 1 10000 default-max-epoch-skew)
+      :max-seen-req-ids max-seen
+      :max-rate-peers max-peers
+      :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 1 8192 4096)
+      :diagnostics {:allowed 0
+                    :denied 0
+                    :replayed 0
+                    :rate-limited 0
+                    :expired 0
+                    :peer-rpc-wallclock-fallback 0
+                    :devops-admin-disabled 0
+                    :devops-invalid 0
+                    :devops-idempotency-key-required 0
+                    :devops-idempotency-replayed 0
+                    :last-error nil}})))
 
 (defn devops-service-descriptor
   "BIP-059 S4a-2 (`Axiom 2854 L1`): Canonical immutable descriptor for structured `:devops/*`
@@ -892,6 +850,11 @@
             idem' (apply dissoc idem evict-keys)]
         [idem' keep-order]))))
 
+(defn- prune-devops-inflight
+  [st now-ms]
+  (let [cutoff (- (long (or now-ms 0)) (long (or (:replay-window-ms st) default-replay-window-ms)))]
+    (into {} (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) cutoff))) (or (:devops-inflight st) {}))))
+
 (defn check-and-record-devops-idempotency
   "Pure durable `:devops-admin` / `:devops/*` bounded ring-buffer idempotency check (`Axiom L1` / BIP-053 M1 / BIP-059 S4a-2).
    Survives `seen-req-ids` eviction so admin mutations cannot be replayed.
@@ -918,11 +881,7 @@
              peer (normalize-pubkey (:peer opts))
              cache-key (devops-idempotency-cache-key peer norm-op k)
              idem (or (:devops-admin-idempotency st) {})
-             win-ms (long (or (:replay-window-ms st) default-replay-window-ms))
-             inflight-cutoff (- (long (or now-ms 0)) win-ms)
-             inflight (into {}
-                            (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) inflight-cutoff)))
-                            (or (:devops-inflight st) {}))
+             inflight (prune-devops-inflight st now-ms)
              order (vec (or (:devops-admin-idempotency-order st) (keys idem)))
              max-cap (long (or (:max-devops-idempotency st) 4096))
              incoming-sha (:payload-sha256 opts)
@@ -999,29 +958,21 @@
                    :cache-key cache-key
                    :cached-response redacted}])))))))
 
-(defn- prune-seen-req-ids
-  [seen now-ms window-ms max-entries]
-  (let [cutoff (- (long now-ms) (long window-ms))
-        live (into {} (filter (fn [[_ ts]] (>= (long ts) cutoff))) (or seen {}))]
-    (if (<= (count live) max-entries)
-      live
-      (into {} (take-last max-entries (sort-by val live))))))
+(defn- ensure-seen-window
+  [st]
+  (or (:seen-window st)
+      (window/init-window {:max-seen (:max-seen-req-ids st default-max-seen-req-ids)
+                           :ttl-ms (:replay-window-ms st default-replay-window-ms)})))
 
-(defn- prune-rate-bucket
-  [timestamps now-ms]
-  (let [cutoff (- (long now-ms) 60000)]
-    (vec (filter #(>= (long %) cutoff) (or timestamps [])))))
-
-(defn- prune-rate-map
-  [buckets now-ms max-peers]
-  (let [cleaned (reduce-kv (fn [acc k ts-vec]
-                             (let [v (prune-rate-bucket ts-vec now-ms)]
-                               (if (seq v) (assoc acc k v) acc)))
-                           {}
-                           (or buckets {}))]
-    (if (<= (count cleaned) max-peers)
-      cleaned
-      (into {} (take-last max-peers (sort-by #(peek (val %)) cleaned))))))
+(defn- consume-peer-rate-token
+  [st sender max-pm now-ms]
+  (let [rate (long max-pm)
+        cap (* 60 rate)
+        max-k (:max-rate-peers st default-max-rate-peers)
+        rb0 (or (:rate-bucket st)
+                (bucket/init-buckets {:capacity cap :refill-per-sec rate :max-keys max-k}))]
+    (bucket/consume-token (assoc rb0 :capacity cap :refill-per-sec rate :max-keys max-k)
+                          sender now-ms 60)))
 
 (defn reduce-peer-rpc-server
   "Pure single-authority reducer: `(reduce-peer-rpc-server state event) -> [new-state effects]`.
@@ -1038,12 +989,7 @@
         etype (:type event)]
     (if (and (integer? ev-gen) (< (long ev-gen) cur-gen))
       [(update-in st [:diagnostics :ignored-stale] (fnil inc 0))
-       [{:effect :diagnose
-         :type :diagnose
-         :reason :stale-peer-rpc-generation
-         :event-type etype
-         :event-generation (long ev-gen)
-         :current-generation cur-gen}]]
+       [(diag-fx :stale-peer-rpc-generation {:event-type etype :event-generation (long ev-gen) :current-generation cur-gen})]]
       (case etype
         :set-policy
         [(-> st
@@ -1062,7 +1008,7 @@
                       (integer? (:expires-epoch event)) (assoc :expires-epoch (long (:expires-epoch event)))
                       (map? (:rate-limit event)) (assoc :rate-limit (:rate-limit event)))]
           (if (nil? pk)
-            [st [{:effect :diagnose :type :diagnose :reason :invalid-peer-pubkey}]]
+            [st [(diag-fx :invalid-peer-pubkey)]]
             [(-> st
                  (assoc-in [:policy :peers pk] grant)
                  (update :generation inc))
@@ -1071,7 +1017,7 @@
         :revoke-peer
         (let [pk (normalize-pubkey (:peer event))]
           (if (nil? pk)
-            [st [{:effect :diagnose :type :diagnose :reason :invalid-peer-pubkey}]]
+            [st [(diag-fx :invalid-peer-pubkey)]]
             [(-> st
                  (update-in [:policy :peers] dissoc pk)
                  (update :generation inc))
@@ -1086,11 +1032,7 @@
                          st idem-key norm-op (:response event) now-ms {:peer sender})]
           (if (:ok? res)
             [st' []]
-            [st' [{:effect :diagnose
-                   :type :diagnose
-                   :reason (:error res)
-                   :sender sender
-                   :op norm-op}]]))
+            [st' [(diag-fx (:error res) {:sender sender :op norm-op})]]))
 
         :admit-req
         (let [now-ms (long (or (:now-ms event) 0))
@@ -1100,7 +1042,7 @@
               norm-op (normalize-op (:op event))
               is-devops? (devops-op? norm-op)
               win-ms (:replay-window-ms st default-replay-window-ms)
-              seen1 (prune-seen-req-ids (:seen-req-ids st) now-ms win-ms (:max-seen-req-ids st default-max-seen-req-ids))
+              seen0 (ensure-seen-window st)
               cur-ep (when (integer? (:current-epoch event)) (long (:current-epoch event)))
               req-ep (when-let [e (or (:req-epoch event) (:epoch event))] (when (integer? e) (long e)))
               epoch-freshness? (and cur-ep req-ep (pos? cur-ep) (pos? req-ep))
@@ -1111,10 +1053,11 @@
               wc-fallback? (and (not epoch-freshness?) (integer? req-ts))
               stale-ts? (and wc-fallback? (> (abs-l (- now-ms (long req-ts))) (long win-ms)))
               dedup-key (when (and sender req-id) [sender req-id])
-              replayed? (and dedup-key (contains? seen1 dedup-key))
+              win-chk (when dedup-key (window/check-and-record-id seen0 dedup-key now-ms))
+              replayed? (and (some? win-chk) (not (:ok? win-chk)))
+              seen-base (if replayed? (:window win-chk) seen0)
               auth-res (authorize-peer-rpc (:policy st) event)
-              mk-diag (fn [reason extra]
-                        (merge {:effect :diagnose :type :diagnose :reason reason :sender sender :req-id req-id} extra))
+              mk-diag (fn [reason extra] (diag-fx reason (assoc extra :sender sender :req-id req-id)))
               mk-audit (fn [ok? err extra]
                          {:effect :audit
                           :record (make-audit-record
@@ -1124,9 +1067,19 @@
                                           extra))})
               bump-st (fn [s diag-k err]
                         (-> s
-                            (assoc :seen-req-ids seen1)
+                            (assoc :seen-window seen-base)
                             (bump-peer-diag diag-k)
                             (assoc-in [:diagnostics :last-error] err)))
+              with-rate-limit (fn [audit-extra on-ok]
+                                (let [rl-res (consume-peer-rate-token
+                                              st sender
+                                              (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)
+                                              now-ms)]
+                                  (if-not (:ok? rl-res)
+                                    [(bump-st (assoc st :rate-bucket (:buckets rl-res)) :rate-limited :peer-rpc-rate-limited)
+                                     [(mk-diag :peer-rpc-rate-limited {})
+                                      (mk-audit false :peer-rpc-rate-limited audit-extra)]]
+                                    (on-ok (:buckets rl-res)))))
               with-wc-fb (fn [[s fx]]
                            (if wc-fallback?
                              [(bump-peer-diag s :peer-rpc-wallclock-fallback)
@@ -1135,7 +1088,7 @@
           (cond
             (nil? req-id)
             [(bump-st st :denied :missing-rpc-req-id)
-             [{:effect :diagnose :type :diagnose :reason :missing-rpc-req-id :sender sender}]]
+             [(diag-fx :missing-rpc-req-id {:sender sender})]]
 
             (not (:ok? auth-res))
             (let [err (:error auth-res)
@@ -1178,10 +1131,7 @@
                           cache-key (devops-idempotency-cache-key sender norm-op idem-key)
                           payload-sha (rpc-reg/canonical-payload-sha256 (or (:payload event) {}))
                           idem (or (:devops-admin-idempotency st) {})
-                          inflight-cutoff (- now-ms (long win-ms))
-                          inflight (into {}
-                                         (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) inflight-cutoff)))
-                                         (or (:devops-inflight st) {}))
+                          inflight (prune-devops-inflight st now-ms)
                           max-cap (long (or (:max-devops-idempotency st) 4096))
                           committed-entry (get idem cache-key)
                           inflight-entry (get inflight cache-key)]
@@ -1189,7 +1139,7 @@
                     ;; 1. Already committed in durable DevOps ring -> verify payload-sha256 before replay!
                         (some? committed-entry)
                         (let [[st-dup dup-res] (check-and-record-devops-idempotency
-                                                (assoc st :seen-req-ids seen1)
+                                                (assoc st :seen-window seen-base)
                                                 idem-key norm-op now-ms {:peer sender :payload-sha256 payload-sha})]
                           (if (= :rpc-idempotency-payload-mismatch (:error dup-res))
                             [(bump-peer-diag st-dup :denied)
@@ -1219,24 +1169,20 @@
 
                     ;; 4. Fresh DevOps execution: enforce rate limit, then track in :devops-inflight
                         :else
-                        (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
-                              peer-ts (get buckets1 sender [])
-                              max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
-                          (if (>= (count peer-ts) max-pm)
-                            [(bump-st (assoc st :rate-buckets buckets1) :rate-limited :peer-rpc-rate-limited)
-                             [(mk-diag :peer-rpc-rate-limited {}) (mk-audit false :peer-rpc-rate-limited {:op norm-op})]]
-                            (let [seen2 (assoc seen1 dedup-key now-ms)
-                                  buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
-                                  inf-rec {:ts-ms now-ms :op norm-op :peer sender :req-id req-id
-                                           :idempotency-key idem-key :payload-sha256 payload-sha}]
-                              [(-> st
-                                   (assoc :seen-req-ids seen2 :rate-buckets buckets2
-                                          :devops-inflight (assoc inflight cache-key inf-rec))
-                                   (bump-peer-diag :allowed))
-                               [{:effect :execute-peer-rpc :req-id req-id :sender sender :op norm-op
-                                 :sci-tier (:sci-tier auth-res) :bounds (:bounds auth-res)
-                                 :grant-source (:grant-source auth-res) :devops-plan plan
-                                 :idempotency-key idem-key :payload-sha256 payload-sha :cache-key cache-key}]])))))))
+                        (with-rate-limit
+                          {:op norm-op}
+                          (fn [rb']
+                            [(-> st
+                                 (assoc :seen-window (or (:window win-chk) seen-base)
+                                        :rate-bucket rb'
+                                        :devops-inflight (assoc inflight cache-key
+                                                                {:ts-ms now-ms :op norm-op :peer sender :req-id req-id
+                                                                 :idempotency-key idem-key :payload-sha256 payload-sha}))
+                                 (bump-peer-diag :allowed))
+                             [{:effect :execute-peer-rpc :req-id req-id :sender sender :op norm-op
+                               :sci-tier (:sci-tier auth-res) :bounds (:bounds auth-res)
+                               :grant-source (:grant-source auth-res) :devops-plan plan
+                               :idempotency-key idem-key :payload-sha256 payload-sha :cache-key cache-key}]]))))))
 
                 (and replayed? (not (plugin-op? norm-op)))
                 [(bump-st st :replayed :peer-rpc-replay-detected)
@@ -1244,23 +1190,18 @@
                   (mk-audit false :peer-rpc-replay-detected {:expr (:expr event)})]]
 
                 :else
-                (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
-                      peer-ts (get buckets1 sender [])
-                      max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
-                  (if (>= (count peer-ts) max-pm)
-                    [(bump-st (assoc st :rate-buckets buckets1) :rate-limited :peer-rpc-rate-limited)
-                     [(mk-diag :peer-rpc-rate-limited {})
-                      (mk-audit false :peer-rpc-rate-limited {:expr (:expr event)})]]
-                    (let [seen2 (if (plugin-op? norm-op) seen1 (assoc seen1 dedup-key now-ms))
-                          buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
-                      [(-> st
-                           (assoc :seen-req-ids seen2 :rate-buckets buckets2)
-                           (bump-peer-diag :allowed))
-                       [{:effect :execute-peer-rpc :req-id req-id :sender sender
-                         :op (:op auth-res) :sci-tier (:sci-tier auth-res)
-                         :bounds (:bounds auth-res) :grant-source (:grant-source auth-res)}]])))))))
+                (with-rate-limit
+                  {:expr (:expr event)}
+                  (fn [rb']
+                    [(-> st
+                         (assoc :seen-window (if (plugin-op? norm-op) seen-base (or (:window win-chk) seen-base))
+                                :rate-bucket rb')
+                         (bump-peer-diag :allowed))
+                     [{:effect :execute-peer-rpc :req-id req-id :sender sender
+                       :op (:op auth-res) :sci-tier (:sci-tier auth-res)
+                       :bounds (:bounds auth-res) :grant-source (:grant-source auth-res)}]]))))))
 
-        [st [{:effect :diagnose :type :diagnose :reason :unknown-peer-rpc-event :event-type etype}]]))))
+        [st [(diag-fx :unknown-peer-rpc-event {:event-type etype})]]))))
 
 ;; =============================================================================
 ;; 7. Pure E2EE Session Wire Framing (`BPR1:`)
@@ -1331,21 +1272,21 @@
    Returns fail-closed `{:ok? false :error ...}` on any invalid or disallowed parameter."
   [op-map]
   (let [v (validate-devops-admin-op op-map)
-        mk (fn [verb bin argv timeout-ms]
-             {:ok? true :verb verb :idempotency-key (:idempotency-key v)
+        mk (fn [bin argv timeout-ms]
+             {:ok? true :verb (:verb v) :idempotency-key (:idempotency-key v)
               :bin bin :argv argv :timeout-ms timeout-ms :max-bytes 65536})]
     (if-not (:ok? v)
       v
       (case (:verb v)
-        :service-restart (mk :service-restart "/sbin/rc-service" [(:service v) "restart"] 10000)
-        :gentoo-emerge-check (mk :gentoo-emerge-check "/usr/bin/emerge" ["--pretend" "--update" "--deep" "--newuse" "@world"] 15000)
-        :gentoo-emerge-sync (mk :gentoo-emerge-sync "/usr/bin/emaint" ["sync" "--auto"] 30000)
+        :service-restart (mk "/sbin/rc-service" [(:service v) "restart"] 10000)
+        :gentoo-emerge-check (mk "/usr/bin/emerge" ["--pretend" "--update" "--deep" "--newuse" "@world"] 15000)
+        :gentoo-emerge-sync (mk "/usr/bin/emaint" ["sync" "--auto"] 30000)
         :gentoo-emerge-update
-        (mk :gentoo-emerge-update "/usr/bin/emerge"
+        (mk "/usr/bin/emerge"
             (cond-> ["--update" "--deep" "--newuse"]
               (:dry-run? v) (conj "--pretend")
               (:target v) (conj (:target v))
               (and (nil? (:target v)) (seq (:atoms v))) (into (:atoms v)))
             30000)
-        :blob-gc (mk :blob-gc :in-process-blob-gc [] 10000)
+        :blob-gc (mk :in-process-blob-gc [] 10000)
         {:ok? false :error :devops-admin-verb-not-allowed}))))

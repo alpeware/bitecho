@@ -1487,8 +1487,13 @@
    (let [bind-ip (or (:bind-ip opts) "0.0.0.0")
          port (int (or (:port opts) stun-proto/default-stun-port))
          diagnose-fn (:diagnose-fn opts)
-         limiter-atom (atom (dns-proto/init-limiter {:capacity (double (or (:rate-capacity opts) 40.0))
-                                                     :refill-per-sec (double (or (:rate-refill-per-sec opts) 20.0))}))
+         limiter-target (or (:limiter-atom opts)
+                            (let [v (volatile! (dns-proto/init-limiter {:capacity (double (or (:rate-capacity opts) 40.0))
+                                                                        :refill-per-sec (double (or (:rate-refill-per-sec opts) 20.0))}))]
+                              (fn [step-fn]
+                                (let [[st' res] (step-fn @v)]
+                                  (vreset! v st')
+                                  res))))
          sock (DatagramSocket. port (InetAddress/getByName bind-ip))
          bound-port (.getLocalPort sock)
          running? (AtomicBoolean. true)
@@ -1504,7 +1509,7 @@
                                        peer-ip (.getHostAddress (.getAddress pkt))
                                        peer-port (.getPort pkt)]
                                    (server-shared/handle-stun-datagram!
-                                    limiter-atom req-bytes peer-ip peer-port (System/currentTimeMillis)
+                                    limiter-target req-bytes peer-ip peer-port (System/currentTimeMillis)
                                     {:send-response! (fn [^bytes resp-bytes]
                                                        (.send sock (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) peer-port)))
                                      :on-rate-limited! (fn [sk]

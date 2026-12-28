@@ -1468,7 +1468,7 @@
    shutdown flag, scratch-buffer guard, off-heap attribution anchor, obs-router, defense-state,
    peer replication queue, passthrough registry, subnet policies, and persistence caches)."
   [{:keys [status-rate-limiter scratch-guard obs-router defense-state
-           peer-replication-queue cold-blob-write-queue default-storage-metering default-voucher-ledger]}]
+           peer-replication-queue cold-blob-write-queue default-storage-metering payment-ledger]}]
   {:loop-lag-samples []
    :snapshot-encode-samples []
    :last-snapshot-encode-ms 0
@@ -1522,7 +1522,7 @@
    :cold-blob-write-queue cold-blob-write-queue
    :active-subnet-policies {}
    :default-storage-metering default-storage-metering
-   :default-voucher-ledger default-voucher-ledger
+   :payment-ledger payment-ledger
    :mesh-chunk-read-active 0
    :peer-mesh-chunk-handlers {}
    :passthrough-registry {:next-id 1

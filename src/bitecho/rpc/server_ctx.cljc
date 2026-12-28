@@ -21,6 +21,7 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.util.window :as window]
             [clojure.string :as str]
             [datalog.query :as dq]))
 
@@ -29,39 +30,27 @@
 ;; =============================================================================
 
 (defn- diag-fx
-  ([code detail] (diag-fx code :error detail))
-  ([code severity detail]
-   (merge {:fx/type :fx/diagnose
-           :effect :diagnose
-           :type :diagnose
-           :reason code
-           :code code
-           :severity severity}
-          detail)))
+  [code detail]
+  (merge {:fx/type :fx/diagnose :effect :diagnose :type :diagnose :reason code :code code :severity :error}
+         detail))
+
+(defn- sum-reserves
+  [st map-k id-k amt-k dac-id]
+  (if-not (and (map? st) (string? dac-id))
+    0
+    (reduce-kv (fn [acc _ e] (if (= dac-id (get e id-k)) (+ acc (long (or (get e amt-k) 0))) acc))
+               0
+               (get st map-k))))
 
 (defn active-storage-reserved
   "Returns total ECH currently reserved in-flight by `:enforce` storage RPC writes on `dac-id`."
   [voucher-st dac-id]
-  (if-not (and (map? voucher-st) (string? dac-id))
-    0
-    (reduce-kv (fn [acc _ entry]
-                 (if (= dac-id (:dac-id entry))
-                   (+ acc (long (or (:charge-amount entry) 0)))
-                   acc))
-               0
-               (:active-storage-reserves voucher-st))))
+  (sum-reserves voucher-st :active-storage-reserves :dac-id :charge-amount dac-id))
 
 (defn active-gw-reserved
   "Returns total ECH currently reserved in-flight by `service-gateway` on `dac-id`."
   [gw-st dac-id]
-  (if-not (and (map? gw-st) (string? dac-id))
-    0
-    (reduce-kv (fn [acc _ lease]
-                 (if (= dac-id (:channel-id lease))
-                   (+ acc (long (or (:reserved-ech lease) 0)))
-                   acc))
-               0
-               (:active-reserves gw-st))))
+  (sum-reserves gw-st :active-reserves :channel-id :reserved-ech dac-id))
 
 (defn effective-cross-stack-used
   "Exact algebraic spend+reserve total across storage (`voucher-st`) and gateway (`gw-st`)
@@ -72,58 +61,34 @@
   ([voucher-st gw-st dac-id core-spent]
    (if-not (string? dac-id)
      0
-     (let [st-spent (long (or (get-in voucher-st [:spent dac-id]) 0))
-           st-res (active-storage-reserved voucher-st dac-id)
-           gw-spent (long (or (get-in gw-st [:channel-hwm dac-id :spent]) 0))
-           gw-res (active-gw-reserved gw-st dac-id)
-           base-core (if (schema/nat-int-val? core-spent) (long core-spent) 0)]
-       (+ st-spent st-res (max base-core gw-spent) gw-res)))))
+     (+ (long (or (get-in voucher-st [:spent dac-id]) 0))
+        (active-storage-reserved voucher-st dac-id)
+        (max (if (schema/nat-int-val? core-spent) (long core-spent) 0)
+             (long (or (get-in gw-st [:channel-hwm dac-id :spent]) 0)))
+        (active-gw-reserved gw-st dac-id)))))
 
 (defn- effective-cross-stack-seq-hwm
   [voucher-st gw-st dac-id]
-  (let [v-hwm (long (or (get-in voucher-st [:seen-seq-hwm dac-id]) 0))
-        g-hwm (long (or (get-in gw-st [:channel-hwm dac-id :seq]) 0))]
-    (max v-hwm g-hwm)))
+  (max (long (or (get-in voucher-st [:seen-seq-hwm dac-id]) 0))
+       (long (or (get-in gw-st [:channel-hwm dac-id :seq]) 0))))
 
-(defn- storage-seq-in-flight?
-  [voucher-st dac-id vseq]
-  (boolean
-   (and (some? vseq)
-        (some (fn [[_ e]]
-                (and (= dac-id (:dac-id e))
-                     (some? (:seq e))
-                     (= (long (:seq e)) (long vseq))))
-              (:active-storage-reserves voucher-st)))))
+(defn- reserve-in-flight?
+  [m id-k dac-id pred]
+  (boolean (some (fn [[_ e]] (and (= dac-id (get e id-k)) (pred e))) m)))
 
-(defn- gw-seq-in-flight?
-  [gw-st dac-id vseq]
-  (boolean
-   (and (some? vseq)
-        (some (fn [[_ l]]
-                (and (= dac-id (:channel-id l))
-                     (some? (:seq l))
-                     (= (long (:seq l)) (long vseq))))
-              (:active-reserves gw-st)))))
-
-(defn- storage-nonce-in-flight?
-  [voucher-st dac-id nonce]
-  (boolean
-   (and (string? nonce) (not (str/blank? nonce))
-        (some (fn [[_ e]]
-                (and (= dac-id (:dac-id e))
-                     (= nonce (:nonce e))))
-              (:active-storage-reserves voucher-st)))))
+(defn- seq-in-flight?
+  [m id-k dac-id vseq]
+  (and (some? vseq)
+       (reserve-in-flight? m id-k dac-id #(and (some? (:seq %)) (= (long (:seq %)) (long vseq))))))
 
 (defn cross-stack-seq-fresh?
   "Returns true iff `vseq` is strictly above `voucher-st`'s `:seen-seq-hwm` and not held
    by any in-flight storage reserve for `dac-id`."
   [voucher-st dac-id vseq]
-  (if-not (and (string? dac-id) (schema/pos-int-val? vseq))
-    false
-    (let [s (long vseq)
-          v-hwm (long (or (get-in voucher-st [:seen-seq-hwm dac-id]) 0))]
-      (and (> s v-hwm)
-           (not (storage-seq-in-flight? voucher-st dac-id s))))))
+  (boolean
+   (and (string? dac-id) (schema/pos-int-val? vseq)
+        (> (long vseq) (long (or (get-in voucher-st [:seen-seq-hwm dac-id]) 0)))
+        (not (seq-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id (long vseq))))))
 
 (defn cross-stack-gateway-channel-meta
   "Adjusts `service-gateway/resolve-local-channel-meta` by deducting storage `st_spent + st_reserved`
@@ -146,13 +111,17 @@
              :channel-spent core-spent
              :channel-cap adj-eff))))
 
+(defn- ensure-voucher-st
+  [st]
+  (or st (transport-rpc/init-voucher-ledger-state)))
+
 (defn- extract-voucher-dac-id
   [voucher]
   (when (map? voucher)
     (let [sd (or (:spend-dac voucher) (get voucher "spend_dac") voucher)
           raw (when (map? sd) (or (:dac-id sd) (get sd "dac_id") (:id sd) (get sd "id")))]
-      (when (and (some? raw) (not (str/blank? (str raw))))
-        (str/trim (str raw))))))
+      (when (some? raw)
+        (not-empty (str/trim (str raw)))))))
 
 (defn- extract-voucher-seq
   [voucher]
@@ -168,7 +137,7 @@
   (let [dac-id (extract-voucher-dac-id voucher)
         eff-used (if dac-id (effective-cross-stack-used voucher-st gw-st dac-id (or core-spent 0)) 0)
         eff-hwm (if dac-id (effective-cross-stack-seq-hwm voucher-st gw-st dac-id) 0)
-        v-view (cond-> (or voucher-st (transport-rpc/init-voucher-ledger-state))
+        v-view (cond-> (ensure-voucher-st voucher-st)
                  dac-id (assoc-in [:seen-seq-hwm dac-id] eff-hwm))
         vchk (transport-rpc/verify-storage-rpc-voucher-balance
               voucher
@@ -180,9 +149,10 @@
       (let [vseq (extract-voucher-seq voucher)
             nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce")))
                            (:req-id opts) ""))]
-        (if (or (storage-seq-in-flight? voucher-st dac-id vseq)
-                (gw-seq-in-flight? gw-st dac-id vseq)
-                (storage-nonce-in-flight? voucher-st dac-id nonce))
+        (if (or (seq-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id vseq)
+                (seq-in-flight? (:active-reserves gw-st) :channel-id dac-id vseq)
+                (and (string? nonce) (not (str/blank? nonce))
+                     (reserve-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id #(= nonce (:nonce %)))))
           {:ok? false :present? true :balance 0 :reason :voucher-replay :dac-id dac-id}
           vchk)))))
 
@@ -191,54 +161,36 @@
    storage write mutates durable storage (`Bug #9b`), enforcing cross-stack spend conservation
    with `gw-st` (`Bug #9a`). Returns `[voucher-st' result]`."
   [voucher-st gw-st {:keys [op voucher req-id charge-amount core-spent verified-sender require-verified-sender?]} opts]
-  (let [st (or voucher-st (transport-rpc/init-voucher-ledger-state))
-        amt (if (schema/nat-int-val? charge-amount) (long charge-amount) -1)]
+  (let [st (ensure-voucher-st voucher-st)
+        amt (if (schema/nat-int-val? charge-amount) (long charge-amount) -1)
+        fail (fn [code detail extra]
+               [st (merge {:ok? false :error code :diagnose (diag-fx code detail)} extra)])]
     (if (neg? amt)
-      [st {:ok? false :error :invalid-charge-amount
-           :diagnose (diag-fx :invalid-charge-amount {:op op :charge-amount charge-amount})}]
+      (fail :invalid-charge-amount {:op op :charge-amount charge-amount} nil)
       (let [vchk (verify-cross-stack-voucher-balance
                   voucher st gw-st
-                  (assoc opts
-                         :op op
-                         :req-id req-id
-                         :core-spent (or core-spent 0)
-                         :verified-sender verified-sender
-                         :require-verified-sender? require-verified-sender?))]
+                  (assoc opts :op op :req-id req-id :core-spent (or core-spent 0)
+                         :verified-sender verified-sender :require-verified-sender? require-verified-sender?))]
         (cond
           (not (:ok? vchk))
-          [st {:ok? false
-               :error (or (:reason vchk) :invalid-voucher)
-               :diagnose (diag-fx (or (:reason vchk) :invalid-voucher) {:op op :dac-id (:dac-id vchk)})}]
+          (let [c (or (:reason vchk) :invalid-voucher)]
+            (fail c {:op op :dac-id (:dac-id vchk)} nil))
 
           (< (long (:balance vchk)) amt)
-          [st {:ok? false
-               :error :storage-voucher-insufficient
-               :remaining (long (:balance vchk))
-               :required amt
-               :diagnose (diag-fx :storage-voucher-insufficient {:op op :dac-id (:dac-id vchk) :required amt :remaining (:balance vchk)})}]
+          (fail :storage-voucher-insufficient
+                {:op op :dac-id (:dac-id vchk) :required amt :remaining (:balance vchk)}
+                {:remaining (long (:balance vchk)) :required amt})
 
           :else
           (let [dac-id (:dac-id vchk)
-                vseq (extract-voucher-seq voucher)
-                nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))
                 next-rseq (inc (long (or (:reserve-seq st) 0)))
                 rid (str "st-res-" next-rseq)
-                entry {:reserve-id rid
-                       :dac-id dac-id
-                       :op op
-                       :req-id req-id
-                       :voucher voucher
-                       :charge-amount amt
-                       :seq vseq
-                       :nonce nonce}
-                st' (-> st
-                        (assoc :reserve-seq next-rseq)
-                        (assoc-in [:active-storage-reserves rid] entry))]
-            [st' {:ok? true
-                  :reserve-id rid
-                  :dac-id dac-id
-                  :charge-amount amt
-                  :remaining (- (long (:balance vchk)) amt)}]))))))
+                entry {:reserve-id rid :dac-id dac-id :op op :req-id req-id :voucher voucher
+                       :charge-amount amt :seq (extract-voucher-seq voucher)
+                       :nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))}]
+            [(-> st (assoc :reserve-seq next-rseq) (assoc-in [:active-storage-reserves rid] entry))
+             {:ok? true :reserve-id rid :dac-id dac-id :charge-amount amt
+              :remaining (- (long (:balance vchk)) amt)}]))))))
 
 (def ^:const default-nullifier-retention-epochs
   "Retention window in epochs for committed Spend-DAC voucher nullifiers."
@@ -250,7 +202,7 @@
    commits because cryptographic verification, cap, and replay checks already passed atomically
    at `reserve-storage-voucher` time. Returns `[voucher-st' result]`."
   [voucher-st reserve-id {:keys [current-epoch]}]
-  (let [st (or voucher-st (transport-rpc/init-voucher-ledger-state))
+  (let [st (ensure-voucher-st voucher-st)
         entry (get-in st [:active-storage-reserves reserve-id])]
     (if-not (map? entry)
       [st {:ok? false :error :unknown-storage-reserve
@@ -285,11 +237,159 @@
   "Releases an in-flight storage reservation cleanly when a storage write fails (0 leaked ECH,
    0 nullifier burned so caller can retry). Returns `[voucher-st' result]`."
   [voucher-st reserve-id]
-  (let [st (or voucher-st (transport-rpc/init-voucher-ledger-state))]
+  (let [st (ensure-voucher-st voucher-st)]
     (if (contains? (:active-storage-reserves st) reserve-id)
       [(update st :active-storage-reserves dissoc reserve-id)
        {:ok? true :released? true :reserve-id reserve-id}]
       [st {:ok? false :error :unknown-storage-reserve}])))
+
+;; =============================================================================
+;; 1b. Slice P7-A: Unified `[:payment-ledger]` Authority (`:voucher` + `:gateway` + `:seq-window`)
+;; =============================================================================
+
+(defn- fail-with-diag
+  [res fallback]
+  (cond-> {:ok? false :error (or (:error res) fallback)}
+    (:diagnose res) (assoc :diagnose (:diagnose res))))
+
+(def ^:const payment-seq-gap-window
+  "Safe integer gap window for strictly monotonic cross-stack Spend-DAC `:seq` HWM."
+  9007199254740991)
+
+(defn- init-seq-window
+  []
+  (window/init-window {:gap-window payment-seq-gap-window :accept-out-of-order? false :max-streams 4096}))
+
+(defn init-payment-ledger
+  "Initializes the single-authority unified `[:payment-ledger]` state map combining
+   storage voucher state (`:voucher`), native service gateway state (`:gateway`), and
+   the shared strictly monotonic `:seq` HWM window (`:seq-window`)."
+  ([] (init-payment-ledger nil nil))
+  ([voucher-st gw-st]
+   {:voucher (ensure-voucher-st voucher-st)
+    :gateway gw-st
+    :seq-window (init-seq-window)}))
+
+(defn payment-ledger-used
+  "Exact algebraic spend+reserve total on unified `ledger`:
+   `st_spent + st_reserved + max(core_spent, gw_spent) + gw_reserved`."
+  ([ledger dac-id]
+   (payment-ledger-used ledger dac-id 0))
+  ([ledger dac-id core-spent]
+   (effective-cross-stack-used (:voucher ledger) (:gateway ledger) dac-id core-spent)))
+
+(defn payment-ledger-seq-hwm
+  "Returns the authoritative cross-stack `:seq` high-water mark for `dac-id`."
+  [ledger dac-id]
+  (max (long (or (get-in ledger [:seq-window :streams dac-id :hwm]) 0))
+       (effective-cross-stack-seq-hwm (:voucher ledger) (:gateway ledger) dac-id)))
+
+(defn- sync-seq-window
+  [ledger dac-id]
+  (let [win0 (or (:seq-window ledger) (init-seq-window))
+        w-hwm (long (or (get-in win0 [:streams dac-id :hwm]) 0))
+        eff-hwm (if (string? dac-id) (payment-ledger-seq-hwm ledger dac-id) w-hwm)]
+    (if (and (string? dac-id) (> eff-hwm w-hwm))
+      (assoc-in win0 [:streams dac-id] {:hwm eff-hwm :seen #{}})
+      win0)))
+
+(defn check-and-record-payment-seq
+  "Checks and records strictly monotonic `vseq` for `dac-id` via `bitecho.util.window/check-and-record-seq`
+   (`:accept-out-of-order? false`). Returns `[ledger' win-res]`."
+  [ledger dac-id vseq]
+  (let [l0 (if (map? ledger) ledger (init-payment-ledger))
+        res (window/check-and-record-seq (sync-seq-window l0 dac-id) dac-id vseq)]
+    [(if (:ok? res) (assoc l0 :seq-window (:window res)) l0) res]))
+
+(defn- advance-seq-window-on-commit
+  [ledger dac-id vseq]
+  (if (and (string? dac-id) (schema/pos-int-val? vseq))
+    (first (check-and-record-payment-seq ledger dac-id (long vseq)))
+    ledger))
+
+(defn- cfg-or-sub
+  [config subnet-st k default]
+  (or (get config k) (get subnet-st k) (get-in subnet-st [:data k]) default))
+
+(defn step-payment-ledger
+  "Pure single-authority atomic reducer for unified `[:payment-ledger]` state:
+   `(step-payment-ledger ledger event) -> [ledger' result]`."
+  [ledger {:keys [op req opts reserve-id dac-id seq
+                  subnet-st cur-ep now-ms sender req-id payload norm-pm ch-id rot-reg config]}]
+  (let [l0 (if (map? ledger) ledger (init-payment-ledger))
+        vst (ensure-voucher-st (:voucher l0))
+        gst (:gateway l0)]
+    (case op
+      :reserve-storage
+      (let [d-id (extract-voucher-dac-id (:voucher req))
+            eff-hwm (if d-id (payment-ledger-seq-hwm l0 d-id) 0)
+            v-in (if (and d-id (pos? eff-hwm)) (assoc-in vst [:seen-seq-hwm d-id] eff-hwm) vst)
+            [vst' res] (reserve-storage-voucher v-in gst req opts)]
+        [(assoc l0 :voucher vst') res])
+
+      :commit-storage
+      (let [entry (get-in vst [:active-storage-reserves reserve-id])
+            [vst' res] (commit-storage-voucher vst reserve-id opts)
+            l1 (assoc l0 :voucher vst')]
+        [(if (:ok? res) (advance-seq-window-on-commit l1 (:dac-id entry) (:seq entry)) l1) res])
+
+      :release-storage
+      (let [[vst' res] (release-storage-voucher vst reserve-id)]
+        [(assoc l0 :voucher vst') res])
+
+      :reserve-and-commit-storage
+      (let [[l1 r1] (step-payment-ledger l0 {:op :reserve-storage :req req :opts opts})]
+        (if-not (:ok? r1)
+          [l1 r1]
+          (step-payment-ledger l1 {:op :commit-storage :reserve-id (:reserve-id r1) :opts opts})))
+
+      :admit-gateway
+      (let [svc-mode (get-in gst [:services service-gw/native-datalog-service-id :settlement-mode])
+            raw-meta (service-gw/resolve-local-channel-meta
+                      subnet-st ch-id cur-ep
+                      (cond-> {:sender sender :settlement-mode svc-mode :require-explicit-holder? true}
+                        (map? rot-reg) (assoc :rotation-registry rot-reg)))
+            ch-meta (cross-stack-gateway-channel-meta vst raw-meta)
+            pay-seq (get-in norm-pm [:caller-auth :seq])
+            win-chk (when (and (string? ch-id) (schema/pos-int-val? pay-seq))
+                      (window/check-and-record-seq (sync-seq-window l0 ch-id) ch-id (long pay-seq)))]
+        (if (and (string? ch-id) (schema/pos-int-val? pay-seq)
+                 (or (and win-chk (not (:ok? win-chk)))
+                     (not (cross-stack-seq-fresh? vst ch-id pay-seq))))
+          [l0 {:ok? false :error :rpc-voucher-replay
+               :diagnose (diag-fx :rpc-voucher-replay {:channel-id ch-id :seq pay-seq})}]
+          (let [prior-gw (long (or (get-in gst [:channel-hwm ch-id :spent]) 0))
+                rem-bal (max 0 (- (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
+                                     (max (long (or (:channel-spent ch-meta) 0)) prior-gw))
+                                  (active-gw-reserved gst ch-id)))
+                r (service-gw/admit-native-datalog-gateway-request
+                   gst (cond-> {:sender sender :req-id (or req-id (str "dl-" now-ms))
+                                :payload (dissoc payload :payment "payment")
+                                :current-epoch cur-ep :now-ms now-ms :channel-id ch-id
+                                :channel-cap (:channel-cap ch-meta)
+                                :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
+                                :faucet-dac? (:faucet-dac? ch-meta) :payment norm-pm
+                                :require-pqc-identity? (boolean (:require-pqc-identity? config))}
+                         (map? rot-reg) (assoc :rotation-registry rot-reg)
+                         (some? (:channel-raw-cap ch-meta))
+                         (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
+                                :channel-spent (long (or (:channel-spent ch-meta) 0)))))]
+            [(assoc l0 :gateway (:gateway r)) (assoc r :channel-meta ch-meta :remaining-balance rem-bal)])))
+
+      :complete-gateway
+      (let [lease (get-in gst [:active-reserves (:lease-id req)])
+            r (service-gw/complete-native-datalog-gateway-request gst req)
+            l1 (assoc l0 :gateway (:gateway r))]
+        [(if (and (:ok? r) (:ok? req))
+           (advance-seq-window-on-commit l1 (:channel-id lease) (:seq lease))
+           l1)
+         r])
+
+      :check-seq
+      (check-and-record-payment-seq l0 dac-id seq)
+
+      [l0 {:ok? false :error :unknown-payment-ledger-op
+           :diagnose (diag-fx :unknown-payment-ledger-op {:op op})}])))
 
 ;; =============================================================================
 ;; 2. Shared Pure Helpers for Server Context Handlers
@@ -305,75 +405,55 @@
   #?(:clj (java.util.Arrays/copyOfRange ^bytes bs (int start) (int end))
      :cljs (if (< start end) (.subarray bs start end) (js/Uint8Array. 0))))
 
-(defn- default-bytes-len
-  [bs]
-  (fressian/count-bytes bs))
-
 (defn- resolve-channel-pre-spent
   [subnet-st dac-id]
   (when (and (map? subnet-st) (string? dac-id))
-    (let [s-map (or (:spend-dacs subnet-st) (get-in subnet-st [:data :spend-dacs]))
-          f-map (or (:faucet-spend-dacs subnet-st) (get-in subnet-st [:data :faucet-spend-dacs]))
-          entry (or (when (map? s-map) (get s-map dac-id))
-                    (when (map? f-map) (get f-map dac-id))
+    (let [entry (or (get (cfg-or-sub nil subnet-st :spend-dacs nil) dac-id)
+                    (get (cfg-or-sub nil subnet-st :faucet-spend-dacs nil) dac-id)
                     (cell-shadow/resolve-voucher-channel subnet-st dac-id))]
       (long (or (:spent entry) 0)))))
 
 (defn- run-storage-write-with-enforce-reserve
   "Executes `:blob-put`, `:blob-put-chunk`, or `:pointer-put` with Bug #9b atomic
-   reserve-before-write in `:enforce` mode and Bug #9a cross-stack ledger accounting.
-   Uses `cross-stack-lock-fn` to eliminate multi-threaded JVM TOCTOU (`Prism M1`) and
-   guarantees reservation release if `write-fn` throws (`Vector H2` / `Prism L2`)."
-  [{:keys [op auth-ctx mev meter-policy meter-step-fn voucher-step-fn gw-read-fn
-           cross-stack-lock-fn voucher-opts core-spent write-fn on-success-fn on-failure-fn]}]
-  (let [with-lock (or cross-stack-lock-fn (fn [f] (f)))
-        mres (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? false)))]
+   reserve-before-write in `:enforce` mode and Bug #9a cross-stack ledger accounting
+   via single-authority `ledger-step-fn`. Guarantees reservation release if `write-fn` throws."
+  [{:keys [op auth-ctx mev meter-policy meter-step-fn ledger-step-fn
+           voucher-opts core-spent write-fn on-success-fn on-failure-fn]}]
+  (let [mres (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? false)))]
     (if-not (:ok? mres)
-      (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-        (:diagnose mres) (assoc :diagnose (:diagnose mres)))
+      (fail-with-diag mres :storage-voucher-insufficient)
       (let [enforce? (= :enforce (:metering-mode meter-policy))
             charged (long (or (:charged-ech mres) 0))
             need-reserve? (and enforce? (:voucher-verified? mres) (pos? charged) (map? (:voucher auth-ctx)))
             res-res (when need-reserve?
-                      (with-lock
-                        #(voucher-step-fn
-                          (fn [vst]
-                            (reserve-storage-voucher
-                             vst
-                             (when (fn? gw-read-fn) (gw-read-fn))
-                             {:op op
+                      (ledger-step-fn
+                       {:op :reserve-storage
+                        :req {:op op
                               :voucher (:voucher auth-ctx)
                               :req-id (:req-id auth-ctx)
                               :charge-amount charged
                               :core-spent core-spent
                               :verified-sender (:sender auth-ctx)
                               :require-verified-sender? (:require-verified-sender? voucher-opts)}
-                             voucher-opts)))))]
+                        :opts voucher-opts}))]
         (if (and need-reserve? (not (:ok? res-res)))
-          (cond-> {:ok? false :error (or (:error res-res) :storage-voucher-insufficient)}
-            (:diagnose res-res) (assoc :diagnose (:diagnose res-res)))
+          (fail-with-diag res-res :storage-voucher-insufficient)
           (let [wres (try
                        (write-fn)
                        (catch #?(:clj Throwable :cljs :default) e
                          (when need-reserve?
-                           (with-lock
-                             #(voucher-step-fn (fn [vst] (release-storage-voucher vst (:reserve-id res-res))))))
+                           (ledger-step-fn {:op :release-storage :reserve-id (:reserve-id res-res)}))
                          (throw e)))]
             (if (or (:ok? wres) (:applied? wres))
               (let [_ (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? true)))
                     cres (when need-reserve?
-                           (with-lock
-                             #(voucher-step-fn
-                               (fn [vst]
-                                 (commit-storage-voucher vst (:reserve-id res-res) voucher-opts)))))]
+                           (ledger-step-fn {:op :commit-storage :reserve-id (:reserve-id res-res) :opts voucher-opts}))]
                 (if (and (map? cres) (false? (:ok? cres)))
-                  (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                    (:diagnose cres) (assoc :diagnose (:diagnose cres)))
+                  (fail-with-diag cres :voucher-commit-failed)
                   (on-success-fn wres)))
               (do
                 (when need-reserve?
-                  (with-lock
-                    #(voucher-step-fn (fn [vst] (release-storage-voucher vst (:reserve-id res-res))))))
+                  (ledger-step-fn {:op :release-storage :reserve-id (:reserve-id res-res)}))
                 (on-failure-fn wres)))))))))
 
 ;; =============================================================================
@@ -383,12 +463,13 @@
 (defn build-server-rpc-ctx
   "Builds the canonical server RPC handler context shared across JVM (`shell/http.clj`)
    and Node.js (`full_node_main.cljs`). Designed to be constructed per-request so `subnet-st`
-   and `cur-ep` reflect fresh state (do not cache across epochs). All side effects are injected
-   as thin shell adapters (`:subnet-read-fn`, `:submit-event-fn`, `:resolve-cid-blob-fn`,
-   `:meter-step-fn`, `:voucher-step-fn`, `:gw-step-fn`, `:cross-stack-lock-fn`, `:relay-step-fn`,
-   `:dl-run-fn`, etc.)."
+   and `cur-ep` reflect fresh state (do not cache across epochs). Prefers single-authority
+   `:payment-ledger-step-fn` / `:payment-ledger-read-fn` (Slice P7-A), with full backward
+   compatibility for split `:voucher-step-fn` / `:gw-step-fn` test fixtures."
   [{:keys [runtime-name config subnet-read-fn rotation-registry-fn current-epoch-fn now-ms-fn
-           meter-step-fn meter-read-fn voucher-step-fn voucher-read-fn
+           meter-step-fn meter-read-fn
+           payment-ledger-step-fn payment-ledger-read-fn
+           voucher-step-fn voucher-read-fn
            gw-step-fn gw-read-fn gw-wal-fn gw-sign-fn cross-stack-lock-fn
            relay-step-fn chain-state-fn statusz-fn
            resolve-cid-blob-fn submit-event-fn hydrate-pointer-fn
@@ -399,6 +480,7 @@
            blob-put-success-fn pointer-put-success-fn capability-invoke-fn
            extra-ctx]}]
   (let [with-lock (or cross-stack-lock-fn (fn [f] (f)))
+        unified-pl? (and (fn? payment-ledger-step-fn) (fn? payment-ledger-read-fn))
         subnet-st (when (fn? subnet-read-fn) (subnet-read-fn))
         rot-reg (or (when (fn? rotation-registry-fn) (rotation-registry-fn))
                     (when (map? subnet-st) (:rotation-registry subnet-st)))
@@ -407,10 +489,7 @@
                          0))
         sid-default (or (get-in subnet-st [:policy :subnet/id]) (:subnet-id subnet-st) "global")
         trusted-anchors (transport-rpc/resolve-trusted-dac-anchors config subnet-st)
-        revoked-dacs (set (or (:revoked-dacs config)
-                              (get-in subnet-st [:data :revoked-dacs])
-                              (:revoked-dacs subnet-st)
-                              []))
+        revoked-dacs (set (cfg-or-sub config subnet-st :revoked-dacs []))
         paid-reads? (boolean (:paid-reads-enabled? config))
         meter-policy (transport-rpc/resolve-storage-metering-policy config)
         v-opts (cond-> {:current-epoch cur-ep
@@ -418,628 +497,475 @@
                         :revoked-dacs revoked-dacs
                         :require-verified-sender? paid-reads?}
                  (map? rot-reg) (assoc :rotation-registry rot-reg))
-        read-v (fn [] (or (when (fn? voucher-read-fn) (voucher-read-fn))
-                          (transport-rpc/init-voucher-ledger-state)))
-        read-g (fn [] (when (fn? gw-read-fn) (gw-read-fn)))
-        read-m (fn [] (or (when (fn? meter-read-fn) (meter-read-fn))
-                          (transport-rpc/init-storage-metering-state)))
+        read-v #(ensure-voucher-st (or (when unified-pl? (:voucher (payment-ledger-read-fn)))
+                                       (when (fn? voucher-read-fn) (voucher-read-fn))))
+        read-g #(if unified-pl? (:gateway (payment-ledger-read-fn)) (when (fn? gw-read-fn) (gw-read-fn)))
+        read-m #(or (when (fn? meter-read-fn) (meter-read-fn)) (transport-rpc/init-storage-metering-state))
+        step-ledger! (if unified-pl?
+                       (fn [ev] (payment-ledger-step-fn #(step-payment-ledger % ev)))
+                       (fn [{:keys [op] :as ev}]
+                         (with-lock
+                           #(let [gw? (#{:admit-gateway :complete-gateway} op)
+                                  step-fn (if gw? gw-step-fn voucher-step-fn)
+                                  other (if gw? (read-v) (read-g))
+                                  k (if gw? :gateway :voucher)]
+                              (when (fn? step-fn)
+                                (step-fn (fn [x]
+                                           (let [[l' r] (step-payment-ledger (if gw? {:voucher other :gateway x} {:voucher x :gateway other}) ev)]
+                                             [(get l' k) r]))))))))
         now-fn (or now-ms-fn (fn [] 0))
         check-voucher (fn [op auth-ctx]
                         (let [v (:voucher auth-ctx)
                               dac-id (extract-voucher-dac-id v)
-                              core-sp (or (resolve-channel-pre-spent subnet-st dac-id) 0)]
+                              pl (when unified-pl? (payment-ledger-read-fn))
+                              hwm (when (and pl dac-id) (payment-ledger-seq-hwm pl dac-id))
+                              vst (cond-> (read-v) (and hwm (pos? hwm)) (assoc-in [:seen-seq-hwm dac-id] hwm))]
                           (verify-cross-stack-voucher-balance
-                           v (read-v) (read-g)
-                           (assoc v-opts
-                                  :op op
-                                  :req-id (:req-id auth-ctx)
-                                  :core-spent core-sp
+                           v vst (read-g)
+                           (assoc v-opts :op op :req-id (:req-id auth-ctx)
+                                  :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
                                   :verified-sender (:sender auth-ctx)))))
-        ;; Vector H1 / Prism L1: route read voucher charges atomically through reserve -> commit
-        ;; under cross-stack lock so reads enforce exact cross-stack spend & seq conservation too!
         commit-voucher-direct! (fn [op auth-ctx mres]
                                  (when (and (= :enforce (:metering-mode meter-policy))
                                             (:voucher-verified? mres)
                                             (pos? (long (or (:charged-ech mres) 0)))
                                             (map? (:voucher auth-ctx))
-                                            (fn? voucher-step-fn))
+                                            (or unified-pl? (fn? voucher-step-fn)))
                                    (let [v (:voucher auth-ctx)
-                                         dac-id (extract-voucher-dac-id v)
-                                         core-sp (or (resolve-channel-pre-spent subnet-st dac-id) 0)
-                                         charged (long (:charged-ech mres))
-                                         r (with-lock
-                                             #(voucher-step-fn
-                                               (fn [vst]
-                                                 (let [[vst1 res1]
-                                                       (reserve-storage-voucher
-                                                        vst (read-g)
-                                                        {:op op
-                                                         :voucher v
-                                                         :req-id (:req-id auth-ctx)
-                                                         :charge-amount charged
-                                                         :core-spent core-sp
-                                                         :verified-sender (:sender auth-ctx)
-                                                         :require-verified-sender? paid-reads?}
-                                                        v-opts)]
-                                                   (if-not (:ok? res1)
-                                                     [vst1 res1]
-                                                     (commit-storage-voucher vst1 (:reserve-id res1) v-opts))))))]
+                                         r (step-ledger!
+                                            {:op :reserve-and-commit-storage
+                                             :req {:op op :voucher v :req-id (:req-id auth-ctx)
+                                                   :charge-amount (long (:charged-ech mres))
+                                                   :core-spent (or (resolve-channel-pre-spent subnet-st (extract-voucher-dac-id v)) 0)
+                                                   :verified-sender (:sender auth-ctx) :require-verified-sender? paid-reads?}
+                                             :opts v-opts})]
                                      (if (and (map? r) (not (:ok? r)))
-                                       (assoc r :diagnose (or (:diagnose r)
-                                                              (diag-fx :voucher-commit-failed {:op op :error (:error r)})))
+                                       (assoc r :diagnose (or (:diagnose r) (diag-fx :voucher-commit-failed {:op op :error (:error r)})))
                                        r))))
-        has-gw? (and (fn? gw-step-fn) (fn? gw-read-fn) (some? (read-g)))
+        has-gw? (and (or unified-pl? (and (fn? gw-step-fn) (fn? gw-read-fn)))
+                     (some? (read-g)))
+        mk-mev (fn [op sender cid sz sub vchk extra]
+                 (merge {:op op :sender sender :cid cid :bytes-count sz :subnet sub
+                         :voucher-balance (:balance vchk) :voucher-present? (:present? vchk) :voucher-verified? (:ok? vchk)}
+                        extra))
+        run-blob-write (fn [op p auth-ctx verified-sender cid raw-bytes sz on-success-fn]
+                         (let [mt (or (:media-type p) (:media_type p) "application/octet-stream")
+                               vchk (check-voucher op auth-ctx)]
+                           (run-storage-write-with-enforce-reserve
+                            {:op op :auth-ctx auth-ctx :meter-policy meter-policy
+                             :meter-step-fn meter-step-fn :ledger-step-fn step-ledger! :voucher-opts v-opts
+                             :mev (mk-mev op verified-sender cid sz (or (:subnet p) sid-default) vchk nil)
+                             :core-spent (or (resolve-channel-pre-spent subnet-st (:dac-id vchk)) 0)
+                             :write-fn #(submit-event-fn
+                                         (cond-> {:type :publish-blob :sender verified-sender
+                                                  :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
+                                                  :now-ms (now-fn)}
+                                           (map? rot-reg) (assoc :rotation-registry rot-reg)))
+                             :on-success-fn on-success-fn
+                             :on-failure-fn (fn [wres] {:ok? false :error (or (:error wres) :blob-put-failed)})})))
         handlers
-        {:relay-send
-         (fn [p]
-           (if-not (fn? relay-step-fn)
-             {:ok? false :error :relay-unavailable}
-             (relay-step-fn :relay-send p (now-fn))))
+        (merge
+         (into {} (map (fn [op] [op (fn [p] (if (fn? relay-step-fn) (relay-step-fn op p (now-fn)) {:ok? false :error :relay-unavailable}))]))
+               [:relay-send :relay-poll :relay-ack])
+         {:chain-state
+          (fn [p]
+            (if (fn? chain-state-fn)
+              (chain-state-fn p cur-ep)
+              {:ok? true :data {:epoch cur-ep :snapshots [] :runtime (or runtime-name "bitecho")}}))
 
-         :relay-poll
-         (fn [p]
-           (if-not (fn? relay-step-fn)
-             {:ok? false :error :relay-unavailable}
-             (relay-step-fn :relay-poll p (now-fn))))
+          :statusz
+          (fn [_]
+            (let [m-sum (transport-rpc/storage-metering-status-summary (read-m) meter-policy (read-v))
+                  base-payload (if (fn? statusz-fn)
+                                 (statusz-fn m-sum cur-ep)
+                                 {:role (name (or node-role :relay))
+                                  :epoch cur-ep
+                                  :runtime (or runtime-name "bitecho")})
+                  payload (if (and (map? base-payload)
+                                   (not (contains? base-payload :storage_rpc_metering))
+                                   (not (contains? base-payload "storage_rpc_metering")))
+                            (assoc base-payload :storage_rpc_metering m-sum)
+                            base-payload)]
+              {:ok? true :data payload}))
 
-         :relay-ack
-         (fn [p]
-           (if-not (fn? relay-step-fn)
-             {:ok? false :error :relay-unavailable}
-             (relay-step-fn :relay-ack p (now-fn))))
+          :blob-put
+          (fn [p auth-ctx]
+            (let [raw-bytes (cond
+                              (fressian/bytes? (:bytes p)) (:bytes p)
+                              (string? (or (:bytes-hex p) (:bytes_hex p))) (basalt/hex->bytes (or (:bytes-hex p) (:bytes_hex p)))
+                              (string? (:text p)) (utf8-bytes (:text p)))
+                  verified-sender (:sender auth-ctx)]
+              (cond
+                (not raw-bytes) {:ok? false :error :missing-blob-bytes}
+                (not (fn? submit-event-fn)) {:ok? false :error :subnet-runtime-unavailable}
+                (or (not (string? verified-sender)) (str/blank? verified-sender)) {:ok? false :error :rpc-unverified-sender}
+                :else
+                (let [cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
+                      sz (fressian/count-bytes raw-bytes)]
+                  (run-blob-write :blob-put p auth-ctx verified-sender cid raw-bytes sz
+                                  (fn [wres] (if (fn? blob-put-success-fn)
+                                               (blob-put-success-fn cid sz wres)
+                                               {:ok? true :data {:cid cid :size_bytes sz}})))))))
 
-         :chain-state
-         (fn [p]
-           (if (fn? chain-state-fn)
-             (chain-state-fn p cur-ep)
-             {:ok? true :data {:epoch cur-ep :snapshots [] :runtime (or runtime-name "bitecho")}}))
+          :blob-put-chunk
+          (fn [p auth-ctx]
+            (let [raw-bytes (:bytes p)
+                  cid (when (string? (:cid p)) (str/lower-case (:cid p)))
+                  verified-sender (:sender auth-ctx)]
+              (cond
+                (not (and (fressian/bytes? raw-bytes) cid)) {:ok? false :error :invalid-chunk-bytes}
+                (not (fn? submit-event-fn)) {:ok? false :error :subnet-runtime-unavailable}
+                (or (not (string? verified-sender)) (str/blank? verified-sender)) {:ok? false :error :rpc-unverified-sender}
+                :else
+                (let [sz (fressian/count-bytes raw-bytes)]
+                  (run-blob-write :blob-put-chunk p auth-ctx verified-sender cid raw-bytes sz
+                                  (fn [_] {:ok? true :data {:cid cid :stored? true :bytes_received sz}}))))))
 
-         :statusz
-         (fn [_]
-           (let [m-sum (transport-rpc/storage-metering-status-summary (read-m) meter-policy (read-v))
-                 base-payload (if (fn? statusz-fn)
-                                (statusz-fn m-sum cur-ep)
-                                {:role (name (or node-role :relay))
-                                 :epoch cur-ep
-                                 :runtime (or runtime-name "bitecho")})
-                 payload (if (and (map? base-payload)
-                                  (not (contains? base-payload :storage_rpc_metering))
-                                  (not (contains? base-payload "storage_rpc_metering")))
-                           (assoc base-payload :storage_rpc_metering m-sum)
-                           base-payload)]
-             {:ok? true :data payload}))
+          :blob-get-chunk
+          (fn [p auth-ctx]
+            (let [raw-cid (or (:cid p) (get p "cid"))
+                  cid (or (core-infra/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
+                  raw-off (:offset p)
+                  raw-len (:length p)
+                  off-valid? (or (nil? raw-off) (schema/nat-int-val? raw-off))
+                  len-valid? (or (nil? raw-len) (schema/nat-int-val? raw-len))]
+              (if-not (and off-valid? len-valid?)
+                {:ok? false :error :invalid-chunk-range
+                 :diagnose (diag-fx :invalid-chunk-range {:offset raw-off :length raw-len})}
+                (let [offset (if (some? raw-off) (long raw-off) 0)
+                      length (if (some? raw-len) (long raw-len) transport-rpc/max-blob-chunk-bytes)
+                      resolved (when (and (fn? resolve-cid-blob-fn) cid) (resolve-cid-blob-fn cid))
+                      blob (or (when (:ok? resolved) (:blob resolved))
+                               (when (and (map? subnet-st) cid)
+                                 (or (get-in subnet-st [:data :blobs :entries cid])
+                                     (get-in subnet-st [:blobs cid]))))
+                      raw-bytes (or (:blob/bytes blob) (:bytes blob) (:bytes resolved))]
+                  (if-not (fressian/bytes? raw-bytes)
+                    {:ok? false :error :not-found}
+                    (let [total (fressian/count-bytes raw-bytes)
+                          start (min total (max 0 offset))
+                          end (min total (+ start (min (max 0 length) transport-rpc/max-blob-chunk-bytes)))
+                          slice (default-slice-bytes raw-bytes start end)
+                          slice-len (fressian/count-bytes slice)
+                          pub-cids (or (when (fn? public-blob-cids-fn) (public-blob-cids-fn subnet-st meter-policy))
+                                       (:public-blob-cids config)
+                                       (:public-blob-cids meter-policy)
+                                       #{})
+                          vchk (check-voucher :blob-get-chunk auth-ctx)
+                          mres (meter-step-fn
+                                #(transport-rpc/reduce-storage-rpc-metering
+                                  %
+                                  (mk-mev :blob-get-chunk (or (:sender auth-ctx) "anon") cid slice-len (or (:subnet p) sid-default) vchk
+                                          {:public-web-allowlisted? (contains? (set pub-cids) (str/lower-case (str cid)))})
+                                  meter-policy))]
+                      (if-not (:ok? mres)
+                        (fail-with-diag mres :storage-voucher-insufficient)
+                        (let [cres (commit-voucher-direct! :blob-get-chunk auth-ctx mres)]
+                          (if (and (map? cres) (false? (:ok? cres)))
+                            (fail-with-diag cres :voucher-commit-failed)
+                            (let [mt (or (:media-type resolved)
+                                         (transport-rpc/normalize-blob-media-type blob))
+                                  base-data {:cid cid
+                                             :offset start
+                                             :length slice-len
+                                             :total_bytes total
+                                             :total-bytes total
+                                             :media_type mt
+                                             :media-type mt
+                                             :bytes slice}]
+                              {:ok? true
+                               :data (if (fn? blob-get-chunk-extra-fn)
+                                       (merge base-data (blob-get-chunk-extra-fn slice end total))
+                                       base-data)}))))))))))
 
-         :blob-put
-         (fn [p auth-ctx]
-           (let [raw-bytes (cond
-                             (fressian/bytes? (:bytes p)) (:bytes p)
-                             (string? (or (:bytes-hex p) (:bytes_hex p)))
-                             (basalt/hex->bytes (or (:bytes-hex p) (:bytes_hex p)))
-                             (string? (:text p)) (utf8-bytes (:text p))
-                             :else nil)
-                 verified-sender (:sender auth-ctx)]
-             (cond
-               (not raw-bytes)
-               {:ok? false :error :missing-blob-bytes}
+          :pointer-put
+          (fn [p auth-ctx]
+            (let [verified-sender (:sender auth-ctx)
+                  raw-ptr (:pointer p)]
+              (cond
+                (not (map? raw-ptr))
+                {:ok? false :error :invalid-pointer}
 
-               (not (fn? submit-event-fn))
-               {:ok? false :error :subnet-runtime-unavailable}
+                (not (fn? submit-event-fn))
+                {:ok? false :error :subnet-runtime-unavailable}
 
-               (or (not (string? verified-sender)) (str/blank? verified-sender))
-               {:ok? false :error :rpc-unverified-sender}
+                (or (not (string? verified-sender)) (str/blank? verified-sender))
+                {:ok? false :error :rpc-unverified-sender}
 
-               :else
-               (let [cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
-                     sz (default-bytes-len raw-bytes)
-                     mt (or (:media-type p) (:media_type p) "application/octet-stream")
-                     vchk (check-voucher :blob-put auth-ctx)
-                     dac-id (:dac-id vchk)
-                     mev {:op :blob-put
-                          :sender verified-sender
-                          :cid cid
-                          :bytes-count sz
-                          :subnet (or (:subnet p) sid-default)
-                          :voucher-balance (:balance vchk)
-                          :voucher-present? (:present? vchk)
-                          :voucher-verified? (:ok? vchk)}]
-                 (run-storage-write-with-enforce-reserve
-                  {:op :blob-put
-                   :auth-ctx auth-ctx
-                   :mev mev
-                   :meter-policy meter-policy
-                   :meter-step-fn meter-step-fn
-                   :voucher-step-fn voucher-step-fn
-                   :gw-read-fn gw-read-fn
-                   :cross-stack-lock-fn with-lock
-                   :voucher-opts v-opts
-                   :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
-                   :write-fn #(submit-event-fn
-                               (cond-> {:type :publish-blob
-                                        :sender verified-sender
-                                        :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
-                                        :now-ms (now-fn)}
-                                 (map? rot-reg) (assoc :rotation-registry rot-reg)))
-                   :on-success-fn (fn [wres]
-                                    (if (fn? blob-put-success-fn)
-                                      (blob-put-success-fn cid sz wres)
-                                      {:ok? true :data {:cid cid :size_bytes sz}}))
-                   :on-failure-fn (fn [wres]
-                                    {:ok? false :error (or (:error wres) :blob-put-failed)})})))))
+                :else
+                (let [ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                      sid (or (:subnet-id p) (:subnet_id p) (:pointer/subnet ptr) sid-default)
+                      signers-by-path (when (map? subnet-st) (subnet/resolve-circle-signers-map subnet-st))
+                      quorum-signers (transport-rpc/extract-quorum-signers-for-pointer
+                                      (:policy subnet-st) ptr {:signers-by-path signers-by-path})]
+                  (if-not (transport-rpc/pointer-sender-authorized?
+                           ptr verified-sender
+                           (cond-> {:quorum-signers quorum-signers}
+                             (map? rot-reg) (assoc :rotation-registry rot-reg)))
+                    {:ok? false :error :unauthorized-pointer-sender}
+                    (let [vchk (check-voucher :pointer-put auth-ctx)
+                          dac-id (:dac-id vchk)
+                          mev (mk-mev :pointer-put verified-sender
+                                      (str (or (:pointer/subnet ptr) sid "") "/" (or (:path p) (:pointer/path ptr) "") "@" (or (:pointer/seq ptr) 0))
+                                      0 (or (:pointer/subnet ptr) sid) vchk nil)]
+                      (run-storage-write-with-enforce-reserve
+                       {:op :pointer-put
+                        :auth-ctx auth-ctx
+                        :mev mev
+                        :meter-policy meter-policy
+                        :meter-step-fn meter-step-fn
+                        :ledger-step-fn step-ledger!
+                        :voucher-opts v-opts
+                        :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
+                        :write-fn (fn []
+                                    (let [now-ms (now-fn)]
+                                      (when (and (fn? hydrate-pointer-fn)
+                                                 (core-infra/pointer-requires-target-blob-hydration? ptr))
+                                        (hydrate-pointer-fn ptr now-ms))
+                                      (submit-event-fn (cond-> {:type :publish-pointer
+                                                                :pointer ptr
+                                                                :sender verified-sender
+                                                                :now-ms now-ms}
+                                                         (map? rot-reg) (assoc :rotation-registry rot-reg)))))
+                        :on-success-fn (fn [wres]
+                                         (if (fn? pointer-put-success-fn)
+                                           (pointer-put-success-fn sid p ptr wres)
+                                           {:ok? true :data {:pointer ptr}}))
+                        :on-failure-fn (fn [wres]
+                                         {:ok? false :error (or (:error wres) :pointer-put-failed)})})))))))
 
-         :blob-put-chunk
-         (fn [p auth-ctx]
-           (let [raw-bytes (:bytes p)
-                 cid (when (string? (:cid p)) (str/lower-case (:cid p)))
-                 verified-sender (:sender auth-ctx)]
-             (cond
-               (not (and (fressian/bytes? raw-bytes) cid))
-               {:ok? false :error :invalid-chunk-bytes}
+          :pointer-get
+          (fn [p]
+            (if (fn? pointer-get-fn)
+              (pointer-get-fn p subnet-st sid-default)
+              (let [path (or (:path p) (get p "path"))
+                    sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) sid-default ""))
+                    ptr (when (and (map? subnet-st) path)
+                          (or (get-in subnet-st [:data :pointers [sid path]])
+                              (get-in subnet-st [:pointers [sid path]])
+                              (get-in subnet-st [:pointers path])))]
+                (if ptr
+                  {:ok? true :data {:pointer ptr}}
+                  {:ok? false :error :not-found}))))
 
-               (not (fn? submit-event-fn))
-               {:ok? false :error :subnet-runtime-unavailable}
+          :pointer-list
+          (fn [p]
+            (if (fn? pointer-list-fn)
+              (pointer-list-fn p subnet-st sid-default)
+              (let [prefix (str (or (:prefix p) ""))
+                    req-sid (or (:subnet-id p) (:subnet_id p))
+                    ptrs (or (get-in subnet-st [:data :pointers]) (:pointers subnet-st) {})
+                    matched (->> ptrs
+                                 (keep (fn [[k v]]
+                                         (let [[ksid kpath] (if (vector? k)
+                                                              [(str (first k)) (str (second k))]
+                                                              [(str (or (:pointer/subnet v) (:subnet-id subnet-st) "")) (str k)])]
+                                           (when (and (or (nil? req-sid) (= (str req-sid) ksid))
+                                                      (str/starts-with? kpath prefix))
+                                             (assoc v :path kpath :subnet ksid)))))
+                                 vec)]
+                {:ok? true :data {:pointers matched :count (count matched)}})))
 
-               (or (not (string? verified-sender)) (str/blank? verified-sender))
-               {:ok? false :error :rpc-unverified-sender}
+          :directory-lookup
+          (fn [p]
+            (if (fn? directory-lookup-fn)
+              (directory-lookup-fn p (now-fn))
+              {:ok? false :error :not-found}))
 
-               :else
-               (let [sz (default-bytes-len raw-bytes)
-                     mt (or (:media-type p) (:media_type p) "application/octet-stream")
-                     vchk (check-voucher :blob-put-chunk auth-ctx)
-                     dac-id (:dac-id vchk)
-                     mev {:op :blob-put-chunk
-                          :sender verified-sender
-                          :cid cid
-                          :bytes-count sz
-                          :subnet (or (:subnet p) sid-default)
-                          :voucher-balance (:balance vchk)
-                          :voucher-present? (:present? vchk)
-                          :voucher-verified? (:ok? vchk)}]
-                 (run-storage-write-with-enforce-reserve
-                  {:op :blob-put-chunk
-                   :auth-ctx auth-ctx
-                   :mev mev
-                   :meter-policy meter-policy
-                   :meter-step-fn meter-step-fn
-                   :voucher-step-fn voucher-step-fn
-                   :gw-read-fn gw-read-fn
-                   :cross-stack-lock-fn with-lock
-                   :voucher-opts v-opts
-                   :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
-                   :write-fn #(submit-event-fn
-                               (cond-> {:type :publish-blob
-                                        :sender verified-sender
-                                        :blob {:blob/cid cid :blob/bytes raw-bytes :blob/media-type mt}
-                                        :now-ms (now-fn)}
-                                 (map? rot-reg) (assoc :rotation-registry rot-reg)))
-                   :on-success-fn (fn [_]
-                                    {:ok? true :data {:cid cid :stored? true :bytes_received sz}})
-                   :on-failure-fn (fn [wres]
-                                    {:ok? false :error (or (:error wres) :blob-put-failed)})})))))
+          :directory-register
+          (fn [p]
+            (if (fn? directory-register-fn)
+              (directory-register-fn p cur-ep (now-fn))
+              {:ok? false :error :directory-register-not-configured}))
 
-         :blob-get-chunk
-         (fn [p auth-ctx]
-           (let [raw-cid (or (:cid p) (get p "cid"))
-                 cid (or (core-infra/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
-                 raw-off (:offset p)
-                 raw-len (:length p)
-                 off-valid? (or (nil? raw-off) (schema/nat-int-val? raw-off))
-                 len-valid? (or (nil? raw-len) (schema/nat-int-val? raw-len))]
-             (if-not (and off-valid? len-valid?)
-               {:ok? false :error :invalid-chunk-range
-                :diagnose (diag-fx :invalid-chunk-range {:offset raw-off :length raw-len})}
-               (let [offset (if (some? raw-off) (long raw-off) 0)
-                     length (if (some? raw-len) (long raw-len) transport-rpc/max-blob-chunk-bytes)
-                     resolved (when (and (fn? resolve-cid-blob-fn) cid) (resolve-cid-blob-fn cid))
-                     blob (or (when (:ok? resolved) (:blob resolved))
-                              (when (and (map? subnet-st) cid)
-                                (or (get-in subnet-st [:data :blobs :entries cid])
-                                    (get-in subnet-st [:blobs cid]))))
-                     raw-bytes (or (:blob/bytes blob) (:bytes blob) (:bytes resolved))]
-                 (if-not (fressian/bytes? raw-bytes)
-                   {:ok? false :error :not-found}
-                   (let [total (default-bytes-len raw-bytes)
-                         start (min total (max 0 offset))
-                         end (min total (+ start (min (max 0 length) transport-rpc/max-blob-chunk-bytes)))
-                         slice (default-slice-bytes raw-bytes start end)
-                         slice-len (default-bytes-len slice)
-                         pub-cids (or (when (fn? public-blob-cids-fn) (public-blob-cids-fn subnet-st meter-policy))
-                                      (:public-blob-cids config)
-                                      (:public-blob-cids meter-policy)
-                                      #{})
-                         vchk (check-voucher :blob-get-chunk auth-ctx)
-                         mres (meter-step-fn
-                               #(transport-rpc/reduce-storage-rpc-metering
-                                 %
-                                 {:op :blob-get-chunk
-                                  :sender (or (:sender auth-ctx) "anon")
-                                  :cid cid
-                                  :bytes-count slice-len
-                                  :subnet (or (:subnet p) sid-default)
-                                  :public-web-allowlisted? (contains? (set pub-cids) (str/lower-case (str cid)))
-                                  :voucher-balance (:balance vchk)
-                                  :voucher-present? (:present? vchk)
-                                  :voucher-verified? (:ok? vchk)}
-                                 meter-policy))]
-                     (if-not (:ok? mres)
-                       (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
-                         (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                       (let [cres (commit-voucher-direct! :blob-get-chunk auth-ctx mres)]
-                         (if (and (map? cres) (false? (:ok? cres)))
-                           (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                             (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                           (let [mt (or (:media-type resolved)
-                                        (transport-rpc/normalize-blob-media-type blob))
-                                 base-data {:cid cid
-                                            :offset start
-                                            :length slice-len
-                                            :total_bytes total
-                                            :total-bytes total
-                                            :media_type mt
-                                            :media-type mt
-                                            :bytes slice}]
-                             {:ok? true
-                              :data (if (fn? blob-get-chunk-extra-fn)
-                                      (merge base-data (blob-get-chunk-extra-fn slice end total))
-                                      base-data)}))))))))))
-
-         :pointer-put
-         (fn [p auth-ctx]
-           (let [verified-sender (:sender auth-ctx)
-                 raw-ptr (:pointer p)]
-             (cond
-               (not (map? raw-ptr))
-               {:ok? false :error :invalid-pointer}
-
-               (not (fn? submit-event-fn))
-               {:ok? false :error :subnet-runtime-unavailable}
-
-               (or (not (string? verified-sender)) (str/blank? verified-sender))
-               {:ok? false :error :rpc-unverified-sender}
-
-               :else
-               (let [ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                     sid (or (:subnet-id p) (:subnet_id p) (:pointer/subnet ptr) sid-default)
-                     signers-by-path (when (map? subnet-st) (subnet/resolve-circle-signers-map subnet-st))
-                     quorum-signers (transport-rpc/extract-quorum-signers-for-pointer
-                                     (:policy subnet-st) ptr {:signers-by-path signers-by-path})]
-                 (if-not (transport-rpc/pointer-sender-authorized?
-                          ptr verified-sender
-                          (cond-> {:quorum-signers quorum-signers}
-                            (map? rot-reg) (assoc :rotation-registry rot-reg)))
-                   {:ok? false :error :unauthorized-pointer-sender}
-                   (let [vchk (check-voucher :pointer-put auth-ctx)
-                         dac-id (:dac-id vchk)
-                         mev {:op :pointer-put
-                              :sender verified-sender
-                              :cid (str (or (:pointer/subnet ptr) sid "") "/" (or (:path p) (:pointer/path ptr) "") "@" (or (:pointer/seq ptr) 0))
-                              :bytes-count 0
-                              :subnet (or (:pointer/subnet ptr) sid)
-                              :voucher-balance (:balance vchk)
-                              :voucher-present? (:present? vchk)
-                              :voucher-verified? (:ok? vchk)}]
-                     (run-storage-write-with-enforce-reserve
-                      {:op :pointer-put
-                       :auth-ctx auth-ctx
-                       :mev mev
-                       :meter-policy meter-policy
-                       :meter-step-fn meter-step-fn
-                       :voucher-step-fn voucher-step-fn
-                       :gw-read-fn gw-read-fn
-                       :cross-stack-lock-fn with-lock
-                       :voucher-opts v-opts
-                       :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
-                       :write-fn (fn []
-                                   (let [now-ms (now-fn)]
-                                     (when (and (fn? hydrate-pointer-fn)
-                                                (core-infra/pointer-requires-target-blob-hydration? ptr))
-                                       (hydrate-pointer-fn ptr now-ms))
-                                     (submit-event-fn (cond-> {:type :publish-pointer
-                                                               :pointer ptr
-                                                               :sender verified-sender
-                                                               :now-ms now-ms}
-                                                        (map? rot-reg) (assoc :rotation-registry rot-reg)))))
-                       :on-success-fn (fn [wres]
-                                        (if (fn? pointer-put-success-fn)
-                                          (pointer-put-success-fn sid p ptr wres)
-                                          {:ok? true :data {:pointer ptr}}))
-                       :on-failure-fn (fn [wres]
-                                        {:ok? false :error (or (:error wres) :pointer-put-failed)})})))))))
-
-         :pointer-get
-         (fn [p]
-           (if (fn? pointer-get-fn)
-             (pointer-get-fn p subnet-st sid-default)
-             (let [path (or (:path p) (get p "path"))
-                   sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) sid-default ""))
-                   ptr (when (and (map? subnet-st) path)
-                         (or (get-in subnet-st [:data :pointers [sid path]])
-                             (get-in subnet-st [:pointers [sid path]])
-                             (get-in subnet-st [:pointers path])))]
-               (if ptr
-                 {:ok? true :data {:pointer ptr}}
-                 {:ok? false :error :not-found}))))
-
-         :pointer-list
-         (fn [p]
-           (if (fn? pointer-list-fn)
-             (pointer-list-fn p subnet-st sid-default)
-             (let [prefix (str (or (:prefix p) ""))
-                   req-sid (or (:subnet-id p) (:subnet_id p))
-                   ptrs (or (get-in subnet-st [:data :pointers]) (:pointers subnet-st) {})
-                   matched (->> ptrs
-                                (keep (fn [[k v]]
-                                        (let [[ksid kpath] (if (vector? k)
-                                                             [(str (first k)) (str (second k))]
-                                                             [(str (or (:pointer/subnet v) (:subnet-id subnet-st) "")) (str k)])]
-                                          (when (and (or (nil? req-sid) (= (str req-sid) ksid))
-                                                     (str/starts-with? kpath prefix))
-                                            (assoc v :path kpath :subnet ksid)))))
-                                vec)]
-               {:ok? true :data {:pointers matched :count (count matched)}})))
-
-         :directory-lookup
-         (fn [p]
-           (if (fn? directory-lookup-fn)
-             (directory-lookup-fn p (now-fn))
-             {:ok? false :error :not-found}))
-
-         :directory-register
-         (fn [p]
-           (if (fn? directory-register-fn)
-             (directory-register-fn p cur-ep (now-fn))
-             {:ok? false :error :directory-register-not-configured}))
-
-         :datalog-query
-         (fn [p auth-ctx]
-           (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
-                           (when (or (:where p) (:subnet-id p)) p))
-                 parsed (cap-dl/parse-datalog-rpc-query raw-q)
-                 eff-role (or node-role :relay)
-                 now-ms (let [raw-t (:now-ms auth-ctx)]
-                          (if (schema/safe-long-int? raw-t) (long raw-t) (long (now-fn))))
-                 gw-payment (let [pm (or (:payment p) (get p "payment") (:payment auth-ctx))]
-                              (when (map? pm) pm))
-                 cur-ep-gw (max cur-ep (long (or (:epoch subnet-st) (:finalized-epoch subnet-st) 0)))
-                 gw-adm (when (and gw-payment has-gw?)
-                          (let [norm-pm (service-gw/normalize-wire-payment gw-payment)
-                                ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
-                                ar (with-lock
-                                     #(let [cur-gw (read-g)
-                                            cur-v (read-v)
-                                            svc-mode (get-in cur-gw [:services service-gw/native-datalog-service-id :settlement-mode])
-                                            raw-meta (service-gw/resolve-local-channel-meta
-                                                      subnet-st ch-id cur-ep-gw
-                                                      (cond-> {:sender (:sender auth-ctx)
-                                                               :settlement-mode svc-mode
-                                                               :require-explicit-holder? true}
-                                                        (map? rot-reg) (assoc :rotation-registry rot-reg)))
-                                            ;; Bug #9a: adjust channel-raw-cap by storage spent+reserved + check cross-stack seq HWM!
-                                            ch-meta (cross-stack-gateway-channel-meta cur-v raw-meta)
-                                            pay-seq (get-in norm-pm [:caller-auth :seq])
-                                            seq-replay? (and (string? ch-id)
-                                                             (schema/pos-int-val? pay-seq)
-                                                             (not (cross-stack-seq-fresh? cur-v ch-id pay-seq)))]
-                                        (if seq-replay?
-                                          {:ok? false
-                                           :error :rpc-voucher-replay
-                                           :diagnose (diag-fx :rpc-voucher-replay {:channel-id ch-id :seq pay-seq})}
-                                          (let [prior-gw (long (or (get-in cur-gw [:channel-hwm ch-id :spent]) 0))
-                                                gw-res (active-gw-reserved cur-gw ch-id)
-                                                rem-bal (max 0 (- (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
-                                                                     (max (long (or (:channel-spent ch-meta) 0)) prior-gw))
-                                                                  gw-res))]
-                                            (gw-step-fn
-                                             (fn [g]
-                                               (let [r (service-gw/admit-native-datalog-gateway-request
-                                                        g (cond-> {:sender (:sender auth-ctx)
-                                                                   :req-id (or (:req-id auth-ctx) (str "dl-" now-ms))
-                                                                   :payload (dissoc p :payment "payment")
-                                                                   :current-epoch cur-ep-gw
-                                                                   :now-ms now-ms
-                                                                   :channel-id ch-id
-                                                                   :channel-cap (:channel-cap ch-meta)
-                                                                   :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                                                   :faucet-dac? (:faucet-dac? ch-meta)
-                                                                   :payment norm-pm
-                                                                   :require-pqc-identity? (boolean (:require-pqc-identity? config))}
-                                                            (map? rot-reg) (assoc :rotation-registry rot-reg)
-                                                            (some? (:channel-raw-cap ch-meta))
-                                                            (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
-                                                                   :channel-spent (long (or (:channel-spent ch-meta) 0)))))]
-                                                 [(:gateway r) (assoc r :channel-meta ch-meta :remaining-balance rem-bal)])))))))]
+          :datalog-query
+          (fn [p auth-ctx]
+            (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
+                            (when (or (:where p) (:subnet-id p)) p))
+                  parsed (cap-dl/parse-datalog-rpc-query raw-q)
+                  eff-role (or node-role :relay)
+                  now-ms (let [raw-t (:now-ms auth-ctx)]
+                           (if (schema/safe-long-int? raw-t) (long raw-t) (long (now-fn))))
+                  gw-payment (let [pm (or (:payment p) (get p "payment") (:payment auth-ctx))]
+                               (when (map? pm) pm))
+                  cur-ep-gw (max cur-ep (long (or (:epoch subnet-st) (:finalized-epoch subnet-st) 0)))
+                  gw-adm (when (and gw-payment has-gw?)
+                           (let [norm-pm (service-gw/normalize-wire-payment gw-payment)
+                                 ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
+                                 ar (step-ledger!
+                                     {:op :admit-gateway
+                                      :subnet-st subnet-st
+                                      :cur-ep cur-ep-gw
+                                      :now-ms now-ms
+                                      :sender (:sender auth-ctx)
+                                      :req-id (:req-id auth-ctx)
+                                      :payload p
+                                      :norm-pm norm-pm
+                                      :ch-id ch-id
+                                      :rot-reg rot-reg
+                                      :config config})]
                             ;; Vector M2: fail closed & release reserve if reserve WAL persistence returns {:ok? false}!
-                            (if (and (fn? gw-wal-fn) (seq (:effects ar)))
-                              (let [wr (gw-wal-fn (:effects ar))]
-                                (if (and (map? wr) (false? (:ok? wr)))
-                                  (do
-                                    (when (:lease-id ar)
-                                      (with-lock
-                                        #(gw-step-fn
-                                          (fn [g]
-                                            (let [rel (service-gw/complete-native-datalog-gateway-request
-                                                       g {:lease-id (:lease-id ar)
-                                                          :generation (:generation ar)
-                                                          :ok? false
-                                                          :error :rpc-wal-write-failed
-                                                          :now-ms now-ms
-                                                          :current-epoch cur-ep-gw})]
-                                              [(:gateway rel) rel])))))
-                                    {:ok? false
-                                     :error :rpc-wal-write-failed
-                                     :diagnose (diag-fx :rpc-wal-write-failed {:phase :reserve :lease-id (:lease-id ar) :detail (:error wr)})})
-                                  ar))
-                              ar)))
-                 gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
-                 vchk (if gw-adm
-                        {:ok? gw-paid? :present? gw-paid? :balance (long (or (:remaining-balance gw-adm) 0))}
-                        (check-voucher :datalog-query auth-ctx))
-                 paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
-                 finish-gw! (fn [out-res]
-                              (if-not (and gw-paid? (:lease-id gw-adm))
-                                out-res
-                                (let [comp-now-ms (let [rc (:complete-now-ms auth-ctx)
-                                                        rn (:now-ms auth-ctx)]
-                                                    (cond
-                                                      (schema/safe-long-int? rc) (long rc)
-                                                      (schema/safe-long-int? rn) (long rn)
-                                                      :else (long (now-fn))))
-                                      cr (with-lock
-                                           #(gw-step-fn
-                                             (fn [g]
-                                               (let [r (service-gw/complete-native-datalog-gateway-request
-                                                        g (cond-> {:lease-id (:lease-id gw-adm)
-                                                                   :generation (:generation gw-adm)
-                                                                   :ok? (true? (:ok? out-res))
-                                                                   :result (:data out-res)
-                                                                   :error (:error out-res)
-                                                                   :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
-                                                                   :now-ms comp-now-ms
-                                                                   :current-epoch cur-ep-gw
-                                                                   :claim-deadline-epoch (max cur-ep-gw
-                                                                                              (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch])
-                                                                                                             (+ cur-ep-gw 100)))))}
-                                                            (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn)))]
-                                                 [(:gateway r) r]))))
-                                      wal-res (when (and (fn? gw-wal-fn) (seq (:effects cr)))
-                                                (gw-wal-fn (:effects cr)))
-                                      wal-failed? (and (map? wal-res) (false? (:ok? wal-res)))]
-                                  (if (:ok? out-res)
-                                    (cond
-                                      wal-failed?
-                                      {:ok? false
-                                       :error :rpc-wal-write-failed
-                                       :diagnose (diag-fx :rpc-wal-write-failed {:phase :commit :lease-id (:lease-id gw-adm) :detail (:error wal-res)})}
+                             (if (and (fn? gw-wal-fn) (seq (:effects ar)))
+                               (let [wr (gw-wal-fn (:effects ar))]
+                                 (if (and (map? wr) (false? (:ok? wr)))
+                                   (do
+                                     (when (:lease-id ar)
+                                       (step-ledger!
+                                        {:op :complete-gateway
+                                         :req {:lease-id (:lease-id ar)
+                                               :generation (:generation ar)
+                                               :ok? false
+                                               :error :rpc-wal-write-failed
+                                               :now-ms now-ms
+                                               :current-epoch cur-ep-gw}}))
+                                     {:ok? false
+                                      :error :rpc-wal-write-failed
+                                      :diagnose (diag-fx :rpc-wal-write-failed {:phase :reserve :lease-id (:lease-id ar) :detail (:error wr)})})
+                                   ar))
+                               ar)))
+                  gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
+                  vchk (if gw-adm
+                         {:ok? gw-paid? :present? gw-paid? :balance (long (or (:remaining-balance gw-adm) 0))}
+                         (check-voucher :datalog-query auth-ctx))
+                  paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
+                  finish-gw! (fn [out-res]
+                               (if-not (and gw-paid? (:lease-id gw-adm))
+                                 out-res
+                                 (let [comp-now-ms (let [rc (:complete-now-ms auth-ctx)
+                                                         rn (:now-ms auth-ctx)]
+                                                     (cond
+                                                       (schema/safe-long-int? rc) (long rc)
+                                                       (schema/safe-long-int? rn) (long rn)
+                                                       :else (long (now-fn))))
+                                       cr (step-ledger!
+                                           {:op :complete-gateway
+                                            :req (cond-> {:lease-id (:lease-id gw-adm)
+                                                          :generation (:generation gw-adm)
+                                                          :ok? (true? (:ok? out-res))
+                                                          :result (:data out-res)
+                                                          :error (:error out-res)
+                                                          :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
+                                                          :now-ms comp-now-ms
+                                                          :current-epoch cur-ep-gw
+                                                          :claim-deadline-epoch (max cur-ep-gw
+                                                                                     (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch])
+                                                                                                    (+ cur-ep-gw 100)))))}
+                                                   (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn))})
+                                       wal-res (when (and (fn? gw-wal-fn) (seq (:effects cr)))
+                                                 (gw-wal-fn (:effects cr)))
+                                       wal-failed? (and (map? wal-res) (false? (:ok? wal-res)))]
+                                   (if (:ok? out-res)
+                                     (cond
+                                       wal-failed?
+                                       {:ok? false
+                                        :error :rpc-wal-write-failed
+                                        :diagnose (diag-fx :rpc-wal-write-failed {:phase :commit :lease-id (:lease-id gw-adm) :detail (:error wal-res)})}
 
-                                      (:ok? cr)
-                                      (assoc out-res :settlement-receipt (:settlement-receipt cr))
+                                       (:ok? cr)
+                                       (assoc out-res :settlement-receipt (:settlement-receipt cr))
 
-                                      :else
-                                      (cond-> {:ok? false :error (or (:error cr) :rpc-settlement-failed)}
-                                        (:diagnose cr) (assoc :diagnose (:diagnose cr))))
-                                    out-res))))
-                 trusted-ip (or (:trusted-socket-addr auth-ctx) trusted-socket-addr-default)
-                 hmac-salt (when (fn? hmac-salt-fn) (hmac-salt-fn))]
-             (cond
-               (and gw-adm (:cached? gw-adm))
-               {:ok? true :data (:result gw-adm) :settlement-receipt (:settlement-receipt gw-adm)}
+                                       :else
+                                       (fail-with-diag cr :rpc-settlement-failed))
+                                     out-res))))
+                  trusted-ip (or (:trusted-socket-addr auth-ctx) trusted-socket-addr-default)
+                  hmac-salt (when (fn? hmac-salt-fn) (hmac-salt-fn))]
+              (cond
+                (and gw-adm (:cached? gw-adm))
+                {:ok? true :data (:result gw-adm) :settlement-receipt (:settlement-receipt gw-adm)}
 
-               (and gw-adm (not (:ok? gw-adm)))
-               (cond-> {:ok? false :error (or (:error gw-adm) :rpc-payment-rejected)}
-                 (:diagnose gw-adm) (assoc :diagnose (:diagnose gw-adm)))
+                (and gw-adm (not (:ok? gw-adm)))
+                (fail-with-diag gw-adm :rpc-payment-rejected)
 
-               (not (:ok? parsed))
-               (finish-gw! {:ok? false :error (:error parsed)})
+                (not (:ok? parsed))
+                (finish-gw! {:ok? false :error (:error parsed)})
 
-               :else
-               (let [q (:q parsed)
-                     map-q? (map? q)
-                     ri-src (when-not map-q?
-                              (let [base (or subnet-st {})]
-                                (if (and (empty? (:pointers base))
-                                         (map? (get-in base [:data :pointers])))
-                                  (assoc base :pointers (get-in base [:data :pointers]))
-                                  base)))
-                     ri (when-not map-q? (read-index/ensure-read-index ri-src))
-                     datoms (if map-q?
-                              (vec (or (:mode-b-datoms config)
-                                       (:mode-b-datoms subnet-st)
-                                       (get-in subnet-st [:data :mode-b-datoms])
-                                       []))
-                              (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
-                     scan-q (if map-q? q {:where []})
-                     proofs-by-cid (or (:mode-b-proofs-by-cid config)
-                                       (:mode-b-proofs-by-cid subnet-st)
-                                       (get-in subnet-st [:data :mode-b-proofs-by-cid])
-                                       {})
-                     qc (or (:chain-state-qc config)
-                            (:chain-state-qc subnet-st)
-                            (get-in subnet-st [:data :chain-state-qc]))
-                     srv-sub (or (:subnet-id config) sid-default "global")
-                     basis (assoc (or (:mode-b-basis config)
-                                      (:mode-b-basis subnet-st)
-                                      {:epoch cur-ep})
-                                  :subnet-id srv-sub)
-                     dl-req {:node-role eff-role
-                             :verified-sender (:sender auth-ctx)
-                             :trusted-socket-addr trusted-ip
-                             :query scan-q
-                             :datoms datoms
-                             :proofs-by-cid proofs-by-cid
-                             :basis basis
-                             :chain-state-qc qc
-                             :paid? paid?
-                             :voucher-balance (when paid? (long (or (:balance vchk) 0)))
-                             :now-ms now-ms
-                             :now-ms-fn now-fn
-                             :hmac-salt hmac-salt
-                             :limits (:datalog-limits config)
-                             :ech-cost-opts (:datalog-ech-cost-opts config)
-                             :require-paid? (boolean (:datalog-require-paid? config))}
-                     run-res (if (fn? dl-run-fn)
-                               (dl-run-fn dl-req config)
-                               {:ok? false :error :datalog-runner-unavailable})]
-                 (if-not (:ok? run-res)
-                   (finish-gw! {:ok? false
-                                :error (or (:error run-res) :datalog-query-failed)
-                                :data (select-keys run-res [:fuel-used :scanned])})
-                   (let [cres (when (and paid? (not gw-paid?) (pos? (long (or (:charged-ech run-res) 0))))
-                                (let [mev {:op :datalog-query
-                                           :sender (or (:sender auth-ctx) "anon")
-                                           :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
-                                           :bytes-count (long (or (:fuel-used run-res) 0))
-                                           :charge-ech (:charged-ech run-res)
-                                           :subnet (:subnet-id basis)
-                                           :voucher-balance (:balance vchk)
-                                           :voucher-present? (:present? vchk)
-                                           :voucher-verified? (:ok? vchk)}
-                                      cm (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? true)))]
-                                  (commit-voucher-direct! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))]
-                     (if (and (map? cres) (false? (:ok? cres)))
-                       (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
-                         (:diagnose cres) (assoc :diagnose (:diagnose cres)))
-                       (let [max-res (long (max 1 (or (:max-datalog-results config) (if paid? 4096 256))))]
-                         (if map-q?
-                           (let [d0 (:data run-res)
-                                 rows (vec (or (:results d0) (:tuples d0) []))
-                                 trunc? (> (count rows) max-res)
-                                 capped (if trunc? (subvec rows 0 max-res) rows)
-                                 d1 (cond-> (-> d0
-                                                (assoc-in [:basis :subnet-id] srv-sub)
-                                                (assoc :count (count capped)
-                                                       :total-count (count rows)
-                                                       :truncated? trunc?))
-                                      (contains? d0 :results) (assoc :results capped)
-                                      (contains? d0 :tuples) (assoc :tuples capped))]
-                             (finish-gw! {:ok? true :data d1}))
-                           (let [qres (if (fn? dl-query-fn)
-                                        (dl-query-fn (:db ri) q paid?)
-                                        (try
-                                          (dq/q (:db ri) q {:allow-partial? true
-                                                            :allow-full-scan? paid?
-                                                            :now-ms-fn now-fn
-                                                            :timeout-ms (long (or (get-in config [:datalog-limits :max-eval-ms]) 5000))})
-                                          (catch #?(:clj Exception :cljs :default) _
-                                            {:ok? false :error :invalid-datalog-query})))]
-                             (if (:ok? qres)
-                               (let [all-rows (vec (:results qres))
-                                     trunc? (> (count all-rows) max-res)
-                                     rows (if trunc? (subvec all-rows 0 max-res) all-rows)
-                                     out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
-                                 (finish-gw! {:ok? true
-                                              :data {:results rows
-                                                     :count (count rows)
-                                                     :total-count (count all-rows)
-                                                     :truncated? trunc?
-                                                     :basis out-basis
-                                                     :fuel-used (:fuel-used run-res)
-                                                     :scanned (:scanned run-res)}}))
-                               (finish-gw! {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))))
+                :else
+                (let [q (:q parsed)
+                      map-q? (map? q)
+                      ri-src (when-not map-q?
+                               (let [base (or subnet-st {})]
+                                 (if (and (empty? (:pointers base))
+                                          (map? (get-in base [:data :pointers])))
+                                   (assoc base :pointers (get-in base [:data :pointers]))
+                                   base)))
+                      ri (when-not map-q? (read-index/ensure-read-index ri-src))
+                      datoms (if map-q?
+                               (vec (cfg-or-sub config subnet-st :mode-b-datoms []))
+                               (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
+                      scan-q (if map-q? q {:where []})
+                      proofs-by-cid (cfg-or-sub config subnet-st :mode-b-proofs-by-cid {})
+                      qc (cfg-or-sub config subnet-st :chain-state-qc nil)
+                      srv-sub (or (:subnet-id config) sid-default "global")
+                      basis (assoc (or (:mode-b-basis config) (:mode-b-basis subnet-st) {:epoch cur-ep}) :subnet-id srv-sub)
+                      dl-req {:node-role eff-role
+                              :verified-sender (:sender auth-ctx)
+                              :trusted-socket-addr trusted-ip
+                              :query scan-q
+                              :datoms datoms
+                              :proofs-by-cid proofs-by-cid
+                              :basis basis
+                              :chain-state-qc qc
+                              :paid? paid?
+                              :voucher-balance (when paid? (long (or (:balance vchk) 0)))
+                              :now-ms now-ms
+                              :now-ms-fn now-fn
+                              :hmac-salt hmac-salt
+                              :limits (:datalog-limits config)
+                              :ech-cost-opts (:datalog-ech-cost-opts config)
+                              :require-paid? (boolean (:datalog-require-paid? config))}
+                      run-res (if (fn? dl-run-fn)
+                                (dl-run-fn dl-req config)
+                                {:ok? false :error :datalog-runner-unavailable})]
+                  (if-not (:ok? run-res)
+                    (finish-gw! {:ok? false
+                                 :error (or (:error run-res) :datalog-query-failed)
+                                 :data (select-keys run-res [:fuel-used :scanned])})
+                    (let [cres (when (and paid? (not gw-paid?) (pos? (long (or (:charged-ech run-res) 0))))
+                                 (let [mev (mk-mev :datalog-query (or (:sender auth-ctx) "anon")
+                                                   (str "datalog:" (or (:req-id auth-ctx) now-ms))
+                                                   (long (or (:fuel-used run-res) 0)) (:subnet-id basis) vchk
+                                                   {:charge-ech (:charged-ech run-res)})
+                                       cm (meter-step-fn #(transport-rpc/reduce-storage-rpc-metering % mev (assoc meter-policy :commit? true)))]
+                                   (commit-voucher-direct! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))]
+                      (if (and (map? cres) (false? (:ok? cres)))
+                        (fail-with-diag cres :voucher-commit-failed)
+                        (let [max-res (long (max 1 (or (:max-datalog-results config) (if paid? 4096 256))))
+                              cap-rows (fn [rows]
+                                         (let [trunc? (> (count rows) max-res)
+                                               capped (if trunc? (subvec rows 0 max-res) rows)]
+                                           {:rows capped :count (count capped) :total-count (count rows) :truncated? trunc?}))]
+                          (if map-q?
+                            (let [d0 (:data run-res)
+                                  {:keys [rows] :as cr} (cap-rows (vec (or (:results d0) (:tuples d0) [])))
+                                  d1 (cond-> (merge (assoc-in d0 [:basis :subnet-id] srv-sub)
+                                                    (select-keys cr [:count :total-count :truncated?]))
+                                       (contains? d0 :results) (assoc :results rows)
+                                       (contains? d0 :tuples) (assoc :tuples rows))]
+                              (finish-gw! {:ok? true :data d1}))
+                            (let [qres (if (fn? dl-query-fn)
+                                         (dl-query-fn (:db ri) q paid?)
+                                         (try
+                                           (dq/q (:db ri) q {:allow-partial? true
+                                                             :allow-full-scan? paid?
+                                                             :now-ms-fn now-fn
+                                                             :timeout-ms (long (or (get-in config [:datalog-limits :max-eval-ms]) 5000))})
+                                           (catch #?(:clj Exception :cljs :default) _
+                                             {:ok? false :error :invalid-datalog-query})))]
+                              (if (:ok? qres)
+                                (let [{:keys [rows] :as cr} (cap-rows (vec (:results qres)))]
+                                  (finish-gw! {:ok? true
+                                               :data (merge (select-keys cr [:count :total-count :truncated?])
+                                                            {:results rows
+                                                             :basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)
+                                                             :fuel-used (:fuel-used run-res)
+                                                             :scanned (:scanned run-res)})}))
+                                (finish-gw! {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))))
 
-         :capability-invoke
-         (fn [p]
-           (if (fn? capability-invoke-fn)
-             (capability-invoke-fn p subnet-st sid-default)
-             {:ok? false :error :capability-invoke-not-configured}))}]
+          :capability-invoke
+          (fn [p]
+            (if (fn? capability-invoke-fn)
+              (capability-invoke-fn p subnet-st sid-default)
+              {:ok? false :error :capability-invoke-not-configured}))})]
     (merge (cond-> {:paid-reads-enabled? paid-reads?
                     :require-verified-sender? paid-reads?
                     :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
@@ -1048,7 +974,14 @@
                     :trusted-dac-anchors trusted-anchors
                     :revoked-dacs revoked-dacs
                     :voucher-ledger-read-fn read-v
-                    :voucher-charge-fn (when (fn? voucher-step-fn) voucher-step-fn)
+                    :voucher-charge-fn (or (when (fn? voucher-step-fn) voucher-step-fn)
+                                           (when unified-pl?
+                                             (fn [rf]
+                                               (payment-ledger-step-fn
+                                                (fn [l]
+                                                  (let [l0 (or l (init-payment-ledger))
+                                                        [v' r] (rf (ensure-voucher-st (:voucher l0)))]
+                                                    [(assoc l0 :voucher v') r]))))))
                     :handlers handlers}
              (map? rot-reg) (assoc :rotation-registry rot-reg))
            extra-ctx)))

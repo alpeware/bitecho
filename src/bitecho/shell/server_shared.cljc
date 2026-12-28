@@ -657,6 +657,18 @@
                        (dissoc cold :ok? :cid :blob))
                 {:ok? false :error :missing-blob :cid ncid}))))))))
 
+(defn payment-ledger-ctx-opts
+  "Builds unified `:payment-ledger-*` or legacy split `:voucher-*`/`:gw-*` adapter map for `build-server-rpc-ctx`."
+  [pl-atom voucher-atom gw-atom wrap-step-fn]
+  (let [step (or wrap-step-fn (fn [a] #(step-atom-pair! a %)))]
+    (if pl-atom
+      {:payment-ledger-step-fn (step pl-atom)
+       :payment-ledger-read-fn #(deref pl-atom)}
+      {:voucher-step-fn (step voucher-atom)
+       :voucher-read-fn #(deref voucher-atom)
+       :gw-step-fn (when gw-atom #(step-atom-pair! gw-atom %))
+       :gw-read-fn (when gw-atom #(deref gw-atom))})))
+
 (defn maybe-init-native-datalog-service-gateway!
   "Cross-platform BIP-057 Phase 3 opt-in native `:datalog-query` service gateway initializer.
    Strictly default-OFF: returns `nil` unless `:enable-datalog-service-gateway?` is `true`."
@@ -713,10 +725,14 @@
 
 (defn handle-stun-datagram!
   "Cross-platform RFC 5389 UDP STUN Binding datagram handler with per-subnet rate limiting and Rule 5 callbacks."
-  [limiter-atom req-bytes peer-ip peer-port now-ms {:keys [send-response! on-rate-limited! on-invalid! on-send-error!]}]
+  [limiter-target req-bytes peer-ip peer-port now-ms {:keys [send-response! on-rate-limited! on-invalid! on-send-error!]}]
   (let [subnet-key (dns-proto/ip->subnet-key peer-ip)
-        allowed? (step-atom-pair! limiter-atom (fn [st] (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
-                                                          [(:state r) (:allowed? r)])))]
+        step-fn (fn [st]
+                  (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
+                    [(:state r) (:allowed? r)]))
+        allowed? (if (fn? limiter-target)
+                   (limiter-target step-fn)
+                   (step-atom-pair! limiter-target step-fn))]
     (if-not allowed?
       (when on-rate-limited! (on-rate-limited! subnet-key))
       (let [res (stun-proto/handle-stun-binding-request req-bytes {:ip peer-ip :port peer-port})]

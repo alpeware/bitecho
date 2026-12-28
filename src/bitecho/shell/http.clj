@@ -1073,11 +1073,13 @@
           res)))))
 
 (defonce ^:private default-http-runtime-atom
-  (atom {:voucher-ledger (transport-rpc/init-voucher-ledger-state)
+  (atom {:payment-ledger (rpc-server-ctx/init-payment-ledger)
          :storage-metering (transport-rpc/init-storage-metering-state)
          :default-faucet (faucet/init-faucet-state {})}))
 
-(def ^:private default-voucher-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:voucher-ledger]))
+(def ^:private default-payment-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger]))
+(def ^:private default-voucher-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger :voucher]))
+(def ^:private default-service-gateway-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger :gateway]))
 (def ^:private default-storage-metering-atom (server-shared/make-atom-cursor default-http-runtime-atom [:storage-metering]))
 (def ^:private default-faucet-atom (server-shared/make-atom-cursor default-http-runtime-atom [:default-faucet]))
 
@@ -1126,112 +1128,114 @@
                        default-storage-metering-atom)
         voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
         gw-atom (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
+        pl-atom (or (:payment-ledger-atom config)
+                    (:payment-ledger-atom subnet-runtime)
+                    (when (and (identical? voucher-atom default-voucher-ledger-atom)
+                               (or (nil? gw-atom) (identical? gw-atom default-service-gateway-atom)))
+                      default-payment-ledger-atom))
         def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
         dl-atom (or (:datalog-conn-atom config) relay-atom)
         eff-config (server-shared/build-effective-rpc-config config subnet-runtime nil false)]
     (rpc-server-ctx/build-server-rpc-ctx
-     {:runtime-name "jvm"
-      :config eff-config
-      :node-role (server-shared/resolve-server-node-role subnet-runtime config)
-      :trusted-socket-addr-default (:trusted-socket-addr config)
-      :subnet-read-fn subnet-st-fn
-      :rotation-registry-fn #(resolve-http-rot-reg subnet-runtime relay-atom nil config)
-      :current-epoch-fn cur-ep-fn
-      :now-ms-fn #(System/currentTimeMillis)
-      :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
-      :meter-read-fn #(deref meter-atom)
-      :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
-      :voucher-read-fn #(deref voucher-atom)
-      :gw-step-fn (when gw-atom #(server-shared/step-atom-pair! gw-atom %))
-      :gw-read-fn (when gw-atom #(deref gw-atom))
-      :cross-stack-lock-fn (fn [f] (locking voucher-atom (f)))
-      :gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
-      :gw-sign-fn (or (:service-gateway-sign-fn config) (:service-gateway-sign-fn subnet-runtime))
-      :relay-step-fn (fn [op p now-ms]
-                       (let [srv-ep (when (= op :relay-ack)
-                                      (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
-                                          (:current-epoch config)))
-                             built (server-shared/build-rpc-relay-event op p {:current-epoch srv-ep :now-ms now-ms})]
-                         (if-not (:ok? built)
-                           (if (= :relay-send op) {:ok? false :error :relay-submit-failed} built)
-                           (let [ev (assoc (:event built) :rotation-registry (resolve-http-rot-reg subnet-runtime relay-atom nil config))
-                                 r (swap-state-result! relay-atom #(relay/reduce-relay % ev))]
-                             (if (:ok? r)
-                               {:ok? true :data (:response r)}
-                               {:ok? false :error (or (:error r)
-                                                      (case op
-                                                        :relay-send :relay-submit-failed
-                                                        :relay-poll :relay-poll-failed
-                                                        :relay-ack :relay-ack-failed))})))))
-      :chain-state-fn (fn [p cur-ep]
-                        (let [pk (or (:pubkey p) (get p "pubkey"))
-                              nonce (or (:nonce p) (get p "nonce"))
-                              snaps (cond
-                                      (:validator-state-fn config)
-                                      (let [r ((:validator-state-fn config) pk nonce)]
-                                        (if (sequential? r) (vec r) (if (map? r) [r] [])))
+     (merge
+      {:runtime-name "jvm"
+       :config eff-config
+       :node-role (server-shared/resolve-server-node-role subnet-runtime config)
+       :trusted-socket-addr-default (:trusted-socket-addr config)
+       :subnet-read-fn subnet-st-fn
+       :rotation-registry-fn #(resolve-http-rot-reg subnet-runtime relay-atom nil config)
+       :current-epoch-fn cur-ep-fn
+       :now-ms-fn #(System/currentTimeMillis)
+       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+       :meter-read-fn #(deref meter-atom)
+       :gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
+       :gw-sign-fn (or (:service-gateway-sign-fn config) (:service-gateway-sign-fn subnet-runtime))
+       :relay-step-fn (fn [op p now-ms]
+                        (let [srv-ep (when (= op :relay-ack)
+                                       (or (when-let [f (:current-epoch-fn config)] (try (f) (catch Exception _ nil)))
+                                           (:current-epoch config)))
+                              built (server-shared/build-rpc-relay-event op p {:current-epoch srv-ep :now-ms now-ms})]
+                          (if-not (:ok? built)
+                            (if (= :relay-send op) {:ok? false :error :relay-submit-failed} built)
+                            (let [ev (assoc (:event built) :rotation-registry (resolve-http-rot-reg subnet-runtime relay-atom nil config))
+                                  r (swap-state-result! relay-atom #(relay/reduce-relay % ev))]
+                              (if (:ok? r)
+                                {:ok? true :data (:response r)}
+                                {:ok? false :error (or (:error r)
+                                                       (case op
+                                                         :relay-send :relay-submit-failed
+                                                         :relay-poll :relay-poll-failed
+                                                         :relay-ack :relay-ack-failed))})))))
+       :chain-state-fn (fn [p cur-ep]
+                         (let [pk (or (:pubkey p) (get p "pubkey"))
+                               nonce (or (:nonce p) (get p "nonce"))
+                               snaps (cond
+                                       (:validator-state-fn config)
+                                       (let [r ((:validator-state-fn config) pk nonce)]
+                                         (if (sequential? r) (vec r) (if (map? r) [r] [])))
 
-                                      (:chain-state-fetcher config)
-                                      (vec (or ((:chain-state-fetcher config) pk nonce) []))
+                                       (:chain-state-fetcher config)
+                                       (vec (or ((:chain-state-fetcher config) pk nonce) []))
 
-                                      (and subnet-runtime (:validator-node subnet-runtime) pk)
-                                      (vec (or (infra/fetch-validator-chain-state-snapshots!
-                                                subnet-runtime nil pk (or nonce (str (System/currentTimeMillis)))
-                                                {:local-only? (boolean (or (:local-only? p) (:local_only p)))})
-                                               []))
+                                       (and subnet-runtime (:validator-node subnet-runtime) pk)
+                                       (vec (or (infra/fetch-validator-chain-state-snapshots!
+                                                 subnet-runtime nil pk (or nonce (str (System/currentTimeMillis)))
+                                                 {:local-only? (boolean (or (:local-only? p) (:local_only p)))})
+                                                []))
 
-                                      :else [])]
-                          {:ok? true :data {:epoch cur-ep :snapshots snaps :runtime "jvm"}}))
-      :statusz-fn (fn [_m-sum cur-ep]
-                    (let [sfn (or (:statusz-fn config) (:statusz-fn subnet-runtime))]
-                      (if (fn? sfn)
-                        (sfn)
-                        {:role (if (:validator-node subnet-runtime) "validator" "relay")
-                         :epoch cur-ep
-                         :runtime "jvm"})))
-      :resolve-cid-blob-fn (when subnet-runtime
-                             (fn [cid]
-                               (let [res (infra/resolve-cid-blob! subnet-runtime cid)
-                                     blob (when (:ok? res) (:blob res))
-                                     disk-bs (when (and (nil? (:blob/bytes blob)) (:ok? res))
-                                               (when-let [^File f (:disk-file res)]
-                                                 (when (.exists f)
-                                                   (java.nio.file.Files/readAllBytes (.toPath f)))))]
-                                 (cond-> res
-                                   disk-bs (assoc :bytes disk-bs)))))
-      :submit-event-fn (when subnet-runtime
-                         (fn [ev]
-                           (infra/submit-event! subnet-runtime ev)))
-      :hydrate-pointer-fn (when subnet-runtime
-                            #(hydrate-jvm-pointer-target! subnet-runtime %1 %2 true))
-      :public-blob-cids-fn (fn [inst meter-policy]
-                             (server-shared/effective-public-blob-cids
-                              inst
-                              (or (:public-blob-cids config) (:public-blob-cids meter-policy))
-                              (:subnet-atom subnet-runtime)
-                              #(read-jvm-config-blob-utf8 subnet-runtime %)))
-      :directory-lookup-fn (fn [p _now-ms]
-                             (let [{:keys [candidates]} (server-shared/resolve-directory-lookup-candidates
-                                                         {:name (or (:name p) (get p "name"))
-                                                          :domain (:domain p)
-                                                          :nickname (:nickname p)
-                                                          :default-domain "bitecho.org"})
-                                   desc (when subnet-runtime
-                                          (some (fn [cand]
-                                                  (let [r (infra/resolve-path-blob! subnet-runtime cand)]
-                                                    (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
-                                                      (or (try-nil #(let [d (fressian/decode-wire bs)] (when (map? d) d)))
-                                                          (try-nil #(hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8)))))))
-                                                candidates))]
-                               (if desc
-                                 {:ok? true :data {:descriptor desc}}
-                                 {:ok? false :error :not-found})))
-      :hmac-salt-fn #(server-shared/resolve-or-init-hmac-salt! config relay-atom)
-      :dl-run-fn (fn [dl-req _cfg]
-                   (locking dl-atom
-                     (server-shared/run-mode-b-datalog-step!
-                      dl-atom def-atom dl-req {:dl-key :datalog-conn})))
-      :extra-ctx {:voucher-ledger-atom voucher-atom}})))
+                                       :else [])]
+                           {:ok? true :data {:epoch cur-ep :snapshots snaps :runtime "jvm"}}))
+       :statusz-fn (fn [_m-sum cur-ep]
+                     (let [sfn (or (:statusz-fn config) (:statusz-fn subnet-runtime))]
+                       (if (fn? sfn)
+                         (sfn)
+                         {:role (if (:validator-node subnet-runtime) "validator" "relay")
+                          :epoch cur-ep
+                          :runtime "jvm"})))
+       :resolve-cid-blob-fn (when subnet-runtime
+                              (fn [cid]
+                                (let [res (infra/resolve-cid-blob! subnet-runtime cid)
+                                      blob (when (:ok? res) (:blob res))
+                                      disk-bs (when (and (nil? (:blob/bytes blob)) (:ok? res))
+                                                (when-let [^File f (:disk-file res)]
+                                                  (when (.exists f)
+                                                    (java.nio.file.Files/readAllBytes (.toPath f)))))]
+                                  (cond-> res
+                                    disk-bs (assoc :bytes disk-bs)))))
+       :submit-event-fn (when subnet-runtime
+                          (fn [ev]
+                            (infra/submit-event! subnet-runtime ev)))
+       :hydrate-pointer-fn (when subnet-runtime
+                             #(hydrate-jvm-pointer-target! subnet-runtime %1 %2 true))
+       :public-blob-cids-fn (fn [inst meter-policy]
+                              (server-shared/effective-public-blob-cids
+                               inst
+                               (or (:public-blob-cids config) (:public-blob-cids meter-policy))
+                               (:subnet-atom subnet-runtime)
+                               #(read-jvm-config-blob-utf8 subnet-runtime %)))
+       :directory-lookup-fn (fn [p _now-ms]
+                              (let [{:keys [candidates]} (server-shared/resolve-directory-lookup-candidates
+                                                          {:name (or (:name p) (get p "name"))
+                                                           :domain (:domain p)
+                                                           :nickname (:nickname p)
+                                                           :default-domain "bitecho.org"})
+                                    desc (when subnet-runtime
+                                           (some (fn [cand]
+                                                   (let [r (infra/resolve-path-blob! subnet-runtime cand)]
+                                                     (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
+                                                       (or (try-nil #(let [d (fressian/decode-wire bs)] (when (map? d) d)))
+                                                           (try-nil #(hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8)))))))
+                                                 candidates))]
+                                (if desc
+                                  {:ok? true :data {:descriptor desc}}
+                                  {:ok? false :error :not-found})))
+       :hmac-salt-fn #(server-shared/resolve-or-init-hmac-salt! config relay-atom)
+       :dl-run-fn (fn [dl-req _cfg]
+                    (locking dl-atom
+                      (server-shared/run-mode-b-datalog-step!
+                       dl-atom def-atom dl-req {:dl-key :datalog-conn})))
+       :extra-ctx {:voucher-ledger-atom voucher-atom}}
+      (server-shared/payment-ledger-ctx-opts pl-atom voucher-atom gw-atom nil)))))
 
 (defonce ^:private upstream-validator-http-client
   (delay
@@ -2562,7 +2566,8 @@
         (.force ch true)))))
 
 (defn maybe-init-native-datalog-service-gateway!
-  "BIP-057 Phase 3 (`L1`–`L3`): Opt-in native `:datalog-query` service gateway initializer.
+  "BIP-057 Phase 3 (`L1`–`L3`) + Slice P7-A: Opt-in native `:datalog-query` service gateway
+   initializer backed by the unified `[:payment-ledger :gateway]` cursor (0 extra atoms).
    Strictly default-OFF (`nil` unless `:enable-datalog-service-gateway?` is `true`)."
   [cfg ident]
   (server-shared/maybe-init-native-datalog-service-gateway!
@@ -2570,6 +2575,8 @@
     :ident ident
     :default-state-dir "data/infra"
     :load-wal-lines-fn load-service-gateway-wal-lines!
-    :make-atom-fn atom
+    :make-atom-fn (fn [gw-st]
+                    (reset! default-service-gateway-atom gw-st)
+                    default-service-gateway-atom)
     :append-wal-fn append-service-gateway-wal-effects!
     :now-ms (System/currentTimeMillis)}))
