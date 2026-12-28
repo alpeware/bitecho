@@ -1595,6 +1595,29 @@
      :net-envelopes []
      :stdout-events []}))
 
+(defn- format-peer-rpc-op-str
+  [op]
+  (cond
+    (keyword? op) (if-let [ns-p (namespace op)] (str ns-p "/" (name op)) (name op))
+    (string? op) op
+    (some? op) (str op)
+    :else nil))
+
+(defn- resolve-peer-rpc-epoch
+  [state cmd-map opts]
+  (long (or (common/parse-long-safe (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch opts)) nil)
+            (common/parse-long-safe (or (:finalized-epoch state) (:epoch state)) nil)
+            0)))
+
+(defn- peer-rpc-res
+  [state resp]
+  {:state state :response resp :net-envelopes [] :stdout-events []})
+
+(defn- peer-rpc-err
+  ([state err] (peer-rpc-err state err nil))
+  ([state err extra]
+   (peer-rpc-res state (cond-> {"ok" false "error" err} (map? extra) (merge extra)))))
+
 (defn exec-peer-rpc-send
   "Pure Sans-IO E2EE peer-RPC request builder & correlation admission.
    Requires `:send-fn` and `:correlate-ops` in `opts` (injected by core/shell)."
@@ -1629,38 +1652,28 @@
                     (str "rpc-" next-seq "-" now-ms))]
      (cond
        (not (and session (= "open" (:state session))))
-       {:state state
-        :response {"ok" false "error" "session-not-open" "session_id" session-id}
-        :net-envelopes []
-        :stdout-events []}
+       (peer-rpc-err state "session-not-open" {"session_id" session-id})
 
        (nil? op)
-       {:state state
-        :response {"ok" false "error" "missing-rpc-op"}
-        :net-envelopes []
-        :stdout-events []}
+       (peer-rpc-err state "missing-rpc-op")
 
        (and (= op :sci-eval) (or (not (string? expr)) (str/blank? expr)))
-       {:state state
-        :response {"ok" false "error" "missing-sci-expr"}
-        :net-envelopes []
-        :stdout-events []}
+       (peer-rpc-err state "missing-sci-expr")
 
        (not (and (fn? send-fn) (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn)))
-       {:state (common/bump-diag state :peer-rpc-missing-runtime-hooks)
-        :response {"ok" false "error" "peer-rpc-missing-runtime-hooks"}
-        :effects [{:effect :diagnose :reason :peer-rpc-missing-runtime-hooks}]
-        :net-envelopes []
-        :stdout-events []}
+       (assoc (peer-rpc-err (common/bump-diag state :peer-rpc-missing-runtime-hooks) "peer-rpc-missing-runtime-hooks")
+              :effects [{:effect :diagnose :reason :peer-rpc-missing-runtime-hooks}])
 
        :else
        (let [pay (gv "payment" :payment)
              dac (gv "dac" :dac)
              g (or (gv "grant" :grant) (gv "grant_v1" :grant-v1))
+             cur-epoch (resolve-peer-rpc-epoch state cmd-map opts)
              frame (cond-> {:bitecho/type :peer-rpc-req
                             :req-id req-id
                             :op op
                             :ts-ms now-ms}
+                     (pos? cur-epoch) (assoc :epoch cur-epoch)
                      (some? expr) (assoc :expr expr)
                      (some? payload) (assoc :payload payload)
                      (map? pay) (assoc :payment pay)
@@ -1671,10 +1684,7 @@
                      (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
              wire-str (peer-rpc/encode-peer-rpc-frame frame)]
          (if-not wire-str
-           {:state state
-            :response {"ok" false "error" "peer-rpc-frame-too-large"}
-            :net-envelopes []
-            :stdout-events []}
+           (peer-rpc-err state "peer-rpc-frame-too-large")
            (let [timeout-ms (long (max 1000 (or (common/parse-long-safe (or (get cmd-map "timeout_ms") (:timeout-ms cmd-map)) nil)
                                                 default-peer-rpc-timeout-ms)))
                  swept (sweep-expired-peer-rpc-pending state now-ms correlate-ops)
@@ -1726,9 +1736,7 @@
                                              "req_id" req-id
                                              "timeout_ms" timeout-ms
                                              "generation" cur-gen
-                                             "op" (if-let [ns-p (namespace op)]
-                                                    (str ns-p "/" (name op))
-                                                    (name op)))))))))))))))
+                                             "op" (format-peer-rpc-op-str op))))))))))))))
 
 (defn exec-peer-rpc-respond
   "Pure Sans-IO E2EE peer-RPC response encoder & devops idempotency recorder."
@@ -1747,17 +1755,11 @@
                           0))]
      (cond
        (not (and session-id (string? req-id) (not (str/blank? req-id))))
-       {:state state
-        :response {"ok" false "error" "invalid-rpc-respond-args"}
-        :net-envelopes []
-        :stdout-events []}
+       (peer-rpc-err state "invalid-rpc-respond-args")
 
        (not (fn? send-fn))
-       {:state (common/bump-diag state :peer-rpc-missing-runtime-hooks)
-        :response {"ok" false "error" "peer-rpc-missing-runtime-hooks"}
-        :effects [{:effect :diagnose :reason :peer-rpc-missing-runtime-hooks}]
-        :net-envelopes []
-        :stdout-events []}
+       (assoc (peer-rpc-err (common/bump-diag state :peer-rpc-missing-runtime-hooks) "peer-rpc-missing-runtime-hooks")
+              :effects [{:effect :diagnose :reason :peer-rpc-missing-runtime-hooks}])
 
        :else
        (let [is-devops? (peer-rpc/devops-op? op)
@@ -1765,10 +1767,12 @@
                              (if is-devops?
                                (peer-rpc/redact-devops-response raw-res)
                                (peer-rpc/sanitize-repl-snapshot raw-res)))
+             cur-epoch (resolve-peer-rpc-epoch state cmd-map opts)
              frame (cond-> {:bitecho/type :peer-rpc-res
                             :req-id req-id
                             :ok? ok?
                             :ts-ms now-ms}
+                     (pos? cur-epoch) (assoc :epoch cur-epoch)
                      op (assoc :op op)
                      ok? (assoc :result sanitized-res)
                      (not ok?) (assoc :error (if (keyword? err-val) err-val (keyword (str (or err-val "rpc-error")))))
@@ -1833,67 +1837,53 @@
    (exec-peer-rpc-policy state cmd-map nil))
   ([state cmd-map opts]
    (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
-         raw-peer (or (get cmd-map "peer") (:peer cmd-map))
+         gv #(or (get cmd-map %1) (get cmd-map %2))
+         raw-peer (gv "peer" :peer)
          resolved-peer (when (and (string? raw-peer) (not (str/blank? raw-peer)))
                          (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
                              (str/trim raw-peer)))
-         revoke? (boolean (or (get cmd-map "revoke") (:revoke cmd-map)))
-         raw-allow (or (get cmd-map "allow") (:allow cmd-map))
-         raw-tier (or (get cmd-map "tier") (:tier cmd-map) (get cmd-map "sci_tier") (:sci-tier cmd-map))
+         revoke? (boolean (gv "revoke" :revoke))
+         raw-allow (gv "allow" :allow)
+         raw-tier (or (gv "tier" :tier) (gv "sci_tier" :sci-tier))
          tier (when (and (some? raw-tier) (not (str/blank? (str raw-tier))))
                 (keyword (str/lower-case (str/trim (str raw-tier)))))
-         ttl-ms (common/parse-long-safe (or (get cmd-map "ttl_ms") (:ttl-ms cmd-map)) nil)
-         now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map) (:now-ms opts)) nil)
+         ttl-ms (common/parse-long-safe (gv "ttl_ms" :ttl-ms) nil)
+         now-ms (long (or (common/parse-long-safe (or (gv "now_ms" :now-ms) (:now-ms opts)) nil)
                           (common/parse-long-safe (:now-ms state) nil)
-                          0))]
+                          0))
+         ok-pol (fn [st resp] (peer-rpc-res st (assoc resp "ok" true "cmd" "rpc-policy")))]
      (cond
        (and resolved-peer revoke?)
        (let [[new-rpc-st _fx] (peer-rpc/reduce-peer-rpc-server rpc-st {:type :revoke-peer :peer resolved-peer})]
-         {:state (assoc state :peer-rpc-state new-rpc-st)
-          :response {"ok" true
-                     "cmd" "rpc-policy"
-                     "action" "revoked"
-                     "peer" (peer-rpc/normalize-pubkey resolved-peer)
-                     "generation" (:generation new-rpc-st)}
-          :net-envelopes []
-          :stdout-events []})
+         (ok-pol (assoc state :peer-rpc-state new-rpc-st)
+                 {"action" "revoked"
+                  "peer" (peer-rpc/normalize-pubkey resolved-peer)
+                  "generation" (:generation new-rpc-st)}))
 
        (and resolved-peer (some? raw-allow))
        (let [allow-set (parse-peer-rpc-allow-list raw-allow)
-             ev (cond-> {:type :grant-peer
-                         :peer resolved-peer
-                         :allow allow-set
-                         :now-ms now-ms}
+             ev (cond-> {:type :grant-peer :peer resolved-peer :allow allow-set :now-ms now-ms}
                   tier (assoc :sci-tier tier)
                   ttl-ms (assoc :ttl-ms ttl-ms))
              [new-rpc-st _fx] (peer-rpc/reduce-peer-rpc-server rpc-st ev)]
-         {:state (assoc state :peer-rpc-state new-rpc-st)
-          :response {"ok" true
-                     "cmd" "rpc-policy"
-                     "action" "granted"
-                     "peer" (peer-rpc/normalize-pubkey resolved-peer)
-                     "allow" (mapv #(if-let [ns-p (namespace %)] (str ns-p "/" (name %)) (name %)) (sort allow-set))
-                     "tier" (when tier (name tier))
-                     "generation" (:generation new-rpc-st)}
-          :net-envelopes []
-          :stdout-events []})
+         (ok-pol (assoc state :peer-rpc-state new-rpc-st)
+                 {"action" "granted"
+                  "peer" (peer-rpc/normalize-pubkey resolved-peer)
+                  "allow" (mapv format-peer-rpc-op-str (sort allow-set))
+                  "tier" (when tier (name tier))
+                  "generation" (:generation new-rpc-st)}))
 
        :else
-       {:state state
-        :response {"ok" true
-                   "cmd" "rpc-policy"
-                   "action" "show"
-                   "generation" (:generation rpc-st)
-                   "peers" (into {}
-                                 (map (fn [[pk g]]
-                                        [pk {"allow" (mapv #(if-let [ns-p (namespace %)] (str ns-p "/" (name %)) (name %))
-                                                           (sort (or (:allow g) #{})))
-                                             "sci_tier" (when (:sci-tier g) (name (:sci-tier g)))
-                                             "expires_at_ms" (:expires-at-ms g)}]))
-                                 (get-in rpc-st [:policy :peers]))
-                   "diagnostics" (:diagnostics rpc-st)}
-        :net-envelopes []
-        :stdout-events []}))))
+       (ok-pol state
+               {"action" "show"
+                "generation" (:generation rpc-st)
+                "peers" (into {}
+                              (map (fn [[pk g]]
+                                     [pk {"allow" (mapv format-peer-rpc-op-str (sort (or (:allow g) #{})))
+                                          "sci_tier" (when (:sci-tier g) (name (:sci-tier g)))
+                                          "expires_at_ms" (:expires-at-ms g)}]))
+                              (get-in rpc-st [:policy :peers]))
+                "diagnostics" (:diagnostics rpc-st)})))))
 
 (defn- execute-builtin-peer-rpc
   [state frame auth-fx]
@@ -1908,14 +1898,6 @@
           (puzzle/eval-repl {:expr (:expr frame) :tier tier :snapshot snap :bounds (:bounds auth-fx)})
           {:async? true :tier tier :bounds (:bounds auth-fx) :snapshot snap}))
       :else {:async? true :tier (:sci-tier auth-fx) :bounds (:bounds auth-fx)})))
-
-(defn- format-peer-rpc-op-str
-  [op]
-  (cond
-    (keyword? op) (if-let [ns-p (namespace op)] (str ns-p "/" (name op)) (name op))
-    (string? op) op
-    (some? op) (str op)
-    :else nil))
 
 (defn verified-member-subnets-for-peer
   "Returns sorted vector of subnet IDs where `sender-pubkey` is a verified member
@@ -2023,6 +2005,7 @@
                       :revoked-dac-ids (:revoked-dacs state)
                       :member-subnets verified-subnets
                       :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+                      :req-epoch (when (integer? (:epoch frame)) (long (:epoch frame)))
                       :now-ms now-ms
                       :req-ts-ms req-ts-ms
                       :app-origin (:app-origin frame)

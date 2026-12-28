@@ -231,6 +231,7 @@
             [bitecho.post-gate-matrix-pqc-unwrap-test]
             [bitecho.post-rotation-unified-test]
             [bitecho.rendezvous.core-test]
+            [bitecho.s2-epoch-anchored-freshness-test]
             [bitecho.safety-gate-0a-cell-hardening-test]
             [bitecho.shell.agent-sim-test]
             [bitecho.shell.browser-test]

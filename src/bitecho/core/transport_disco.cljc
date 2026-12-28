@@ -164,13 +164,15 @@
 (defn ingest-capability-pointer-response
   "Constructs the pure Rule-4 `conn.cljc` `:disco/descriptor-received` event from a
    fetched capability pointer + blob pair."
-  [{:keys [peer-pk pointer blob now-ms seed-id skew-tolerance-ms expected-path]}]
+  [{:keys [peer-pk pointer blob current-epoch skew-epochs now-ms seed-id skew-tolerance-ms expected-path]}]
   (cond-> {:type :disco/descriptor-received
            :peer-pk peer-pk
            :pointer pointer
            :blob blob
            :now-ms now-ms
            :seed-id seed-id}
+    (some? current-epoch) (assoc :current-epoch current-epoch)
+    (some? skew-epochs) (assoc :skew-epochs skew-epochs)
     skew-tolerance-ms (assoc :skew-tolerance-ms skew-tolerance-ms)
     expected-path (assoc :expected-path expected-path)))
 
@@ -178,7 +180,8 @@
   "Pure `(transition disco event) -> [disco' effects]` sub-reducer for BIP-042 Stage 1."
   [disco event]
   (let [disco (merge (init-disco-state) disco)
-        ev-type (:type event)]
+        ev-type (:type event)
+        mk-diag (fn [r m] (merge {:effect :diagnose :type :diagnose :reason r} m))]
     (case ev-type
       :floor-loaded
       (let [gen (long (or (:generation event) (:floor-generation disco) 0))
@@ -188,29 +191,22 @@
                                        (:single-seed-lab-override? disco)))]
         (cond
           (:cold? event)
-          (let [d1 (assoc disco
-                          :floor-ready? true
-                          :cold-boot? true
-                          :single-seed-lab-override? lab-override?
-                          :floor-generation gen
-                          :max-entries (max 1 max-e)
-                          :seeds seeds)
-                effs (if lab-override?
-                       [{:effect :diagnose
-                         :type :diagnose
-                         :reason :single-seed-cold-boot
-                         :generation gen}]
-                       [])]
-            [d1 effs])
+          [(assoc disco
+                  :floor-ready? true
+                  :cold-boot? true
+                  :single-seed-lab-override? lab-override?
+                  :floor-generation gen
+                  :max-entries (max 1 max-e)
+                  :seeds seeds)
+           (if lab-override? [(mk-diag :single-seed-cold-boot {:generation gen})] [])]
 
           (valid-floor-snapshot? (:snapshot event) (:floor-generation disco))
           (let [snap (:snapshot event)
-                floors (:floors snap)
                 hwm (evict-lru-if-needed
                      (into {}
                            (map (fn [[pk {:keys [seq cid]}]]
                                   [pk {:seq (long seq) :cid cid :transports [] :last-used 0}]))
-                           floors)
+                           (:floors snap))
                      seeds
                      (max 1 max-e))]
             [(assoc disco
@@ -224,68 +220,45 @@
 
           :else
           [(assoc disco :floor-ready? false)
-           [{:effect :diagnose
-             :type :diagnose
-             :reason :floor-snapshot-invalid
-             :generation gen}]]))
+           [(mk-diag :floor-snapshot-invalid {:generation gen})]]))
 
       :descriptor-received
       (let [{:keys [peer-pk blob pointer current-epoch skew-epochs now-ms seed-id skew-tolerance-ms]} event
-            expected-path (or (:expected-path event)
-                              (str "capability/" peer-pk "/transport"))
+            expected-path (or (:expected-path event) (str "capability/" peer-pk "/transport"))
             existing (get-in disco [:hwm peer-pk])
             min-seq (if existing (long (:seq existing 0)) 0)
             unpacked (storage/unpack-capability-descriptor
-                      (cond-> {:blob blob
-                               :pointer pointer
-                               :min-expected-seq min-seq
-                               :expected-path expected-path
-                               :hwm-entry existing
-                               :now-ms now-ms
-                               :skew-tolerance-ms (or skew-tolerance-ms default-skew-tolerance-ms)}
+                      (cond-> {:blob blob :pointer pointer :min-expected-seq min-seq
+                               :expected-path expected-path :hwm-entry existing
+                               :now-ms now-ms :skew-tolerance-ms (or skew-tolerance-ms default-skew-tolerance-ms)}
                         (some? current-epoch) (assoc :current-epoch current-epoch)
                         (some? skew-epochs) (assoc :skew-epochs skew-epochs)))]
         (if-not (:ok? unpacked)
           [disco [(or (:diagnose unpacked)
-                      {:effect :diagnose
-                       :type :diagnose
-                       :reason (or (:error unpacked) :invalid-capability-descriptor)
-                       :peer-pk peer-pk})]]
+                      (mk-diag (or (:error unpacked) :invalid-capability-descriptor) {:peer-pk peer-pk}))]]
           (let [cap (:capability unpacked)
                 seq-num (long (:seq unpacked))
                 cid (:cid unpacked)
                 transports (vec (or (get-in cap [:capability/metadata :transports]) []))
                 next-tick (inc (long (:tick disco 0)))
-                need-quorum? (and (:cold-boot? disco)
-                                  (nil? existing)
-                                  (not (:single-seed-lab-override? disco)))
+                need-quorum? (and (:cold-boot? disco) (nil? existing) (not (:single-seed-lab-override? disco)))
+                wc-fb-fx (if (true? (:wallclock-fallback? unpacked))
+                           [(mk-diag :transport-expiry-wallclock-fallback {:peer-pk peer-pk})]
+                           [])
                 commit-fn (fn [d]
                             (let [hwm' (-> (:hwm d)
-                                           (assoc peer-pk {:seq seq-num
-                                                           :cid cid
-                                                           :transports transports
-                                                           :last-used next-tick})
+                                           (assoc peer-pk {:seq seq-num :cid cid :transports transports :last-used next-tick})
                                            (evict-lru-if-needed (:seeds d) (:max-entries d)))]
-                              [(-> d
-                                   (assoc :hwm hwm' :tick next-tick)
-                                   (update :pending-cold dissoc peer-pk))
-                               []]))]
+                              [(-> d (assoc :hwm hwm' :tick next-tick) (update :pending-cold dissoc peer-pk))
+                               wc-fb-fx]))]
             (if-not need-quorum?
               (commit-fn disco)
               (let [sid (or seed-id :unknown-seed)
                     key-pair [seq-num cid]
-                    prev-votes (get-in disco [:pending-cold peer-pk key-pair] #{})
-                    votes (conj prev-votes sid)]
+                    votes (conj (get-in disco [:pending-cold peer-pk key-pair] #{}) sid)]
                 (if (>= (count votes) 2)
                   (commit-fn disco)
                   [(assoc-in disco [:pending-cold peer-pk key-pair] votes)
-                   [{:effect :diagnose
-                     :type :diagnose
-                     :reason :cold-boot-awaiting-seed-quorum
-                     :peer-pk peer-pk
-                     :agreeing-seeds (count votes)}]]))))))
+                   [(mk-diag :cold-boot-awaiting-seed-quorum {:peer-pk peer-pk :agreeing-seeds (count votes)})]]))))))
 
-      [disco [{:effect :diagnose
-               :type :diagnose
-               :reason :unknown-disco-event
-               :event-type ev-type}]])))
+      [disco [(mk-diag :unknown-disco-event {:event-type ev-type})]])))

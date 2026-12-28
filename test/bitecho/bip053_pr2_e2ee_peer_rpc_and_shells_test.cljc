@@ -217,14 +217,15 @@
             b-exp (deliver-envelopes (:state b-ttl) (:sk bob) (:net-envelopes r-exp) {:now-ms 999999999})
             a-exp (deliver-envelopes (:state r-exp) (:sk alice) (:net-envelopes b-exp) {:now-ms 1000510})
             exp-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-exp))
-            ;; Stale timestamp on a non-expiring grant
+            ;; Legacy wall-clock stale timestamp (peer without epoch) on a non-expiring grant
             b-no-ttl (hub-dispatch/handle-command (:state b-exp)
                                                   {"cmd" "rpc-policy"
                                                    "peer" (:pk alice)
                                                    "allow" "status"
                                                    "now_ms" 1000000}
                                                   (:sk bob))
-            r-stale (hub-dispatch/handle-command (:state a-exp)
+            a-legacy (assoc (:state a-exp) :epoch 0 :finalized-epoch 0)
+            r-stale (hub-dispatch/handle-command a-legacy
                                                  {"cmd" "rpc"
                                                   "session_id" session-id
                                                   "op" "status"

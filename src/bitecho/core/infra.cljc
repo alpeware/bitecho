@@ -952,6 +952,8 @@
             seq-num (parse-long-safe (or (mget p :pointer/seq "pointer/seq" :seq "seq") 1) 1)
             term-raw (mget p :pointer/leader-term "pointer/leader-term" :leader-term "leader_term" "leader-term")
             exp-raw (mget p :pointer/expires "pointer/expires" :expires "expires")
+            exp-ep-raw (mget p :pointer/expires-epoch "pointer/expires-epoch" :expires-epoch "expires_epoch" "expires-epoch")
+            issued-ep-raw (mget p :pointer/issued-epoch "pointer/issued-epoch" :issued-epoch "issued_epoch" "issued-epoch")
             ts-raw (mget p :pointer/timestamp "pointer/timestamp" :timestamp "timestamp")
             target (norm-lower-str (mget p :pointer/target "pointer/target" :target "target" :cid "cid"))
             sig (mget p :pointer/sig "pointer/sig" :sig "sig" :pointer/signature "signature")
@@ -975,13 +977,15 @@
                  :pointer/target target
                  :pointer/proof proof
                  :pointer/sig (when sig (str/lower-case (str/trim (str sig))))}
-          (some? term-raw) (assoc :pointer/leader-term (long (parse-long-safe term-raw 1)))
-          (some? exp-raw) (assoc :pointer/expires (long (parse-long-safe exp-raw 0)))
-          (some? ts-raw) (assoc :pointer/timestamp (long (parse-long-safe ts-raw 0)))
+          (some? term-raw) (assoc :pointer/leader-term (parse-long-safe term-raw 1))
+          (some? exp-raw) (assoc :pointer/expires (parse-long-safe exp-raw 0))
+          (some? exp-ep-raw) (assoc :pointer/expires-epoch (parse-long-safe exp-ep-raw 0))
+          (some? issued-ep-raw) (assoc :pointer/issued-epoch (parse-long-safe issued-ep-raw 0))
+          (some? ts-raw) (assoc :pointer/timestamp (parse-long-safe ts-raw 0))
           (some? mode) (assoc :pointer/mode mode)
           (some? prev-cid) (assoc :pointer/prev-cid prev-cid)
           (some? anchor-cid) (assoc :pointer/anchor-cid anchor-cid)
-          (some? depth-raw) (assoc :pointer/chain-depth (long (parse-long-safe depth-raw 0)))
+          (some? depth-raw) (assoc :pointer/chain-depth (parse-long-safe depth-raw 0))
           (some? sig-alg) (assoc :pointer/sig-alg sig-alg)
           (some? dsa-pk) (assoc :pointer/mldsa65-pk dsa-pk)
           (some? dsa-sig) (assoc :pointer/mldsa65-sig dsa-sig)

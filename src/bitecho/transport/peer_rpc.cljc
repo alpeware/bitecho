@@ -37,7 +37,8 @@
 (def ^:const ^{:doc "Default RPC timeout in ms."} default-timeout-ms 10000)
 (def ^:const ^{:doc "Max chars in redacted audit expression preview."} max-audit-preview-chars 120)
 (def ^:const ^{:doc "Max chars in sanitized error detail."} max-error-detail-chars 256)
-(def ^:const ^{:doc "Default server-side anti-replay dedup window in ms."} default-replay-window-ms 300000)
+(def ^:const ^{:doc "Default server-side anti-replay dedup window in ms (legacy wall-clock fallback)."} default-replay-window-ms 300000)
+(def ^:const ^{:doc "Default max consensus-epoch skew for epoch-anchored peer-RPC freshness (~30 epochs)."} default-max-epoch-skew 30)
 (def ^:const ^{:doc "Max tracked seen-req-ids entries."} default-max-seen-req-ids 2048)
 (def ^:const ^{:doc "Max tracked per-peer rate-limit buckets."} default-max-rate-peers 1024)
 (def ^:const ^{:doc "Default max peer-RPC requests per minute per peer."} default-rate-limit-per-min 30)
@@ -77,13 +78,14 @@
    so frames encode/decode cleanly across N/N-1 peers."
   ([req-id op payload]
    (make-peer-rpc-req req-id op payload nil))
-  ([req-id op payload {:keys [req-ts-ms app-id app-origin capability-scope grant grant-v1]}]
+  ([req-id op payload {:keys [req-ts-ms epoch app-id app-origin capability-scope grant grant-v1]}]
    (cond-> {:bitecho/type :peer-rpc-req
             :type :peer-rpc-req
             :req-id (str req-id)
             :op (normalize-op op)
             :payload (if (map? payload) payload {})}
      (integer? req-ts-ms) (assoc :req-ts-ms (long req-ts-ms))
+     (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch))
      (and (string? app-id) (not (str/blank? app-id))) (assoc :app-id (str/trim app-id))
      (and (string? app-origin) (not (str/blank? app-origin))) (assoc :app-origin (str/trim app-origin))
      (some? capability-scope) (assoc :capability-scope capability-scope)
@@ -92,14 +94,17 @@
 (defn make-peer-rpc-res
   "Constructs a canonical E2EE `:peer-rpc-res` frame (populating both `:bitecho/type` and `:type`)."
   ([req-id ok? data]
-   (make-peer-rpc-res req-id ok? data nil))
+   (make-peer-rpc-res req-id ok? data nil nil))
   ([req-id ok? data error]
-   {:bitecho/type :peer-rpc-res
-    :type :peer-rpc-res
-    :req-id (str req-id)
-    :ok? (boolean ok?)
-    :data (if (map? data) data {})
-    :error error}))
+   (make-peer-rpc-res req-id ok? data error nil))
+  ([req-id ok? data error {:keys [epoch]}]
+   (cond-> {:bitecho/type :peer-rpc-res
+            :type :peer-rpc-res
+            :req-id (str req-id)
+            :ok? (boolean ok?)
+            :data (if (map? data) data {})
+            :error error}
+     (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch)))))
 
 (defn validate-peer-rpc-req
   "Validates a `:peer-rpc-req` frame (op-extensible keyword op, non-blank req-id, map payload,
@@ -547,8 +552,9 @@
   [grant current-epoch now-ms]
   (let [exp-ep (:expires-epoch grant)
         exp-ms (:expires-at-ms grant)]
-    (or (and (integer? exp-ep) (integer? current-epoch) (> (long current-epoch) (long exp-ep)))
-        (and (integer? exp-ms) (integer? now-ms) (> (long now-ms) (long exp-ms))))))
+    (if (and (integer? exp-ep) (integer? current-epoch) (pos? (long current-epoch)))
+      (> (long current-epoch) (long exp-ep))
+      (boolean (and (integer? exp-ms) (integer? now-ms) (> (long now-ms) (long exp-ms)))))))
 
 (defn- pqc-principal?
   [pk]
@@ -834,6 +840,7 @@
     :devops-admin-idempotency-order []
     :devops-inflight {}
     :replay-window-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
+    :max-epoch-skew (clamp-long (:max-epoch-skew opts) 1 10000 default-max-epoch-skew)
     :max-seen-req-ids (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
     :max-rate-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)
     :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 1 8192 4096)
@@ -842,6 +849,7 @@
                   :replayed 0
                   :rate-limited 0
                   :expired 0
+                  :peer-rpc-wallclock-fallback 0
                   :devops-admin-disabled 0
                   :devops-invalid 0
                   :devops-idempotency-key-required 0
@@ -1093,11 +1101,15 @@
               is-devops? (devops-op? norm-op)
               win-ms (:replay-window-ms st default-replay-window-ms)
               seen1 (prune-seen-req-ids (:seen-req-ids st) now-ms win-ms (:max-seen-req-ids st default-max-seen-req-ids))
+              cur-ep (when (integer? (:current-epoch event)) (long (:current-epoch event)))
+              req-ep (when-let [e (or (:req-epoch event) (:epoch event))] (when (integer? e) (long e)))
+              epoch-freshness? (and cur-ep req-ep (pos? cur-ep) (pos? req-ep))
+              max-ep-skew (long (or (:max-epoch-skew event) (:max-epoch-skew st) default-max-epoch-skew))
+              abs-l (fn [x] (if (neg? x) (- x) x))
+              stale-ep? (and epoch-freshness? (> (abs-l (- cur-ep req-ep)) max-ep-skew))
               req-ts (:req-ts-ms event)
-              delta-ms (when (integer? req-ts)
-                         (#?(:clj Math/abs :cljs js/Math.abs) (- now-ms (long req-ts))))
-              stale-ts? (boolean (when (number? delta-ms)
-                                   (> (long delta-ms) (long win-ms))))
+              wc-fallback? (and (not epoch-freshness?) (integer? req-ts))
+              stale-ts? (and wc-fallback? (> (abs-l (- now-ms (long req-ts))) (long win-ms)))
               dedup-key (when (and sender req-id) [sender req-id])
               replayed? (and dedup-key (contains? seen1 dedup-key))
               auth-res (authorize-peer-rpc (:policy st) event)
@@ -1114,7 +1126,12 @@
                         (-> s
                             (assoc :seen-req-ids seen1)
                             (bump-peer-diag diag-k)
-                            (assoc-in [:diagnostics :last-error] err)))]
+                            (assoc-in [:diagnostics :last-error] err)))
+              with-wc-fb (fn [[s fx]]
+                           (if wc-fallback?
+                             [(bump-peer-diag s :peer-rpc-wallclock-fallback)
+                              (conj (vec fx) (mk-diag :peer-rpc-wallclock-fallback {:current-epoch cur-ep :req-epoch req-ep}))]
+                             [s fx]))]
           (cond
             (nil? req-id)
             [(bump-st st :denied :missing-rpc-req-id)
@@ -1127,112 +1144,121 @@
                    (cond-> (= err :devops-admin-disabled) (bump-peer-diag :devops-admin-disabled)))
                [(:diagnose auth-res) (mk-audit false err {:op (:op event) :tier nil :expr (:expr event)})]])
 
+            stale-ep?
+            [(bump-st st :replayed :peer-rpc-stale-epoch)
+             [(mk-diag :peer-rpc-stale-epoch {:current-epoch cur-ep :req-epoch req-ep :max-epoch-skew max-ep-skew})
+              (mk-audit false :peer-rpc-stale-epoch {:expr (:expr event)})]]
+
             stale-ts?
-            [(bump-st st :replayed :peer-rpc-stale-timestamp)
-             [(mk-diag :peer-rpc-stale-timestamp {})
-              (mk-audit false :peer-rpc-stale-timestamp {:expr (:expr event)})]]
-
-            is-devops?
-            (let [plan (build-structured-devops-plan
-                        norm-op
-                        (:payload event)
-                        {:enable-peer-devops-admin? (true? (or (get-in st [:policy :enable-peer-devops-admin?])
-                                                               (get-in st [:policy :enable-devops-admin?])))
-                         :req-id req-id
-                         :idempotency-key (:idempotency-key event)})]
-              (if-not (:ok? plan)
-                (let [err (:error plan)]
-                  [(-> (bump-st st :denied err)
-                       (bump-peer-diag :devops-invalid)
-                       (cond-> (= err :devops-admin-disabled) (bump-peer-diag :devops-admin-disabled))
-                       (cond-> (= err :devops-idempotency-key-required) (bump-peer-diag :devops-idempotency-key-required)))
-                   [(assoc (:diagnose plan) :sender sender :req-id req-id)
-                    (mk-audit false err {:op norm-op})]])
-                (let [idem-key (or (:idempotency-key plan) req-id)
-                      cache-key (devops-idempotency-cache-key sender norm-op idem-key)
-                      payload-sha (rpc-reg/canonical-payload-sha256 (or (:payload event) {}))
-                      idem (or (:devops-admin-idempotency st) {})
-                      inflight-cutoff (- now-ms (long win-ms))
-                      inflight (into {}
-                                     (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) inflight-cutoff)))
-                                     (or (:devops-inflight st) {}))
-                      max-cap (long (or (:max-devops-idempotency st) 4096))
-                      committed-entry (get idem cache-key)
-                      inflight-entry (get inflight cache-key)]
-                  (cond
-                    ;; 1. Already committed in durable DevOps ring -> verify payload-sha256 before replay!
-                    (some? committed-entry)
-                    (let [[st-dup dup-res] (check-and-record-devops-idempotency
-                                            (assoc st :seen-req-ids seen1)
-                                            idem-key norm-op now-ms {:peer sender :payload-sha256 payload-sha})]
-                      (if (= :rpc-idempotency-payload-mismatch (:error dup-res))
-                        [(bump-peer-diag st-dup :denied)
-                         [(mk-diag :rpc-idempotency-payload-mismatch {:op norm-op :idempotency-key idem-key})
-                          (mk-audit false :rpc-idempotency-payload-mismatch {:op norm-op})]]
-                        [(bump-peer-diag st-dup :replayed)
-                         [(mk-diag :devops-admin-idempotency-replay {:op norm-op :idempotency-key idem-key :duplicate? true})
-                          {:effect :return-cached-devops-response :req-id req-id :sender sender
-                           :op norm-op :idempotency-key idem-key :cache-key cache-key
-                           :duplicate? true :cached-response (:cached-response dup-res)}
-                          (mk-audit true :devops-admin-idempotency-replay {:op norm-op})]]))
-
-                    ;; 2. Concurrent retry while DevOps op is STILL in-flight -> fail closed :rpc-request-in-flight!
-                    (some? inflight-entry)
-                    (let [mismatch? (and (:payload-sha256 inflight-entry)
-                                         (not= (:payload-sha256 inflight-entry) payload-sha))
-                          err (if mismatch? :rpc-idempotency-payload-mismatch :rpc-request-in-flight)]
-                      [(bump-st st err err)
-                       [(mk-diag err {:op norm-op :idempotency-key idem-key})
-                        (mk-audit false err {:op norm-op})]])
-
-                    ;; 3. Saturated bounded durable DevOps ring (committed + in-flight) -> fail closed!
-                    (>= (+ (count idem) (count inflight)) max-cap)
-                    [(bump-st st :devops-idempotency-ring-full :devops-idempotency-ring-full)
-                     [(mk-diag :devops-idempotency-ring-full {:op norm-op :idempotency-key idem-key :cap max-cap})
-                      (mk-audit false :devops-idempotency-ring-full {:op norm-op})]]
-
-                    ;; 4. Fresh DevOps execution: enforce rate limit, then track in :devops-inflight
-                    :else
-                    (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
-                          peer-ts (get buckets1 sender [])
-                          max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
-                      (if (>= (count peer-ts) max-pm)
-                        [(bump-st (assoc st :rate-buckets buckets1) :rate-limited :peer-rpc-rate-limited)
-                         [(mk-diag :peer-rpc-rate-limited {}) (mk-audit false :peer-rpc-rate-limited {:op norm-op})]]
-                        (let [seen2 (assoc seen1 dedup-key now-ms)
-                              buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
-                              inf-rec {:ts-ms now-ms :op norm-op :peer sender :req-id req-id
-                                       :idempotency-key idem-key :payload-sha256 payload-sha}]
-                          [(-> st
-                               (assoc :seen-req-ids seen2 :rate-buckets buckets2
-                                      :devops-inflight (assoc inflight cache-key inf-rec))
-                               (bump-peer-diag :allowed))
-                           [{:effect :execute-peer-rpc :req-id req-id :sender sender :op norm-op
-                             :sci-tier (:sci-tier auth-res) :bounds (:bounds auth-res)
-                             :grant-source (:grant-source auth-res) :devops-plan plan
-                             :idempotency-key idem-key :payload-sha256 payload-sha :cache-key cache-key}]])))))))
-
-            (and replayed? (not (plugin-op? norm-op)))
-            [(bump-st st :replayed :peer-rpc-replay-detected)
-             [(mk-diag :peer-rpc-replay-detected {})
-              (mk-audit false :peer-rpc-replay-detected {:expr (:expr event)})]]
+            (with-wc-fb
+              [(bump-st st :replayed :peer-rpc-stale-timestamp)
+               [(mk-diag :peer-rpc-stale-timestamp {})
+                (mk-audit false :peer-rpc-stale-timestamp {:expr (:expr event)})]])
 
             :else
-            (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
-                  peer-ts (get buckets1 sender [])
-                  max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
-              (if (>= (count peer-ts) max-pm)
-                [(bump-st (assoc st :rate-buckets buckets1) :rate-limited :peer-rpc-rate-limited)
-                 [(mk-diag :peer-rpc-rate-limited {})
-                  (mk-audit false :peer-rpc-rate-limited {:expr (:expr event)})]]
-                (let [seen2 (if (plugin-op? norm-op) seen1 (assoc seen1 dedup-key now-ms))
-                      buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
-                  [(-> st
-                       (assoc :seen-req-ids seen2 :rate-buckets buckets2)
-                       (bump-peer-diag :allowed))
-                   [{:effect :execute-peer-rpc :req-id req-id :sender sender
-                     :op (:op auth-res) :sci-tier (:sci-tier auth-res)
-                     :bounds (:bounds auth-res) :grant-source (:grant-source auth-res)}]])))))
+            (with-wc-fb
+              (cond
+                is-devops?
+                (let [plan (build-structured-devops-plan
+                            norm-op
+                            (:payload event)
+                            {:enable-peer-devops-admin? (true? (or (get-in st [:policy :enable-peer-devops-admin?])
+                                                                   (get-in st [:policy :enable-devops-admin?])))
+                             :req-id req-id
+                             :idempotency-key (:idempotency-key event)})]
+                  (if-not (:ok? plan)
+                    (let [err (:error plan)]
+                      [(-> (bump-st st :denied err)
+                           (bump-peer-diag :devops-invalid)
+                           (cond-> (= err :devops-admin-disabled) (bump-peer-diag :devops-admin-disabled))
+                           (cond-> (= err :devops-idempotency-key-required) (bump-peer-diag :devops-idempotency-key-required)))
+                       [(assoc (:diagnose plan) :sender sender :req-id req-id)
+                        (mk-audit false err {:op norm-op})]])
+                    (let [idem-key (or (:idempotency-key plan) req-id)
+                          cache-key (devops-idempotency-cache-key sender norm-op idem-key)
+                          payload-sha (rpc-reg/canonical-payload-sha256 (or (:payload event) {}))
+                          idem (or (:devops-admin-idempotency st) {})
+                          inflight-cutoff (- now-ms (long win-ms))
+                          inflight (into {}
+                                         (filter (fn [[_ v]] (>= (long (or (:ts-ms v) 0)) inflight-cutoff)))
+                                         (or (:devops-inflight st) {}))
+                          max-cap (long (or (:max-devops-idempotency st) 4096))
+                          committed-entry (get idem cache-key)
+                          inflight-entry (get inflight cache-key)]
+                      (cond
+                    ;; 1. Already committed in durable DevOps ring -> verify payload-sha256 before replay!
+                        (some? committed-entry)
+                        (let [[st-dup dup-res] (check-and-record-devops-idempotency
+                                                (assoc st :seen-req-ids seen1)
+                                                idem-key norm-op now-ms {:peer sender :payload-sha256 payload-sha})]
+                          (if (= :rpc-idempotency-payload-mismatch (:error dup-res))
+                            [(bump-peer-diag st-dup :denied)
+                             [(mk-diag :rpc-idempotency-payload-mismatch {:op norm-op :idempotency-key idem-key})
+                              (mk-audit false :rpc-idempotency-payload-mismatch {:op norm-op})]]
+                            [(bump-peer-diag st-dup :replayed)
+                             [(mk-diag :devops-admin-idempotency-replay {:op norm-op :idempotency-key idem-key :duplicate? true})
+                              {:effect :return-cached-devops-response :req-id req-id :sender sender
+                               :op norm-op :idempotency-key idem-key :cache-key cache-key
+                               :duplicate? true :cached-response (:cached-response dup-res)}
+                              (mk-audit true :devops-admin-idempotency-replay {:op norm-op})]]))
+
+                    ;; 2. Concurrent retry while DevOps op is STILL in-flight -> fail closed :rpc-request-in-flight!
+                        (some? inflight-entry)
+                        (let [mismatch? (and (:payload-sha256 inflight-entry)
+                                             (not= (:payload-sha256 inflight-entry) payload-sha))
+                              err (if mismatch? :rpc-idempotency-payload-mismatch :rpc-request-in-flight)]
+                          [(bump-st st err err)
+                           [(mk-diag err {:op norm-op :idempotency-key idem-key})
+                            (mk-audit false err {:op norm-op})]])
+
+                    ;; 3. Saturated bounded durable DevOps ring (committed + in-flight) -> fail closed!
+                        (>= (+ (count idem) (count inflight)) max-cap)
+                        [(bump-st st :devops-idempotency-ring-full :devops-idempotency-ring-full)
+                         [(mk-diag :devops-idempotency-ring-full {:op norm-op :idempotency-key idem-key :cap max-cap})
+                          (mk-audit false :devops-idempotency-ring-full {:op norm-op})]]
+
+                    ;; 4. Fresh DevOps execution: enforce rate limit, then track in :devops-inflight
+                        :else
+                        (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
+                              peer-ts (get buckets1 sender [])
+                              max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
+                          (if (>= (count peer-ts) max-pm)
+                            [(bump-st (assoc st :rate-buckets buckets1) :rate-limited :peer-rpc-rate-limited)
+                             [(mk-diag :peer-rpc-rate-limited {}) (mk-audit false :peer-rpc-rate-limited {:op norm-op})]]
+                            (let [seen2 (assoc seen1 dedup-key now-ms)
+                                  buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
+                                  inf-rec {:ts-ms now-ms :op norm-op :peer sender :req-id req-id
+                                           :idempotency-key idem-key :payload-sha256 payload-sha}]
+                              [(-> st
+                                   (assoc :seen-req-ids seen2 :rate-buckets buckets2
+                                          :devops-inflight (assoc inflight cache-key inf-rec))
+                                   (bump-peer-diag :allowed))
+                               [{:effect :execute-peer-rpc :req-id req-id :sender sender :op norm-op
+                                 :sci-tier (:sci-tier auth-res) :bounds (:bounds auth-res)
+                                 :grant-source (:grant-source auth-res) :devops-plan plan
+                                 :idempotency-key idem-key :payload-sha256 payload-sha :cache-key cache-key}]])))))))
+
+                (and replayed? (not (plugin-op? norm-op)))
+                [(bump-st st :replayed :peer-rpc-replay-detected)
+                 [(mk-diag :peer-rpc-replay-detected {})
+                  (mk-audit false :peer-rpc-replay-detected {:expr (:expr event)})]]
+
+                :else
+                (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
+                      peer-ts (get buckets1 sender [])
+                      max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
+                  (if (>= (count peer-ts) max-pm)
+                    [(bump-st (assoc st :rate-buckets buckets1) :rate-limited :peer-rpc-rate-limited)
+                     [(mk-diag :peer-rpc-rate-limited {})
+                      (mk-audit false :peer-rpc-rate-limited {:expr (:expr event)})]]
+                    (let [seen2 (if (plugin-op? norm-op) seen1 (assoc seen1 dedup-key now-ms))
+                          buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
+                      [(-> st
+                           (assoc :seen-req-ids seen2 :rate-buckets buckets2)
+                           (bump-peer-diag :allowed))
+                       [{:effect :execute-peer-rpc :req-id req-id :sender sender
+                         :op (:op auth-res) :sci-tier (:sci-tier auth-res)
+                         :bounds (:bounds auth-res) :grant-source (:grant-source auth-res)}]])))))))
 
         [st [{:effect :diagnose :type :diagnose :reason :unknown-peer-rpc-event :event-type etype}]]))))
 

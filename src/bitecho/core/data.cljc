@@ -1421,6 +1421,10 @@
                                      (some? expires-epoch)
                                      (integer? current-epoch)
                                      (pos? (long current-epoch)))
+                 wc-fallback? (boolean (and (not epoch-primary?)
+                                            (not acme-path?)
+                                            (some? expires)
+                                            (some? now-ms)))
                  skew-ms (pointer-skew-tolerance-ms pointer ctx)
                  ms-expired? (and (not epoch-primary?)
                                   (some? expires)
@@ -1441,151 +1445,154 @@
                {:ok? false :error :non-monotonic-pointer-seq}
 
                :else
-               (let [dir-path? (str/starts-with? (str (:pointer/path pointer)) "dir/")
-                     acl-res (cond
-                               (and (not dir-path?)
-                                    (or (nil? ctx)
-                                        (and (empty? (:path-acl ctx))
-                                             (true? (:replication-pin-only? ctx)))))
-                               {:ok? true :principal-type :self-path-owner}
+               (let [ver-res
+                     (let [dir-path? (str/starts-with? (str (:pointer/path pointer)) "dir/")
+                           acl-res (cond
+                                     (and (not dir-path?)
+                                          (or (nil? ctx)
+                                              (and (empty? (:path-acl ctx))
+                                                   (true? (:replication-pin-only? ctx)))))
+                                     {:ok? true :principal-type :self-path-owner}
 
-                               (or (nil? ctx) (empty? (:path-acl ctx)))
-                               {:ok? false :error :missing-path-acl}
+                                     (or (nil? ctx) (empty? (:path-acl ctx)))
+                                     {:ok? false :error :missing-path-acl}
 
-                               :else
-                               (authorize-path-acl pointer ctx))]
-                 (if-not (:ok? acl-res)
-                   acl-res
-                   (let [canon (canonical-pointer-map pointer)
-                         payload (canonical-pointer-signing-payload canon)
-                         auth (:pointer/authority canon)
-                         norm-auth64 (kp/normalize-pubkey-hex auth)
-                         sig (:pointer/sig pointer)
-                         sig-alg (:pointer/sig-alg pointer)
-                         pinned-dsa (when (some? norm-auth64)
-                                      (some (fn [[k v]]
-                                              (when (and (= norm-auth64 (kp/normalize-pubkey-hex k))
-                                                         (string? v) (not (str/blank? v)))
-                                                (str/lower-case (str/trim v))))
-                                            (:trusted-mldsa65-pubkeys ctx)))
-                         principal-proof (or (:pointer/principal-proof pointer) (:principal-proof pointer))
-                         require-pqc-id? (boolean (:require-pqc-identity? ctx))
-                         pqc-sig-alg? (or (= :mldsa65 sig-alg) (= :multisig-mldsa65 sig-alg))]
-                     (cond
-                       (not (or (nil? sig-alg) (= :ed25519 sig-alg) (= :hybrid-ed25519-mldsa65 sig-alg) pqc-sig-alg?))
-                       {:ok? false
-                        :error :unsupported-pointer-sig-alg
-                        :sig-alg sig-alg
-                        :diagnose {:effect :diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
+                                     :else
+                                     (authorize-path-acl pointer ctx))]
+                       (if-not (:ok? acl-res)
+                         acl-res
+                         (let [canon (canonical-pointer-map pointer)
+                               payload (canonical-pointer-signing-payload canon)
+                               auth (:pointer/authority canon)
+                               norm-auth64 (kp/normalize-pubkey-hex auth)
+                               sig (:pointer/sig pointer)
+                               sig-alg (:pointer/sig-alg pointer)
+                               pinned-dsa (when (some? norm-auth64)
+                                            (some (fn [[k v]]
+                                                    (when (and (= norm-auth64 (kp/normalize-pubkey-hex k))
+                                                               (string? v) (not (str/blank? v)))
+                                                      (str/lower-case (str/trim v))))
+                                                  (:trusted-mldsa65-pubkeys ctx)))
+                               principal-proof (or (:pointer/principal-proof pointer) (:principal-proof pointer))
+                               require-pqc-id? (boolean (:require-pqc-identity? ctx))
+                               pqc-sig-alg? (or (= :mldsa65 sig-alg) (= :multisig-mldsa65 sig-alg))]
+                           (cond
+                             (not (or (nil? sig-alg) (= :ed25519 sig-alg) (= :hybrid-ed25519-mldsa65 sig-alg) pqc-sig-alg?))
+                             {:ok? false
+                              :error :unsupported-pointer-sig-alg
+                              :sig-alg sig-alg
+                              :diagnose {:effect :diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
 
-                       (and pqc-sig-alg? (map? principal-proof))
-                       (let [ver (principal/verify-principal-proof
-                                  auth
-                                  (crypto/canonical-signing-bytes payload)
-                                  principal-proof
-                                  (or (:dsa-provider ctx) (pqc/default-mldsa65-provider))
-                                  {:context :pointer :allow-v0? false})
-                             alg-matches? (and (:ok? ver)
-                                               (= sig-alg (:signer-alg ver))
-                                               (principal/pqc-signer-alg? (:signer-alg ver)))
-                             proof-pk-hex (when (and (= :mldsa65 sig-alg) (some? (:signer-pk principal-proof)))
-                                            (let [pk (:signer-pk principal-proof)]
-                                              (str/lower-case (if (string? pk) (str/trim pk) (basalt/bytes->hex pk)))))
-                             pin-mismatch? (and pinned-dsa (= :mldsa65 sig-alg) (not= pinned-dsa proof-pk-hex))]
-                         (cond
-                           pin-mismatch?
-                           {:ok? false
-                            :error :pqc-downgrade-rejected
-                            :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
+                             (and pqc-sig-alg? (map? principal-proof))
+                             (let [ver (principal/verify-principal-proof
+                                        auth
+                                        (crypto/canonical-signing-bytes payload)
+                                        principal-proof
+                                        (or (:dsa-provider ctx) (pqc/default-mldsa65-provider))
+                                        {:context :pointer :allow-v0? false})
+                                   alg-matches? (and (:ok? ver)
+                                                     (= sig-alg (:signer-alg ver))
+                                                     (principal/pqc-signer-alg? (:signer-alg ver)))
+                                   proof-pk-hex (when (and (= :mldsa65 sig-alg) (some? (:signer-pk principal-proof)))
+                                                  (let [pk (:signer-pk principal-proof)]
+                                                    (str/lower-case (if (string? pk) (str/trim pk) (basalt/bytes->hex pk)))))
+                                   pin-mismatch? (and pinned-dsa (= :mldsa65 sig-alg) (not= pinned-dsa proof-pk-hex))]
+                               (cond
+                                 pin-mismatch?
+                                 {:ok? false
+                                  :error :pqc-downgrade-rejected
+                                  :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
 
-                           (not alg-matches?)
-                           {:ok? false
-                            :error :invalid-pointer-pqc-signature
-                            :detail (or (:error ver) :sig-alg-mismatch)
-                            :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+                                 (not alg-matches?)
+                                 {:ok? false
+                                  :error :invalid-pointer-pqc-signature
+                                  :detail (or (:error ver) :sig-alg-mismatch)
+                                  :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
 
-                           :else
-                           (let [proof-res (verify-pointer-proof canon acl-res ctx)]
-                             (if-not (:ok? proof-res)
-                               proof-res
-                               {:ok? true
-                                :principal-type (:principal-type acl-res)
-                                :pointer (assoc canon
-                                                :pointer/sig-alg sig-alg
-                                                :pointer/principal-proof principal-proof)}))))
-
-                       pqc-sig-alg?
-                       {:ok? false
-                        :error :invalid-pointer-pqc-signature
-                        :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
-
-                       (and require-pqc-id? (not= :hybrid-ed25519-mldsa65 sig-alg))
-                       {:ok? false
-                        :error :pqc-identity-required
-                        :diagnose {:effect :diagnose :reason :pqc-identity-required}}
-
-                       (and pinned-dsa (not= :hybrid-ed25519-mldsa65 sig-alg))
-                       {:ok? false
-                        :error :pqc-downgrade-rejected
-                        :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
-
-                       (not (crypto/verify-canonical auth payload sig))
-                       {:ok? false :error :invalid-pointer-signature}
-
-                       :else
-                       (let [dsa-pk-hex (when (= :hybrid-ed25519-mldsa65 sig-alg)
-                                          (when (string? (:pointer/mldsa65-pk pointer))
-                                            (str/lower-case (str/trim (:pointer/mldsa65-pk pointer)))))
-                             pin-mismatch? (and pinned-dsa (not= pinned-dsa dsa-pk-hex))]
-                         (if pin-mismatch?
-                           {:ok? false
-                            :error :pqc-mldsa65-pk-mismatch
-                            :diagnose {:effect :diagnose :reason :pqc-mldsa65-pk-mismatch}}
-                           (let [pqc-ok? (if-not (= :hybrid-ed25519-mldsa65 sig-alg)
-                                           true
-                                           (let [dsa-sig-hex (:pointer/mldsa65-sig pointer)
-                                                 pk-sig-hex (:pointer/mldsa65-pk-sig pointer)
-                                                 bind-ok? (and (string? dsa-pk-hex)
-                                                               (string? pk-sig-hex)
-                                                               (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
-                                                               (= 128 (count pk-sig-hex))
-                                                               (boolean (crypto/verify auth
-                                                                                       (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)
-                                                                                       pk-sig-hex)))
-                                                 dsa-pk-b (when bind-ok?
-                                                            (try (fressian/hex->bytes dsa-pk-hex)
-                                                                 (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                                 dsa-sig-b (when (and bind-ok?
-                                                                      (string? dsa-sig-hex)
-                                                                      (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex)))
-                                                             (try (fressian/hex->bytes dsa-sig-hex)
-                                                                  (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                                 res (when (and dsa-pk-b dsa-sig-b)
-                                                       (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
-                                                                           dsa-pk-b
-                                                                           (crypto/canonical-signing-bytes payload)
-                                                                           dsa-sig-b))]
-                                             (boolean (:ok? res))))]
-                             (if-not pqc-ok?
-                               {:ok? false
-                                :error :invalid-pointer-pqc-signature
-                                :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
-                               (let [proof-res (verify-pointer-proof canon acl-res ctx)]
-                                 (if-not (:ok? proof-res)
-                                   proof-res
-                                   (let [ipk (when (not= :hybrid-ed25519-mldsa65 sig-alg) (normalize-hex (:pointer/mldsa65-pk pointer)))
-                                         isig (when ipk (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
-                                         ibind? (and ipk isig (= (* 2 pqc/mldsa65-pk-bytes) (count ipk)) (= 128 (count isig))
-                                                     (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 ipk) isig)))]
+                                 :else
+                                 (let [proof-res (verify-pointer-proof canon acl-res ctx)]
+                                   (if-not (:ok? proof-res)
+                                     proof-res
                                      {:ok? true
                                       :principal-type (:principal-type acl-res)
-                                      :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
-                                                 (= :hybrid-ed25519-mldsa65 sig-alg)
-                                                 (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
-                                                        :pointer/mldsa65-sig (normalize-hex (:pointer/mldsa65-sig pointer))
-                                                        :pointer/mldsa65-pk (normalize-hex (:pointer/mldsa65-pk pointer))
-                                                        :pointer/mldsa65-pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
-                                                 ibind? (assoc :pointer/mldsa65-pk ipk :pointer/mldsa65-pk-sig isig))})))))))))))))))))))
+                                      :pointer (assoc canon
+                                                      :pointer/sig-alg sig-alg
+                                                      :pointer/principal-proof principal-proof)}))))
+
+                             pqc-sig-alg?
+                             {:ok? false
+                              :error :invalid-pointer-pqc-signature
+                              :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+
+                             (and require-pqc-id? (not= :hybrid-ed25519-mldsa65 sig-alg))
+                             {:ok? false
+                              :error :pqc-identity-required
+                              :diagnose {:effect :diagnose :reason :pqc-identity-required}}
+
+                             (and pinned-dsa (not= :hybrid-ed25519-mldsa65 sig-alg))
+                             {:ok? false
+                              :error :pqc-downgrade-rejected
+                              :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
+
+                             (not (crypto/verify-canonical auth payload sig))
+                             {:ok? false :error :invalid-pointer-signature}
+
+                             :else
+                             (let [dsa-pk-hex (when (= :hybrid-ed25519-mldsa65 sig-alg)
+                                                (when (string? (:pointer/mldsa65-pk pointer))
+                                                  (str/lower-case (str/trim (:pointer/mldsa65-pk pointer)))))
+                                   pin-mismatch? (and pinned-dsa (not= pinned-dsa dsa-pk-hex))]
+                               (if pin-mismatch?
+                                 {:ok? false
+                                  :error :pqc-mldsa65-pk-mismatch
+                                  :diagnose {:effect :diagnose :reason :pqc-mldsa65-pk-mismatch}}
+                                 (let [pqc-ok? (if-not (= :hybrid-ed25519-mldsa65 sig-alg)
+                                                 true
+                                                 (let [dsa-sig-hex (:pointer/mldsa65-sig pointer)
+                                                       pk-sig-hex (:pointer/mldsa65-pk-sig pointer)
+                                                       bind-ok? (and (string? dsa-pk-hex)
+                                                                     (string? pk-sig-hex)
+                                                                     (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
+                                                                     (= 128 (count pk-sig-hex))
+                                                                     (boolean (crypto/verify auth
+                                                                                             (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)
+                                                                                             pk-sig-hex)))
+                                                       dsa-pk-b (when bind-ok?
+                                                                  (try (fressian/hex->bytes dsa-pk-hex)
+                                                                       (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                                       dsa-sig-b (when (and bind-ok?
+                                                                            (string? dsa-sig-hex)
+                                                                            (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex)))
+                                                                   (try (fressian/hex->bytes dsa-sig-hex)
+                                                                        (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                                       res (when (and dsa-pk-b dsa-sig-b)
+                                                             (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
+                                                                                 dsa-pk-b
+                                                                                 (crypto/canonical-signing-bytes payload)
+                                                                                 dsa-sig-b))]
+                                                   (boolean (:ok? res))))]
+                                   (if-not pqc-ok?
+                                     {:ok? false
+                                      :error :invalid-pointer-pqc-signature
+                                      :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+                                     (let [proof-res (verify-pointer-proof canon acl-res ctx)]
+                                       (if-not (:ok? proof-res)
+                                         proof-res
+                                         (let [ipk (when (not= :hybrid-ed25519-mldsa65 sig-alg) (normalize-hex (:pointer/mldsa65-pk pointer)))
+                                               isig (when ipk (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
+                                               ibind? (and ipk isig (= (* 2 pqc/mldsa65-pk-bytes) (count ipk)) (= 128 (count isig))
+                                                           (boolean (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 ipk) isig)))]
+                                           {:ok? true
+                                            :principal-type (:principal-type acl-res)
+                                            :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
+                                                       (= :hybrid-ed25519-mldsa65 sig-alg)
+                                                       (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
+                                                              :pointer/mldsa65-sig (normalize-hex (:pointer/mldsa65-sig pointer))
+                                                              :pointer/mldsa65-pk (normalize-hex (:pointer/mldsa65-pk pointer))
+                                                              :pointer/mldsa65-pk-sig (normalize-hex (:pointer/mldsa65-pk-sig pointer)))
+                                                       ibind? (assoc :pointer/mldsa65-pk ipk :pointer/mldsa65-pk-sig isig))})))))))))))]
+                 (cond-> ver-res
+                   (and (:ok? ver-res) wc-fallback?) (assoc :wallclock-fallback? true)))))))))))
 
 (defn- verify-pointer-mldsa65-pk-binding
   [auth norm-auth64 dsa-pk-hex pk-sig-hex]
@@ -1749,30 +1756,22 @@
 
           :else
           (let [new-target (:pointer/target valid-ptr)
-                delta? (= :delta (:pointer/mode valid-ptr))]
-            (if delta?
-              (let [blobs' (if new-target
-                             (pin-blob (:blobs state) new-target)
-                             (:blobs state))
-                    next-chain (if new-target
-                                 (conj prev-chain-cids new-target)
-                                 prev-chain-cids)
-                    st' (-> state
-                            (assoc :blobs blobs')
-                            (assoc-in [:pointers k] valid-ptr)
-                            (assoc-in [:pointer-chains k] next-chain))]
-                {:ok? true :applied? true :pointer valid-ptr :state st' :effects []})
-              (let [blobs1 (if new-target
-                             (pin-blob (:blobs state) new-target)
-                             (:blobs state))
-                    blobs2 (reduce (fn [bs cid] (unpin-blob bs cid))
-                                   blobs1
-                                   prev-chain-cids)
-                    st' (-> state
-                            (assoc :blobs blobs2)
-                            (assoc-in [:pointers k] valid-ptr)
-                            (update :pointer-chains dissoc k))]
-                {:ok? true :applied? true :pointer valid-ptr :state st' :effects []}))))))))
+                delta? (= :delta (:pointer/mode valid-ptr))
+                wc-fb? (true? (:wallclock-fallback? v-res))
+                fb-fx (if wc-fb?
+                        [{:effect :diagnose :type :diagnose :reason :pointer-wallclock-fallback
+                          :subnet (:pointer/subnet valid-ptr) :path (:pointer/path valid-ptr)}]
+                        [])
+                blobs1 (if new-target (pin-blob (:blobs state) new-target) (:blobs state))
+                blobs' (if delta? blobs1 (reduce unpin-blob blobs1 prev-chain-cids))
+                st' (-> state
+                        (assoc :blobs blobs')
+                        (assoc-in [:pointers k] valid-ptr)
+                        (cond->
+                         delta? (assoc-in [:pointer-chains k] (if new-target (conj prev-chain-cids new-target) prev-chain-cids))
+                         (not delta?) (update :pointer-chains dissoc k)
+                         wc-fb? (bump-data-diag :pointer-wallclock-fallback)))]
+            {:ok? true :applied? true :pointer valid-ptr :state st' :effects fb-fx}))))))
 
 (defn resolve-pointer
   "Resolves the active Pointer at `(subnet, path)`. Returns `nil` if absent, tombstoned (`:pointer/target nil`),
@@ -1788,8 +1787,13 @@
              exp (:pointer/expires ptr)
              issued-ep (or (:pointer/issued-epoch ptr) (:pointer/epoch ptr))
              exp-ep (:pointer/expires-epoch ptr)
+             acme-path? (str/starts-with? (str (:pointer/path ptr)) "acme/challenge/")
+             epoch-primary? (and (not acme-path?)
+                                 (some? exp-ep)
+                                 (integer? anchor-epoch)
+                                 (pos? (long anchor-epoch)))
              skew (pointer-skew-tolerance-ms ptr nil)
-             ms-expired? (and (some? exp) (some? now-ms) (>= (long now-ms) (+ (long exp) skew)))
+             ms-expired? (and (not epoch-primary?) (some? exp) (some? now-ms) (>= (long now-ms) (+ (long exp) skew)))
              ep-expired? (and (some? exp-ep) (some? anchor-epoch) (>= (long anchor-epoch) (long exp-ep)))
              ep-future? (and (some? issued-ep) (some? anchor-epoch) (> (long issued-ep) (long anchor-epoch)))]
          (if (or ms-expired? ep-expired? ep-future?)

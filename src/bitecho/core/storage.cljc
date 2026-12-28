@@ -701,102 +701,73 @@
   [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs now-ms skew-tolerance-ms]
     :or {skew-epochs default-transport-skew-epochs
          skew-tolerance-ms 120000}}]
-  (cond
-    (and (map? blob)
-         (some? (:blob/bytes blob))
-         (> (fressian/count-bytes (:blob/bytes blob)) max-capability-descriptor-bytes))
-    {:ok? false :error :capability-descriptor-too-large
-     :diagnose {:effect :diagnose :type :diagnose :reason :capability-descriptor-too-large
-                :size-bytes (fressian/count-bytes (:blob/bytes blob))
-                :max-bytes max-capability-descriptor-bytes}}
+  (let [fail (fn ([err] {:ok? false :error err :diagnose {:effect :diagnose :type :diagnose :reason err}})
+               ([err extra] {:ok? false :error err :diagnose (merge {:effect :diagnose :type :diagnose :reason err} extra)}))]
+    (cond
+      (and (map? blob) (some? (:blob/bytes blob))
+           (> (fressian/count-bytes (:blob/bytes blob)) max-capability-descriptor-bytes))
+      (fail :capability-descriptor-too-large
+            {:size-bytes (fressian/count-bytes (:blob/bytes blob)) :max-bytes max-capability-descriptor-bytes})
 
-    (not (data/verify-blob blob))
-    {:ok? false :error :invalid-blob-cid
-     :diagnose {:effect :diagnose :type :diagnose :reason :invalid-blob-cid}}
+      (not (data/verify-blob blob)) (fail :invalid-blob-cid)
+      (not (:ok? (data/verify-pointer pointer))) (fail :invalid-pointer-signature)
+      (not= (:pointer/target pointer) (:blob/cid blob)) (fail :pointer-target-mismatch)
 
-    (not (:ok? (data/verify-pointer pointer)))
-    {:ok? false :error :invalid-pointer-signature
-     :diagnose {:effect :diagnose :type :diagnose :reason :invalid-pointer-signature}}
+      (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
+      (fail :stale-pointer-rollback {:seq (:pointer/seq pointer) :min-expected-seq min-expected-seq})
 
-    (not= (:pointer/target pointer) (:blob/cid blob))
-    {:ok? false :error :pointer-target-mismatch
-     :diagnose {:effect :diagnose :type :diagnose :reason :pointer-target-mismatch}}
+      (and (map? hwm-entry) (integer? (:seq hwm-entry))
+           (= (long (:pointer/seq pointer 0)) (long (:seq hwm-entry)))
+           (some? (:cid hwm-entry)) (not= (:blob/cid blob) (:cid hwm-entry)))
+      (fail :capability-equivocation
+            {:seq (:pointer/seq pointer) :expected-cid (:cid hwm-entry) :incoming-cid (:blob/cid blob)})
 
-    (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
-    {:ok? false :error :stale-pointer-rollback
-     :diagnose {:effect :diagnose :type :diagnose :reason :stale-pointer-rollback
-                :seq (:pointer/seq pointer) :min-expected-seq min-expected-seq}}
+      :else
+      (let [decoded (fressian/decode-canonical (:blob/bytes blob))
+            cap-type (:capability/type decoded)
+            ptr-path (:pointer/path pointer)
+            path-pk (extract-capability-path-pk (or expected-path ptr-path))
+            norm-auth (normalize-cap-spki-hex (:pointer/authority pointer))
+            norm-path-pk (normalize-cap-spki-hex path-pk)
+            norm-prov (normalize-cap-spki-hex (:capability/provider decoded))
+            transports (get-in decoded [:capability/metadata :transports])
+            expired-transport? (and (= :network/transport cap-type)
+                                    (seq transports)
+                                    (every? #(transport-entry-expired? % current-epoch skew-epochs now-ms skew-tolerance-ms)
+                                            transports))
+            ep-ok? (and (integer? current-epoch) (pos? (long current-epoch)))
+            wc-fallback? (and (= :network/transport cap-type) (integer? now-ms)
+                              (some #(and (integer? (:expires %)) (not (and ep-ok? (integer? (:expires-epoch %)))))
+                                    transports))]
+        (cond
+          (not (contains? supported-capability-types cap-type))
+          (fail :unsupported-capability-type {:capability-type cap-type})
 
-    (and (map? hwm-entry)
-         (integer? (:seq hwm-entry))
-         (= (long (:pointer/seq pointer 0)) (long (:seq hwm-entry)))
-         (some? (:cid hwm-entry))
-         (not= (:blob/cid blob) (:cid hwm-entry)))
-    {:ok? false :error :capability-equivocation
-     :diagnose {:effect :diagnose :type :diagnose :reason :capability-equivocation
-                :seq (:pointer/seq pointer)
-                :expected-cid (:cid hwm-entry)
-                :incoming-cid (:blob/cid blob)}}
+          (and (some? expected-path) (not= expected-path ptr-path))
+          (fail :capability-authority-mismatch {:expected-path expected-path :pointer-path ptr-path})
 
-    :else
-    (let [decoded (fressian/decode-canonical (:blob/bytes blob))
-          cap-type (:capability/type decoded)
-          ptr-path (:pointer/path pointer)
-          path-pk (extract-capability-path-pk (or expected-path ptr-path))
-          norm-auth (normalize-cap-spki-hex (:pointer/authority pointer))
-          norm-path-pk (normalize-cap-spki-hex path-pk)
-          norm-prov (normalize-cap-spki-hex (:capability/provider decoded))
-          transports (get-in decoded [:capability/metadata :transports])
-          expired-transport? (and (= :network/transport cap-type)
-                                  (seq transports)
-                                  (every? (fn [t]
-                                            (transport-entry-expired?
-                                             t current-epoch skew-epochs now-ms skew-tolerance-ms))
-                                          transports))]
-      (cond
-        (not (contains? supported-capability-types cap-type))
-        {:ok? false :error :unsupported-capability-type
-         :diagnose {:effect :diagnose :type :diagnose :reason :unsupported-capability-type
-                    :capability-type cap-type}}
+          (or (nil? norm-auth) (nil? norm-prov) (not= norm-auth norm-prov)
+              (and (some? norm-path-pk) (not= norm-auth norm-path-pk)))
+          (fail :capability-authority-mismatch {:authority norm-auth :path-pk norm-path-pk :provider norm-prov})
 
-        (and (some? expected-path) (not= expected-path ptr-path))
-        {:ok? false :error :capability-authority-mismatch
-         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
-                    :expected-path expected-path :pointer-path ptr-path}}
+          (and (some? expected-path)
+               (nil? norm-path-pk)
+               (not (and (= :governance/bounty cap-type)
+                         (string? ptr-path)
+                         (str/starts-with? ptr-path "bounty/")
+                         (let [bid (subs ptr-path 7)]
+                           (and (pos? (count bid))
+                                (not (re-find #"[/\|\s\r\n\x00-\x1f]" bid)))))))
+          (fail :capability-authority-mismatch {:expected-path expected-path :pointer-path ptr-path})
 
-        (or (nil? norm-auth)
-            (nil? norm-prov)
-            (not= norm-auth norm-prov))
-        {:ok? false :error :capability-authority-mismatch
-         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
-                    :authority norm-auth :path-pk norm-path-pk :provider norm-prov}}
+          expired-transport?
+          (fail :expired-transport-descriptor
+                {:path ptr-path :current-epoch current-epoch :skew-epochs skew-epochs
+                 :now-ms now-ms :skew-tolerance-ms skew-tolerance-ms})
 
-        (and (some? norm-path-pk)
-             (not= norm-auth norm-path-pk))
-        {:ok? false :error :capability-authority-mismatch
-         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
-                    :authority norm-auth :path-pk norm-path-pk :provider norm-prov}}
-
-        (and (some? expected-path)
-             (nil? norm-path-pk)
-             (not (and (= :governance/bounty cap-type)
-                       (string? ptr-path)
-                       (str/starts-with? ptr-path "bounty/")
-                       (let [bid (subs ptr-path 7)]
-                         (and (pos? (count bid))
-                              (not (re-find #"[/\|\s\r\n\x00-\x1f]" bid)))))))
-        {:ok? false :error :capability-authority-mismatch
-         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
-                    :expected-path expected-path :pointer-path ptr-path}}
-
-        expired-transport?
-        {:ok? false :error :expired-transport-descriptor
-         :diagnose {:effect :diagnose :type :diagnose :reason :expired-transport-descriptor
-                    :path ptr-path :current-epoch current-epoch :skew-epochs skew-epochs
-                    :now-ms now-ms :skew-tolerance-ms skew-tolerance-ms}}
-
-        :else
-        {:ok? true
-         :capability decoded
-         :cid (:blob/cid blob)
-         :seq (:pointer/seq pointer)}))))
+          :else
+          (cond-> {:ok? true
+                   :capability decoded
+                   :cid (:blob/cid blob)
+                   :seq (:pointer/seq pointer)}
+            wc-fallback? (assoc :wallclock-fallback? true)))))))

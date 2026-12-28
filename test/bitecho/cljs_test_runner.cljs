@@ -181,6 +181,7 @@
             [bitecho.option-b-light-genesis-cache-clear-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.rendezvous.core-test]
+            [bitecho.s2-epoch-anchored-freshness-test]
             [bitecho.safety-gate-0a-cell-hardening-test]
             [bitecho.shell.browser-test]
             [bitecho.shell.server-shared-test]
@@ -514,6 +515,7 @@
                'bitecho.phase2-schema-v2-digest-and-fee-controller-test
                'bitecho.option-b-genesis-reset-test
                'bitecho.safety-gate-0a-cell-hardening-test
+               'bitecho.s2-epoch-anchored-freshness-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
