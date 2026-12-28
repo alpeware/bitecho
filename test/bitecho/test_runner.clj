@@ -228,6 +228,7 @@
             [bitecho.node18-webcrypto-and-daemon-execargv-test]
             [bitecho.option-b-genesis-reset-test]
             [bitecho.option-b-light-genesis-cache-clear-test]
+            [bitecho.p1a-chain-mount-and-hub-ratchet-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.post-gate-matrix-pqc-unwrap-test]
             [bitecho.post-rotation-unified-test]

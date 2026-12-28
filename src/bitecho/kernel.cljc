@@ -22,6 +22,7 @@
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
+            [bitecho.state-machine :as sm]
             [clojure.string :as str]))
 
 (def async-completion-ops
@@ -496,85 +497,47 @@
                :code (:error res)
                :detail (dissoc res :ok? :error)}]])))
 
-(defmethod apply-verb :hub.storage/exec
-  [state event]
+(defn- apply-hub-exec
+  [state event mount-fn diag-code]
   (if (contains? #{:wire :rpc :mcp} (:ingress event))
     [state [{:fx/type :fx/diagnose
-             :code :hub-storage-untrusted-ingress
-             :op :hub.storage/exec
+             :code diag-code
+             :op (:op event)
              :action (:action event)
              :ingress (:ingress event)}]]
-    (hub-storage/mount-storage-hub state event)))
+    (mount-fn state event)))
+
+(defmethod apply-verb :hub.storage/exec
+  [state event]
+  (apply-hub-exec state event hub-storage/mount-storage-hub :hub-storage-untrusted-ingress))
 
 (defmethod apply-verb :hub.economy/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-economy-untrusted-ingress
-             :op :hub.economy/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-econ/mount-economy-hub state event)))
+  (apply-hub-exec state event hub-econ/mount-economy-hub :hub-economy-untrusted-ingress))
 
 (defmethod apply-verb :hub.msg/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-msg-untrusted-ingress
-             :op :hub.msg/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-msg/mount-messaging-hub state event)))
+  (apply-hub-exec state event hub-msg/mount-messaging-hub :hub-msg-untrusted-ingress))
 
 (defmethod apply-verb :hub.sync/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-sync-untrusted-ingress
-             :op :hub.sync/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-sync/mount-sync-hub state event)))
+  (apply-hub-exec state event hub-sync/mount-sync-hub :hub-sync-untrusted-ingress))
 
 (defmethod apply-verb :hub.identity/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-identity-untrusted-ingress
-             :op :hub.identity/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-identity/mount-identity-hub state event)))
+  (apply-hub-exec state event hub-identity/mount-identity-hub :hub-identity-untrusted-ingress))
 
 (defmethod apply-verb :hub.airgap/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-airgap-untrusted-ingress
-             :op :hub.airgap/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-airgap/mount-airgap-hub state event)))
+  (apply-hub-exec state event hub-airgap/mount-airgap-hub :hub-airgap-untrusted-ingress))
 
 (defmethod apply-verb :hub.session/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-session-untrusted-ingress
-             :op :hub.session/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-session/mount-session-hub state event)))
+  (apply-hub-exec state event hub-session/mount-session-hub :hub-session-untrusted-ingress))
 
 (defmethod apply-verb :hub.ops/exec
   [state event]
-  (if (contains? #{:wire :rpc :mcp} (:ingress event))
-    [state [{:fx/type :fx/diagnose
-             :code :hub-ops-untrusted-ingress
-             :op :hub.ops/exec
-             :action (:action event)
-             :ingress (:ingress event)}]]
-    (hub-ops/mount-ops-hub state event)))
+  (apply-hub-exec state event hub-ops/mount-ops-hub :hub-ops-untrusted-ingress))
 
 (defmethod apply-verb :hub.storage/seed-policies
   [state event]
@@ -597,345 +560,275 @@
                  :op :hub.storage/seed-policies}]]))))
 
 (def ^:private light-command-hub-routes
-  "BIP-059-S6-5a / S6-5d / S6-7 (Wave 8C): Direct hub routes owned natively by `bitecho.kernel`
-   without calling `:dispatch-fn` or introducing any cycle back to light-node core."
-  {"storage-put"           [:storage :hub.storage/exec-storage-put]
-   "storage-get"           [:storage :hub.storage/exec-storage-get]
-   "storage-list"          [:storage :hub.storage/exec-storage-list]
-   "artifact-put"          [:storage :hub.storage/exec-artifact-put]
-   "artifact-get"          [:storage :hub.storage/exec-artifact-get]
-   "artifact-list"         [:storage :hub.storage/exec-artifact-list]
-   "artifact-revoke"       [:storage :hub.storage/exec-artifact-revoke]
-   "capability-publish"    [:storage :hub.storage/exec-capability-publish]
-   "capability-resolve"    [:storage :hub.storage/exec-capability-resolve]
-   "capability-list"       [:storage :hub.storage/exec-capability-list]
-   "p2p-channel-state"     [:messaging :hub.msg/exec-p2p-channel-state]
-   "p2p_channel_state"     [:messaging :hub.msg/exec-p2p-channel-state]
-   "broadcast"             [:messaging :hub.msg/exec-broadcast]
-   "bip-submit"            [:sync :hub.sync/exec-bip-submit]
-   "bip-consent"           [:sync :hub.sync/exec-bip-consent]
-   "bip-object"            [:sync :hub.sync/exec-bip-object]
-   "bip-status"            [:sync :hub.sync/exec-bip-status]
-   "bounties"              [:sync :hub.sync/exec-bounties]
-   "bounty-list"           [:sync :hub.sync/exec-bounties]
-   ;; Economy hub (BIP-059-S6-5b -> S6-5d direct routing)
-   "transfer"              [:economy :hub.economy/exec-transfer]
-   "settle-intent"         [:economy :hub.economy/exec-settle-intent]
-   "lock-intent"           [:economy :hub.economy/exec-lock-intent]
-   "release-intent"        [:economy :hub.economy/exec-release-intent]
-   "refund-intent"         [:economy :hub.economy/exec-refund-intent]
-   "escrows"               [:economy :hub.economy/exec-escrows]
-   "submit-vouchers"       [:economy :hub.economy/exec-submit-vouchers]
-   "vault-status"          [:economy :hub.economy/exec-vault-status]
-   "vault-create"          [:economy :hub.economy/exec-vault-create]
-   "htlc-lock"             [:economy :hub.economy/exec-htlc-lock]
-   "htlc-claim"            [:economy :hub.economy/exec-htlc-claim]
-   "htlc-refund"           [:economy :hub.economy/exec-htlc-refund]
-   "spend-dac-issue"       [:economy :hub.economy/exec-spend-dac-issue]
-   "spend-dac-list"        [:economy :hub.economy/exec-spend-dac-list]
-   "spend-dac-spend"       [:economy :hub.economy/exec-spend-dac-spend]
-   "spend-dac-revoke"      [:economy :hub.economy/exec-spend-dac-revoke]
-   "dac-attach"            [:economy :hub.economy/exec-dac-attach]
-   "dac-revoke"            [:economy :hub.economy/exec-dac-revoke]
-   ;; Identity hub (BIP-059-S6-5c -> S6-5d direct routing)
-   "identity"              [:identity :hub.identity/exec-identity]
-   "petname-set"           [:identity :hub.identity/exec-petname-set]
-   "petname-list"          [:identity :hub.identity/exec-petname-list]
-   "petname-remove"        [:identity :hub.identity/exec-petname-remove]
-   "petname-resolve"       [:identity :hub.identity/exec-petname-resolve]
-   "directory-verify"      [:identity :hub.identity/exec-directory-verify]
-   "directory-register"    [:identity :hub.identity/exec-directory-register]
-   "directory-lookup"      [:identity :hub.identity/exec-directory-lookup]
-   "subscribe-subnets"     [:identity :hub.identity/exec-subscribe-subnets]
-   "unsubscribe-subnets"   [:identity :hub.identity/exec-unsubscribe-subnets]
-   "rolodex-put"           [:identity :hub.identity/exec-rolodex-put]
-   "rolodex-status"        [:identity :hub.identity/exec-rolodex-status]
-   "rolodex-restore"       [:identity :hub.identity/exec-rolodex-restore]
-   "backup-status"         [:identity :hub.identity/exec-backup-status]
-   "export-state"          [:identity :hub.identity/exec-export-state]
-   "import-state"          [:identity :hub.identity/exec-import-state]
-   ;; Ops hub (BIP-059-S6-5d direct routing)
-   "status"                [:ops :hub.ops/exec-status]
-   "wait"                  [:ops :hub.ops/exec-wait]
-   "protocols"             [:ops :hub.ops/exec-protocols]
-   "puzzle-hash"           [:ops :hub.ops/exec-puzzle-hash]
-   "puzzle-eval"           [:ops :hub.ops/exec-puzzle-eval]
-   "datalog-query"         [:ops :hub.ops/exec-datalog-query]
-   "telemetry-reconstruct" [:ops :hub.ops/exec-telemetry-reconstruct]
-   "vcs"                   [:ops :hub.ops/exec-vcs]
-   "rpc"                   [:ops :hub.ops/exec-peer-rpc-send]
-   "repl"                  [:ops :hub.ops/exec-peer-rpc-send]
-   "rpc-responses"         [:ops :hub.ops/exec-peer-rpc-responses]
-   "rpc-policy"            [:ops :hub.ops/exec-peer-rpc-policy]
-   "rpc-respond"           [:ops :hub.ops/exec-peer-rpc-respond]
-   "statusz"               [:ops :hub.ops/exec-statusz]
-   ;; Session hub (BIP-059-S6-7 / Wave 8C direct routing)
-   "register-home-set"     [:session :hub.session/exec-register-home-set]
-   "offer"                 [:session :hub.session/exec-offer]
-   "accept"                [:session :hub.session/exec-accept]
-   "p2p-offer"             [:session :hub.session/exec-p2p-offer]
-   "p2p-answer"            [:session :hub.session/exec-p2p-answer]
-   "rendezvous-policy"     [:session :hub.session/exec-rendezvous-policy]
-   "rendezvous-offer"      [:session :hub.session/exec-rendezvous-offer]
-   "rendezvous-accept"     [:session :hub.session/exec-rendezvous-accept]
-   "send"                  [:session :hub.session/exec-send]
-   "inbox"                 [:session :hub.session/exec-inbox]
-   "close"                 [:session :hub.session/exec-close]
-   "retransmit-outbox"     [:session :hub.session/exec-retransmit-outbox]
-   ;; Airgap & Anchor hub (BIP-059-S6-7 / Wave 8C direct routing)
-   "export-poll"           [:airgap :hub.airgap/exec-export-poll]
-   "import-poll"           [:airgap :hub.airgap/exec-import-poll]
-   "import"                [:airgap :hub.airgap/exec-import]
-   "import-envelope"       [:airgap :hub.airgap/exec-import]
-   "export-offer"          [:airgap :hub.airgap/exec-export-offer]
-   "export-reveal"         [:airgap :hub.airgap/exec-export-reveal]
-   "export-p2p-offer"      [:airgap :hub.airgap/exec-export-p2p-offer]
-   "export-p2p-answer"     [:airgap :hub.airgap/exec-export-p2p-answer]
-   "export-send"           [:airgap :hub.airgap/exec-export-send]
-   "ack"                   [:airgap :hub.airgap/exec-ack]
-   "export-ack"            [:airgap :hub.airgap/exec-export-ack]
-   "anchor-subnet"         [:airgap :hub.airgap/exec-anchor-subnet]
-   "epoch-tick"            [:airgap :hub.airgap/exec-epoch-tick]
-   "verify-subnet-anchor"  [:airgap :hub.airgap/exec-verify-subnet-anchor]})
+  "BIP-059-S6-5a / S6-5d / S6-7 / Slice P1-A: Direct hub routes owned natively by `bitecho.kernel`
+   mapping command strings to namespaced hub actions dispatched via the 8 mounted hubs."
+  {"storage-put"           :hub.storage/exec-storage-put
+   "storage-get"           :hub.storage/exec-storage-get
+   "storage-list"          :hub.storage/exec-storage-list
+   "artifact-put"          :hub.storage/exec-artifact-put
+   "artifact-get"          :hub.storage/exec-artifact-get
+   "artifact-list"         :hub.storage/exec-artifact-list
+   "artifact-revoke"       :hub.storage/exec-artifact-revoke
+   "capability-publish"    :hub.storage/exec-capability-publish
+   "capability-resolve"    :hub.storage/exec-capability-resolve
+   "capability-list"       :hub.storage/exec-capability-list
+   "p2p-channel-state"     :hub.msg/exec-p2p-channel-state
+   "p2p_channel_state"     :hub.msg/exec-p2p-channel-state
+   "broadcast"             :hub.msg/exec-broadcast
+   "bip-submit"            :hub.sync/exec-bip-submit
+   "bip-consent"           :hub.sync/exec-bip-consent
+   "bip-object"            :hub.sync/exec-bip-object
+   "bip-status"            :hub.sync/exec-bip-status
+   "bounties"              :hub.sync/exec-bounties
+   "bounty-list"           :hub.sync/exec-bounties
+   "transfer"              :hub.economy/exec-transfer
+   "settle-intent"         :hub.economy/exec-settle-intent
+   "lock-intent"           :hub.economy/exec-lock-intent
+   "release-intent"        :hub.economy/exec-release-intent
+   "refund-intent"         :hub.economy/exec-refund-intent
+   "escrows"               :hub.economy/exec-escrows
+   "submit-vouchers"       :hub.economy/exec-submit-vouchers
+   "vault-status"          :hub.economy/exec-vault-status
+   "vault-create"          :hub.economy/exec-vault-create
+   "htlc-lock"             :hub.economy/exec-htlc-lock
+   "htlc-claim"            :hub.economy/exec-htlc-claim
+   "htlc-refund"           :hub.economy/exec-htlc-refund
+   "spend-dac-issue"       :hub.economy/exec-spend-dac-issue
+   "spend-dac-list"        :hub.economy/exec-spend-dac-list
+   "spend-dac-spend"       :hub.economy/exec-spend-dac-spend
+   "spend-dac-revoke"      :hub.economy/exec-spend-dac-revoke
+   "dac-attach"            :hub.economy/exec-dac-attach
+   "dac-revoke"            :hub.economy/exec-dac-revoke
+   "identity"              :hub.identity/exec-identity
+   "petname-set"           :hub.identity/exec-petname-set
+   "petname-list"          :hub.identity/exec-petname-list
+   "petname-remove"        :hub.identity/exec-petname-remove
+   "petname-resolve"       :hub.identity/exec-petname-resolve
+   "directory-verify"      :hub.identity/exec-directory-verify
+   "directory-register"    :hub.identity/exec-directory-register
+   "directory-lookup"      :hub.identity/exec-directory-lookup
+   "subscribe-subnets"     :hub.identity/exec-subscribe-subnets
+   "unsubscribe-subnets"   :hub.identity/exec-unsubscribe-subnets
+   "rolodex-put"           :hub.identity/exec-rolodex-put
+   "rolodex-status"        :hub.identity/exec-rolodex-status
+   "rolodex-restore"       :hub.identity/exec-rolodex-restore
+   "backup-status"         :hub.identity/exec-backup-status
+   "export-state"          :hub.identity/exec-export-state
+   "import-state"          :hub.identity/exec-import-state
+   "status"                :hub.ops/exec-status
+   "wait"                  :hub.ops/exec-wait
+   "protocols"             :hub.ops/exec-protocols
+   "puzzle-hash"           :hub.ops/exec-puzzle-hash
+   "puzzle-eval"           :hub.ops/exec-puzzle-eval
+   "datalog-query"         :hub.ops/exec-datalog-query
+   "telemetry-reconstruct" :hub.ops/exec-telemetry-reconstruct
+   "vcs"                   :hub.ops/exec-vcs
+   "rpc"                   :hub.ops/exec-peer-rpc-send
+   "repl"                  :hub.ops/exec-peer-rpc-send
+   "rpc-responses"         :hub.ops/exec-peer-rpc-responses
+   "rpc-policy"            :hub.ops/exec-peer-rpc-policy
+   "rpc-respond"           :hub.ops/exec-peer-rpc-respond
+   "statusz"               :hub.ops/exec-statusz
+   "register-home-set"     :hub.session/exec-register-home-set
+   "offer"                 :hub.session/exec-offer
+   "accept"                :hub.session/exec-accept
+   "p2p-offer"             :hub.session/exec-p2p-offer
+   "p2p-answer"            :hub.session/exec-p2p-answer
+   "rendezvous-policy"     :hub.session/exec-rendezvous-policy
+   "rendezvous-offer"      :hub.session/exec-rendezvous-offer
+   "rendezvous-accept"     :hub.session/exec-rendezvous-accept
+   "send"                  :hub.session/exec-send
+   "inbox"                 :hub.session/exec-inbox
+   "close"                 :hub.session/exec-close
+   "retransmit-outbox"     :hub.session/exec-retransmit-outbox
+   "export-poll"           :hub.airgap/exec-export-poll
+   "import-poll"           :hub.airgap/exec-import-poll
+   "import"                :hub.airgap/exec-import
+   "import-envelope"       :hub.airgap/exec-import
+   "export-offer"          :hub.airgap/exec-export-offer
+   "export-reveal"         :hub.airgap/exec-export-reveal
+   "export-p2p-offer"      :hub.airgap/exec-export-p2p-offer
+   "export-p2p-answer"     :hub.airgap/exec-export-p2p-answer
+   "export-send"           :hub.airgap/exec-export-send
+   "ack"                   :hub.airgap/exec-ack
+   "export-ack"            :hub.airgap/exec-export-ack
+   "anchor-subnet"         :hub.airgap/exec-anchor-subnet
+   "epoch-tick"            :hub.airgap/exec-epoch-tick
+   "verify-subnet-anchor"  :hub.airgap/exec-verify-subnet-anchor})
 
-(defn- exec-direct-hub-light-command
-  [hub-kind action light-st cmd-map privkey-bytes sub-id opts now-ms]
-  (let [cmd-with-ts (if (and (integer? now-ms)
-                             (map? cmd-map)
-                             (nil? (get cmd-map "now_ms"))
-                             (nil? (:now-ms cmd-map)))
+(def ^:private trusted-chain-ingress
+  "Vector 2175 Condition 2: Explicit trusted validator/system ingress channels permitted to invoke `:chain/*`."
+  #{:wire :timer :boot :internal :rpc})
+
+(def mount-chain
+  "Slice P1-A: Mounts `bitecho.state-machine/handle-event` at `[:durable :chain]` via
+   `bitecho.fx/mount` + `bitecho.fx/lift-commands-result` with zero edits to `state_machine.cljc`."
+  (fx/mount [:durable :chain]
+            (fn [chain-st event]
+              (fx/lift-commands-result (sm/handle-event chain-st (:sm-event event))))
+            {:init-fn (fn [] (sm/init-state [] ""))}))
+
+(defn- apply-chain-event
+  [state event sm-event]
+  (if-not (contains? trusted-chain-ingress (:ingress event))
+    [state [{:fx/type :fx/diagnose
+             :code :chain-untrusted-ingress
+             :op (:op event)
+             :ingress (:ingress event)}]]
+    (mount-chain state {:sm-event sm-event})))
+
+(defmethod apply-verb :chain/event
+  [state event]
+  (apply-chain-event state event (:event event)))
+
+(defmethod apply-verb :chain/tick
+  [state event]
+  (apply-chain-event
+   state
+   event
+   (cond-> (assoc (or (:event event) {}) :type :tick)
+     (and (some? (:rng event)) (nil? (:rng (:event event))))
+     (assoc :rng (:rng event)))))
+
+(defmethod apply-verb :chain/propose
+  [state event]
+  (apply-chain-event
+   state
+   event
+   (cond-> (assoc (or (:event event) {}) :type :receive-propose)
+     (some? (:block event)) (assoc :block (:block event))
+     (some? (:sender event)) (assoc :sender (:sender event)))))
+
+(defmethod apply-verb :chain/vote
+  [state event]
+  (apply-chain-event
+   state
+   event
+   (cond-> (assoc (or (:event event) {}) :type :receive-vote)
+     (some? (:vote event)) (assoc :vote (:vote event))
+     (some? (:sender event)) (assoc :sender (:sender event)))))
+
+(defmethod apply-verb :chain/tx
+  [state event]
+  (let [ev (or (:event event) {})]
+    (apply-chain-event
+     state
+     event
+     (if (:type ev) ev (assoc ev :type :receive-receipt)))))
+
+(def ^:private hub-ns->mount
+  "Slice P1-A: Direct mapping from hub action namespace to the 8 mounted native `[s fx]` hub reducers."
+  {"hub.storage"  [:hub/storage   hub-storage/mount-storage-hub]
+   "hub.economy"  [:hub/economy   hub-econ/mount-economy-hub]
+   "hub.msg"      [:hub/messaging hub-msg/mount-messaging-hub]
+   "hub.sync"     [:hub/sync      hub-sync/mount-sync-hub]
+   "hub.identity" [:hub/identity  hub-identity/mount-identity-hub]
+   "hub.ops"      [:hub/ops       hub-ops/mount-ops-hub]
+   "hub.session"  [:hub/session   hub-session/mount-session-hub]
+   "hub.airgap"   [:hub/airgap    hub-airgap/mount-airgap-hub]})
+
+(defn- unwrap-mounted-effect
+  [f]
+  (let [ft (:fx/type f)
+        op (:op f)]
+    (cond
+      (and (= :fx/diagnose ft) (= :unknown-effect-kind (:code f)) (map? (:raw f)))
+      (:raw f)
+
+      (= :fx/diagnose ft)
+      (assoc f :effect :diagnose :reason (or (:reason f) (:code f)))
+
+      (= :fx/cas ft)
+      (assoc f :effect (case op :put :cache-put :get :fetch-blob :stat :cas-stat :delete :cas-delete op))
+
+      (= :fx/send ft)
+      (assoc f :effect op)
+
+      :else f)))
+
+(defn- mounted-fx->raw-res
+  [next-st hub-fx]
+  (reduce
+   (fn [acc f]
+     (let [ft (:fx/type f)
+           op (:op f)
+           ch (:channel f)]
+       (cond
+         (and (= :fx/emit ft) (= :reply ch)) (assoc acc :response (:payload f))
+         (and (= :fx/send ft) (= :net-envelope op)) (update acc :net-envelopes conj (:envelope f))
+         (and (= :fx/emit ft) (= :stdout ch) (= :stdout-event op)) (update acc :stdout-events conj (:event f))
+         :else (update acc :effects conj (unwrap-mounted-effect f)))))
+   {:state next-st :net-envelopes [] :stdout-events [] :effects []}
+   hub-fx))
+
+(defn- dispatch-mounted-hub-light-command
+  "Routes `:light/command` through the 8 mounted native `[s fx]` hub reducers (Slice P1-A),
+   preserving non-lifted extra keys (`:fanout-intent`, `:p2p-dial`, `:p2p-dials`, `:p2p-close-peer`, `:cache-effects`)."
+  [action light-st cmd-map privkey-bytes sub-id opts now-ms]
+  (let [hub-ns (namespace action)
+        cmd-with-ts (if (and (integer? now-ms) (map? cmd-map)
+                             (nil? (get cmd-map "now_ms")) (nil? (:now-ms cmd-map)))
                       (assoc cmd-map :now-ms (long now-ms))
                       cmd-map)
         eff-opts (cond-> (if (map? opts) opts {})
                    (integer? now-ms) (assoc :now-ms (long now-ms)))
-        sub (or sub-id (:subnet-id light-st))]
-    (case hub-kind
-      :storage
-      (case action
-        :hub.storage/exec-storage-put (hub-storage/exec-storage-put light-st cmd-with-ts privkey-bytes sub)
-        :hub.storage/exec-storage-get (hub-storage/exec-storage-get light-st cmd-with-ts privkey-bytes sub)
-        :hub.storage/exec-storage-list (hub-storage/exec-storage-list light-st cmd-with-ts)
-        :hub.storage/exec-artifact-put (hub-storage/exec-artifact-put light-st cmd-with-ts privkey-bytes sub)
-        :hub.storage/exec-artifact-get (hub-storage/exec-artifact-get light-st cmd-with-ts sub)
-        :hub.storage/exec-artifact-list (hub-storage/exec-artifact-list light-st cmd-with-ts)
-        :hub.storage/exec-artifact-revoke (hub-storage/exec-artifact-revoke light-st cmd-with-ts privkey-bytes sub)
-        :hub.storage/exec-capability-publish (hub-storage/exec-capability-publish light-st cmd-with-ts privkey-bytes sub)
-        :hub.storage/exec-capability-resolve (hub-storage/exec-capability-resolve light-st cmd-with-ts privkey-bytes sub)
-        :hub.storage/exec-capability-list (hub-storage/exec-capability-list light-st cmd-map))
+        sub (or sub-id (:subnet-id light-st))
+        run-mounted (fn [eff-action]
+                      (let [[slice-k mount-fn] (get hub-ns->mount hub-ns)
+                            hub-action (if (#{"hub.economy" "hub.session"} hub-ns) (keyword (name eff-action)) eff-action)
+                            hub-opts (if (= "hub.airgap" hub-ns)
+                                       (merge {:exec-offer hub-session/exec-offer
+                                               :exec-rendezvous-accept hub-session/exec-rendezvous-accept
+                                               :exec-p2p-offer hub-session/exec-p2p-offer
+                                               :exec-p2p-answer hub-session/exec-p2p-answer
+                                               :exec-send hub-session/exec-send
+                                               :resolve-session-id hub-msg/resolve-session-id
+                                               :build-session-ack-envelope hub-msg/build-session-ack-envelope}
+                                              eff-opts)
+                                       eff-opts)
+                            hub-sub (if (= "hub.airgap" hub-ns) (or sub "global") sub)
+                            omit-ts? (or (#{"hub.session" "hub.airgap"} hub-ns)
+                                         (= :hub.storage/exec-capability-list eff-action))
+                            hub-ev (cond-> {:action hub-action
+                                            :cmd (if omit-ts? cmd-map cmd-with-ts)
+                                            :privkey-bytes privkey-bytes
+                                            :opts hub-opts}
+                                     (some? hub-sub) (assoc :subnet-id hub-sub)
+                                     (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
+                            [mounted-st hub-fx] (mount-fn {:durable {slice-k light-st}} hub-ev)]
+                        (mounted-fx->raw-res (get-in mounted-st [:durable slice-k]) hub-fx)))]
+    (case action
+      :hub.storage/exec-storage-put (hub-storage/exec-storage-put light-st cmd-with-ts privkey-bytes sub)
+      :hub.storage/exec-artifact-put (hub-storage/exec-artifact-put light-st cmd-with-ts privkey-bytes sub)
+      :hub.msg/exec-p2p-channel-state (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (:retransmit-fn opts))
+      :hub.msg/exec-broadcast
+      (let [prep (hub-msg/prepare-broadcast light-st cmd-map privkey-bytes opts)]
+        (if-not (:ok? prep)
+          (dissoc prep :ok?)
+          (assoc (dissoc prep :ok?)
+                 :response (assoc (:response prep) "ok" true "pending_delivery" true))))
 
-      :messaging
-      (case action
-        :hub.msg/exec-p2p-channel-state
-        (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (:retransmit-fn opts))
+      :hub.ops/exec-statusz
+      {:state light-st
+       :response {"ok" true "cmd" "statusz" "prepared" true
+                  "http_url" (:http-url (hub-ops/prepare-statusz-query light-st cmd-with-ts {}))}
+       :net-envelopes [] :stdout-events []}
 
-        :hub.msg/exec-broadcast
-        (let [prep (hub-msg/prepare-broadcast light-st cmd-map privkey-bytes opts)]
-          (if-not (:ok? prep)
-            (dissoc prep :ok?)
-            (assoc (dissoc prep :ok?)
-                   :response (assoc (:response prep) "ok" true "pending_delivery" true)))))
+      :hub.session/exec-offer
+      (let [raw-act (or (get cmd-map "action") (:action cmd-map))
+            offer-action (when (some? raw-act) (str/lower-case (str/trim (str raw-act))))]
+        (cond
+          (or (nil? offer-action) (#{"" "offer" "create"} offer-action)) (run-mounted :hub.session/exec-offer)
+          (= "accept" offer-action) (run-mounted :hub.session/exec-accept)
+          :else {:state (hub-common/bump-diag light-st :invalid-offer-action)
+                 :response {"ok" false "error" "invalid-offer-action" "action" offer-action}
+                 :net-envelopes [] :stdout-events []}))
 
-      :sync
-      (case action
-        :hub.sync/exec-bip-submit (hub-sync/exec-bip-submit light-st cmd-with-ts privkey-bytes sub)
-        :hub.sync/exec-bip-consent (hub-sync/exec-bip-consent light-st cmd-with-ts privkey-bytes sub)
-        :hub.sync/exec-bip-object (hub-sync/exec-bip-object light-st cmd-with-ts privkey-bytes sub)
-        :hub.sync/exec-bip-status (hub-sync/exec-bip-status light-st cmd-with-ts sub)
-        :hub.sync/exec-bounties (hub-sync/exec-bounties light-st cmd-with-ts))
-
-      :economy
-      (case action
-        :hub.economy/exec-transfer (hub-econ/exec-transfer light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-settle-intent (hub-econ/exec-settle-intent light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-lock-intent (hub-econ/exec-lock-intent light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-release-intent (hub-econ/exec-release-intent light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-refund-intent (hub-econ/exec-refund-intent light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-escrows (hub-econ/exec-escrows light-st cmd-with-ts opts)
-        :hub.economy/exec-submit-vouchers (hub-econ/exec-submit-vouchers light-st cmd-with-ts privkey-bytes)
-        :hub.economy/exec-vault-status (hub-econ/exec-vault-status light-st cmd-with-ts)
-        :hub.economy/exec-vault-create (hub-econ/exec-vault-create light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-htlc-lock (hub-econ/exec-htlc-lock light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-htlc-claim (hub-econ/exec-htlc-claim light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-htlc-refund (hub-econ/exec-htlc-refund light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-spend-dac-issue (hub-econ/exec-spend-dac-issue light-st cmd-with-ts privkey-bytes)
-        :hub.economy/exec-spend-dac-list (hub-econ/exec-spend-dac-list light-st cmd-with-ts)
-        :hub.economy/exec-spend-dac-spend (hub-econ/exec-spend-dac-spend light-st cmd-with-ts privkey-bytes opts)
-        :hub.economy/exec-spend-dac-revoke (hub-econ/exec-spend-dac-revoke light-st cmd-with-ts privkey-bytes)
-        :hub.economy/exec-dac-attach (hub-econ/exec-dac-attach light-st cmd-with-ts)
-        :hub.economy/exec-dac-revoke (hub-econ/exec-dac-revoke light-st cmd-with-ts))
-
-      :identity
-      (case action
-        :hub.identity/exec-identity (hub-identity/exec-identity light-st)
-        :hub.identity/exec-petname-set (hub-identity/exec-petname-set light-st cmd-with-ts)
-        :hub.identity/exec-petname-list (hub-identity/exec-petname-list light-st)
-        :hub.identity/exec-petname-remove (hub-identity/exec-petname-remove light-st cmd-with-ts)
-        :hub.identity/exec-petname-resolve (hub-identity/exec-petname-resolve light-st cmd-with-ts)
-        :hub.identity/exec-directory-verify (hub-identity/exec-directory-verify light-st cmd-with-ts)
-        :hub.identity/exec-directory-register (hub-identity/exec-directory-register light-st cmd-with-ts privkey-bytes)
-        :hub.identity/exec-directory-lookup (hub-identity/exec-directory-lookup light-st cmd-with-ts)
-        :hub.identity/exec-subscribe-subnets (hub-identity/exec-subscribe-subnets light-st cmd-with-ts)
-        :hub.identity/exec-unsubscribe-subnets (hub-identity/exec-unsubscribe-subnets light-st cmd-with-ts)
-        :hub.identity/exec-rolodex-put (hub-identity/exec-rolodex-put light-st cmd-with-ts)
-        :hub.identity/exec-rolodex-status (hub-identity/exec-rolodex-status light-st)
-        :hub.identity/exec-rolodex-restore (hub-identity/exec-rolodex-restore light-st cmd-with-ts)
-        :hub.identity/exec-backup-status (hub-identity/exec-backup-status light-st)
-        :hub.identity/exec-export-state (hub-identity/exec-export-state light-st opts)
-        :hub.identity/exec-import-state (hub-identity/exec-import-state light-st cmd-with-ts opts))
-
-      :ops
-      (case action
-        :hub.ops/exec-status (hub-ops/exec-status light-st now-ms (:runtime-ctx eff-opts))
-        :hub.ops/exec-wait (hub-ops/exec-wait light-st cmd-with-ts)
-        :hub.ops/exec-protocols (hub-ops/exec-protocols light-st cmd-with-ts)
-        :hub.ops/exec-puzzle-hash (hub-ops/exec-puzzle-hash light-st cmd-with-ts)
-        :hub.ops/exec-puzzle-eval (hub-ops/exec-puzzle-eval light-st cmd-with-ts)
-        :hub.ops/exec-datalog-query (hub-ops/exec-datalog-query light-st cmd-with-ts)
-        :hub.ops/exec-telemetry-reconstruct (hub-ops/exec-telemetry-reconstruct light-st cmd-with-ts)
-        :hub.ops/exec-vcs (hub-ops/exec-vcs light-st cmd-with-ts privkey-bytes sub)
-        :hub.ops/exec-peer-rpc-send (hub-ops/exec-peer-rpc-send light-st cmd-with-ts privkey-bytes eff-opts)
-        :hub.ops/exec-peer-rpc-responses (hub-ops/exec-peer-rpc-responses light-st cmd-with-ts)
-        :hub.ops/exec-peer-rpc-policy (hub-ops/exec-peer-rpc-policy light-st cmd-with-ts eff-opts)
-        :hub.ops/exec-peer-rpc-respond (hub-ops/exec-peer-rpc-respond light-st cmd-with-ts privkey-bytes eff-opts)
-        :hub.ops/exec-statusz {:state light-st
-                               :response {"ok" true
-                                          "cmd" "statusz"
-                                          "prepared" true
-                                          "http_url" (:http-url (hub-ops/prepare-statusz-query light-st cmd-with-ts {}))}
-                               :net-envelopes []
-                               :stdout-events []})
-
-      :session
-      (case action
-        :hub.session/exec-register-home-set
-        (hub-session/exec-register-home-set light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-offer
-        (let [raw-act (or (get cmd-map "action") (:action cmd-map))
-              offer-action (when (some? raw-act)
-                             (str/lower-case (str/trim (str raw-act))))]
-          (cond
-            (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
-            (hub-session/exec-offer light-st cmd-map privkey-bytes opts)
-
-            (= "accept" offer-action)
-            (hub-session/exec-accept light-st cmd-map privkey-bytes)
-
-            :else
-            {:state (hub-common/bump-diag light-st :invalid-offer-action)
-             :response {"ok" false
-                        "error" "invalid-offer-action"
-                        "action" offer-action}
-             :net-envelopes []
-             :stdout-events []}))
-
-        :hub.session/exec-accept
-        (hub-session/exec-accept light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-p2p-offer
-        (hub-session/exec-p2p-offer light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-p2p-answer
-        (hub-session/exec-p2p-answer light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-rendezvous-policy
-        (hub-session/exec-rendezvous-policy light-st cmd-map)
-
-        :hub.session/exec-rendezvous-offer
-        (hub-session/exec-rendezvous-offer light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-rendezvous-accept
-        (hub-session/exec-rendezvous-accept light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-send
-        (hub-session/exec-send light-st cmd-map privkey-bytes)
-
-        :hub.session/exec-inbox
-        (hub-session/exec-inbox light-st cmd-map)
-
-        :hub.session/exec-close
-        (hub-session/exec-close
-         light-st cmd-map privkey-bytes
-         (cond-> {}
-           (:bump-peer-rpc-generation-fn opts)
-           (assoc :bump-peer-rpc-generation-fn (:bump-peer-rpc-generation-fn opts))))
-
-        :hub.session/exec-retransmit-outbox
-        (hub-session/exec-retransmit-outbox
-         light-st cmd-map privkey-bytes
-         (cond-> {}
-           (:enqueue-actionable-events-fn opts)
-           (assoc :enqueue-actionable-events-fn (:enqueue-actionable-events-fn opts)))))
-
-      :airgap
-      (case action
-        :hub.airgap/exec-export-poll
-        (hub-airgap/exec-export-poll
-         light-st cmd-map privkey-bytes
-         (cond-> {}
-           (:effective-subscribed-subnets opts)
-           (assoc :effective-subscribed-subnets (:effective-subscribed-subnets opts))))
-
-        :hub.airgap/exec-import-poll
-        (hub-airgap/exec-import-poll
-         light-st cmd-map privkey-bytes
-         (cond-> {}
-           (:handle-wire-payload opts)
-           (assoc :handle-wire-payload (:handle-wire-payload opts))))
-
-        :hub.airgap/exec-import
-        (hub-airgap/exec-import
-         light-st cmd-map privkey-bytes
-         (cond-> {}
-           (:handle-wire-payload opts)
-           (assoc :handle-wire-payload (:handle-wire-payload opts))))
-
-        :hub.airgap/exec-export-offer
-        (hub-airgap/exec-export-offer light-st cmd-map privkey-bytes
-                                      {:exec-offer hub-session/exec-offer})
-
-        :hub.airgap/exec-export-reveal
-        (hub-airgap/exec-export-reveal light-st cmd-map privkey-bytes
-                                       {:exec-rendezvous-accept hub-session/exec-rendezvous-accept})
-
-        :hub.airgap/exec-export-p2p-offer
-        (hub-airgap/exec-export-p2p-offer light-st cmd-map privkey-bytes
-                                          {:exec-p2p-offer hub-session/exec-p2p-offer})
-
-        :hub.airgap/exec-export-p2p-answer
-        (hub-airgap/exec-export-p2p-answer light-st cmd-map privkey-bytes
-                                           {:exec-p2p-answer hub-session/exec-p2p-answer})
-
-        :hub.airgap/exec-export-send
-        (hub-airgap/exec-export-send light-st cmd-map privkey-bytes
-                                     {:exec-send hub-session/exec-send})
-
-        :hub.airgap/exec-ack
-        (hub-airgap/exec-ack light-st cmd-map privkey-bytes
-                             {:resolve-session-id hub-msg/resolve-session-id
-                              :build-session-ack-envelope hub-msg/build-session-ack-envelope})
-
-        :hub.airgap/exec-export-ack
-        (hub-airgap/exec-export-ack light-st cmd-map privkey-bytes
-                                    {:resolve-session-id hub-msg/resolve-session-id
-                                     :build-session-ack-envelope hub-msg/build-session-ack-envelope})
-
-        :hub.airgap/exec-anchor-subnet
-        (hub-airgap/exec-anchor-subnet
-         light-st cmd-map privkey-bytes (or sub "global")
-         (cond-> {}
-           (:dispatch-multiplexed-command opts)
-           (assoc :dispatch-multiplexed-command (:dispatch-multiplexed-command opts))))
-
-        :hub.airgap/exec-epoch-tick
-        (hub-airgap/exec-epoch-tick
-         light-st cmd-map privkey-bytes (or sub "global")
-         (cond-> {}
-           (:dispatch-multiplexed-command opts)
-           (assoc :dispatch-multiplexed-command (:dispatch-multiplexed-command opts))))
-
-        :hub.airgap/exec-verify-subnet-anchor
-        (hub-airgap/exec-verify-subnet-anchor light-st cmd-map (or sub "global"))))))
+      :hub.session/exec-send (hub-session/exec-send light-st cmd-map privkey-bytes)
+      :hub.session/exec-p2p-answer (hub-session/exec-p2p-answer light-st cmd-map privkey-bytes)
+      :hub.airgap/exec-import-poll (hub-airgap/exec-import-poll light-st cmd-map privkey-bytes (select-keys eff-opts [:handle-wire-payload]))
+      :hub.airgap/exec-import (hub-airgap/exec-import light-st cmd-map privkey-bytes (select-keys eff-opts [:handle-wire-payload]))
+      (run-mounted action))))
 
 (defmethod apply-verb :light/command
   [state event]
@@ -949,29 +842,22 @@
                :cmd cmd-name
                :ingress (:ingress event)}]]
       (let [light-st (or (:light-state event) {})
-            sub-id (:subnet-id event)
-            opts (:opts event)
-            now-ms (:now-ms event)
-            dispatch-fn (:dispatch-fn event)
             route (get light-command-hub-routes cmd-name)
+            dispatch-fn (:dispatch-fn event)
             raw-res (cond
                       (some? route)
-                      (exec-direct-hub-light-command
-                       (first route) (second route) light-st cmd-map privkey-bytes sub-id opts now-ms)
+                      (dispatch-mounted-hub-light-command
+                       route light-st cmd-map privkey-bytes
+                       (:subnet-id event) (:opts event) (:now-ms event))
 
                       (fn? dispatch-fn)
-                      (dispatch-fn light-st cmd-map privkey-bytes opts)
+                      (dispatch-fn light-st cmd-map privkey-bytes (:opts event))
 
                       :else
                       {:state light-st
-                       :response {"ok" false
-                                  "error" "unknown-command"
-                                  "cmd" cmd-name}
-                       :net-envelopes []
-                       :stdout-events []
-                       :effects [{:fx/type :fx/diagnose
-                                  :code :unknown-light-command
-                                  :cmd cmd-name}]})
+                       :response {"ok" false "error" "unknown-command" "cmd" cmd-name}
+                       :net-envelopes [] :stdout-events []
+                       :effects [{:fx/type :fx/diagnose :code :unknown-light-command :cmd cmd-name}]})
             new-light-st (or (:state raw-res) light-st)
             safe-resp (hub-common/strip-secret-keys (:response raw-res) privkey-bytes)
             safe-envs (hub-common/strip-secret-keys (vec (or (:net-envelopes raw-res) [])) privkey-bytes)
@@ -996,10 +882,9 @@
                                         :stdout-events safe-stdout
                                         :effects safe-raw-fx}
                                  (seq safe-extras)
-                                 (assoc :extra safe-extras))}
-            out-fx (into [reply-fx] safe-lifted-fx)]
+                                 (assoc :extra safe-extras))}]
         [(assoc-in state [:ephemeral :light/last-state] new-light-st)
-         out-fx]))))
+         (into [reply-fx] safe-lifted-fx)]))))
 
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.

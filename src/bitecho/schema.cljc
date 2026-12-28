@@ -472,6 +472,48 @@
           :now-ms :nat-int
           :rto-ms :nat-int}}
 
+   :chain/event
+   {:doc "Slice P1-A: Dispatch a chain state-machine event into `[:durable :chain]` via `sm/handle-event` (rejects untrusted `:cli`/`:mcp` ingress fail-closed)."
+    :strict-cli? true
+    :req {:op [:= :chain/event]
+          :genesis-cid :genesis-cid
+          :event :map}
+    :opt {}}
+
+   :chain/tick
+   {:doc "Slice P1-A: Typed alias for `:chain/event` dispatching `:tick` into `sm/handle-event`."
+    :strict-cli? true
+    :req {:op [:= :chain/tick]
+          :genesis-cid :genesis-cid}
+    :opt {:event :map
+          :rng :any}}
+
+   :chain/propose
+   {:doc "Slice P1-A: Typed alias for `:chain/event` dispatching `:receive-propose` into `sm/handle-event`."
+    :strict-cli? true
+    :req {:op [:= :chain/propose]
+          :genesis-cid :genesis-cid}
+    :opt {:event :map
+          :block :map
+          :sender :string}}
+
+   :chain/vote
+   {:doc "Slice P1-A: Typed alias for `:chain/event` dispatching `:receive-vote` into `sm/handle-event`."
+    :strict-cli? true
+    :req {:op [:= :chain/vote]
+          :genesis-cid :genesis-cid}
+    :opt {:event :map
+          :vote :map
+          :sender :string}}
+
+   :chain/tx
+   {:doc "Slice P1-A: Typed alias for `:chain/event` dispatching a chain transaction/receipt event into `sm/handle-event`."
+    :strict-cli? true
+    :req {:op [:= :chain/tx]
+          :genesis-cid :genesis-cid
+          :event :map}
+    :opt {}}
+
    :light/command
    {:doc "BIP-059-S6-5a unified light-node command dispatch through kernel/step (strictly acyclic; rejects untrusted :wire/:rpc/:mcp ingress)."
     :strict-cli? true
