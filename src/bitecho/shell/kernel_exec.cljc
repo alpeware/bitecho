@@ -1,0 +1,182 @@
+(ns bitecho.shell.kernel-exec
+  "Slice P1-B: Single canonical, cross-platform (`.cljc`) effect executor &
+   bounded re-entrant kernel-step driver (`AGENTS.md` Rules 2, 4, 5; `Lumen 925`,
+   `Vector 2175`, `Axiom 3379`).
+   - 0 atoms, 0 direct I/O, 0 wall-clock calls.
+   - Normalizes effects via `bitecho.fx/normalize-effects` without lossy unwrapping (`R5`).
+   - Zero silent drops: unhandled effects emit `:unknown-effect-type`; throwing
+     handlers emit `:effect-handler-threw`; re-entrant drain cap emits
+     `:kernel-exec-drain-cap-exceeded`; persist-barrier failure aborts outbound
+     sends and emits `:persist-barrier-failed`."
+  (:require [bitecho.fx :as fx]
+            [clojure.string :as str]))
+
+(def ^:const default-max-depth
+  "Default bounded re-entrant follow-up event drain cap (`Lumen 925` Anchor 2)."
+  32)
+
+(def ^:private outbound-send-tags
+  #{:fx/send :fx/net :send :broadcast :net-envelope :net/send-envelopes
+    :relay-send :http/replicate-pointer :http/replicate-blob :broadcast-heartbeat})
+
+(defn- raw-tag-of [fx]
+  (when (map? fx) (or (:fx/type fx) (:effect fx) (:type fx) (:kind fx))))
+
+(defn- err-message [e]
+  (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e)) (str e)))
+
+(defn- diag-map [code extra]
+  (assoc extra :fx/type :fx/diagnose :code code :reason code :severity :error))
+
+(defn outbound-send-effect?
+  "Returns true iff `[raw-eff norm-eff]` represents an outbound network/send effect
+   that must be gated behind `:persist-barrier-fn` when provided."
+  [raw-eff norm-eff]
+  (let [rt (raw-tag-of raw-eff)
+        nt (:fx/type norm-eff)]
+    (boolean
+     (or (outbound-send-tags rt)
+         (outbound-send-tags nt)
+         (and (keyword? rt) (str/starts-with? (name rt) "send-"))
+         (and (= :fx/stream nt) (= :send (:op norm-eff)))))))
+
+(defn- run-persist-barrier! [barrier-fn]
+  (try
+    (let [r (barrier-fn)]
+      (cond
+        (false? r) {:ok? false :error :persist-barrier-returned-false}
+        (and (map? r) (false? (:ok? r))) {:ok? false :error (or (:error r) :persist-barrier-failed)}
+        :else {:ok? true :result r}))
+    (catch #?(:clj Throwable :cljs :default) e
+      {:ok? false :error (err-message e)})))
+
+(defn- resolve-handler [handlers raw-eff norm-eff raw-tag unknown-norm? default-h]
+  (let [nt (:fx/type norm-eff)
+        h-pair (when-not unknown-norm? (get handlers [nt (:op norm-eff)]))
+        h-raw (get handlers raw-tag)
+        h-norm (when-not unknown-norm? (get handlers nt))]
+    (cond
+      (fn? h-pair) [h-pair norm-eff]
+      (fn? h-raw) [h-raw (if (fx/effect-families raw-tag) norm-eff raw-eff)]
+      (fn? h-norm) [h-norm norm-eff]
+      (fn? default-h) [default-h raw-eff])))
+
+(defn- emit-diag! [on-diag! diag]
+  (when (fn? on-diag!)
+    (try (on-diag! diag) (catch #?(:clj Throwable :cljs :default) _ nil)))
+  diag)
+
+(defn- record-diag [acc counter-k on-diag! diag]
+  (-> acc
+      (update counter-k inc)
+      (update :diagnosed inc)
+      (update :diagnostics conj (emit-diag! on-diag! diag))))
+
+(defn exec-effects!
+  "Canonical cross-platform effect executor (`AGENTS.md` Rules 2, 4, 5)."
+  ([effects handlers] (exec-effects! effects handlers nil))
+  ([effects handlers {:keys [on-diagnose! default-handler persist-barrier-fn on-barrier-rollback!]}]
+   (let [raw-vec (vec effects)
+         pairs (mapv vector raw-vec (fx/normalize-effects raw-vec))
+         hmap (if (map? handlers) handlers {})
+         barrier-st (volatile! (if (and (fn? persist-barrier-fn)
+                                        (some #(outbound-send-effect? (first %) (second %)) pairs))
+                                 :pending :ok))
+         dispatch-one!
+         (fn [acc raw-eff norm-eff raw-tag nt unknown-norm?]
+           (if-let [[hfn payload] (resolve-handler hmap raw-eff norm-eff raw-tag unknown-norm? default-handler)]
+             (try
+               (let [res (hfn payload)
+                     fevs (when (map? res) (or (:follow-up-events res) (:events res)))]
+                 (cond-> (update acc :executed inc)
+                   (sequential? fevs) (update :follow-up-events into fevs)))
+               (catch #?(:clj Throwable :cljs :default) e
+                 (record-diag acc :errors on-diagnose!
+                              (diag-map :effect-handler-threw
+                                        {:effect-type (or raw-tag nt) :effect-op (:op norm-eff)
+                                         :error (err-message e) :raw raw-eff}))))
+             (if (and (= :fx/diagnose nt) (not unknown-norm?) (fn? on-diagnose!))
+               (record-diag acc :executed on-diagnose! raw-eff)
+               (record-diag acc :unknown on-diagnose!
+                            (diag-map :unknown-effect-type
+                                      {:effect-type (or raw-tag nt) :effect-op (:op norm-eff) :raw raw-eff})))))]
+     (reduce
+      (fn [acc [raw-eff norm-eff]]
+        (let [rt (raw-tag-of raw-eff)
+              nt (:fx/type norm-eff)
+              unk? (and (= :fx/diagnose nt) (= :unknown-effect-kind (:code norm-eff)))]
+          (if (outbound-send-effect? raw-eff norm-eff)
+            (let [acc1 (if (= :pending @barrier-st)
+                         (let [bres (run-persist-barrier! persist-barrier-fn)]
+                           (if (:ok? bres)
+                             (do (vreset! barrier-st :ok) acc)
+                             (let [aborted (count (filter #(outbound-send-effect? (first %) (second %)) pairs))]
+                               (vreset! barrier-st :failed)
+                               (when (fn? on-barrier-rollback!)
+                                 (try (on-barrier-rollback! bres) (catch #?(:clj Throwable :cljs :default) _ nil)))
+                               (-> acc
+                                   (assoc :barrier-failed? true)
+                                   (update :diagnosed inc)
+                                   (update :diagnostics conj
+                                           (emit-diag! on-diagnose!
+                                                       (diag-map :persist-barrier-failed {:aborted-sends aborted :error (:error bres)})))))))
+                         acc)]
+              (if (= :ok @barrier-st)
+                (dispatch-one! acc1 raw-eff norm-eff rt nt unk?)
+                (update acc1 :aborted-sends inc)))
+            (dispatch-one! acc raw-eff norm-eff rt nt unk?))))
+      {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0
+       :barrier-failed? false :follow-up-events [] :diagnostics []}
+      pairs))))
+
+(defn step-and-exec!
+  "Atomically steps `root-atom` with `(step-fn state event)` via `fx/lift-result`,
+   executes emitted effects via `exec-effects!`, and drains follow-up events up to `:max-depth`."
+  ([root-atom step-fn event handlers] (step-and-exec! root-atom step-fn event handlers nil))
+  ([root-atom step-fn event handlers opts]
+   (let [max-depth (long (or (:max-depth opts) default-max-depth))
+         on-diag! (:on-diagnose! opts)
+         sum-ks [:executed :errors :unknown :diagnosed :aborted-sends]]
+     (loop [queue [event]
+            depth 0
+            all-diags []
+            totals {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0}]
+       (cond
+         (empty? queue)
+         {:state @root-atom :steps depth :cap-exceeded? false
+          :dropped-events 0 :diagnostics all-diags :summary totals}
+
+         (>= depth max-depth)
+         (let [d (emit-diag! on-diag!
+                             (diag-map :kernel-exec-drain-cap-exceeded
+                                       {:max-depth max-depth :depth depth :dropped-events (count queue)}))]
+           {:state @root-atom :steps depth :cap-exceeded? true
+            :dropped-events (count queue) :diagnostics (conj all-diags d)
+            :summary (update totals :diagnosed inc)})
+
+         :else
+         (let [fx-box (volatile! [])
+               _ (swap! root-atom
+                        #(let [[st' effs] (fx/lift-result % (step-fn % (first queue)))]
+                           (vreset! fx-box effs)
+                           st'))
+               res (exec-effects! @fx-box handlers opts)]
+           (recur (into (subvec queue 1) (:follow-up-events res))
+                  (inc depth)
+                  (into all-diags (:diagnostics res))
+                  (merge-with + totals (select-keys res sum-ks)))))))))
+
+(defn exec-conn-effects!
+  "Shared Rule 4/5 connection-transition effect runner (`:close-node`, `:diagnose`, `:ignore-stale`)."
+  [effects {:keys [close-node! on-diagnose! diagnose-fn diagnostics-atom]}]
+  (let [dfn (or on-diagnose! diagnose-fn)
+        diag! #(do (when (fn? dfn) (dfn %))
+                   (when (and diagnostics-atom
+                              #?(:clj (instance? clojure.lang.IAtom diagnostics-atom)
+                                 :cljs (satisfies? IAtom diagnostics-atom)))
+                     (swap! diagnostics-atom (fn [c] (vec (take-last 64 (conj (vec c) %)))))))]
+    (exec-effects!
+     effects
+     {:close-node #(when (and (:node %) close-node!) (close-node! (:node %)))
+      :diagnose diag!
+      :ignore-stale diag!})))

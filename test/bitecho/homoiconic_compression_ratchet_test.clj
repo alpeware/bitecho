@@ -32,11 +32,12 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "Gate G-C2b-2 monotonic structural compression ratchets (5-ledger dual-write & shadow-mirror
-   deleted, total-sexprs <= 335,980, sexprs-per-cap <= 9599.5, cljc-share >= 0.7870,
-   all monoliths < 14,900 s-exprs, zero new namespaces, src/ atoms <= 112).
+  "Slice P1-B monotonic structural compression ratchets (unified `shell/kernel_exec.cljc`
+   canonical executor + 10-shell effect-loop collapse, total-sexprs <= 335,980,
+   sexprs-per-cap <= 9599.5, cljc-share >= 0.7870, all monoliths < 14,900 s-exprs,
+   namespaces <= 172 [+1 for canonical `shell/kernel_exec.cljc`], src/ atoms <= 112).
    Tighten monotonically at the exit of every wave."
-  {:max-namespaces 171
+  {:max-namespaces 172
    :max-total-sexprs 335980
    :max-sexprs-per-cap 9599.5
    :min-cljc-share 0.7870

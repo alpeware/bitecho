@@ -23,11 +23,14 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
+(defn- long0 [x] (long (or x 0)))
+(defn- non-blank-str? [s] (and (string? s) (not (str/blank? s))))
 
 ;; =============================================================================
 ;; 0. Shared Pure Helpers & Ratified Monte Carlo v2.1 Theta* (P-DEPLOY-9)
@@ -47,7 +50,7 @@
 
 (defn- normalize-hex
   [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (non-blank-str? s)
     (str/lower-case (str/trim s))))
 
 (defn- valid-cid-64?
@@ -76,9 +79,9 @@
   "Returns the canonical vector signed and hashed for an audit record."
   [{:keys [seq epoch timestamp-ms event-type prev-hash payload signer]}]
   ["bitecho-deploy-audit-v1"
-   (long (or seq 0))
-   (long (or epoch 0))
-   (long (or timestamp-ms 0))
+   (long0 seq)
+   (long0 epoch)
+   (long0 timestamp-ms)
    (if (keyword? event-type) (name event-type) (str event-type))
    (str (or prev-hash genesis-prev-hash))
    (or payload {})
@@ -90,8 +93,8 @@
   (let [norm-prev (or (normalize-hex prev-hash) genesis-prev-hash)
         norm-signer (or (normalize-hex signer) "system")
         base {:seq (long (or seq 1))
-              :epoch (long (or epoch 0))
-              :timestamp-ms (long (or timestamp-ms (* (long (or epoch 0)) 10000)))
+              :epoch (long0 epoch)
+              :timestamp-ms (long (or timestamp-ms (* (long0 epoch) 10000)))
               :event-type (keyword event-type)
               :prev-hash norm-prev
               :payload (or payload {})
@@ -111,7 +114,7 @@
   [state {:keys [epoch timestamp-ms event-type payload signer privkey]}]
   (let [trail (vec (or (:audit-trail state) []))
         last-rec (peek trail)
-        next-seq (inc (long (or (:seq last-rec) 0)))
+        next-seq (inc (long0 (:seq last-rec)))
         prev-hash (or (:record-hash last-rec) genesis-prev-hash)
         eff-epoch (long (or epoch (:epoch state) 0))
         rec (make-audit-record {:seq next-seq
@@ -176,7 +179,7 @@
    `audit-records` and reconstructs the exact `:active-code-cid`, `:active-config-hash`,
    `:authorizing-bip-cid`, and `:stage` status of every node at `query-epoch` from audit records alone."
   [audit-records query-epoch]
-  (let [q-ep (long (or query-epoch 0))]
+  (let [q-ep (long0 query-epoch)]
     (loop [rem-recs (vec audit-records)
            expected-prev genesis-prev-hash
            expected-seq 1
@@ -197,7 +200,7 @@
               seq-ok? (= expected-seq (long (or (:seq rec) -1)))
               next-chain-valid? (and chain-valid? seq-ok? (:prev-ok? v) (:hash-ok? v))
               next-sigs-valid? (and sigs-valid? (:sig-ok? v))
-              rec-ep (long (or (:epoch rec) 0))
+              rec-ep (long0 (:epoch rec))
               apply-to-view? (<= rec-ep q-ep)
               ev-type (:event-type rec)
               p (:payload rec)
@@ -297,7 +300,7 @@
                (into (sorted-map) (merge tm (:artifacts pointer-map))))]
     (cond-> (merge {:network (str (or (:network pointer-map) "devnet"))
                     :seq (long (or (:seq pointer-map) 1))
-                    :activate-at-epoch (long (or (:activate-at-epoch pointer-map) 0))
+                    :activate-at-epoch (long0 (:activate-at-epoch pointer-map))
                     :code-target-cid (str (or (:code-target-cid pointer-map) ""))
                     :domains (into (sorted-map) (or (:domains pointer-map) {}))
                     :policy-theta (into (sorted-map) (or (:policy-theta pointer-map) {}))
@@ -358,7 +361,7 @@
   [ch]
   (let [k (cond
             (keyword? ch) ch
-            (and (string? ch) (not (str/blank? ch))) (keyword (str/lower-case (str/trim ch)))
+            (non-blank-str? ch) (keyword (str/lower-case (str/trim ch)))
             :else nil)]
     (when (contains? #{:canary :active :root} k) k)))
 
@@ -1086,7 +1089,7 @@
                       (basalt/hex->bytes pointer-sig))
                      (catch #?(:clj Exception :cljs :default) _ false))))]
     (if (and hash-ok? bip-ok? auth-ok? sig-ok?)
-      (let [cur-ep (long (or (:epoch state) 0))
+      (let [cur-ep (long0 (:epoch state))
             staged {:target-cid norm-target
                     :ratified-bip-cid norm-bip
                     :authority-pubkey norm-auth
@@ -1109,7 +1112,7 @@
                             (not auth-ok?) :unauthorized-release-authority
                             (not sig-ok?) :invalid-pointer-signature
                             :else :verification-failed)
-            cur-ep (long (or (:epoch state) 0))
+            cur-ep (long0 (:epoch state))
             diag {:effect :diagnose
                   :type :diagnose
                   :reason :code-verification-failed
@@ -1408,7 +1411,7 @@
                   lkg-code (:last-known-good-code-cid plan)
                   lkg-cfg (:last-known-good-config-hash plan)
                   bip-cid (:ratified-bip-cid plan)
-                  seed (long (or (:seed event) 0))
+                  seed (long0 (:seed event))
                   fault-sched (:fault-schedule event)
                   restored-nodes (into (sorted-map)
                                        (map (fn [[nid n]]
@@ -1714,7 +1717,7 @@
   (let [balances (into (sorted-map)
                        (map (fn [[pk acct]]
                               [(str pk)
-                               {:balance (long (or (:balance acct) 0))
+                               {:balance (long0 (:balance acct))
                                 :seq 0
                                 :deps []}]))
                        (or ledger {}))
@@ -1905,7 +1908,7 @@
                                   (map (fn [[pk acct]]
                                          [(str pk)
                                           (account/map->AccountState
-                                           {:balance (long (or (:balance acct) 0))
+                                           {:balance (long0 (:balance acct))
                                             :seq 0
                                             :deps []})]))
                                   accounts-map)
@@ -2019,7 +2022,7 @@
      `:vault-spend-dacs`, `:chartered-vaults`, `:settled-escrow-ids`, `[:rollup-ledger :channels]`,
      and `[:durable :bridge/htlc {:balances :used-hashlocks :used-hashlock-expiries}]`."
   [snapshot]
-  (let [l0 #(long (or % 0))
+  (let [l0 #(long0 %)
         sm-vals #(into (sorted-map) (map (fn [[k v]] [(str k) (into (sorted-map) v)])) (or % {}))
         schema-ver (long (or (:snapshot-schema-version snapshot) (get-in snapshot [:config :snapshot-schema-version]) 1))
         canon-vals (vec (sort (map #(if (keyword? %) (name %) (str %))
@@ -2155,13 +2158,13 @@
 (defn- extract-live-rebased-legacy
   [gen1-state pre-ep]
   (let [keep-m (fn [m p] (into {} (keep (fn [[k v]] (when (and (map? v) (p v)) [k (rebase-entry-epochs v pre-ep)]))) (or m {})))
-        live-vlt (keep-m (:vaults gen1-state) #(and (not (#{:dissolved :sunset-burned} (:status %))) (pos? (long (or (:balance %) 0)))))
+        live-vlt (keep-m (:vaults gen1-state) #(and (not (#{:dissolved :sunset-burned} (:status %))) (pos? (long0 (:balance %)))))
         raw-htlcs (or (some #(when (and (map? %) (seq %)) %)
                             [(get-in gen1-state [:durable :bridge/htlc :htlcs]) (:htlcs gen1-state) (get-in gen1-state [:htlc-ledger :htlcs])])
                       {})
-        live-htlcs (keep-m raw-htlcs #(and (= :locked (:status %)) (>= (long (or (:amount %) 0)) 0)))]
-    {:escrows (keep-m (:escrows gen1-state) #(and (= :locked (:status %)) (>= (long (or (:amount %) 0)) 0)))
-     :bounty-escrows (keep-m (:bounty-escrows gen1-state) #(and (#{:open :locked} (:status %)) (>= (long (or (some % [:gross-amount :reward-amount :amount]) 0)) 0)))
+        live-htlcs (keep-m raw-htlcs #(and (= :locked (:status %)) (>= (long0 (:amount %)) 0)))]
+    {:escrows (keep-m (:escrows gen1-state) #(and (= :locked (:status %)) (>= (long0 (:amount %)) 0)))
+     :bounty-escrows (keep-m (:bounty-escrows gen1-state) #(and (#{:open :locked} (:status %)) (>= (long0 (some % [:gross-amount :reward-amount :amount])) 0)))
      :vaults live-vlt
      :chartered-vaults (into #{} (filter #(contains? live-vlt %)) (or (:chartered-vaults gen1-state) #{}))
      :vault-spend-dacs (keep-m (:vault-spend-dacs gen1-state)
@@ -2175,7 +2178,7 @@
                                                        live-htlcs))
      :rollup-escrows (keep-m (get-in gen1-state [:rollup-ledger :escrows])
                              #(and (not (:refunded? %)) (= :ECHO (or (:asset-id %) :ECHO))
-                                   (pos? (- (long (or (:cap %) 0)) (long (or (:spent %) 0))))))}))
+                                   (pos? (- (long0 (:cap %)) (long0 (:spent %))))))}))
 
 (defn- optb-fail
   [err detail]
@@ -2188,7 +2191,7 @@
 (defn- lift-carried-legacy-to-cells
   [base-st carried]
   (let [ch-set (or (:chartered-vaults carried) #{})
-        l0 #(long (or % 0))
+        l0 #(long0 %)
         [s' errs]
         (reduce
          (fn [acc [ok m ->op]]
@@ -2321,7 +2324,7 @@
                          post-supply (treasury/total-supply-ech st-inst)]
                      (if (or (not= pre-supply post-supply)
                              (not (true? (:healthy? sh-post)))
-                             (pos? (long (or (:divergence-count sh-post) 0)))
+                             (pos? (long0 (:divergence-count sh-post)))
                              (seq p-fx))
                        (optb-fail :option-b-conservation-or-parity-failed
                                   {:total-supply-pre pre-supply
@@ -2392,7 +2395,7 @@
       {:ok? true :target-runtime rt :required-major req-major}
       (let [info (get available-runtimes rt)
             installed? (boolean (:installed? info))
-            major (long (or (:major-version info) 0))]
+            major (long0 (:major-version info))]
         (if (and installed? (>= major req-major))
           {:ok? true
            :target-runtime rt
@@ -2445,7 +2448,7 @@
                   :installed-major (:installed-major preflight)}
             audit-res (append-audit-record
                        st
-                       {:epoch (long (or (:activate-at-epoch config-pointer) 0))
+                       {:epoch (long0 (:activate-at-epoch config-pointer))
                         :event-type :runtime-preflight-failed
                         :payload {:node-id nid
                                   :target-runtime target-rt
@@ -2567,7 +2570,7 @@
    to a lowercase trimmed string so cross-relay `Range` failover (`ns1 -> ns2`) never
    false-rejects identical content-addressed chunks."
   [etag]
-  (when (and (string? etag) (not (str/blank? etag)))
+  (when (non-blank-str? etag)
     (let [clean (-> etag str/trim (str/replace #"(?i)^W/\s*" "") (str/replace #"^\"(.*)\"$" "$1") str/trim str/lower-case)]
       (when-not (str/blank? clean) clean))))
 
@@ -2575,7 +2578,7 @@
   "Parses an HTTP `Content-Range: bytes S-E/T` header into `{:start S :end E :total-bytes T}`.
    Returns nil when malformed or out of bounds."
   [header-val]
-  (when (and (string? header-val) (not (str/blank? header-val)))
+  (when (non-blank-str? header-val)
     (when-let [[_ & nums] (re-matches #"(?i)\s*bytes\s+(\d+)-(\d+)/(\d+)\s*" (str/trim header-val))]
       (let [[s e t] (mapv #(#?(:clj Long/parseLong :cljs js/parseInt) % #?@(:cljs [10])) nums)]
         (when (and (>= s 0) (>= e s) (> t 0) (< e t))
@@ -2632,7 +2635,7 @@
   "Size-scaled total mesh fetch ceiling (BIP-021 §2.6.2, tuned for DTLS-in-CONNECT):
    `clamp(30000, 120000, 10000 + ceil(size_MiB) * 10000)`."
   [size-bytes]
-  (let [bytes-val (max 0 (long (or size-bytes 0)))
+  (let [bytes-val (max 0 (long0 size-bytes))
         mib-ceil (if (zero? bytes-val)
                    1
                    (long (quot (+ bytes-val 1048575) 1048576)))
@@ -2677,7 +2680,7 @@
   ([cid offset length req-id]
    (cond-> {:type :artifact-blob-chunk-req
             :cid (normalize-hex cid)
-            :offset (max 0 (long (or offset 0)))
+            :offset (max 0 (long0 offset))
             :length (max 1 (min default-mesh-chunk-size-bytes (long (or length default-mesh-chunk-size-bytes))))}
      req-id (assoc :req-id (str req-id)))))
 
@@ -2688,7 +2691,7 @@
   [blob-bytes req]
   (let [cid (normalize-hex (:cid req))
         req-id (:req-id req)
-        offset (long (or (:offset req) 0))
+        offset (long0 (:offset req))
         req-len (max 1 (min default-mesh-chunk-size-bytes (long (or (:length req) default-mesh-chunk-size-bytes))))]
     (if-not (and blob-bytes (bytes? blob-bytes))
       (cond-> {:type :artifact-blob-chunk-res
@@ -2873,13 +2876,13 @@
              :current-cid (normalize-hex current-cid)
              :lkg-version (str (or current-version config/version))
              :lkg-cid (normalize-hex current-cid)
-             :pinned-version (when (and (string? pinned-version) (not (str/blank? pinned-version)))
+             :pinned-version (when (non-blank-str? pinned-version)
                                (str/trim pinned-version))
-             :proxy-url (when (and (string? proxy-url) (not (str/blank? proxy-url)))
+             :proxy-url (when (non-blank-str? proxy-url)
                           (str/trim proxy-url))
-             :pointer-url (when (and (string? pointer-url) (not (str/blank? pointer-url)))
+             :pointer-url (when (non-blank-str? pointer-url)
                             (str/trim pointer-url))
-             :crl-url (when (and (string? crl-url) (not (str/blank? crl-url)))
+             :crl-url (when (non-blank-str? crl-url)
                         (str/trim crl-url))
              :deploy-channel (normalize-deploy-channel deploy-channel)
              :require-pqc-identity? (boolean require-pqc-identity?)
@@ -2928,8 +2931,8 @@
       :record {:schema "bitecho-obs-record-v1"
                :node-id (:node-id st)
                :seq obs-seq
-               :head-epoch (long (or epoch 0))
-               :finalized-epoch (long (or epoch 0))
+               :head-epoch (long0 epoch)
+               :finalized-epoch (long0 epoch)
                :step :light-node-auto-update
                :level (if (contains? #{:refused :rolled-back} transition) :warn :info)
                :duration-ms 0
@@ -3314,7 +3317,7 @@
                 st' (record-light-diag state :update-poll-suppressed)]
             [st' [diag]])
           (let [crl-url (:crl-url state)]
-            (if (and (string? crl-url) (not (str/blank? crl-url)))
+            (if (non-blank-str? crl-url)
               [state [{:effect :fetch-crl
                        :crl-url crl-url
                        :proxy-url (:proxy-url state)
@@ -3598,7 +3601,7 @@
                 base-ms (long (:backoff-base-ms fb 1000))
                 max-ms (long (:backoff-max-ms fb 8000))
                 aborted-mid-body? (true? (:aborted-mid-body? event))
-                received-bytes (long (or (:received-bytes event) 0))
+                received-bytes (long0 (:received-bytes event))
                 total-bytes (when (and (integer? (:total-bytes event))
                                        (pos? (long (:total-bytes event)))
                                        (<= (long (:total-bytes event)) max-mesh-bundle-bytes))
@@ -3711,7 +3714,7 @@
           (let [pending (:pending-update state)
                 target-cid (:target-cid pending)
                 target-ver (:target-version pending)
-                status (long (or (:status event) 0))
+                status (long0 (:status event))
                 fb (:http-fallback state)
                 urls (vec (or (seq (:urls fb))
                               (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)))
@@ -3826,7 +3829,7 @@
                     chunks (:chunks asm)
                     cur-chunk (nth chunks idx nil)
                     exp-chunk-cid (:cid cur-chunk)
-                    exp-chunk-size (long (or (:size cur-chunk) 0))
+                    exp-chunk-size (long0 (:size cur-chunk))
                     actual-size (long (if (and bs (bytes? bs)) (fressian/count-bytes bs) -1))]
                 (if (and cur-chunk
                          actual-cid
@@ -4084,7 +4087,7 @@
            :poll-interval-ms (max 5000 (long (or poll-interval-ms 60000)))}
     (some? prefer-manifest-first?) (assoc :prefer-manifest-first? (boolean prefer-manifest-first?))
     (some? proxy-url) (assoc :proxy-url proxy-url)
-    (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
+    (non-blank-str? crl-url) (assoc :crl-url crl-url)
     (some? relay-origins) (assoc :relay-origins relay-origins)
     (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
     (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
@@ -4236,7 +4239,7 @@
                      :status (:status res)
                      :reason (or (:error res) :http-fetch-failed)
                      :aborted-mid-body? (true? (:aborted-mid-body? res))
-                     :received-bytes (long (or (:received-bytes res) 0))
+                     :received-bytes (long0 (:received-bytes res))
                      :generation generation}
               (:total-bytes res) (assoc :total-bytes (:total-bytes res))
               (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
@@ -4244,90 +4247,64 @@
 
 (defn dispatch-updater-effect!
   "Shared IO-injected effect dispatcher for `reduce-light-update-tick` across Node light-node,
-   Node full-node, and JVM updater shells. All platform I/O (HTTP, disk, timers, mesh, swap)
-   is injected via Clojure map `io` (zero JS interop, zero atoms, zero wall-clock calls)."
+   Node full-node, and JVM updater shells, backed by `kernel-exec/exec-effects!`."
   [eff io dispatch!]
-  (let [read-ep #(when-let [f (:read-epoch io)] (f))]
-    (case (:effect eff)
-      :fetch-pointer
-      (let [gen (:generation eff)
-            p-url (:pointer-url io)]
-        ((:fetch-http! io)
-         p-url {:proxy-url (:proxy-url eff) :timeout-ms 15000}
-         (fn [res]
-           (let [cls (classify-updater-pointer-response
-                      {:res res
-                       :pointer-url p-url
-                       :trusted-deploy-authorities (:trusted-deploy-authorities io)
-                       :mesh-connected? (boolean (when-let [f (:mesh-connected? io)] (f)))
-                       :epoch (read-ep)
-                       :generation gen})]
-             (if (:ok? cls)
-               (do
-                 (when-let [f (:on-pointer-ok! io)] (f cls))
-                 (dispatch! (:event cls)))
-               (when-let [f (:on-pointer-error! io)] (f cls)))))))
+  (let [read-ep #(when-let [f (:read-epoch io)] (f))
+        opt-call (fn [k & args] (when-let [f (get io k)] (apply f args)))]
+    (kernel-exec/exec-effects!
+     [eff]
+     {:fetch-pointer
+      (fn [{:keys [generation proxy-url]}]
+        (let [p-url (:pointer-url io)]
+          ((:fetch-http! io)
+           p-url {:proxy-url proxy-url :timeout-ms 15000}
+           (fn [res]
+             (let [cls (classify-updater-pointer-response
+                        {:res res :pointer-url p-url
+                         :trusted-deploy-authorities (:trusted-deploy-authorities io)
+                         :mesh-connected? (boolean (opt-call :mesh-connected?))
+                         :epoch (read-ep) :generation generation})]
+               (if (:ok? cls)
+                 (do (opt-call :on-pointer-ok! cls) (dispatch! (:event cls)))
+                 (opt-call :on-pointer-error! cls)))))))
 
       :fetch-crl
-      (let [crl-url (:crl-url eff)]
-        (when (and (string? crl-url) (not (str/blank? crl-url)))
+      (fn [{:keys [crl-url proxy-url from-poll? generation]}]
+        (when (non-blank-str? crl-url)
           ((:fetch-http! io)
-           crl-url {:proxy-url (:proxy-url eff) :timeout-ms 15000}
+           crl-url {:proxy-url proxy-url :timeout-ms 15000}
            (fn [res]
              (let [cls (classify-updater-crl-response
-                        {:res res
-                         :crl-url crl-url
-                         :from-poll? (:from-poll? eff)
-                         :epoch (read-ep)
-                         :generation (:generation eff)})]
-               (when-not (:ok? cls)
-                 (when-let [f (:on-crl-error! io)] (f cls)))
+                        {:res res :crl-url crl-url :from-poll? from-poll?
+                         :epoch (read-ep) :generation generation})]
+               (when-not (:ok? cls) (opt-call :on-crl-error! cls))
                (dispatch! (:event cls)))))))
 
       :persist-updater-policy
-      (when (and (map? (:policy eff)) (:persist-policy! io))
-        ((:persist-policy! io) (:policy eff)))
+      #(when (map? (:policy %)) (opt-call :persist-policy! (:policy %)))
 
       :fetch-bundle-mesh-chunks
-      (when-let [f (:fetch-mesh-chunks! io)]
-        (f eff dispatch!))
+      #(opt-call :fetch-mesh-chunks! % dispatch!)
 
       :schedule-http-retry
-      (let [gen (:generation eff)
-            delay-ms (max 100 (long (or (:delay-ms eff) 1000)))]
-        (when-let [f (:schedule-retry! io)]
-          (f delay-ms #(dispatch! {:type :http-retry-timer-fired :generation gen}))))
+      (fn [{:keys [generation delay-ms]}]
+        (opt-call :schedule-retry! (max 100 (long (or delay-ms 1000)))
+                  #(dispatch! {:type :http-retry-timer-fired :generation generation})))
 
       :fetch-bundle-blob
-      (let [gen (:generation eff)
-            cid (:cid eff)
-            range-vec (:range eff)
-            blob-url (or (:url eff) (build-blob-fetch-url (:pointer-url io) cid))
-            timeout-ms (if range-vec 15000 30000)]
-        ((:fetch-http! io)
-         blob-url {:proxy-url (:proxy-url eff) :timeout-ms timeout-ms :range range-vec}
-         (fn [res]
-           (let [cls (classify-updater-blob-response
-                      {:res res :cid cid :range-vec range-vec :generation gen :url blob-url})]
-             (when (:stage-bytes? cls)
-               (when-let [f (:set-staged-bytes! io)] (f (:bytes cls))))
-             (when (:diagnose? cls)
-               (when-let [f (:on-blob-error! io)] (f (:diagnose-detail cls))))
-             (dispatch! (:event cls))))))
+      (fn [{:keys [generation cid range url proxy-url]}]
+        (let [blob-url (or url (build-blob-fetch-url (:pointer-url io) cid))]
+          ((:fetch-http! io)
+           blob-url {:proxy-url proxy-url :timeout-ms (if range 15000 30000) :range range}
+           (fn [res]
+             (let [cls (classify-updater-blob-response
+                        {:res res :cid cid :range-vec range :generation generation :url blob-url})]
+               (when (:stage-bytes? cls) (opt-call :set-staged-bytes! (:bytes cls)))
+               (when (:diagnose? cls) (opt-call :on-blob-error! (:diagnose-detail cls)))
+               (dispatch! (:event cls)))))))
 
-      :stage-light-bundle
-      (when-let [f (:stage-bundle! io)] (f eff))
-
-      :atomic-swap-and-restart-light-node
-      (when-let [f (:atomic-swap! io)] (f eff dispatch!))
-
-      :restore-lkg-light-bundle
-      (when-let [f (:restore-lkg! io)] (f eff))
-
-      :diagnose
-      (when-let [f (:on-diagnose! io)] (f eff))
-
-      :obs-record
-      (when-let [f (:on-obs-record! io)] (f eff))
-
-      nil)))
+      :stage-light-bundle #(opt-call :stage-bundle! %)
+      :atomic-swap-and-restart-light-node #(opt-call :atomic-swap! % dispatch!)
+      :restore-lkg-light-bundle #(opt-call :restore-lkg! %)
+      :diagnose #(opt-call :on-diagnose! %)
+      :obs-record #(opt-call :on-obs-record! %)})))

@@ -38,6 +38,7 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.bootstrap-codec :as boot-codec]
             [bitecho.shell.identity-shared :as id-shared]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
             [bitecho.shell.server-shared :as server-shared]
@@ -77,7 +78,9 @@
 
 (def ^:private cursor server-shared/make-atom-cursor)
 (def ^:private inc0 (fnil inc 0))
+(defn- long0 [x] (long (or x 0)))
 (def ^:private non-blank-str? ln-shared/non-blank-str?)
+(defn- err-msg [e] (or (.-message e) (str e)))
 
 (def ^:private make-io-cell server-shared/make-io-cell)
 
@@ -641,7 +644,7 @@
    invoking `(cb {:status int-or-nil :body str-or-nil :error str-or-nil})`."
   [url-str body headers timeout-ms cb]
   (let [{:keys [settled? active-tls-sock done!]} (make-http-settler cb nil)
-        err-done! (fn [st e] (done! {:status st :body nil :error (if (string? e) e (or (.-message e) (str e)))}))]
+        err-done! (fn [st e] (done! {:status st :body nil :error (if (string? e) e (err-msg e))}))]
     (try
       (let [{:keys [https? url-obj target-host target-port proxy-str]} (parse-node-http-target url-str nil)
             body-buf (coerce-node-buf body)
@@ -1055,14 +1058,14 @@
            disk-idx-bytes (try
                             (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")]
                               (when (.existsSync node-fs idx-path)
-                                (long (or (.-size (.statSync node-fs idx-path)) 0))))
+                                (long0 (.-size (.statSync node-fs idx-path)))))
                             (catch :default _ nil))
            host-free (try
                        (when (fn? (.-statfsSync node-fs))
                          (let [st (.statfsSync node-fs state-dir)]
                            (when st
                              (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
-                                (long (or (gobj/get st "bsize") 0))))))
+                                (long0 (gobj/get st "bsize"))))))
                        (catch :default _ nil))
            seen-abs (js/Set.)
            st-ab-bytes (measure-light-ab-bytes-dedup seen-abs [live-state (:state-snapshot t)])
@@ -1080,11 +1083,11 @@
            read-mem (fn []
                       (try
                         (let [m (.memoryUsage js/process)]
-                          {:rss-bytes (long (or (.-rss m) 0))
-                           :heap-used-bytes (long (or (.-heapUsed m) 0))
-                           :heap-total-bytes (long (or (.-heapTotal m) 0))
-                           :external-bytes (long (or (.-external m) 0))
-                           :array-buffers-bytes (long (or (.-arrayBuffers m) 0))})
+                          {:rss-bytes (long0 (.-rss m))
+                           :heap-used-bytes (long0 (.-heapUsed m))
+                           :heap-total-bytes (long0 (.-heapTotal m))
+                           :external-bytes (long0 (.-external m))
+                           :array-buffers-bytes (long0 (.-arrayBuffers m))})
                         (catch :default _ nil)))
            mem-raw0 (read-mem)
            runtime-base-ab (sample-light-runtime-baseline-ab-bytes
@@ -1092,7 +1095,7 @@
                             app-buckets-sum)
            runtime-base-ab-eff0 (if mem-raw0
                                   (min runtime-base-ab
-                                       (max 0 (- (long (or (:array-buffers-bytes mem-raw0) 0)) app-buckets-sum)))
+                                       (max 0 (- (long0 (:array-buffers-bytes mem-raw0)) app-buckets-sum)))
                                   runtime-base-ab)
            live-attr-sum0 (+ app-buckets-sum runtime-base-ab-eff0)
            gc-anchor (maybe-refresh-light-post-gc-anchor! live-attr-sum0 (:array-buffers-bytes mem-raw0))
@@ -1103,7 +1106,7 @@
                             (true? (:just-ran-gc? gc-anchor)))
            runtime-base-ab-eff (if mem-raw
                                  (min runtime-base-ab
-                                      (max 0 (- (long (or (:array-buffers-bytes mem-raw) 0)) app-buckets-sum)))
+                                      (max 0 (- (long0 (:array-buffers-bytes mem-raw)) app-buckets-sum)))
                                  runtime-base-ab)
            live-attr-sum (+ app-buckets-sum runtime-base-ab-eff)
            pending-gc-ab (state-root/compute-v8-pending-gc-ab-bytes
@@ -1138,7 +1141,7 @@
                       :binary-sha256 @process-binary-sha256
                       :extra-storage {:cache-bytes hot-cache-bytes
                                       :cache-entries (long (or (:cache-entries cs) (count (or (:entries idx) {}))))
-                                      :cache-evictions (long (or (get-in t [:diagnostics :cache-blob-evicted]) 0))}})]
+                                      :cache-evictions (long0 (get-in t [:diagnostics :cache-blob-evicted]))}})]
        (cond-> base-ctx
          mem-raw
          (assoc :memory (cond-> {:rss_bytes (:rss-bytes mem-raw)
@@ -1170,83 +1173,70 @@
 
 (defn- dispatch-light-writer-effects!
   [path-key writer-atom effects]
-  (doseq [eff effects]
-    (when (= :write-snapshot (:effect eff))
-      (let [gen (:generation eff)
-            ep (:epoch eff)
-            st-to-save (:payload eff)]
-        (js/setImmediate
-         (fn []
-           (let [acq-res (state-root/swap-transition!
-                          light-snapshot-scratch-guard-atom
-                          (fn [g]
-                            (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
-                                                  g {:type :acquire-scratch})]
-                              [g' res])))
-                 use-scratch? (boolean (:acquired? acq-res))
-                 scratch-gen (:generation acq-res)
-                 released? (make-io-cell false)
-                 release-scratch! (fn []
-                                    (when (and use-scratch? (cas! released? false true))
-                                      (swap! light-snapshot-scratch-guard-atom
-                                             (fn [g]
-                                               (first (state-root/transition-scratch-buffer-guard
-                                                       g {:type :release-scratch :generation scratch-gen}))))))]
-             (try
-               (let [t0-ns (monotonic-now-ns)
-                     encoded (hub-pers/encode-light-state
-                              (state-root/sanitize-state-root-for-persistence st-to-save)
-                              (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
-                     encoded-len (fressian/count-bytes encoded)]
-                 (-> (node-shell/atomic-write-file-async! path-key encoded 0600)
-                     (.then (fn [_]
-                              (release-scratch!)
-                              (let [save-ms (monotonic-elapsed-ms t0-ns)
-                                    warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
-                                                      (:state-save-ms status-core/default-latency-thresholds)))
-                                    [next-ring slow-effs] (status-core/record-latency-sample
-                                                           (:state-save-ms @light-runtime-telemetry-atom)
-                                                           save-ms
-                                                           {:max-samples status-core/default-latency-ring-max
-                                                            :warn-ms warn-ms
-                                                            :diag-reason :state-save-slow})
-                                    _ (swap! light-runtime-telemetry-atom
-                                             (fn [m]
-                                               (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
-                                                 (seq slow-effs) (update-in [:diagnostics :state-save-slow] inc0))))
-                                    next-effs (state-root/swap-transition!
-                                               writer-atom
-                                               #(snap/transition-writer % {:type :write-succeeded :generation gen :epoch ep}))]
-                                (dispatch-light-writer-effects! path-key writer-atom next-effs))))
-                     (.catch (fn [e]
-                               (release-scratch!)
-                               (let [next-effs (state-root/swap-transition!
-                                                writer-atom
-                                                #(snap/transition-writer
-                                                  %
-                                                  {:type :write-failed
-                                                   :generation gen
-                                                   :epoch ep
-                                                   :error (or (.-message e) (str e))}))]
-                                 (dispatch-light-writer-effects! path-key writer-atom next-effs))))))
-               (catch :default e
-                 (release-scratch!)
-                 (let [next-effs (state-root/swap-transition!
-                                  writer-atom
-                                  #(snap/transition-writer
-                                    %
-                                    {:type :write-failed
-                                     :generation gen
-                                     :epoch ep
-                                     :error (or (.-message e) (str e))}))]
-                   (dispatch-light-writer-effects! path-key writer-atom next-effs)))))))))))
+  (kernel-exec/exec-effects!
+   effects
+   {:write-snapshot
+    (fn [{:keys [generation epoch payload]}]
+      (js/setImmediate
+       (fn []
+         (let [acq-res (state-root/swap-transition!
+                        light-snapshot-scratch-guard-atom
+                        (fn [g]
+                          (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
+                                                g {:type :acquire-scratch})]
+                            [g' res])))
+               use-scratch? (boolean (:acquired? acq-res))
+               scratch-gen (:generation acq-res)
+               released? (make-io-cell false)
+               release-scratch! (fn []
+                                  (when (and use-scratch? (cas! released? false true))
+                                    (swap! light-snapshot-scratch-guard-atom
+                                           #(first (state-root/transition-scratch-buffer-guard
+                                                    % {:type :release-scratch :generation scratch-gen})))))
+               fail! (fn [e]
+                       (release-scratch!)
+                       (dispatch-light-writer-effects!
+                        path-key writer-atom
+                        (state-root/swap-transition!
+                         writer-atom
+                         #(snap/transition-writer % {:type :write-failed :generation generation :epoch epoch
+                                                     :error (err-msg e)}))))]
+           (try
+             (let [t0-ns (monotonic-now-ns)
+                   encoded (hub-pers/encode-light-state
+                            (state-root/sanitize-state-root-for-persistence payload)
+                            (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
+                   encoded-len (fressian/count-bytes encoded)]
+               (-> (node-shell/atomic-write-file-async! path-key encoded 0600)
+                   (.then (fn [_]
+                            (release-scratch!)
+                            (let [save-ms (monotonic-elapsed-ms t0-ns)
+                                  warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
+                                                    (:state-save-ms status-core/default-latency-thresholds)))
+                                  [next-ring slow-effs] (status-core/record-latency-sample
+                                                         (:state-save-ms @light-runtime-telemetry-atom)
+                                                         save-ms
+                                                         {:max-samples status-core/default-latency-ring-max
+                                                          :warn-ms warn-ms
+                                                          :diag-reason :state-save-slow})]
+                              (swap! light-runtime-telemetry-atom
+                                     (fn [m]
+                                       (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
+                                         (seq slow-effs) (update-in [:diagnostics :state-save-slow] inc0))))
+                              (dispatch-light-writer-effects!
+                               path-key writer-atom
+                               (state-root/swap-transition!
+                                writer-atom
+                                #(snap/transition-writer % {:type :write-succeeded :generation generation :epoch epoch}))))))
+                   (.catch fail!)))
+             (catch :default e (fail! e)))))))}))
 
 (defn save-light-state-async!
   "Coalesces and offloads runtime `state.fressian` persistence via `bitecho.snapshot.core/transition-writer`
    and `fs.promises` so the Node.js event loop never blocks on disk I/O (BIP-014 / P-ASYNC-2).
    Refuses to overwrite legacy `state.fressian` when `:migration-deferred?` is true (BIP-025 F2)."
   [state-file state]
-  (when (and (some? state-file) (not (str/blank? (str state-file))))
+  (when (not (str/blank? (str state-file)))
     (if (true? (:migration-deferred? state))
       (do
         (inc-diag! :state-save-deferred-pending-migration)
@@ -1255,7 +1245,7 @@
             _ (when-not (contains? @light-state-writers-atom path-key)
                 (swap! light-state-writers-atom assoc path-key (snap/init-writer-state {:node-id "light-node"})))
             writer-atom (cursor process-runtime-atom [:writers path-key])
-            ep (long (or (:epoch state) 0))
+            ep (long0 (:epoch state))
             effs (state-root/swap-transition!
                   writer-atom
                   #(snap/transition-writer % {:type :request-write
@@ -1280,7 +1270,7 @@
    serialized per `state-file` via `fs.promises` (NEVER blocking `.fsyncSync` on Node.js's event loop).
    Returns a Promise that resolves once state is durably flushed."
   [state-file state]
-  (if-not (and (some? state-file) (not (str/blank? (str state-file))))
+  (if-not (not (str/blank? (str state-file)))
     (js/Promise.resolve false)
     (let [path-key (str state-file)
           encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence state))
@@ -1364,7 +1354,7 @@
       (let [st (.statfsSync node-fs (str dir-path))]
         (when st
           (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
-             (long (or (gobj/get st "bsize") 0))))))
+             (long0 (gobj/get st "bsize"))))))
     (catch :default _ nil)))
 
 (def ^:private node-sync-cache-io
@@ -1399,7 +1389,7 @@
           (.then (fn [_] {:ok? true :cid norm-cid :path dest}))
           (.catch (fn [e]
                     (inc-diag! :cache-blob-write-failed)
-                    {:ok? false :cid norm-cid :error (or (.-message e) (str e))}))))
+                    {:ok? false :cid norm-cid :error (err-msg e)}))))
     (js/Promise.resolve {:ok? false :error "invalid-cid"})))
 
 (defn save-cache-index-async!
@@ -1411,7 +1401,7 @@
         (.then (fn [_] {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
         (.catch (fn [e]
                   (inc-diag! :cache-index-write-failed)
-                  {:ok? false :error (or (.-message e) (str e))})))))
+                  {:ok? false :error (err-msg e)})))))
 
 (defn delete-cache-blob-async!
   "BIP-025 §2.3 (F1/F4): Non-blocking async unlink of evicted blob `<state-dir>/cache/blobs/<2>/<cid>`."
@@ -1433,75 +1423,23 @@
       (if (:ok? r) (when (:deleted? r) true) false))))
 
 (defn- apply-cache-effects*
-  [state-file state cache-effects opts {:keys [put-blob! delete-blob! save-index! collect-promise!]}]
-  (let [state-dir (.dirname node-path (str state-file))
-        pinned (set (or (:pinned-cids state) #{}))
-        active (core-record/collect-state-pinned-cids state (:external-pinned-cids opts))
-        max-bytes (long (or (:max-cache-bytes opts)
-                            (:cache-budget-bytes @light-runtime-telemetry-atom)
-                            cache/default-max-cache-bytes))
-        idx0 (or (:cache-index @light-runtime-telemetry-atom) (cache/init-cache-index))
-        [idx1 st1]
-        (reduce
-         (fn [[idx st] eff]
-           (case (:effect eff)
-             :cache-put
-             (let [cid (cache/normalize-cid (:cid eff))
-                   blob (:blob eff)
-                   bs (or (:blob/bytes blob) (:bytes eff))
-                   sz (long (or (:size-bytes eff) (when bs (fressian/count-bytes bs)) 0))
-                   mt (or (:media-type eff) (:blob/media-type blob) "application/octet-stream")]
-               (if (and (string? cid) (some? bs))
-                 (let [res (put-blob! state-dir cid bs)
-                       _ (when collect-promise! (collect-promise! res))
-                       tier (or (:tier eff) (cache/classify-tier cid pinned active))
-                       idx' (cache/record-put idx {:cid cid
-                                                   :size-bytes sz
-                                                   :media-type mt
-                                                   :tier tier})]
-                   [idx' st])
-                 [idx st]))
-
-             (:cache-evict :cache-delete)
-             (let [cid (:cid eff)]
-               (if (string? cid)
-                 (do
-                   (delete-blob! state-dir cid)
-                   (inc-diag! :cache-blob-evicted)
-                   [(cache/record-evict idx cid)
-                    (update-in st [:diagnostics :cache-blob-evicted] inc0)])
-                 [idx st]))
-
-             [idx st]))
-         [idx0 state]
-         cache-effects)
-        ev-res (cache/plan-evictions idx1 {:max-cache-bytes max-bytes
-                                           :pinned-cids pinned
-                                           :active-pointer-cids active})
-        index (:cache-index ev-res)
-        effects (:effects ev-res)
-        st2 (reduce
-             (fn [st eff]
-               (case (:effect eff)
-                 (:cache-evict :cache-delete)
-                 (let [cid (:cid eff)]
-                   (when (string? cid)
-                     (delete-blob! state-dir cid))
-                   st)
-
-                 :diagnose
-                 (if-let [r (:reason eff)]
-                   (do
-                     (inc-diag! r)
-                     (update-in st [:diagnostics r] inc0))
-                   st)
-
-                 st))
-             st1
-             effects)]
-    (swap! light-runtime-telemetry-atom assoc :cache-index index)
-    (save-index! state-dir index)
-    st2))
+  [state-file state cache-effects opts io-fns]
+  (let [st-box (volatile! state)
+        bump! (fn [r] (inc-diag! r) (vswap! st-box update-in [:diagnostics r] inc0))
+        ev-res (ln-shared/run-disk-cache-effects!
+                (.dirname node-path (str state-file))
+                (:cache-index @light-runtime-telemetry-atom)
+                cache-effects
+                {:pinned (set (or (:pinned-cids state) #{}))
+                 :active (core-record/collect-state-pinned-cids state (:external-pinned-cids opts))
+                 :max-bytes (long (or (:max-cache-bytes opts)
+                                      (:cache-budget-bytes @light-runtime-telemetry-atom)
+                                      cache/default-max-cache-bytes))}
+                (assoc io-fns
+                       :on-evict! (fn [_] (bump! :cache-blob-evicted))
+                       :on-diag! bump!))]
+    (swap! light-runtime-telemetry-atom assoc :cache-index (:cache-index ev-res))
+    @st-box))
 
 (defn execute-cache-effects!
   "BIP-025 §2.1-2.3 (F1/F8/F9): Strictly non-blocking async hot-path drainer for pure reducer
@@ -1513,7 +1451,7 @@
   ([state-file state cache-effects opts]
    (if (or (nil? state-file) (str/blank? (str state-file)) (empty? cache-effects))
      state
-     (let [max-hot (long (or (:max-inline-hot-blobs opts) 0))
+     (let [max-hot (long0 (:max-inline-hot-blobs opts))
            state-atom (:state-atom opts)
            ps-arr #js []
            st2 (apply-cache-effects*
@@ -1985,23 +1923,23 @@
                                                          :status code
                                                          :body-buf buf}))))
                             (.on res "error" (fn [e]
-                                               (finish! {:ok? false :status 0 :error (or (.-message e) (str e))}))))))]
+                                               (finish! {:ok? false :status 0 :error (err-msg e)}))))))]
       (.on req "timeout" (fn []
                            (.destroy req)
                            (finish! {:ok? false :status 0 :error "timeout"})))
       (.on req "error" (fn [e]
-                         (finish! {:ok? false :status 0 :error (or (.-message e) (str e))})))
+                         (finish! {:ok? false :status 0 :error (err-msg e)})))
       (.once req "socket"
              (fn [sock]
                (when sock
                  (.once sock "error"
                         (fn [e]
-                          (finish! {:ok? false :status 0 :error (or (.-message e) (str e))}))))))
+                          (finish! {:ok? false :status 0 :error (err-msg e)}))))))
       (when body-buf
         (.write req body-buf))
       (.end req))
     (catch :default e
-      (cb {:ok? false :status 0 :error (or (.-message e) (str e))}))))
+      (cb {:ok? false :status 0 :error (err-msg e)}))))
 
 (defn- handle-node-stage-c-verb!
   "Handles Row 6 & Row 11 Phase 1 shell verbs (`backup-put`, `backup-restore`, `identity-migrate`)
@@ -2203,7 +2141,7 @@
                                  :state state
                                  :subnet-id (or subnet-id "bitecho.org/infra")
                                  :slot slot
-                                 :seq (or seq (inc (long (or (:backup-seq state) 0))))
+                                 :seq (or seq (inc (long0 (:backup-seq state))))
                                  :node-role :nodejs
                                  :now-ms (or now-ms (.now js/Date))}))
 
@@ -3176,8 +3114,8 @@
                                                 (or (.dirname ^js node-path (str d)) "."))]
                                 (if (fn? (.-statfsSync node-fs))
                                   (let [st (.statfsSync node-fs probe-dir)
-                                        avail (* (long (or (gobj/get st "bavail") 0))
-                                                 (long (or (gobj/get st "bsize") 0)))]
+                                        avail (* (long0 (gobj/get st "bavail"))
+                                                 (long0 (gobj/get st "bsize")))]
                                     (if (>= avail req-bytes)
                                       {:ok? true :free-bytes avail}
                                       {:ok? false :error :vcs-enospc :free-bytes avail :required-bytes req-bytes}))
@@ -3451,7 +3389,7 @@
                            :else
                            {:ok? true :pre-lst lst}))
                        (catch :default e
-                         {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})))
+                         {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (err-msg e)}})))
          open-res (if-not (:ok? pre-check)
                     pre-check
                     (try
@@ -3459,7 +3397,7 @@
                       (catch :default e
                         (if (= "ELOOP" (.-code e))
                           {:ok? false :error :vcs-symlink-not-supported :detail {:path (str rel-or-label)}}
-                          {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}}))))]
+                          {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (err-msg e)}}))))]
      (if-not (:ok? open-res)
        open-res
        (let [fd (:fd open-res)
@@ -3498,7 +3436,7 @@
                                {:ok? false :error too-large-err :detail {:path (str rel-or-label) :bytes nt :max-bytes max-b}}
                                (recur (conj acc (.from (.-Buffer js/globalThis) (.subarray chunk 0 n))) nt)))))))))))
            (catch :default e
-             {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (or (.-message e) (str e))}})
+             {:ok? false :error not-reg-err :detail {:path (str rel-or-label) :message (err-msg e)}})
            (finally
              (try (.closeSync ^js node-fs fd) (catch :default _ nil)))))))))
 
@@ -3685,7 +3623,7 @@
                  rd
                  {:ok? true :diff (.toString ^js (:buf rd) "utf8")}))))
          (catch :default e
-           {:ok? false :error :vcs-patch-read-failed :detail {:message (or (.-message e) (str e))}})))}))
+           {:ok? false :error :vcs-patch-read-failed :detail {:message (err-msg e)}})))}))
 
 (defn handle-node-vcs!
   "BIP-052 Phase A Node.js light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
@@ -4581,7 +4519,7 @@
                                                           pack-res (when (and should-pack? (or (seq (:rpc-services meta-map)) (some? prev-cap)))
                                                                      (pack-cap-fn {:pubkey cap-pk :subnet-id cap-sub :capability-id "rpc-services"
                                                                                    :capability-type :capability/rpc-service :metadata meta-map
-                                                                                   :seq (inc (long (or (:pointer/seq prev-cap) 0)))}))]
+                                                                                   :seq (inc (long0 (:pointer/seq prev-cap)))}))]
                                                       (cond
                                                         (and pack-res (:ok? pack-res))
                                                         (-> rt1
@@ -4668,7 +4606,7 @@
                                    (cond-> {:granted-capabilities caps}
                                      req-sub (assoc :caller-policy {:required-subnet req-sub :allow-dac-scope? true}))))
                     (catch :default e
-                      (err-done "plugin-file-read-failed" {"detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))
+                      (err-done "plugin-file-read-failed" {"detail" (peer-rpc/sanitize-error-detail (err-msg e))})))
 
                   :else
                   (err-done "missing-install-args"
@@ -4776,8 +4714,8 @@
                                (let [p-entry (get-in rt-init-snap [:plugin-rpc :registry :plugins svc-name])]
                                  (long (or (get-in p-entry [:pricing-override :price-ech])
                                            (get-in p-entry [:active :manifest :price-ech]) 0))))
-              unregistered-paid? (and (nil? gw-svc) (pos? (long (or manifest-price 0))))
-              paid-svc? (and (map? gw-svc) (pos? (long (or (:price-ech gw-svc) 0))))
+              unregistered-paid? (and (nil? gw-svc) (pos? (long0 manifest-price)))
+              paid-svc? (and (map? gw-svc) (pos? (long0 (:price-ech gw-svc))))
               wire-payment (let [p (or (get req-evt "payment") (:payment req-evt))] (when (map? p) p))
               cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
               ;; Lumen L1 / Prism L2 / Axiom L2 / Lumen H2: derive channel cap, expiry, faucet status strictly from local verified map-keyed core-st
@@ -5109,7 +5047,7 @@
                       reclaimed (reduce
                                  (fn [acc fname]
                                    (let [fp (.join node-path state-dir fname)
-                                         sz (try (long (or (.-size (.statSync node-fs fp)) 0)) (catch :default _ 0))]
+                                         sz (try (long0 (.-size (.statSync node-fs fp))) (catch :default _ 0))]
                                      (try (.unlinkSync node-fs fp) (+ acc sz) (catch :default _ acc))))
                                  0 orphans)]
                   (when (seq orphans)
@@ -5203,8 +5141,8 @@
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil
-                                                :since-mseq (long (or (:relay-since-seq initial-state) 0))
-                                                :since-bseq (long (or (:relay-since-broadcast-seq initial-state) 0))
+                                                :since-mseq (long0 (:relay-since-seq initial-state))
+                                                :since-bseq (long0 (:relay-since-broadcast-seq initial-state))
                                                 :polling? false :cmd-offset 0}})
                        _ (swap! runtime-atom
                                 (fn [rt]
@@ -5648,46 +5586,32 @@
                          :parse-json parse-json-safe}
                         cb))
         active-id-cell (make-io-cell nil)
-        active-state-cell (make-io-cell nil)]
+        active-state-cell (make-io-cell nil)
+        stderr-json! #(.write (.-stderr js/process) (str (write-json-str %) "\n"))]
     (merge
      (make-node-artifact-io-callbacks #(deref active-id-cell))
-     {:emit! (fn [p] (emit-json-line! p))
-      :emit-stderr! (fn [p] (.write (.-stderr js/process) (str (write-json-str p) "\n")))
-      :on-diagnose! (fn [d] (.write (.-stderr js/process) (str (write-json-str d) "\n")))
-      :finish-exit! (fn [_resp code] (exit-after-stdout-drain! code))
+     {:emit! emit-json-line!
+      :emit-stderr! stderr-json!
+      :on-diagnose! stderr-json!
+      :finish-exit! (fn [_ code] (exit-after-stdout-drain! code))
       :try-delegate! delegate-fn!
       :try-delegate-to-daemon! delegate-fn!
-      :state-file-path (fn [sd] (.join node-path sd "state.fressian"))
-      :load-identity! (fn [sd o]
-                        (let [id (load-or-create-light-identity! sd o)]
-                          (reset! active-id-cell id)
-                          id))
-      :load-bootstrap! (fn [bpath on-done]
-                         (load-bootstrap-descriptor!
-                          bpath
-                          (ln-shared/bootstrap-load-opts opts)
-                          on-done))
+      :state-file-path #(.join node-path % "state.fressian")
+      :load-identity! #(let [id (load-or-create-light-identity! %1 %2)] (reset! active-id-cell id) id)
+      :load-bootstrap! #(load-bootstrap-descriptor! %1 (ln-shared/bootstrap-load-opts opts) %2)
       :apply-telemetry! apply-telemetry-cli-opts!
-      :load-state! (fn [sf o]
-                     (load-light-state! sf (cond-> {} (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
+      :load-state! #(load-light-state! %1 (cond-> {} (some? (:min-free-disk-bytes %2)) (assoc :min-free-disk-bytes (:min-free-disk-bytes %2))))
       :on-subnet-blocked! (fn [_] (.exit js/process 1))
-      :apply-startup-diagnostics! (fn [st id]
-                                    (when id (reset! active-id-cell id))
-                                    (apply-startup-identity-and-load-diagnostics! st id))
+      :apply-startup-diagnostics! #(do (when %2 (reset! active-id-cell %2))
+                                       (apply-startup-identity-and-load-diagnostics! %1 %2))
       :save-state! save-light-state!
       :send-http-rpc! node-http-rpc-sender!
       :save-state-async! save-light-state-async!
-      :make-state-atom (fn [s]
-                         (let [a (cursor (make-runtime-atom {:core s}) [:core])]
-                           (reset! active-state-cell a)
-                           a))
-      :resolve-relay-url (fn [o bs]
-                           (light-rt/resolve-effective-relay-url o bs (resolve-relay-url nil)))
-      :enrich-artifact-cmd-map (fn
-                                 ([verb m] (enrich-artifact-cmd-map verb m))
-                                 ([verb m _rurl] (enrich-artifact-cmd-map verb m)))
-      :fetch-remote-pointer-seq! (fn [rurl sub-id ptr-path cb]
-                                   (fetch-remote-pointer-seq-async! @active-state-cell @active-id-cell rurl sub-id ptr-path cb))
+      :make-state-atom #(let [a (cursor (make-runtime-atom {:core %}) [:core])]
+                          (reset! active-state-cell a) a)
+      :resolve-relay-url #(light-rt/resolve-effective-relay-url %1 %2 (resolve-relay-url nil))
+      :enrich-artifact-cmd-map (fn ([v m] (enrich-artifact-cmd-map v m)) ([v m _] (enrich-artifact-cmd-map v m)))
+      :fetch-remote-pointer-seq! #(fetch-remote-pointer-seq-async! @active-state-cell @active-id-cell %1 %2 %3 %4)
       :fetch-directory-descriptor! fetch-directory-descriptor!
       :sync-account! maybe-sync-account-state!
       :poll-relay-once! poll-and-ingest-relay-once!
@@ -5703,7 +5627,7 @@
                              (let [sent? (send-all-envelopes! (:send-fn conn-res) envs)]
                                (js/setTimeout #(close-and-done! sent?) 50)))))
       :submit-relay-envelopes-async! submit-envs!
-      :delay! (fn [ms f] (js/setTimeout f ms))})))
+      :delay! #(js/setTimeout %2 %1)})))
 
 (def run-one-shot!
   "Executes a single one-shot light-node command on Node.js via `ln-shared/run-one-shot!`."

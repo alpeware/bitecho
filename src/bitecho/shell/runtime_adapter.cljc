@@ -5,7 +5,10 @@
    - Executes all 6 canonical `:fx/*` families (`:fx/stream`, `:fx/cas`,
      `:fx/persist`, `:fx/crypto`, `:fx/timer`, `:fx/telemetry`) through
      injectable platform handlers with fail-closed zero-silent-drop diagnostics."
-  (:require [bitecho.shell :as shell]))
+  (:require [bitecho.shell :as shell]
+            [bitecho.shell.kernel-exec :as kernel-exec]))
+
+(def ^:private inc0 (fnil inc 0))
 
 (def ^:private fx-family->handler-key
   {:fx/stream :stream
@@ -53,8 +56,8 @@
 (defn- reject-stale-generation
   [st cur-gen op event err-code]
   [(-> st
-       (update :ignored-stale (fnil inc 0))
-       (update :dropped (fnil inc 0)))
+       (update :ignored-stale inc0)
+       (update :dropped inc0))
    [{:fx/type :fx/diagnose
      :code err-code
      :op op
@@ -83,7 +86,7 @@
       (let [next-gen (inc cur-gen)]
         [(-> st
              (assoc :phase :dialing :generation next-gen :last-error nil)
-             (update :close-count (fnil inc 0)))
+             (update :close-count inc0))
          [{:fx/type :fx/stream
            :op :close-node
            :peer-id (:peer-id st)
@@ -109,8 +112,8 @@
         (let [err (or (:error event) :dial-failed)]
           [(-> st
                (assoc :phase :degraded :last-error err)
-               (update :dial-failures (fnil inc 0))
-               (update :dropped (fnil inc 0)))
+               (update :dial-failures inc0)
+               (update :dropped inc0))
            [{:fx/type :fx/diagnose
              :code :shell-dial-failed
              :error err
@@ -122,7 +125,7 @@
         (reject-stale-generation st cur-gen :close event err-code)
         [(-> st
              (assoc :phase :closed :last-error (:reason event))
-             (update :close-count (fnil inc 0)))
+             (update :close-count inc0))
          [{:fx/type :fx/stream
            :op :close-node
            :peer-id (:peer-id st)
@@ -153,7 +156,7 @@
                :op :persist-committed
                :req-id actual-req-id
                :generation cur-gen}]]
-            [(update st :dropped (fnil inc 0))
+            [(update st :dropped inc0)
              [{:fx/type :fx/diagnose
                :code :persist-ack-req-id-mismatch
                :expected-req-id expected-req-id
@@ -166,63 +169,47 @@
         (let [err (or (:error event) :persist-failed)]
           [(-> st
                (assoc :pending-persist nil :last-error err)
-               (update :dropped (fnil inc 0)))
+               (update :dropped inc0))
            [{:fx/type :fx/diagnose
              :code :shell-persist-failed
              :error err
              :req-id (:req-id event)
              :generation cur-gen}]]))
 
-      [(update st :dropped (fnil inc 0))
+      [(update st :dropped inc0)
        [{:fx/type :fx/diagnose
          :code :unknown-shell-lifecycle-op
          :op op}]])))
 
 (defn make-platform-shell
   "Constructs a concrete `bitecho.shell/IShell` implementation backed by a map of
-   platform effect handlers `{:stream :cas :persist :crypto :timer :telemetry}`.
-   - Validates every effect through `bitecho.shell/partition-effects`.
-   - Never drops invalid, unhandled, or throwing effects silently: every failure
-     enqueues a counted `:fx/diagnose` event via `enqueue-events!`."
+   platform effect handlers `{:stream :cas :persist :crypto :timer :telemetry}`,
+   delegating execution to canonical `bitecho.shell.kernel-exec/exec-effects!`."
   [handlers]
   (let [hmap (if (map? handlers) handlers {})]
     (reify shell/IShell
       (exec-effects! [_ effects enqueue-events!]
         (let [{:keys [valid invalid]} (shell/partition-effects effects)
-              enq! (if (fn? enqueue-events!) enqueue-events! (fn [_] nil))]
+              enq! (if (fn? enqueue-events!) enqueue-events! (fn [_] nil))
+              diag-ev (fn [code d]
+                        (cond-> {:op :shell/diagnose :fx/type :fx/diagnose
+                                 :code code :effect-type (or (:effect-type d) (:fx/type d))}
+                          (:effect-op d) (assoc :effect-op (:effect-op d))
+                          (:error d) (assoc :error (:error d))))]
           (when (seq invalid)
-            (enq! (mapv (fn [bad-fx]
-                          {:op :shell/diagnose
-                           :fx/type :fx/diagnose
-                           :code :invalid-shell-effect
-                           :effect-type (:fx/type bad-fx)})
-                        invalid)))
-          (reduce
-           (fn [acc fx]
-             (let [hkey (get fx-family->handler-key (:fx/type fx))
-                   hfn (get hmap hkey)]
-               (if-not (fn? hfn)
-                 (do
-                   (enq! [{:op :shell/diagnose
-                           :fx/type :fx/diagnose
-                           :code :unhandled-shell-effect
-                           :effect-type (:fx/type fx)
-                           :effect-op (:op fx)}])
-                   (update acc :unhandled inc))
-                 (try
-                   (hfn fx enq!)
-                   (update acc :executed inc)
-                   (catch #?(:clj Throwable :cljs :default) e
-                     (enq! [{:op :shell/diagnose
-                             :fx/type :fx/diagnose
-                             :code :shell-effect-failed
-                             :effect-type (:fx/type fx)
-                             :effect-op (:op fx)
-                             :error (or #?(:clj (.getMessage ^Throwable e)
-                                           :cljs (.-message e))
-                                        (str e))}])
-                     (-> acc
-                         (update :executed inc)
-                         (update :errors inc)))))))
-           {:executed 0 :errors 0 :unhandled 0 :invalid (count invalid)}
-           valid))))))
+            (enq! (mapv #(diag-ev :invalid-shell-effect %) invalid)))
+          (let [fx-handlers (into {} (keep (fn [[fx-type hkey]]
+                                             (when-let [hfn (get hmap hkey)]
+                                               (when (fn? hfn) [fx-type #(hfn % enq!)]))))
+                                  fx-family->handler-key)
+                res (kernel-exec/exec-effects!
+                     valid fx-handlers
+                     {:on-diagnose!
+                      #(enq! [(case (:reason %)
+                                :unknown-effect-type (diag-ev :unhandled-shell-effect %)
+                                :effect-handler-threw (diag-ev :shell-effect-failed %)
+                                (assoc % :op :shell/diagnose))])})]
+            {:executed (+ (:executed res) (:errors res))
+             :errors (:errors res)
+             :unhandled (:unknown res)
+             :invalid (count invalid)}))))))

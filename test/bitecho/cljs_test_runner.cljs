@@ -181,6 +181,7 @@
             [bitecho.option-b-genesis-reset-test]
             [bitecho.option-b-light-genesis-cache-clear-test]
             [bitecho.p1a-chain-mount-and-hub-ratchet-test]
+            [bitecho.p1b-kernel-exec-collapse-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.rendezvous.core-test]
             [bitecho.s2-epoch-anchored-freshness-test]
@@ -494,6 +495,7 @@
                'bitecho.wave16c-light-node-hub-migration-and-l1-test
                'bitecho.wave37-e2-micro-cpu-resilience-test
                'bitecho.wave39-gate1-pin-parity-and-fresh-probe-test
+               'bitecho.p1b-kernel-exec-collapse-test
                'bitecho.wave40-browser-backup-async-webrtc-and-env2-test
                'bitecho.wave41-relay-auth-and-browser-hardening-test
                'bitecho.wave42-hardening-and-ci-hygiene-test

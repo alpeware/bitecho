@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.shell.persistence :as persistence]
             [bitecho.shell.server-shared :as server-shared]
@@ -36,6 +37,7 @@
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
 
 (def ^:private inc0 (fnil inc 0))
+(defn- long0 [x] (long (or x 0)))
 (defn- safe-close-dc! [x] (try (api/close! x) (catch Exception _ nil)))
 
 (defn log-mesh-error
@@ -141,7 +143,7 @@
    (`<store-dir>/blobs/<2-char>/<cid>`), gated by a `max=2` concurrency semaphore (zero full-file
    heap allocation; BIP-022 Stage D.1)."
   [state-dir cid offset length]
-  (let [off (long (or offset 0))
+  (let [off (long0 offset)
         req-len (max 1 (min deploy/default-mesh-chunk-size-bytes (long (or length deploy/default-mesh-chunk-size-bytes))))
         f (when (and state-dir cid) (blob-fs/blob-file state-dir cid))]
     (cond
@@ -240,7 +242,7 @@
                :reason :stale-agent-rpc
                :conn-key conn-key
                :event-type event-type
-               :generation (long (or generation 0))}]
+               :generation (long0 generation)}]
       (get (swap! agent-conns
                   (fn [m]
                     (let [cur (or (get m conn-key)
@@ -301,8 +303,8 @@
         direct (first (filter #(= "direct" (:name %)) pools))]
     {:heap-used-bytes heap-used
      :heap-total-bytes heap-total
-     :direct-buffer-bytes (long (or (:memory_used_bytes direct) 0))
-     :direct-buffer-count (long (or (:count direct) 0))
+     :direct-buffer-bytes (long0 (:memory_used_bytes direct))
+     :direct-buffer-count (long0 (:count direct))
      :jvm-buffer-pools pools}))
 
 (defn- record-mesh-cas-swap!
@@ -406,9 +408,9 @@
                              curr-epoch (long (or (:epoch st-map) fin-epoch))
                              fin-lag (max 0 (- curr-epoch fin-epoch))
                              exec-lag (max 0 (- streamlet-fin fin-epoch))
-                             minted (long (or (:minted st-map) 0))
+                             minted (long0 (:minted st-map))
                              burn-digest (:burn_digest st-map)
-                             failed-rcpts (long (or (:failed_receipts st-map) 0))
+                             failed-rcpts (long0 (:failed_receipts st-map))
                              conn-drop (long (or (get-in snap [:connz :conn_dropped])
                                                  (:conn_dropped st-map)
                                                  0))
@@ -438,7 +440,7 @@
                              (map (fn [[nid snap]]
                                     [nid (into {}
                                                (map (fn [[ep b t]]
-                                                      [(long ep) [(long (or b 0)) (long (or t 0))]]))
+                                                      [(long ep) [(long0 b) (long0 t)]]))
                                                (get-in snap [:burnsz :window]))])
                                   parsed-snapshots))
           candidate-epochs (into (sorted-set)
@@ -643,7 +645,7 @@
                                            (cond-> {:pubkey pubkey
                                                     :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
                                                     :spendable (sm/spendable-balance st pubkey)
-                                                    :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))}
+                                                    :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
                                              snap (assoc :snapshot snap))
 
                                            include-escrows?
@@ -652,14 +654,14 @@
                                                                    (if (cell-shadow/active-cutover? st)
                                                                      (cell-shadow/project-escrows-from-cells st)
                                                                      (:escrows st))))
-                                            :failed-receipts-count (long (or (:failed-receipts-count st) 0))
+                                            :failed-receipts-count (long0 (:failed-receipts-count st))
                                             :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                                            :epoch (long (or (:epoch st) 0))
-                                            :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))}
+                                            :epoch (long0 (:epoch st))
+                                            :finalized-epoch (long0 (:last-executed-finalized-epoch st))}
 
                                            :else
                                            {:accounts (into {} (map (fn [[k v]] [k (into {} v)]) (:ledger st)))
-                                            :finalized-epoch (long (or (:last-executed-finalized-epoch st) 0))})]
+                                            :finalized-epoch (long0 (:last-executed-finalized-epoch st))})]
                                 [200 (str (pr-str resp) "\n")])
 
                               :else
@@ -1099,16 +1101,13 @@
 (def ^:private valid-network-event? "Alias for `core-mesh/valid-network-event?`." core-mesh/valid-network-event?)
 
 (defn- dispatch-commands!
-  "Routes generated commands to appropriate shell output channels."
+  "Routes generated commands to appropriate shell output channels via `kernel-exec/exec-effects!`."
   [commands app-out net-out events-in node-pubkey]
-  (doseq [cmd commands]
-    (cond
-      (= (:type cmd) :app-event)
-      (async/put! app-out (assoc cmd :node-pubkey node-pubkey))
-      (or (= (:type cmd) :diagnose) (= (:effect cmd) :diagnose))
-      nil
-      (is-network-command? cmd) (async/put! net-out cmd)
-      :else (async/put! events-in cmd))))
+  (kernel-exec/exec-effects!
+   commands
+   {:app-event #(async/put! app-out (assoc % :node-pubkey node-pubkey))
+    :diagnose (constantly nil)}
+   {:default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)}))
 
 (defn- persist-snapshot-step!
   [writer-st state-to-save snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]

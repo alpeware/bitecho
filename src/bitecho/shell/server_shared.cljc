@@ -30,6 +30,7 @@
             [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -632,22 +633,8 @@
 
 (defn execute-mesh-conn-effects!
   "Cross-platform runner for mesh connection transition effects (`:close-node`, `:diagnose`, `:ignore-stale`)."
-  [effects {:keys [close-node! on-diagnose! diagnostics-atom]}]
-  (doseq [eff effects]
-    (case (:effect eff)
-      :close-node
-      (when-let [n (:node eff)]
-        (when close-node!
-          (try (close-node! n) (catch #?(:clj Exception :cljs :default) _ nil))))
-
-      (:diagnose :ignore-stale)
-      (do
-        (when (fn? on-diagnose!)
-          (try (on-diagnose! eff) (catch #?(:clj Exception :cljs :default) _ nil)))
-        (when diagnostics-atom
-          (swap! diagnostics-atom (fn [curr] (vec (take-last 64 (conj (vec curr) eff)))))))
-
-      nil)))
+  [effects opts]
+  (kernel-exec/exec-conn-effects! effects opts))
 
 (defn resolve-cid-blob!
   "Cross-platform immutable CID blob resolver (fail-closed `:subnet/denied-cids`, hot RAM, cold disk hydration)."
@@ -3135,7 +3122,7 @@
         my-pid (long (:current-pid opts))
         my-tok (:token opts)
         alive-fn (:pid-alive-fn opts)
-        now-ms (long (or (:timestamp-ms opts) 0))
+        now-ms (long0 (:timestamp-ms opts))
         dup-err (or (:duplicate-error opts) "duplicate-instance")
         ctrl-holder (when (and ctrl-path (not ((:exists? io) lock-path)) ((:exists? io) ctrl-path))
                       ((:read-lock-holder io) lock-path ctrl-path))
@@ -3218,10 +3205,10 @@
          (mapv (fn [sp]
                  (let [k #(if string-keys? % (keyword %))]
                    {(k "space_name") (str (gobj/get sp "space_name"))
-                    (k "space_size") (long (or (gobj/get sp "space_size") 0))
-                    (k "space_used_size") (long (or (gobj/get sp "space_used_size") 0))
-                    (k "space_available_size") (long (or (gobj/get sp "space_available_size") 0))
-                    (k "physical_space_size") (long (or (gobj/get sp "physical_space_size") 0))}))
+                    (k "space_size") (long0 (gobj/get sp "space_size"))
+                    (k "space_used_size") (long0 (gobj/get sp "space_used_size"))
+                    (k "space_available_size") (long0 (gobj/get sp "space_available_size"))
+                    (k "physical_space_size") (long0 (gobj/get sp "physical_space_size"))}))
                (array-seq (.getHeapSpaceStatistics ^js node-v8))))
        (catch :default _ nil))))
 
@@ -3235,22 +3222,22 @@
             cur (read-anchor-fn)
             ran-gc? (and (fn? gc-fn)
                          (or (nil? (:last-post-gc-ab cur))
-                             (>= (- (long now-ms) (long (or (:last-gc-ms cur) 0))) 30000)))]
+                             (>= (- (long now-ms) (long0 (:last-gc-ms cur))) 30000)))]
         (cond
           ran-gc?
           (try
             (gc-fn)
             (gc-fn)
             (let [ab (if (and (exists? js/process) (fn? (.-memoryUsage ^js js/process)))
-                       (long (or (.-arrayBuffers ^js (.memoryUsage ^js js/process)) 0))
+                       (long0 (.-arrayBuffers ^js (.memoryUsage ^js js/process)))
                        0)]
-              (reset-anchor! ab (long (or attributed-bytes 0)) now-ms))
+              (reset-anchor! ab (long0 attributed-bytes) now-ms))
             (catch :default _ nil))
 
           (and (number? current-ab)
                (number? (:last-post-gc-ab cur))
                (< (long current-ab) (long (:last-post-gc-ab cur))))
-          (snap-down! (long current-ab) (long (or attributed-bytes 0)))
+          (snap-down! (long current-ab) (long0 attributed-bytes))
 
           :else nil)
         (assoc (read-anchor-fn) :just-ran-gc? (boolean ran-gc?))))))
@@ -3266,7 +3253,7 @@
             add-ab! (fn [^js ab]
                       (when (and ab (not (.has ^js seen-bufs ab)))
                         (.add ^js seen-bufs ab)
-                        (vswap! total + (long (or (.-byteLength ^js ab) 0)))))]
+                        (vswap! total + (long0 (.-byteLength ^js ab)))))]
         (letfn [(walk! [x depth]
                   (when (and (some? x) (< depth 20) (< @visited max-nodes))
                     (vswap! visited inc)

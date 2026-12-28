@@ -36,6 +36,7 @@
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -49,6 +50,7 @@
 
 (declare decode-browser-wire-bounded)
 (def ^:private inc0 (fnil inc 0))
+(defn- long0 [x] (long (or x 0)))
 (defn- non-blank-str? [v] (and (string? v) (not (str/blank? v))))
 (defn kget
   "CLJS-safe (`sorted-map`-safe) multi-key lookup helper (returns first truthy value across `ks`)."
@@ -91,7 +93,7 @@
 (defn- record-conn-diagnostic-event
   "Records a compact diagnostic event into `[:diagnostics :recent-events]` with monotonic `:event-seq`."
   [conn entry]
-  (let [next-seq (inc (long (or (get-in conn [:diagnostics :event-seq]) 0)))
+  (let [next-seq (inc (long0 (get-in conn [:diagnostics :event-seq])))
         tagged (assoc entry :seq next-seq)]
     (-> conn
         (assoc-in [:diagnostics :event-seq] next-seq)
@@ -644,7 +646,7 @@
         mesh1 (assoc-in mesh0 [:peers pid] next-conn)
         mesh2 (reduce
                (fn [m de]
-                 (let [next-seq (inc (long (or (:event-seq m) 0)))
+                 (let [next-seq (inc (long0 (:event-seq m)))
                        entry (cond-> {:seq next-seq
                                       :peer-id pid
                                       :kind (:kind de)
@@ -691,16 +693,16 @@
                            d (:diagnostics c)]
                        [pid {:peer-id pid
                              :phase (or (:phase c) :idle)
-                             :generation (long (or (:generation c) 0))
+                             :generation (long0 (:generation c))
                              :last-error (:last-error d)
-                             :dropped (long (or (:dropped d) 0))
-                             :ignored-stale (long (or (:ignored-stale d) 0))
-                             :unsupported-format-dropped (long (or (:unsupported-format-dropped d) 0))
-                             :background-throttled-events (long (or (:background-throttled-events d) 0))
-                             :ice-disconnects (long (or (:ice-disconnects d) 0))
-                             :ice-reconnects (long (or (:ice-reconnects d) 0))
-                             :close-count (long (or (:close-count d) 0))
-                             :dial-failures (long (or (:dial-failures d) 0))
+                             :dropped (long0 (:dropped d))
+                             :ignored-stale (long0 (:ignored-stale d))
+                             :unsupported-format-dropped (long0 (:unsupported-format-dropped d))
+                             :background-throttled-events (long0 (:background-throttled-events d))
+                             :ice-disconnects (long0 (:ice-disconnects d))
+                             :ice-reconnects (long0 (:ice-reconnects d))
+                             :close-count (long0 (:close-count d))
+                             :dial-failures (long0 (:dial-failures d))
                              :last-ice-state (:last-ice-state d)
                              :last-connection-state (:last-connection-state d)
                              :recent-events (vec (or (:recent-events d) []))}])))
@@ -708,7 +710,7 @@
         open-peers (filterv #(= :open (get-in peer-summaries [% :phase])) sorted-pids)
         dialing-peers (filterv #(= :dialing (get-in peer-summaries [% :phase])) sorted-pids)
         closed-peers (filterv #(contains? #{:closed :degraded} (get-in peer-summaries [% :phase])) sorted-pids)
-        sum-field (fn [k] (reduce + 0 (map #(long (or (get-in peer-summaries [% k]) 0)) sorted-pids)))
+        sum-field (fn [k] (reduce + 0 (map #(long0 (get-in peer-summaries [% k])) sorted-pids)))
         ice-disc (sum-field :ice-disconnects)
         ice-reconn (sum-field :ice-reconnects)
         close-cnt (sum-field :close-count)
@@ -733,7 +735,7 @@
         primary-peer (or (get peer-summaries "node1")
                          (when (seq sorted-pids) (get peer-summaries (first sorted-pids))))
         max-gen (if (seq sorted-pids)
-                  (apply max (map #(long (or (get-in peer-summaries [% :generation]) 0)) sorted-pids))
+                  (apply max (map #(long0 (get-in peer-summaries [% :generation])) sorted-pids))
                   0)
         degraded? (if (and all-open? (nil? active-peer-err))
                     false
@@ -932,13 +934,13 @@
   [mesh-conns cause now-ms]
   (let [peers (or (:peers mesh-conns) {})]
     (mapv (fn [[pid pconn]]
-            (let [next-gen (inc (long (or (:generation pconn) 0)))]
+            (let [next-gen (inc (long0 (:generation pconn)))]
               {:peer-id pid
                :event {:type :close
                        :peer-id pid
                        :generation next-gen
                        :cause (or cause "disconnect")
-                       :timestamp-ms (long (or now-ms 0))}}))
+                       :timestamp-ms (long0 now-ms)}}))
           (sort-by (comp str key) peers))))
 
 (def default-redial-max-attempts
@@ -1928,14 +1930,16 @@
   ([cache-effects node-atom opts]
    (when (seq cache-effects)
      (let [max-budget (long (or (:max-cache-bytes opts) cache/default-browser-max-cache-bytes))
-           max-hot (long (or (:max-hot-blobs opts) 0))
+           max-hot (long0 (:max-hot-blobs opts))
            st-snap (when node-atom
                      (let [v @node-atom]
                        (or (:light-state v) v)))
            pinned (set (or (:pinned-cids opts) (:pinned-cids st-snap) #{}))
            active (core-record/collect-state-pinned-cids st-snap (:external-pinned-cids opts))]
-       (doseq [eff cache-effects]
-         (when (= :cache-put (:effect eff))
+       (kernel-exec/exec-effects!
+        cache-effects
+        {:cache-put
+         (fn [eff]
            (let [cid (cache/normalize-cid (:cid eff))
                  blob (:blob eff)
                  bs (or (:blob/bytes blob) (:bytes eff))
@@ -1949,18 +1953,17 @@
                   (when err
                     (record-browser-cache-diagnostic! :browser-cache-persist-failed node-atom err))))
                (swap! *browser-cache-index* cache/record-put
-                      {:cid cid :size-bytes sz :media-type mt :tier tier})))))
+                      {:cid cid :size-bytes sz :media-type mt :tier tier}))))})
        ;; Plan and execute GDSF evictions
        (let [ev-res (cache/plan-evictions @*browser-cache-index*
                                           {:max-cache-bytes max-budget
                                            :pinned-cids pinned
                                            :active-pointer-cids active})]
          (reset! *browser-cache-index* (:cache-index ev-res))
-         (doseq [eff (:effects ev-res)]
-           (case (:effect eff)
-             :cache-delete (delete-blob-cache-entry! (:cid eff))
-             :diagnose (record-browser-cache-diagnostic! (:reason eff) node-atom eff)
-             nil)))
+         (kernel-exec/exec-effects!
+          (:effects ev-res)
+          {:cache-delete #(delete-blob-cache-entry! (:cid %))
+           :diagnose #(record-browser-cache-diagnostic! (:reason %) node-atom %)}))
        ;; Bound live in-memory :blobs so RAM stays flat
        (when node-atom
          (swap! node-atom
@@ -2168,17 +2171,17 @@
             (fn [st]
               (let [conns (or (:p2p-dial-conns st) {})
                     cur (get conns peer-pk)
-                    seq-gen (long (or (:p2p-dial-gen-seq st) 0))
+                    seq-gen (long0 (:p2p-dial-gen-seq st))
                     ev-type (:type event)]
                 (cond
                   (= :dial ev-type)
                   (let [base-conn (or cur (initial-conn-state {:peer-id peer-pk :subnet-id (or subnet-id (:subnet-id st))}))
-                        cur-gen (long (or (:generation base-conn) 0))
+                        cur-gen (long0 (:generation base-conn))
                         next-gen (inc (max cur-gen seq-gen))
                         [next-conn effs] (transition-conn base-conn (assoc event :generation next-gen))
                         [trimmed-conns evict-effs]
                         (if (and (not (contains? conns peer-pk)) (>= (count conns) cap))
-                          (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (long (or (:generation c) 0))) conns))
+                          (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (long0 (:generation c))) conns))
                                 close-eff (close-transport-effect (:transport old-conn) (:channel old-conn) "p2p-dial-conn-cap-evicted")]
                             [(dissoc conns old-pk)
                              (cond-> [{:type :diagnose :kind :p2p-dial-conn-cap-evicted :peer-id old-pk}]
@@ -2204,7 +2207,7 @@
 
                   :else
                   (let [[next-conn effs] (transition-conn cur event)
-                        high-gen (max seq-gen (long (or (:generation next-conn) 0)))]
+                        high-gen (max seq-gen (long0 (:generation next-conn)))]
                     (vreset! effects-box effs)
                     (if (= :closed (:phase next-conn))
                       (-> st
@@ -2226,10 +2229,10 @@
     (swap! node-atom
            (fn [st]
              (let [cur (get-in st [:p2p-dial-conns peer-pk])
-                   cur-gen (long (or (:generation cur) 0))]
+                   cur-gen (long0 (:generation cur))]
                (if (and cur (or (nil? expected-gen) (= cur-gen (long expected-gen))))
                  (-> st
-                     (assoc :p2p-dial-gen-seq (max (long (or (:p2p-dial-gen-seq st) 0)) cur-gen))
+                     (assoc :p2p-dial-gen-seq (max (long0 (:p2p-dial-gen-seq st)) cur-gen))
                      (update :p2p-dial-conns dissoc peer-pk))
                  st))))))
 
@@ -2681,7 +2684,7 @@
    Preserves Hive DEGRADED honesty: when `mesh-open-peers == 0` and only HTTPS relay
    fallback is active, keeps `:transport-healthy? false` and preserves `:connection-error`."
   [light-state {:keys [mesh-open-peers relay-fallback-active? connection-error mesh-connected?]}]
-  (let [open-peers (long (or mesh-open-peers 0))
+  (let [open-peers (long0 mesh-open-peers)
         mesh-live? (or (pos? open-peers) (true? mesh-connected?))
         relay-fallback? (and (not mesh-live?) (boolean relay-fallback-active?))
         healthy? (and mesh-live? (nil? connection-error))]
@@ -2699,7 +2702,7 @@
    immediately switches reported transport back from `http-relay` to `webrtc`
    without requiring a hard refresh."
   [{:keys [open-peer-count relay-fallback-active? conn-transport relay-url user-disconnected?]}]
-  (let [open-n (long (max 0 (long (or open-peer-count 0))))
+  (let [open-n (long (max 0 (long0 open-peer-count)))
         tr-name (when (or (keyword? conn-transport) (symbol? conn-transport) (string? conn-transport))
                   (let [s (name conn-transport)]
                     (when-not (or (str/blank? s) (= s "http-relay") (= s "disconnected")) s)))]
@@ -2741,7 +2744,7 @@
          lim (max 1 (long (or threshold default-consecutive-rpc-timeout-threshold)))]
      (if-not (and k (not (str/blank? k)))
        {:counts m :count 0 :redial? false}
-       (let [next-n (inc (long (or (get m k) 0)))]
+       (let [next-n (inc (long0 (get m k)))]
          (if (>= next-n lim)
            {:counts (assoc m k 0) :count next-n :redial? true}
            {:counts (assoc m k next-n) :count next-n :redial? false}))))))
@@ -3161,7 +3164,7 @@
          st (:state (hub-pers/reconcile-network-genesis-cid
                      raw-st
                      (or observed-genesis-cid (get-in raw-st [:bootstrap :network-genesis-cid]))))
-         curr-ep (long (or (:epoch st) 0))
+         curr-ep (long0 (:epoch st))
          acc-ep (long (or (get-in st [:account :finalized-epoch])
                           (get-in st [:account :finalized_epoch])
                           0))
@@ -3173,7 +3176,7 @@
          best-ep (max curr-ep acc-ep max-snap-ep)
          existing-subs (into #{}
                              (keep (fn [x]
-                                     (when (and (some? x) (not (str/blank? (str x))))
+                                     (when (not (str/blank? (str x)))
                                        (str/trim (str x)))))
                              (or (kget st :subscribed-subnets :subnets) []))
          merged-subs (into existing-subs (map str (or default-subnets #{})))]
@@ -3206,8 +3209,8 @@
                                               (= (:state s) "open")
                                               (some? (:tx-key s)))))
                                (sort-by (fn [[sid s]]
-                                          [(long (or (:epoch s) 0))
-                                           (long (or (:tx-seq s) 0))
+                                          [(long0 (:epoch s))
+                                           (long0 (:tx-seq s))
                                            (str sid)])))]
       (first (last open-candidates)))))
 
@@ -3215,14 +3218,14 @@
   "Pure Sans-IO single-transport gate (WebRTC preferred -> HTTP relay fallback):
    Returns `{:poll? boolean :reason keyword :next-state map :diagnose map-or-nil}`.
    - Never polls when `instance-role` is `:secondary`.
-   - WebRTC is considered open when `(= :open conn-phase)` OR `(pos? (long (or open-mesh-peers 0)))`.
+   - WebRTC is considered open when `(= :open conn-phase)` OR `(pos? (long0 open-mesh-peers))`.
    - When WebRTC is open: allows at most ONE initial boot catch-up poll (`:boot-catchup-done? false`)
      so offline relay messages are drained once, then pauses HTTP polling completely.
    - When WebRTC is NOT open: enables HTTP relay fallback polling, emitting a counted
      `:diagnose` `:webrtc-to-http-fallback` when transitioning out of an open WebRTC state."
   [poll-state {:keys [conn-phase open-mesh-peers instance-role]}]
   (let [st (or poll-state {:boot-catchup-done? false :last-webrtc-open? false :paused-ticks 0})
-        webrtc-open? (or (= :open conn-phase) (pos? (long (or open-mesh-peers 0))))]
+        webrtc-open? (or (= :open conn-phase) (pos? (long0 open-mesh-peers)))]
     (cond
       (= :secondary instance-role)
       {:poll? false
@@ -3489,8 +3492,8 @@
    active `:p2p-channels` and `:p2p-liveness` so post-teardown re-dials never reset to gen 1
    after `:close-p2p-peer` dissocs the channel entry."
   [p2p-channels p2p-liveness peer-pk]
-  (let [ch-gen (long (or (get-in p2p-channels [peer-pk :generation]) 0))
-        live-gen (long (or (get-in p2p-liveness [:peers peer-pk :generation]) 0))]
+  (let [ch-gen (long0 (get-in p2p-channels [peer-pk :generation]))
+        live-gen (long0 (get-in p2p-liveness [:peers peer-pk :generation]))]
     (inc (max ch-gen live-gen))))
 
 (def ^:private p2p-reply-expecting-types
@@ -3587,7 +3590,7 @@
 
 (defn- p2p-stale-event?
   [prev-peer ev-gen]
-  (let [cur-gen (long (or (:generation prev-peer) 0))]
+  (let [cur-gen (long0 (:generation prev-peer))]
     (and (some? ev-gen) (< (long ev-gen) cur-gen))))
 
 (defn transition-p2p-liveness
@@ -3597,7 +3600,7 @@
   [state event]
   (let [st0 (or state (initial-p2p-liveness-state))
         ev-type (:type event)
-        now-ms (long (or (:now-ms event) 0))
+        now-ms (long0 (:now-ms event))
         pid (:peer-pk event)
         sid (:session-id event)
         ev-gen (:generation event)]
@@ -3607,7 +3610,7 @@
         (if (p2p-stale-event? prev ev-gen)
           [(update-in st0 [:diagnostics :ignored-stale] inc0)
            [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
-          (let [next-gen (max (long (or ev-gen 1)) (long (or (:generation prev) 0)))]
+          (let [next-gen (max (long (or ev-gen 1)) (long0 (:generation prev)))]
             [(assoc-in st0 [:peers pid]
                        {:peer-pk pid
                         :session-id (or sid (:session-id prev))
@@ -3640,7 +3643,7 @@
           [(assoc-in st0 [:peers pid]
                      (assoc prev
                             :last-tx-ms now-ms
-                            :unacked-count (inc (long (or (:unacked-count prev) 0)))
+                            :unacked-count (inc (long0 (:unacked-count prev)))
                             :unacked-since-ms (or (:unacked-since-ms prev) now-ms)))
            []]))
 
@@ -3708,7 +3711,7 @@
          (fn [[acc-st acc-effs] pk p]
            (if-not (= :open (:phase p))
              [acc-st acc-effs]
-             (let [unacked? (and (pos? (long (or (:unacked-count p) 0)))
+             (let [unacked? (and (pos? (long0 (:unacked-count p)))
                                  (some? (:unacked-since-ms p))
                                  (>= (- now-ms (long (:unacked-since-ms p))) stall-ms))
                    ice-timed-out? (and (= "disconnected" (:ice-state p))
@@ -3741,7 +3744,7 @@
       :reconnect-teardown
       (reduce-kv
        (fn [[acc-st acc-effs] pk p]
-         (let [next-gen (inc (long (or (:generation p) 0)))
+         (let [next-gen (inc (long0 (:generation p)))
                was-open? (= :open (:phase p))
                p' (assoc p
                          :generation next-gen
@@ -4334,7 +4337,7 @@
   "Returns unified wire-JSON Envelope v2 counter map for `getStatus()`."
   [light-st]
   (let [diag (or (:diagnostics light-st) {})
-        lv #(long (or (get %1 %2) 0))
+        lv #(long0 (get %1 %2))
         explicit (set (or (kget light-st :envelope-v2-explicit-cli-keys :explicit-env2-keys) #{}))
         pol (flags/resolve-effective-envelope-v2-policy
              (select-keys light-st [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
@@ -4901,7 +4904,7 @@
                  :user-disconnected? user-disconnected?})
         src (if has-mesh-peers? mesh-summary diag)
         g0 #(or (get src %) 0)
-        eff-gen (long (or (if has-mesh-peers? (:generation mesh-summary) (:generation conn)) 0))
+        eff-gen (long0 (if has-mesh-peers? (:generation mesh-summary) (:generation conn)))
         eff-last-err (:last-error src)
         eff-dropped (g0 :dropped)
         eff-stale (g0 :ignored-stale)
@@ -4967,11 +4970,11 @@
                        "iceReconnects" (g0 :ice-reconnects)
                        "closeCount" (g0 :close-count)
                        "dialFailures" (g0 :dial-failures)
-                       "eventListenerErrors" (long (or (:event-listener-errors diag) 0))
-                       "cidMismatch" (long (or (:cid-mismatch diag) 0))
+                       "eventListenerErrors" (long0 (:event-listener-errors diag))
+                       "cidMismatch" (long0 (:cid-mismatch diag))
                        "lastIceState" (:last-ice-state src)
                        "lastConnectionState" (:last-connection-state src)
-                       "totalPeers" (long (or (:total-peers mesh-summary) 0))
+                       "totalPeers" (long0 (:total-peers mesh-summary))
                        "openPeers" connected-nodes
                        "dialingPeers" dialing-nodes
                        "closedPeers" closed-nodes
@@ -5208,11 +5211,11 @@
                          :expected-nonce nonce
                          :trusted-validators trusted
                          :min-network-generation (:network-generation light-st)
-                         :min-finalized-epoch (long (or (:min-finalized-epoch opts-map) 0))}
+                         :min-finalized-epoch (long0 (:min-finalized-epoch opts-map))}
             q-res (hub-sync/verify-chain-state-quorum signed-snaps verify-opts)]
         (if (:ok? q-res)
           (let [snap (:snapshot q-res)
-                fin-ep (long (or (:finalized-epoch snap) 0))
+                fin-ep (long0 (:finalized-epoch snap))
                 next-st (-> (hub-sync/apply-verified-chain-state-snapshot light-st0 snap)
                             (assoc :epoch fin-ep :epoch-initialized? true))]
             {:updated? true

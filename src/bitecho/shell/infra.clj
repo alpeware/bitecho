@@ -26,6 +26,7 @@
             [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
@@ -51,6 +52,8 @@
 ;; =============================================================================
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
 ;; =============================================================================
+
+(defn- long0 [x] (long (or x 0)))
 
 (def init-shell-state
   "Single-authority alias for `bitecho.core.infra/init-shell-state` (Wave 23A)."
@@ -409,109 +412,84 @@
   (when-let [state-dir (:state-dir rt)]
     (let [writer-atom (:pointer-writer-atom rt)
           sub-snap @(:subnet-atom rt)
-          ep (long (or (current-runtime-epoch rt) 0))]
+          ep (long0 (current-runtime-epoch rt))]
       (if writer-atom
-        (let [effs (server-shared/step-atom-pair!
+        (let [diag! #(apply-shell-event! (:shell-atom rt) (assoc % :type :diagnose))
+              effs (server-shared/step-atom-pair!
                     writer-atom
-                    #(snap/transition-writer % {:type :request-write
-                                                :epoch ep
-                                                :payload sub-snap}))]
-          (doseq [eff effs]
-            (case (:effect eff)
-              :diagnose
-              (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose))
-
-              :write-snapshot
+                    #(snap/transition-writer % {:type :request-write :epoch ep :payload sub-snap}))]
+          (kernel-exec/exec-effects!
+           effs
+           {:diagnose diag!
+            :write-snapshot
+            (fn [eff]
               (submit-async-disk-io!
-               rt
-               :pointers-snapshot-write-failed
+               rt :pointers-snapshot-write-failed
                (fn []
-                 (loop [cur-eff eff]
-                   (let [gen (:generation cur-eff)
-                         ok? (try
-                               (write-jvm-pointers-snapshot! state-dir (:payload cur-eff))
-                               true
-                               (catch Exception e
-                                 (apply-shell-event! (:shell-atom rt)
-                                                     {:type :diagnose
-                                                      :reason :pointers-snapshot-write-failed
-                                                      :message (.getMessage e)})
-                                 false))
+                 (loop [cur eff]
+                   (let [ok? (try (write-jvm-pointers-snapshot! state-dir (:payload cur)) true
+                                  (catch Exception e
+                                    (diag! {:reason :pointers-snapshot-write-failed :message (.getMessage e)})
+                                    false))
                          next-effs (server-shared/step-atom-pair!
                                     writer-atom
                                     #(snap/transition-writer
-                                      %
-                                      (if ok?
-                                        {:type :write-succeeded :generation gen :epoch (:epoch cur-eff)}
-                                        {:type :write-failed :generation gen :epoch (:epoch cur-eff) :error :io-error})))
-                         next-write (first (filter #(= :write-snapshot (:effect %)) next-effs))]
-                     (doseq [neff next-effs]
-                       (when (= :diagnose (:effect neff))
-                         (apply-shell-event! (:shell-atom rt) (assoc neff :type :diagnose))))
-                     (when next-write
-                       (recur next-write))))))
-
-              nil)))
+                                      % (cond-> {:type (if ok? :write-succeeded :write-failed)
+                                                 :generation (:generation cur) :epoch (:epoch cur)}
+                                          (not ok?) (assoc :error :io-error))))
+                         next-w (volatile! nil)]
+                     (kernel-exec/exec-effects!
+                      next-effs {:diagnose diag! :write-snapshot #(vreset! next-w %)})
+                     (when-let [nw @next-w] (recur nw)))))))}))
         (submit-async-disk-io! rt :pointers-snapshot-write-failed
                                #(write-jvm-pointers-snapshot! state-dir sub-snap))))))
 
 (defn- execute-subnet-effects!
-  "Executes all 7 `bitecho.core.subnet/reduce-subnet` effects outside the pure state transition (Rule 4 & Flag F1)."
+  "Executes all 7 `bitecho.core.subnet/reduce-subnet` effects outside the pure state transition
+   via `kernel-exec/exec-effects!` (Rule 4 & Flag F1)."
   [rt effects event]
   (let [{:keys [state-dir shell-atom subnet-atom on-leader-elected]} rt
         send-fn (active-peer-sender rt)
-        fetch-fn (active-blob-fetcher rt)]
-    (when (and state-dir (= :put-blob (:type event)) (:blob event))
-      (submit-async-disk-io!
-       rt
-       :blob-fs-async-write-failed
-       (fn []
-         (let [w (blob-fs/write-blob! state-dir (:blob event))]
-           (when-not (:ok? w)
-             (doseq [d (:effects w)]
-               (apply-shell-event! shell-atom (assoc d :type :diagnose))))))))
-
-    (doseq [eff effects]
-      (case (:effect eff)
-        :diagnose
-        (apply-shell-event! shell-atom (assoc eff :type :diagnose))
-
-        :fetch-blob
-        (let [cid (:cid eff)
-              disk-res (when state-dir (blob-fs/read-blob! state-dir cid))]
-          (if (:ok? disk-res)
-            (swap! subnet-atom
-                   (fn [inst]
-                     (let [put-res (data/put-data-blob (:data inst) (:blob disk-res) (System/currentTimeMillis))]
-                       (assoc inst :data (:state put-res)))))
-            (do
-              (doseq [d (:effects disk-res)]
-                (apply-shell-event! shell-atom (assoc d :type :diagnose)))
-              (when (fn? fetch-fn)
-                (try (fetch-fn eff) (catch Exception _ nil))))))
-
-        :eager-push-blob
-        (do
+        fetch-fn (active-blob-fetcher rt)
+        diag! #(apply-shell-event! shell-atom (assoc % :type :diagnose))
+        write-disk-blob!
+        (fn [blob]
           (when state-dir
             (submit-async-disk-io!
-             rt
-             :blob-fs-async-write-failed
-             (fn []
-               (let [w (blob-fs/write-blob! state-dir (:blob eff))]
-                 (when-not (:ok? w)
-                   (doseq [d (:effects w)]
-                     (apply-shell-event! shell-atom (assoc d :type :diagnose))))))))
-          (when (and (fn? send-fn) (not (:from-peer? event)))
-            (try
-              (send-fn (cond-> {:type :peer-put-blob
-                                :subnet (:subnet eff)
-                                :sender (or (:sender event) (:default-sender rt))
-                                :blob (:blob eff)}
-                         (:dac event) (assoc :dac (:dac event))))
-              (catch Exception e
-                (apply-shell-event! shell-atom {:type :diagnose :reason :peer-blob-push-failed :message (.getMessage e)})))))
+             rt :blob-fs-async-write-failed
+             #(let [w (blob-fs/write-blob! state-dir blob)]
+                (when-not (:ok? w) (doseq [d (:effects w)] (diag! d)))))))]
+    (when (and (= :put-blob (:type event)) (:blob event))
+      (write-disk-blob! (:blob event)))
+    (kernel-exec/exec-effects!
+     effects
+     {:diagnose diag!
 
-        :replicate-pointer
+      :fetch-blob
+      (fn [eff]
+        (let [disk-res (when state-dir (blob-fs/read-blob! state-dir (:cid eff)))]
+          (if (:ok? disk-res)
+            (swap! subnet-atom
+                   #(assoc % :data (:state (data/put-data-blob (:data %) (:blob disk-res) (System/currentTimeMillis)))))
+            (do
+              (doseq [d (:effects disk-res)] (diag! d))
+              (when (fn? fetch-fn) (fetch-fn eff))))))
+
+      :eager-push-blob
+      (fn [eff]
+        (write-disk-blob! (:blob eff))
+        (when (and (fn? send-fn) (not (:from-peer? event)))
+          (try
+            (send-fn (cond-> {:type :peer-put-blob
+                              :subnet (:subnet eff)
+                              :sender (or (:sender event) (:default-sender rt))
+                              :blob (:blob eff)}
+                       (:dac event) (assoc :dac (:dac event))))
+            (catch Exception e
+              (diag! {:reason :peer-blob-push-failed :message (.getMessage e)})))))
+
+      :replicate-pointer
+      (fn [eff]
         (let [ptr (:pointer eff)]
           (schedule-async-pointers-save! rt)
           (when (:tls-manager rt)
@@ -527,9 +505,7 @@
               :apply-cert-key! (fn [c k]
                                  (when-let [rfn (:reload-fn (:tls-manager rt))]
                                    (when (fn? rfn) (rfn c k))))
-              :on-error! (fn [e]
-                           (apply-shell-event! (:shell-atom rt)
-                                               {:type :diagnose :reason :tls-hot-reload-failed :message (.getMessage e)}))}))
+              :on-error! #(diag! {:reason :tls-hot-reload-failed :message (.getMessage ^Throwable %)})}))
           (when (and (fn? send-fn) (not (:from-peer? event)))
             (try
               (send-fn (cond-> {:type :peer-publish-pointer
@@ -538,13 +514,12 @@
                                 :pointer ptr}
                          (:dac event) (assoc :dac (:dac event))))
               (catch Exception e
-                (apply-shell-event! shell-atom {:type :diagnose :reason :peer-pointer-push-failed :message (.getMessage e)})))))
+                (diag! {:reason :peer-pointer-push-failed :message (.getMessage e)}))))))
 
-        :leader-elected
-        (when (fn? on-leader-elected)
-          (try (on-leader-elected eff) (catch Exception _ nil)))
+      :leader-elected #(when (fn? on-leader-elected) (on-leader-elected %))
 
-        :broadcast-heartbeat
+      :broadcast-heartbeat
+      (fn [eff]
         (when (fn? send-fn)
           (try
             (send-fn {:type :peer-heartbeat
@@ -553,25 +528,23 @@
                       :term (:term eff)
                       :leader-id (:leader-id eff)})
             (catch Exception e
-              (apply-shell-event! shell-atom {:type :diagnose :reason :heartbeat-send-failed :message (.getMessage e)}))))
+              (diag! {:reason :heartbeat-send-failed :message (.getMessage e)})))))
 
-        :policy-updated
-        (schedule-async-pointers-save! rt)
+      :policy-updated (fn [_] (schedule-async-pointers-save! rt))
 
-        :anchor-to-parent
-        (do
-          (when-let [cb (:on-anchor-to-parent rt)]
-            (try (cb eff) (catch Exception _ nil)))
-          (when-let [p-rt (:parent-runtime rt)]
-            (let [auth (or (get-in eff [:pointer :pointer/authority])
-                           (get-in eff [:pointer :authority]))]
-              (try
-                (submit-event! p-rt {:type :put-blob :blob (:blob eff) :sender auth})
-                (submit-event! p-rt {:type :publish-pointer :pointer (:pointer eff) :sender auth})
-                (catch Exception e
-                  (apply-shell-event! shell-atom {:type :diagnose :reason :parent-anchor-submission-failed :message (.getMessage e)}))))))
-
-        nil))))
+      :anchor-to-parent
+      (fn [eff]
+        (when-let [cb (:on-anchor-to-parent rt)]
+          (try (cb eff) (catch Exception _ nil)))
+        (when-let [p-rt (:parent-runtime rt)]
+          (let [auth (or (get-in eff [:pointer :pointer/authority])
+                         (get-in eff [:pointer :authority]))]
+            (try
+              (submit-event! p-rt {:type :put-blob :blob (:blob eff) :sender auth})
+              (submit-event! p-rt {:type :publish-pointer :pointer (:pointer eff) :sender auth})
+              (catch Exception e
+                (diag! {:reason :parent-anchor-submission-failed :message (.getMessage e)}))))))}
+     {:on-diagnose! diag!})))
 
 (defn submit-event!
   "Atomically runs `subnet/reduce-subnet` on `(:subnet-atom rt)` (attaching authoritative runtime `:epoch`
@@ -812,9 +785,8 @@
             sid (or (get-in opts [:policy :subnet/id]) "bitecho.org/infra")
             persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
                                 (get-in snap [:pointers [sid "subnet/policy"]]))
-            persisted-floor (long (or (when (and snap (= sid (:subnet-id snap)))
-                                        (:policy-seq-floor snap))
-                                      0))
+            persisted-floor (long0 (when (and snap (= sid (:subnet-id snap)))
+                                     (:policy-seq-floor snap)))
             seed-pol (or (:seed-genesis-policy opts)
                          (when-let [p (:seed-genesis-policy-path opts)]
                            (let [f (File. (str p))]
@@ -1219,7 +1191,7 @@
                                          (let [conn (get @peer-conns-atom pid)
                                                dc (:node conn)
                                                st (when dc (try (api/get-state dc) (catch Exception _ nil)))
-                                               age (- now (long (or (:created-at conn) 0)))]
+                                               age (- now (long0 (:created-at conn)))]
                                            (when (or (nil? conn)
                                                      (= st :closed)
                                                      (and (not (contains? healthy pid)) (>= age hb-timeout)))
@@ -1291,7 +1263,7 @@
   (let [inst @(:subnet-atom rt)
         sid (:subnet-id inst)
         existing (get-in inst [:data :pointers [sid path]])]
-    (inc (long (or (:pointer/seq existing) 0)))))
+    (inc (long0 (:pointer/seq existing)))))
 
 (defn migrate-clj-web-state!
   "Idempotently migrates a `clj-web` node's disk state (`certs/`, `mail/*.eml`, authored `:content-root`
