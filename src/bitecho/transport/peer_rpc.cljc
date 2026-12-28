@@ -40,7 +40,9 @@
 (def ^:const ^{:doc "Max chars in redacted audit expression preview."} max-audit-preview-chars 120)
 (def ^:const ^{:doc "Max chars in sanitized error detail."} max-error-detail-chars 256)
 (def ^:const ^{:doc "Default server-side anti-replay dedup window in ms (legacy wall-clock fallback)."} default-replay-window-ms 300000)
-(def ^:const ^{:doc "Default max consensus-epoch skew for epoch-anchored peer-RPC freshness (~30 epochs)."} default-max-epoch-skew 30)
+(def default-max-epoch-skew
+  "Default max consensus-epoch skew for epoch-anchored peer-RPC freshness (~30 epochs)."
+  (:peer-rpc/max-epoch-skew crypto/protocol-skew-policy))
 (def ^:const ^{:doc "Max tracked seen-req-ids entries."} default-max-seen-req-ids 2048)
 (def ^:const ^{:doc "Max tracked per-peer rate-limit buckets."} default-max-rate-peers 1024)
 (def ^:const ^{:doc "Default max peer-RPC requests per minute per peer."} default-rate-limit-per-min 30)

@@ -471,7 +471,7 @@
                                             (update :sessions browser/prune-ghost-sessions)
                                             (update :inbox (fn [v] (vec (or v []))))
                                             (assoc :bootstrap default-bootstrap-descriptor
-                                                   :max-epoch-skew (or (:max-epoch-skew %) 15))
+                                                   :max-epoch-skew (or (:max-epoch-skew %) (:wire/default-max-epoch-skew crypto/protocol-skew-policy)))
                                             (browser/normalize-restored-light-state
                                              #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
                                                "devnet.bitecho.org"}
@@ -892,7 +892,7 @@
                                  :petnames default-petnames
                                  :petname-meta {}
                                  :ephemeral-node? true
-                                 :max-epoch-skew 15)
+                                 :max-epoch-skew (:wire/default-max-epoch-skew crypto/protocol-skew-policy))
                     relay-url (assoc :relay-url relay-url)
                     (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})

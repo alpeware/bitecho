@@ -573,7 +573,7 @@
            :grant/expires (if (zero? raw-exp) 2147483647 raw-exp)
            :grant/nonce-policy {:mode :epoch-nullifier}
            :legacy-kind :dac-v1 :legacy-never-expires? (zero? raw-exp) :legacy-expiry-inclusive? true
-           :legacy-max-future-skew-epochs 2 :legacy-raw dac}))))))
+           :legacy-max-future-skew-epochs (:grant/legacy-max-future-skew-epochs crypto/protocol-skew-policy) :legacy-raw dac}))))))
 
 (defn spend-dac->grant
   "Read-only adapter translating a `bitecho-spend-dac-v1` voucher into canonical `:spend` grant."

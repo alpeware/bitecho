@@ -237,6 +237,7 @@
             [bitecho.p2b-trust-verifier-cutover-test]
             [bitecho.p5a-record-and-mode-resolver-test]
             [bitecho.p5b-cell-single-authority-and-storage-cleanup-test]
+            [bitecho.p6-2a-type-table-hop-and-msgid-test]
             [bitecho.p6a-envelope-rule5-hygiene-test]
             [bitecho.p6b-v2-native-ingress-and-r4-test]
             [bitecho.p7a-payment-ledger-and-window-bucket-test]

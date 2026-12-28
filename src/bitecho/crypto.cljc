@@ -1618,3 +1618,27 @@
   "Validates `:suite-id` on `envelope` (omitted defaults to `:ed25519`; unknown fails closed with `:diagnose`)."
   [envelope]
   (pqc/validate-envelope-suite envelope))
+
+;; =============================================================================
+;; BIP-059 Item #15: Single Canonical Protocol Skew Policy Table
+;; =============================================================================
+
+(def protocol-skew-policy
+  "Single canonical protocol clock/epoch skew policy table (`BIP-059 Item #15`)."
+  {:tracker/max-chain-epoch-skew           64
+   :wire/max-offer-epoch-skew              120
+   :relay/max-poll-skew-epochs             120
+   :storage/transport-skew-epochs          60
+   :pointer/default-skew-ms                300000
+   :pointer/acme-skew-ms                   60000
+   :http-blob-auth/max-skew-ms             300000
+   :http-blob-auth/max-skew-epochs         180
+   :http-read-auth/max-skew-ms             300000
+   :http-read-auth/max-skew-epochs         180
+   :transport-disco/skew-tolerance-ms      120000
+   :peer-rpc/max-epoch-skew                30
+   :relay/max-skew-ms                      300000
+   :wire/default-max-epoch-skew            15
+   :datalog/max-advisory-clock-skew-ms     600000
+   :grant/legacy-max-future-skew-epochs    2
+   :validator-quorum/inband-max-epoch-skew 2})

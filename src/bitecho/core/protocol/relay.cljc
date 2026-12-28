@@ -275,8 +275,8 @@
       :known-p2p-senders (set (or (:known-p2p-senders opts) #{}))
       :unsolicited-p2p-counts {}
       :unsolicited-p2p-order []
-      :max-skew-ms (long (or (:max-skew-ms opts) 300000))
-      :max-skew-epochs (long (or (:max-skew-epochs opts) 120))
+      :max-skew-ms (long (or (:max-skew-ms opts) (:relay/max-skew-ms crypto/protocol-skew-policy)))
+      :max-skew-epochs (long (or (:max-skew-epochs opts) (:relay/max-poll-skew-epochs crypto/protocol-skew-policy)))
       :max-nonces (long (or (:max-nonces opts) 2048))
       :inboxes {}
       :inbox-seqs {}
@@ -680,7 +680,7 @@
 
 (def default-max-poll-skew-epochs
   "Default accepted epoch skew window (+/- 120 epochs) for `bitecho-relay-poll-v2` auth."
-  120)
+  (:relay/max-poll-skew-epochs crypto/protocol-skew-policy))
 
 (def ^:private max-safe-poll-epoch
   "JS/JVM safe integer upper bound (2^53 - 1) checked before any `long` coercion."
@@ -1031,7 +1031,7 @@
        ;; Legacy N-1 dual-accept v1 wall-clock path (only when poll-epoch is absent)
        :else
        (let [ts (long (or timestamp-ms 0))
-             max-skew (long (get state :max-skew-ms 300000))
+             max-skew (long (get state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
              cutoff (- now max-skew)
              used-nonces (let [un (get state :used-poll-nonces {})]
                            (if (map? un) un (into {} (map (fn [p] [p now])) un)))
@@ -1075,7 +1075,7 @@
    (record-poll-nonce state pubkey nonce now-ms nil))
   ([state pubkey nonce now-ms pre-pruned-nonces]
    (let [now (long (or now-ms 0))
-         max-skew (long (get state :max-skew-ms 300000))
+         max-skew (long (get state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
          max-n (long (get state :max-nonces 2048))
          cutoff (- now max-skew)
          pair [pubkey (str nonce)]
@@ -2487,7 +2487,7 @@
           since-seq (or (:since-seq poll-req) (:since_seq poll-req) (get poll-req "since-seq") (get poll-req "since_seq") 0)
           now (long (or (:now-ms poll-req) (:now_ms poll-req) 0))
           ts (long (or (:timestamp-ms poll-req) (:timestamp_ms poll-req) 0))
-          max-skew-ms (long (get relay-state :max-skew-ms 300000))
+          max-skew-ms (long (get relay-state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
           ts-ok? (or (<= now 0) (and (pos? ts) (<= (Math/abs (- now ts)) max-skew-ms)))
           skew-ok? (or (= :poll-epoch-unsynced (:error v))
                        (<= (long (or (:skew-epochs v) 999999)) 1000))

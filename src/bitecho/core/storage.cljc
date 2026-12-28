@@ -674,7 +674,7 @@
   "Wave 10C (BIP-EPOCH-AUTH Site #4): Default epoch skew tolerance (60 epochs ~= 120s at
    devnet ~2s/epoch cadence, per Axiom 2922 L1 / Lumen 487) for `:network/transport`
    capability descriptor `:expires-epoch` expiry checks."
-  60)
+  (:storage/transport-skew-epochs crypto/protocol-skew-policy))
 
 (defn transport-entry-expired?
   "Pure Sans-IO transport entry expiry check (Wave 10C):
@@ -700,7 +700,7 @@
    N-1 fallback to `:expires` + `120000 ms` clock-skew tolerance)."
   [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs now-ms skew-tolerance-ms]
     :or {skew-epochs default-transport-skew-epochs
-         skew-tolerance-ms 120000}}]
+         skew-tolerance-ms (:transport-disco/skew-tolerance-ms crypto/protocol-skew-policy)}}]
   (let [fail (fn ([err] {:ok? false :error err :diagnose {:effect :diagnose :type :diagnose :reason err}})
                ([err extra] {:ok? false :error err :diagnose (merge {:effect :diagnose :type :diagnose :reason err} extra)}))]
     (cond

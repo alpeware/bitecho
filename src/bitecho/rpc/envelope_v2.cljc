@@ -29,6 +29,10 @@
            :severity severity}
           detail)))
 
+(defn- copy-present
+  [dst src ks]
+  (reduce (fn [a k] (if (contains? src k) (assoc a k (get src k)) a)) dst ks))
+
 (defn v1-req->internal-call
   "Losslessly converts a Phase-A v1 `:rpc-req` or `BPR1:` `:peer-rpc-req` frame into
    the pre-shaped internal `:rpc/call` body while preserving `:wire-kind` and extra fields."
@@ -37,17 +41,10 @@
     (let [wire-kind (or (:bitecho/type req) (:type req) :rpc-req)
           base-keys #{:bitecho/type :type :req-id :op :payload :ts-ms :dedup-id :grant :payment :voucher :meta}
           extras (apply dissoc req base-keys)]
-      (cond-> {:t :rpc/call
-               :id (:req-id req)
-               :op (:op req)
-               :payload (:payload req)
-               :wire-kind wire-kind}
-        (contains? req :ts-ms) (assoc :ts-ms (:ts-ms req))
+      (cond-> (copy-present {:t :rpc/call :id (:req-id req) :op (:op req)
+                             :payload (:payload req) :wire-kind wire-kind}
+                            req [:ts-ms :grant :payment :voucher :meta])
         (contains? req :dedup-id) (assoc :idem-key (:dedup-id req))
-        (contains? req :grant) (assoc :grant (:grant req))
-        (contains? req :payment) (assoc :payment (:payment req))
-        (contains? req :voucher) (assoc :voucher (:voucher req))
-        (contains? req :meta) (assoc :meta (:meta req))
         (seq extras) (assoc :v1-extras extras)))))
 
 (defn internal-call->v1-req
@@ -57,20 +54,11 @@
   [ic]
   (when (and (map? ic) (= :rpc/call (:t ic)))
     (let [wk (or (:wire-kind ic) :rpc-req)
-          base (cond-> {:bitecho/type wk
-                        :type wk
-                        :req-id (:id ic)
-                        :op (:op ic)
-                        :payload (:payload ic)}
-                 (contains? ic :ts-ms) (assoc :ts-ms (:ts-ms ic))
-                 (contains? ic :idem-key) (assoc :dedup-id (:idem-key ic))
-                 (contains? ic :grant) (assoc :grant (:grant ic))
-                 (contains? ic :payment) (assoc :payment (:payment ic))
-                 (contains? ic :voucher) (assoc :voucher (:voucher ic))
-                 (contains? ic :meta) (assoc :meta (:meta ic)))]
-      (if (map? (:v1-extras ic))
-        (merge (:v1-extras ic) base)
-        base))))
+          base (cond-> (copy-present {:bitecho/type wk :type wk :req-id (:id ic)
+                                      :op (:op ic) :payload (:payload ic)}
+                                     ic [:ts-ms :grant :payment :voucher :meta])
+                 (contains? ic :idem-key) (assoc :dedup-id (:idem-key ic)))]
+      (if (map? (:v1-extras ic)) (merge (:v1-extras ic) base) base))))
 
 (defn v1-res->internal-reply
   "Losslessly converts a Phase-A v1 `:rpc-res` or `BPR1:` `:peer-rpc-res` frame into
@@ -80,15 +68,9 @@
     (let [wire-kind (or (:bitecho/type res) (:type res) :rpc-res)
           base-keys #{:bitecho/type :type :req-id :op :ok? :data :error :settlement-receipt :diagnose}
           extras (apply dissoc res base-keys)]
-      (cond-> {:t :rpc/reply
-               :in-reply-to (:req-id res)
-               :op (:op res)
-               :ok? (boolean (:ok? res))
-               :wire-kind wire-kind}
-        (contains? res :data) (assoc :data (:data res))
-        (contains? res :error) (assoc :error (:error res))
-        (contains? res :settlement-receipt) (assoc :settlement-receipt (:settlement-receipt res))
-        (contains? res :diagnose) (assoc :diagnose (:diagnose res))
+      (cond-> (copy-present {:t :rpc/reply :in-reply-to (:req-id res) :op (:op res)
+                             :ok? (boolean (:ok? res)) :wire-kind wire-kind}
+                            res [:data :error :settlement-receipt :diagnose])
         (seq extras) (assoc :v1-extras extras)))))
 
 (defn internal-reply->v1-res
@@ -98,18 +80,10 @@
   [ir]
   (when (and (map? ir) (= :rpc/reply (:t ir)))
     (let [wk (or (:wire-kind ir) :rpc-res)
-          base (cond-> {:bitecho/type wk
-                        :type wk
-                        :req-id (:in-reply-to ir)
-                        :op (:op ir)
-                        :ok? (boolean (:ok? ir))}
-                 (contains? ir :data) (assoc :data (:data ir))
-                 (contains? ir :error) (assoc :error (:error ir))
-                 (contains? ir :settlement-receipt) (assoc :settlement-receipt (:settlement-receipt ir))
-                 (contains? ir :diagnose) (assoc :diagnose (:diagnose ir)))]
-      (if (map? (:v1-extras ir))
-        (merge (:v1-extras ir) base)
-        base))))
+          base (copy-present {:bitecho/type wk :type wk :req-id (:in-reply-to ir)
+                              :op (:op ir) :ok? (boolean (:ok? ir))}
+                             ir [:data :error :settlement-receipt :diagnose])]
+      (if (map? (:v1-extras ir)) (merge (:v1-extras ir) base) base))))
 
 ;; =============================================================================
 ;; 2. Portable ShellDtlsAttestation & Closed 8-Family Envelope v2 Schema
@@ -169,7 +143,7 @@
 
 (def outer-optional-keys
   "Allowed optional keys on the canonical Envelope v2 outer map (strictly closed)."
-  #{:from :wire-format :subnet :epoch :ts-ms :grant :cap :ext :proof})
+  #{:from :wire-format :subnet :epoch :ts-ms :grant :cap :ext :proof :hop :max-hops})
 
 (def outer-allowed-keys
   "Closed allowlist of wire keys on the canonical Envelope v2 outer map."
@@ -191,53 +165,42 @@
   "RPC ops requiring `:channel :e2ee-session` (failing closed on `:wire`/`:http`)."
   #{:sci-eval :peer-diag})
 
+(def protocol-skew-policy
+  "Single canonical protocol clock/epoch skew policy table (re-exported from `bitecho.crypto`)."
+  crypto/protocol-skew-policy)
+
 (def envelope-v2-type-table
-  "Closed 8-family Envelope v2 (`:v 2`) type registry (BIP-059 S5-1a).
-   Aligned with `bitecho.core.record` (`S5b`), `:rpc/call :voucher`, per-family `:context`,
-   and mandatory `:dtls-attestation` wire-stripping on `:chain/consensus`."
-  {:rpc/call        {:required-keys [:id :op :payload]
-                     :optional-keys [:ts-ms :idem-key :grant :payment :voucher :meta]
-                     :context :rpc
-                     :wire-strip-keys #{}
-                     :phase :b}
-   :rpc/reply       {:required-keys [:in-reply-to :op :ok?]
-                     :optional-keys [:data :error :settlement-receipt :diagnose]
-                     :context :rpc
-                     :wire-strip-keys #{}
-                     :phase :b}
-   :tx/intent       {:required-keys [:tx-id :sender :ops :nonce]
-                     :optional-keys [:fee-ech :grant :sig :principal-proof]
-                     :context :tx
-                     :wire-strip-keys #{}
-                     :phase :b}
-   :record/put      {:required-keys [:subnet :path :seq :target-cid]
-                     :optional-keys [:mode :prev-cid :authority :proof :leader-term
-                                     :anchor-cid :chain-depth :retention-policy
-                                     :size-bytes :expires :issued-epoch :expires-epoch
-                                     :zone-serial]
-                     :context :record
-                     :wire-strip-keys #{}
-                     :phase :b}
-   :gossip/msg      {:required-keys [:subnet :msg-id :seq :body]
-                     :optional-keys [:key-epoch :suite-id :sender :sig :burn-amount :epoch :kind]
-                     :context :gossip
-                     :wire-strip-keys #{}
-                     :phase :b}
-   :session/msg     {:required-keys [:session-id :counter :ciphertext]
-                     :optional-keys [:kem-ct :sender :ratchet-pub :suite-id :aad :kind]
-                     :context :session
-                     :wire-strip-keys #{}
-                     :phase :b}
-   :chain/consensus {:required-keys [:epoch :view :kind :block-cid]
-                     :optional-keys [:qc :voter :sig :ancestors :txs]
-                     :context :consensus
-                     :wire-strip-keys #{:dtls-attestation}
-                     :phase :b}
-   :cas/chunk       {:required-keys [:cid :offset :bytes]
-                     :optional-keys [:total-bytes :length :eof? :media-type :req-id]
-                     :context :cas
-                     :wire-strip-keys #{}
-                     :phase :b}})
+  "Closed 8-family Envelope v2 (`:v 2`) type registry (BIP-059 S5-1a & Item #15)."
+  (let [p protocol-skew-policy
+        ms (:relay/max-skew-ms p)
+        e (fn [req opt ctx ep max-ms wmode wmax rpm adm hops & [strip]]
+            {:required-keys req :optional-keys opt :context ctx
+             :wire-strip-keys (or strip #{}) :max-skew-epochs ep :max-skew-ms max-ms
+             :window {:mode wmode :max-entries wmax} :rate {:per-min rpm}
+             :admission adm :max-hops hops :phase :b})]
+    {:rpc/call        (e [:id :op :payload] [:ts-ms :idem-key :grant :payment :voucher :meta]
+                         :rpc (:peer-rpc/max-epoch-skew p) ms :epoch-or-ms 2048 30 :principal-signed 4)
+     :rpc/reply       (e [:in-reply-to :op :ok?] [:data :error :settlement-receipt :diagnose]
+                         :rpc (:peer-rpc/max-epoch-skew p) ms :in-reply-to 2048 60 :principal-signed 4)
+     :tx/intent       (e [:tx-id :sender :ops :nonce] [:fee-ech :grant :sig :principal-proof]
+                         :tx (:wire/default-max-epoch-skew p) ms :nonce-monotonic 4096 60 :principal-signed 8)
+     :record/put      (e [:subnet :path :seq :target-cid]
+                         [:mode :prev-cid :authority :proof :leader-term :anchor-cid :chain-depth
+                          :retention-policy :size-bytes :expires :issued-epoch :expires-epoch :zone-serial]
+                         :record (:storage/transport-skew-epochs p) (:pointer/default-skew-ms p)
+                         :seq-monotonic 4096 120 :authority-signed 8)
+     :gossip/msg      (e [:subnet :msg-id :seq :body]
+                         [:key-epoch :suite-id :sender :sig :burn-amount :epoch :kind]
+                         :gossip (:wire/max-offer-epoch-skew p) ms :content-id-dedup 4096 240 :subnet-admitted 8)
+     :session/msg     (e [:session-id :counter :ciphertext]
+                         [:kem-ct :sender :ratchet-pub :suite-id :aad :kind]
+                         :session (:wire/max-offer-epoch-skew p) ms :ratchet-counter 2048 240 :session-or-offer 6)
+     :chain/consensus (e [:epoch :view :kind :block-cid] [:qc :voter :sig :ancestors :txs]
+                         :consensus (:validator-quorum/inband-max-epoch-skew p) (:pointer/acme-skew-ms p)
+                         :epoch-view 1024 600 :dtls-attested 2 #{:dtls-attestation})
+     :cas/chunk       (e [:cid :offset :bytes] [:total-bytes :length :eof? :media-type :req-id]
+                         :cas (:http-read-auth/max-skew-epochs p) (:http-read-auth/max-skew-ms p)
+                         :cid-dedup 4096 600 :content-addressed 4)}))
 
 (def reserved-wire-metadata-names
   "Exact reserved shell-local key names forbidden anywhere on untrusted wire frames."
@@ -504,43 +467,38 @@
         req-ks (:required-keys spec)
         allowed-ks (into (set req-ks) (:optional-keys spec))
         missing (vec (remove #(contains? body %) req-ks))
-        extra (vec (remove #(contains? allowed-ks %) (keys body)))]
+        extra (vec (remove #(contains? allowed-ks %) (keys body)))
+        bfail (fn [e d] {:ok? false :error e :detail d})
+        inv (fn [f] {:ok? false :error :env2-invalid-body :detail {:field f}})]
     (cond
-      (not (map? body))
-      {:ok? false :error :env2-malformed :detail {:reason :body-not-map}}
-
-      (seq missing)
-      {:ok? false :error :env2-missing-required-fields :detail {:type t :missing missing}}
-
-      (seq extra)
-      {:ok? false :error :env2-unexpected-fields :detail {:type t :extra extra}}
-
+      (not (map? body)) (bfail :env2-malformed {:reason :body-not-map})
+      (seq missing) (bfail :env2-missing-required-fields {:type t :missing missing})
+      (seq extra) (bfail :env2-unexpected-fields {:type t :extra extra})
       :else
       (case t
         :rpc/call
         (cond
-          (not (keyword? (:op body))) {:ok? false :error :env2-invalid-body :detail {:field :op}}
-          (not (map? (:payload body))) {:ok? false :error :env2-invalid-body :detail {:field :payload}}
-          (not= outer-id (:id body)) {:ok? false :error :env2-id-mismatch :detail {:outer outer-id :inner (:id body)}}
+          (not (keyword? (:op body))) (inv :op)
+          (not (map? (:payload body))) (inv :payload)
+          (not= outer-id (:id body)) (bfail :env2-id-mismatch {:outer outer-id :inner (:id body)})
           (and (= :bitecho.env2/agent-event (:op body))
                (let [ev (get-in body [:payload :event])]
                  (not (and (map? ev) (contains? v2-generic-agent-event-types (:type ev))))))
-          {:ok? false :error :env2-invalid-body :detail {:field :event}}
+          (inv :event)
           :else {:ok? true})
 
         :rpc/reply
         (cond
-          (not (boolean? (:ok? body))) {:ok? false :error :env2-invalid-body :detail {:field :ok?}}
-          (not (keyword? (:op body))) {:ok? false :error :env2-invalid-body :detail {:field :op}}
+          (not (boolean? (:ok? body))) (inv :ok?)
+          (not (keyword? (:op body))) (inv :op)
           :else {:ok? true})
 
         :tx/intent
         (cond
-          (not= outer-id (:tx-id body)) {:ok? false :error :env2-id-mismatch :detail {:outer outer-id :inner (:tx-id body)}}
-          (not (schema/nat-int-val? (:nonce body))) {:ok? false :error :env2-invalid-body :detail {:field :nonce}}
-          (not (and (vector? (:ops body)) (seq (:ops body)))) {:ok? false :error :env2-invalid-body :detail {:field :ops}}
-          (some #(contains? forbidden-tx-internal-ops (:op %)) (:ops body))
-          {:ok? false :error :env2-forbidden-tx-op :detail {:type t}}
+          (not= outer-id (:tx-id body)) (bfail :env2-id-mismatch {:outer outer-id :inner (:tx-id body)})
+          (not (schema/nat-int-val? (:nonce body))) (inv :nonce)
+          (not (and (vector? (:ops body)) (seq (:ops body)))) (inv :ops)
+          (some #(contains? forbidden-tx-internal-ops (:op %)) (:ops body)) (bfail :env2-forbidden-tx-op {:type t})
           :else {:ok? true})
 
         :record/put
@@ -548,68 +506,38 @@
               tcid (:target-cid body)
               ret (:retention-policy body)]
           (cond
-            (not (and (string? (:subnet body)) (not (str/blank? (:subnet body)))))
-            {:ok? false :error :env2-invalid-body :detail {:field :subnet}}
-
-            (nil? (record/canonical-record-path (:path body)))
-            {:ok? false :error :invalid-pointer-path :detail {:path (:path body)}}
-
-            (not (schema/pos-int-val? (:seq body)))
-            {:ok? false :error :env2-invalid-body :detail {:field :seq}}
-
-            (and (some? tcid) (not (schema/valid-cid64? (str/lower-case (str tcid)))))
-            {:ok? false :error :env2-invalid-body :detail {:field :target-cid}}
-
-            (not (contains? record/valid-storage-modes mode))
-            {:ok? false :error :env2-invalid-record-mode :detail {:mode mode}}
-
-            (and (some? ret) (not (contains? record/valid-retention-policies ret)))
-            {:ok? false :error :env2-invalid-body :detail {:field :retention-policy}}
-
+            (not (and (string? (:subnet body)) (not (str/blank? (:subnet body))))) (inv :subnet)
+            (nil? (record/canonical-record-path (:path body))) (bfail :invalid-pointer-path {:path (:path body)})
+            (not (schema/pos-int-val? (:seq body))) (inv :seq)
+            (and (some? tcid) (not (schema/valid-cid64? (str/lower-case (str tcid))))) (inv :target-cid)
+            (not (contains? record/valid-storage-modes mode)) (bfail :env2-invalid-record-mode {:mode mode})
+            (and (some? ret) (not (contains? record/valid-retention-policies ret))) (inv :retention-policy)
             (and (contains? body :chain-depth)
                  (or (not (schema/nat-int-val? (:chain-depth body)))
-                     (> (long (:chain-depth body)) (long record/max-delta-depth))))
-            {:ok? false :error :env2-invalid-body :detail {:field :chain-depth}}
-
+                     (> (long (:chain-depth body)) (long record/max-delta-depth)))) (inv :chain-depth)
             (some (fn [k] (and (contains? body k) (some? (get body k)) (not (schema/safe-long-int? (get body k)))))
-                  [:leader-term :size-bytes :expires :issued-epoch :expires-epoch :zone-serial])
-            {:ok? false :error :env2-invalid-body :detail {:field :numeric-bounds}}
-
+                  [:leader-term :size-bytes :expires :issued-epoch :expires-epoch :zone-serial]) (inv :numeric-bounds)
             :else {:ok? true}))
 
         :gossip/msg
         (let [expected-cid (canonical-gossip-content-id (:body body))]
           (cond
-            (not= outer-id (:msg-id body))
-            {:ok? false :error :env2-id-mismatch :detail {:outer outer-id :inner (:msg-id body)}}
-
+            (not= outer-id (:msg-id body)) (bfail :env2-id-mismatch {:outer outer-id :inner (:msg-id body)})
             (not= (str/lower-case (str (:msg-id body))) expected-cid)
-            {:ok? false :error :env2-gossip-content-id-mismatch
-             :detail {:msg-id (:msg-id body) :expected expected-cid}}
-
-            (not (schema/nat-int-val? (:seq body)))
-            {:ok? false :error :env2-invalid-body :detail {:field :seq}}
-
+            (bfail :env2-gossip-content-id-mismatch {:msg-id (:msg-id body) :expected expected-cid})
+            (not (schema/nat-int-val? (:seq body))) (inv :seq)
             :else {:ok? true}))
 
         :session/msg
         (cond
-          (not (schema/nat-int-val? (:counter body)))
-          {:ok? false :error :env2-invalid-body :detail {:field :counter}}
-
-          (and (contains? body :kind) (not (contains? valid-session-msg-kinds (:kind body))))
-          {:ok? false :error :env2-invalid-body :detail {:field :kind}}
-
+          (not (schema/nat-int-val? (:counter body))) (inv :counter)
+          (and (contains? body :kind) (not (contains? valid-session-msg-kinds (:kind body)))) (inv :kind)
           :else {:ok? true})
 
         :chain/consensus
         (cond
-          (not (schema/nat-int-val? (:epoch body)))
-          {:ok? false :error :env2-invalid-body :detail {:field :epoch}}
-
-          (not (schema/nat-int-val? (:view body)))
-          {:ok? false :error :env2-invalid-body :detail {:field :view}}
-
+          (not (schema/nat-int-val? (:epoch body))) (inv :epoch)
+          (not (schema/nat-int-val? (:view body))) (inv :view)
           :else {:ok? true})
 
         :cas/chunk
@@ -617,18 +545,18 @@
               cid (when (string? (:cid body)) (str/lower-case (:cid body)))
               actual-sha (body-bytes-sha256-hex (:bytes body))]
           (cond
-            (not (schema/nat-int-val? (:offset body)))
-            {:ok? false :error :env2-invalid-body :detail {:field :offset}}
-
+            (not (schema/nat-int-val? (:offset body))) (inv :offset)
             (or (< blen 1) (> blen max-cas-chunk-bytes))
-            {:ok? false :error :env2-cas-chunk-bounds :detail {:bytes blen :max max-cas-chunk-bytes}}
-
+            (bfail :env2-cas-chunk-bounds {:bytes blen :max max-cas-chunk-bytes})
             (or (nil? cid) (not (schema/valid-cid64? cid)) (not= cid actual-sha))
-            {:ok? false :error :env2-cas-cid-mismatch :detail {:cid cid :actual actual-sha}}
-
+            (bfail :env2-cas-cid-mismatch {:cid cid :actual actual-sha})
             :else {:ok? true}))
 
-        {:ok? false :error :env2-unknown-type :detail {:type t}}))))
+        (bfail :env2-unknown-type {:type t})))))
+
+(defn- valid-max-hops?
+  [v fam-max]
+  (and (schema/nat-int-val? v) (pos? (long v)) (<= (long v) (long fam-max))))
 
 (defn validate-envelope-v2
   "Fail-closed validator for Envelope v2 (`:v 2`) Outer Header + Typed `:body` frames.
@@ -703,6 +631,18 @@
            (and (contains? env :wire-format) (not= "fressian-v2" (:wire-format env)))
            (fail :env2-invalid-outer {:field :wire-format :value (:wire-format env)})
 
+           (and (contains? env :hop) (not (schema/nat-int-val? (:hop env))))
+           (fail :env2-invalid-outer {:field :hop :value (:hop env)})
+
+           (and (contains? env :max-hops)
+                (not (valid-max-hops? (:max-hops env) (:max-hops (get envelope-v2-type-table (:t env))))))
+           (fail :env2-invalid-outer {:field :max-hops :value (:max-hops env)})
+
+           (and (contains? env :hop)
+                (> (long (:hop env))
+                   (long (or (:max-hops env) (:max-hops (get envelope-v2-type-table (:t env)))))))
+           (fail :env2-hop-limit-exceeded {:hop (:hop env) :max-hops (or (:max-hops env) (:max-hops (get envelope-v2-type-table (:t env))))})
+
            (not (:ok? cap-res))
            (fail (:error cap-res) {})
 
@@ -739,7 +679,7 @@
 
 (defn envelope-v2-signing-bytes
   "Computes P2 domain-separated canonical signing bytes for Envelope v2 via
-   `principal/signing-bytes` over `(strip-wire-only-fields (dissoc env :proof))`."
+   `principal/signing-bytes` over `(strip-wire-only-fields (dissoc env :proof :hop))`."
   [env]
   (let [t (:t env)
         tag (envelope-v2-domain-tag t)
@@ -752,11 +692,44 @@
       {:ok? false :error :invalid-signing-domain :effects [(diag-fx :invalid-signing-domain {:net net})]}
 
       :else
-      (let [unsigned (registry/canonicalize-call-payload (dissoc (strip-wire-only-fields env) :proof))
+      (let [unsigned (registry/canonicalize-call-payload (dissoc (strip-wire-only-fields env) :proof :hop))
             sb-res (principal/signing-bytes tag net unsigned)]
         (if (:ok? sb-res)
           {:ok? true :bytes (:bytes sb-res) :domain-tag tag :context (:context (get envelope-v2-type-table t))}
           {:ok? false :error (:error sb-res) :effects [(diag-fx (:error sb-res) {:net net})]})))))
+
+(defn envelope-v2-msg-id
+  "Returns deterministic lowercase 64-hex SHA-256 of `(envelope-v2-signing-bytes env)`,
+   invariant to mutable `:hop` and `:proof` fields (or `nil` if signing bytes fail)."
+  [env]
+  (let [sb (envelope-v2-signing-bytes env)]
+    (when (:ok? sb)
+      (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes sb)))))))
+
+(defn advance-hop
+  "Pure relay hop-counter incrementer for Envelope v2 (`BIP-059 Item #15`).
+   Defaults omitted `:hop` to `0` and `:max-hops` to the family ceiling in
+   `envelope-v2-type-table` (or `(:max-hops opts)`). Fails closed with
+   `:env2-hop-limit-exceeded` + counted `:fx/diagnose` when `(>= hop max-hops)`."
+  ([env] (advance-hop env {}))
+  ([env opts]
+   (let [fail (fn [code detail] (let [d (diag-fx code detail)] {:ok? false :error code :diagnose d :effects [d]}))
+         spec (when (map? env) (get envelope-v2-type-table (:t env)))]
+     (cond
+       (not (map? env)) (fail :env2-malformed {})
+       (nil? spec) (fail :env2-unknown-type {:type (:t env)})
+       (and (contains? env :hop) (not (schema/nat-int-val? (:hop env)))) (fail :env2-invalid-hop {:hop (:hop env)})
+       :else
+       (let [fam-max (:max-hops spec)
+             raw-max (if (contains? env :max-hops) (:max-hops env) (get opts :max-hops fam-max))]
+         (if-not (valid-max-hops? raw-max fam-max)
+           (fail :env2-invalid-max-hops {:max-hops raw-max :family-max-hops fam-max})
+           (let [cur-hop (long (or (:hop env) 0))
+                 lim (long raw-max)]
+             (if (>= cur-hop lim)
+               (fail :env2-hop-limit-exceeded {:type (:t env) :hop cur-hop :max-hops lim})
+               (let [nh (inc cur-hop)]
+                 {:ok? true :envelope (assoc env :hop nh) :hop nh :max-hops lim})))))))))
 
 (defn- bytes->lc-hex
   [x]
@@ -856,7 +829,11 @@
                        prov
                        {:context (:context sb) :allow-v0? allow-v0?})]
              (if (:ok? vres)
-               {:ok? true :envelope (:envelope v) :principal-id (:principal-id vres) :signer-alg (:signer-alg vres)}
+               {:ok? true
+                :envelope (:envelope v)
+                :principal-id (:principal-id vres)
+                :signer-alg (:signer-alg vres)
+                :msg-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes sb))))}
                {:ok? false :error (:error vres) :effects [(diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
 
 ;; =============================================================================
@@ -934,52 +911,34 @@
    - v1 frames remain compat-gated (`Axiom M2`)."
   ([ba] (decode-wire-dual ba {}))
   ([ba opts]
-   (let [dec-res (fressian/decode-wire-bounded ba opts)]
+   (let [dec-res (fressian/decode-wire-bounded ba opts)
+         fail (fn [code detail] {:ok? false :error code :effects [(diag-fx code detail)]})]
      (if-not (:ok? dec-res)
        dec-res
        (let [val (:value dec-res)]
          (cond
-           (not (map? val))
-           {:ok? false :error :wire-malformed :effects [(diag-fx :wire-malformed {:detail :not-map})]}
-
-           (polyglot-map? val)
-           {:ok? false :error :env2-polyglot-rejected :effects [(diag-fx :env2-polyglot-rejected {})]}
-
+           (not (map? val)) (fail :wire-malformed {:detail :not-map})
+           (polyglot-map? val) (fail :env2-polyglot-rejected {})
            (= 2 (:v val))
            (let [stats (:stats dec-res)
-                 max-v2-depth (long (:max-depth fressian/default-bounded-decode-opts))
-                 max-v2-nodes (long (:max-nodes fressian/default-bounded-decode-opts))
-                 max-v2-coll (long (:max-collection-len fressian/default-bounded-decode-opts))]
+                 {:keys [max-depth max-nodes max-collection-len]} fressian/default-bounded-decode-opts
+                 [md mn mc] [(long max-depth) (long max-nodes) (long max-collection-len)]]
              (cond
                (pos? (long (or (:backrefs-seen stats) 0)))
-               {:ok? false :error :env2-forbidden-wire-backref
-                :effects [(diag-fx :env2-forbidden-wire-backref {:backrefs-seen (:backrefs-seen stats)})]}
-
-               (> (long (or (:depth stats) 0)) max-v2-depth)
-               {:ok? false :error :wire-depth-exceeded
-                :effects [(diag-fx :wire-depth-exceeded {:depth (:depth stats) :max-depth max-v2-depth})]}
-
-               (> (long (or (:nodes stats) 0)) max-v2-nodes)
-               {:ok? false :error :wire-nodes-exceeded
-                :effects [(diag-fx :wire-nodes-exceeded {:nodes (:nodes stats) :max-nodes max-v2-nodes})]}
-
-               (> (long (or (:peak-collection-len stats) 0)) max-v2-coll)
-               {:ok? false :error :wire-collection-len-exceeded
-                :effects [(diag-fx :wire-collection-len-exceeded {:count (:peak-collection-len stats) :max-collection-len max-v2-coll})]}
-
+               (fail :env2-forbidden-wire-backref {:backrefs-seen (:backrefs-seen stats)})
+               (> (long (or (:depth stats) 0)) md)
+               (fail :wire-depth-exceeded {:depth (:depth stats) :max-depth md})
+               (> (long (or (:nodes stats) 0)) mn)
+               (fail :wire-nodes-exceeded {:nodes (:nodes stats) :max-nodes mn})
+               (> (long (or (:peak-collection-len stats) 0)) mc)
+               (fail :wire-collection-len-exceeded {:count (:peak-collection-len stats) :max-collection-len mc})
                :else
                (let [v-res (validate-envelope-v2 val {:from-wire? true})]
                  (if (:ok? v-res)
                    {:ok? true :wire-version :v2 :envelope (:envelope v-res) :stats stats}
                    v-res))))
-
-           (v1-agent-wire-frame? val)
-           {:ok? false
-            :error :env2-v1-wire-retired
-            :effects [(diag-fx :env2-v1-wire-retired {:wire-version :v1})]}
-
-           :else
-           {:ok? true :wire-version :v1 :envelope val :stats (:stats dec-res)}))))))
+           (v1-agent-wire-frame? val) (fail :env2-v1-wire-retired {:wire-version :v1})
+           :else {:ok? true :wire-version :v1 :envelope val :stats (:stats dec-res)}))))))
 
 (defn strip-forged-dtls-attestation
   "Recursively strips any untrusted wire-supplied `:dtls-attestation` / `\"dtls-attestation\"` /

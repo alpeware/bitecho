@@ -5,11 +5,12 @@
    generation-tagged anti-rollback floor persistence (never liveness), cold-boot
    >= 2 agreeing bootstrap seed quorum, and browser transport filtering."
   (:require [bitecho.core.storage :as storage]
+            [bitecho.crypto :as crypto]
             [clojure.string :as str]))
 
 (def default-skew-tolerance-ms
   "Default clock-skew tolerance for transport descriptor expiry (`120000 ms`)."
-  120000)
+  (:transport-disco/skew-tolerance-ms crypto/protocol-skew-policy))
 
 (def browser-allowed-transports
   "Allowed transport kinds for browser runtimes (never `:tcp` or `:udp`)."

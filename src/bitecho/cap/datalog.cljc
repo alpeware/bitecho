@@ -41,7 +41,7 @@
    :max-tracked-cooldowns 1024
    :max-rebootstrap-per-peer-window 4
    :rebootstrap-window-ms 60000
-   :max-advisory-clock-skew-ms 600000
+   :max-advisory-clock-skew-ms (:datalog/max-advisory-clock-skew-ms crypto/protocol-skew-policy)
    ;; Wave 1b reserved witness-cadence fields (Prism L3 — intentionally unused in Wave 1a)
    :witness-max-verify-us 500
    :witness-anchor-interval-epochs 64})

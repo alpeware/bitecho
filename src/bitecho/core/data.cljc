@@ -50,11 +50,11 @@
 
 (def default-pointer-skew-ms
   "Default clock-skew tolerance for Pointer expiration (5 minutes)."
-  300000)
+  (:pointer/default-skew-ms crypto/protocol-skew-policy))
 
 (def acme-pointer-skew-ms
   "Tighter clock-skew tolerance for short-lived ACME challenge Pointers (60 seconds)."
-  60000)
+  (:pointer/acme-skew-ms crypto/protocol-skew-policy))
 
 ;; =============================================================================
 ;; 1. Blob Primitives & Pure Store Reducer

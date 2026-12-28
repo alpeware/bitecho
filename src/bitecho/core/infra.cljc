@@ -2080,14 +2080,14 @@
         cur (max 0 (long (or (:peer-repl-in-flight ms) 0)))]
     (assoc ms :peer-repl-in-flight (max 0 (dec cur)))))
 
-(def ^:const http-blob-auth-max-skew-ms
+(def http-blob-auth-max-skew-ms
   "Maximum allowed clock skew (5 minutes) for legacy v1 signed HTTP `POST /artifact/v1/blob` requests."
-  300000)
+  (:http-blob-auth/max-skew-ms crypto/protocol-skew-policy))
 
-(def ^:const http-blob-auth-max-skew-epochs
+(def http-blob-auth-max-skew-epochs
   "Maximum allowed consensus-epoch skew (~6 minutes at ~2s/epoch cadence) for Wave 10B v2
    epoch-bound HTTP `POST /artifact/v1/blob` requests (`X-Bitecho-Blob-Epoch`)."
-  180)
+  (:http-blob-auth/max-skew-epochs crypto/protocol-skew-policy))
 
 (def ^:const max-safe-auth-epoch
   "Maximum safe cross-platform integer epoch (JS `Number.MAX_SAFE_INTEGER`)."
@@ -2300,14 +2300,14 @@
 ;; 11. BIP A Wave 2 (U5): Signed HTTP Artifact Read-Auth & Read-ACL
 ;; =============================================================================
 
-(def ^:const http-read-auth-max-skew-ms
+(def http-read-auth-max-skew-ms
   "Maximum allowed clock skew (5 minutes) for legacy v1 signed HTTP `/artifact/v1/*` read requests."
-  300000)
+  (:http-read-auth/max-skew-ms crypto/protocol-skew-policy))
 
-(def ^:const http-read-auth-max-skew-epochs
+(def http-read-auth-max-skew-epochs
   "Maximum allowed consensus-epoch skew (~6 minutes at ~2s/epoch cadence) for Wave 10B v2
    epoch-bound HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Epoch`)."
-  180)
+  (:http-read-auth/max-skew-epochs crypto/protocol-skew-policy))
 
 (def ^:const default-http-read-max-nonces
   "Default bounded capacity for HTTP read-auth replay nonce table."

@@ -1881,7 +1881,7 @@
         q-res (if (empty? snaps)
                 {:ok? false :error "no-inband-snapshots-returned"}
                 (hub-sync/verify-chain-state-quorum
-                 snaps {:expected-pubkey pubkey :expected-nonce nonce :trusted-validators t-ep :min-finalized-epoch 0 :max-epoch-skew 2}))]
+                 snaps {:expected-pubkey pubkey :expected-nonce nonce :trusted-validators t-ep :min-finalized-epoch 0 :max-epoch-skew (:validator-quorum/inband-max-epoch-skew crypto/protocol-skew-policy)}))]
     (if-not (:ok? q-res)
       {:ok? false :error :validator-epoch-quorum-failed :detail (:error q-res)
        :diagnose {:type :diagnose :reason :validator-epoch-quorum-failed :detail (:error q-res) :responses (count snaps)}}

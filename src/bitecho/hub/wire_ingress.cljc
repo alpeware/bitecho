@@ -15,6 +15,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [clojure.string :as str]))
@@ -23,9 +24,6 @@
 
 (def ^:private supported-wire-formats
   #{"fressian-v1" :fressian-v1})
-
-(def ^:private default-max-offer-epoch-skew
-  120)
 
 (defn- math-abs
   [n]
@@ -108,17 +106,6 @@
     (cond-> explicit
       expected-subnet (conj expected-subnet)
       (config/equivalent-subnet-id? "global" expected-subnet active-net-uri) (conj "global"))))
-
-(defn- default-effective-wire-epoch-skew-limit
-  [state msg-type target-sid]
-  (let [base-skew (max 1 (long (or (:max-epoch-skew state) 15)))
-        closed-sess? (and (some? target-sid)
-                          (= "closed" (get-in state [:sessions target-sid :state])))]
-    (if (and (not closed-sess?)
-             (contains? #{:channel-offer :rendezvous-offer-header :p2p-offer :sealed-message} msg-type))
-      (max 1 (long (or (:max-offer-epoch-skew state)
-                       (max default-max-offer-epoch-skew base-skew))))
-      base-skew)))
 
 ;; -----------------------------------------------------------------------------
 ;; Inbound Wire Unwrapping
@@ -930,7 +917,7 @@
    (let [check-ver-fn (or (:check-wire-version-fn opts) default-check-wire-version-compatibility)
          check-fmt-fn (or (:check-wire-format-fn opts) default-check-wire-format-compatibility)
          eff-subs-fn (or (:effective-subscribed-subnets-fn opts) default-effective-subscribed-subnets)
-         eff-skew-fn (or (:effective-skew-limit-fn opts) default-effective-wire-epoch-skew-limit)
+         eff-skew-fn (or (:effective-skew-limit-fn opts) hub-pers/effective-wire-epoch-skew-limit)
          enq-fn (or (:enqueue-events-fn opts)
                     (fn [st evts]
                       (hub-ops/enqueue-actionable-events st evts (long (or (:now-ms transport-opts) (:now-ms opts) 0)))))

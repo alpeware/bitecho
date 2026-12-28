@@ -80,7 +80,7 @@
 
 (def default-max-chain-epoch-skew
   "Default upper-bound tolerance above `:finalized-epoch` for Era-1 `:chain-epoch` (`Axiom M2`)."
-  64)
+  (:tracker/max-chain-epoch-skew crypto/protocol-skew-policy))
 
 (def optional-actor-paths
   "Actor IDs in `canonical-actor-paths` tolerated as unpublished/404 prior to

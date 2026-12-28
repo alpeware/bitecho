@@ -10,6 +10,7 @@
             [bitecho.core.executor :as executor]
             [bitecho.core.grant :as grant]
             [bitecho.core.record :as record]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
@@ -511,7 +512,7 @@
    (BUG-DM-EPOCH-SKEW). Wide enough (~2-4 min) to absorb browser tab sleep,
    YubiKey unlock, and 15s auto-sync lag while still rejecting stale replays.
    Validator quorum sync retains tight `:max-epoch-skew` (default 15)."
-  120)
+  (:wire/max-offer-epoch-skew crypto/protocol-skew-policy))
 
 (defn effective-wire-epoch-skew-limit
   "Pure epoch-skew window selector for `handle-wire-payload`.
@@ -520,7 +521,8 @@
      and early non-closed `:sealed-message` use `:max-offer-epoch-skew` (default 120).
    - All other non-exempt wire types use `:max-epoch-skew` (default 15)."
   [state msg-type target-sid]
-  (let [base-skew (max 1 (long (or (:max-epoch-skew state) 15)))
+  (let [base-skew (max 1 (long (or (:max-epoch-skew state)
+                                   (:wire/default-max-epoch-skew crypto/protocol-skew-policy))))
         closed-sess? (and (some? target-sid)
                           (= "closed" (get-in state [:sessions target-sid :state])))]
     (if (and (not closed-sess?)
@@ -624,7 +626,8 @@
                              config/default-network-uri)
             :economy-enabled? (boolean (get opts :economy-enabled? (get-in opts [:bootstrap :economy-enabled?] true)))
             :burn-floor (long (or (:burn-floor opts) (get-in opts [:bootstrap :burn-floor]) 0))
-            :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts) 15)))
+            :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts)
+                                             (:wire/default-max-epoch-skew crypto/protocol-skew-policy))))
             :diagnostics (let [legacy-global? (= "global" (when (string? (or (:subnet-id opts) (:subnet-id identity-pub-map)))
                                                             (str/trim (or (:subnet-id opts) (:subnet-id identity-pub-map)))))
                                explicit-sub-raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
