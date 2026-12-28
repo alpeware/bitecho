@@ -29,6 +29,7 @@
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.status.core :as status-core]
@@ -305,7 +306,11 @@
   "Pure helper extracting `:wal-append-fsync` records from `effects` and formatting
    EDN lines. Returns `nil` when no WAL effects exist; fails closed on blank `state-dir`."
   [state-dir effects]
-  (let [wal-recs (keep #(when (= :wal-append-fsync (:effect %)) (:record %)) effects)]
+  (let [wal-recs (keep #(when (or (= :wal-append-fsync (:effect %))
+                                  (and (= :fx/persist (:fx/type %))
+                                       (= :wal-append-fsync (:op %))))
+                          (:record %))
+                       effects)]
     (when (seq wal-recs)
       (when-not (non-blank-str? state-dir)
         (throw (ex-info "Cannot persist service-gateway WAL: blank or missing state-dir"
@@ -316,7 +321,9 @@
 (declare identity->server-mldsa65-signer)
 
 (defn validate-and-init-native-datalog-gateway
-  "Pure/Sans-IO BIP-057 Phase 3 gateway policy & key validation + state initialization.
+  "Pure/Sans-IO BIP-057 Phase 3 + Slice P7-B gateway policy & key validation + pipeline state
+   initialization registering native `core.datalog` via `pipeline/init-pipeline-state` +
+   `pipeline/register-service` (enforcing `:validator` hard-forbid via `rpc.registry`).
    Strictly default-OFF: returns `nil` without invoking `load-wal-lines-fn` unless
    `:enable-datalog-service-gateway?` is `true`."
   [{:keys [cfg ident default-state-dir load-wal-lines-fn now-ms]}]
@@ -336,14 +343,24 @@
                 (throw (ex-info "Cannot enable service gateway: missing provider signing key"
                                 {:error :service-gateway-missing-provider-key})))
             wal-lines (or (when load-wal-lines-fn (load-wal-lines-fn raw-sd)) [])
-            gw-st (service-gw/init-native-datalog-gateway-state
-                   {:provider-principal prov-pk
-                    :signing-configured? true
-                    :price-ech (:price-ech pol)
-                    :settlement-mode (:settlement-mode pol)
-                    :advertise? (:advertise? pol)
-                    :wal-lines wal-lines
-                    :now-ms now-ms})]
+            init-opts {:provider-principal prov-pk
+                       :signing-configured? true
+                       :role (or (:node-role cfg) (:role cfg) :relay)}
+            {:keys [state diagnostics]} (if (seq wal-lines)
+                                          (pipeline/replay-wal-lines init-opts wal-lines (long0 now-ms))
+                                          {:state (pipeline/init-pipeline-state init-opts) :diagnostics []})
+            spec (service-gw/make-native-datalog-service-spec
+                  (cond-> {:advertise? (:advertise? pol)
+                           :price-ech (:price-ech pol)
+                           :settlement-mode (:settlement-mode pol)}
+                    (= :escrow (:settlement-mode pol)) (assoc :recipient-principal prov-pk)))
+            [st' reg-fx] (pipeline/register-service state (assoc spec :executor-id :exec/datalog))
+            reg-diags (filterv #(or (= :diagnose (:effect %)) (= :fx/diagnose (:fx/type %))) reg-fx)
+            gw-st (assoc st'
+                         :services (get-in st' [:registry :services])
+                         :active-reserves {}
+                         :diagnostics {}
+                         :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))]
         {:policy pol
          :state-dir raw-sd
          :prov-pk prov-pk

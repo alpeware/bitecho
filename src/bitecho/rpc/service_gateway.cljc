@@ -449,6 +449,8 @@
             :else
             {:ok? true :receipt-id (:receipt-id receipt)}))))))
 
+(defn- pos-ech-or [v d] (if (and (safe-ech-int? v) (pos? (long v))) (long v) d))
+
 (defn init-gateway-state
   "Initializes single-authority pure Sans-IO gateway state (`Rule 4`, 0 atoms).
    BIP-059 S0: NEVER stores `:provider-privkey` in reducer state — only stores the boolean
@@ -460,18 +462,10 @@
    :paid-admission-halted? false
    :provider-principal (when provider-principal (rpc/canonical-principal-str provider-principal))
    :signing-configured? (boolean (or signing-configured? (some? provider-privkey) (fn? provider-sign-fn)))
-   :committed-ring-cap (if (and (safe-ech-int? committed-ring-cap) (pos? (long committed-ring-cap)))
-                         (long committed-ring-cap)
-                         default-committed-ring-cap)
-   :active-reserve-cap (if (and (safe-ech-int? active-reserve-cap) (pos? (long active-reserve-cap)))
-                         (long active-reserve-cap)
-                         default-active-reserve-cap)
-   :max-pinned-escrows (if (and (safe-ech-int? max-pinned-escrows) (pos? (long max-pinned-escrows)))
-                         (long max-pinned-escrows)
-                         default-max-pinned-escrows)
-   :replay-window-epochs (if (safe-ech-int? replay-window-epochs)
-                           (long replay-window-epochs)
-                           default-replay-window-epochs)
+   :committed-ring-cap (pos-ech-or committed-ring-cap default-committed-ring-cap)
+   :active-reserve-cap (pos-ech-or active-reserve-cap default-active-reserve-cap)
+   :max-pinned-escrows (pos-ech-or max-pinned-escrows default-max-pinned-escrows)
+   :replay-window-epochs (if (safe-ech-int? replay-window-epochs) (long replay-window-epochs) default-replay-window-epochs)
    :lease-seq 0
    :replay-hits-count 0
    :services {}
@@ -483,45 +477,15 @@
    :wal-record-count 0
    :diagnostics {}})
 
-(defn- pinned-escrow-count
-  [state]
-  (reduce-kv (fn [n _ entry]
-               (if (:pinned-unclaimed-escrow? entry) (inc n) n))
-             0
-             (:committed-receipts state)))
+(defn- count-vals [m pred] (reduce-kv #(if (pred %3) (inc %1) %1) 0 m))
 
-(defn- active-escrow-count
-  [state]
-  (reduce-kv (fn [n _ lease]
-               (if (= :escrow (:settlement-mode lease)) (inc n) n))
-             0
-             (:active-reserves state)))
-
-(defn- active-reserved-for-channel
-  [state channel-id]
-  (reduce (fn [acc [_ r]]
-            (if (= (:channel-id r) channel-id)
-              (+ acc (long (:reserved-ech r)))
-              acc))
-          0
-          (:active-reserves state)))
-
-(defn- active-count-for-channel
-  [state channel-id]
-  (reduce (fn [acc [_ r]]
-            (if (= (:channel-id r) channel-id) (inc acc) acc))
-          0
-          (:active-reserves state)))
-
-(defn- active-count-for-caller-service
-  [state sender service-id & [rotation-registry]]
-  (reduce (fn [acc [_ r]]
-            (if (and (= (:service-id r) service-id)
-                     (principals-match? (:sender r) sender rotation-registry))
-              (inc acc)
-              acc))
-          0
-          (:active-reserves state)))
+(defn- pinned-escrow-count [state] (count-vals (:committed-receipts state) :pinned-unclaimed-escrow?))
+(defn- active-escrow-count [state] (count-vals (:active-reserves state) #(= :escrow (:settlement-mode %))))
+(defn- active-reserved-for-channel [state channel-id]
+  (reduce-kv #(if (= (:channel-id %3) channel-id) (+ %1 (long (:reserved-ech %3))) %1) 0 (:active-reserves state)))
+(defn- active-count-for-channel [state channel-id] (count-vals (:active-reserves state) #(= (:channel-id %) channel-id)))
+(defn- active-count-for-caller-service [state sender service-id & [rotation-registry]]
+  (count-vals (:active-reserves state) #(and (= (:service-id %) service-id) (principals-match? (:sender %) sender rotation-registry))))
 
 (defn- record-committed-receipt
   "Inserts `entry` into `:committed-receipts` enforcing ring cap `committed-ring-cap`
@@ -906,26 +870,17 @@
            [(diag :rpc-late-commit-dropped {:lease-id lease-id :detail :expired :ok? (:ok? event)})]])
 
         (not (true? (:ok? event)))
-        (let [st' (-> (release-lease state lease-id)
-                      (update :wal-record-count (fnil inc 0))
-                      (update-in [:diagnostics :rpc-reserve-released] (fnil inc 0)))
-              wal-rec {:kind :release :lease-id lease-id :reason (or (:error event) :handler-failed) :now-ms now-ms}]
-          [st'
-           [{:effect :wal-append-fsync :record wal-rec}
+        (let [err (or (:error event) :rpc-handler-failed)]
+          [(-> (release-lease state lease-id)
+               (update :wal-record-count (fnil inc 0))
+               (bump-gw-diag :rpc-reserve-released))
+           [{:effect :wal-append-fsync :record {:kind :release :lease-id lease-id :reason (or (:error event) :handler-failed) :now-ms now-ms}}
             (diag :rpc-reserve-released {:lease-id lease-id :error (:error event)})
-            {:effect :send-gateway-error
-             :sender (:sender lease)
-             :service-id (:service-id lease)
-             :op (:op lease)
-             :req-id (:req-id lease)
-             :error (or (:error event) :rpc-handler-failed)}]])
+            (merge {:effect :send-gateway-error :error err} (select-keys lease [:sender :service-id :op :req-id]))]])
 
         :else
         (let [reserved (long (:reserved-ech lease))
-              raw-actual (if (= :flat (:pricing-model lease))
-                           reserved
-                           (long (or (:actual-charge-ech event) reserved)))
-              actual (min reserved (max 0 raw-actual))
+              actual (min reserved (max 0 (if (= :flat (:pricing-model lease)) reserved (long (or (:actual-charge-ech event) reserved)))))
               mode (:settlement-mode lease)
               [burn-ech credit-ech]
               (if (= :escrow mode)
@@ -933,99 +888,42 @@
                   [(long (:burned sp)) (long (:operator-credit sp))])
                 [actual 0])
               result-sha (canonical-payload-sha256 (:result event))
-              rcpt-id (compute-receipt-id
-                       {:provider-principal (:provider-principal state)
-                        :sender (:sender lease)
-                        :service-id (:service-id lease)
-                        :op (:op lease)
-                        :req-id (:req-id lease)
-                        :dac-id (:dac-id lease)
-                        :voucher-nonce (:voucher-nonce lease)})
-              rcpt-body {:schema settlement-receipt-schema
-                         :receipt-id rcpt-id
-                         :provider-principal (:provider-principal state)
-                         :sender (:sender lease)
-                         :recipient-principal (:recipient-principal lease)
-                         :settlement-mode mode
-                         :service-id (:service-id lease)
-                         :op (:op lease)
-                         :req-id (:req-id lease)
-                         :payload-sha256 (:payload-sha256 lease)
-                         :result-sha256 result-sha
-                         :quote-hash (:quote-hash lease)
-                         :descriptor-hash (:descriptor-hash lease)
-                         :manifest-cid (:manifest-cid lease)
-                         :pricing-model (:pricing-model lease)
-                         :quoted-ceiling-ech (:quoted-ceiling-ech lease)
-                         :actual-charge-ech actual
-                         :burn-ech burn-ech
-                         :provider-credit-ech credit-ech
-                         :fuel-used (long (or (:fuel-used event) 0))
-                         :dac-id (:dac-id lease)
-                         :voucher-nonce (:voucher-nonce lease)
-                         :epoch cur-ep
-                         :caller-auth (:caller-auth lease)}
+              rcpt-id (compute-receipt-id (assoc lease :provider-principal (:provider-principal state)))
+              rcpt-body (merge (select-keys lease [:sender :recipient-principal :settlement-mode :service-id :op :req-id
+                                                   :payload-sha256 :quote-hash :descriptor-hash :manifest-cid :pricing-model
+                                                   :quoted-ceiling-ech :dac-id :voucher-nonce :caller-auth])
+                               {:schema settlement-receipt-schema :receipt-id rcpt-id
+                                :provider-principal (:provider-principal state) :result-sha256 result-sha
+                                :actual-charge-ech actual :burn-ech burn-ech :provider-credit-ech credit-ech
+                                :fuel-used (long (or (:fuel-used event) 0)) :epoch cur-ep})
               transient-signer (or (:provider-proof-fn event) (:provider-sign-fn event) (:provider-privkey event))]
           (if (nil? transient-signer)
-            (let [wal-rec {:kind :release
-                           :lease-id lease-id
-                           :reason :rpc-missing-provider-key
-                           :now-ms now-ms}
-                  st' (-> (release-lease state lease-id)
-                          (update-in [:diagnostics :rpc-missing-provider-key] (fnil inc 0))
-                          (update :wal-record-count (fnil inc 0)))]
-              [st'
-               [{:effect :wal-append-fsync :record wal-rec}
-                {:effect :diagnose
-                 :type :diagnose
-                 :reason :rpc-missing-provider-key
-                 :lease-id lease-id
-                 :service-id (:service-id lease)}
-                {:effect :send-gateway-error
-                 :sender (:sender lease)
-                 :service-id (:service-id lease)
-                 :op (:op lease)
-                 :req-id (:req-id lease)
-                 :error :rpc-missing-provider-key}]])
+            [(-> (release-lease state lease-id)
+                 (bump-gw-diag :rpc-missing-provider-key)
+                 (update :wal-record-count (fnil inc 0)))
+             [{:effect :wal-append-fsync :record {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms now-ms}}
+              (diag :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
+              (merge {:effect :send-gateway-error :error :rpc-missing-provider-key} (select-keys lease [:sender :service-id :op :req-id]))]]
             (let [signed-rcpt (sign-settlement-receipt transient-signer rcpt-body)
                   ch-id (:channel-id lease)
-                  prior-spent (long (get-in state [:channel-hwm ch-id :spent] 0))
-                  base-spent (max prior-spent (long (or (:reserve-base-spent lease) 0)))
-                  prior-seq (long (get-in state [:channel-hwm ch-id :seq] 0))
-                  prior-exp (long (get-in state [:channel-hwm ch-id :expiry-epoch] 0))
-                  new-hwm {:seq (max prior-seq (long (:seq lease)))
-                           :spent (+ base-spent actual)
-                           :expiry-epoch (max prior-exp (long (:channel-expiry-epoch lease)))}
-                  claim-deadline (long (or (:claim-deadline-epoch event) (+ cur-ep 100)))
-                  commit-entry {:receipt signed-rcpt
-                                :response (:result event)
-                                :payload-sha256 (:payload-sha256 lease)
+                  prior (get-in state [:channel-hwm ch-id])
+                  new-hwm {:seq (max (long (or (:seq prior) 0)) (long (:seq lease)))
+                           :spent (+ (max (long (or (:spent prior) 0)) (long (or (:reserve-base-spent lease) 0))) actual)
+                           :expiry-epoch (max (long (or (:expiry-epoch prior) 0)) (long (:channel-expiry-epoch lease)))}
+                  commit-entry {:receipt signed-rcpt :response (:result event) :payload-sha256 (:payload-sha256 lease)
                                 :pinned-unclaimed-escrow? (= :escrow mode)
-                                :claim-deadline-epoch claim-deadline}
-                  wal-rec {:kind :commit
-                           :lease-id lease-id
-                           :idemp-key (:idemp-key lease)
-                           :channel-id ch-id
-                           :hwm new-hwm
-                           :actual-charge-ech actual
-                           :reserve-base-spent (long (or (:reserve-base-spent lease) 0))
-                           :seq (long (:seq lease))
-                           :expiry-epoch (long (:channel-expiry-epoch lease))
-                           :entry commit-entry
-                           :now-ms now-ms}
-                  st' (-> (release-lease state lease-id)
-                          (assoc-in [:channel-hwm ch-id] new-hwm)
-                          (record-committed-receipt (:idemp-key lease) commit-entry)
-                          (update :wal-record-count (fnil inc 0)))]
-              [st'
+                                :claim-deadline-epoch (long (or (:claim-deadline-epoch event) (+ cur-ep 100)))}
+                  wal-rec {:kind :commit :lease-id lease-id :idemp-key (:idemp-key lease) :channel-id ch-id
+                           :hwm new-hwm :actual-charge-ech actual :reserve-base-spent (long (or (:reserve-base-spent lease) 0))
+                           :seq (long (:seq lease)) :expiry-epoch (long (:channel-expiry-epoch lease))
+                           :entry commit-entry :now-ms now-ms}]
+              [(-> (release-lease state lease-id)
+                   (assoc-in [:channel-hwm ch-id] new-hwm)
+                   (record-committed-receipt (:idemp-key lease) commit-entry)
+                   (update :wal-record-count (fnil inc 0)))
                [{:effect :wal-append-fsync :record wal-rec}
-                {:effect :send-gateway-response
-                 :sender (:sender lease)
-                 :service-id (:service-id lease)
-                 :op (:op lease)
-                 :req-id (:req-id lease)
-                 :result (:result event)
-                 :settlement-receipt signed-rcpt}]])))))
+                (merge {:effect :send-gateway-response :result (:result event) :settlement-receipt signed-rcpt}
+                       (select-keys lease [:sender :service-id :op :req-id]))]])))))
 
     :release-service-reserves
     (let [sid (norm-str (:service-id event))
@@ -1129,91 +1027,65 @@
         (let [line (nth non-blank idx)
               last-line? (= idx (dec total))
               parsed (try {:ok? true :val (edn/read-string {:readers {}} line)}
-                          (catch #?(:clj Throwable :cljs :default) e
-                            {:ok? false :err (str e)}))]
-          (if-not (:ok? parsed)
+                          (catch #?(:clj Throwable :cljs :default) e {:ok? false :err (str e)}))
+              rec (when (:ok? parsed) (:val parsed))
+              k (when (map? rec) (:kind rec))
+              valid-rec? (and (:ok? parsed) (keyword? k)
+                              (case k
+                                :reserve (and (map? (:lease rec)) (string? (get-in rec [:lease :lease-id])))
+                                :commit (and (string? (:lease-id rec)) (vector? (:idemp-key rec)) (string? (:channel-id rec)) (map? (:hwm rec)) (map? (:entry rec)))
+                                :release (string? (:lease-id rec))
+                                :escrow-settled (vector? (:idemp-key rec))
+                                :compaction-meta (and (safe-ech-int? (:generation rec)) (safe-ech-int? (:lease-seq rec)))
+                                false))]
+          (if-not valid-rec?
             (if last-line?
-              ;; Torn final line -> trim cleanly & continue to boot sweep
               (recur (inc idx)
-                     (update-in st [:diagnostics :rpc-wal-torn-tail-trimmed] (fnil inc 0))
-                     (conj diags (diag :rpc-wal-torn-tail-trimmed {:line-index idx})))
-              ;; Interior corruption -> fail closed, halt paid admission!
-              {:state (-> st
-                          (assoc :paid-admission-halted? true)
-                          (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0)))
-               :diagnostics (conj diags (diag :rpc-receipts-load-failed {:line-index idx :detail (:err parsed)}))})
-            (let [rec (:val parsed)]
-              (if-not (and (map? rec) (keyword? (:kind rec)))
-                (if last-line?
-                  (recur (inc idx)
-                         (update-in st [:diagnostics :rpc-wal-torn-tail-trimmed] (fnil inc 0))
-                         (conj diags (diag :rpc-wal-torn-tail-trimmed {:line-index idx})))
-                  {:state (-> st
-                              (assoc :paid-admission-halted? true)
-                              (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0)))
-                   :diagnostics (conj diags (diag :rpc-receipts-load-failed {:line-index idx :detail :invalid-record}))})
-                (let [valid-rec? (case (:kind rec)
-                                   :reserve (and (map? (:lease rec)) (string? (get-in rec [:lease :lease-id])))
-                                   :commit (and (string? (:lease-id rec)) (vector? (:idemp-key rec)) (string? (:channel-id rec)) (map? (:hwm rec)) (map? (:entry rec)))
-                                   :release (string? (:lease-id rec))
-                                   :escrow-settled (vector? (:idemp-key rec))
-                                   :compaction-meta (and (safe-ech-int? (:generation rec))
-                                                         (safe-ech-int? (:lease-seq rec)))
-                                   false)]
-                  (if-not valid-rec?
-                    (if last-line?
-                      (recur (inc idx)
-                             (update-in st [:diagnostics :rpc-wal-torn-tail-trimmed] (fnil inc 0))
-                             (conj diags (diag :rpc-wal-torn-tail-trimmed {:line-index idx :kind (:kind rec)})))
-                      {:state (-> st
-                                  (assoc :paid-admission-halted? true)
-                                  (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0)))
-                       :diagnostics (conj diags (diag :rpc-receipts-load-failed {:line-index idx :detail :unknown-or-malformed-wal-record :kind (:kind rec)}))})
-                    (let [st' (case (:kind rec)
-                                :reserve
-                                (let [lease (:lease rec)]
-                                  (-> st
-                                      (update :lease-seq (fnil inc 0))
-                                      (assoc-in [:active-reserves (:lease-id lease)] lease)
-                                      (assoc-in [:active-by-idemp (:idemp-key lease)] (:lease-id lease))
-                                      (update :wal-record-count (fnil inc 0))))
+                     (bump-gw-diag st :rpc-wal-torn-tail-trimmed)
+                     (conj diags (diag :rpc-wal-torn-tail-trimmed (cond-> {:line-index idx} k (assoc :kind k)))))
+              {:state (-> st (assoc :paid-admission-halted? true) (bump-gw-diag :rpc-receipts-load-failed))
+               :diagnostics (conj diags (diag :rpc-receipts-load-failed
+                                              (cond-> {:line-index idx :detail (cond (not (:ok? parsed)) (:err parsed)
+                                                                                     (not (keyword? k)) :invalid-record
+                                                                                     :else :unknown-or-malformed-wal-record)}
+                                                k (assoc :kind k))))})
+            (let [st' (case k
+                        :reserve
+                        (let [lease (:lease rec)]
+                          (-> st (update :lease-seq (fnil inc 0))
+                              (assoc-in [:active-reserves (:lease-id lease)] lease)
+                              (assoc-in [:active-by-idemp (:idemp-key lease)] (:lease-id lease))
+                              (update :wal-record-count (fnil inc 0))))
 
-                                :commit
-                                (let [ch-id (:channel-id rec)
-                                      cur-hwm (get-in st [:channel-hwm ch-id])
-                                      cur-seq (long (or (:seq cur-hwm) 0))
-                                      cur-spent (long (or (:spent cur-hwm) 0))
-                                      cur-exp (long (or (:expiry-epoch cur-hwm) 0))
-                                      rec-hwm (:hwm rec)
-                                      rec-seq (long (or (:seq rec) (:seq rec-hwm) 0))
-                                      rec-exp (long (or (:expiry-epoch rec) (:expiry-epoch rec-hwm) 0))
-                                      merged-spent (if (safe-ech-int? (:actual-charge-ech rec))
-                                                     (+ (max cur-spent (long (or (:reserve-base-spent rec) 0)))
-                                                        (long (:actual-charge-ech rec)))
-                                                     (max cur-spent (long (or (:spent rec-hwm) 0))))
-                                      merged-hwm {:seq (max cur-seq rec-seq)
-                                                  :spent merged-spent
-                                                  :expiry-epoch (max cur-exp rec-exp)}]
-                                  (-> (release-lease st (:lease-id rec))
-                                      (assoc-in [:channel-hwm ch-id] merged-hwm)
-                                      (record-committed-receipt (:idemp-key rec) (:entry rec))
-                                      (update :wal-record-count (fnil inc 0))))
+                        :commit
+                        (let [ch-id (:channel-id rec)
+                              cur (get-in st [:channel-hwm ch-id])
+                              rec-hwm (:hwm rec)
+                              cur-spent (long (or (:spent cur) 0))
+                              merged-spent (if (safe-ech-int? (:actual-charge-ech rec))
+                                             (+ (max cur-spent (long (or (:reserve-base-spent rec) 0))) (long (:actual-charge-ech rec)))
+                                             (max cur-spent (long (or (:spent rec-hwm) 0))))]
+                          (-> (release-lease st (:lease-id rec))
+                              (assoc-in [:channel-hwm ch-id]
+                                        {:seq (max (long (or (:seq cur) 0)) (long (or (:seq rec) (:seq rec-hwm) 0)))
+                                         :spent merged-spent
+                                         :expiry-epoch (max (long (or (:expiry-epoch cur) 0)) (long (or (:expiry-epoch rec) (:expiry-epoch rec-hwm) 0)))})
+                              (record-committed-receipt (:idemp-key rec) (:entry rec))
+                              (update :wal-record-count (fnil inc 0))))
 
-                                :release
-                                (-> (release-lease st (:lease-id rec))
-                                    (update :wal-record-count (fnil inc 0)))
+                        :release
+                        (-> (release-lease st (:lease-id rec)) (update :wal-record-count (fnil inc 0)))
 
-                                :escrow-settled
-                                (cond-> (update st :wal-record-count (fnil inc 0))
-                                  (contains? (:committed-receipts st) (:idemp-key rec))
-                                  (assoc-in [:committed-receipts (:idemp-key rec) :pinned-unclaimed-escrow?] false))
+                        :escrow-settled
+                        (cond-> (update st :wal-record-count (fnil inc 0))
+                          (contains? (:committed-receipts st) (:idemp-key rec))
+                          (assoc-in [:committed-receipts (:idemp-key rec) :pinned-unclaimed-escrow?] false))
 
-                                :compaction-meta
-                                (-> st
-                                    (update :generation #(max (long (or % 1)) (long (:generation rec))))
-                                    (update :lease-seq #(max (long (or % 0)) (long (:lease-seq rec))))
-                                    (update :wal-record-count (fnil inc 0))))]
-                      (recur (inc idx) st' diags))))))))))))
+                        :compaction-meta
+                        (-> st (update :generation #(max (long (or % 1)) (long (:generation rec))))
+                            (update :lease-seq #(max (long (or % 0)) (long (:lease-seq rec))))
+                            (update :wal-record-count (fnil inc 0))))]
+              (recur (inc idx) st' diags))))))))
 
 (defn- norm-kw-key
   [k]
@@ -1281,16 +1153,10 @@
    (let [ch-id (when (and (string? channel-id) (not (str/blank? channel-id))) channel-id)
          cur-ep (long (or current-epoch 0))
          sender-norm (canonical-principal-key sender)
-         faucet-map (:faucet-spend-dacs core-st)
-         spend-map (:spend-dacs core-st)
-         faucet-entry (cond
-                        (and ch-id (map? faucet-map)) (get faucet-map ch-id)
-                        (and ch-id (sequential? faucet-map)) (some #(when (= (:dac-id %) ch-id) %) faucet-map)
-                        :else nil)
-         spend-entry (cond
-                       (and ch-id (map? spend-map)) (get spend-map ch-id)
-                       (and ch-id (sequential? spend-map)) (some #(when (= (:dac-id %) ch-id) %) spend-map)
-                       :else nil)
+         find-entry #(cond (and ch-id (map? %)) (get % ch-id)
+                           (and ch-id (sequential? %)) (some (fn [e] (when (= (:dac-id e) ch-id) e)) %))
+         faucet-entry (find-entry (:faucet-spend-dacs core-st))
+         spend-entry (find-entry (:spend-dacs core-st))
          escrow-entry (cell-shadow/resolve-voucher-channel core-st ch-id)
          dac-entry (or spend-entry faucet-entry)
          revoked-set (set (or (:revoked-dacs core-st) #{}))
@@ -1348,26 +1214,29 @@
 ;; 7. Phase 2: Compact `:capability/rpc-service` Metadata & Dry-Run Quote
 ;; =============================================================================
 
+(defn- project-service-base
+  [s]
+  {:service-id (:service-id s)
+   :version (long (or (:version s) 1))
+   :ops (vec (or (:ops s) []))
+   :pricing-model (or (:pricing-model s) :flat)
+   :price-ech (long (or (:price-ech s) 0))
+   :settlement-mode (or (:settlement-mode s) :burn)
+   :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))})
+
 (defn build-rpc-service-capability-metadata
   "BIP-057 Phase 2 (`Lumen #4`): Projects opt-in advertised (`:advertise? true`) service specs
    into a compact, non-cyclic `:capability/rpc-service` metadata map. Excludes private services
    and omits `:descriptor-hash` (the blob's own `:blob/cid` IS the descriptor hash)."
   [services]
-  (let [entries (->> (or services [])
-                     (filter #(and (map? %) (true? (:advertise? %))))
-                     (sort-by #(str (:service-id %)))
-                     (mapv (fn [s]
-                             (cond-> {:service-id (:service-id s)
-                                      :version (long (or (:version s) 1))
-                                      :ops (vec (or (:ops s) []))
-                                      :pricing-model (or (:pricing-model s) :flat)
-                                      :price-ech (long (or (:price-ech s) 0))
-                                      :settlement-mode (or (:settlement-mode s) :burn)
-                                      :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))}
-                               (:manifest-cid s) (assoc :manifest-cid (:manifest-cid s))
-                               (:recipient-principal s) (assoc :recipient-principal (:recipient-principal s))))))]
-    {:schema :bitecho.rpc.services/v1
-     :rpc-services entries}))
+  {:schema :bitecho.rpc.services/v1
+   :rpc-services (->> (or services [])
+                      (filter #(and (map? %) (true? (:advertise? %))))
+                      (sort-by #(str (:service-id %)))
+                      (mapv (fn [s]
+                              (cond-> (project-service-base s)
+                                (:manifest-cid s) (assoc :manifest-cid (:manifest-cid s))
+                                (:recipient-principal s) (assoc :recipient-principal (:recipient-principal s))))))})
 
 (def max-quote-ttl-epochs
   "BIP-057 Phase 2 (`Axiom L2`, `Lumen L1`): Canonical upper bound for dry-run quote TTL (epochs)."
@@ -1380,21 +1249,14 @@
   ([state]
    (list-registered-services state nil))
   ([state {:keys [include-private?]}]
-   (->> (vals (or (:services state) {}))
+   (->> (vals (or (get-in state [:registry :services]) (:services state) {}))
         (filter #(or (true? include-private?) (true? (:advertise? %))))
         (sort-by #(str (:service-id %)))
-        (mapv (fn [s]
-                {:service-id (:service-id s)
-                 :version (long (or (:version s) 1))
-                 :manifest-cid (:manifest-cid s)
-                 :ops (vec (or (:ops s) []))
-                 :pricing-model (or (:pricing-model s) :flat)
-                 :price-ech (long (or (:price-ech s) 0))
-                 :settlement-mode (or (:settlement-mode s) :burn)
-                 :recipient-principal (:recipient-principal s)
-                 :descriptor-hash (:descriptor-hash s)
-                 :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))
-                 :advertise? (boolean (:advertise? s))})))))
+        (mapv #(assoc (project-service-base %)
+                      :manifest-cid (:manifest-cid %)
+                      :recipient-principal (:recipient-principal %)
+                      :descriptor-hash (:descriptor-hash %)
+                      :advertise? (boolean (:advertise? %)))))))
 
 (defn dry-run-quote-service
   "BIP-057 Phase 2/3 (`Axiom M1`, `Lumen L1`): Purely computes a canonical `:bitecho.rpc.quote/v1`
@@ -1402,7 +1264,7 @@
    Refuses `:advertise? false` private services unless `{:include-private? true}` is explicitly passed."
   [state {:keys [service-id op current-epoch ttl-epochs include-private?]}]
   (let [sid (norm-str service-id)
-        svc (when sid (get-in state [:services sid]))
+        svc (when sid (or (get-in state [:registry :services sid]) (get-in state [:services sid])))
         op-kw (norm-enum-kw op)
         cur-ep (long (or current-epoch 0))
         ttl (max 1 (min max-quote-ttl-epochs (long (or ttl-epochs max-quote-ttl-epochs))))]
@@ -1579,65 +1441,30 @@
 
 (defn admit-native-datalog-gateway-request
   "BIP-057 Phase 3 (`S-BIP057-R6`): Pure admission adapter for native `:datalog-query`
-   requests carrying a `BIP-057` `:payment` map. Preserves two-phase reserve, HWM replay
-   protection, and idempotent receipt caching without altering `:datalog-query` wire op-name."
+   requests carrying a `BIP-057` `:payment` map."
   [gw-state req]
-  (let [[gw' fx] (transition-gateway
-                  gw-state
-                  (assoc req
-                         :type :admit-paid-rpc
-                         :service-id native-datalog-service-id
-                         :op :datalog-query))
-        cached (first (filter #(= :return-cached-gateway-response (:effect %)) fx))
-        disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx))
-        diag-fx (first (filter #(= :diagnose (:effect %)) fx))]
+  (let [[gw' fx] (transition-gateway gw-state (assoc req :type :admit-paid-rpc :service-id native-datalog-service-id :op :datalog-query))
+        by-eff #(first (filter (fn [e] (= % (:effect e))) fx))
+        cached (by-eff :return-cached-gateway-response)
+        disp (by-eff :dispatch-gateway-service)
+        diag-fx (by-eff :diagnose)]
     (cond
-      cached
-      {:ok? true
-       :cached? true
-       :gateway gw'
-       :result (:result cached)
-       :settlement-receipt (:settlement-receipt cached)
-       :effects fx}
-
-      disp
-      {:ok? true
-       :cached? false
-       :free? (boolean (:free? disp))
-       :gateway gw'
-       :lease-id (:lease-id disp)
-       :generation (:generation disp)
-       :effects fx}
-
-      :else
-      {:ok? false
-       :gateway gw'
-       :error (or (:reason diag-fx) :rpc-payment-rejected)
-       :diagnose diag-fx
-       :effects fx})))
+      cached {:ok? true :cached? true :gateway gw' :result (:result cached) :settlement-receipt (:settlement-receipt cached) :effects fx}
+      disp {:ok? true :cached? false :free? (boolean (:free? disp)) :gateway gw' :lease-id (:lease-id disp) :generation (:generation disp) :effects fx}
+      :else {:ok? false :gateway gw' :error (or (:reason diag-fx) :rpc-payment-rejected) :diagnose diag-fx :effects fx})))
 
 (defn complete-native-datalog-gateway-request
   "BIP-057 Phase 3 (`S-BIP057-R6`): Pure completion/release adapter for native `:datalog-query`
-   gateway execution, emitting dual-signed `:settlement-receipt` on success or releasing the
-   reserve cleanly on failure."
+   gateway execution."
   [gw-state req]
-  (let [[gw' fx] (transition-gateway
-                  gw-state
-                  (assoc req :type :complete-paid-rpc))
-        res-fx (first (filter #(= :send-gateway-response (:effect %)) fx))
-        err-fx (first (filter #(= :send-gateway-error (:effect %)) fx))
-        diag-fx (first (filter #(= :diagnose (:effect %)) fx))]
+  (let [[gw' fx] (transition-gateway gw-state (assoc req :type :complete-paid-rpc))
+        by-eff #(first (filter (fn [e] (= % (:effect e))) fx))
+        res-fx (by-eff :send-gateway-response)
+        err-fx (by-eff :send-gateway-error)
+        diag-fx (by-eff :diagnose)]
     (if res-fx
-      {:ok? true
-       :gateway gw'
-       :result (:result res-fx)
-       :settlement-receipt (:settlement-receipt res-fx)
-       :effects fx}
-      {:ok? false
-       :gateway gw'
-       :error (or (:error err-fx) (:reason diag-fx) :datalog-query-failed)
-       :diagnose diag-fx
-       :effects fx})))
+      {:ok? true :gateway gw' :result (:result res-fx) :settlement-receipt (:settlement-receipt res-fx) :effects fx}
+      {:ok? false :gateway gw' :error (or (:error err-fx) (:reason diag-fx) :datalog-query-failed) :diagnose diag-fx :effects fx})))
 
 ;; =============================================================================
 ;; 11. Phase 3 Dormant Enablement Wiring (Default-OFF CLI Flags & WAL Init)
@@ -1734,20 +1561,21 @@
         reg-diags (filterv #(= :diagnose (:effect %)) reg-fx)]
     (assoc st' :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))))
 
+(defn- kw-str [x] (if (keyword? x) (subs (str x) 1) (str x)))
+
+(defn- pick-wire-keys
+  [m ks]
+  (reduce #(assoc %1 (str/replace (name %2) "-" "_") (get m %2)) {} ks))
+
 (defn format-service-wire
   "Formats a service descriptor map into canonical JSON/wire string-keyed map."
   ([s] (format-service-wire s nil))
   ([s {:keys [advertise-override]}]
-   (cond-> {"service_id" (:service-id s)
-            "version" (:version s)
-            "manifest_cid" (:manifest-cid s)
-            "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
-            "pricing_model" (name (or (:pricing-model s) :flat))
-            "price_ech" (:price-ech s)
-            "settlement_mode" (name (or (:settlement-mode s) :burn))
-            "recipient_principal" (:recipient-principal s)
-            "descriptor_hash" (:descriptor-hash s)
-            "advertise" (if (some? advertise-override) advertise-override (boolean (:advertise? s)))}
+   (cond-> (merge (pick-wire-keys s [:service-id :version :manifest-cid :price-ech :recipient-principal :descriptor-hash])
+                  {"ops" (mapv kw-str (:ops s))
+                   "pricing_model" (name (or (:pricing-model s) :flat))
+                   "settlement_mode" (name (or (:settlement-mode s) :burn))
+                   "advertise" (if (some? advertise-override) advertise-override (boolean (:advertise? s)))})
      (:provider s) (assoc "provider" (:provider s))
      (:subnet-id s) (assoc "subnet_id" (:subnet-id s)))))
 
@@ -1758,19 +1586,12 @@
     (let [q (:quote q-res)]
       (cond-> {"ok" true
                "quote_hash" (:quote-hash q-res)
-               "quote" {"schema" (subs (str (:schema q)) 1)
-                        "service_id" (:service-id q)
-                        "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
-                        "manifest_cid" (:manifest-cid q)
-                        "descriptor_hash" (:descriptor-hash q)
-                        "pricing_model" (name (:pricing-model q))
-                        "max_price_ech" (:max-price-ech q)
-                        "settlement_mode" (name (:settlement-mode q))
-                        "recipient_principal" (:recipient-principal q)
-                        "quoted_epoch" (:quoted-epoch q)
-                        "quote_expires_epoch" (:quote-expires-epoch q)}}
+               "quote" (merge (pick-wire-keys q [:service-id :manifest-cid :descriptor-hash :max-price-ech
+                                                 :recipient-principal :quoted-epoch :quote-expires-epoch])
+                              {"schema" (kw-str (:schema q))
+                               "op" (kw-str (:op q))
+                               "pricing_model" (name (:pricing-model q))
+                               "settlement_mode" (name (:settlement-mode q))})}
         (:peer q-res) (assoc "peer" (:peer q-res))
         (:subnet-id q-res) (assoc "subnet_id" (:subnet-id q-res))))
-    {"ok" false
-     "error" (name (or (:error q-res) :rpc-quote-failed))
-     "service_id" sid}))
+    {"ok" false "error" (name (or (:error q-res) :rpc-quote-failed)) "service_id" sid}))

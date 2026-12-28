@@ -18,6 +18,8 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.index.datalog :as read-index]
+            [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.transport.rpc :as transport-rpc]
@@ -48,9 +50,10 @@
   (sum-reserves voucher-st :active-storage-reserves :dac-id :charge-amount dac-id))
 
 (defn active-gw-reserved
-  "Returns total ECH currently reserved in-flight by `service-gateway` on `dac-id`."
+  "Returns total ECH currently reserved in-flight by `pipeline`/`service-gateway` on `dac-id`."
   [gw-st dac-id]
-  (sum-reserves gw-st :active-reserves :channel-id :reserved-ech dac-id))
+  (+ (sum-reserves gw-st :active-leases :channel-id :reserved-ech dac-id)
+     (sum-reserves gw-st :active-reserves :channel-id :reserved-ech dac-id)))
 
 (defn effective-cross-stack-used
   "Exact algebraic spend+reserve total across storage (`voucher-st`) and gateway (`gw-st`)
@@ -150,6 +153,7 @@
             nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce")))
                            (:req-id opts) ""))]
         (if (or (seq-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id vseq)
+                (seq-in-flight? (:active-leases gw-st) :channel-id dac-id vseq)
                 (seq-in-flight? (:active-reserves gw-st) :channel-id dac-id vseq)
                 (and (string? nonce) (not (str/blank? nonce))
                      (reserve-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id #(= nonce (:nonce %)))))
@@ -311,11 +315,36 @@
   [config subnet-st k default]
   (or (get config k) (get subnet-st k) (get-in subnet-st [:data k]) default))
 
+(defn- ensure-pipeline-gw
+  [gst role]
+  (let [r (or role :relay)]
+    (if (map? (:registry gst))
+      (assoc-in gst [:registry :role] r)
+      (let [st0 (pipeline/init-pipeline-state {:provider-principal (:provider-principal gst)
+                                               :signing-configured? (:signing-configured? gst) :role r})
+            st1 (reduce-kv
+                 (fn [acc sid svc]
+                   (let [[s' _] (pipeline/register-service
+                                 acc (assoc svc :service-id sid :ops (set (or (:ops svc) [:datalog-query]))
+                                            :retention (if (= :free (:settlement-mode svc)) :none :wal-pinned)
+                                            :executor-id (or (:executor-id svc) :exec/datalog)))]
+                     (cond-> s' (and (:descriptor-hash svc) (get-in s' [:registry :services sid]))
+                             (assoc-in [:registry :services sid :descriptor-hash] (:descriptor-hash svc)))))
+                 st0 (:services gst))]
+        (merge st1 (select-keys gst [:generation :lease-seq :paid-admission-halted? :channel-hwm
+                                     :committed-receipts :committed-order :active-by-idemp])
+               {:active-leases (into {} (map (fn [[k v]] [k (assoc v :phase :executing)]) (:active-reserves gst)))})))))
+
+(defn- fx-by [fx pred] (first (filter pred fx)))
+(defn- fx-type [fx t] (fx-by fx #(= t (:fx/type %))))
+(defn- fx-wal [fx] (fx-by fx #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %)))))
+
 (defn step-payment-ledger
   "Pure single-authority atomic reducer for unified `[:payment-ledger]` state:
    `(step-payment-ledger ledger event) -> [ledger' result]`."
-  [ledger {:keys [op req opts reserve-id dac-id seq
-                  subnet-st cur-ep now-ms sender req-id payload norm-pm ch-id rot-reg config]}]
+  [ledger {:keys [op req opts reserve-id dac-id seq node-role
+                  subnet-st cur-ep now-ms sender req-id payload norm-pm ch-id rot-reg config
+                  grant parent-chain grant-policy trusted-dac-anchors require-grant? subnet]}]
   (let [l0 (if (map? ledger) ledger (init-payment-ledger))
         vst (ensure-voucher-st (:voucher l0))
         gst (:gateway l0)]
@@ -323,7 +352,7 @@
       :reserve-storage
       (let [d-id (extract-voucher-dac-id (:voucher req))
             eff-hwm (if d-id (payment-ledger-seq-hwm l0 d-id) 0)
-            v-in (if (and d-id (pos? eff-hwm)) (assoc-in vst [:seen-seq-hwm d-id] eff-hwm) vst)
+            v-in (cond-> vst (and d-id (pos? eff-hwm)) (assoc-in [:seen-seq-hwm d-id] eff-hwm))
             [vst' res] (reserve-storage-voucher v-in gst req opts)]
         [(assoc l0 :voucher vst') res])
 
@@ -339,57 +368,107 @@
 
       :reserve-and-commit-storage
       (let [[l1 r1] (step-payment-ledger l0 {:op :reserve-storage :req req :opts opts})]
-        (if-not (:ok? r1)
-          [l1 r1]
-          (step-payment-ledger l1 {:op :commit-storage :reserve-id (:reserve-id r1) :opts opts})))
+        (if-not (:ok? r1) [l1 r1] (step-payment-ledger l1 {:op :commit-storage :reserve-id (:reserve-id r1) :opts opts})))
 
       :admit-gateway
-      (let [svc-mode (get-in gst [:services service-gw/native-datalog-service-id :settlement-mode])
+      (let [pgw (ensure-pipeline-gw gst node-role)
+            sid service-gw/native-datalog-service-id
+            svc (registry/lookup-service (:registry pgw) sid)
+            eff-req-id (or req-id (str "dl-" now-ms))
             raw-meta (service-gw/resolve-local-channel-meta
                       subnet-st ch-id cur-ep
-                      (cond-> {:sender sender :settlement-mode svc-mode :require-explicit-holder? true}
+                      (cond-> {:sender sender :settlement-mode (:settlement-mode svc) :require-explicit-holder? true}
                         (map? rot-reg) (assoc :rotation-registry rot-reg)))
             ch-meta (cross-stack-gateway-channel-meta vst raw-meta)
             pay-seq (get-in norm-pm [:caller-auth :seq])
-            win-chk (when (and (string? ch-id) (schema/pos-int-val? pay-seq))
+            prior-gw (long (or (get-in pgw [:channel-hwm ch-id :spent]) 0))
+            rem-bal (max 0 (- (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
+                                 (max (long (or (:channel-spent ch-meta) 0)) prior-gw))
+                              (active-gw-reserved pgw ch-id)))
+            call-req (cond-> {:service-id sid :op :datalog-query :sender sender :req-id eff-req-id
+                              :payload (dissoc payload :payment "payment" :grant "grant" :parent-chain "parent-chain")
+                              :current-epoch cur-ep :now-ms now-ms :channel-id ch-id
+                              :channel-cap (:channel-cap ch-meta) :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
+                              :faucet-dac? (:faucet-dac? ch-meta) :payment norm-pm
+                              :require-pqc-identity? (boolean (:require-pqc-identity? config))}
+                       (map? rot-reg) (assoc :rotation-registry rot-reg)
+                       (some? grant) (assoc :grant grant)
+                       (some? parent-chain) (assoc :parent-chain parent-chain)
+                       (some? (:channel-raw-cap ch-meta)) (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
+                                                                 :channel-spent (long (or (:channel-spent ch-meta) 0))))
+            call-ctx (cond-> {:subnet (or subnet (:subnet-id subnet-st) "global")}
+                       (map? grant-policy) (assoc :grant-policy grant-policy)
+                       (not-empty trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
+                       (true? require-grant?) (assoc :require-grant? true))
+            [pgw' fx] (pipeline/admit-call pgw call-req call-ctx)
+            send-fx (fx-type fx :fx/send)
+            pers-fx (fx-wal fx)
+            exec-fx (fx-type fx :fx/exec)
+            dfx (fx-type fx :fx/diagnose)
+            lid (or (:lease-id pers-fx) (:lease-id exec-fx))
+            lease (when lid (get-in pgw' [:active-leases lid]))
+            win-chk (when (and (or pers-fx exec-fx) (string? ch-id) (schema/pos-int-val? pay-seq))
                       (window/check-and-record-seq (sync-seq-window l0 ch-id) ch-id (long pay-seq)))]
-        (if (and (string? ch-id) (schema/pos-int-val? pay-seq)
-                 (or (and win-chk (not (:ok? win-chk)))
-                     (not (cross-stack-seq-fresh? vst ch-id pay-seq))))
-          [l0 {:ok? false :error :rpc-voucher-replay
-               :diagnose (diag-fx :rpc-voucher-replay {:channel-id ch-id :seq pay-seq})}]
-          (let [prior-gw (long (or (get-in gst [:channel-hwm ch-id :spent]) 0))
-                rem-bal (max 0 (- (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
-                                     (max (long (or (:channel-spent ch-meta) 0)) prior-gw))
-                                  (active-gw-reserved gst ch-id)))
-                r (service-gw/admit-native-datalog-gateway-request
-                   gst (cond-> {:sender sender :req-id (or req-id (str "dl-" now-ms))
-                                :payload (dissoc payload :payment "payment")
-                                :current-epoch cur-ep :now-ms now-ms :channel-id ch-id
-                                :channel-cap (:channel-cap ch-meta)
-                                :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                :faucet-dac? (:faucet-dac? ch-meta) :payment norm-pm
-                                :require-pqc-identity? (boolean (:require-pqc-identity? config))}
-                         (map? rot-reg) (assoc :rotation-registry rot-reg)
-                         (some? (:channel-raw-cap ch-meta))
-                         (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
-                                :channel-spent (long (or (:channel-spent ch-meta) 0)))))]
-            [(assoc l0 :gateway (:gateway r)) (assoc r :channel-meta ch-meta :remaining-balance rem-bal)])))
+        (cond
+          (:idempotent-replay? send-fx)
+          [(assoc l0 :gateway pgw')
+           {:ok? true :cached? true :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx) :effects fx}]
+
+          (and (or pers-fx exec-fx) (string? ch-id) (schema/pos-int-val? pay-seq)
+               (or (and win-chk (not (:ok? win-chk))) (not (cross-stack-seq-fresh? vst ch-id pay-seq))))
+          [l0 {:ok? false :error :rpc-voucher-replay :diagnose (diag-fx :rpc-voucher-replay {:channel-id ch-id :seq pay-seq})}]
+
+          (or pers-fx exec-fx)
+          [(assoc l0 :gateway pgw')
+           {:ok? true :cached? false :free? (boolean (:free? exec-fx)) :wal-reserve-pending? (boolean pers-fx)
+            :lease-id lid :generation (:lease-generation lease) :lease-generation (:lease-generation lease)
+            :service-generation (:service-generation lease) :channel-meta ch-meta :remaining-balance rem-bal :effects fx}]
+
+          :else
+          [(if (map? (:registry gst)) (assoc l0 :gateway pgw') l0)
+           {:ok? false :error (or (:code dfx) :rpc-payment-rejected)
+            :diagnose (or dfx (diag-fx :rpc-payment-rejected {})) :effects fx}]))
+
+      :complete-wal-write
+      (let [lease (get-in gst [:active-leases (:lease-id req)])
+            [pgw' fx] (pipeline/complete-wal-write gst req)
+            send-fx (fx-type fx :fx/send)
+            dfx (fx-type fx :fx/diagnose)
+            ok? (boolean (or (fx-type fx :fx/exec) (:ok? send-fx)))
+            l1 (assoc l0 :gateway pgw')]
+        [(if (and ok? (= :commit (:kind req))) (advance-seq-window-on-commit l1 (:channel-id lease) (:seq lease)) l1)
+         (cond-> {:ok? ok? :effects fx}
+           send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
+           (not ok?) (assoc :error (or (:error send-fx) (:code dfx) :wal-write-failed)
+                            :diagnose (or dfx (diag-fx :wal-write-failed {:kind (:kind req)}))))])
 
       :complete-gateway
-      (let [lease (get-in gst [:active-reserves (:lease-id req)])
-            r (service-gw/complete-native-datalog-gateway-request gst req)
-            l1 (assoc l0 :gateway (:gateway r))]
-        [(if (and (:ok? r) (:ok? req))
-           (advance-seq-window-on-commit l1 (:channel-id lease) (:seq lease))
-           l1)
-         r])
+      (let [lid (:lease-id req)
+            legacy? (and (nil? (:lease-generation req)) (some? (:generation req)))
+            [gst0 _] (if (and legacy? (= :wal-reserve-pending (get-in gst [:active-leases lid :phase])))
+                       (pipeline/complete-wal-write gst {:lease-id lid :kind :reserve :ok? true})
+                       [gst []])
+            lease (get-in gst0 [:active-leases lid])
+            [pgw' fx] (pipeline/complete-execution
+                       gst0 (if legacy?
+                              (assoc req :lease-generation (:generation req)
+                                     :service-generation (or (:service-generation req) (:service-generation lease)))
+                              req))
+            send-fx (fx-type fx :fx/send)
+            dfx (fx-type fx :fx/diagnose)
+            commit-pending? (= :commit (get-in (fx-wal fx) [:record :kind]))]
+        (if (and legacy? commit-pending?)
+          (step-payment-ledger (assoc l0 :gateway pgw') {:op :complete-wal-write :req {:lease-id lid :kind :commit :ok? true}})
+          [(assoc l0 :gateway pgw')
+           (cond-> {:ok? (boolean (or commit-pending? (:ok? send-fx))) :wal-commit-pending? commit-pending? :effects fx}
+             send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
+             (and (not commit-pending?) (not (:ok? send-fx)))
+             (assoc :error (or (:error send-fx) (:code dfx) :datalog-query-failed) :diagnose (or dfx (diag-fx :datalog-query-failed {}))))]))
 
       :check-seq
       (check-and-record-payment-seq l0 dac-id seq)
 
-      [l0 {:ok? false :error :unknown-payment-ledger-op
-           :diagnose (diag-fx :unknown-payment-ledger-op {:op op})}])))
+      [l0 {:ok? false :error :unknown-payment-ledger-op :diagnose (diag-fx :unknown-payment-ledger-op {:op op})}])))
 
 ;; =============================================================================
 ;; 2. Shared Pure Helpers for Server Context Handlers
@@ -505,7 +584,7 @@
                        (fn [ev] (payment-ledger-step-fn #(step-payment-ledger % ev)))
                        (fn [{:keys [op] :as ev}]
                          (with-lock
-                           #(let [gw? (#{:admit-gateway :complete-gateway} op)
+                           #(let [gw? (#{:admit-gateway :complete-gateway :complete-wal-write} op)
                                   step-fn (if gw? gw-step-fn voucher-step-fn)
                                   other (if gw? (read-v) (read-g))
                                   k (if gw? :gateway :voucher)]
@@ -788,40 +867,31 @@
                            (if (schema/safe-long-int? raw-t) (long raw-t) (long (now-fn))))
                   gw-payment (let [pm (or (:payment p) (get p "payment") (:payment auth-ctx))]
                                (when (map? pm) pm))
+                  gw-grant (or (:grant p) (get p "grant") (:grant auth-ctx))
                   cur-ep-gw (max cur-ep (long (or (:epoch subnet-st) (:finalized-epoch subnet-st) 0)))
-                  gw-adm (when (and gw-payment has-gw?)
-                           (let [norm-pm (service-gw/normalize-wire-payment gw-payment)
-                                 ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
+                  wal-barrier! (fn [lid kind effs]
+                                 (let [wr (if (and (fn? gw-wal-fn) (seq effs))
+                                            (let [r (gw-wal-fn effs)] (if (and (map? r) (false? (:ok? r))) {:ok? false :error (:error r)} {:ok? true}))
+                                            {:ok? true})
+                                       cwr (when kind (step-ledger! {:op :complete-wal-write :req {:lease-id lid :kind kind :ok? (:ok? wr) :error (:error wr)}}))]
+                                   (if (and (:ok? wr) (or (nil? kind) (:ok? cwr)))
+                                     (or cwr {:ok? true})
+                                     {:ok? false :error :rpc-wal-write-failed
+                                      :diagnose (or (:diagnose cwr) (diag-fx :rpc-wal-write-failed {:phase kind :lease-id lid :detail (:error wr)}))})))
+                  gw-adm (when (and has-gw? (or gw-payment gw-grant))
+                           (let [norm-pm (when gw-payment (service-gw/normalize-wire-payment gw-payment))
                                  ar (step-ledger!
-                                     {:op :admit-gateway
-                                      :subnet-st subnet-st
-                                      :cur-ep cur-ep-gw
-                                      :now-ms now-ms
-                                      :sender (:sender auth-ctx)
-                                      :req-id (:req-id auth-ctx)
-                                      :payload p
-                                      :norm-pm norm-pm
-                                      :ch-id ch-id
-                                      :rot-reg rot-reg
-                                      :config config})]
-                            ;; Vector M2: fail closed & release reserve if reserve WAL persistence returns {:ok? false}!
-                             (if (and (fn? gw-wal-fn) (seq (:effects ar)))
-                               (let [wr (gw-wal-fn (:effects ar))]
-                                 (if (and (map? wr) (false? (:ok? wr)))
-                                   (do
-                                     (when (:lease-id ar)
-                                       (step-ledger!
-                                        {:op :complete-gateway
-                                         :req {:lease-id (:lease-id ar)
-                                               :generation (:generation ar)
-                                               :ok? false
-                                               :error :rpc-wal-write-failed
-                                               :now-ms now-ms
-                                               :current-epoch cur-ep-gw}}))
-                                     {:ok? false
-                                      :error :rpc-wal-write-failed
-                                      :diagnose (diag-fx :rpc-wal-write-failed {:phase :reserve :lease-id (:lease-id ar) :detail (:error wr)})})
-                                   ar))
+                                     {:op :admit-gateway :node-role eff-role :subnet-st subnet-st :subnet sid-default
+                                      :cur-ep cur-ep-gw :now-ms now-ms :sender (:sender auth-ctx) :req-id (:req-id auth-ctx)
+                                      :payload p :norm-pm norm-pm :ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
+                                      :rot-reg rot-reg :config config :grant gw-grant
+                                      :parent-chain (or (:parent-chain p) (get p "parent-chain") (:parent-chain auth-ctx))
+                                      :grant-policy (or (:grant-policy config) (:grant-policy auth-ctx))
+                                      :trusted-dac-anchors trusted-anchors
+                                      :require-grant? (boolean (or (:require-grant? config) (:require-grant? auth-ctx)))})]
+                             (if (and (:ok? ar) (:wal-reserve-pending? ar))
+                               (let [br (wal-barrier! (:lease-id ar) :reserve (:effects ar))]
+                                 (if (:ok? br) ar br))
                                ar)))
                   gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
                   vchk (if gw-adm
@@ -831,42 +901,28 @@
                   finish-gw! (fn [out-res]
                                (if-not (and gw-paid? (:lease-id gw-adm))
                                  out-res
-                                 (let [comp-now-ms (let [rc (:complete-now-ms auth-ctx)
-                                                         rn (:now-ms auth-ctx)]
-                                                     (cond
-                                                       (schema/safe-long-int? rc) (long rc)
-                                                       (schema/safe-long-int? rn) (long rn)
-                                                       :else (long (now-fn))))
+                                 (let [comp-now-ms (let [rc (:complete-now-ms auth-ctx) rn (:now-ms auth-ctx)]
+                                                     (cond (schema/safe-long-int? rc) (long rc)
+                                                           (schema/safe-long-int? rn) (long rn)
+                                                           :else (long (now-fn))))
                                        cr (step-ledger!
                                            {:op :complete-gateway
                                             :req (cond-> {:lease-id (:lease-id gw-adm)
-                                                          :generation (:generation gw-adm)
-                                                          :ok? (true? (:ok? out-res))
-                                                          :result (:data out-res)
-                                                          :error (:error out-res)
+                                                          :lease-generation (:lease-generation gw-adm)
+                                                          :service-generation (:service-generation gw-adm)
+                                                          :ok? (true? (:ok? out-res)) :result (:data out-res) :error (:error out-res)
                                                           :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
-                                                          :now-ms comp-now-ms
-                                                          :current-epoch cur-ep-gw
-                                                          :claim-deadline-epoch (max cur-ep-gw
-                                                                                     (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch])
-                                                                                                    (+ cur-ep-gw 100)))))}
+                                                          :now-ms comp-now-ms :current-epoch cur-ep-gw
+                                                          :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))}
                                                    (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn))})
-                                       wal-res (when (and (fn? gw-wal-fn) (seq (:effects cr)))
-                                                 (gw-wal-fn (:effects cr)))
-                                       wal-failed? (and (map? wal-res) (false? (:ok? wal-res)))]
-                                   (if (:ok? out-res)
+                                       br (wal-barrier! (:lease-id gw-adm) (when (and (:ok? out-res) (:wal-commit-pending? cr)) :commit) (:effects cr))]
+                                   (if-not (:ok? out-res)
+                                     out-res
                                      (cond
-                                       wal-failed?
-                                       {:ok? false
-                                        :error :rpc-wal-write-failed
-                                        :diagnose (diag-fx :rpc-wal-write-failed {:phase :commit :lease-id (:lease-id gw-adm) :detail (:error wal-res)})}
-
-                                       (:ok? cr)
-                                       (assoc out-res :settlement-receipt (:settlement-receipt cr))
-
-                                       :else
-                                       (fail-with-diag cr :rpc-settlement-failed))
-                                     out-res))))
+                                       (not (:ok? br)) br
+                                       (:wal-commit-pending? cr) (assoc out-res :settlement-receipt (:settlement-receipt br))
+                                       (:ok? cr) (cond-> out-res (:settlement-receipt cr) (assoc :settlement-receipt (:settlement-receipt cr)))
+                                       :else (fail-with-diag cr :rpc-settlement-failed))))))
                   trusted-ip (or (:trusted-socket-addr auth-ctx) trusted-socket-addr-default)
                   hmac-salt (when (fn? hmac-salt-fn) (hmac-salt-fn))]
               (cond

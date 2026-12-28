@@ -67,6 +67,14 @@
            :severity severity}
           detail)))
 
+(defn- send-fx
+  [lease extra]
+  (merge {:fx/type :fx/send} (select-keys lease [:sender :service-id :op :req-id]) extra))
+
+(defn- wal-fx
+  [lease-id rec]
+  {:fx/type :fx/persist :op :wal-append-fsync :lease-id lease-id :record rec})
+
 (defn- norm-str
   [x]
   (when (and (string? x) (not (str/blank? x)))
@@ -77,6 +85,8 @@
   (when-let [s (norm-str x)]
     (let [lc (str/lower-case s)]
       (when (schema/valid-cid64? lc) lc))))
+
+(defn- pos-or [v d] (long (max 1 (if (schema/pos-int-val? v) v d))))
 
 (defn init-pipeline-state
   "Initializes the pure Sans-IO single-authority Call pipeline state (`0` private keys in state)."
@@ -95,10 +105,10 @@
     :buckets (bucket/init-buckets (merge {:capacity 120 :refill-per-sec 20 :max-keys 4096 :max-concurrency 32}
                                          bucket-opts))
     :window (window/init-window (merge {:max-seen 4096 :ttl-ms 300000} window-opts))
-    :active-reserve-cap (long (max 1 (if (schema/pos-int-val? active-reserve-cap) active-reserve-cap default-active-reserve-cap)))
-    :committed-ring-cap (long (max 1 (if (schema/pos-int-val? committed-ring-cap) committed-ring-cap default-committed-ring-cap)))
-    :durable-ring-cap (long (max 1 (if (schema/pos-int-val? durable-ring-cap) durable-ring-cap default-durable-ring-cap)))
-    :max-pinned-escrows (long (max 1 (if (schema/pos-int-val? max-pinned-escrows) max-pinned-escrows default-max-pinned-escrows)))
+    :active-reserve-cap (pos-or active-reserve-cap default-active-reserve-cap)
+    :committed-ring-cap (pos-or committed-ring-cap default-committed-ring-cap)
+    :durable-ring-cap (pos-or durable-ring-cap default-durable-ring-cap)
+    :max-pinned-escrows (pos-or max-pinned-escrows default-max-pinned-escrows)
     :replay-window-epochs (long (max 0 (if (schema/nat-int-val? replay-window-epochs) replay-window-epochs default-replay-window-epochs)))
     :active-leases {}
     :active-by-idemp {}
@@ -117,26 +127,10 @@
   (let [[reg' fx] (registry/register-service (:registry state) desc)]
     [(assoc state :registry reg') fx]))
 
-(defn- pinned-escrow-count
-  [state]
-  (reduce-kv (fn [n _ entry]
-               (if (:pinned-unclaimed-escrow? entry) (inc n) n))
-             0
-             (:committed-receipts state)))
-
-(defn- active-escrow-count
-  [state]
-  (reduce-kv (fn [n _ lease]
-               (if (= :escrow (:settlement-mode lease)) (inc n) n))
-             0
-             (:active-leases state)))
-
-(defn- active-count-for-retention
-  [state retention]
-  (reduce-kv (fn [n _ lease]
-               (if (= retention (:retention lease)) (inc n) n))
-             0
-             (:active-leases state)))
+(defn- count-vals [m pred] (reduce-kv #(if (pred %3) (inc %1) %1) 0 m))
+(defn- pinned-escrow-count [state] (count-vals (:committed-receipts state) :pinned-unclaimed-escrow?))
+(defn- active-escrow-count [state] (count-vals (:active-leases state) #(= :escrow (:settlement-mode %))))
+(defn- active-count-for-retention [state retention] (count-vals (:active-leases state) #(= retention (:retention %))))
 
 (defn- merge-commit-hwm
   "Monotonically merges a `:commit` delta into `:channel-hwm` (closing Nexus H1 concurrent `:burn`
@@ -155,28 +149,11 @@
      :spent merged-spent
      :expiry-epoch (max cur-exp rec-exp)}))
 
-(defn- active-reserved-for-channel
-  [state ch-id]
-  (reduce-kv (fn [acc _ lease]
-               (if (= ch-id (:channel-id lease))
-                 (+ acc (long (or (:reserved-ech lease) 0)))
-                 acc))
-             0
-             (:active-leases state)))
-
-(defn- active-count-for-channel
-  [state ch-id]
-  (reduce-kv (fn [acc _ lease]
-               (if (= ch-id (:channel-id lease)) (inc acc) acc))
-             0
-             (:active-leases state)))
-
-(defn- active-count-for-caller-service
-  [state sender sid]
-  (reduce-kv (fn [acc _ lease]
-               (if (and (= sender (:sender lease)) (= sid (:service-id lease))) (inc acc) acc))
-             0
-             (:active-leases state)))
+(defn- active-reserved-for-channel [state ch-id]
+  (reduce-kv #(if (= ch-id (:channel-id %3)) (+ %1 (long (or (:reserved-ech %3) 0))) %1) 0 (:active-leases state)))
+(defn- active-count-for-channel [state ch-id] (count-vals (:active-leases state) #(= ch-id (:channel-id %))))
+(defn- active-count-for-caller-service [state sender sid]
+  (count-vals (:active-leases state) #(and (= sender (:sender %)) (= sid (:service-id %)))))
 
 (defn- active-seq-in-flight?
   [state ch-id vseq]
@@ -327,29 +304,30 @@
          raw-outer (:outer-sender req)
          outer-sender (when (some? raw-outer)
                         (principal/canonical-principal-id raw-outer {:allow-v0? true}))
-         payment (gw/normalize-wire-payment (:payment req))]
+         payment (gw/normalize-wire-payment (:payment req))
+         fail (fn [c d] [state [(diag-fx c d)]])]
      ;; Stage 1: Validate
      (cond
        (or (nil? sid) (nil? op) (nil? req-id) (not now-ms-valid?) (not cur-ep-valid?))
-       [state [(diag-fx :rpc-malformed-request {:service-id sid :op op :req-id req-id})]]
+       (fail :rpc-malformed-request {:service-id sid :op op :req-id req-id})
 
        (nil? svc)
-       [state [(diag-fx :rpc-unknown-service {:service-id sid})]]
+       (fail :rpc-unknown-service {:service-id sid})
 
        (not (contains? (:ops svc) op))
-       [state [(diag-fx :rpc-unsupported-op {:service-id sid :op op})]]
+       (fail :rpc-unsupported-op {:service-id sid :op op})
 
        (not (registry/op-allowed-for-role? svc role))
-       [state [(diag-fx :rpc-role-forbidden {:service-id sid :role role})]]
+       (fail :rpc-role-forbidden {:service-id sid :role role})
 
        ;; Stage 2: Authn (canonical sender + inner==outer anti-spoof, fail-closed on malformed outer-sender)
        (nil? sender)
-       [state [(diag-fx :rpc-unauthenticated-sender {:service-id sid})]]
+       (fail :rpc-unauthenticated-sender {:service-id sid})
 
        (and (some? raw-outer)
             (or (nil? outer-sender)
                 (not (principal/principal-equal? sender outer-sender))))
-       [state [(diag-fx :rpc-sender-spoof-rejected {:service-id sid :sender sender :outer-sender raw-outer})]]
+       (fail :rpc-sender-spoof-rejected {:service-id sid :sender sender :outer-sender raw-outer})
 
        :else
        ;; Stage 3: Authorize (live S2 grant/authorized? + DevOps/durable-ring default require-grant?)
@@ -366,34 +344,22 @@
                (some? committed-hit)
                (if (= (:payload-sha256 committed-hit) payload-sha)
                  [(update state :replay-hits-count (fnil inc 0))
-                  [(diag-fx :rpc-idempotent-replay-hit :info
-                            {:sender sender :service-id sid :op op :req-id req-id})
-                   {:fx/type :fx/send
-                    :idempotent-replay? true
-                    :sender sender
-                    :service-id sid
-                    :op op
-                    :req-id req-id
-                    :result (:response committed-hit)
-                    :settlement-receipt (:receipt committed-hit)}]]
-                 [state [(diag-fx :rpc-idempotency-payload-mismatch
-                                  {:sender sender :service-id sid :op op :req-id req-id})]])
+                  [(diag-fx :rpc-idempotent-replay-hit :info {:sender sender :service-id sid :op op :req-id req-id})
+                   {:fx/type :fx/send :idempotent-replay? true :sender sender :service-id sid :op op :req-id req-id
+                    :result (:response committed-hit) :settlement-receipt (:receipt committed-hit)}]]
+                 (fail :rpc-idempotency-payload-mismatch {:sender sender :service-id sid :op op :req-id req-id}))
 
                (contains? (:active-by-idemp state) idemp-key)
-               [state [(diag-fx :rpc-request-in-flight
-                                {:sender sender :service-id sid :op op :req-id req-id})]]
+               (fail :rpc-request-in-flight {:sender sender :service-id sid :op op :req-id req-id})
 
                (and (= :durable-ring retention)
-                    (>= (+ (count (:idempotency-ring state))
-                           (active-count-for-retention state :durable-ring))
+                    (>= (+ (count (:idempotency-ring state)) (active-count-for-retention state :durable-ring))
                         (long (:durable-ring-cap state))))
                ;; Axiom 2847 M1 + Nexus M3: fail closed counting BOTH committed AND in-flight :durable-ring leases!
-               [state [(diag-fx :devops-idempotency-ring-full
-                                {:service-id sid :op op :req-id req-id
-                                 :cap (:durable-ring-cap state)})]]
+               (fail :devops-idempotency-ring-full {:service-id sid :op op :req-id req-id :cap (:durable-ring-cap state)})
 
                (>= (count (:active-leases state)) (long (:active-reserve-cap state)))
-               [state [(diag-fx :rpc-reserve-table-full {:service-id sid :cap (:active-reserve-cap state)})]]
+               (fail :rpc-reserve-table-full {:service-id sid :cap (:active-reserve-cap state)})
 
                :else
                ;; Stage 5: Window (committed :window-cache + in-flight :active-by-idemp already checked in Stage 4;
@@ -552,14 +518,16 @@
                                (let [q-hash (gw/compute-quote-hash q)
                                      ca-res (gw/verify-caller-auth
                                              caller-auth
-                                             {:channel-id ch-id
-                                              :holder sender
-                                              :recipient-principal (:recipient-principal svc)
-                                              :settlement-mode smode
-                                              :max-price-ech (long max-p)
-                                              :quote-hash q-hash
-                                              :req-id req-id
-                                              :payload-sha256 payload-sha})
+                                             (cond-> {:channel-id ch-id
+                                                      :holder sender
+                                                      :recipient-principal (:recipient-principal svc)
+                                                      :settlement-mode smode
+                                                      :max-price-ech (long max-p)
+                                                      :quote-hash q-hash
+                                                      :req-id req-id
+                                                      :payload-sha256 payload-sha}
+                                               (map? (:rotation-registry req)) (assoc :rotation-registry (:rotation-registry req))
+                                               (true? (:require-pqc-identity? req)) (assoc :require-pqc-identity? true)))
                                      prior-hwm (long (get-in st-b [:channel-hwm ch-id :seq] 0))
                                      hwm-spent (long (get-in st-b [:channel-hwm ch-id :spent] 0))
                                      ;; H3 + Lumen H1: max(core-spent, hwm-spent) against raw-cap (NEVER double-subtract or erase core-spent!)
@@ -619,10 +587,7 @@
                                           (assoc :lease-seq next-lseq)
                                           (assoc-in [:active-leases lease-id] lease)
                                           (assoc-in [:active-by-idemp idemp-key] lease-id))
-                                      [{:fx/type :fx/persist
-                                        :op :wal-append-fsync
-                                        :lease-id lease-id
-                                        :record wal-rec}]])))))))))))))))))))
+                                      [(wal-fx lease-id wal-rec)]])))))))))))))))))))
 
 (defn complete-wal-write
   "Two-phase WAL barrier completion (`H1`):
@@ -631,7 +596,10 @@
    - `:commit` + `:ok? true` -> commits RAM `:committed-receipts` & `:channel-hwm`, releases lease & bucket, emits `:fx/send` receipt.
    - `:commit` + `:ok? false` -> rolls back staged commit WITHOUT touching RAM `:committed-receipts` / `:channel-hwm`!"
   [state {:keys [lease-id kind ok? error]}]
-  (let [lease (get-in state [:active-leases lease-id])]
+  (let [lease (get-in state [:active-leases lease-id])
+        wal-fail #(vector (release-lease-and-bucket state lease-id)
+                          [(diag-fx :wal-write-failed {:lease-id lease-id :kind kind :error error})
+                           (send-fx lease {:ok? false :error :wal-write-failed})])]
     (cond
       (nil? lease)
       [state [(diag-fx :wal-ack-unknown-lease {:lease-id lease-id :kind kind})]]
@@ -640,66 +608,30 @@
       (if (not= :wal-reserve-pending (:phase lease))
         [state [(diag-fx :wal-ack-phase-mismatch {:lease-id lease-id :kind kind :phase (:phase lease)})]]
         (if (true? ok?)
-          (let [st' (-> state
-                        (assoc-in [:active-leases lease-id :phase] :executing)
-                        (update :wal-record-count (fnil inc 0)))]
-            [st'
-             [{:fx/type :fx/exec
-               :executor-id (:executor-id lease)
-               :free? false
-               :lease-id lease-id
-               :lease-generation (:lease-generation lease)
-               :service-generation (:service-generation lease)
-               :sender (:sender lease)
-               :service-id (:service-id lease)
-               :op (:op lease)
-               :req-id (:req-id lease)
-               :payload (:payload lease)
-               :payload-sha256 (:payload-sha256 lease)}
-              {:fx/type :fx/timer
-               :timer-id [:rpc/lease-ttl lease-id]
-               :delay-ms (long (or (:ttl-ms lease) registry/default-reserve-ttl-ms))
-               :deadline-ms (:expires-at-ms lease)}]])
-          (let [st' (release-lease-and-bucket state lease-id)]
-            [st'
-             [(diag-fx :wal-write-failed {:lease-id lease-id :kind :reserve :error error})
-              {:fx/type :fx/send
-               :sender (:sender lease)
-               :service-id (:service-id lease)
-               :op (:op lease)
-               :req-id (:req-id lease)
-               :ok? false
-               :error :wal-write-failed}]])))
+          [(-> state
+               (assoc-in [:active-leases lease-id :phase] :executing)
+               (update :wal-record-count (fnil inc 0)))
+           [(merge {:fx/type :fx/exec :free? false :lease-id lease-id}
+                   (select-keys lease [:executor-id :lease-generation :service-generation
+                                       :sender :service-id :op :req-id :payload :payload-sha256]))
+            {:fx/type :fx/timer
+             :timer-id [:rpc/lease-ttl lease-id]
+             :delay-ms (long (or (:ttl-ms lease) registry/default-reserve-ttl-ms))
+             :deadline-ms (:expires-at-ms lease)}]]
+          (wal-fail)))
 
       (= :commit kind)
       (if (not= :wal-commit-pending (:phase lease))
         [state [(diag-fx :wal-ack-phase-mismatch {:lease-id lease-id :kind kind :phase (:phase lease)})]]
         (if (true? ok?)
-          (let [{:keys [channel-id commit-entry result signed-rcpt] :as staged} (:staged-commit lease)
-                st' (-> (release-lease-and-bucket state lease-id)
-                        (update-in [:channel-hwm channel-id] merge-commit-hwm staged)
-                        (record-committed-receipt (:idemp-key lease) commit-entry)
-                        (update :wal-record-count (fnil inc 0)))]
-            [st'
-             [{:fx/type :fx/send
-               :sender (:sender lease)
-               :service-id (:service-id lease)
-               :op (:op lease)
-               :req-id (:req-id lease)
-               :ok? true
-               :result result
-               :settlement-receipt signed-rcpt}]])
+          (let [{:keys [channel-id commit-entry result signed-rcpt] :as staged} (:staged-commit lease)]
+            [(-> (release-lease-and-bucket state lease-id)
+                 (update-in [:channel-hwm channel-id] merge-commit-hwm staged)
+                 (record-committed-receipt (:idemp-key lease) commit-entry)
+                 (update :wal-record-count (fnil inc 0)))
+             [(send-fx lease {:ok? true :result result :settlement-receipt signed-rcpt})]])
           ;; Commit WAL failure: RAM :committed-receipts & :channel-hwm stay 100% UNMUTATED!
-          (let [st' (release-lease-and-bucket state lease-id)]
-            [st'
-             [(diag-fx :wal-write-failed {:lease-id lease-id :kind :commit :error error})
-              {:fx/type :fx/send
-               :sender (:sender lease)
-               :service-id (:service-id lease)
-               :op (:op lease)
-               :req-id (:req-id lease)
-               :ok? false
-               :error :wal-write-failed}]])))
+          (wal-fail)))
 
       :else
       [state [(diag-fx :wal-ack-unsupported-kind {:lease-id lease-id :kind kind})]])))
@@ -738,10 +670,7 @@
       (let [st' (release-lease-and-bucket state lease-id)
             paid? (not= :free (:settlement-mode lease))
             fx (cond-> [(diag-fx :rpc-late-commit-dropped {:lease-id lease-id :reason :expired})]
-                 paid? (conj {:fx/type :fx/persist
-                              :op :wal-append-fsync
-                              :lease-id lease-id
-                              :record {:kind :release :lease-id lease-id :reason :expired :now-ms t}}))]
+                 paid? (conj (wal-fx lease-id {:kind :release :lease-id lease-id :reason :expired :now-ms t})))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
 
       ;; Transient failure -> NEVER cache in idempotency ring (`H4`)!
@@ -750,17 +679,8 @@
             paid? (not= :free (:settlement-mode lease))
             err (or error :rpc-handler-failed)
             fx (cond-> [(diag-fx :rpc-reserve-released {:lease-id lease-id :error err})
-                        {:fx/type :fx/send
-                         :sender (:sender lease)
-                         :service-id (:service-id lease)
-                         :op (:op lease)
-                         :req-id (:req-id lease)
-                         :ok? false
-                         :error err}]
-                 paid? (conj {:fx/type :fx/persist
-                              :op :wal-append-fsync
-                              :lease-id lease-id
-                              :record {:kind :release :lease-id lease-id :reason err :now-ms t}}))]
+                        (send-fx lease {:ok? false :error err})]
+                 paid? (conj (wal-fx lease-id {:kind :release :lease-id lease-id :reason err :now-ms t})))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
 
       ;; Free service success
@@ -775,34 +695,17 @@
                                     (assoc :window (:window w-res))
                                     (record-window-cache (:idemp-key lease) entry)))
                   st0)]
-        [st'
-         [{:fx/type :fx/send
-           :sender (:sender lease)
-           :service-id (:service-id lease)
-           :op (:op lease)
-           :req-id (:req-id lease)
-           :ok? true
-           :result result}]])
+        [st' [(send-fx lease {:ok? true :result result})]])
 
       ;; Paid service success -> two-phase WAL commit barrier (`H1`)
       :else
       (let [transient-signer (or provider-sign-fn provider-privkey)]
         (if (nil? transient-signer)
-          (let [st' (-> (release-lease-and-bucket state lease-id)
-                        (update :wal-record-count (fnil inc 0)))]
-            [st'
-             [{:fx/type :fx/persist
-               :op :wal-append-fsync
-               :lease-id lease-id
-               :record {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms t}}
-              (diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
-              {:fx/type :fx/send
-               :sender (:sender lease)
-               :service-id (:service-id lease)
-               :op (:op lease)
-               :req-id (:req-id lease)
-               :ok? false
-               :error :rpc-missing-provider-key}]])
+          [(-> (release-lease-and-bucket state lease-id)
+               (update :wal-record-count (fnil inc 0)))
+           [(wal-fx lease-id {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms t})
+            (diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
+            (send-fx lease {:ok? false :error :rpc-missing-provider-key})]]
           (let [reserved (long (:reserved-ech lease))
                 raw-actual (if (= :flat (:pricing-model lease))
                              reserved
@@ -815,38 +718,14 @@
                     [(long (:burned sp)) (long (:operator-credit sp))])
                   [actual 0])
                 result-sha (registry/canonical-payload-sha256 result)
-                rcpt-id (gw/compute-receipt-id
-                         {:provider-principal (:provider-principal state)
-                          :sender (:sender lease)
-                          :service-id (:service-id lease)
-                          :op (:op lease)
-                          :req-id (:req-id lease)
-                          :dac-id (:dac-id lease)
-                          :voucher-nonce (:voucher-nonce lease)})
-                rcpt-body {:schema gw/settlement-receipt-schema
-                           :receipt-id rcpt-id
-                           :provider-principal (:provider-principal state)
-                           :sender (:sender lease)
-                           :recipient-principal (:recipient-principal lease)
-                           :settlement-mode smode
-                           :service-id (:service-id lease)
-                           :op (:op lease)
-                           :req-id (:req-id lease)
-                           :payload-sha256 (:payload-sha256 lease)
-                           :result-sha256 result-sha
-                           :quote-hash (:quote-hash lease)
-                           :descriptor-hash (:descriptor-hash lease)
-                           :manifest-cid (:manifest-cid lease)
-                           :pricing-model (:pricing-model lease)
-                           :quoted-ceiling-ech (:quoted-ceiling-ech lease)
-                           :actual-charge-ech actual
-                           :burn-ech burn-ech
-                           :provider-credit-ech credit-ech
-                           :fuel-used (long (if (schema/nat-int-val? fuel-used) fuel-used 0))
-                           :dac-id (:dac-id lease)
-                           :voucher-nonce (:voucher-nonce lease)
-                           :epoch cur-ep
-                           :caller-auth (:caller-auth lease)}
+                rcpt-id (gw/compute-receipt-id (assoc lease :provider-principal (:provider-principal state)))
+                rcpt-body (merge (select-keys lease [:sender :recipient-principal :settlement-mode :service-id :op :req-id
+                                                     :payload-sha256 :quote-hash :descriptor-hash :manifest-cid :pricing-model
+                                                     :quoted-ceiling-ech :dac-id :voucher-nonce :caller-auth])
+                                 {:schema gw/settlement-receipt-schema :receipt-id rcpt-id
+                                  :provider-principal (:provider-principal state) :result-sha256 result-sha
+                                  :actual-charge-ech actual :burn-ech burn-ech :provider-credit-ech credit-ech
+                                  :fuel-used (long (if (schema/nat-int-val? fuel-used) fuel-used 0)) :epoch cur-ep})
                 signed-rcpt (gw/sign-settlement-receipt transient-signer rcpt-body)
                 ch-id (:channel-id lease)
                 base-spent (long (or (:reserve-base-spent lease) 0))
@@ -878,11 +757,7 @@
                 st' (-> state
                         (assoc-in [:active-leases lease-id :phase] :wal-commit-pending)
                         (assoc-in [:active-leases lease-id :staged-commit] staged))]
-            [st'
-             [{:fx/type :fx/persist
-               :op :wal-append-fsync
-               :lease-id lease-id
-               :record wal-rec}]]))))))
+            [st' [(wal-fx lease-id wal-rec)]]))))))
 
 (defn tick-and-prune
   "Sweeps expired active leases, auto-unpins `:wal-pinned` escrows strictly past BOTH
@@ -903,10 +778,7 @@
                         s' (release-lease-and-bucket st lid)]
                     [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
                      (cond-> (conj fx (diag-fx :rpc-reserve-expired {:lease-id lid :service-id (:service-id lease)}))
-                       paid? (conj {:fx/type :fx/persist
-                                    :op :wal-append-fsync
-                                    :lease-id lid
-                                    :record {:kind :release :lease-id lid :reason :expired :now-ms t}}))]))
+                       paid? (conj (wal-fx lid {:kind :release :lease-id lid :reason :expired :now-ms t})))]))
                 [state []]
                 expired-leases)
         ;; 2. Auto-unpin escrows strictly past BOTH claim-deadline-epoch AND replay-window-epochs!

@@ -152,53 +152,25 @@
           req-grant? (if (contains? desc :require-grant?)
                        (boolean (:require-grant? desc))
                        (boolean (or (= :durable-ring ret)
-                                    (and sid (str/starts-with? sid "devops")))))]
+                                    (and sid (str/starts-with? sid "devops")))))
+          fail (fn [c d] {:ok? false :error c :effects [(diag-fx c d)]})]
       (cond
-        (nil? sid)
-        {:ok? false :error :rpc-invalid-service-id :effects [(diag-fx :rpc-invalid-service-id {})]}
-
-        (empty? ops)
-        {:ok? false :error :rpc-empty-service-ops :effects [(diag-fx :rpc-empty-service-ops {:service-id sid})]}
-
-        (not (contains? valid-pricing-models pmodel))
-        {:ok? false :error :rpc-invalid-pricing-model :effects [(diag-fx :rpc-invalid-pricing-model {:service-id sid :pricing-model pmodel})]}
-
-        (not (contains? valid-settlement-modes smode))
-        {:ok? false :error :rpc-invalid-settlement-mode :effects [(diag-fx :rpc-invalid-settlement-mode {:service-id sid :settlement-mode smode})]}
-
-        (and (= :free pmodel) (not= :free smode))
-        {:ok? false :error :rpc-invalid-pricing-model :effects [(diag-fx :rpc-invalid-pricing-model {:service-id sid :pricing-model pmodel :settlement-mode smode})]}
-
-        (not (contains? valid-retention-modes ret))
-        {:ok? false :error :rpc-invalid-retention-mode :effects [(diag-fx :rpc-invalid-retention-mode {:service-id sid :retention ret})]}
-
-        (and (= :free smode) (= :wal-pinned ret))
-        {:ok? false :error :rpc-invalid-retention-mode
-         :effects [(diag-fx :rpc-invalid-retention-mode {:service-id sid :settlement-mode smode :retention ret})]}
-
-        (and (not= :free smode) (not= :wal-pinned ret))
-        {:ok? false :error :rpc-invalid-retention-mode
-         :effects [(diag-fx :rpc-invalid-retention-mode {:service-id sid :settlement-mode smode :retention ret})]}
-
-        (or (empty? roles) (not (every? valid-roles roles)))
-        {:ok? false :error :rpc-invalid-allowed-roles :effects [(diag-fx :rpc-invalid-allowed-roles {:service-id sid})]}
-
-        (not (and (schema/nat-int-val? price) (schema/pos-int-val? ttl-ms)))
-        {:ok? false :error :rpc-invalid-price :effects [(diag-fx :rpc-invalid-price {:service-id sid :price-ech price})]}
-
-        (or (not (map? sp))
-            (not (schema/nat-int-val? burn-bps))
-            (not (schema/nat-int-val? op-bps))
-            (not (schema/nat-int-val? sub-bps)))
-        {:ok? false :error :rpc-invalid-split-policy :effects [(diag-fx :rpc-invalid-split-policy {:service-id sid :split-policy sp})]}
-
-        (and (= :escrow smode)
-             (or (< (long burn-bps) min-escrow-burn-bps)
-                 (not= 10000 (+ (long burn-bps) (long op-bps) (long sub-bps)))))
-        {:ok? false :error :rpc-burn-floor-violated :effects [(diag-fx :rpc-burn-floor-violated {:service-id sid :split-policy sp})]}
-
-        (and (not= :free smode) (nil? recip))
-        {:ok? false :error :rpc-missing-recipient-principal :effects [(diag-fx :rpc-missing-recipient-principal {:service-id sid})]}
+        (nil? sid) (fail :rpc-invalid-service-id {})
+        (empty? ops) (fail :rpc-empty-service-ops {:service-id sid})
+        (not (contains? valid-pricing-models pmodel)) (fail :rpc-invalid-pricing-model {:service-id sid :pricing-model pmodel})
+        (not (contains? valid-settlement-modes smode)) (fail :rpc-invalid-settlement-mode {:service-id sid :settlement-mode smode})
+        (and (= :free pmodel) (not= :free smode)) (fail :rpc-invalid-pricing-model {:service-id sid :pricing-model pmodel :settlement-mode smode})
+        (not (contains? valid-retention-modes ret)) (fail :rpc-invalid-retention-mode {:service-id sid :retention ret})
+        (or (and (= :free smode) (= :wal-pinned ret))
+            (and (not= :free smode) (not= :wal-pinned ret)))
+        (fail :rpc-invalid-retention-mode {:service-id sid :settlement-mode smode :retention ret})
+        (or (empty? roles) (not (every? valid-roles roles))) (fail :rpc-invalid-allowed-roles {:service-id sid})
+        (not (and (schema/nat-int-val? price) (schema/pos-int-val? ttl-ms))) (fail :rpc-invalid-price {:service-id sid :price-ech price})
+        (or (not (map? sp)) (not (schema/nat-int-val? burn-bps)) (not (schema/nat-int-val? op-bps)) (not (schema/nat-int-val? sub-bps)))
+        (fail :rpc-invalid-split-policy {:service-id sid :split-policy sp})
+        (and (= :escrow smode) (or (< (long burn-bps) min-escrow-burn-bps) (not= 10000 (+ (long burn-bps) (long op-bps) (long sub-bps)))))
+        (fail :rpc-burn-floor-violated {:service-id sid :split-policy sp})
+        (and (= :escrow smode) (nil? recip)) (fail :rpc-missing-recipient-principal {:service-id sid})
 
         :else
         (let [base (cond-> {:service-id sid
