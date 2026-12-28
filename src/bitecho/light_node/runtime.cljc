@@ -1521,13 +1521,12 @@
            send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
   (fn [cmd-map]
     (let [skey (or (:privkey-bytes identity) (:key-provider identity))
-          res-box (volatile! nil)]
-      (swap! state-atom
+          r (state-root/swap-transition!
+             state-atom
              (fn [st]
-               (let [r (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]
-                 (vreset! res-box r)
-                 (:state r))))
-      (when-let [r @res-box]
+               (let [res (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]
+                 [(:state res) res])))]
+      (when r
         (when-let [envs (seq (:net-envelopes r))]
           (send-routed! envs (:send-fn @conn-atom) p2p-peers-atom ingress-peers-atom state-atom skey))
         (when state-file

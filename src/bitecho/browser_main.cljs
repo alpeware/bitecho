@@ -433,16 +433,15 @@
             (hydrate-browser-kem-member-keys! na)
             (hydrate-browser-live-mldsa65! na)
             (when (map? (:kem-member-keys @na))
-              (let [plan-atom (volatile! nil)]
-                (swap! na
-                       (fn [curr]
-                         (let [p (hub-msg/plan-keybox-boot-hydration (:light-state curr)
-                                                                     {:now-ms (.now js/Date)
-                                                                      :bypass-rate-limit? true})]
-                           (vreset! plan-atom p)
-                           (assoc curr :light-state (:state p)))))
-                (when (seq (:effects @plan-atom))
-                  (execute-browser-wire-keybox-effects! na (:effects @plan-atom)))))
+              (let [plan (state-root/swap-transition!
+                          na
+                          (fn [curr]
+                            (let [p (hub-msg/plan-keybox-boot-hydration (:light-state curr)
+                                                                        {:now-ms (.now js/Date)
+                                                                         :bypass-rate-limit? true})]
+                              [(assoc curr :light-state (:state p)) p])))]
+                (when (seq (:effects plan))
+                  (execute-browser-wire-keybox-effects! na (:effects plan)))))
             (persist-na! na))))
       (notify-ui-listeners!)
       recovered)))
@@ -476,40 +475,41 @@
                                              #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
                                                "devnet.bitecho.org"}
                                              obs-gen-cid))))]
-          (let [reconciled? (volatile! (boolean (and obs-gen-cid
-                                                     (not= (get-in loaded [:light-state :network-genesis-cid])
-                                                           (get-in clean-loaded [:light-state :network-genesis-cid])))))]
-            (swap! node-atom
-                   (fn [curr]
-                     (let [curr-kp (:keypair curr)
-                           same-pub? (= (some-> curr-kp :public-key fressian/bytes->hex) saved-pub)
-                           explicit-sub (:explicit-subnet-id curr)
-                           reset-net? (boolean (:reset-network-state? curr))
-                           base-light (assoc (browser/preserve-restored-env2-light-state
-                                              curr (:light-state clean-loaded))
-                                             :pubkey saved-pub
-                                             :ephemeral-node? true)
-                           rec (hub-dispatch/reconcile-startup-subnet-id
-                                base-light explicit-sub nil {:reset-network-state? reset-net?})
-                           final-light (:state rec)
-                           final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)
-                           kept-env2-keys (:explicit-env2-keys curr)]
-                       (when (:reconciled? rec)
-                         (vreset! reconciled? true))
-                       (cond-> (-> curr
-                                   (merge clean-loaded)
-                                   (dissoc :session-synced-epoch)
-                                   (assoc :subnet-id final-sub
-                                          :epoch-sync-pending? true
-                                          :light-state final-light
-                                          :keypair (if same-pub?
-                                                     curr-kp
-                                                     {:public-key pub-bytes
-                                                      :private-key nil})
-                                          :x25519 (when same-pub? (:x25519 curr)))
-                                   (assoc-in [:conn :subnet-id] final-sub))
-                         (seq kept-env2-keys) (assoc :explicit-env2-keys kept-env2-keys)))))
-            (when @reconciled?
+          (let [gen-changed? (boolean (and obs-gen-cid
+                                           (not= (get-in loaded [:light-state :network-genesis-cid])
+                                                 (get-in clean-loaded [:light-state :network-genesis-cid]))))
+                reconciled?
+                (state-root/swap-transition!
+                 node-atom
+                 (fn [curr]
+                   (let [curr-kp (:keypair curr)
+                         same-pub? (= (some-> curr-kp :public-key fressian/bytes->hex) saved-pub)
+                         explicit-sub (:explicit-subnet-id curr)
+                         reset-net? (boolean (:reset-network-state? curr))
+                         base-light (assoc (browser/preserve-restored-env2-light-state
+                                            curr (:light-state clean-loaded))
+                                           :pubkey saved-pub
+                                           :ephemeral-node? true)
+                         rec (hub-dispatch/reconcile-startup-subnet-id
+                              base-light explicit-sub nil {:reset-network-state? reset-net?})
+                         final-light (:state rec)
+                         final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)
+                         kept-env2-keys (:explicit-env2-keys curr)]
+                     [(cond-> (-> curr
+                                  (merge clean-loaded)
+                                  (dissoc :session-synced-epoch)
+                                  (assoc :subnet-id final-sub
+                                         :epoch-sync-pending? true
+                                         :light-state final-light
+                                         :keypair (if same-pub?
+                                                    curr-kp
+                                                    {:public-key pub-bytes
+                                                     :private-key nil})
+                                         :x25519 (when same-pub? (:x25519 curr)))
+                                  (assoc-in [:conn :subnet-id] final-sub))
+                        (seq kept-env2-keys) (assoc :explicit-env2-keys kept-env2-keys))
+                      (or gen-changed? (boolean (:reconciled? rec)))])))]
+            (when reconciled?
               (persist-node-state! @node-atom)))
           (if @anchor-state-atom
             (swap! anchor-state-atom
@@ -1037,12 +1037,9 @@
                     (inc-ls-diag! node-atom :webrtc-to-http-fallback)
                     (emit-diagnose-event! node-atom (assoc diag :kind :webrtc-to-http-fallback)))
                   (when (:poll? gate-res)
-                    (let [prev-box (volatile! nil)
-                          _ (swap! node-atom (fn [st]
-                                               (let [p (:relay-poll st)]
-                                                 (vreset! prev-box p)
-                                                 (assoc-in st [:relay-poll :polling?] true))))
-                          prev @prev-box]
+                    (let [prev (state-root/swap-transition!
+                                node-atom
+                                (fn [st] [(assoc-in st [:relay-poll :polling?] true) (:relay-poll st)]))]
                       (when-not (:polling? prev)
                         (let [st (:light-state cur-node)
                               pk-hex (or (:pubkey st)
@@ -1633,43 +1630,42 @@
    executing effects outside `swap!`, and notifying UI listeners on lifecycle/diagnostic changes."
   [node-atom peer-id event effect-handler-fn]
   (when node-atom
-    (let [effects-box (volatile! nil)]
-      (swap! node-atom
-             (fn [curr]
-               (let [mesh0 (or (:mesh-conns curr) (browser/initial-mesh-conns-state))
-                     [mesh1 effs] (browser/transition-mesh-peer mesh0 peer-id event)
-                     primary-conn (or (get-in mesh1 [:peers "node1"])
-                                      (get-in mesh1 [:peers (str peer-id)])
-                                      (:conn curr))]
-                 (vreset! effects-box effs)
-                 (cond-> (assoc curr :mesh-conns mesh1)
-                   primary-conn (assoc :conn primary-conn)))))
-      (let [effs @effects-box]
-        (when effect-handler-fn
-          (doseq [eff effs]
-            (effect-handler-fn eff)))
+    (let [effs (state-root/swap-transition!
+                node-atom
+                (fn [curr]
+                  (let [mesh0 (or (:mesh-conns curr) (browser/initial-mesh-conns-state))
+                        [mesh1 fx] (browser/transition-mesh-peer mesh0 peer-id event)
+                        primary-conn (or (get-in mesh1 [:peers "node1"])
+                                         (get-in mesh1 [:peers (str peer-id)])
+                                         (:conn curr))]
+                    [(cond-> (assoc curr :mesh-conns mesh1)
+                       primary-conn (assoc :conn primary-conn))
+                     fx])))]
+      (when effect-handler-fn
         (doseq [eff effs]
-          (when (= :diagnose (:type eff))
-            (emit-browser-event! node-atom
-                                 {:type "diagnose"
-                                  :kind (:kind eff)
-                                  :reason (browser/kget eff :reason :error)
-                                  :from (or (:peer-id eff) peer-id)
-                                  :generation (:generation eff)
-                                  :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
-        (when (contains? #{:open :close :dial-failed :ice-state-change :connection-state-change} (:type event))
-          (let [peer-st (get-in @node-atom [:mesh-conns :peers peer-id])]
-            (emit-browser-event! node-atom
-                                 {:type "status"
-                                  :phase (:phase peer-st)
-                                  :generation (:generation peer-st)
-                                  :from peer-id
-                                  :text (name (:type event))
-                                  :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
-        (when (or (contains? #{:open :close :dial-failed :ice-state-change :connection-state-change} (:type event))
-                  (some #(= :diagnose (:type %)) effs))
-          (notify-ui-listeners!))
-        effs))))
+          (effect-handler-fn eff)))
+      (doseq [eff effs]
+        (when (= :diagnose (:type eff))
+          (emit-browser-event! node-atom
+                               {:type "diagnose"
+                                :kind (:kind eff)
+                                :reason (browser/kget eff :reason :error)
+                                :from (or (:peer-id eff) peer-id)
+                                :generation (:generation eff)
+                                :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
+      (when (contains? #{:open :close :dial-failed :ice-state-change :connection-state-change} (:type event))
+        (let [peer-st (get-in @node-atom [:mesh-conns :peers peer-id])]
+          (emit-browser-event! node-atom
+                               {:type "status"
+                                :phase (:phase peer-st)
+                                :generation (:generation peer-st)
+                                :from peer-id
+                                :text (name (:type event))
+                                :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
+      (when (or (contains? #{:open :close :dial-failed :ice-state-change :connection-state-change} (:type event))
+                (some #(= :diagnose (:type %)) effs))
+        (notify-ui-listeners!))
+      effs)))
 
 (declare hydrate-browser-live-mldsa65!)
 
@@ -1949,21 +1945,21 @@
                                            :dial-peer-key peer-pk
                                            :session-id sid
                                            :generation my-gen}
-                                effs-box (volatile! [])]
-                            (swap! node-atom
-                                   (fn [st]
-                                     (let [cur (or (:p2p-channels st) {})
-                                           order (or (::p2p-order (meta cur)) (vec (keys cur)))
-                                           [reg' effs] (state-root/admit-bounded-peer
-                                                        {:entries cur :order order}
-                                                        peer-pk
-                                                        new-entry
-                                                        {:max-peers state-root/default-max-p2p-peers
-                                                         :registry-name :shell/p2p-channels})]
-                                       (vreset! effs-box effs)
-                                       (assoc st :p2p-channels (with-meta (:entries reg') {::p2p-order (:order reg')})))))
+                                effs (state-root/swap-transition!
+                                      node-atom
+                                      (fn [st]
+                                        (let [cur (or (:p2p-channels st) {})
+                                              order (or (::p2p-order (meta cur)) (vec (keys cur)))
+                                              [reg' fx] (state-root/admit-bounded-peer
+                                                         {:entries cur :order order}
+                                                         peer-pk
+                                                         new-entry
+                                                         {:max-peers state-root/default-max-p2p-peers
+                                                          :registry-name :shell/p2p-channels})]
+                                          [(assoc st :p2p-channels (with-meta (:entries reg') {::p2p-order (:order reg')}))
+                                           fx])))]
                             (kernel-exec/exec-effects!
-                             @effs-box
+                             effs
                              {:close-peer #(when (:error (browser/close-p2p-channel-and-transport! (:entry %)))
                                              (swap! node-atom update :light-state hub-common/bump-diag :p2p-transport-close-failed))
                               :diagnose #(swap! node-atom update :light-state hub-common/bump-diag (:reason %))})
@@ -2052,15 +2048,15 @@
                         (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                         (when (deref-safe node-atom)
                           (inc-ls-diag! node-atom :wire-rpc-timeout)
-                          (let [redial-box (volatile! false)]
-                            (swap! browser-runtime-atom
-                                   (fn [rt]
-                                     (let [res (browser/record-peer-rpc-timeout
-                                                (get-in rt [:pending-wire-rpcs :peer-timeouts])
-                                                peer-id)]
-                                       (vreset! redial-box (true? (:redial? res)))
-                                       (assoc-in rt [:pending-wire-rpcs :peer-timeouts] (:counts res)))))
-                            (when (and @redial-box
+                          (let [redial? (state-root/swap-transition!
+                                         browser-runtime-atom
+                                         (fn [rt]
+                                           (let [res (browser/record-peer-rpc-timeout
+                                                      (get-in rt [:pending-wire-rpcs :peer-timeouts])
+                                                      peer-id)]
+                                             [(assoc-in rt [:pending-wire-rpcs :peer-timeouts] (:counts res))
+                                              (true? (:redial? res))])))]
+                            (when (and redial?
                                        (not (:user-disconnected? @node-atom))
                                        (= :open (get-in @node-atom [:mesh-conns :peers peer-id :phase])))
                               (inc-ls-diag! node-atom :rpc-timeout-redial-triggered)
@@ -2137,13 +2133,13 @@
                               path (:path eff)
                               commit!
                               (fn [outcome]
-                                (let [proj-box (volatile! nil)
-                                      iso-ts (.toISOString (js/Date.))
-                                      now-ms (.now js/Date)]
-                                  (swap! node-atom #(let [proj (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
-                                                      (vreset! proj-box proj)
-                                                      (:node proj)))
-                                  (when-let [proj @proj-box]
+                                (let [iso-ts (.toISOString (js/Date.))
+                                      now-ms (.now js/Date)
+                                      proj (state-root/swap-transition!
+                                            node-atom
+                                            #(let [p (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
+                                               [(:node p) p]))]
+                                  (when proj
                                     (doseq [ev (:browser-events proj)] (emit-browser-event! node-atom ev))
                                     (when-let [diag (:diagnose-event proj)] (emit-diagnose-event! node-atom diag))
                                     (persist-node-state! @node-atom)
@@ -2355,20 +2351,19 @@
 
 (defn- dispatch-redial-event!
   [node-atom ev dial-validator-fn]
-  (let [effs-box (volatile! [])
-        vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")]
-    (swap! node-atom
-           (fn [st]
-             (let [r0 (or (:redial-state st)
-                          (browser/initial-redial-state
-                           {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
-                            :visibility-state vis-str
-                            :dial-timeout-ms browser/default-redial-dial-timeout-ms
-                            :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms}))
-                   [r1 effs] (browser/transition-redial r0 ev)]
-               (vreset! effs-box effs)
-               (assoc st :redial-state r1))))
-    (doseq [eff @effs-box]
+  (let [vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")
+        effs (state-root/swap-transition!
+              node-atom
+              (fn [st]
+                (let [r0 (or (:redial-state st)
+                             (browser/initial-redial-state
+                              {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                               :visibility-state vis-str
+                               :dial-timeout-ms browser/default-redial-dial-timeout-ms
+                               :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms}))
+                      [r1 fx] (browser/transition-redial r0 ev)]
+                  [(assoc st :redial-state r1) fx])))]
+    (doseq [eff effs]
       (case (:type eff)
         :start-dial
         (when-let [ncfg (or (ls-get node-atom :bootstrap :nodes (keyword (:peer-id eff)))
@@ -5454,16 +5449,15 @@
     (let [node @na
           guard-and-commit!
           (fn [candidate fallback-to-existing?]
-            (let [win (volatile! nil)]
-              (swap! na (fn [curr]
-                          (let [chk (browser/guard-browser-live-mldsa65-node
-                                     curr (if fallback-to-existing? (or (:live-mldsa65 curr) candidate) candidate))]
-                            (vreset! win chk)
-                            (:node chk))))
-              (let [chk @win]
-                (when-let [d (and (not (:ok? chk)) (:diagnose chk))]
-                  (try (emit-browser-event! na (assoc d :type "diagnose" :timestamp-ms (.now js/Date))) (catch :default _ nil)))
-                (:live chk))))
+            (let [chk (state-root/swap-transition!
+                       na
+                       (fn [curr]
+                         (let [c (browser/guard-browser-live-mldsa65-node
+                                  curr (if fallback-to-existing? (or (:live-mldsa65 curr) candidate) candidate))]
+                           [(:node c) c])))]
+              (when-let [d (and (not (:ok? chk)) (:diagnose chk))]
+                (try (emit-browser-event! na (assoc d :type "diagnose" :timestamp-ms (.now js/Date))) (catch :default _ nil)))
+              (:live chk)))
           live (if-let [existing (:live-mldsa65 node)]
                  (guard-and-commit! existing true)
                  (when-let [provider (active-browser-key-provider node)]
@@ -6398,24 +6392,25 @@
                                           :ordered-chunks []
                                           :done? false})]
                          (letfn [(finish! [res-obj]
-                                   (let [was-done? (volatile! true)]
-                                     (swap! browser-runtime-atom
-                                            (fn [rt]
-                                              (let [cur (get-in rt [:artifact-fetches fetch-id])]
-                                                (vreset! was-done? (or (nil? cur) (true? (:done? cur))))
-                                                (update rt :artifact-fetches dissoc fetch-id))))
-                                     (when-not @was-done?
+                                   (let [was-done?
+                                         (state-root/swap-transition!
+                                          browser-runtime-atom
+                                          (fn [rt]
+                                            (let [cur (get-in rt [:artifact-fetches fetch-id])]
+                                              [(update rt :artifact-fetches dissoc fetch-id)
+                                               (or (nil? cur) (true? (:done? cur)))])))]
+                                     (when-not was-done?
                                        (resolve res-obj))))
                                  (record-pool-event! [ev]
-                                   (let [effs-box (volatile! [])]
-                                     (swap! browser-runtime-atom
-                                            (fn [rt]
-                                              (if-let [cur (get-in rt [:artifact-fetches fetch-id])]
-                                                (let [[p' effs] (relay-pool/transition (:pool cur) ev)]
-                                                  (vreset! effs-box effs)
-                                                  (assoc-in rt [:artifact-fetches fetch-id :pool] p'))
-                                                rt)))
-                                     (doseq [d @effs-box] (emit-diag! d))))
+                                   (let [effs
+                                         (state-root/swap-transition!
+                                          browser-runtime-atom
+                                          (fn [rt]
+                                            (if-let [cur (get-in rt [:artifact-fetches fetch-id])]
+                                              (let [[p' fx] (relay-pool/transition (:pool cur) ev)]
+                                                [(assoc-in rt [:artifact-fetches fetch-id :pool] p') fx])
+                                              [rt []])))]
+                                     (doseq [d effs] (emit-diag! d))))
                                  (dispatch-ev! [ev]
                                    (let [[ns next-effs] (chunk-fetch/transition (:st @fetch-atom) ev)]
                                      (swap! fetch-atom assoc :st ns)

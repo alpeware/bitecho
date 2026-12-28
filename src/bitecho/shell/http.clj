@@ -1083,12 +1083,10 @@
 
 (defn- swap-state-result!
   "Atomically swaps `a` with pure state-plus-result step function `(f st) -> {:state st' ...}`
-   and returns the winning step map. Under JVM `swap!` CAS retries, the `volatile!` result box
-   is overwritten on each replay, so `f` MUST be strictly pure and side-effect-free."
+   and returns the winning step map. Under JVM `swap!` CAS retries, `f` MUST be strictly pure
+   and side-effect-free."
   [a f]
-  (let [box (volatile! nil)]
-    (swap! a (fn [st] (let [r (f st)] (vreset! box r) (:state r))))
-    @box))
+  (state-root/swap-transition! a (fn [st] (let [r (f st)] [(:state r) r]))))
 
 (defn- read-jvm-config-blob-utf8
   "Reads an immutable local blob by CID as UTF-8 string for `resolve-public-config-asset-cids-cached`."
@@ -1343,13 +1341,11 @@
 (defn- record-http-env2-metric!
   "Atomically applies a server Envelope v2 metric event to `relay-atom`, returning detailed outcome."
   [relay-atom ev pol]
-  (let [box (volatile! nil)]
-    (swap! relay-atom
-           (fn [st]
-             (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics st) ev pol)]
-               (vreset! box det)
-               (assoc st :env2-metrics (:metrics det)))))
-    @box))
+  (state-root/swap-transition!
+   relay-atom
+   (fn [st]
+     (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics st) ev pol)]
+       [(assoc st :env2-metrics (:metrics det)) det]))))
 
 (defn- handle-relay-send
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
@@ -2310,10 +2306,7 @@
                                         #(server-shared/ingest-artifact-envelope!
                                           (fn [ev] (infra/submit-event! subnet-runtime ev))
                                           (:default-sender subnet-runtime) %1 %2))
-                          :reduce-relay! (fn [ev]
-                                           (let [r-box (volatile! nil)]
-                                             (swap! relay-atom #(let [r (relay/reduce-relay % ev)] (vreset! r-box r) (:state r)))
-                                             @r-box))
+                          :reduce-relay! #(swap-state-result! relay-atom (fn [st] (relay/reduce-relay st %)))
                           :on-replicate-hex! #(replicate-relay-request!
                                                config "/relay/v1/send"
                                                (.getBytes (str "{\"envelope_hex\":\"" % "\"}") StandardCharsets/UTF_8))

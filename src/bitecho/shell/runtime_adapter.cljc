@@ -252,12 +252,11 @@
          (swap [_ f a b] (sw f a b))
          (swap [_ f x y args] (apply sw f x y args))
          (compareAndSet [_ o n]
-           (let [ok? (volatile! false)]
-             (swap! root-atom
-                    #(if (= (get-in % p) o)
-                       (do (vreset! ok? true) (assoc-in % p n))
-                       (do (vreset! ok? false) %)))
-             @ok?)))
+           (kernel-exec/swap-transition!
+            root-atom
+            #(if (= (get-in % p) o)
+               [(assoc-in % p n) true]
+               [% false]))))
        :cljs
        (reify
          IDeref
@@ -325,25 +324,19 @@
 (defn step-atom-pair!
   "Applies a pure `[st' res]` transition function `f` atomically to `a` and returns `res`."
   [a f]
-  (let [box (volatile! nil)]
-    (swap! a (fn [st]
-               (let [[st' r] (f st)]
-                 (vreset! box r)
-                 st')))
-    @box))
+  (kernel-exec/swap-transition! a f))
 
 (defn step-atom-in!
   "Applies a pure `[v' res]` transition function `f` atomically at nested `path` inside `a`
    and returns `res`. `f` MUST be pure and side-effect-free because JVM `swap!` may retry `f`
    on concurrent CAS contention."
   [a path f]
-  (let [p (vec path)
-        box (volatile! nil)]
-    (swap! a (fn [st]
-               (let [[v' r] (f (get-in st p))]
-                 (vreset! box r)
-                 (assoc-in st p v'))))
-    @box))
+  (let [p (vec path)]
+    (kernel-exec/swap-transition!
+     a
+     (fn [st]
+       (let [[v' r] (f (get-in st p))]
+         [(assoc-in st p v') r])))))
 
 (defn acquire-serve-lock!
   "Shared cross-platform OS-atomic single-instance `serve.lock` state-machine runner

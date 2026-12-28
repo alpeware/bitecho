@@ -583,16 +583,14 @@
     (let [path-key (str state-file)
           step-writer!
           (fn [ev]
-            (let [effs-box (volatile! [])]
-              (swap! jvm-light-runtime-atom
-                     update-in [:state-writers path-key]
-                     (fn [wst]
-                       (let [[wst' effs] (snap/transition-writer
-                                          (or wst (snap/init-writer-state {:node-id "light-node"}))
-                                          ev)]
-                         (vreset! effs-box effs)
-                         wst')))
-              @effs-box))
+            (state-root/swap-transition!
+             jvm-light-runtime-atom
+             (fn [rt]
+               (let [[wst' effs] (snap/transition-writer
+                                  (or (get-in rt [:state-writers path-key])
+                                      (snap/init-writer-state {:node-id "light-node"}))
+                                  ev)]
+                 [(assoc-in rt [:state-writers path-key] wst') effs]))))
           run-writer!
           (fn run-writer! [effects]
             (kernel-exec/exec-writer-effects!
@@ -834,60 +832,60 @@
   ([state-atom eff-verb cmd-map relay-urls rpc-opts]
    (let [id (:identity rpc-opts)
          rpc-pk (or (:pubkey-hex rpc-opts) (:pubkey rpc-opts) (:pubkey-hex id) (:pubkey id))
-         rpc-sk (or (:privkey-bytes rpc-opts) (:privkey-bytes id))
-         out (volatile! nil)]
-     (ln-shared/hydrate-pointer-readthrough!
-      state-atom eff-verb cmd-map relay-urls
-      {:url-encode #(java.net.URLEncoder/encode (str %) "UTF-8")
-       :bytes-pred bytes?
-       :parse-json json/read-str
-       :get-string! (fn [url path sub timeout-ms on-str]
-                      (let [resp (try (send-jvm-signed-get! @shared-http11-client state-atom url rpc-pk rpc-sk path sub timeout-ms (HttpResponse$BodyHandlers/ofString))
-                                      (catch Exception _ nil))]
-                        (on-str (when (and resp (= 200 (.statusCode resp))) (.body resp)))))
-       :get-bytes! (fn [url path sub timeout-ms on-bytes]
-                     (let [resp (try (send-jvm-signed-get! @shared-http11-client state-atom url rpc-pk rpc-sk path sub timeout-ms (HttpResponse$BodyHandlers/ofByteArray))
-                                     (catch Exception _ nil))]
-                       (on-bytes (if (and resp (= 200 (.statusCode resp)))
-                                   {:ok? true :bytes (.body resp)}
-                                   {:ok? false}))))}
-      #(vreset! out %))
-     @out)))
+         rpc-sk (or (:privkey-bytes rpc-opts) (:privkey-bytes id))]
+     (call-sync-cb!
+      (fn [done]
+        (ln-shared/hydrate-pointer-readthrough!
+         state-atom eff-verb cmd-map relay-urls
+         {:url-encode #(java.net.URLEncoder/encode (str %) "UTF-8")
+          :bytes-pred bytes?
+          :parse-json json/read-str
+          :get-string! (fn [url path sub timeout-ms on-str]
+                         (let [resp (try (send-jvm-signed-get! @shared-http11-client state-atom url rpc-pk rpc-sk path sub timeout-ms (HttpResponse$BodyHandlers/ofString))
+                                         (catch Exception _ nil))]
+                           (on-str (when (and resp (= 200 (.statusCode resp))) (.body resp)))))
+          :get-bytes! (fn [url path sub timeout-ms on-bytes]
+                        (let [resp (try (send-jvm-signed-get! @shared-http11-client state-atom url rpc-pk rpc-sk path sub timeout-ms (HttpResponse$BodyHandlers/ofByteArray))
+                                        (catch Exception _ nil))]
+                          (on-bytes (if (and resp (= 200 (.statusCode resp)))
+                                      {:ok? true :bytes (.body resp)}
+                                      {:ok? false}))))}
+         done))))))
 
 (defn replicate-published-pointer!
   "D2 / BIP-037 Wave 2 #1 + FIX-JVM-REPLICATE-PUBLISHED-POINTER-STORAGE-RPC (JVM):
    Replicates a locally published `anchor-subnet` or `capability-publish` signed pointer + blob
    via `ln-shared/replicate-published-pointer!`."
   [state-atom eff-verb res relay-url]
-  (let [out (volatile! nil)]
-    (ln-shared/replicate-published-pointer!
-     state-atom eff-verb res relay-url
-     {:bytes-pred bytes?
-      :send-http-rpc! jvm-http-rpc-sender!
-      :synced-epoch-fn synced-epoch-from-state
-      :post-legacy-blob!
-      (fn [url ^bytes bs hdrs on-b]
-        (on-b (try
-                (let [b-bldr (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofMillis 15000)))
-                      _ (doseq [[k v] hdrs] (.header b-bldr (str k) (str v)))
-                      resp (.send ^HttpClient @shared-http11-client
-                                  (-> b-bldr (.POST (HttpRequest$BodyPublishers/ofByteArray bs)) (.build))
-                                  (HttpResponse$BodyHandlers/ofString))]
-                  {:status (.statusCode resp) :body (.body resp)})
-                (catch Exception e {:status nil :body (.getMessage e)}))))
-      :post-legacy-pointer!
-      (fn [url ptr-edn on-p]
-        (on-p (try
-                (let [p-req (-> (HttpRequest/newBuilder (URI/create url))
-                                (.timeout (Duration/ofMillis 15000))
-                                (.header "Content-Type" "application/edn")
-                                (.POST (HttpRequest$BodyPublishers/ofString ptr-edn))
-                                (.build))
-                      resp (.send ^HttpClient @shared-http11-client p-req (HttpResponse$BodyHandlers/ofString))]
-                  {:status (.statusCode resp) :body (.body resp)})
-                (catch Exception e {:status nil :body (.getMessage e)}))))}
-     #(vreset! out %))
-    @out))
+  (call-sync-cb!
+   (fn [done]
+     (ln-shared/replicate-published-pointer!
+      state-atom eff-verb res relay-url
+      {:bytes-pred bytes?
+       :send-http-rpc! jvm-http-rpc-sender!
+       :synced-epoch-fn synced-epoch-from-state
+       :post-legacy-blob!
+       (fn [url ^bytes bs hdrs on-b]
+         (on-b (try
+                 (let [b-bldr (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofMillis 15000)))
+                       _ (doseq [[k v] hdrs] (.header b-bldr (str k) (str v)))
+                       resp (.send ^HttpClient @shared-http11-client
+                                   (-> b-bldr (.POST (HttpRequest$BodyPublishers/ofByteArray bs)) (.build))
+                                   (HttpResponse$BodyHandlers/ofString))]
+                   {:status (.statusCode resp) :body (.body resp)})
+                 (catch Exception e {:status nil :body (.getMessage e)}))))
+       :post-legacy-pointer!
+       (fn [url ptr-edn on-p]
+         (on-p (try
+                 (let [p-req (-> (HttpRequest/newBuilder (URI/create url))
+                                 (.timeout (Duration/ofMillis 15000))
+                                 (.header "Content-Type" "application/edn")
+                                 (.POST (HttpRequest$BodyPublishers/ofString ptr-edn))
+                                 (.build))
+                       resp (.send ^HttpClient @shared-http11-client p-req (HttpResponse$BodyHandlers/ofString))]
+                   {:status (.statusCode resp) :body (.body resp)})
+                 (catch Exception e {:status nil :body (.getMessage e)}))))}
+      done))))
 
 (defn- post-jvm-json-15s!
   [url body-map done]
@@ -1241,42 +1239,46 @@
                       "error" (name (or (:error mig) :passphrase-required))}}))
 
       "rotate-principal"
-      (let [state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))
-            out (volatile! nil)]
-        (ln-shared/handle-rotate-principal!
-         cmd-map state-atom (assoc identity :key-provider kp) relay-url opts
-         {:resolve-passphrase! identity/resolve-keystore-passphrase!
-          :ensure-enc-file! (fn []
-                              (let [id-dir (io/file state-dir "identity")]
-                                (.mkdirs id-dir)
-                                (.getAbsolutePath (io/file id-dir "keystore.enc.edn"))))
-          :file-exists? #(.exists (io/file %))
-          :read-utf8! #(slurp (io/file %))
-          :write-sealed-and-reopen! (fn [enc-path ks-opts]
-                                      (let [sealed (kp/seal-keystore-edn ks-opts)]
-                                        (jvm-shell/write-atomic-fsync! enc-path (.getBytes (pr-str sealed) "UTF-8"))
-                                        (try (kp/open-keystore-edn (edn/read-string (slurp (io/file enc-path))) (:passphrase ks-opts))
-                                             (catch Exception _ nil))))
-          :submit-envelope! (fn [rurl env done]
-                              (let [r (try (submit-relay-envelope! rurl env {:timeout-ms 5000}) (catch Exception _ nil))]
-                                (done (boolean (and (map? r) (or (true? (:ok r)) (true? (get r "ok"))))))))
-          :format-error (fn [detail] {"ok" false "cmd" "rotate-principal" "error" "keystore-unlock-failed" "detail" detail})
-          :jvm-cmd-format? true}
-         #(vreset! out (select-keys % [:state :response])))
-        @out)
+      (let [state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))]
+        (select-keys
+         (call-sync-cb!
+          (fn [done]
+            (ln-shared/handle-rotate-principal!
+             cmd-map state-atom (assoc identity :key-provider kp) relay-url opts
+             {:resolve-passphrase! identity/resolve-keystore-passphrase!
+              :ensure-enc-file! (fn []
+                                  (let [id-dir (io/file state-dir "identity")]
+                                    (.mkdirs id-dir)
+                                    (.getAbsolutePath (io/file id-dir "keystore.enc.edn"))))
+              :file-exists? #(.exists (io/file %))
+              :read-utf8! #(slurp (io/file %))
+              :write-sealed-and-reopen! (fn [enc-path ks-opts]
+                                          (let [sealed (kp/seal-keystore-edn ks-opts)]
+                                            (jvm-shell/write-atomic-fsync! enc-path (.getBytes (pr-str sealed) "UTF-8"))
+                                            (try (kp/open-keystore-edn (edn/read-string (slurp (io/file enc-path))) (:passphrase ks-opts))
+                                                 (catch Exception _ nil))))
+              :submit-envelope! (fn [rurl env done-sub]
+                                  (let [r (try (submit-relay-envelope! rurl env {:timeout-ms 5000}) (catch Exception _ nil))]
+                                    (done-sub (boolean (and (map? r) (or (true? (:ok r)) (true? (get r "ok"))))))))
+              :format-error (fn [detail] {"ok" false "cmd" "rotate-principal" "error" "keystore-unlock-failed" "detail" detail})
+              :jvm-cmd-format? true}
+             done)))
+         [:state :response]))
 
       ("provision-kem-keys" "rotate-kem-keys")
-      (let [state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))
-            out (volatile! nil)]
-        (ln-shared/handle-provision-or-rotate-kem-keys!
-         verb cmd-map state-atom identity opts
-         {:resolve-passphrase! identity/resolve-keystore-passphrase!
-          :enc-file-path #(.getAbsolutePath (io/file state-dir "identity" "keystore.enc.edn"))
-          :file-exists? #(.exists (io/file %))
-          :read-utf8! #(slurp (io/file %))
-          :write-utf8-atomic! #(jvm-shell/write-atomic-fsync! (str %1) (.getBytes ^String %2 "UTF-8"))}
-         #(vreset! out (select-keys % [:state :response])))
-        @out)
+      (let [state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))]
+        (select-keys
+         (call-sync-cb!
+          (fn [done]
+            (ln-shared/handle-provision-or-rotate-kem-keys!
+             verb cmd-map state-atom identity opts
+             {:resolve-passphrase! identity/resolve-keystore-passphrase!
+              :enc-file-path #(.getAbsolutePath (io/file state-dir "identity" "keystore.enc.edn"))
+              :file-exists? #(.exists (io/file %))
+              :read-utf8! #(slurp (io/file %))
+              :write-utf8-atomic! #(jvm-shell/write-atomic-fsync! (str %1) (.getBytes ^String %2 "UTF-8"))}
+             done)))
+         [:state :response]))
       nil)))
 
 (defn- apply-jvm-startup-diagnostics!
@@ -1466,20 +1468,20 @@
 (def query-validator-chain-state!
   "Dials a single validator node over Port 5010/DTLS via `ln-shared/dial-validator-oneshot-dc!`."
   (fn [identity node pubkey privkey-bytes opts]
-    (let [nonce (or (:nonce opts) (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID)))
-          out (volatile! nil)]
-      (ln-shared/dial-validator-oneshot-dc!
-       identity node opts
-       (jvm-oneshot-dc-io
-        (fn [client-node deliver-fn]
-          (ln-shared/make-chain-state-query-callbacks
-           client-node identity pubkey privkey-bytes nonce deliver-fn
-           {:api-send! api/send! :bytes-pred bytes?
-            :env2-wrap-opts (ln-shared/build-outbound-env2-opts
-                             (:state-atom opts) identity opts
-                             {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
-       #(vreset! out %))
-      @out)))
+    (let [nonce (or (:nonce opts) (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID)))]
+      (call-sync-cb!
+       (fn [done]
+         (ln-shared/dial-validator-oneshot-dc!
+          identity node opts
+          (jvm-oneshot-dc-io
+           (fn [client-node deliver-fn]
+             (ln-shared/make-chain-state-query-callbacks
+              client-node identity pubkey privkey-bytes nonce deliver-fn
+              {:api-send! api/send! :bytes-pred bytes?
+               :env2-wrap-opts (ln-shared/build-outbound-env2-opts
+                                (:state-atom opts) identity opts
+                                {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
+          done))))))
 
 (def fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for nickname under domain via `ln-shared/*`."
@@ -1552,19 +1554,19 @@
 (def query-validator-statusz!
   "Dials a single validator/relay node over Port 5010/DTLS on JVM via `ln-shared/dial-validator-oneshot-dc!`."
   (fn [identity node req opts]
-    (let [out (volatile! nil)]
-      (ln-shared/dial-validator-oneshot-dc!
-       identity node opts
-       (jvm-oneshot-dc-io
-        (fn [client-node deliver-fn]
-          (ln-shared/make-statusz-query-callbacks
-           client-node identity req deliver-fn
-           {:api-send! api/send! :bytes-pred bytes?
-            :env2-wrap-opts (ln-shared/build-outbound-env2-opts
-                             (:state-atom opts) identity opts
-                             {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
-       #(vreset! out %))
-      @out)))
+    (call-sync-cb!
+     (fn [done]
+       (ln-shared/dial-validator-oneshot-dc!
+        identity node opts
+        (jvm-oneshot-dc-io
+         (fn [client-node deliver-fn]
+           (ln-shared/make-statusz-query-callbacks
+            client-node identity req deliver-fn
+            {:api-send! api/send! :bytes-pred bytes?
+             :env2-wrap-opts (ln-shared/build-outbound-env2-opts
+                              (:state-atom opts) identity opts
+                              {:peer-id (or (:id node) (:peer-id opts) (:relay-url opts) (:http-url opts))})})))
+        done)))))
 
 (def query-statusz!
   "Wire-first `:statusz` RPC query on JVM delegating to `ln-shared/query-statusz-with-validator!`."
@@ -1719,12 +1721,12 @@
           (cb (if all-ok?
                 true
                 (or first-err false)))
-          (let [res-box (volatile! nil)
-                _ (try
-                    (sfn (first rem) #(vreset! res-box %))
-                    (catch clojure.lang.ArityException _
-                      (vreset! res-box {:ok? (boolean (sfn (first rem)))})))
-                res @res-box
+          (let [res (call-sync-cb!
+                     (fn [done]
+                       (try
+                         (sfn (first rem) done)
+                         (catch clojure.lang.ArityException _
+                           (done {:ok? (boolean (sfn (first rem)))})))))
                 ok? (if (map? res) (true? (:ok? res)) (true? res))
                 perm? (and (map? res) (true? (:permanent? res)))]
             (if (and (not ok?) perm?)
@@ -2091,16 +2093,11 @@
   "BIP-028 Phase 3: Bounded FIFO (max 512) admission into light-node `peer-ice-pwds`."
   [pwds-atom ufrag pwd owner state-atom]
   (when pwds-atom
-    (let [diags-ref (volatile! [])]
-      (swap! pwds-atom
-             (fn [cur]
-               (let [[pwds' effs]
-                     (core-infra/put-bounded-peer-ice-pwd cur ufrag pwd owner 512)]
-                 (vreset! diags-ref effs)
-                 pwds')))
-      (doseq [d @diags-ref]
-        (when (and state-atom (:reason d))
-          (ln-shared/inc-diag! state-atom (:reason d)))))))
+    (doseq [d (state-root/swap-transition!
+               pwds-atom
+               #(core-infra/put-bounded-peer-ice-pwd % ufrag pwd owner 512))]
+      (when (and state-atom (:reason d))
+        (ln-shared/inc-diag! state-atom (:reason d))))))
 
 (defn sanitize-p2p-diagnostic-info
   "Pure Wave 14A sanitizer ensuring zero raw IPv4/IPv6 addresses enter JVM P2P/STUN diagnostics."
@@ -2212,39 +2209,39 @@
      (let [state-atom (:state-atom opts)
            rng (SecureRandom.)
            eff-opts (assoc opts :timeout-ms (int (max 50 (schema/long0 (:timeout-ms opts) 1500))))
-           out (volatile! nil)]
-       (ln-shared/probe-stun-srflx!
-        stun-servers eff-opts
-        {:probe-one!
-         (fn [{:keys [host port]} timeout-ms on-one]
-           (on-one
-            (try
-              (let [tx-id (byte-array 12)
-                    _ (.nextBytes rng tx-id)
-                    req-bytes ^bytes (stun-proto/encode-binding-request tx-id)]
-                (with-open [sock (DatagramSocket.)]
-                  (.setSoTimeout sock (int timeout-ms))
-                  (let [addr (InetAddress/getByName (str host))
-                        send-pkt (DatagramPacket. req-bytes (alength req-bytes) addr (int port))
-                        recv-buf (byte-array 512)
-                        recv-pkt (DatagramPacket. recv-buf (alength recv-buf))]
-                    (.send sock send-pkt)
-                    (.receive sock recv-pkt)
-                    (let [resp-bytes (Arrays/copyOf (.getData recv-pkt) (.getLength recv-pkt))
-                          dec-res (stun-proto/decode-binding-response resp-bytes tx-id)]
-                      (if (:ok? dec-res)
-                        (assoc dec-res :server {:port (int port)})
-                        {:ok? false :error (or (:error dec-res) :stun-invalid-response)})))))
-              (catch Exception _ {:ok? false :error :stun-timeout}))))
-         :on-all-failed!
-         (fn [n]
-           (when state-atom
-             (record-conn-diagnostic! state-atom :stun-gather-failed
-                                      (sanitize-p2p-diagnostic-info {:servers n}))))}
-        (fn [res]
-          (when cb (cb res))
-          (vreset! out res)))
-       @out))))
+           res (call-sync-cb!
+                (fn [done]
+                  (ln-shared/probe-stun-srflx!
+                   stun-servers eff-opts
+                   {:probe-one!
+                    (fn [{:keys [host port]} timeout-ms on-one]
+                      (on-one
+                       (try
+                         (let [tx-id (byte-array 12)
+                               _ (.nextBytes rng tx-id)
+                               req-bytes ^bytes (stun-proto/encode-binding-request tx-id)]
+                           (with-open [sock (DatagramSocket.)]
+                             (.setSoTimeout sock (int timeout-ms))
+                             (let [addr (InetAddress/getByName (str host))
+                                   send-pkt (DatagramPacket. req-bytes (alength req-bytes) addr (int port))
+                                   recv-buf (byte-array 512)
+                                   recv-pkt (DatagramPacket. recv-buf (alength recv-buf))]
+                               (.send sock send-pkt)
+                               (.receive sock recv-pkt)
+                               (let [resp-bytes (Arrays/copyOf (.getData recv-pkt) (.getLength recv-pkt))
+                                     dec-res (stun-proto/decode-binding-response resp-bytes tx-id)]
+                                 (if (:ok? dec-res)
+                                   (assoc dec-res :server {:port (int port)})
+                                   {:ok? false :error (or (:error dec-res) :stun-invalid-response)})))))
+                         (catch Exception _ {:ok? false :error :stun-timeout}))))
+                    :on-all-failed!
+                    (fn [n]
+                      (when state-atom
+                        (record-conn-diagnostic! state-atom :stun-gather-failed
+                                                 (sanitize-p2p-diagnostic-info {:servers n}))))}
+                   done)))]
+       (when cb (cb res))
+       res))))
 
 (defn- fetch-relay-pointer-seq-result
   ([raw-relay-url raw-path]
@@ -2413,57 +2410,57 @@
   [cmd-map state-atom identity relay-url]
   (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 15)) (.build))
         blob-signer (or (:privkey-bytes identity)
-                        (when-let [kprov (:key-provider identity)] #(kp/sign kprov %)))
-        out (volatile! nil)]
-    (ln-shared/handle-artifact-put-chunked!
-     cmd-map state-atom identity relay-url
-     {:bytes-pred bytes?
-      :send-http-rpc! jvm-http-rpc-sender!
-      :resolve-pointer-seq chunk-const/resolve-chunked-pointer-seq
-      :schedule-retry! (fn [ms f] (Thread/sleep (long ms)) (f))
-      :utf8->bytes fressian/utf8->bytes
-      :basename #(.getName (io/file %))
-      :file-info (fn [p]
-                   (let [f (io/file p)]
-                     (if (.exists f)
-                       {:exists? true :total-bytes (.length f) :basename (.getName f)}
-                       {:exists? false})))
-      :upload-legacy-blob! (fn [base-url ^bytes raw-bytes ct cid max-r owner-pk cb]
-                             (cb (jvm-upload-blob-with-retry! client base-url raw-bytes ct cid max-r blob-signer owner-pk)))
-      :post-legacy-pointer! (fn [base-url ptr on-ptr-done!]
-                              (let [preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
-                                             (.timeout (Duration/ofSeconds 15))
-                                             (.header "Content-Type" "application/edn")
-                                             (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
-                                             (.build))
-                                    pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
-                                (if (= 200 (.statusCode pres))
-                                  (on-ptr-done! {:ok? true})
-                                  (on-ptr-done! {:ok? false :status (.statusCode pres) :detail (.body pres)}))))
-      :upload-chunks!
-      (fn [{:keys [file-path slices upload-one!]} on-chunks-done!]
-        (let [total-md (java.security.MessageDigest/getInstance "SHA-256")]
-          (with-open [raf (RandomAccessFile. (io/file file-path) "r")]
-            (let [up-res
-                  (try
-                    (loop [remaining slices acc []]
-                      (if (empty? remaining)
-                        {:ok? true :total-sha256 (fressian/bytes->hex (.digest total-md)) :chunks acc}
-                        (let [{:keys [index offset size]} (first remaining)
-                              buf (byte-array size)]
-                          (.seek raf offset)
-                          (.readFully raf buf)
-                          (.update total-md buf)
-                          (let [ch-cid (fressian/bytes->hex (crypto/sha256 buf))
-                                ures (call-sync-cb! #(upload-one! buf "application/octet-stream" ch-cid %))]
-                            (if-not (:ok? ures)
-                              {:ok? false :error "chunk-upload-failed" :detail (:error ures)
-                               :extra {"chunk_index" index "chunk_cid" ch-cid}}
-                              (recur (rest remaining) (conj acc {"index" index "cid" ch-cid "size" size})))))))
-                    (catch Exception e {:ok? false :error "file-read-failed" :detail (.getMessage e)}))]
-              (on-chunks-done! up-res)))))}
-     #(vreset! out %))
-    @out))
+                        (when-let [kprov (:key-provider identity)] #(kp/sign kprov %)))]
+    (call-sync-cb!
+     (fn [done]
+       (ln-shared/handle-artifact-put-chunked!
+        cmd-map state-atom identity relay-url
+        {:bytes-pred bytes?
+         :send-http-rpc! jvm-http-rpc-sender!
+         :resolve-pointer-seq chunk-const/resolve-chunked-pointer-seq
+         :schedule-retry! (fn [ms f] (Thread/sleep (long ms)) (f))
+         :utf8->bytes fressian/utf8->bytes
+         :basename #(.getName (io/file %))
+         :file-info (fn [p]
+                      (let [f (io/file p)]
+                        (if (.exists f)
+                          {:exists? true :total-bytes (.length f) :basename (.getName f)}
+                          {:exists? false})))
+         :upload-legacy-blob! (fn [base-url ^bytes raw-bytes ct cid max-r owner-pk cb]
+                                (cb (jvm-upload-blob-with-retry! client base-url raw-bytes ct cid max-r blob-signer owner-pk)))
+         :post-legacy-pointer! (fn [base-url ptr on-ptr-done!]
+                                 (let [preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
+                                                (.timeout (Duration/ofSeconds 15))
+                                                (.header "Content-Type" "application/edn")
+                                                (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
+                                                (.build))
+                                       pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
+                                   (if (= 200 (.statusCode pres))
+                                     (on-ptr-done! {:ok? true})
+                                     (on-ptr-done! {:ok? false :status (.statusCode pres) :detail (.body pres)}))))
+         :upload-chunks!
+         (fn [{:keys [file-path slices upload-one!]} on-chunks-done!]
+           (let [total-md (java.security.MessageDigest/getInstance "SHA-256")]
+             (with-open [raf (RandomAccessFile. (io/file file-path) "r")]
+               (let [up-res
+                     (try
+                       (loop [remaining slices acc []]
+                         (if (empty? remaining)
+                           {:ok? true :total-sha256 (fressian/bytes->hex (.digest total-md)) :chunks acc}
+                           (let [{:keys [index offset size]} (first remaining)
+                                 buf (byte-array size)]
+                             (.seek raf offset)
+                             (.readFully raf buf)
+                             (.update total-md buf)
+                             (let [ch-cid (fressian/bytes->hex (crypto/sha256 buf))
+                                   ures (call-sync-cb! #(upload-one! buf "application/octet-stream" ch-cid %))]
+                               (if-not (:ok? ures)
+                                 {:ok? false :error "chunk-upload-failed" :detail (:error ures)
+                                  :extra {"chunk_index" index "chunk_cid" ch-cid}}
+                                 (recur (rest remaining) (conj acc {"index" index "cid" ch-cid "size" size})))))))
+                       (catch Exception e {:ok? false :error "file-read-failed" :detail (.getMessage e)}))]
+                 (on-chunks-done! up-res)))))}
+        done)))))
 
 (defn handle-jvm-artifact-get-chunked!
   "BIP-044 / BIP-017a JVM light-node handler for `artifact-get-chunked`
@@ -2477,57 +2474,57 @@
                           (let [resp (send-jvm-signed-get! client state-atom url id-pk id-sk path sub timeout-ms
                                                            (HttpResponse$BodyHandlers/ofByteArray))]
                             {:status (.statusCode resp) :bytes (.body resp)})
-                          (catch Exception e {:status 0 :error (.getMessage e)}))))
-        out (volatile! nil)]
-    (ln-shared/handle-artifact-get-chunked!
-     cmd-map state-atom identity relay-url
-     {:bytes-pred bytes?
-      :send-http-rpc! jvm-http-rpc-sender!
-      :url-encode #(java.net.URLEncoder/encode (str %) "UTF-8")
-      :http-get! http-get!
-      :bytes->utf8 #(String. ^bytes % StandardCharsets/UTF_8)
-      :parse-json-bytes #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))
-      :pointer-lookup-err "pointer-not-found"
-      :missing-target-err "pointer-not-found"
-      :fetch-and-assemble!
-      (fn [{:keys [chunks expected-sha out-file fetch-blob!]} on-assembled!]
-        (let [md (java.security.MessageDigest/getInstance "SHA-256")
-              tmp-file (when out-file (io/file (str out-file ".tmp." (System/currentTimeMillis))))
-              fos-ref (volatile! nil)
-              cleanup! (fn [del?]
-                         (when-let [^java.io.FileOutputStream fos @fos-ref]
-                           (try (.close fos) (catch Exception _ nil))
-                           (vreset! fos-ref nil))
-                         (when (and del? tmp-file) (try (.delete tmp-file) (catch Exception _ nil))))]
-          (on-assembled!
-           (try
-             (when tmp-file (vreset! fos-ref (java.io.FileOutputStream. tmp-file)))
-             (let [err (loop [rem chunks]
-                         (when (seq rem)
-                           (let [ch (first rem)
-                                 cid (get ch "cid")
-                                 {:keys [ok? status bytes error]} (call-sync-cb! #(fetch-blob! cid %))]
-                             (if (and ok? bytes (= (alength ^bytes bytes) (long (get ch "size")))
-                                      (= (fressian/bytes->hex (crypto/sha256 bytes)) cid))
-                               (do (.update md ^bytes bytes)
-                                   (when-let [^java.io.FileOutputStream fos @fos-ref] (.write fos ^bytes bytes))
-                                   (recur (rest rem)))
-                               {:ok? false :error "chunk-fetch-failed" :detail error :extra {"chunk_cid" cid "status" status}}))))]
-               (cleanup! (boolean err))
-               (if err
-                 err
-                 (let [got-sha (fressian/bytes->hex (.digest md))]
-                   (if (not= got-sha expected-sha)
-                     (do (cleanup! true) {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)})
-                     (do (when tmp-file
-                           (Files/move (.toPath tmp-file) (.toPath (io/file out-file))
-                                       (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))
-                         {:ok? true :got-sha got-sha})))))
-             (catch Exception e
-               (cleanup! true)
-               {:ok? false :error "assemble-failed" :detail (.getMessage e)})))))}
-     #(vreset! out %))
-    @out))
+                          (catch Exception e {:status 0 :error (.getMessage e)}))))]
+    (call-sync-cb!
+     (fn [done]
+       (ln-shared/handle-artifact-get-chunked!
+        cmd-map state-atom identity relay-url
+        {:bytes-pred bytes?
+         :send-http-rpc! jvm-http-rpc-sender!
+         :url-encode #(java.net.URLEncoder/encode (str %) "UTF-8")
+         :http-get! http-get!
+         :bytes->utf8 #(String. ^bytes % StandardCharsets/UTF_8)
+         :parse-json-bytes #(json/read-str (String. ^bytes % StandardCharsets/UTF_8))
+         :pointer-lookup-err "pointer-not-found"
+         :missing-target-err "pointer-not-found"
+         :fetch-and-assemble!
+         (fn [{:keys [chunks expected-sha out-file fetch-blob!]} on-assembled!]
+           (let [md (java.security.MessageDigest/getInstance "SHA-256")
+                 tmp-file (when out-file (io/file (str out-file ".tmp." (System/currentTimeMillis))))
+                 fos-ref (volatile! nil)
+                 cleanup! (fn [del?]
+                            (when-let [^java.io.FileOutputStream fos @fos-ref]
+                              (try (.close fos) (catch Exception _ nil))
+                              (vreset! fos-ref nil))
+                            (when (and del? tmp-file) (try (.delete tmp-file) (catch Exception _ nil))))]
+             (on-assembled!
+              (try
+                (when tmp-file (vreset! fos-ref (java.io.FileOutputStream. tmp-file)))
+                (let [err (loop [rem chunks]
+                            (when (seq rem)
+                              (let [ch (first rem)
+                                    cid (get ch "cid")
+                                    {:keys [ok? status bytes error]} (call-sync-cb! #(fetch-blob! cid %))]
+                                (if (and ok? bytes (= (alength ^bytes bytes) (long (get ch "size")))
+                                         (= (fressian/bytes->hex (crypto/sha256 bytes)) cid))
+                                  (do (.update md ^bytes bytes)
+                                      (when-let [^java.io.FileOutputStream fos @fos-ref] (.write fos ^bytes bytes))
+                                      (recur (rest rem)))
+                                  {:ok? false :error "chunk-fetch-failed" :detail error :extra {"chunk_cid" cid "status" status}}))))]
+                  (cleanup! (boolean err))
+                  (if err
+                    err
+                    (let [got-sha (fressian/bytes->hex (.digest md))]
+                      (if (not= got-sha expected-sha)
+                        (do (cleanup! true) {:ok? false :error "total-sha256-mismatch" :detail (str got-sha "!=" expected-sha)})
+                        (do (when tmp-file
+                              (Files/move (.toPath tmp-file) (.toPath (io/file out-file))
+                                          (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))
+                            {:ok? true :got-sha got-sha})))))
+                (catch Exception e
+                  (cleanup! true)
+                  {:ok? false :error "assemble-failed" :detail (.getMessage e)})))))}
+        done)))))
 
 (defn- read-jvm-regular-path-nofollow-bounded
   "TOCTOU-hardened FileChannel/open(O_NOFOLLOW) + BasicFileAttributes + bounded read for JVM VCS IO (Axiom M2)."
@@ -3592,13 +3589,12 @@
                                  (:kem-member-keys identity)))
                     (future
                       (try
-                        (let [plan-atom (volatile! nil)]
-                          (swap! state-atom
-                                 (fn [st]
-                                   (let [p (hub-msg/plan-keybox-boot-hydration st {:now-ms (System/currentTimeMillis)})]
-                                     (vreset! plan-atom p)
-                                     (:state p))))
-                          (doseq [eff (:effects @plan-atom)]
+                        (let [plan (state-root/swap-transition!
+                                    state-atom
+                                    (fn [st]
+                                      (let [p (hub-msg/plan-keybox-boot-hydration st {:now-ms (System/currentTimeMillis)})]
+                                        [(:state p) p])))]
+                          (doseq [eff (:effects plan)]
                             (when (= :http/fetch-keybox-bundle (:op eff))
                               (try (fetch-keybox-bundle-jvm! eff identity state-atom state-file event-out effective-relay-url)
                                    (catch Exception _ nil)))))

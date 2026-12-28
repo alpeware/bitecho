@@ -1964,23 +1964,21 @@
   (fn [{:keys [transport-ip cookie ch1-hash-hex now-ms]}]
     (let [now (long (or now-ms #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
           active-cnt (long (if (fn? active-conns-fn) (or (active-conns-fn) 0) 0))
-          res-box (volatile! nil)]
-      (swap! defense-atom update :defense-state
-             (fn [dst]
-               (let [d0 (or dst (defense/init-defense-state))
-                     [d1 _ p-effs] (defense/update-adaptive-pressure
-                                    d0 {:relay-legs-active active-cnt :now-ms now})
-                     [d2 dec ck-effs] (defense/evaluate-dtls-pre-auth-cookie
-                                       d1 {:transport-ip transport-ip
-                                           :cookie cookie
-                                           :ch1-hash-hex ch1-hash-hex
-                                           :now-ms now})]
-                 (vreset! res-box [dec (into (vec p-effs) ck-effs)])
-                 d2)))
-      (let [[dec effs] @res-box]
-        (when (fn? on-diagnose!)
-          (doseq [eff effs] (on-diagnose! eff)))
-        dec))))
+          [dec effs] (rt-adapter/step-atom-in!
+                      defense-atom [:defense-state]
+                      (fn [dst]
+                        (let [d0 (or dst (defense/init-defense-state))
+                              [d1 _ p-effs] (defense/update-adaptive-pressure
+                                             d0 {:relay-legs-active active-cnt :now-ms now})
+                              [d2 dec ck-effs] (defense/evaluate-dtls-pre-auth-cookie
+                                                d1 {:transport-ip transport-ip
+                                                    :cookie cookie
+                                                    :ch1-hash-hex ch1-hash-hex
+                                                    :now-ms now})]
+                          [d2 [dec (into (vec p-effs) ck-effs)]])))]
+      (when (fn? on-diagnose!)
+        (doseq [eff effs] (on-diagnose! eff)))
+      dec)))
 
 (defn server-env2-metrics->statusz-map
   "Formats server Envelope v2 counters into the canonical Gate G-A (Wave 49b) wire JSON keys."

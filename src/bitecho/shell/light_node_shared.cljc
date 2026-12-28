@@ -738,17 +738,15 @@
       (fetch-seq-fn
        art-relay sub-str norm-path
        (fn [lookup-res]
-         (let [merged-box (volatile! nil)]
-           (swap! state-atom
-                  (fn [st]
-                    (let [m (hub-storage/merge-artifact-put-remote-seq st sub-str norm-path cmd-map lookup-res)]
-                      (vreset! merged-box m)
-                      (:state m))))
-           (let [merged @merged-box]
-             (when-let [d (:diagnose merged)]
-               (when (fn? (:on-diagnose! io))
-                 ((:on-diagnose! io) d)))
-             (run-prep-and-post! (:cmd-map merged))))))
+         (let [merged (state-root/swap-transition!
+                       state-atom
+                       (fn [st]
+                         (let [m (hub-storage/merge-artifact-put-remote-seq st sub-str norm-path cmd-map lookup-res)]
+                           [(:state m) m])))]
+           (when-let [d (:diagnose merged)]
+             (when (fn? (:on-diagnose! io))
+               ((:on-diagnose! io) d)))
+           (run-prep-and-post! (:cmd-map merged)))))
       (run-prep-and-post! cmd-map))))
 
 (defn handle-serve-line!
@@ -3819,15 +3817,13 @@
                              (try ((:api-send! io) peer-node payload (int (or (:peer-cid @ingress-peer-state) 0))) true
                                   (catch #?(:clj Throwable :cljs :default) _ false)))))
             on-close-fn (fn [_]
-                          (let [prev (volatile! nil)]
-                            (swap! ingress-peer-state
-                                   (fn [st]
-                                     (vreset! prev st)
-                                     (assoc st :on-close-fired? true)))
-                            (when-not (:on-close-fired? @prev)
+                          (let [prev (state-root/swap-transition!
+                                      ingress-peer-state
+                                      (fn [st] [(assoc st :on-close-fired? true) st]))]
+                            (when-not (:on-close-fired? prev)
                               (swap! ingress-peers-atom dissoc peer-key)
-                              (when-let [peer (:bound-sender @prev)]
-                                (let [my-gen (:bound-gen @prev)
+                              (when-let [peer (:bound-sender prev)]
+                                (let [my-gen (:bound-gen prev)
                                       cur-gen (schema/long0 (when p2p-peers-atom (get-in @p2p-peers-atom [peer :generation])))]
                                   (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
                                     (when state-atom
@@ -6670,13 +6666,11 @@
 (defn- apply-fetched-pointer!
   [state-atom norm-sub norm-path raw-ptr rpc-pk]
   (if state-atom
-    (let [hb (volatile! nil)]
-      (swap! state-atom
-             (fn [st]
-               (let [h (hub-storage/hydrate-fetched-artifact-pointer st norm-sub norm-path raw-ptr)]
-                 (vreset! hb h)
-                 (:state h))))
-      @hb)
+    (state-root/swap-transition!
+     state-atom
+     (fn [st]
+       (let [h (hub-storage/hydrate-fetched-artifact-pointer st norm-sub norm-path raw-ptr)]
+         [(:state h) h])))
     (hub-storage/hydrate-fetched-artifact-pointer
      (hub-pers/init-light-state {:pubkey (or rpc-pk "")} {})
      norm-sub norm-path raw-ptr)))

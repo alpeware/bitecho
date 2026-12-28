@@ -54,18 +54,18 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 171
-   :max-total-sexprs 332457
-   :max-sexprs-per-cap 8311.5
-   :min-cljc-share 0.78738
+   :max-total-sexprs 332258
+   :max-sexprs-per-cap 8306.5
+   :min-cljc-share 0.78765
    :max-ns-sexprs 14900
    :min-live-capabilities 40
    ;; P4: Per-target shell s-exprs
-   :max-shell-total-sexprs 103721
-   :max-shell-browser-sexprs 23506
-   :max-shell-node-light-sexprs 26526
-   :max-shell-jvm-light-sexprs 8137
-   :max-shell-node-full-sexprs 20199
-   :max-shell-jvm-full-sexprs 12097
+   :max-shell-total-sexprs 103539
+   :max-shell-browser-sexprs 23459
+   :max-shell-node-light-sexprs 26496
+   :max-shell-jvm-light-sexprs 8100
+   :max-shell-node-full-sexprs 20174
+   :max-shell-jvm-full-sexprs 12066
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 10
@@ -73,7 +73,7 @@
    :max-crypto-atoms 71
    :max-shell-atoms 37
    :max-economy-atoms 1
-   :max-volatiles 121
+   :max-volatiles 65
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 17
    :max-duplicate-defn-names 5
@@ -93,7 +93,7 @@
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
    :max-test-sexprs 364539
-   :max-test-prod-sexpr-ratio 1.0965
+   :max-test-prod-sexpr-ratio 1.0972
    :max-historical-test-files 316
    :max-test-slurp-calls 775
    :max-test-private-var-pokes 123

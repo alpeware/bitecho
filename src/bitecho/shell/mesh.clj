@@ -324,14 +324,10 @@
                      (vswap! attempts inc)
                      (f cur)))]
     (when cas-window-atom
-      (let [effs-ref (volatile! [])]
-        (swap! cas-window-atom
-               (fn [w]
-                 (let [[w' effs] (state-root/record-cas-retry w (System/currentTimeMillis) @attempts label)]
-                   (vreset! effs-ref effs)
-                   w')))
-        (doseq [eff @effs-ref]
-          (log-mesh-error (str "CAS high contention: " (pr-str eff)) nil))))
+      (doseq [eff (state-root/swap-transition!
+                   cas-window-atom
+                   #(state-root/record-cas-retry % (System/currentTimeMillis) @attempts label))]
+        (log-mesh-error (str "CAS high contention: " (pr-str eff)) nil)))
     res))
 
 (defn reap-idle-anon-agent-conns!

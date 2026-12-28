@@ -135,6 +135,18 @@
        :barrier-failed? false :follow-up-events [] :diagnostics []}
       pairs))))
 
+(defn swap-transition!
+  "Single-authority reducer swap helper: applies pure `(step-fn st) -> [st' res]`
+   to atom or cursor `a`, stores `st'`, and returns `res` (`0` extra atoms).
+   Under JVM `swap!` retries, `step-fn` MUST be strictly pure and side-effect-free."
+  [a step-fn]
+  (let [out (volatile! nil)]
+    (swap! a (fn [st]
+               (let [[st' res] (step-fn st)]
+                 (vreset! out res)
+                 st')))
+    @out))
+
 (defn step-and-exec!
   "Atomically steps `root-atom` with `(step-fn state event)` via `fx/lift-result`,
    executes emitted effects via `exec-effects!`, and drains follow-up events up to `:max-depth`."
@@ -161,12 +173,9 @@
             :summary (update totals :diagnosed inc)})
 
          :else
-         (let [fx-box (volatile! [])
-               _ (swap! root-atom
-                        #(let [[st' effs] (fx/lift-result % (step-fn % (first queue)))]
-                           (vreset! fx-box effs)
-                           st'))
-               res (exec-effects! @fx-box handlers opts)]
+         (let [effs (swap-transition! root-atom
+                                      #(fx/lift-result % (step-fn % (first queue))))
+               res (exec-effects! effs handlers opts)]
            (recur (into (subvec queue 1) (:follow-up-events res))
                   (inc depth)
                   (into all-diags (:diagnostics res))

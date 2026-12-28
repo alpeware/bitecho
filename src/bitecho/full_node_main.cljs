@@ -169,17 +169,15 @@
   ([metric-event _policy-ctx]
    (if-not (map? metric-event)
      {:downgrade-rejected? false :downgrade-diag nil}
-     (let [res-box (volatile! {:downgrade-rejected? false :downgrade-diag nil})]
-       (swap! runtime-metrics-atom
-              (fn [rtm]
-                (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics rtm) metric-event nil)]
-                  (vreset! res-box det)
-                  (assoc rtm :env2-metrics (:metrics det)))))
-       (let [det @res-box]
-         (when-let [d (:downgrade-diag det)]
-           (log-diagnostic! d))
-         {:downgrade-rejected? (boolean (:downgrade-rejected? det))
-          :downgrade-diag (:downgrade-diag det)})))))
+     (let [det (state-root/swap-transition!
+                runtime-metrics-atom
+                (fn [rtm]
+                  (let [d (server-shared/record-server-env2-metric-detailed (:env2-metrics rtm) metric-event nil)]
+                    [(assoc rtm :env2-metrics (:metrics d)) d])))]
+       (when-let [d (:downgrade-diag det)]
+         (log-diagnostic! d))
+       {:downgrade-rejected? (boolean (:downgrade-rejected? det))
+        :downgrade-diag (:downgrade-diag det)}))))
 
 (defn- init-cursor!
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
@@ -510,14 +508,14 @@
   [diag]
   (try
     (let [now-ms (.now js/Date)
-          sample-box (volatile! {:emit? true :diag-out diag})
-          _ (swap! runtime-metrics-atom update :banned-log-sampler
-                   (fn [sm]
-                     (let [[sm' dec] (defense/sample-banned-source-log
-                                      sm (assoc (if (map? diag) diag {:detail (str diag)}) :now-ms now-ms))]
-                       (vreset! sample-box dec)
-                       sm')))
-          {:keys [emit? diag-out]} @sample-box]
+          {:keys [emit? diag-out]}
+          (state-root/swap-transition!
+           runtime-metrics-atom
+           (fn [rtm]
+             (let [[sm' dec] (defense/sample-banned-source-log
+                              (:banned-log-sampler rtm)
+                              (assoc (if (map? diag) diag {:detail (str diag)}) :now-ms now-ms))]
+               [(assoc rtm :banned-log-sampler sm') dec])))]
       (when emit?
         (.write (.-stderr js/process)
                 (str (js/JSON.stringify (clj->js (status-core/sanitize-log-payload (assoc diag-out :ts now-ms)))) "\n"))))
@@ -571,16 +569,15 @@
         (fn [outcome]
           (when-not @finished?
             (vreset! finished? true)
-            (let [res-box (volatile! nil)]
-              (swap! runtime-metrics-atom update :cold-blob-write-queue
-                     (fn [q]
-                       (let [r (core-infra/complete-cold-blob-write q ncid)]
-                         (vreset! res-box r)
-                         (:queue r))))
-              (let [{:keys [effects completed-waiters]} @res-box]
-                (doseq [w completed-waiters]
-                  (when (fn? w) (w outcome)))
-                (kernel-exec/exec-effects! effects cold-blob-write-handlers)))))]
+            (let [{:keys [effects completed-waiters]}
+                  (state-root/swap-transition!
+                   runtime-metrics-atom
+                   (fn [rtm]
+                     (let [r (core-infra/complete-cold-blob-write (:cold-blob-write-queue rtm) ncid)]
+                       [(assoc rtm :cold-blob-write-queue (:queue r)) r])))]
+              (doseq [w completed-waiters]
+                (when (fn? w) (w outcome)))
+              (kernel-exec/exec-effects! effects cold-blob-write-handlers))))]
     (-> (.access node-fsp dest)
         (.catch (fn [_] (node-shell/atomic-write-file-async! dest buf nil)))
         (.then (fn [_]
@@ -634,18 +631,16 @@
               (fn [resolve _reject]
                 (let [item {:ncid ncid :dest dest :mdest mdest :buf buf :meta-str meta-str
                             :shell-atom shell-atom :waiter resolve}
-                      res-box (volatile! nil)]
-                  (swap! runtime-metrics-atom update :cold-blob-write-queue
-                         (fn [q]
-                           (let [r (core-infra/enqueue-cold-blob-write q ncid item)]
-                             (vreset! res-box r)
-                             (:queue r))))
-                  (let [r @res-box]
-                    (kernel-exec/exec-effects! (:effects r) cold-blob-write-handlers)
-                    (when-not (:accepted? r)
-                      (resolve {:ok? false
-                                :error :cold-blob-write-queue-full
-                                :detail "cold-blob-write-queue-full"})))))))))))))
+                      r (state-root/swap-transition!
+                         runtime-metrics-atom
+                         (fn [rtm]
+                           (let [res (core-infra/enqueue-cold-blob-write (:cold-blob-write-queue rtm) ncid item)]
+                             [(assoc rtm :cold-blob-write-queue (:queue res)) res])))]
+                  (kernel-exec/exec-effects! (:effects r) cold-blob-write-handlers)
+                  (when-not (:accepted? r)
+                    (resolve {:ok? false
+                              :error :cold-blob-write-queue-full
+                              :detail "cold-blob-write-queue-full"}))))))))))))
 
 (defn- write-disk-blob!
   "Fire-and-forget wrapper over `write-disk-blob-async!` for trusted in-process gossip/subnet
@@ -1186,13 +1181,12 @@
 
 (defn- step-peer-repl!
   [rt q-fn]
-  (let [eff-box (volatile! nil)]
-    (swap! runtime-metrics-atom update :peer-replication-queue
-           (fn [q]
-             (let [r (q-fn q)]
-               (vreset! eff-box (:effects r))
-               (:queue r))))
-    (kernel-exec/exec-effects! @eff-box (peer-replication-handlers rt))))
+  (let [effs (state-root/swap-transition!
+              runtime-metrics-atom
+              (fn [rtm]
+                (let [r (q-fn (:peer-replication-queue rtm))]
+                  [(assoc rtm :peer-replication-queue (:queue r)) (:effects r)])))]
+    (kernel-exec/exec-effects! effs (peer-replication-handlers rt))))
 
 (defn- schedule-peer-replication-drain!
   [rt delay-ms]
@@ -2053,33 +2047,32 @@
          fd-util (double (or (:fd-utilization-pct opts)
                              (get-in m0 [:os-telemetry :fd_utilization_pct])
                              0.0))
-         out-box (volatile! nil)
-         _ (swap! runtime-metrics-atom
-                  (fn [m]
-                    (let [dst (:defense-state m)
-                          prev-tier (or (:pressure-state dst) :nominal)
-                          eff-lag (defense/effective-sustained-lag-ms prev-samples latest-lag prev-tier)
-                          [dst' p-map p-effs] (defense/update-adaptive-pressure
-                                               dst {:event-loop-lag-ms eff-lag
-                                                    :fd-utilization-pct fd-util
-                                                    :now-ms now-ms})
-                          [m1 gate] (core-infra/evaluate-and-acquire-peer-repl-pressure
-                                     (assoc m :defense-state dst')
-                                     {:pressure-state (:pressure-state p-map)
-                                      :backoff-ms (:backoff-ms p-map)
-                                      :method (keyword method)
-                                      :replicated? replicated?
-                                      :peer-auth-verified? (boolean (:peer-auth-verified? opts))
-                                      :public-read-tier? (boolean (:public-read-tier? opts))
-                                      :fd-utilization-pct fd-util
-                                      :now-ms now-ms})
-                          paced? (= :artifact-http-shed-peer-replication-paced (get-in gate [:diagnose :reason]))
-                          m2 (if paced?
-                               (update-in m1 [:diagnostics :artifact-http-shed-peer-replication-paced] inc0)
-                               m1)]
-                      (vreset! out-box [gate p-effs])
-                      m2)))
-         [gate p-effs] @out-box]
+         [gate p-effs]
+         (state-root/swap-transition!
+          runtime-metrics-atom
+          (fn [m]
+            (let [dst (:defense-state m)
+                  prev-tier (or (:pressure-state dst) :nominal)
+                  eff-lag (defense/effective-sustained-lag-ms prev-samples latest-lag prev-tier)
+                  [dst' p-map p-effs] (defense/update-adaptive-pressure
+                                       dst {:event-loop-lag-ms eff-lag
+                                            :fd-utilization-pct fd-util
+                                            :now-ms now-ms})
+                  [m1 gate] (core-infra/evaluate-and-acquire-peer-repl-pressure
+                             (assoc m :defense-state dst')
+                             {:pressure-state (:pressure-state p-map)
+                              :backoff-ms (:backoff-ms p-map)
+                              :method (keyword method)
+                              :replicated? replicated?
+                              :peer-auth-verified? (boolean (:peer-auth-verified? opts))
+                              :public-read-tier? (boolean (:public-read-tier? opts))
+                              :fd-utilization-pct fd-util
+                              :now-ms now-ms})
+                  paced? (= :artifact-http-shed-peer-replication-paced (get-in gate [:diagnose :reason]))
+                  m2 (if paced?
+                       (update-in m1 [:diagnostics :artifact-http-shed-peer-replication-paced] inc0)
+                       m1)]
+              [m2 [gate p-effs]])))]
      (doseq [eff p-effs]
        (log-diagnostic! eff))
      (if (:slot-acquired? gate)
@@ -4190,30 +4183,28 @@
                          (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
          :max-tombstones core-mesh/default-max-agent-conn-tombstones
          :on-diagnostics! (fn [effs]
-                            (let [def-effs-box (volatile! [])]
-                              (swap! runtime-metrics-atom
-                                     (fn [m]
-                                       (let [m1 (update m :diagnostics
-                                                        #(update (or % {}) :agent-conn-idle-reaped (fnil + 0) (count effs)))
-                                             reaped-keys (keep :conn-key effs)
-                                             m2 (update m1 :anon-source-hashes #(apply dissoc (or % {}) reaped-keys))
-                                             [m3 deffs]
-                                             (reduce
-                                              (fn [[acc acc-effs] eff]
-                                                (let [k (:conn-key eff)
-                                                      sh (or (get (:anon-source-hashes m1) k) (get anon-hashes-snapshot k))]
-                                                  (if (and (false? (:authenticated? eff)) (string? sh))
-                                                    (let [[dst' _ reffs] (defense/record-dtls-unauth-idle-reap
-                                                                          (:defense-state acc)
-                                                                          {:source-hash sh :route "/dtls/agent-idle-reap" :now-ms now-ms})]
-                                                      [(assoc acc :defense-state dst') (into acc-effs reffs)])
-                                                    [acc acc-effs])))
-                                              [m2 []]
-                                              effs)]
-                                         (vreset! def-effs-box deffs)
-                                         m3)))
+                            (let [def-effs
+                                  (state-root/swap-transition!
+                                   runtime-metrics-atom
+                                   (fn [m]
+                                     (let [m1 (update m :diagnostics
+                                                      #(update (or % {}) :agent-conn-idle-reaped (fnil + 0) (count effs)))
+                                           reaped-keys (keep :conn-key effs)
+                                           m2 (update m1 :anon-source-hashes #(apply dissoc (or % {}) reaped-keys))]
+                                       (reduce
+                                        (fn [[acc acc-effs] eff]
+                                          (let [k (:conn-key eff)
+                                                sh (or (get (:anon-source-hashes m1) k) (get anon-hashes-snapshot k))]
+                                            (if (and (false? (:authenticated? eff)) (string? sh))
+                                              (let [[dst' _ reffs] (defense/record-dtls-unauth-idle-reap
+                                                                    (:defense-state acc)
+                                                                    {:source-hash sh :route "/dtls/agent-idle-reap" :now-ms now-ms})]
+                                                [(assoc acc :defense-state dst') (into acc-effs reffs)])
+                                              [acc acc-effs])))
+                                        [m2 []]
+                                        effs))))]
                               (doseq [eff effs] (log-diagnostic! eff))
-                              (doseq [deff @def-effs-box] (log-diagnostic! deff))))})))))
+                              (doseq [deff def-effs] (log-diagnostic! deff))))})))))
 
 (def ^:private forward-gossip-to-agents!
   (fn [agent-conns frozen-evt exclude-sender]
@@ -4455,18 +4446,17 @@
       :on-auth-rebound!
       (fn [anon-k]
         (let [auth-now-ms (.now js/Date)
-              auth-effs-box (volatile! [])]
-          (swap! runtime-metrics-atom
-                 (fn [m]
-                   (let [sh (get-in m [:anon-source-hashes anon-k])
-                         m1 (update m :anon-source-hashes dissoc anon-k)]
-                     (if (string? sh)
-                       (let [[dst' _ effs] (defense/record-dtls-auth-verified-with-effects
-                                            (:defense-state m1) {:source-hash sh :now-ms auth-now-ms})]
-                         (vreset! auth-effs-box (vec (or effs [])))
-                         (assoc m1 :defense-state dst'))
-                       m1))))
-          (doseq [eff @auth-effs-box] (log-diagnostic! eff))))
+              auth-effs (state-root/swap-transition!
+                         runtime-metrics-atom
+                         (fn [m]
+                           (let [sh (get-in m [:anon-source-hashes anon-k])
+                                 m1 (update m :anon-source-hashes dissoc anon-k)]
+                             (if (string? sh)
+                               (let [[dst' _ effs] (defense/record-dtls-auth-verified-with-effects
+                                                    (:defense-state m1) {:source-hash sh :now-ms auth-now-ms})]
+                                 [(assoc m1 :defense-state dst') (vec (or effs []))])
+                               [m1 []]))))]
+          (doseq [eff auth-effs] (log-diagnostic! eff))))
       :on-ignored-stale-rpc! #(log-diag! :ignored-stale :conn-key %1 :event-type %2 :generation %3)
       :handle-rpc-req!
       (fn [agent-node unwrapped sender cid conn-key node-gen]

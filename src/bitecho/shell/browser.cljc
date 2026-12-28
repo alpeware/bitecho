@@ -1708,10 +1708,9 @@
        (swap [_ f x y args]
          (get (swap! browser-storage-runtime-atom #(assoc % k (apply f (get % k) x y args))) k))
        (compareAndSet [_ o n]
-         (let [ok? (volatile! false)]
-           (swap! browser-storage-runtime-atom
-                  #(if (= (get % k) o) (do (vreset! ok? true) (assoc % k n)) (do (vreset! ok? false) %)))
-           @ok?)))
+         (state-root/swap-transition!
+          browser-storage-runtime-atom
+          #(if (= (get % k) o) [(assoc % k n) true] [% false]))))
      :cljs
      (reify
        IDeref
@@ -2136,16 +2135,11 @@
   "Applies a connection lifecycle event to conn-atom via pure transition-conn reducer,
    then executes any returned effects outside the state transition (Rule 4)."
   [conn-atom event effect-handler-fn]
-  (let [effects-box (volatile! nil)]
-    (swap! conn-atom
-           (fn [curr-conn]
-             (let [[next-conn effects] (transition-conn curr-conn event)]
-               (vreset! effects-box effects)
-               next-conn)))
+  (let [effects (state-root/swap-transition! conn-atom #(transition-conn % event))]
     (when effect-handler-fn
-      (doseq [eff @effects-box]
+      (doseq [eff effects]
         (effect-handler-fn eff)))
-    @effects-box))
+    effects))
 
 (defn dispatch-p2p-dial-conn-event!
   "Generation-isolated, bounded P2P dial lifecycle dispatcher stored inside `node-atom`
@@ -2161,61 +2155,62 @@
   ([node-atom peer-pk event effect-handler-fn]
    (dispatch-p2p-dial-conn-event! node-atom peer-pk event effect-handler-fn {}))
   ([node-atom peer-pk event effect-handler-fn {:keys [subnet-id max-conns]}]
-   (let [effects-box (volatile! [])
-         cap (max 1 (long (or max-conns 128)))]
-     (swap! node-atom
-            (fn [st]
-              (let [conns (or (:p2p-dial-conns st) {})
-                    cur (get conns peer-pk)
-                    seq-gen (schema/long0 (:p2p-dial-gen-seq st))
-                    ev-type (:type event)]
-                (cond
-                  (= :dial ev-type)
-                  (let [base-conn (or cur (initial-conn-state {:peer-id peer-pk :subnet-id (or subnet-id (:subnet-id st))}))
-                        cur-gen (schema/long0 (:generation base-conn))
-                        next-gen (inc (max cur-gen seq-gen))
-                        [next-conn effs] (transition-conn base-conn (assoc event :generation next-gen))
-                        [trimmed-conns evict-effs]
-                        (if (and (not (contains? conns peer-pk)) (>= (count conns) cap))
-                          (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (schema/long0 (:generation c))) conns))
-                                close-eff (close-transport-effect (:transport old-conn) (:channel old-conn) "p2p-dial-conn-cap-evicted")]
-                            [(dissoc conns old-pk)
-                             (cond-> [{:type :diagnose :kind :p2p-dial-conn-cap-evicted :peer-id old-pk}]
-                               close-eff (conj close-eff))])
-                          [conns []])]
-                    (vreset! effects-box (into evict-effs effs))
-                    (-> st
-                        (assoc :p2p-dial-gen-seq next-gen)
-                        (assoc :p2p-dial-conns (assoc trimmed-conns peer-pk next-conn))))
+   (let [cap (max 1 (long (or max-conns 128)))
+         effects
+         (state-root/swap-transition!
+          node-atom
+          (fn [st]
+            (let [conns (or (:p2p-dial-conns st) {})
+                  cur (get conns peer-pk)
+                  seq-gen (schema/long0 (:p2p-dial-gen-seq st))
+                  ev-type (:type event)]
+              (cond
+                (= :dial ev-type)
+                (let [base-conn (or cur (initial-conn-state {:peer-id peer-pk :subnet-id (or subnet-id (:subnet-id st))}))
+                      cur-gen (schema/long0 (:generation base-conn))
+                      next-gen (inc (max cur-gen seq-gen))
+                      [next-conn effs] (transition-conn base-conn (assoc event :generation next-gen))
+                      [trimmed-conns evict-effs]
+                      (if (and (not (contains? conns peer-pk)) (>= (count conns) cap))
+                        (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (schema/long0 (:generation c))) conns))
+                              close-eff (close-transport-effect (:transport old-conn) (:channel old-conn) "p2p-dial-conn-cap-evicted")]
+                          [(dissoc conns old-pk)
+                           (cond-> [{:type :diagnose :kind :p2p-dial-conn-cap-evicted :peer-id old-pk}]
+                             close-eff (conj close-eff))])
+                        [conns []])]
+                  [(-> st
+                       (assoc :p2p-dial-gen-seq next-gen)
+                       (assoc :p2p-dial-conns (assoc trimmed-conns peer-pk next-conn)))
+                   (into evict-effs effs)])
 
-                  (nil? cur)
-                  (let [stale-close (when (contains? #{:attach-transport :open} ev-type)
-                                      (close-transport-effect (:transport event) (:channel event) "stale-closed-dial-handle"))
-                        diag {:type :diagnose
-                              :kind :ignored-stale
-                              :counted? true
-                              :peer-id peer-pk
-                              :event-gen (:generation event)
-                              :reason "dial-conn-already-closed"}
-                        effs (cond-> [diag] stale-close (conj stale-close))]
-                    (vreset! effects-box effs)
-                    (update-in st [:light-state :diagnostics :ignored-stale] inc0))
+                (nil? cur)
+                (let [stale-close (when (contains? #{:attach-transport :open} ev-type)
+                                    (close-transport-effect (:transport event) (:channel event) "stale-closed-dial-handle"))
+                      diag {:type :diagnose
+                            :kind :ignored-stale
+                            :counted? true
+                            :peer-id peer-pk
+                            :event-gen (:generation event)
+                            :reason "dial-conn-already-closed"}
+                      effs (cond-> [diag] stale-close (conj stale-close))]
+                  [(update-in st [:light-state :diagnostics :ignored-stale] inc0)
+                   effs])
 
-                  :else
-                  (let [[next-conn effs] (transition-conn cur event)
-                        high-gen (max seq-gen (schema/long0 (:generation next-conn)))]
-                    (vreset! effects-box effs)
-                    (if (= :closed (:phase next-conn))
-                      (-> st
-                          (assoc :p2p-dial-gen-seq high-gen)
-                          (update :p2p-dial-conns dissoc peer-pk))
-                      (-> st
-                          (assoc :p2p-dial-gen-seq high-gen)
-                          (assoc-in [:p2p-dial-conns peer-pk] next-conn))))))))
+                :else
+                (let [[next-conn effs] (transition-conn cur event)
+                      high-gen (max seq-gen (schema/long0 (:generation next-conn)))]
+                  [(if (= :closed (:phase next-conn))
+                     (-> st
+                         (assoc :p2p-dial-gen-seq high-gen)
+                         (update :p2p-dial-conns dissoc peer-pk))
+                     (-> st
+                         (assoc :p2p-dial-gen-seq high-gen)
+                         (assoc-in [:p2p-dial-conns peer-pk] next-conn)))
+                   effs])))))]
      (when effect-handler-fn
-       (doseq [eff @effects-box]
+       (doseq [eff effects]
          (effect-handler-fn eff)))
-     @effects-box)))
+     effects)))
 
 (defn cleanup-p2p-dial-conn!
   "Generation-guarded teardown helper for `[:p2p-dial-conns peer-pk]`.

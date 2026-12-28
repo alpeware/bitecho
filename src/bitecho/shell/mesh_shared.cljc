@@ -21,17 +21,15 @@
   ([conns-atom k event execute-effects!]
    (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
   ([conns-atom k event execute-effects! opts]
-   (let [effects-ref (volatile! [])
-         max-tomb (long (or (:max-tombstones opts) 64))]
-     (swap! conns-atom
-            (fn [conns]
-              (let [conn (get conns k)
-                    [new-conn effects] (core-mesh/transition-mesh-conn conn event)
-                    updated (assoc conns k new-conn)]
-                (vreset! effects-ref effects)
-                (core-mesh/prune-closed-conn-tombstones updated max-tomb))))
+   (let [max-tomb (long (or (:max-tombstones opts) 64))
+         effects (state-root/swap-transition!
+                  conns-atom
+                  (fn [conns]
+                    (let [[new-conn fx] (core-mesh/transition-mesh-conn (get conns k) event)]
+                      [(core-mesh/prune-closed-conn-tombstones (assoc conns k new-conn) max-tomb)
+                       fx])))]
      (when execute-effects!
-       (execute-effects! @effects-ref opts))
+       (execute-effects! effects opts))
      (get @conns-atom k))))
 
 (defn apply-agent-sender-rebind!
@@ -40,15 +38,15 @@
   ([agent-conns anon-key sender-hex cid now-ms execute-effects!]
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
   ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
-   (let [effects-ref (volatile! [])
-         max-tomb (long (or (:max-tombstones opts) 64))]
-     (swap! agent-conns
-            (fn [conns]
-              (let [[new-conns effects] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
-                (vreset! effects-ref effects)
-                (core-mesh/prune-closed-conn-tombstones new-conns max-tomb))))
+   (let [max-tomb (long (or (:max-tombstones opts) 64))
+         effects (state-root/swap-transition!
+                  agent-conns
+                  (fn [conns]
+                    (let [[new-conns fx] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
+                      [(core-mesh/prune-closed-conn-tombstones new-conns max-tomb)
+                       fx])))]
      (when execute-effects!
-       (execute-effects! @effects-ref opts))
+       (execute-effects! effects opts))
      (get @agent-conns sender-hex))))
 
 (defn- derefable-ref?
