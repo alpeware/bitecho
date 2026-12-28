@@ -515,8 +515,9 @@
                    (if (:ok? hop) (recur parent (conj visited cid) (inc steps)) hop))
                  (fail-grant :grant-missing-parent nil {:parent-cid (:grant/parent-cid cur)}))
                :else
-               (let [issuer-als (or (principal/identity-alias-set (:grant/issuer cur) (:rotation-registry opts)) #{})]
-                 (if (and enforce-anchors? (or (empty? anchors) (not-any? anchors issuer-als)))
+               (let [issuer-als (or (principal/identity-alias-set (:grant/issuer cur) (:rotation-registry opts)) #{})
+                     legacy-root-ok? (and trusted-legacy? (true? (:legacy-adapter-verified? opts)))]
+                 (if (and enforce-anchors? (not legacy-root-ok?) (or (empty? anchors) (not-any? anchors issuer-als)))
                    (fail-grant :grant-untrusted-root nil {:issuer (:grant/issuer cur)
                                                           :missing-trust-anchors? (empty? anchors)})
                    {:ok? true :root cur :depth steps}))))))))))
@@ -903,7 +904,7 @@
                                                  :disallow-never-expires? (boolean disallow-never-expires?)
                                                  :revoked-ids revoked-dac-ids :rotation-registry rotation-registry}
                                           (some? trust-anchors) (assoc :trust-anchors trust-anchors)
-                                          (nil? trust-anchors) (assoc :allow-self-signed-root? true))}))]
+                                          (nil? trust-anchors) (assoc :legacy-adapter-verified? true))}))]
                (cond
                  (or (neg? exp-ep) (and (pos? exp-ep) (< exp-ep iss-ep))) (err "dac-expired")
                  (not (:ok? g-res)) (err "malformed-dac")

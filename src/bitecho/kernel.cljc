@@ -89,7 +89,7 @@
         sub (:subnet-uri event)
         path (:path event)
         cid (:cid event)
-        ptr (when (and ps sub path) (get-in ps [:pointers [sub path]]))
+        ptr (when (and ps sub path) (get-in ps [:record-table :records [sub path]]))
         cid-matches-ptr? (or (nil? cid) (nil? ptr) (= cid (:cid ptr)))
         lookup-cid (when cid-matches-ptr? (or cid (:cid ptr)))
         blob (when (and ps lookup-cid) (get-in ps [:blobs lookup-cid]))]
@@ -236,7 +236,7 @@
   (let [ps (get-in state [:durable :physics/storage])
         sub (:subnet-uri event)
         prefix (:prefix event)
-        ptrs (->> (:pointers ps)
+        ptrs (->> (get-in ps [:record-table :records])
                   (filter (fn [[[s p] _]]
                             (and (or (nil? sub) (= s sub))
                                  (or (nil? prefix) (str/starts-with? (str p) (str prefix))))))

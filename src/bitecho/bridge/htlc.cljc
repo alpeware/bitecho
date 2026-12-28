@@ -341,7 +341,7 @@
         bals (if (and echo? nid)
                {[nid :ECHO] (long (or (get-in state [:ledger nid :balance]) 0))}
                (or (:balances dur) {}))
-        htlcs-view (if cutover? (cell-shadow/project-htlcs-from-cells state) (or (:htlcs dur) {}))
+        htlcs-view (cell-shadow/all-htlcs state)
         res (op-fn {:balances bals :htlcs htlcs-view
                     :used-hashlocks (or (:used-hashlocks dur) #{})
                     :used-hashlock-expiries (or (:used-hashlock-expiries dur) {})}
@@ -395,9 +395,7 @@
 
 (defn- run-htlc-consume
   [state acct-k op-fn spend-kind {:keys [htlc-id current-epoch] :as params}]
-  (let [e (if (cell-shadow/active-cutover? state)
-            (some-> (cell-shadow/cell-by-origin state :htlc htlc-id) cell-shadow/project-htlc-from-cell)
-            (get-in state [:durable :bridge/htlc :htlcs htlc-id]))]
+  (let [e (cell-shadow/get-htlc state htlc-id)]
     (run-consensus-htlc
      state (get e acct-k) (:asset-id e) op-fn params nil
      (fn [st _]

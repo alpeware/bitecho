@@ -312,7 +312,7 @@
                                    :amount amount
                                    :burn-fee burn-fee}
                          :policy {:allow-legacy-adapter? true
-                                  :allow-self-signed-root? true
+                                  :legacy-adapter-verified? true
                                   :ignore-not-before? true
                                   :current-epoch cur-ep
                                   :rotation-registry (:rotation-registry ledger-state)}}))

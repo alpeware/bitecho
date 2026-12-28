@@ -179,16 +179,16 @@
           [_ _ r3-lat] (run-seq :retention/latest)]
       (is (true? (:ok? r3-arch)))
       (is (true? (:ok? r3-lat)))
-      ;; Archive policy keeps c1 and c2 pinned in :pointer-archives
+      ;; Archive policy keeps c1 and c2 pinned in [:record-table :archives]
       (is (contains? (:pinned-cids (:state r3-arch)) c1))
       (is (contains? (:pinned-cids (:state r3-arch)) c2))
       (is (contains? (:pinned-cids (:state r3-arch)) c3))
-      (is (= [c1 c2] (mapv :cid (get-in (:state r3-arch) [:pointer-archives k]))))
+      (is (= [c1 c2] (mapv :cid (mapcat :entries (get-in (:state r3-arch) [:record-table :archives k])))))
       ;; Latest policy unpins obsolete ancestors c1 and c2 on :full rewrite
       (is (not (contains? (:pinned-cids (:state r3-lat)) c1)))
       (is (not (contains? (:pinned-cids (:state r3-lat)) c2)))
       (is (contains? (:pinned-cids (:state r3-lat)) c3))
-      (is (empty? (get-in (:state r3-lat) [:pointer-archives k])))))
+      (is (empty? (get-in (:state r3-lat) [:record-table :archives k])))))
 
   (testing "lumen-0196 equivocation: equal (leader-term, seq) with divergent CID fails closed"
     (let [b1 (make-bytes "payload-a")
@@ -217,7 +217,7 @@
                              :diags (into diags (filter #(= :fx/diagnose (:effect %)) (:effects r)))}))
                         {:state s0 :diags []}
                         puts)]
-      (is (= 2 (count (get-in (:state final) [:pointer-archives ["bitecho.org/obs" "telemetry/ns1"]]))))
+      (is (= 2 (count (mapcat :entries (get-in (:state final) [:record-table :archives ["bitecho.org/obs" "telemetry/ns1"]])))))
       (is (pos? (count (filter #(= :archive-entry-evicted (:reason %)) (:diags final)))))
       (is (pos? (get-in (:state final) [:diagnostics :archive-entry-evicted] 0))))))
 
@@ -245,7 +245,7 @@
                            :ok? (and ok? (:ok? r))}))
                       {:state s0 :seq-n 1 :prev-cid nil :ok? true}
                       ops)
-                 arch (get-in (:state res) [:pointer-archives ["s" "p"]] [])]
+                 arch (vec (mapcat :entries (get-in (:state res) [:record-table :archives ["s" "p"]] [])))]
              (and (:ok? res)
                   (if (= policy :retention/archive)
                     (<= (count arch) max-entries)

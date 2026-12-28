@@ -616,10 +616,11 @@
   (= :active-cutover (resolve-cell-mode state)))
 
 (defn rehydrate-shadow-from-consensus-cells
-  "Gate G-C2a / G-C2b-2: Purely reconstructs `:cell-shadow` working indexes (`:by-origin`,
-   `:totals-by-origin`, `:totals-by-custody`, `:burn-totals`, `:cells`, `:nullifiers`,
+  "Gate G-C2a / G-C2b-2 / P5-B: Purely reconstructs `:cell-shadow` ephemeral working indexes
+   (`:by-origin`, `:totals-by-origin`, `:totals-by-custody`, `:burn-totals`, `:nullifiers`,
    `:rev-by-origin`, `:mode`) directly from persisted consensus `[:cells]`, `[:cell-nullifiers]`,
-   and `[:rev-by-origin]`. Returns `[shadow-st fx-vec]`."
+   and `[:rev-by-origin]`, without duplicating `:cells` (single-authority `(:cells state)`).
+   Returns `[shadow-st fx-vec]`."
   ([state] (rehydrate-shadow-from-consensus-cells state nil))
   ([state opts]
    (try
@@ -628,12 +629,13 @@
                       (if (and (= :disabled m) (consensus-requires-cutover? state))
                         :active-cutover
                         m)))
-           sh0 (assoc (init-shadow-state (net-opts state opts mode))
-                      :nullifiers (into {} (map (fn [[k v]] [(str k) (long (or v 0))])) (or (:cell-nullifiers state) {}))
-                      :rev-by-origin (into {} (map (fn [[k v]] [k (long (or v 0))])) (or (:rev-by-origin state) {}))
-                      :burn-totals (or (get-in state [:cell-shadow :burn-totals])
-                                       {:commercial-burn 0 :custody-burn 0 :sunset-burn 0}))
-           cells-in (or (:cells state) {})
+           sh0 (-> (init-shadow-state (net-opts state opts mode))
+                   (dissoc :cells)
+                   (assoc :nullifiers (into {} (map (fn [[k v]] [(str k) (long (or v 0))])) (:cell-nullifiers state))
+                          :rev-by-origin (into {} (map (fn [[k v]] [k (long (or v 0))])) (:rev-by-origin state))
+                          :burn-totals (or (get-in state [:cell-shadow :burn-totals])
+                                           {:commercial-burn 0 :custody-burn 0 :sunset-burn 0})))
+           cells-in (:cells state)
            [sh1 fx1]
            (reduce
             (fn [[s fx] cid]
@@ -656,27 +658,30 @@
                   :else
                   (let [c' (assoc c :amount (long amount) :asset-id asset)
                         rev (max (long (get-in s [:rev-by-origin okey] 0)) (long (or (:shadow-rev c') 0)))]
-                    [(-> s (assoc-in [:cells cid] c') (assoc-in [:by-origin okey] cid)
+                    [(-> s (assoc-in [:by-origin okey] cid)
                          (assoc-in [:rev-by-origin okey] rev) (add-cell-totals c' (long amount)))
                      fx]))))
             [sh0 []]
             (sort-by str (keys cells-in)))]
        [(assoc sh1 :last-verified-epoch (long (or (:epoch state) (:last-verified-epoch sh1) -1))) fx1])
      (catch #?(:clj Throwable :cljs :default) e
-       (latch-diag (init-shadow-state opts) :cell-shadow-mirror-error {:stage :rehydrate :message (err-msg-str e)})))))
+       (latch-diag (dissoc (init-shadow-state opts) :cells) :cell-shadow-mirror-error {:stage :rehydrate :message (err-msg-str e)})))))
 
 (defn shadow-status-summary
-  "Wave 50 / Gate G-C2a: Pure JSON-safe `/statusz` summary map for `\"cell_shadow\"`."
-  ([sh] (shadow-status-summary sh (or (:mode sh) :disabled)))
-  ([sh mode]
+  "Wave 50 / Gate G-C2a / P5-B: Pure JSON-safe `/statusz` summary map for `\"cell_shadow\"`.
+   Optional 3rd `cells` arg reads live cell count directly from consensus `(:cells state)`."
+  ([sh] (shadow-status-summary sh (or (:mode sh) :disabled) nil))
+  ([sh mode] (shadow-status-summary sh mode nil))
+  ([sh mode cells]
    (let [eff (if (contains? valid-modes mode) mode :disabled)
          s (when (and (not= :disabled eff) (map? sh)) sh)
+         live-cnt (if s (count (or (when (map? cells) cells) (:cells s) (:by-origin s))) 0)
          l0 #(long (or % 0))
          tbo (:totals-by-origin s)
          km (fn [m ks] (into {} (map (fn [k] [(str/replace (name k) "-" "_") (l0 (get m k))])) ks))]
      (merge
       {"mode" (name eff) "healthy" (if s (boolean (:healthy? s)) true)
-       "active_cells" (count (:cells s)) "settled_cells" (count (:settled-cells s)) "nullifiers" (count (:nullifiers s))
+       "active_cells" live-cnt "settled_cells" (count (:settled-cells s)) "nullifiers" (count (:nullifiers s))
        "totals_by_origin" (into {} (map (fn [k] [(str/replace (name k) "-" "_") (l0 (get tbo [k :ECHO]))])) mirrored-origin-kinds)
        "totals_by_custody" (km (:totals-by-custody s) [:bootstrap :team :partners :ecosystem :commercial])
        "burn_totals" (km (:burn-totals s) [:commercial-burn :custody-burn :sunset-burn])
@@ -719,10 +724,14 @@
                    :status (if (= :live (:status c)) :locked (:status c))}
                   :bounty-id (:bounty-id m) :take-bps (:take-bps m)))))
 
+(defn- project-all-kind
+  [s ok proj]
+  (reduce-kv (fn [a _ c] (if (live-kind? c ok) (assoc a (:origin-id c) (proj c)) a)) {} (cells-of s)))
+
 (defn project-escrows-from-cells
   "Projects `{escrow-id escrow-map}` for all `:live` `:escrow` Cells in `state-or-sh`."
   [s]
-  (reduce-kv (fn [a _ c] (if (live-kind? c :escrow) (assoc a (:origin-id c) (project-escrow-from-cell c)) a)) {} (cells-of s)))
+  (project-all-kind s :escrow project-escrow-from-cell))
 
 (defn project-vault-from-cell
   "Projects a legacy `:vault` map from a `:vault` Cell."
@@ -814,7 +823,43 @@
 (defn project-htlcs-from-cells
   "Projects `{htlc-id htlc-map}` for all `:live` `:htlc` Cells in `state`."
   [st]
-  (reduce-kv (fn [a _ c] (if (live-kind? c :htlc) (assoc a (:origin-id c) (project-htlc-from-cell c)) a)) {} (cells-of st)))
+  (project-all-kind st :htlc project-htlc-from-cell))
+
+(defn- get-projected
+  [st ok id proj leg-path]
+  (if (active-cutover? st)
+    (some-> (cell-by-origin st ok id) proj)
+    (get-in st (conj leg-path id))))
+
+(defn get-escrow
+  "P5-B canonical read projection for `:escrow`."
+  [st eid]
+  (get-projected st :escrow eid project-escrow-from-cell [:escrows]))
+
+(defn get-vault
+  "P5-B canonical read projection for `:vault`."
+  [st vid]
+  (get-projected st :vault vid project-vault-from-cell [:vaults]))
+
+(defn get-bounty
+  "P5-B canonical read projection for `:bounty-escrow`."
+  [st bid]
+  (get-projected st :bounty-escrow bid project-bounty-escrow-from-cell [:bounty-escrows]))
+
+(defn get-htlc
+  "P5-B canonical read projection for `:bridge/htlc`."
+  [st hid]
+  (get-projected st :htlc hid project-htlc-from-cell [:durable :bridge/htlc :htlcs]))
+
+(defn all-escrows
+  "P5-B canonical read projection: returns `{escrow-id escrow}`."
+  [st]
+  (if (active-cutover? st) (project-escrows-from-cells st) (or (:escrows st) {})))
+
+(defn all-htlcs
+  "P5-B canonical read projection: returns `{htlc-id htlc}`."
+  [st]
+  (if (active-cutover? st) (project-htlcs-from-cells st) (or (get-in st [:durable :bridge/htlc :htlcs]) {})))
 
 (defn- st->sh
   [st]
@@ -822,7 +867,7 @@
         nfs (or (:cell-nullifiers st) {})
         revs (or (:rev-by-origin st) {})
         base (or (:cell-shadow st) (init-shadow-state (net-opts st nil :active-cutover)))
-        bo (if (and (map? (:cell-shadow st)) (= (count cs) (count (:cells base))))
+        bo (if (and (map? (:cell-shadow st)) (= (count cs) (count (:by-origin base))))
              (:by-origin base)
              (into {} (map (fn [[cid c]] [[(:origin-kind c) (:origin-id c)] cid])) cs))]
     (assoc base :mode :active-cutover :cells cs :by-origin bo :nullifiers nfs :rev-by-origin revs)))
@@ -830,7 +875,7 @@
 (defn- commit-sh
   [st sh']
   (cond-> (assoc st :cells (:cells sh') :cell-nullifiers (:nullifiers sh') :rev-by-origin (:rev-by-origin sh'))
-    (map? (:cell-shadow st)) (assoc :cell-shadow sh')))
+    (map? (:cell-shadow st)) (assoc :cell-shadow (dissoc sh' :cells))))
 
 (defn- fail-cell [code detail] {:ok? false :error code :effects [(diag-fx code detail)]})
 

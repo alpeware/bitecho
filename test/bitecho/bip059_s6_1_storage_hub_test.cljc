@@ -159,7 +159,7 @@
       (is (= 1 (get-in d0 [:causes :missing-subnet-policy])))
       (is (= (:dropped d0) (reduce + 0 (vals (:causes d0)))))
       (is (zero? (:dropped d1)))
-      (is (= cid (get-in (:state r-seeded) [:durable :physics/storage :pointers [sub path] :cid])))))
+      (is (= cid (get-in (:state r-seeded) [:durable :physics/storage :record-table :records [sub path] :cid])))))
 
   (testing "Vector 1535 H1: untrusted ingress (:wire/:rpc/:mcp/:cli/nil) is rejected fail-closed on :hub.storage/seed-policies and :wire/:rpc on :hub.storage/exec"
     (let [ident (make-test-identity "s6-1-h1-attacker")

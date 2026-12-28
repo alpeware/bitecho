@@ -4669,9 +4669,7 @@
                                   include-escrows?
                                   {:accounts (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)]) (:ledger st)))
                                    :escrows (into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)])
-                                                                    (if (cell-shadow/active-cutover? st)
-                                                                      (cell-shadow/project-escrows-from-cells st)
-                                                                      (:escrows st))))
+                                                                    (cell-shadow/all-escrows st)))
                                    :failed-receipts-count (long0 (:failed-receipts-count st))
                                    :pending-receipts-count (long (count (or (:pending-receipts st) [])))
                                    :epoch (long0 (:epoch st))

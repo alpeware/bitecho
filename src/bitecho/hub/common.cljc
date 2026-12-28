@@ -484,8 +484,7 @@
                :validator-set-history {} :transfer-seq 0 :last-transfer-hash nil)
         (cond-> (map? old-sd) (assoc :spend-dacs new-sd)
                 (map? old-fsd) (assoc :faucet-spend-dacs new-fsd)
-                (pos? evicted) (update-in [:diagnostics :spend-dacs-cleared-on-generation-reset]
-                                          (fnil + 0) evicted)))))
+                (pos? evicted) (bump-diag :spend-dacs-cleared-on-generation-reset evicted)))))
 
 (def initial-delivery-telemetry
   "Initial pure Sans-IO Pillar 1-3 delivery telemetry structure."

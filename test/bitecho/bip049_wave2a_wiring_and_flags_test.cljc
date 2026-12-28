@@ -182,7 +182,7 @@
       (is (= :invalid-storage-mode (:error bad-mode)))
       (is (= :invalid-retention-policy (:error bad-ret)))
       (is (true? (:ok? p2-dup)))
-      (is (= 2 (count (get-in (:state p2-dup) [:pointer-chains ["s/1" "p"]])))
+      (is (= 2 (count (get-in (:state p2-dup) [:record-table :chains ["s/1" "p"]])))
           "Idempotent :delta retry must not append duplicate chain entries")
       (is (= #{(:cid c3)} (:pinned-cids (:state p3))))
       (is (= #{(:cid c3)} (set (keys (:blobs (:state p3)))))

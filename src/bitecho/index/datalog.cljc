@@ -520,15 +520,13 @@
           split-k (fn [k e fk] (if (and (vector? k) (= 2 (count k))) k [(or (:subnet e) (:subnet-id e) (get e fk) "global") k]))
           ri8 (reduce-m ri7 (:directory-cache state) upsert-directory-entry)
           ;; 9. Governance Bounties (BIP-034 PR 3, supports both [subnet id] and bare id keys)
-          cutover? (cell-shadow/active-cutover? state)
-          bounty-ids (if cutover? (cell-shadow/live-origin-ids state :bounty-escrow) (or (:bounty-escrows state) {}))
           ri9 (reduce-m ri8 (get-in state [:governance :bounties])
                         (fn [ri k entry]
                           (let [[sub bid] (split-k k entry :bounty/subnet)
                                 esc? (if (contains? entry :escrowed?)
                                        (boolean (:escrowed? entry))
-                                       (boolean (or (contains? bounty-ids (if cutover? (str [sub bid]) [sub bid]))
-                                                    (contains? bounty-ids (if cutover? (str bid) bid)))))]
+                                       (boolean (or (cell-shadow/get-bounty state [sub bid])
+                                                    (cell-shadow/get-bounty state bid))))]
                             (upsert-bounty ri sub bid (assoc entry :escrowed? esc?)))))
           ;; 10. Governance BIPs (BIP-034 PR 3, supports both [subnet id] and bare id keys)
           ri10 (reduce-m ri9 (get-in state [:governance :bips])

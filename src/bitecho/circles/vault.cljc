@@ -341,13 +341,6 @@
     (and raw-pk (contains? ledger raw-pk)) raw-pk
     :else nil))
 
-(defn- resolve-vault-for-read
-  [state vault-id]
-  (if (cell-shadow/active-cutover? state)
-    (when-let [c (cell-shadow/cell-by-origin state :vault vault-id)]
-      (cell-shadow/project-vault-from-cell c))
-    (get-in state [:vaults vault-id])))
-
 (defn- store-new-vault
   [state vault-id entry]
   (if (cell-shadow/active-cutover? state)
@@ -402,7 +395,7 @@
                            {:ok? true :vault entry :state (:state sres) :effects []})))]
     (cond
       (or (not (string? vault-id)) (str/blank? vault-id)) (fail :invalid-vault-id)
-      (some? (resolve-vault-for-read state vault-id)) (fail :vault-already-exists {:vault-id vault-id})
+      (some? (cell-shadow/get-vault state vault-id)) (fail :vault-already-exists {:vault-id vault-id})
       (>= active-count max-v) (fail :max-vaults-exceeded {:active active-count :max max-v})
       (< bal min-bal) (fail :vault-below-min-balance {:balance bal :min-balance min-bal})
       (not (and norm-ph (re-matches #"[0-9a-f]{64}" norm-ph))) (fail :invalid-vault-puzzle-hash)
@@ -559,7 +552,7 @@
      puzzle-hash binding (BIP-026 §1.4 P4.1, B6)."
   [state {:keys [vault-id vault-seq puzzle-source solution epoch oracle-attestations]}]
   (let [cutover? (cell-shadow/active-cutover? state)
-        v (resolve-vault-for-read state vault-id)
+        v (cell-shadow/get-vault state vault-id)
         take-bps (long (or (:settlement-take-bps state) default-settlement-take-bps))
         min-bal (long (or (:min-vault-balance-ech state) default-min-vault-balance-ech))
         chartered (or (:chartered-vaults state) #{})
@@ -600,7 +593,7 @@
                     relock-amt (reduce + 0 (map (comp long :amount) relocks))
                     relock-ph (or (:next-puzzle-hash (first relocks)) (:puzzle-hash v))
                     next-puzzle-hash relock-ph
-                    alloc-tvs (map (fn [a] [(:target-vault-id a) (resolve-vault-for-read state (:target-vault-id a))]) allocs)]
+                    alloc-tvs (map (fn [a] [(:target-vault-id a) (cell-shadow/get-vault state (:target-vault-id a))]) allocs)]
                 (cond
                   (> (count relocks) 1) (fail :multiple-relock-conditions)
                   (and (seq relocks) (not= (str/lower-case (str relock-ph)) (str/lower-case (str next-ph))))
@@ -670,7 +663,7 @@
   "Issues a dedicated `:vault-spend-dac` bounded by `:max-per-epoch-bps` (default 500 bps).
    Requires valid cryptographic authorization from the vault's owner/Root authority (BIP-026 B1)."
   [state {:keys [dac-id vault-id holder-pubkey max-per-epoch-bps issued-epoch expires-epoch] :as params}]
-  (let [v (resolve-vault-for-read state vault-id)
+  (let [v (cell-shadow/get-vault state vault-id)
         bps (long (or max-per-epoch-bps default-max-dac-spend-per-epoch-bps))
         iss-ep (long (or issued-epoch 0))
         exp-ep (long (or expires-epoch 0))
@@ -718,7 +711,7 @@
    (if (map? dac-id-or-params)
      (let [dac-id (:dac-id dac-id-or-params)
            dac (get-in state [:vault-spend-dacs dac-id])
-           v (when dac (resolve-vault-for-read state (:vault-id dac)))]
+           v (when dac (cell-shadow/get-vault state (:vault-id dac)))]
        (cond
          (nil? dac) (diag-fail state :vault-dac-not-found {:dac-id dac-id})
          (nil? v) (diag-fail state :vault-not-found {:vault-id (:vault-id dac)})
@@ -771,7 +764,7 @@
   [state {:keys [dac-id receiver amount epoch nonce signature principal-proof]}]
   (let [cutover? (cell-shadow/active-cutover? state)
         dac (get-in state [:vault-spend-dacs dac-id])
-        v (when dac (resolve-vault-for-read state (:vault-id dac)))
+        v (when dac (cell-shadow/get-vault state (:vault-id dac)))
         ep (long0 epoch)
         amt (long0 amount)
         take-bps (long0 state :settlement-take-bps default-settlement-take-bps)
@@ -811,7 +804,7 @@
                                :op :vault-spend-dac-spend
                                :amount amt}
                      :policy {:allow-legacy-adapter? true
-                              :allow-self-signed-root? true
+                              :legacy-adapter-verified? true
                               :allow-issuer-equals-subject? (map? (:owner-multisig v))
                               :ignore-not-before? true
                               :current-epoch ep

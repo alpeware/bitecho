@@ -154,7 +154,7 @@
                   p-old-live (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/authority pk})
                   p-new-tomb (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq (inc base-seq) :pointer/authority pk})
                   migrated (hub-pers/migrate-light-state {:artifact-pointers {[sub path] p-old-live}
-                                                            :artifact-tombstones {[sub path] p-new-tomb}})
+                                                          :artifact-tombstones {[sub path] p-new-tomb}})
                   ;; (i) core/infra/matching-hosted-pointers-for-cid prefers authoritative [:data :pointers] over stale legacy :pointers
                   inst {:subnet-id sub
                         :data {:pointers {[sub path] p-new-tomb}}
@@ -408,7 +408,7 @@
                                                      :subnet-uri sub :path "plans/delta-m1" :cid cid2 :bytes bs2
                                                      :seq 2 :leader-term 1 :pointer delta-ptr})]
       (is (some #(= :missing-subnet-policy (:code %)) fx-unseeded))
-      (is (nil? (get-in s-unseeded [:durable :physics/storage :pointers [sub "plans/ok"]])))
+      (is (nil? (get-in s-unseeded [:durable :physics/storage :record-table :records [sub "plans/ok"]])))
       (is (every? (fn [[st fx]]
                     (and (nil? (get-in st [:durable :physics/storage]))
                          (some #(= :fx/diagnose (:fx/type %)) fx)))
@@ -428,7 +428,7 @@
       ;; Vector S3 M1 assertions
       (is (some #(= :storage-put-pointer-mismatch (:code %)) fx-forged-mode))
       (is (= (get-in s-d0 [:durable :physics/storage]) (get-in s-forged-mode [:durable :physics/storage])))
-      (is (= 2 (count (get-in s-derived-delta [:durable :physics/storage :pointer-chains [sub "plans/delta-m1"]]))))
+      (is (= 2 (count (get-in s-derived-delta [:durable :physics/storage :record-table :chains [sub "plans/delta-m1"]]))))
       (is (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid))
       (is (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid2)))))
 

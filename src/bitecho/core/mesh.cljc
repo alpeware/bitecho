@@ -1901,16 +1901,12 @@
         seq-num (l0 (:seq acc))
         deps (vec (:deps acc))
         fin-epoch (l0 (:last-executed-finalized-epoch st))
-        cutover? (cell-shadow/active-cutover? st)
         match? #(or (= % pubkey) (= (sm/resolve-ledger-id st %) auth-pk))
-        escrows-map (if cutover? (cell-shadow/project-escrows-from-cells st) (:escrows st))
+        escrows-map (cell-shadow/all-escrows st)
         matching-escrows (vec (sort-by :escrow-id (filter #(or (match? (:payer %)) (match? (:receiver %))) (vals escrows-map))))
-        vaults-map (when-not cutover? (:vaults st))
         matching-vdacs (vec (sort-by :dac-id
                                      (filter (fn [dac]
-                                               (let [v-payer (if cutover?
-                                                               (get-in (cell-shadow/cell-by-origin st :vault (:vault-id dac)) [:meta :payer])
-                                                               (:payer (get vaults-map (:vault-id dac))))]
+                                               (let [v-payer (:payer (cell-shadow/get-vault st (:vault-id dac)))]
                                                  (some match? [(or (:holder-pubkey dac) (:holder dac))
                                                                (:authority dac) (:issuer dac) v-payer])))
                                              (vals (:vault-spend-dacs st)))))

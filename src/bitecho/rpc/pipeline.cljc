@@ -240,7 +240,7 @@
                                       (:revoked-dacs ctx)
                                       (get-in ctx [:grant-revocations :revoked-ids])))
             pol (-> raw-pol
-                    (dissoc :allow-self-signed-root?)
+                    (dissoc :allow-self-signed-root? :legacy-adapter-verified? :allow-legacy-adapter?)
                     (assoc :trust-anchors eff-anchors
                            :revoked-ids eff-revoked))
             pol-ep (:current-epoch pol)

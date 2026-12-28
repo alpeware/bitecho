@@ -2631,24 +2631,6 @@
                             non-releases)]
       (assoc after-all :ok? true))))
 
-(defn- resolve-escrow
-  [s eid]
-  (if (cell-shadow/active-cutover? s)
-    (some-> (cell-shadow/cell-by-origin s :escrow eid) cell-shadow/project-escrow-from-cell)
-    (get-in s [:escrows eid])))
-
-(defn- escrow-exists?
-  [s eid]
-  (if (cell-shadow/active-cutover? s)
-    (some? (cell-shadow/cell-by-origin s :escrow eid))
-    (contains? (or (:escrows s) #{}) eid)))
-
-(defn- resolve-bounty
-  [s bid]
-  (if (cell-shadow/active-cutover? s)
-    (some-> (cell-shadow/cell-by-origin s :bounty-escrow bid) cell-shadow/project-bounty-escrow-from-cell)
-    (get-in s [:bounty-escrows bid])))
-
 (defn- apply-bounty-create-state
   [s r default-ep]
   (let [cutover? (cell-shadow/active-cutover? s)
@@ -2664,7 +2646,7 @@
         proto-take (quot (* gross take-bps) 10000)
         b-net (quot (* gross builder-bps) 10000)
         a-net (- gross (+ proto-take b-net))
-        existing (resolve-bounty s bounty-id)
+        existing (cell-shadow/get-bounty s bounty-id)
         created-ep (long (or (:epoch r) default-ep 0))
         subnet-id (or (:subnet-id r) "global")
         target-bip (or (:target-bip-cid r) (:bip-cid r))]
@@ -2691,7 +2673,7 @@
   [s r settle-ep allow-same-ba?]
   (let [cutover? (cell-shadow/active-cutover? s)
         bounty-id (:bounty-id r)
-        b-escrow (resolve-bounty s bounty-id)
+        b-escrow (cell-shadow/get-bounty s bounty-id)
         m-id (canonical-bounty-party-id s (:maintainer-pubkey r))
         builder-hex (canonical-bounty-party-id s (:builder-pubkey r))
         auditor-hex (canonical-bounty-party-id s (:auditor-pubkey r))
@@ -2814,7 +2796,7 @@
 
 (defn- find-live-or-pending-escrow
   [state escrow-id]
-  (or (resolve-escrow state escrow-id)
+  (or (cell-shadow/get-escrow state escrow-id)
       (some (fn [r]
               (when (and (= (:type r) :lock-intent) (= (:escrow-id r) escrow-id))
                 (cond-> {:escrow-id escrow-id :payer (:payer r) :receiver (:receiver r) :amount (:amount r)
@@ -3054,7 +3036,7 @@
                                              receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
                                              payer-acct (when payer-hex (get-in s [:ledger payer-hex]))
                                              payer-bal (or (:balance payer-acct) 0)
-                                             already-exists? (or (escrow-exists? s escrow-id)
+                                             already-exists? (or (cell-shadow/get-escrow s escrow-id)
                                                                  (contains? (or (:settled-escrow-ids s) #{}) escrow-id))
                                              bounty-opts (lock-intent-bounty-opts s r)]
                                          (if (and (string? escrow-id)
@@ -3081,7 +3063,7 @@
 
                                        :release-intent
                                        (let [escrow-id (:escrow-id r)
-                                             escrow (resolve-escrow s escrow-id)]
+                                             escrow (cell-shadow/get-escrow s escrow-id)]
                                          (if (and escrow (= :locked (:status escrow)))
                                            (let [{:keys [amount eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth?]}
                                                  (eval-escrow-release-auth s escrow escrow-id r closing-ep :block nil)]
@@ -3096,12 +3078,10 @@
                                        :refund-intent
                                        (let [escrow-id (:escrow-id r)
                                              vault-id (or (:vault-id r) escrow-id)
-                                             escrow (resolve-escrow s escrow-id)
+                                             escrow (cell-shadow/get-escrow s escrow-id)
                                              sender (:sender r)
                                              sender-hex (when sender (if (string? sender) sender (basalt/bytes->hex sender)))
-                                             is-vault? (if (cell-shadow/active-cutover? s)
-                                                         (some? (cell-shadow/cell-by-origin s :vault vault-id))
-                                                         (contains? (:vaults s) vault-id))]
+                                             is-vault? (some? (cell-shadow/get-vault s vault-id))]
                                          (if is-vault?
                                            ;; BIP-024 §2.8.2 (MUT-10): :refund-intent is unconditionally forbidden on persistent vaults
                                            (fail-rcpt s :vault-refund-forbidden)
@@ -4107,7 +4087,7 @@
                                    effective-d-hash (escrow/valid-deliverable-hash? effective-d-hash)
                                    (> expires-epoch created-epoch))
                           (escrow/compute-escrow-id payer-hex receiver-hex amount effective-d-hash created-epoch expires-epoch nonce)))
-          already-exists? (or (escrow-exists? state escrow-id)
+          already-exists? (or (cell-shadow/get-escrow state escrow-id)
                               (contains? (or (:settled-escrow-ids state) #{}) escrow-id))]
       (if-not (payer-write-authorized? state event payer-hex sender-hex)
         (reject-retired-or-noop state payer-hex :lock-intent)
@@ -4233,7 +4213,7 @@
   (if-not (or (nil? (:epoch event)) (integer? (:epoch event)))
     {:state state :commands []}
     (let [escrow-id (:escrow-id event)
-          escrow (resolve-escrow state escrow-id)
+          escrow (cell-shadow/get-escrow state escrow-id)
           event-sender (:sender event)
           sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
           current-epoch (long (if (and (consensus-mode? state) (pos? (long (or (:epoch state) 0))))
@@ -4400,7 +4380,7 @@
                  d-hash (or (:deliverable-hash receipt) (:puzzle-hash receipt))
                  created-ep (:created-epoch receipt)
                  expires-ep (:expires-epoch receipt)
-                 already? (or (escrow-exists? state escrow-id)
+                 already? (or (cell-shadow/get-escrow state escrow-id)
                               (contains? (or (:settled-escrow-ids state) #{}) escrow-id))
                  bounty-opts (lock-intent-bounty-opts state receipt)]
              (and (string? escrow-id)
@@ -4484,7 +4464,7 @@
                  m-id (canonical-bounty-party-id state m-pub)
                  b-id (canonical-bounty-party-id state builder)
                  a-id (canonical-bounty-party-id state auditor)
-                 b-escrow (when (string? bounty-id) (resolve-bounty state bounty-id))
+                 b-escrow (when (string? bounty-id) (cell-shadow/get-bounty state bounty-id))
                  escrow-m-id (when b-escrow (canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
                  m-als (when m-id (bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
                  b-als (when b-id (bounty-role-aliases state builder (get-in claim [:builder :pubkey])))
@@ -5434,9 +5414,7 @@
 
 (defn- htlc-claim-state
   [state hid cur-ep]
-  (if (if (cell-shadow/active-cutover? state)
-        (some? (cell-shadow/cell-by-origin state :htlc hid))
-        (contains? (get-in state [:durable :bridge/htlc :htlcs]) hid))
+  (if (some? (cell-shadow/get-htlc state hid))
     state
     (if-let [pl (some #(when (and (= :htlc-lock (:type %)) (= hid (:htlc-id %))) %) (:pending-receipts state))]
       (or (:state (htlc/apply-consensus-htlc-lock

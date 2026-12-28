@@ -90,7 +90,8 @@
                       summary (cell/shadow-status-summary sh1 :active-cutover)]
                   (and (true? (:healthy? sh0))
                        (empty? fx0)
-                       (= 4 (count (:cells sh0)))
+                       (nil? (:cells sh0))
+                       (= 4 (count (:by-origin sh0)))
                        (true? (:healthy? sh1))
                        (empty? fx1)
                        (= 777 (get-in sh1 [:totals-by-origin [:escrow :ECHO]]))

@@ -47,9 +47,6 @@
       :min-grace-epochs (:min-grace-epochs rt)
       :record-table rt
       :blobs {}
-      :pointers {}
-      :pointer-chains {}
-      :pointer-archives {}
       :pinned-cids #{}
       :diagnostics {:remote-pointer-equivocation 0
                     :archive-entry-evicted 0
@@ -198,18 +195,11 @@
 
           :else
           (let [rt1 (:table rec-res)
-                flat-archives (into {}
-                                    (map (fn [[ak units]]
-                                           [ak (vec (mapcat :entries units))]))
-                                    (:archives rt1))
                 evict-count (count (filter #(= :archive-entry-evicted (:reason %)) compat-fx))
                 pinned (record/pinned-cids rt1 {:external-pinned-cids external-pinned-cids
                                                 :current-epoch current-epoch})
                 st1 (-> state
                         (assoc :record-table rt1
-                               :pointers (:records rt1)
-                               :pointer-chains (:chains rt1)
-                               :pointer-archives flat-archives
                                :pinned-cids pinned)
                         (assoc-in [:blobs norm-cid] {:cid norm-cid :bytes bytes :size-bytes sz})
                         (update :blobs select-keys pinned))

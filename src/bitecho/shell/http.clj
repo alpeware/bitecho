@@ -2001,7 +2001,7 @@
                   cs-mode (if (map? vst)
                             (cell-shadow/resolve-cell-mode vst)
                             (if (:ok? cs-pol) (:cell-shadow-mode cs-pol) :disabled))
-                  cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode)]
+                  cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode (:cells vst))]
               (if wants-json?
                 (let [payload (status-core/merge-full-node-statusz-contract
                                {"role" role-s "leader" leader-s "term" term-n "epoch" (or (:epoch st) 0)

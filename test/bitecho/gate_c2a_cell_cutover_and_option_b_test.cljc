@@ -830,7 +830,8 @@
         (is (= :active-cutover (:mode rb-sh)))
         (is (true? (:healthy? rb-sh)))
         (is (= supply-before-rollback supply-after-rollback))
-        (is (= (count (:cells st6)) (count (:cells rb-sh))))))))
+        (is (nil? (:cells rb-sh)))
+        (is (= (count (:cells st6)) (count (:by-origin rb-sh))))))))
 
 ;; =============================================================================
 ;; 6. Generative test.check Properties (Rule 1: Strict TDD)
@@ -1064,7 +1065,8 @@
       (is (= 2 (:network-generation rebound)))
       (is (= fx-gen2-cid (:network-genesis-cid rebound)))
       (is (= (count (:cells gen2-st)) (count (:cells rebound))))
-      (is (= (count (:cells gen2-st)) (count (get-in rebound [:cell-shadow :cells])))))))
+      (is (nil? (get-in rebound [:cell-shadow :cells])))
+      (is (= (count (:cells gen2-st)) (count (get-in rebound [:cell-shadow :by-origin])))))))
 
 #?(:clj
    (deftest gate-c2a-static-hygiene-and-rule6-spec-ops-test
