@@ -418,3 +418,52 @@
                          (= :vault-missing-owner (:error res))
                          (= 1 (get-in res [:state :diagnostics :vault-missing-owner]))
                          (some #(and (= :fx/diagnose (:fx/type %)) (= :vault-missing-owner (:reason %))) (:effects res)))))))
+
+(defspec ^{:doc "BIP-064 Wave 3B: fold-records cold-boot hydration is O(N) (no O(N^2) full-table CID scan on insert) and preserves exact unpin/grace-queue semantics on overwrite."}
+  prop-bip064-w3b-fold-records-linear-hydration-and-exact-unpin 15
+  (prop/for-all [n (gen/choose 20 80)
+                 shared-cid-idx (gen/choose 0 19)]
+                (let [mk-cid (fn [i] (str (apply str (repeat 56 "a")) (subs (str "00000000" i) (- (count (str "00000000" i)) 8))))
+                      shared-cid (mk-cid shared-cid-idx)
+                      recs (mapv (fn [i]
+                                   {:subnet "bitecho.org/dev"
+                                    :path (str "p/" i)
+                                    :seq 1
+                                    :leader-term 1
+                                    :target (if (== i shared-cid-idx) shared-cid (mk-cid i))
+                                    :mode :full})
+                                 (range n))
+                      folded (record/fold-records (record/init-record-table) recs {:strict-delta? false})
+                      t0 (:table folded)
+                      ;; Also pin shared-cid at an extra path so overwriting shared-cid-idx does NOT unpin it
+                      t1 (:table (record/apply-record t0 {:subnet "bitecho.org/dev" :path "p/alias" :seq 1 :leader-term 1 :target shared-cid :mode :full} {:strict-delta? false}))
+                      ;; Overwrite shared-cid-idx -> shared-cid still pinned by p/alias
+                      r-shared (record/apply-record t1 {:subnet "bitecho.org/dev" :path (str "p/" shared-cid-idx) :seq 2 :leader-term 1 :target (mk-cid (+ n 100)) :mode :full} {:strict-delta? false :current-epoch 10})
+                      ;; Overwrite a unique path -> its old CID MUST be unpinned and queued in grace-queue
+                      uniq-idx (if (zero? shared-cid-idx) 1 0)
+                      uniq-cid (mk-cid uniq-idx)
+                      r-uniq (record/apply-record (:table r-shared) {:subnet "bitecho.org/dev" :path (str "p/" uniq-idx) :seq 2 :leader-term 1 :target (mk-cid (+ n 101)) :mode :full} {:strict-delta? false :current-epoch 10})]
+                  (and (= n (:applied-count folded))
+                       (true? (:applied? r-shared))
+                       (empty? (:unpinned-cids r-shared))
+                       (true? (:applied? r-uniq))
+                       (= #{uniq-cid} (:unpinned-cids r-uniq))
+                       (= 10 (get-in r-uniq [:table :grace-queue uniq-cid]))))))
+
+#?(:clj
+   (deftest bip064-w3b-fold-records-3000-cold-boot-linear-time-test
+     (testing "Folding 3,000 distinct pointers on cold boot completes in O(N) (< 1000ms), never O(N^2)"
+       (let [recs (mapv (fn [i]
+                          {:subnet "bitecho.org/dev"
+                           :path (str "cold/path/" i)
+                           :seq 1
+                           :leader-term 1
+                           :target (format "%064x" i)
+                           :mode :full})
+                        (range 3000))
+             t0 (System/nanoTime)
+             res (record/fold-records (record/init-record-table) recs {:strict-delta? false})
+             elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+         (is (= 3000 (:applied-count res)))
+         (is (< elapsed-ms 1000.0)
+             (str "Cold-boot fold-records took " (long elapsed-ms) "ms (expected < 1000ms O(N), not O(N^2))"))))))

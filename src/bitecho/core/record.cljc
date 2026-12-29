@@ -254,6 +254,10 @@
   [unit]
   (keep :target (:entries unit)))
 
+(defn- key-cids
+  [rec chain units]
+  (into #{} (concat (keep :target (cons rec chain)) (mapcat unit-cids units))))
+
 (defn- direct-table-cids
   [table]
   (let [head-cids (keep :target (vals (:records table)))
@@ -418,16 +422,25 @@
                            ;; Downgrading :retention/archive -> :retention/latest MUST emit counted eviction diagnostics!
                            :else
                            {:units [] :evicted prev-units})
-                         old-direct (direct-table-cids table)
+                         cand-unpinned (if (or existing (seq prev-chain) (seq prev-units))
+                                         (into #{} (remove (key-cids rec new-chain units))
+                                               (key-cids existing prev-chain prev-units))
+                                         #{})
                          t1 (-> table
                                 (assoc-in [:records k] rec)
                                 (assoc-in [:chains k] new-chain)
                                 (assoc-in [:archives k] units))
-                         new-direct (direct-table-cids t1)
-                         newly-unpinned (into #{} (remove new-direct) old-direct)
+                         gq-raw (or (:grace-queue table) {})
+                         still-pinned (when (or (seq cand-unpinned) (seq gq-raw))
+                                        (direct-table-cids t1))
+                         newly-unpinned (if (seq cand-unpinned)
+                                          (into #{} (remove still-pinned) cand-unpinned)
+                                          #{})
                          cur-ep (:current-epoch opts)
                          min-grace (long (or (:min-grace-epochs table) default-min-grace-epochs))
-                         gq0 (prune-grace-queue (:grace-queue table) new-direct cur-ep min-grace)
+                         gq0 (if (seq gq-raw)
+                               (prune-grace-queue gq-raw still-pinned cur-ep min-grace)
+                               {})
                          gq1 (if (and (schema/safe-long-int? cur-ep) (pos? min-grace) (seq newly-unpinned))
                                (reduce (fn [q c] (assoc q c (long cur-ep))) gq0 newly-unpinned)
                                gq0)
