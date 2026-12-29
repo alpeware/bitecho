@@ -475,9 +475,9 @@
                  (common/build-gossip-envelope (:pubkey state) privkey-bytes payload burn-amt parent-sid))))
            effects))))
 
-(defn store-anchor-in-parent-subnet
-  "BIP-026 S2.1 (B10): Persists a newly created anchor pointer & blob into the local parent
-   subnet `:data` so `verify-subnet-anchor` auto-resolves 2-tuple `[parent-sid \"anchor/<child>\"]`."
+(defn- store-anchor-in-parent-subnet-with-fx
+  "BIP-026 S2.1 (B10) / Lumen 1056 L1: Persists a newly created anchor pointer & blob into the local
+   parent subnet `:data` `:record-table` and returns `[updated-mux-st ptr-fx]`."
   [mux-st effects anchor-map]
   (let [eff-anchors (filter #(= :anchor-to-parent (:type %)) (or effects []))
         items (if (seq eff-anchors)
@@ -487,7 +487,7 @@
                     :pointer (:pointer anchor-map)
                     :blob (:blob anchor-map)}]))]
     (reduce
-     (fn [st item]
+     (fn [[st fx-acc] item]
        (let [ptr (:pointer item)
              blob (:blob item)
              parent-sid (or (:parent-subnet item) (:pointer/subnet ptr))
@@ -497,12 +497,21 @@
                   (contains? (:subnets st) parent-sid)
                   (not (:bitecho.subnet/unified? (get-in st [:subnets parent-sid]))))
            (let [d0 (or (get-in st [:subnets parent-sid :data]) {})
-                 ptr-res (core-record/apply-pointer-record d0 ptr {:strict-delta? false})
-                 d1 (assoc-in (:state ptr-res) [:blobs :entries cid] blob)]
-             (assoc-in st [:subnets parent-sid :data] d1))
-           st)))
-     mux-st
+                 ptr-res (core-record/apply-pointer-record d0 ptr)
+                 d1 (if (:applied? ptr-res)
+                      (assoc-in (:state ptr-res) [:blobs :entries cid] blob)
+                      (:state ptr-res))]
+             [(assoc-in st [:subnets parent-sid :data] d1)
+              (into fx-acc (:effects ptr-res))])
+           [st fx-acc])))
+     [mux-st []]
      items)))
+
+(defn store-anchor-in-parent-subnet
+  "BIP-026 S2.1 (B10): Persists a newly created anchor pointer & blob into the local parent
+   subnet `:data` so `verify-subnet-anchor` auto-resolves 2-tuple `[parent-sid \"anchor/<child>\"]`."
+  [mux-st effects anchor-map]
+  (first (store-anchor-in-parent-subnet-with-fx mux-st effects anchor-map)))
 
 (defn exec-anchor-subnet
   "Anchors a child subnet's Merkle root into its parent subnet."
@@ -529,11 +538,13 @@
                                 :else [state []])
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
              resp (or (common/fx-reply res-fx) {"ok" false "error" "missing-multiplex-fn"})
-             next-mux (if raw-res
-                        (store-anchor-in-parent-subnet res-mux res-fx (get resp "anchor"))
-                        state)
+             [next-mux anchor-ptr-fx] (if raw-res
+                                        (store-anchor-in-parent-subnet-with-fx res-mux res-fx (get resp "anchor"))
+                                        [state []])
              non-reply-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) res-fx)
-             extra-fx (into (mapv common/send-fx anchor-envs) (fx/normalize-effects non-reply-fx))]
+             extra-fx (-> (mapv common/send-fx anchor-envs)
+                          (into (fx/normalize-effects non-reply-fx))
+                          (into anchor-ptr-fx))]
          (common/hub-ok next-mux resp extra-fx))
 
        (:bitecho.subnet/unified? state)

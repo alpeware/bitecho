@@ -592,7 +592,10 @@
             "release-generation" "recovered-from-gen"
             "archival-entitlement-receipts" "pending-archival-keybox-refetches"
             "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"
-            "grant-revocations" "by-grant-id" "revoked-ids"}
+            "grant-revocations" "by-grant-id" "revoked-ids"
+            ;; BIP-064 P5 canonical :record-table persistence keys
+            "record-table" "records" "chains" "archives" "pinned-checkpoints" "grace-queue"
+            "max-archive-entries" "max-archive-bytes" "min-grace-epochs"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)

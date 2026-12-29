@@ -5820,10 +5820,9 @@
                                             on-ptr-done!
                                             (fn [{:keys [ok? transport status detail]}]
                                               (if ok?
-                                                (do
-                                                  (swap! state-atom #(-> %
-                                                                         (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
-                                                                         (assoc-in [:artifact-pointers [sub-str clean-path]] ptr)))
+                                                (let [st' (swap! state-atom #(let [r (core-record/apply-pointer-record % ptr)] (:state r)))]
+                                                  (when-not (core-record/state-resolve-pointer st' sub-str clean-path)
+                                                    (diag! :chunked-put-pointer-not-applied {:cid blob-cid :path clean-path :seq seq-num}))
                                                   (diag! :chunked-put-ok {:cid blob-cid :manifest-cid mcid :path clean-path :seq seq-num :transport transport})
                                                   (on-done {:response (cond-> (assoc base-resp "path" clean-path "seq" seq-num "confirmed_replicas" [base-url])
                                                                         transport (assoc "transport" (name transport)))}))

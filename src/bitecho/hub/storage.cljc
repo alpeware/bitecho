@@ -64,6 +64,15 @@
                           (assoc-in [:bips bip-id] bip))]
           {:gov-st gov-st' :bip bip})))))
 
+(defn- record-reject-fx
+  "Fails closed when `record/apply-pointer-record` does not apply (`Lumen 1054 L1`, Rule 5)."
+  [state rec-res]
+  (let [err (or (:error rec-res) (if (:idempotent? rec-res) :stale-pointer-seq :pointer-record-rejected))
+        diag-fx (or (seq (:effects rec-res))
+                    [{:fx/type :fx/diagnose :code err}])]
+    (common/hub-fx state {:reply {"ok" false "error" (name err)}
+                          :extra diag-fx})))
+
 (defn prepare-storage-put
   "Pure two-phase `storage-put` preparation (BIP-022 Stage A, Row 7; Rules 2 & 5).
    - Packs encrypted `Blob` + signed monotonic `Pointer` via `bitecho.core.storage`.
@@ -198,31 +207,34 @@
                                   st-after-burn)
                         rec-res (record/apply-pointer-record st-base ptr
                                                              {:size-bytes size-bytes
-                                                              :strict-delta? (= :delta eff-mode)})
-                        st-local (-> (:state rec-res)
-                                     (assoc-in [:blobs cid] blob)
-                                     (assoc-in [:storage-blobs cid] blob)
-                                     (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data data})
-                                     (common/bump-diag :storage-put-local-only)
-                                     (common/sync-read-index-pointer st-after-burn subnet path :storage ptr))]
-                    (common/hub-fx st-local
-                                   {:reply {"ok" true
-                                            "cid" cid
-                                            "path" path
-                                            "seq" seq-num
-                                            "slot" slot
-                                            "slot_id" slot
-                                            "subnet_id" subnet
-                                            "mode" (name eff-mode)
-                                            "size_bytes" size-bytes
-                                            "burn" burn-amt
-                                            "replicated" false
-                                            "local_only" true
-                                            "blob" blob
-                                            "pointer" ptr}
-                                    :envelopes (when rep-envelope [rep-envelope])
-                                    :extra (cond-> [diag (common/publish-intent-fx nil {:ok? true :local-only? true :pending-publish? false})]
-                                             cache-eff (conj cache-eff))}))
+                                                              :strict-delta? (= :delta eff-mode)})]
+                    (if-not (:applied? rec-res)
+                      (record-reject-fx state rec-res)
+                      (let [st-local (-> (:state rec-res)
+                                         (assoc-in [:blobs cid] blob)
+                                         (assoc-in [:storage-blobs cid] blob)
+                                         (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data data})
+                                         (common/bump-diag :storage-put-local-only)
+                                         (common/sync-read-index-pointer st-after-burn subnet path :storage ptr))]
+                        (common/hub-fx st-local
+                                       {:reply {"ok" true
+                                                "cid" cid
+                                                "path" path
+                                                "seq" seq-num
+                                                "slot" slot
+                                                "slot_id" slot
+                                                "subnet_id" subnet
+                                                "mode" (name eff-mode)
+                                                "size_bytes" size-bytes
+                                                "burn" burn-amt
+                                                "replicated" false
+                                                "local_only" true
+                                                "blob" blob
+                                                "pointer" ptr}
+                                        :envelopes (when rep-envelope [rep-envelope])
+                                        :extra (into (cond-> [diag (common/publish-intent-fx nil {:ok? true :local-only? true :pending-publish? false})]
+                                                       cache-eff (conj cache-eff))
+                                                     (:effects rec-res))}))))
                   (let [intent {:cid cid
                                 :path path
                                 :subnet subnet
@@ -280,36 +292,38 @@
             eff-size (or size-bytes (when blob (fressian/count-bytes (:blob/bytes blob))) 0)
             rec-res (record/apply-pointer-record pruned-st pointer
                                                  {:size-bytes eff-size
-                                                  :strict-delta? (= :delta eff-mode)})
-            st-committed (-> (cond-> (-> (:state rec-res)
-                                         (assoc-in [:blobs cid] blob)
-                                         (assoc-in [:storage-blobs cid] blob))
-                               (contains? publish-intent :plain-data)
-                               (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data plain-data}))
-                             (common/sync-read-index-pointer base-st subnet path :storage pointer))
-            cache-eff (when blob
-                        {:fx/type :fx/cas :op :cache-put
-                         :cid cid
-                         :blob blob
-                         :size-bytes (or size-bytes (fressian/count-bytes (:blob/bytes blob)))
-                         :media-type (:blob/media-type blob)
-                         :tier :active-pointer})]
-        (common/hub-ok st-committed
-                       {"ok" true
-                        "cid" cid
-                        "path" path
-                        "seq" seq-num
-                        "slot" slot
-                        "slot_id" slot
-                        "subnet_id" subnet
-                        "mode" (name eff-mode)
-                        "size_bytes" size-bytes
-                        "burn" burn
-                        "replicated" true
-                        "endpoints" endpoints
-                        "blob" blob
-                        "pointer" pointer}
-                       (when cache-eff [cache-eff])))
+                                                  :strict-delta? (= :delta eff-mode)})]
+        (if-not (:applied? rec-res)
+          (record-reject-fx state rec-res)
+          (let [st-committed (-> (cond-> (-> (:state rec-res)
+                                             (assoc-in [:blobs cid] blob)
+                                             (assoc-in [:storage-blobs cid] blob))
+                                   (contains? publish-intent :plain-data)
+                                   (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data plain-data}))
+                                 (common/sync-read-index-pointer base-st subnet path :storage pointer))
+                cache-eff (when blob
+                            {:fx/type :fx/cas :op :cache-put
+                             :cid cid
+                             :blob blob
+                             :size-bytes (or size-bytes (fressian/count-bytes (:blob/bytes blob)))
+                             :media-type (:blob/media-type blob)
+                             :tier :active-pointer})]
+            (common/hub-ok st-committed
+                           {"ok" true
+                            "cid" cid
+                            "path" path
+                            "seq" seq-num
+                            "slot" slot
+                            "slot_id" slot
+                            "subnet_id" subnet
+                            "mode" (name eff-mode)
+                            "size_bytes" size-bytes
+                            "burn" burn
+                            "replicated" true
+                            "endpoints" endpoints
+                            "blob" blob
+                            "pointer" pointer}
+                           (into (if cache-eff [cache-eff] []) (:effects rec-res))))))
       (let [detail (cond-> {:cid cid
                             :path path
                             :subnet-id subnet
@@ -662,35 +676,37 @@
             eff-cid (if chunked? manifest-blob-cid cid)
             rec-res (record/apply-pointer-record state eff-pointer
                                                  {:size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
-                                                  :strict-delta? false})
-            next-state (cond-> (-> (:state rec-res)
-                                   (assoc-in [:artifact-blobs cid] blob)
-                                   (common/sync-read-index-pointer state subnet path :artifact eff-pointer))
-                         (and chunked? manifest-blob-cid manifest-blob)
-                         (assoc-in [:artifact-blobs manifest-blob-cid] manifest-blob)
-                         (pos? burn-amt)
-                         (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt)
-                         (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
-                         (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))
-            cache-effs (cond-> [{:fx/type :fx/cas :op :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
-                         (and chunked? manifest-blob-cid manifest-blob)
-                         (conj {:fx/type :fx/cas :op :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
-        (common/hub-ok next-state
-                       (cond-> {"ok" true
-                                "subnet_id" subnet
-                                "path" path
-                                "cid" eff-cid
-                                "seq" seq
-                                "size_bytes" (fressian/count-bytes (:blob/bytes blob))
-                                "confirmed_replicas" confirmed
-                                "burn" burn-amt
-                                "blob" blob
-                                "pointer" eff-pointer}
-                         chunked? (assoc "chunked" true
-                                         "total_sha256" cid
-                                         "manifest_cid" (:manifest-cid net-receipt)
-                                         "chunks_count" (:chunks-count net-receipt)))
-                       cache-effs)))))
+                                                  :strict-delta? false})]
+        (if-not (:applied? rec-res)
+          (record-reject-fx state rec-res)
+          (let [next-state (cond-> (-> (:state rec-res)
+                                       (assoc-in [:artifact-blobs cid] blob)
+                                       (common/sync-read-index-pointer state subnet path :artifact eff-pointer))
+                             (and chunked? manifest-blob-cid manifest-blob)
+                             (assoc-in [:artifact-blobs manifest-blob-cid] manifest-blob)
+                             (pos? burn-amt)
+                             (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt)
+                             (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
+                             (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))
+                cache-effs (cond-> [{:fx/type :fx/cas :op :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
+                             (and chunked? manifest-blob-cid manifest-blob)
+                             (conj {:fx/type :fx/cas :op :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
+            (common/hub-ok next-state
+                           (cond-> {"ok" true
+                                    "subnet_id" subnet
+                                    "path" path
+                                    "cid" eff-cid
+                                    "seq" seq
+                                    "size_bytes" (fressian/count-bytes (:blob/bytes blob))
+                                    "confirmed_replicas" confirmed
+                                    "burn" burn-amt
+                                    "blob" blob
+                                    "pointer" eff-pointer}
+                             chunked? (assoc "chunked" true
+                                             "total_sha256" cid
+                                             "manifest_cid" (:manifest-cid net-receipt)
+                                             "chunks_count" (:chunks-count net-receipt)))
+                           (into cache-effs (:effects rec-res)))))))))
 
 (defn exec-artifact-put
   "Executes `artifact-put` command purely within the storage hub."
@@ -803,29 +819,32 @@
                             rec-res (record/apply-pointer-record st-after-burn ptr
                                                                  {:size-bytes (fressian/count-bytes bs)
                                                                   :strict-delta? false})]
-                        (common/hub-fx (-> (:state rec-res)
-                                           (assoc-in [:blobs cid] blob)
-                                           (update :artifact-tombstones dissoc [subnet path])
-                                           (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
-                                       {:reply (cond-> {"ok" true
-                                                        "subnet_id" subnet
-                                                        "path" path
-                                                        "cid" cid
-                                                        "seq" seq-num
-                                                        "authority" eff-pub
-                                                        "size_bytes" (fressian/count-bytes bs)
-                                                        "burn" burn-amt
-                                                        "blob" blob
-                                                        "pointer" ptr}
-                                                 (seq replicas) (assoc "replicas" replicas)
-                                                 (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
-                                                                           "quorum_confirmed" true))
-                                        :envelopes (when rep-envelope [rep-envelope])
-                                        :extra [(common/cas-fx {:cid cid
-                                                                :blob blob
-                                                                :size-bytes (fressian/count-bytes bs)
-                                                                :media-type (:blob/media-type blob)
-                                                                :tier :active-pointer})]})))))))))))))
+                        (if-not (:applied? rec-res)
+                          (record-reject-fx state rec-res)
+                          (common/hub-fx (-> (:state rec-res)
+                                             (assoc-in [:blobs cid] blob)
+                                             (update :artifact-tombstones dissoc [subnet path])
+                                             (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
+                                         {:reply (cond-> {"ok" true
+                                                          "subnet_id" subnet
+                                                          "path" path
+                                                          "cid" cid
+                                                          "seq" seq-num
+                                                          "authority" eff-pub
+                                                          "size_bytes" (fressian/count-bytes bs)
+                                                          "burn" burn-amt
+                                                          "blob" blob
+                                                          "pointer" ptr}
+                                                   (seq replicas) (assoc "replicas" replicas)
+                                                   (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
+                                                                             "quorum_confirmed" true))
+                                          :envelopes (when rep-envelope [rep-envelope])
+                                          :extra (into [(common/cas-fx {:cid cid
+                                                                        :blob blob
+                                                                        :size-bytes (fressian/count-bytes bs)
+                                                                        :media-type (:blob/media-type blob)
+                                                                        :tier :active-pointer})]
+                                                       (:effects rec-res))}))))))))))))))
 
 (defn exec-artifact-revoke
   "Executes `artifact-revoke` tombstone command purely within the storage hub."
@@ -898,19 +917,22 @@
                                                          outer-sub)]
                                          (merge rep-payload gossip-env {:p2p-broadcast? true})))
                         rec-res (record/apply-pointer-record st-after-burn ptr {:strict-delta? false})]
-                    (common/hub-fx (-> (:state rec-res)
-                                       (assoc-in [:artifact-tombstones [subnet path]] ptr)
-                                       (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
-                                   {:reply {"ok" true
-                                            "subnet_id" subnet
-                                            "path" path
-                                            "cid" nil
-                                            "tombstoned" true
-                                            "seq" seq-num
-                                            "authority" eff-pub
-                                            "burn" burn-amt
-                                            "pointer" ptr}
-                                    :envelopes (when rep-envelope [rep-envelope])})))))))))))
+                    (if-not (:applied? rec-res)
+                      (record-reject-fx state rec-res)
+                      (common/hub-fx (-> (:state rec-res)
+                                         (assoc-in [:artifact-tombstones [subnet path]] ptr)
+                                         (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
+                                     {:reply {"ok" true
+                                              "subnet_id" subnet
+                                              "path" path
+                                              "cid" nil
+                                              "tombstoned" true
+                                              "seq" seq-num
+                                              "authority" eff-pub
+                                              "burn" burn-amt
+                                              "pointer" ptr}
+                                      :envelopes (when rep-envelope [rep-envelope])
+                                      :extra (:effects rec-res)}))))))))))))
 
 (defn- resolve-artifact-get-blob-payload
   "If `blob` is a canonical BIP-017a v1 chunk manifest and its verified reassembled payload
@@ -1244,35 +1266,38 @@
                         rec-res (record/apply-pointer-record st-after-burn ptr
                                                              {:size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
                                                               :strict-delta? false})]
-                    (common/hub-fx (-> (:state rec-res)
-                                       (assoc-in [:blobs cid] blob)
-                                       (assoc-in [:capabilities [subnet path]] ptr)
-                                       (assoc-in [:capability-blobs cid] blob)
-                                       (common/sync-read-index-capability st-after-burn subnet path ptr blob))
-                                   {:reply (cond-> {"ok" true
-                                                    "capability_id" cap-id
-                                                    "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
-                                                    "price_echo" price
-                                                    "burn_floor" burn
-                                                    "burn" burn-amt
-                                                    "subnet_id" subnet
-                                                    "scope" (name eff-scope)
-                                                    "path" path
-                                                    "cid" cid
-                                                    "seq" seq-num
-                                                    "blob" blob
-                                                    "pointer" ptr}
-                                             (some? exp-ep) (assoc "expires_epoch" exp-ep)
-                                             (some? exp-ms) (assoc "expires_at_ms" exp-ms)
-                                             revoked? (assoc "revoked" true))
-                                    :envelopes (when rep-envelope [rep-envelope])
-                                    :extra (cond-> [{:fx/type :fx/send :op :http/replicate-pointer
-                                                     :verb "capability-publish"
-                                                     :subnet-id subnet
-                                                     :path path
-                                                     :cid cid}]
-                                             rep-envelope (conj {:fx/type :fx/send :op :net/send-envelopes
-                                                                 :envelopes [rep-envelope]}))})))))))))))
+                    (if-not (:applied? rec-res)
+                      (record-reject-fx state rec-res)
+                      (common/hub-fx (-> (:state rec-res)
+                                         (assoc-in [:blobs cid] blob)
+                                         (assoc-in [:capabilities [subnet path]] ptr)
+                                         (assoc-in [:capability-blobs cid] blob)
+                                         (common/sync-read-index-capability st-after-burn subnet path ptr blob))
+                                     {:reply (cond-> {"ok" true
+                                                      "capability_id" cap-id
+                                                      "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
+                                                      "price_echo" price
+                                                      "burn_floor" burn
+                                                      "burn" burn-amt
+                                                      "subnet_id" subnet
+                                                      "scope" (name eff-scope)
+                                                      "path" path
+                                                      "cid" cid
+                                                      "seq" seq-num
+                                                      "blob" blob
+                                                      "pointer" ptr}
+                                               (some? exp-ep) (assoc "expires_epoch" exp-ep)
+                                               (some? exp-ms) (assoc "expires_at_ms" exp-ms)
+                                               revoked? (assoc "revoked" true))
+                                      :envelopes (when rep-envelope [rep-envelope])
+                                      :extra (into (cond-> [{:fx/type :fx/send :op :http/replicate-pointer
+                                                             :verb "capability-publish"
+                                                             :subnet-id subnet
+                                                             :path path
+                                                             :cid cid}]
+                                                     rep-envelope (conj {:fx/type :fx/send :op :net/send-envelopes
+                                                                         :envelopes [rep-envelope]}))
+                                                   (:effects rec-res))}))))))))))))
 
 (defn exec-capability-resolve
   "Executes `capability-resolve` command purely within the storage hub."
@@ -1735,8 +1760,8 @@
               explicit-ptr (or (:pointer m) (get m "pointer"))
               ptr (or explicit-ptr
                       (when (and parent-inst ptr-key)
-                        (or (get-in parent-inst [:data :pointers ptr-key])
-                            (get-in parent-inst [:pointers ptr-key])))
+                        (or (record/state-resolve-pointer (:data parent-inst) parent-sid anchor-path)
+                            (record/state-resolve-pointer parent-inst parent-sid anchor-path)))
                       (when ptr-key (record/state-resolve-pointer state parent-sid anchor-path)))
               cid (when (map? ptr) (:pointer/target ptr))
               blob (or (:blob m) (get m "blob")

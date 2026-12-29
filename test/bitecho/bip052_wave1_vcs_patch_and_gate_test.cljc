@@ -608,7 +608,7 @@
                                                                    {:repo repo :pointer-path main-path :seq 1
                                                                     :rollback-target-cid lkg-anchor :config-cid genesis-cid :receipt-id "rb-stale" :simulation? false})})]
         (is (= :accept-rollback-move (:op (first fx3))))
-        (is (= lkg-anchor (get-in s3 [:pointers main-path :target-cid])))
+        (is (= lkg-anchor (:target (record/resolve-record (:record-table s3) "vcs/gate" main-path))))
         (is (= 1 (:consecutive-unratified-rollbacks s3)))
         (is (= :rollback-cap-exceeded (:code (first fx4))))
         (is (= :stale-pointer-seq (:code (first fx5))))

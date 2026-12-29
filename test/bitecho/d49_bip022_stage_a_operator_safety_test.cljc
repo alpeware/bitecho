@@ -6,6 +6,7 @@
    - Row 9: Canonical send-path error taxonomy (`bitecho.errors.core`) with counted Rule 5 `:diagnose`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as flags]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.errors.core :as errors]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -277,8 +278,8 @@
                               (true? (get resp "replicated"))
                               (= ["https://ns1.bitecho.org"] (get resp "endpoints"))
                               (= 1 (get resp "seq"))
-                              (seq (:storage-pointers st1))
-                              (seq (:storage-min-seqs st1)))
+                              (seq (record/state-all-pointers st1))
+                              (pos? (record/state-min-seq st1 sub (get resp "path"))))
                          (and (false? (get resp "ok"))
                               (= "storage-publish-failed" (get resp "error"))
                               (= "storage" (get resp "category"))

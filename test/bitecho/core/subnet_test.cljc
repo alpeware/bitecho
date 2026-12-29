@@ -4,6 +4,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            #?(:clj [bitecho.core.record :as record])
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -628,7 +629,7 @@
                           (.toString tmp-dir) st-atom "artifact-get"
                           {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "/patches/tampered.patch"}
                           [(str "http://127.0.0.1:" port)])]
-             (is (= (:blob/cid good-blob) (get-in @st-atom [:artifact-pointers ["bitecho.org/dev" "patches/live.patch"] :pointer/target])))
+             (is (= (:blob/cid good-blob) (:pointer/target (record/state-resolve-pointer @st-atom "bitecho.org/dev" "patches/live.patch"))))
              (is (= (:blob/cid good-blob) (get-in hyd-ok [:artifact-blobs (:blob/cid good-blob) :blob/cid])))
              (is (= 1 (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch])))
              (is (nil? (get-in hyd-bad [:artifact-blobs (:blob/cid bad-blob)])))

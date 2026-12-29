@@ -6,6 +6,7 @@
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -232,7 +233,7 @@
              (and (:applied? res-p-ptr1)
                   (:applied? res-p-ptr2)
                   (= (:blob/cid (:blob anc2))
-                     (get-in (:state res-p-ptr2) [:data :pointers [parent-sid (str "anchor/" child-sid)] :pointer/target]))
+                     (:pointer/target (record/state-resolve-pointer (:data (:state res-p-ptr2)) parent-sid (str "anchor/" child-sid))))
                   (false? (:applied? res-regress-ptr))
                   (= :anchor-epoch-regression (:error res-regress-ptr))
                   (false? (:applied? res-bad-prev-ptr))
@@ -292,7 +293,7 @@
           final-child (get-in final-mux [:subnets child-sid])
           final-parent (get-in final-mux [:subnets parent-sid])
           anchor-path (str "anchor/" child-sid)
-          parent-anchor-ptr (get-in final-parent [:data :pointers [parent-sid anchor-path]])
+          parent-anchor-ptr (record/state-resolve-pointer (:data final-parent) parent-sid anchor-path)
           anchor-cid (:pointer/target parent-anchor-ptr)
           anchor-blob-entry (get-in final-parent [:data :blobs :entries anchor-cid])
           anchor-state-root (fressian/decode-wire (:bytes anchor-blob-entry))

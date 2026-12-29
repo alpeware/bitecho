@@ -10,6 +10,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -144,8 +145,7 @@
                                                  :blob {:cid cid :bytes blob-bytes :media-type "text/plain"}
                                                  :pointer hyb-ptr}
                                                 (get-in alice [:ed :private]))
-          stored-ptr (or (get-in (:state res) [:storage-pointers ["bitecho.org/dev" "plans/repl-test.edn"]])
-                         (get-in (:state res) [:pointers ["bitecho.org/dev" "plans/repl-test.edn"]]))]
+          stored-ptr (record/state-resolve-pointer (:state res) "bitecho.org/dev" "plans/repl-test.edn")]
       (is (some? stored-ptr))
       (is (= :hybrid-ed25519-mldsa65 (:pointer/sig-alg stored-ptr)))
       (is (= (:pointer/mldsa65-pk hyb-ptr) (:pointer/mldsa65-pk stored-ptr)))

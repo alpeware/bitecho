@@ -20,6 +20,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
@@ -610,20 +611,18 @@
 (defn- list-all-bips
   [rt now-ms]
   (let [inst @(:subnet-atom rt)
-        sid (:subnet-id inst)
-        ptrs (get-in inst [:data :pointers] {})]
-    (->> ptrs
-         (keep (fn [[[psub ppath] ptr]]
-                 (when (and (= psub sid)
-                            (or (str/starts-with? ppath "bip/")
-                                (str/starts-with? ppath "web/bip/"))
-                            (some? (data/resolve-pointer (:data inst) sid ppath now-ms)))
-                   (let [bip-id (last (str/split ppath #"/"))]
-                     {:bip-id bip-id
-                      :path ppath
-                      :target (:pointer/target ptr)
-                      :seq (:pointer/seq ptr)
-                      :authority-pubkey (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))}))))
+        sid (:subnet-id inst)]
+    (->> (data/list-pointers inst {:subnet sid :now-ms now-ms})
+         (keep (fn [ptr]
+                 (let [ppath (str (:pointer/path ptr))]
+                   (when (or (str/starts-with? ppath "bip/")
+                             (str/starts-with? ppath "web/bip/"))
+                     (let [bip-id (last (str/split ppath #"/"))]
+                       {:bip-id bip-id
+                        :path ppath
+                        :target (:pointer/target ptr)
+                        :seq (:pointer/seq ptr)
+                        :authority-pubkey (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))})))))
          (group-by :bip-id)
          (map (fn [[_ entries]] (first (sort-by :path entries))))
          (sort-by :bip-id)
@@ -1315,10 +1314,12 @@
                      nptr (:nullifier-pointer r)
                      bs (or (get-in inst [:data :blobs]) (:blob-store inst) (data/init-blob-store))
                      bs' (-> (:store (data/put-blob bs nb now-ms))
-                             (data/pin-blob (:blob/cid nb)))]
-                 (cond-> (-> inst (assoc-in [:data :blobs] bs') (assoc :blob-store bs'))
-                   nptr (-> (assoc-in [:data :pointers [(:pointer/subnet nptr) (:pointer/path nptr)]] nptr)
-                            (assoc-in [:pointers [(:pointer/path nptr)]] nptr)))))))))
+                             (data/pin-blob (:blob/cid nb)))
+                     inst1 (-> inst (assoc-in [:data :blobs] bs') (assoc :blob-store bs'))]
+                 (if nptr
+                   (let [d-res (record/apply-pointer-record (or (:data inst1) (data/init-data-state)) nptr {:strict-delta? false})]
+                     (assoc inst1 :data (:state d-res)))
+                   inst1)))))))
 
 (defn- with-jvm-bounded-body!
   [^HttpExchange exchange max-bytes read? f]

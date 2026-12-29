@@ -3,6 +3,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as core-data]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -1059,7 +1060,7 @@
        {:send-http-rpc! mock-http-sender!}
        #(reset! put-res %))
       (is (true? (:ok? @put-res)) (str "Unrotated backupPut must succeed, got: " (pr-str @put-res)))
-      (let [stored-ptr (get-in @subnet-atom [:data :pointers ["bitecho.org/infra" backup-path]])]
+      (let [stored-ptr (record/state-resolve-pointer (:data @subnet-atom) "bitecho.org/infra" backup-path)]
         (is (map? stored-ptr) "Pointer must be persisted in bitecho.org/infra subnet state")
         (is (= (:blob/cid backup-blob) (:pointer/target stored-ptr)))
         (is (= (:dsa-pk-hex user) (:pointer/mldsa65-pk stored-ptr)))

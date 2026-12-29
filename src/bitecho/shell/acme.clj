@@ -12,6 +12,7 @@
      leaf DER SHA-256 fingerprint proof (`F2`) so followers verify and hot-reload TLS automatically."
   (:require [bitecho.core.data :as data]
             [bitecho.core.protocol.acme :as acme-proto]
+            [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as http-shell]
@@ -229,9 +230,8 @@
 (defn- next-path-seq
   [subnet-runtime path]
   (let [inst @(:subnet-atom subnet-runtime)
-        sid (:subnet-id inst)
-        existing (get-in inst [:data :pointers [sid path]])]
-    (inc (long (or (:pointer/seq existing) 0)))))
+        sid (:subnet-id inst)]
+    (inc (record/state-min-seq (:data inst) sid path))))
 
 (defn- publish-challenge-tombstone!
   "Gap G7: Immediately tombstones `acme/challenge/<token>` (`:pointer/target nil`) upon authorization completion."

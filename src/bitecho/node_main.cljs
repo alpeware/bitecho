@@ -4323,39 +4323,41 @@
                                                [(assoc gw-rel :registry reg-u) (into fx-rel fx-unreg)])
                                              :else [gw0 []])
                                            gw-diag? (boolean (some err-fx? gw-fx))
-                                           rt' (if (and (#{:install-plugin :enable-plugin :rollback-plugin} ev-t) gw-diag?)
-                                                 ;; Nexus H1 / Lumen M1: fail closed atomically — do NOT mutate :plugin-rpc if gateway registration failed!
-                                                 (assoc rt :service-gateway gw1)
-                                                 (let [rt1 (-> rt
-                                                               (assoc-in [:plugin-rpc :registry] nxt)
-                                                               (assoc-in [:plugin-rpc :sources] srcs2)
-                                                               (assoc-in [:plugin-rpc :reply-routes] routes')
-                                                               (assoc :service-gateway gw1))
-                                                       ;; Lumen H2: pack & publish :capability/rpc-service descriptor on advertise/lifecycle change
-                                                       pack-cap-fn (:service-gateway-pack-cap-fn rt1)
-                                                       cap-pk (:provider-principal gw1)
-                                                       should-pack? (and ok-ev? (#{:enable-plugin :disable-plugin :rollback-plugin :remove-plugin} ev-t)
-                                                                         (fn? pack-cap-fn) (some? cap-pk))
-                                                       meta-map (when should-pack? (service-gw/build-rpc-service-capability-metadata (vals (get-in gw1 [:registry :services]))))
-                                                       cap-sub (config/normalize-subnet-id
-                                                                (or (get cmd-map "subnet_id") (get-in rt1 [:core :subnet-id]))
-                                                                (or (get-in rt1 [:core :network-uri]) config/default-network-uri))
-                                                       prev-cap (get-in rt1 [:core :capabilities [cap-sub (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")]])
-                                                       pack-res (when (and should-pack? (or (seq (:rpc-services meta-map)) (some? prev-cap)))
-                                                                  (pack-cap-fn {:pubkey cap-pk :subnet-id cap-sub :capability-id "rpc-services"
-                                                                                :capability-type :capability/rpc-service :metadata meta-map
-                                                                                :seq (inc (schema/long0 (:pointer/seq prev-cap)))}))]
-                                                   (cond
-                                                     (and pack-res (:ok? pack-res))
-                                                     (-> rt1
-                                                         (assoc-in [:core :capabilities [cap-sub (:path pack-res)]] (:pointer pack-res))
-                                                         (assoc-in [:core :capability-blobs (:cid pack-res)] (:blob pack-res))
-                                                         (assoc-in [:core :pointers [cap-sub (:path pack-res)]] (:pointer pack-res))
-                                                         (assoc-in [:core :blobs (:cid pack-res)] (:blob pack-res)))
-                                                     (and pack-res (not (:ok? pack-res)))
-                                                     (update-in rt1 [:service-gateway :diagnostics (or (:error pack-res) :capability-pack-failed)] inc0)
-                                                     :else rt1)))]
-                                       [rt' [rt' fx gw-fx]])))
+                                           [rt' rec-fx]
+                                           (if (and (#{:install-plugin :enable-plugin :rollback-plugin} ev-t) gw-diag?)
+                                             ;; Nexus H1 / Lumen M1: fail closed atomically — do NOT mutate :plugin-rpc if gateway registration failed!
+                                             [(assoc rt :service-gateway gw1) nil]
+                                             (let [rt1 (-> rt
+                                                           (update :plugin-rpc assoc :registry nxt :sources srcs2 :reply-routes routes')
+                                                           (assoc :service-gateway gw1))
+                                                   ;; Lumen H2: pack & publish :capability/rpc-service descriptor on advertise/lifecycle change
+                                                   pack-cap-fn (:service-gateway-pack-cap-fn rt1)
+                                                   cap-pk (:provider-principal gw1)
+                                                   core (:core rt1)
+                                                   should-pack? (and ok-ev? (#{:enable-plugin :disable-plugin :rollback-plugin :remove-plugin} ev-t)
+                                                                     (fn? pack-cap-fn) cap-pk)
+                                                   meta-map (when should-pack? (service-gw/build-rpc-service-capability-metadata (vals (get-in gw1 [:registry :services]))))
+                                                   cap-sub (config/normalize-subnet-id
+                                                            (or (get cmd-map "subnet_id") (:subnet-id core))
+                                                            (or (:network-uri core) config/default-network-uri))
+                                                   prev-cap (get-in core [:capabilities [cap-sub (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")]])
+                                                   pack-res (when (and should-pack? (or (seq (:rpc-services meta-map)) prev-cap))
+                                                              (pack-cap-fn {:pubkey cap-pk :subnet-id cap-sub :capability-id "rpc-services"
+                                                                            :capability-type :capability/rpc-service :metadata meta-map
+                                                                            :seq (inc (schema/long0 (:pointer/seq prev-cap)))}))]
+                                               (cond
+                                                 (:ok? pack-res)
+                                                 (let [{:keys [pointer cid blob path]} pack-res
+                                                       r (core-record/apply-pointer-record core pointer)]
+                                                   [(assoc rt1 :core (-> (:state r)
+                                                                         (assoc-in [:capabilities [cap-sub path]] pointer)
+                                                                         (assoc-in [:capability-blobs cid] blob)
+                                                                         (assoc-in [:blobs cid] blob)))
+                                                    (:effects r)])
+                                                 pack-res
+                                                 [(update-in rt1 [:service-gateway :diagnostics (or (:error pack-res) :capability-pack-failed)] inc0) nil]
+                                                 :else [rt1 nil])))]
+                                       [rt' [rt' fx (into (vec gw-fx) rec-fx)]])))
                                   diag (or (first (filter err-fx? fx))
                                            (first (filter err-fx? gw-fx)))]
                               (flush-gateway-wal-effects! rt-atom state-dir gw-fx)

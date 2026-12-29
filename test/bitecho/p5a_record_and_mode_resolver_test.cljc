@@ -290,20 +290,19 @@
                     d-st (data/init-data-state)
                     rt (record/init-record-table)]
                (if (empty? rem)
-                 (let [legacy-snap (dissoc d-st :record-table)
-                       r-live (data/resolve-pointer d-st subnet path)
-                       r-legacy (data/resolve-pointer legacy-snap subnet path)
+                 (let [r-live (data/resolve-pointer d-st subnet path)
                        l-live (data/list-pointers d-st {:subnet subnet})
-                       l-legacy (data/list-pointers legacy-snap {:subnet subnet})]
+                       rt-rec (record/resolve-record rt subnet path)]
                    (and (= (:records rt) (get-in d-st [:record-table :records]))
                         (= (:chains rt) (get-in d-st [:record-table :chains]))
-                        (= r-live r-legacy)
-                        (= l-live l-legacy)))
+                        (empty? (:pointers d-st))
+                        (= (:target rt-rec) (:pointer/target r-live))
+                        (= (if rt-rec 1 0) (count l-live))))
                  (let [[sq term tag] (first rem)
                        b (when tag (make-blob tag))
                        ptr (make-signed-ptr kp subnet path sq term (:blob/cid b))
                        d-res (data/apply-pointer d-st ptr nil)
-                       rt-res (record/apply-record rt ptr {:principal-type :self-path-owner :strict-delta? true})]
+                       rt-res (record/apply-record rt (assoc ptr :raw-pointer ptr) {:principal-type :self-path-owner :strict-delta? true})]
                    (if (and (= (boolean (:applied? d-res)) (boolean (:applied? rt-res)))
                             (= (:records (:table rt-res)) (get-in (:state d-res) [:record-table :records]))
                             (= (:chains (:table rt-res)) (get-in (:state d-res) [:record-table :chains])))

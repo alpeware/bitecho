@@ -394,21 +394,24 @@
     (let [inst @(:subnet-atom rt)
           sid (:subnet-id inst)
           path-str (str path)
-          raw-ptr (or (get-in inst [:data :pointers [(str sid) path-str]])
-                      (get-in inst [:pointers [(str sid) path-str]])
-                      (get-in inst [:pointers path-str]))
+          raw-ptr (or (record/state-resolve-pointer (:data inst) sid path-str)
+                      (record/state-resolve-pointer inst sid path-str))
+          tomb-ptr (or (record/state-resolve-tombstone (:data inst) sid path-str)
+                       (record/state-resolve-tombstone inst sid path-str))
           tombstoned? (boolean (or (contains? (:tombstones inst) path-str)
                                    (contains? (get-in inst [:data :tombstones]) path-str)
+                                   (some? tomb-ptr)
                                    (and raw-ptr (nil? (:pointer/target raw-ptr)))))
+          eff-raw-ptr (or raw-ptr tomb-ptr)
           denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))
-          raw-cid (when-let [t (:pointer/target raw-ptr)] (core-infra/normalize-cid t))
+          raw-cid (when-let [t (:pointer/target eff-raw-ptr)] (core-infra/normalize-cid t))
           denied-cid? (boolean (and raw-cid (contains? denied raw-cid)))]
       (if (or tombstoned? denied-cid?)
         {:ok? false
          :denied? true
          :tombstoned? tombstoned?
          :error (if tombstoned? :tombstoned :denied-cid)
-         :pointer raw-ptr
+         :pointer eff-raw-ptr
          :cid raw-cid}
         (let [ptr (data/resolve-pointer (:data inst) sid path-str now-ms)]
           (if-not ptr
@@ -957,10 +960,14 @@
   (let [accepted? (boolean (:applied? sub-res))
         sid (:subnet-id inst)
         existing (when inst
-                   (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                       (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])
-                       (get-in inst [:pointers [(str sid) (:pointer/path ptr)]])
-                       (get-in inst [:pointers (:pointer/path ptr)])))
+                   (let [p (:pointer/path ptr)
+                         psub (:pointer/subnet ptr)]
+                     (or (record/state-resolve-pointer (:data inst) (str sid) p)
+                         (record/state-resolve-pointer (:data inst) psub p)
+                         (record/state-resolve-tombstone (:data inst) (str sid) p)
+                         (record/state-resolve-tombstone (:data inst) psub p)
+                         (record/state-resolve-pointer inst (str sid) p)
+                         (record/state-resolve-tombstone inst (str sid) p))))
         idempotent? (boolean (and (not accepted?)
                                   existing
                                   (= (:pointer/target existing) (:pointer/target ptr))
@@ -1189,7 +1196,7 @@
   "Countersigns a validated directory PoP, constructs its descriptor blob, and signs its record pointer."
   [{:keys [rt inst net-uri ptr-path pop-map current-epoch now-ms fressian? encode-json-bytes-fn pqc-signer mldsa65-provider]}]
   (let [sid (or (get-in inst [:policy :subnet/id]) net-uri)
-        prev-seq (schema/long0 (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]))
+        prev-seq (record/state-min-seq (:data inst) sid ptr-path)
         resolved-auth (core-infra/resolve-directory-authority rt)
         kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid)))
         auth-priv (or (:auth-priv resolved-auth) (:private kp))
@@ -1414,7 +1421,7 @@
                             (keep (fn [[[s p] ptr]]
                                     (when (and (= s sid) (or (nil? prefix) (str/starts-with? (str p) (str prefix))))
                                       {:path p :pointer_seq (:pointer/seq ptr) :pointer_target (:pointer/target ptr)})))
-                            (get-in inst [:data :pointers] {}))}}))
+                            (record/state-all-pointers (:data inst)))}}))
 
 (defn rpc-capability-invoke
   "Pure RPC `capability/invoke` pointer lookup against subnet instance `inst`."
@@ -1423,7 +1430,7 @@
         sid (or (:subnet-id req) (:subnet_id req) sid-default)]
     (if (or (nil? cap-id) (str/blank? (str cap-id)))
       {:ok? false :error :missing-capability-id}
-      (if-let [ptr (get-in inst [:data :pointers [sid (str "capabilities/" cap-id)]])]
+      (if-let [ptr (record/state-resolve-pointer (:data inst) sid (str "capabilities/" cap-id))]
         {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
         {:ok? false :error :capability-not-found}))))
 
@@ -1546,7 +1553,7 @@
     (if (or (str/blank? fname) (str/includes? fname "..") (str/includes? fname "/") (str/includes? fname "\\"))
       {:ok? false :status 400 :body "Invalid incident path"}
       (let [ptr-path (str "incidents/" fname)
-            ptrs (get-in sub [:data :pointers])
+            ptrs (record/state-all-pointers (:data sub))
             ptr (or (schema/kget ptrs [(str (:subnet-id sub)) ptr-path] ["bitecho.org/infra" ptr-path])
                     (some (fn [[[_ p] v]] (when (= p ptr-path) v)) ptrs))
             ct (or (some (fn [[ext m]] (when (str/ends-with? fname ext) m))
@@ -1607,8 +1614,8 @@
   (let [pstr (str (:pointer/path ptr))]
     (when (or (str/starts-with? pstr "anchor/") (and include-witness? (str/starts-with? pstr "witness/")))
       (let [sid (or (:subnet-id inst) (:pointer/subnet ptr))
-            prev-target (:pointer/target (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                             (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])))]
+            prev-target (:pointer/target (or (record/state-resolve-pointer (:data inst) (str sid) (:pointer/path ptr))
+                                             (record/state-resolve-pointer (:data inst) (:pointer/subnet ptr) (:pointer/path ptr))))]
         (when (and (string? prev-target) (not= prev-target (:pointer/target ptr))) prev-target)))))
 
 (defn evaluate-chunk-store-quota
@@ -2318,7 +2325,7 @@
                         :ewma-rtt-ms 0.0
                         :finalized-epoch fin-ep})
                      peers)
-        rel-seq (schema/long0 (get-in sub [:data :pointers ["bitecho.org/infra" "web/app/release"] :pointer/seq]))]
+        rel-seq (record/state-min-seq (:data sub) "bitecho.org/infra" "web/app/release")]
     (incident/build-status-snapshot
      {:finalized-epoch fin-ep
       :release-seq rel-seq
@@ -2360,7 +2367,7 @@
               :finalized_epoch fin-ep
               :healthy (count (or (:healthy-nodes le) #{}))
               :egress_bytes egress
-              :pointer_count (count (get-in sub [:data :pointers]))
+              :pointer_count (count (record/state-all-pointers (:data sub)))
               :memory (cond-> (assoc memory
                                      :gc_pause_ms (long (:last-gc-pause-ms rt-metrics 0))
                                      :array_buffers_bytes (:array-buffers-bytes memory)
@@ -2752,7 +2759,7 @@
      :rate-counters {:failed failed-now :verr verr-now :http-5xx http-5xx-now}
      :service-counters-fn
      (fn [d]
-       {:pointer-count (count (get-in inst [:data :pointers] {}))
+       {:pointer-count (count (record/state-all-pointers (:data inst)))
         :poll-count (schema/long0 (get-in rtm [:poll-telemetry :poll-count]))
         :active-waiters active-waiters
         :http-5xx-last-60s (:http-5xx d)

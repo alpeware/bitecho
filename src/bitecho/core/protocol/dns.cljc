@@ -10,6 +10,7 @@
    Zero I/O or platform-specific socket imports — runs identically on JVM and ClojureScript."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -631,7 +632,7 @@
                              (and (map? v) (string? (:dns-txt v))) (:dns-txt v)
                              (string? v) v
                              :else nil))))
-                     (:pointers data-st))]
+                     (record/state-all-pointers data-st))]
       (if (seq txts)
         {"_acme-challenge" (vec (distinct txts))}
         {}))))
@@ -648,7 +649,7 @@
                     (str/starts-with? ppath "dns/")
                     (str/ends-with? ppath suffix)
                     (some? (data/resolve-pointer data-st sid ppath now-ms))))
-             (:pointers data-st))))))
+             (record/state-all-pointers data-st))))))
 
 (defn- resolve-subnet-dns-records
   "Looks up dynamic `dns/<QTYPE>/<relative>` Pointer + Blob records in `state`."
@@ -789,7 +790,8 @@
   [state path]
   (when (:bitecho.subnet/unified? state)
     (let [sid (or (:subnet-id state) (get-in state [:policy :subnet/id]) "bitecho.org/infra")]
-      (get-in state [:data :pointers [sid path]]))))
+      (or (record/state-resolve-pointer (:data state) sid path)
+          (record/state-resolve-tombstone (:data state) sid path)))))
 
 (defn- lookup-delegated-subzone
   "BIP-041 §2.2: Pointer-first multi-NS delegated subzone lookup.

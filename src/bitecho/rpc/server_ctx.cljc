@@ -603,8 +603,7 @@
                     sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) sid-default ""))
                     ptr (when (and (map? subnet-st) path)
                           (or (record/state-resolve-pointer (:data subnet-st) sid path)
-                              (record/state-resolve-pointer subnet-st sid path)
-                              (get-in subnet-st [:pointers path])))]
+                              (record/state-resolve-pointer subnet-st sid path)))]
                 (if ptr
                   {:ok? true :data {:pointer ptr}}
                   {:ok? false :error :not-found}))))

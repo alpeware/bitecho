@@ -7,6 +7,7 @@
    - Emits counted `:drop` / `:diagnose` events on every RRL rate-limit drop, `FORMERR` malformed packet,
      or socket failure (Rule 5)."
   (:require [bitecho.core.protocol.dns :as dns-proto]
+            [bitecho.core.record :as record]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str])
@@ -23,7 +24,7 @@
   (when (and (map? subnet-runtime) (:subnet-atom subnet-runtime))
     (let [inst @(:subnet-atom subnet-runtime)
           sid (:subnet-id inst)
-          ptrs (get-in inst [:data :pointers] {})
+          ptrs (record/state-all-pointers (:data inst))
           blobs (get-in inst [:data :blobs :entries] {})]
       (doseq [[[psub ppath] ptr] ptrs
               :let [cid (:pointer/target ptr)]

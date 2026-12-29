@@ -16,6 +16,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
+            [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -480,7 +481,7 @@
   (let [policy (:policy instance)
         sid (or (:subnet-id instance) (:subnet/id policy))
         acls (or (:subnet/path-acl policy) [])
-        pointers (get-in instance [:data :pointers] {})
+        pointers (record/state-all-pointers (:data instance))
         entries (get-in instance [:data :blobs :entries] {})
         paths (distinct (keep #(get-in % [:principal :signers-path]) acls))]
     (reduce
@@ -1036,7 +1037,7 @@
                                                                       :pubkey (:pointer/authority ptr)}}])
                                   ctx0)
                             anchor-v (when is-anchor-path?
-                                       (let [prev-ptr (get-in inst1 [:data :pointers [sid path]])
+                                       (let [prev-ptr (record/state-resolve-pointer (:data inst1) sid path)
                                              prev-target (:pointer/target prev-ptr)
                                              prev-blob (when prev-target (get-in inst1 [:data :blobs :entries prev-target]))
                                              prev-decoded (when (:bytes prev-blob)

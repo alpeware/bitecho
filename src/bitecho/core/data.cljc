@@ -1502,11 +1502,10 @@
 ;; =============================================================================
 
 (defn init-data-state
-  "Initializes a combined pure Data Plane state (`{:blobs ... :pointers {} :record-table ... :diagnostics ...}`)."
+  "Initializes a combined pure Data Plane state (`{:blobs ... :record-table ... :diagnostics ...}`)."
   ([] (init-data-state nil))
   ([opts]
    {:blobs (init-blob-store opts)
-    :pointers {}
     :record-table (record/init-record-table)
     :diagnostics {:rejected-pointers 0
                   :stale-pointers 0}}))
@@ -1551,21 +1550,13 @@
       (let [valid-ptr (:pointer v-res)
             k [(:pointer/subnet valid-ptr) (:pointer/path valid-ptr)]
             rt0 (or (:record-table state) (record/init-record-table))
-            existing (get-in state [:pointers k])
-            old-target (or (get-in rt0 [:records k :target]) (:pointer/target existing))
+            old-target (:pointer/target (record/state-resolve-pointer state (:pointer/subnet valid-ptr) (:pointer/path valid-ptr)))
             prev-chain-cids (vec (or (when-let [ch (seq (get-in rt0 [:chains k]))]
                                        (keep :target ch))
-                                     (get-in state [:pointer-chains k])
                                      (when old-target [old-target])
                                      []))
-            rt1 (if (and (nil? (get-in rt0 [:records k])) existing)
-                  (let [ex (:record (record/normalize-record existing))]
-                    (cond-> rt0
-                      ex (assoc-in [:records k] ex)
-                      (seq prev-chain-cids) (assoc-in [:chains k] (mapv #(hash-map :target % :cid %) prev-chain-cids))))
-                  rt0)
-            rec-res (record/apply-record rt1 valid-ptr {:principal-type (:principal-type v-res)
-                                                        :strict-delta? true})]
+            rec-res (record/apply-pointer-record state valid-ptr {:principal-type (:principal-type v-res)
+                                                                  :strict-delta? true})]
         (cond
           (:equivocation? rec-res)
           (let [diag {:fx/type :fx/diagnose
@@ -1597,35 +1588,24 @@
           (let [new-target (:pointer/target valid-ptr)
                 delta? (= :delta (:pointer/mode valid-ptr))
                 wc-fb? (true? (:wallclock-fallback? v-res))
-                fb-fx (if wc-fb?
-                        [{:fx/type :fx/diagnose :reason :pointer-wallclock-fallback
-                          :subnet (:pointer/subnet valid-ptr) :path (:pointer/path valid-ptr)}]
-                        [])
+                fb-fx (cond-> (vec (:effects rec-res))
+                        wc-fb? (conj {:fx/type :fx/diagnose :reason :pointer-wallclock-fallback
+                                      :subnet (:pointer/subnet valid-ptr) :path (:pointer/path valid-ptr)}))
                 blobs1 (if new-target (pin-blob (:blobs state) new-target) (:blobs state))
                 blobs' (if delta? blobs1 (reduce unpin-blob blobs1 prev-chain-cids))
-                st' (-> state
-                        (assoc :blobs blobs'
-                               :record-table (:table rec-res))
-                        (assoc-in [:pointers k] valid-ptr)
-                        (cond->
-                         delta? (assoc-in [:pointer-chains k] (if new-target (conj prev-chain-cids new-target) prev-chain-cids))
-                         (not delta?) (update :pointer-chains dissoc k)
-                         wc-fb? (bump-data-diag :pointer-wallclock-fallback)))]
+                st' (-> (:state rec-res)
+                        (assoc :blobs blobs')
+                        (cond-> wc-fb? (bump-data-diag :pointer-wallclock-fallback)))]
             {:ok? true :applied? true :pointer valid-ptr :state st' :effects fb-fx}))))))
 
 (defn resolve-pointer
-  "Resolves the active Pointer at `(subnet, path)`, reading `[:record-table :records]` first with
-   fallback to `[:pointers]` for restored legacy snapshots. Returns `nil` if absent, tombstoned, or expired."
+  "Resolves the active Pointer at `(subnet, path)` from canonical `:record-table`.
+   Returns `nil` if absent, tombstoned, or expired."
   ([state subnet path]
    (resolve-pointer state subnet path nil))
   ([state subnet path time-or-opts]
    (let [data-st (or (:data state) state)
-         k [(str subnet) (str path)]
-         rt-recs (get-in data-st [:record-table :records])
-         ptr (if (and (map? rt-recs) (contains? rt-recs k))
-               (when-let [r (get rt-recs k)]
-                 (when (some? (:target r)) (or (:raw-pointer r) (get-in data-st [:pointers k]))))
-               (get-in data-st [:pointers k]))]
+         ptr (record/state-resolve-pointer data-st subnet path)]
      (when (and ptr (some? (:pointer/target ptr)))
        (let [now-ms (if (map? time-or-opts) (:now-ms time-or-opts) time-or-opts)
              anchor-epoch (when (map? time-or-opts) (or (:anchor-epoch time-or-opts) (:current-epoch time-or-opts)))
@@ -1663,14 +1643,14 @@
 
 (defn list-pointers
   "Returns active Pointers in `state` filtered by optional `:subnet`/`:prefix`/`:now-ms`/`:anchor-epoch`,
-   reading `[:record-table :records]` with fallback to `[:pointers]` for legacy snapshots (Slice P5-A)."
+   reading cleanly via `record/state-all-pointers`."
   ([state] (list-pointers state nil))
   ([state {:keys [subnet prefix] :as opts}]
    (let [inst (or (:instance state) state)
          data-st (or (:data inst) inst)
          sid (when (some? subnet) (str subnet))
          pfx (when (and (some? prefix) (not (str/blank? (str prefix)))) (str prefix))]
-     (->> (into (set (keys (:pointers data-st))) (keys (get-in data-st [:record-table :records])))
+     (->> (keys (record/state-all-pointers data-st))
           (keep (fn [[s p]]
                   (let [s' (str s) p' (str p)]
                     (when (and (or (nil? sid) (= s' sid)) (or (nil? pfx) (str/starts-with? p' pfx)))

@@ -9842,3 +9842,74 @@
                        (some? anc-rec)
                        (= cid (:target anc-rec))
                        (empty? (get-in mux1 [:subnets parent-sub :data :pointers]))))))
+
+;; =============================================================================
+;; BIP-064 Wave 3 (FINAL, P5): Zero Pointer-Table Writers & rec-fx Forwarding
+;; =============================================================================
+
+(defspec ^{:doc "BIP-064 Wave 3 (FINAL, P5): proves core.data/apply-pointer writes exclusively to :record-table (zero legacy :pointers/:pointer-chains dual-write), hub.storage fails closed with forwarded :fx/diagnose on record rejection (Lumen 1054 L1), and live reads resolve strictly from :record-table."}
+  prop-bip064-wave3-zero-pointer-writers-and-rec-fx-forwarding 20
+  (prop/for-all [slug gen/string-alphanumeric
+                 seq-n (gen/choose 2 40)
+                 payload-str gen/string-alphanumeric]
+                (let [{:keys [state pubkey privkey]} (fresh-light-state)
+                      sub "devnet.bitecho.org"
+                      sfx (if (str/blank? slug) "a" slug)
+                      p-path (str "storage/" pubkey "/w3-" sfx ".txt")
+                      blob1 (data/make-blob (fressian/utf8->bytes (str "w3-v1:" payload-str)) "text/plain")
+                      blob2 (data/make-blob (fressian/utf8->bytes (str "w3-v2:" payload-str)) "text/plain")
+                      cid1 (:blob/cid blob1)
+                      cid2 (:blob/cid blob2)
+                      ptr1 (data/sign-pointer
+                            privkey
+                            {:pointer/authority pubkey
+                             :pointer/subnet sub
+                             :pointer/path p-path
+                             :pointer/seq seq-n
+                             :pointer/target cid1
+                             :pointer/proof {:proof/type :self}})
+                      stale-ptr (data/sign-pointer
+                                 privkey
+                                 {:pointer/authority pubkey
+                                  :pointer/subnet sub
+                                  :pointer/path p-path
+                                  :pointer/seq (dec seq-n)
+                                  :pointer/target cid2
+                                  :pointer/proof {:proof/type :self}})
+                      ;; 1. core.data/apply-pointer: single :record-table write, ZERO :pointers / :pointer-chains dual-write
+                      d0 (-> (data/init-data-state)
+                             (data/put-data-blob blob1 1000)
+                             :state)
+                      d-res (data/apply-pointer d0 ptr1 nil)
+                      d1 (:state d-res)
+                      resolved-d1 (data/resolve-pointer d1 sub p-path 1000)
+                      listed-d1 (data/list-pointers d1 {:subnet sub :now-ms 1000})
+                      ;; 2. hub.storage commit-storage-put-outcome: Lumen 1054 L1 fail-closed + :fx/diagnose forwarding on stale seq
+                      st-with-ptr (:state (record/apply-pointer-record state ptr1 {:strict-delta? false}))
+                      [st-rej rej-fx] (hub-storage/commit-storage-put-outcome
+                                       st-with-ptr
+                                       {:cid cid2
+                                        :path p-path
+                                        :subnet sub
+                                        :slot 0
+                                        :seq (dec seq-n)
+                                        :mode :full
+                                        :size-bytes (fressian/count-bytes (:blob/bytes blob2))
+                                        :burn 0
+                                        :blob blob2
+                                        :pointer stale-ptr
+                                        :state-after-burn st-with-ptr}
+                                       {:ok? true :endpoints ["http://replica:8080"]})
+                      rej-rep (hub-common/fx-reply rej-fx)
+                      rej-diags (filterv #(= :fx/diagnose (:fx/type %)) rej-fx)]
+                  (and (true? (:ok? d-res))
+                       (true? (:applied? d-res))
+                       (= cid1 (:target (record/resolve-record (:record-table d1) sub p-path)))
+                       (= cid1 (:pointer/target resolved-d1))
+                       (= 1 (count listed-d1))
+                       (empty? (:pointers d1))
+                       (empty? (:pointer-chains d1))
+                       ;; Lumen 1054 L1: stale confirm-storage-publish fails closed & forwards :fx/diagnose
+                       (false? (get rej-rep "ok"))
+                       (seq rej-diags)
+                       (= cid1 (:target (record/resolve-record (:record-table st-rej) sub p-path)))))))

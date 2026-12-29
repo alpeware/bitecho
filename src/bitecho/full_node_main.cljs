@@ -30,6 +30,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record :as core-record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
@@ -1322,7 +1323,7 @@
   [rt now-ms]
   (let [inst (subnet-st rt)
         sid (:subnet-id inst)
-        ptrs (get-in inst [:data :pointers] {})
+        ptrs (core-record/state-all-pointers (:data inst))
         blobs (get-in inst [:data :blobs :entries] {})]
     (doseq [[[psub ppath] ptr] ptrs
             :let [cid (:pointer/target ptr)]
@@ -5457,7 +5458,7 @@
   "Reads all replicated `telemetry/*/digest.edn` blobs from the local infra subnet instance,
    resolving cold on-disk blobs via `resolve-cid-blob!` when not resident in hot memory."
   [rt inst now-ms]
-  (let [pointers (get-in inst [:data :pointers] {})
+  (let [pointers (core-record/state-all-pointers (:data inst))
         blobs (get-in inst [:data :blobs :entries] {})]
     (reduce-kv
      (fn [acc [_ path] ptr]
@@ -5517,9 +5518,9 @@
         (let [{:keys [inst sid]} extra
               publish-artifact!
               (fn [src-inst art-pub seq-key diag-reason]
-                (let [existing (get-in src-inst [:data :pointers [(str sid) (:path art-pub)]])
+                (let [existing-seq (core-record/state-min-seq (:data src-inst) (str sid) (:path art-pub))
                       next-s (get (swap! pub-atom update seq-key
-                                         #(server-shared/next-monotonic-telemetry-seq % now-ms (:pointer/seq existing)))
+                                         #(server-shared/next-monotonic-telemetry-seq % now-ms existing-seq))
                                   seq-key)
                       signed (server-shared/sign-telemetry-artifact-blob-and-pointer
                               {:auth-pub auth-pub :auth-priv auth-priv :subnet-id sid
@@ -6193,7 +6194,7 @@
         sub1 (:state (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000}))
         sub2 (:state (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000}))
         snap-bytes (fressian/encode-canonical {:subnet-id (:subnet-id sub2)
-                                               :pointers (get-in sub2 [:data :pointers])})
+                                               :pointers (core-record/state-all-pointers (:data sub2))})
         snap-decoded (:value (fressian/decode-wire-bounded snap-bytes))
         dac (spend-dac/issue-spend-dac auth-pk auth-sk {:dac-id "node-dac-1" :holder holder-pk :cap 1000000 :issued-epoch 10 :expiry-epoch 1000})
         intent (spend-dac/sign-spend-dac-intent holder-sk {:spend-dac-id "node-dac-1" :holder holder-pk :op :transfer :amount 50000 :burn-fee 100 :epoch 11 :nonce "n1"})

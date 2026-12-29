@@ -13,6 +13,7 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.cache.core :as cache]
             [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -195,18 +196,17 @@
                      (and (true? (:ok? h-mid))
                           (false? (:ok? h-stale-ptr))
                           (= :stale-remote-pointer (:error h-stale-ptr))
-                          (= mid-seq (get-in (:state h-stale-ptr) [:artifact-pointers [sub path] :pointer/seq]))
+                          (= mid-seq (:pointer/seq (record/state-resolve-pointer (:state h-stale-ptr) sub path)))
                           (= 1 (get-in (:state h-stale-ptr) [:diagnostics :stale-remote-pointer-ignored]))
                           (false? (:ok? h-stale-blob))
                           (= :stale-remote-pointer (:error h-stale-blob))
-                          (= mid-seq (get-in (:state h-stale-blob) [:artifact-pointers [sub path] :pointer/seq]))
+                          (= mid-seq (:pointer/seq (record/state-resolve-pointer (:state h-stale-blob) sub path)))
                           (zero? (:failed-count h-stale-list))
                           (= 1 (:stale-ignored-count h-stale-list))
                           (zero? (get-in (:state h-stale-list) [:diagnostics :remote-pointer-verify-failed] 0))
                           (true? (:ok? h-adv))
-                          (= high-seq (get-in (:state h-adv) [:artifact-pointers [sub path] :pointer/seq]))
-                          (= high-seq (get-in (:state h-adv) [:pointers [sub path] :pointer/seq]))
-                          (= high-seq (get-in (:state h-adv) [:artifact-min-seqs [sub path]]))
+                          (= high-seq (:pointer/seq (record/state-resolve-pointer (:state h-adv) sub path)))
+                          (= high-seq (record/state-min-seq (:state h-adv) sub path))
                           (= high-seq (get-in list-after [:response "artifacts" 0 "seq"]))
                           (= high-seq (get-in get-after [:response "seq"]))
                           (= (str "{:seq " high-seq "}") (get-in get-after [:response "text"]))))))))
@@ -254,7 +254,7 @@
                       req-path (get cmd-m "path")
                       remote @remote-ptr-atom]
                   (if (and (= verb "artifact-get") req-path (not explicit-cid)
-                           (or sync? (nil? (get-in @sa [:artifact-pointers [sub req-path]]))))
+                           (or sync? (nil? (record/state-resolve-pointer @sa sub req-path))))
                     (let [hyd (hub-storage/hydrate-fetched-pointer-and-blob
                                @sa :artifact-path sub req-path (:pointer remote) (:bytes remote))]
                       (if (:ok? hyd)
@@ -262,7 +262,7 @@
                           (swap! disk-cache assoc (:cid remote) (:blob remote))
                           (reset! sa (vary-meta (:state hyd) assoc :bitecho/sync-completed? true))
                           (on-done @sa))
-                        (let [fallback-cid (or (get-in @sa [:artifact-pointers [sub req-path] :pointer/target])
+                        (let [fallback-cid (or (:pointer/target (record/state-resolve-pointer @sa sub req-path))
                                                (:cid a42))
                               cached-blob (get @disk-cache fallback-cid)]
                           (reset! sa (vary-meta (:state hyd) assoc :bitecho/sync-completed? true))
@@ -449,15 +449,15 @@
                    st-sto sub slot-path (:pointer s-eqv))
           res-alist (hub-storage/hydrate-fetched-artifact-list st-sto sub [(:pointer a-eqv)])
           res-slist (hub-storage/hydrate-fetched-storage-list st-sto sub [(:pointer s-eqv)])]
-      (doseq [[label r expected-cid st-key path]
-              [["blob+ptr" res-blob (:cid a-good) :artifact-pointers art-path]
-               ["art-ptr" res-ptr (:cid a-good) :artifact-pointers art-path]
-               ["sto-ptr" res-sto (:cid s-good) :storage-pointers slot-path]]]
+      (doseq [[label r expected-cid path]
+              [["blob+ptr" res-blob (:cid a-good) art-path]
+               ["art-ptr" res-ptr (:cid a-good) art-path]
+               ["sto-ptr" res-sto (:cid s-good) slot-path]]]
         (is (false? (:ok? r)) label)
         (is (true? (:equivocation? r)) label)
         (is (= :remote-pointer-equivocation (:error r)) label)
         (is (= :remote-pointer-equivocation (get-in r [:diagnose :reason])) label)
-        (is (= expected-cid (get-in r [:state st-key [sub path] :pointer/target])) label)
+        (is (= expected-cid (:pointer/target (record/state-resolve-pointer (:state r) sub path))) label)
         (is (= 1 (get-in r [:state :diagnostics :remote-pointer-equivocation])) label)
         (is (= 0 (get-in r [:state :diagnostics :stale-remote-pointer-ignored] 0)) label)
         (is (= 0 (get-in r [:state :diagnostics :remote-pointer-verify-failed] 0)) label))
@@ -465,10 +465,10 @@
       (is (= 1 (:equivocation-count res-alist)))
       (is (= 1 (:failed-count res-alist)))
       (is (= 1 (get-in res-alist [:state :diagnostics :remote-pointer-equivocation])))
-      (is (= (:cid a-good) (get-in res-alist [:state :artifact-pointers [sub art-path] :pointer/target])))
+      (is (= (:cid a-good) (:pointer/target (record/state-resolve-pointer (:state res-alist) sub art-path))))
       (is (= 0 (:hydrated-count res-slist)))
       (is (= 1 (:equivocation-count res-slist)))
       (is (= 1 (:failed-count res-slist)))
       (is (= 1 (get-in res-slist [:state :diagnostics :remote-pointer-equivocation])))
-      (is (= (:cid s-good) (get-in res-slist [:state :storage-pointers [sub slot-path] :pointer/target]))))))
+      (is (= (:cid s-good) (:pointer/target (record/state-resolve-pointer (:state res-slist) sub slot-path)))))))
 
