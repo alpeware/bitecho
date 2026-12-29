@@ -22,4 +22,10 @@
               :severity :sev-1
               :bip-id "BIP-060"
               :edn-path "docs/postmortems/INC-2026-12-28-jvm-snapshot-barrier-noop.edn"
-              :md-path "docs/postmortems/INC-2026-12-28-jvm-snapshot-barrier-noop.md"}]}
+              :md-path "docs/postmortems/INC-2026-12-28-jvm-snapshot-barrier-noop.md"}
+             {:incident-id "INC-2026-12-28-h2-untrusted-wire-generation-wedge"
+              :severity :sev-2
+              :window-utc "2026-12-29T05:25:00Z/2026-12-29T05:29:56Z"
+              :title "Full-Node H2 Untrusted Wire Generation Wedge on 0.23.28-1db1dd24 (90s .lkg Rollback)"
+              :edn-path "docs/postmortems/INC-2026-12-28-h2-untrusted-wire-generation-wedge.edn"
+              :md-path "docs/postmortems/INC-2026-12-28-h2-untrusted-wire-generation-wedge.md"}]}

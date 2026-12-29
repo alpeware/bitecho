@@ -1,0 +1,23 @@
+{:schema :bitecho/incident-postmortem-v1
+ :incident-id "INC-2026-12-28-h2-untrusted-wire-generation-wedge"
+ :severity :sev-2
+ :window-utc "2026-12-29T05:25:00Z/2026-12-29T05:29:56Z"
+ :introduced-commit "de061a6b"
+ :discovered-by ["Nexus (3067)"]
+ :affected-nodes ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "node1" "node2" "node3"]
+ :healthy-nodes []
+ :slo-breakdown {:consensus-finality {:target-pct 99.9999
+                                      :finality-halt-sec 90.0
+                                      :six-nines-met? false}
+                 :live-devnet-fleet {:affected-validators 6
+                                     :total-validators 6
+                                     :runtime "nodejs-full-node"}}
+ :hypotheses [{:claim "full_node_main.cljs:4254 read untrusted (:generation ev) from peer wire messages, advancing :chain cur-gen above 1 and causing all subsequent local ticks/votes (defaulting to 1) to be rejected as :stale-generation-ignored"
+               :status :verified}
+              {:claim "Rolling all 6 validators back to .lkg (0.23.28-30417990) immediately restores consensus finality without state loss"
+               :status :verified}]
+ :action-items [{:bip-id "BIP-061"
+                 :track :hotfix-h2-wire-gen
+                 :summary "Stamp strictly shell-owned :generation and :ingress :wire on network events in full_node_main.cljs:4251-4254"
+                 :invariant-test "bitecho.kernel-direct-hub-routes-test/prop-step-chain-event-wire-generation-never-poisons-shell-gen"}]
+ :evidence-cids []}

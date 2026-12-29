@@ -8602,3 +8602,20 @@
                        (= :rpc-res-n1-fressian-fallback (get-in rpc-res [:diagnose :code]))
                        (>= (long (:diag-callback-errors kex-res 0)) 1)
                        (some #(= :on-diagnose-handler-threw (:code %)) (:diagnostics kex-res))))))
+
+(defspec ^{:doc "INC-2026-12-28 H2 hotfix: untrusted wire event :generation / :ingress fields must never poison shell-owned kernel :chain generation."}
+  prop-step-chain-event-wire-generation-never-poisons-shell-gen 30
+  (prop/for-all [wire-gen (gen/choose 2 10000)
+                 shell-gen (gen/choose 1 5)]
+                (let [gcid (basalt/bytes->hex (env2-h/det-bytes-32 "h2-wire-gcid"))
+                      st0 (sm/init-state [] "aa" (merge config/devnet-config {:network-genesis-cid gcid}))
+                      k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
+                      r1 (kernel/step-chain-event
+                          k0 {:type :tick :generation wire-gen :ingress :internal :rng (crypto/make-random 1)}
+                          {:genesis-cid gcid :ingress :wire :scope :chain :generation shell-gen})
+                      r2 (kernel/step-chain-event
+                          (:kernel r1) {:type :tick :rng (crypto/make-random 2)}
+                          {:genesis-cid gcid :ingress :timer :scope :chain :generation shell-gen})
+                      cur-gen (get-in (:kernel r2) [:ephemeral :kernel/generations [gcid :chain]])]
+                  (and (= (long shell-gen) (long cur-gen))
+                       (zero? (long (get-in (:kernel r2) [:diagnostics :causes :stale-generation-ignored] 0)))))))
