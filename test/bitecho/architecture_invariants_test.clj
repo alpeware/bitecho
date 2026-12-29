@@ -1,0 +1,1038 @@
+(ns bitecho.architecture-invariants-test
+  "Gap Analysis #3 — Ratchet v3 Architectural Invariants & Anti-Gaming CI Gate.
+
+   JVM-only `^:fast` CI gate complementing `bitecho.homoiconic-compression-ratchet-test`
+   (Ratchet v2). Measures architectural intent rather than spelling:
+   - `primitive-prod-callers`: qualified production callers of target-architecture primitives.
+   - `mutable-cells`: ALL mutable cell types (`atom`, `volatile!`, `make-io-cell`,
+     `*-atom-cursor`, `root-path-cursor`, `AtomicReference.`, `alter-var-root`,
+     non-interop `set!`, `defonce ^:dynamic`).
+   - `effect-executors-broad`: broad executor detection (name regex, `exec-effects!`
+     callers, or effect-seq tag-dispatch loops).
+   - `legacy-effect-shapes`: `{:effect ...}`, `(assoc ... :effect ...)`,
+     `{:keys [effect]}` destructures (C1 pattern), `:type :diagnose`, `:kind <kw>`,
+     and `:net-envelopes`/`:stdout-events`/`:response` keys.
+   - `fx-op-vocabulary`: distinct `(:fx/type, :op)` pairs + unregistered `:fx/*` families.
+   - `kernel-clock-rng`: extended P9 wall-clock/RNG purity across all pure kernel domains.
+   - `dup-names-ge2`: P10 at threshold `>= 2` files INCLUDING `(def f (fn ...))` / `#(...)`.
+   - `diag-writes`: `:diagnostics` writes + `bump-diag` + `*diag*` helper defs.
+   - `dropped-effects`: `(:state (transition ...))` drops + `:_` state-map keys.
+   - `pointer-table-writers`, `cell-legacy-branches`, `v2-projection-sites`,
+     `v1-fallback-decodes`, `unbounded-wire-decodes`, `raw-signing-calls`,
+     `pipe-signing-strings`, `legacy-adapter-bypass`, `revocation-stores`,
+     `domain-fns-in-config`.
+   - Core-to-Shell Snapshot Effect Coverage (Prism 369): every `(:fx/type, :op)` emitted
+     by `snapshot/core.cljc` verified against JVM (`shell/mesh.clj`) and Node.js
+     (`shell/kernel_exec.cljc` + `full_node_main.cljs`).
+   - Rule 1 `clojure.test.check` `defspec`s proving scanner anti-gaming invariants."
+  (:require [bitecho.fx :as fx]
+            [bitecho.homoiconic-compression-ratchet-test :as ratchet]
+            [clojure.set :as set]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            [edamame.core :as e]))
+
+;; =============================================================================
+;; Ratchet v3 Ceilings (Exact GREEN-at-current, zero slack, monotonic)
+;; =============================================================================
+
+(def ^:const ratchets-v3
+  "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
+   (zero slack, monotonic — tighten as each structural wave lands)."
+  {:max-zero-caller-primitives 9
+   :max-mutable-cells 308
+   :max-effect-executors-broad 76
+   :max-legacy-effect-shapes 2009
+   :max-fx-op-pairs 137
+   :max-fx-unregistered-families 4
+   :max-kernel-clock-rng 0
+   :max-dup-names-ge2 258
+   :max-re-export-aliases 368
+   :max-diag-writes 754
+   :max-dropped-effect-calls 16
+   :max-underscore-state-keys 7
+   :max-pointer-table-writers 69
+   :max-cell-legacy-branches 58
+   :max-v2-projection-sites 3
+   :max-v1-fallback-decodes 3
+   :max-unbounded-wire-decodes 53
+   :max-raw-signing-calls 238
+   :max-pipe-signing-strings 59
+   :max-legacy-adapter-bypass 10
+   :max-revocation-stores 19
+   :max-domain-fns-in-config 13
+   :max-node-unhandled-snapshot-ops 0
+   :max-jvm-unhandled-snapshot-ops 1})
+
+;; =============================================================================
+;; Constants & Domain Specs
+;; =============================================================================
+
+(def target-primitives
+  "Declared target-architecture primitives tracked by `primitive-prod-callers`."
+  {:envelope-v2-msg-id {:ns 'bitecho.rpc.envelope-v2 :names #{"envelope-v2-msg-id"}}
+   :advance-hop {:ns 'bitecho.rpc.envelope-v2 :names #{"advance-hop"}}
+   :transition-peer-wire-cap {:ns 'bitecho.rpc.envelope-v2 :names #{"transition-peer-wire-cap"}}
+   :tree-v1-adapter {:ns 'bitecho.storage.chunk-constants
+                     :names #{"chunk-manifest-v1->tree-v1"
+                              "tree-v1->chunk-manifest-v1"
+                              "validate-tree-v1"
+                              "tree-v1-cid"}}
+   :record->entity-envelope {:ns 'bitecho.index.entity-envelope :names #{"record->entity-envelope"}}
+   :principal/prove {:ns 'bitecho.crypto.principal :names #{"prove"}}
+   :grant/issue-grant {:ns 'bitecho.core.grant :names #{"issue-grant"}}
+   :create-runtime {:ns 'bitecho.runtime :names #{"create-runtime"}}
+   :step-and-exec! {:ns 'bitecho.shell.kernel-exec :names #{"step-and-exec!"}}
+   :transition-persist {:ns 'bitecho.kernel :names #{"transition-persist"}}})
+
+(def ^:private dup-allowlist
+  #{"transition" "-main" "decode"})
+
+(def ^:private extended-kernel-prefixes
+  ["src/bitecho/core/"
+   "src/bitecho/hub/"
+   "src/bitecho/economy/"
+   "src/bitecho/cap/"
+   "src/bitecho/state/"
+   "src/bitecho/deploy/"
+   "src/bitecho/governance/"
+   "src/bitecho/circles/"
+   "src/bitecho/streamlet/"
+   "src/bitecho/storage/"
+   "src/bitecho/sieve/"
+   "src/bitecho/physics/"])
+
+(def ^:private extended-kernel-exact
+  #{"src/bitecho/state_machine.cljc"
+    "src/bitecho/kernel.cljc"
+    "src/bitecho/fx.cljc"
+    "src/bitecho/schema.cljc"})
+
+(defn extended-kernel-pure-file?
+  "Returns true iff `path` is in the extended Ratchet v3 pure kernel scope."
+  [path]
+  (or (contains? extended-kernel-exact path)
+      (boolean (some #(str/starts-with? path %) extended-kernel-prefixes))))
+
+(def ^:private clock-rng-exact-syms
+  #{'Instant/now
+    'java.time.Instant/now
+    'System/nanoTime
+    'java.lang.System/nanoTime
+    'System/currentTimeMillis
+    'java.lang.System/currentTimeMillis
+    'js/Date.now
+    'js/require
+    'Math/random
+    'java.lang.Math/random
+    'js/Math.random
+    'SecureRandom.
+    'java.security.SecureRandom.})
+
+(def ^:private clock-rng-zero-arg-ctors
+  #{'Date. 'java.util.Date. 'js/Date.})
+
+(def ^:private clock-rng-call-heads
+  #{"rand" "rand-int" "rand-nth" "random-uuid"})
+
+(def ^:private clock-rng-new-zero-arg-classes
+  #{'Date 'java.util.Date 'js/Date})
+
+(def ^:private clock-rng-new-always-classes
+  #{'SecureRandom 'java.security.SecureRandom})
+
+(def ^:private pointer-table-exact-keys
+  #{:pointers :artifact-pointers :storage-pointers})
+
+(def ^:private raw-signing-fn-names
+  #{"canonical-signing-bytes" "sign-canonical" "verify-canonical"})
+
+(def ^:private legacy-return-keys
+  #{:net-envelopes :stdout-events :response})
+
+(def ^:private write-ops
+  #{'assoc 'assoc-in 'update 'update-in 'dissoc})
+
+;; =============================================================================
+;; Pure AST Helpers (Single-Pass, Unquoted Code Walk)
+;; =============================================================================
+
+(defn walk-code
+  "Pre-order traversal over an `edamame` AST form skipping `(quote ...)` data
+   literals, recursing into `ReaderConditional` before `coll?`."
+  [form f]
+  (when-not (and (seq? form) (= 'quote (first form)))
+    (f form)
+    (cond
+      (reader-conditional? form)
+      (walk-code (:form form) f)
+
+      (coll? form)
+      (doseq [el form]
+        (walk-code el f)))))
+
+(defn extract-ns-aliases
+  "Extracts `[ns-sym {alias-str -> target-ns-sym}]` from top-level `forms`."
+  [forms]
+  (when-let [ns-form (first (filter #(and (seq? %) (= 'ns (first %))) forms))]
+    (let [ns-sym (second ns-form)
+          aliases (volatile! {})]
+      (letfn [(collect-spec [spec prefix]
+                (when (or (vector? spec) (seq? spec))
+                  (let [head (first spec)]
+                    (when (symbol? head)
+                      (if (and (> (count spec) 1)
+                               (or (symbol? (second spec)) (vector? (second spec))))
+                        (doseq [sub (rest spec)]
+                          (collect-spec sub head))
+                        (let [full-ns (if prefix (symbol (str prefix "." (name head))) head)]
+                          (loop [xs (rest spec)]
+                            (when (seq xs)
+                              (if (and (= :as (first xs)) (symbol? (second xs)))
+                                (vswap! aliases assoc (name (second xs)) full-ns)
+                                (recur (rest xs)))))))))))
+              (walk-clause [clause]
+                (cond
+                  (reader-conditional? clause)
+                  (doseq [branch (take-nth 2 (rest (:form clause)))]
+                    (walk-clause branch))
+
+                  (and (seq? clause) (#{:require :require-macros} (first clause)))
+                  (doseq [spec (rest clause)]
+                    (if (reader-conditional? spec)
+                      (doseq [branch (take-nth 2 (rest (:form spec)))]
+                        (if (and (sequential? branch) (not (symbol? (first branch))))
+                          (doseq [s branch] (collect-spec s nil))
+                          (collect-spec branch nil)))
+                      (collect-spec spec nil)))))]
+        (doseq [clause (nnext ns-form)]
+          (walk-clause clause)))
+      [ns-sym @aliases])))
+
+(defn- expand-top-level-defs
+  "Extracts top-level `(defn ...)`, `(defn- ...)`, and `(def ...)` forms,
+   recursing into `#?(...)` and `(do ...)`."
+  [forms]
+  (let [acc (transient [])]
+    (letfn [(step [f]
+              (cond
+                (reader-conditional? f)
+                (doseq [branch (take-nth 2 (rest (:form f)))]
+                  (step branch))
+
+                (and (seq? f) (= 'do (first f)))
+                (doseq [sub (rest f)]
+                  (step sub))
+
+                (and (seq? f)
+                     (#{'defn 'defn- 'def} (first f))
+                     (symbol? (second f)))
+                (conj! acc f)))]
+      (doseq [f forms] (step f)))
+    (persistent! acc)))
+
+(defn- def-lambda?
+  "Returns true iff `form` is `(def sym (fn ...))` or `(def sym #(...))` (parsed as `fn*`)."
+  [form]
+  (and (seq? form)
+       (= 'def (first form))
+       (symbol? (second form))
+       (let [val-form (last form)]
+         (and (seq? val-form)
+              (#{'fn 'fn*} (first val-form))))))
+
+(defn- re-export-alias?
+  "Returns true iff `form` is `(def sym qualified/sym)` (a pure var alias)."
+  [form]
+  (and (seq? form)
+       (= 'def (first form))
+       (symbol? (second form))
+       (let [val-form (last form)]
+         (and (symbol? val-form)
+              (some? (namespace val-form))))))
+
+(defn collect-fn-def-names
+  "Collects `{:fn-names #{...} :re-export-aliases #{...}}` from `forms`.
+   Catches `defn`, `defn-`, AND `(def f (fn ...))` / `(def f #(...))`."
+  [forms]
+  (let [defs (expand-top-level-defs forms)
+        fn-names (volatile! #{})
+        aliases (volatile! #{})]
+    (doseq [d defs]
+      (let [hd (first d)
+            nm (name (second d))]
+        (cond
+          (#{'defn 'defn-} hd)
+          (vswap! fn-names conj nm)
+
+          (def-lambda? d)
+          (vswap! fn-names conj nm)
+
+          (re-export-alias? d)
+          (vswap! aliases conj nm))))
+    {:fn-names @fn-names
+     :re-export-aliases @aliases}))
+
+;; =============================================================================
+;; Focused Pure Scanners (Testable Directly via Rule 1 defspecs)
+;; =============================================================================
+
+(defn scan-mutable-cells
+  "Pure scanner counting ALL mutable cell types in `forms`:
+   `atom`, `volatile!`, `make-io-cell`, `*-atom-cursor`/`root-path-cursor`,
+   `AtomicReference.`, `alter-var-root`, non-interop `set!`, `defonce ^:dynamic`."
+  [forms]
+  (let [counts (volatile! {:atom 0
+                           :volatile 0
+                           :io-cell 0
+                           :cursor 0
+                           :atomic-ref 0
+                           :alter-var-root 0
+                           :non-interop-set 0
+                           :defonce-dynamic 0})]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (when (seq? x)
+           (let [hd (first x)
+                 hd-name (when (symbol? hd) (name hd))]
+             (cond
+               (= 'atom hd)
+               (vswap! counts update :atom inc)
+
+               (= 'volatile! hd)
+               (vswap! counts update :volatile inc)
+
+               (= "make-io-cell" hd-name)
+               (vswap! counts update :io-cell inc)
+
+               (and hd-name
+                    (or (= "root-path-cursor" hd-name)
+                        (re-find #"-atom-cursor!?$" hd-name)))
+               (vswap! counts update :cursor inc)
+
+               (or (= 'AtomicReference. hd)
+                   (= 'java.util.concurrent.atomic.AtomicReference. hd)
+                   (and (= 'new hd)
+                        (#{'AtomicReference 'java.util.concurrent.atomic.AtomicReference} (second x))))
+               (vswap! counts update :atomic-ref inc)
+
+               (or (= "alter-var-root" hd-name)
+                   (= "alter-var-root!" hd-name))
+               (vswap! counts update :alter-var-root inc)
+
+               ;; Non-interop set!: (set! *var* val), NOT (set! (.-prop obj) val)
+               (and (= 'set! hd) (symbol? (second x)))
+               (vswap! counts update :non-interop-set inc)
+
+               (and (= 'defonce hd)
+                    (symbol? (second x))
+                    (true? (:dynamic (meta (second x)))))
+               (vswap! counts update :defonce-dynamic inc)))))))
+    (let [m @counts]
+      (assoc m :total (reduce + 0 (vals m))))))
+
+(defn scan-legacy-effect-shapes
+  "Pure scanner counting legacy effect shapes in `forms`:
+   - `:effect` in map literals or `assoc`/`assoc-in`
+   - `{:keys [... effect ...]}` destructures (the C1 pattern!)
+   - `:type :diagnose` in map literals or `assoc`
+   - `:kind <kw>` in map literals or `assoc`
+   - `:net-envelopes` / `:stdout-events` / `:response` keys in map literals or `assoc`/`update`."
+  [path forms]
+  (let [counts (volatile! {:effect-maps-and-assocs 0
+                           :effect-destructures 0
+                           :legacy-type-diagnose 0
+                           :legacy-kind-maps 0
+                           :legacy-return-keys 0})]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (when (map? x)
+           (when (and (contains? x :effect)
+                      (not (and (= path "src/bitecho/schema.cljc")
+                                (= :map (get x :effect)))))
+             (vswap! counts update :effect-maps-and-assocs inc))
+           (when (and (contains? x :keys)
+                      (vector? (get x :keys))
+                      (some #(= 'effect %) (get x :keys)))
+             (vswap! counts update :effect-destructures inc))
+           (when (= :diagnose (get x :type))
+             (vswap! counts update :legacy-type-diagnose inc))
+           (when (and (contains? x :kind) (keyword? (get x :kind)))
+             (vswap! counts update :legacy-kind-maps inc))
+           (doseq [rk legacy-return-keys]
+             (when (contains? x rk)
+               (vswap! counts update :legacy-return-keys inc))))
+         (when (seq? x)
+           (let [hd (first x)]
+             (when (= 'assoc hd)
+               (doseq [[k v] (partition 2 (drop 2 x))]
+                 (when (= :effect k)
+                   (vswap! counts update :effect-maps-and-assocs inc))
+                 (when (and (= :type k) (= :diagnose v))
+                   (vswap! counts update :legacy-type-diagnose inc))
+                 (when (and (= :kind k) (keyword? v))
+                   (vswap! counts update :legacy-kind-maps inc))
+                 (when (legacy-return-keys k)
+                   (vswap! counts update :legacy-return-keys inc))))
+             (when (and (#{'assoc-in 'update 'update-in} hd)
+                        (some #(or (legacy-return-keys %)
+                                   (and (vector? %) (some legacy-return-keys %)))
+                              (rest x)))
+               (vswap! counts update :legacy-return-keys inc)))))))
+    (let [m @counts]
+      (assoc m :total (reduce + 0 (vals m))))))
+
+(defn scan-kernel-clock-rng
+  "Pure extended P9 scanner detecting wall-clock and unseeded RNG calls in `forms`."
+  [path forms]
+  (let [hits (volatile! [])]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (cond
+           (and (symbol? x) (clock-rng-exact-syms x))
+           (vswap! hits conj [path x])
+
+           (and (symbol? x)
+                (= "random-bytes" (name x))
+                (#{"crypto" "bitecho.crypto"} (namespace x)))
+           (vswap! hits conj [path x])
+
+           (and (seq? x)
+                (symbol? (first x))
+                (nil? (namespace (first x)))
+                (clock-rng-call-heads (name (first x))))
+           (vswap! hits conj [path (first x)])
+
+           (and (seq? x)
+                (symbol? (first x))
+                (#{"clojure.core" "cljs.core"} (namespace (first x)))
+                (clock-rng-call-heads (name (first x))))
+           (vswap! hits conj [path (first x)])
+
+           (and (seq? x)
+                (clock-rng-zero-arg-ctors (first x))
+                (= 1 (count x)))
+           (vswap! hits conj [path x])
+
+           (and (seq? x)
+                (= 'new (first x))
+                (or (clock-rng-new-always-classes (second x))
+                    (and (clock-rng-new-zero-arg-classes (second x))
+                         (= 2 (count x)))))
+           (vswap! hits conj [path x])
+
+           (and (seq? x) (= '.now (first x)) (= 'js/Date (second x)))
+           (vswap! hits conj [path '(.now js/Date)])))))
+    @hits))
+
+(defn scan-primitive-callers
+  "Counts qualified call heads in `forms` (for file `ns-sym` with `alias->ns`)
+   matching any entry in `primitives-spec`, excluding calls inside the primitive's
+   own defining namespace."
+  [ns-sym alias->ns forms primitives-spec]
+  (let [counts (volatile! (zipmap (keys primitives-spec) (repeat 0)))]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (when (and (seq? x) (symbol? (first x)) (some? (namespace (first x))))
+           (let [hd (first x)
+                 ns-part (namespace hd)
+                 fn-part (name hd)
+                 resolved-ns (or (get alias->ns ns-part) (symbol ns-part))]
+             (doseq [[prim-k {:keys [ns names]}] primitives-spec]
+               (when (and (not= ns-sym ns)
+                          (= resolved-ns ns)
+                          (contains? names fn-part))
+                 (vswap! counts update prim-k inc))))))))
+    @counts))
+
+(defn- broad-effect-executor-def?
+  "Returns true iff top-level `def-form` (`defn`/`defn-`/`def`-lambda) is a broad
+   effect executor: name matches `-(effects?|commands|fx)!$`, body calls
+   `exec-effects!` / `exec-writer-effects!`, or body loops over effects/commands
+   dispatching on an effect tag."
+  [def-form]
+  (let [nm (name (second def-form))
+        name-match? (boolean (re-find #"-(?:effects?|commands|fx)!$" nm))]
+    (if name-match?
+      true
+      (let [calls-exec? (volatile! false)
+            has-eff-loop? (volatile! false)
+            has-tag-dispatch? (volatile! false)]
+        (walk-code
+         def-form
+         (fn [x]
+           (when (seq? x)
+             (let [hd (first x)
+                   hd-name (when (symbol? hd) (name hd))]
+               (when (#{"exec-effects!" "exec-writer-effects!"} hd-name)
+                 (vreset! calls-exec? true))
+               (when (and (#{'doseq 'reduce 'run!} hd)
+                          (re-find #"(?i)(?:effect|eff|fx|cmd|command)" (pr-str (take 3 x))))
+                 (vreset! has-eff-loop? true))
+               (when (and (#{'case 'cond 'condp} hd)
+                          (re-find #":fx/type|:effect|:op|:kind" (pr-str x)))
+                 (vreset! has-tag-dispatch? true))))))
+        (or @calls-exec? (and @has-eff-loop? @has-tag-dispatch?))))))
+
+(defn- pointer-table-key?
+  [k]
+  (and (keyword? k)
+       (or (pointer-table-exact-keys k)
+           (boolean (re-find #"-(?:min-seqs|chains)$" (name k))))))
+
+(defn- underscore-state-key?
+  [k]
+  (and (keyword? k)
+       (nil? (namespace k))
+       (str/starts-with? (name k) "_")
+       (> (count (name k)) 1)))
+
+(defn- analyze-v3-file
+  "Single-pass Ratchet v3 AST analyzer over a single file's parsed `forms`."
+  [path forms]
+  (let [src? (str/starts-with? path "src/")
+        src-bitecho? (str/starts-with? path "src/bitecho/")
+        config-file? (str/starts-with? path "src/bitecho/config/")
+        crypto-file? (or (= path "src/bitecho/crypto.cljc")
+                         (str/starts-with? path "src/bitecho/crypto/"))
+        record-file? (= path "src/bitecho/core/record.cljc")
+        env2-file? (= path "src/bitecho/rpc/envelope_v2.cljc")
+        [ns-sym alias->ns] (or (extract-ns-aliases forms) [nil {}])
+        top-defs (expand-top-level-defs forms)
+        {:keys [fn-names re-export-aliases]} (collect-fn-def-names forms)
+        prim-callers (if src?
+                       (scan-primitive-callers ns-sym alias->ns forms target-primitives)
+                       (zipmap (keys target-primitives) (repeat 0)))
+        mut-cells (if src? (scan-mutable-cells forms) {:total 0})
+        leg-fx (if src-bitecho? (scan-legacy-effect-shapes path forms) {:total 0})
+        clk-rng (if (extended-kernel-pure-file? path) (scan-kernel-clock-rng path forms) [])
+        executors-broad (if src?
+                          (->> top-defs
+                               (filter #(or (#{'defn 'defn-} (first %)) (def-lambda? %)))
+                               (filter broad-effect-executor-def?)
+                               (mapv #(vector path (name (second %)))))
+                          [])
+        diag-helpers (if src-bitecho?
+                       (->> top-defs
+                            (filter #(or (#{'defn 'defn-} (first %)) (def-lambda? %)))
+                            (filter #(str/includes? (str/lower-case (name (second %))) "diag"))
+                            count)
+                       0)
+        domain-in-cfg (if config-file?
+                        (->> top-defs
+                             (filter #(re-find #"(?i)(?:cell|escrow|voucher|vault)" (name (second %))))
+                             (mapv #(vector path (name (second %)))))
+                        [])
+        fx-op-pairs (volatile! #{})
+        fx-unreg (volatile! #{})
+        diag-updates (volatile! 0)
+        bump-diags (volatile! 0)
+        dropped-calls (volatile! 0)
+        underscore-keys (volatile! 0)
+        ptr-writers (volatile! 0)
+        cell-branches (volatile! 0)
+        v2-proj (volatile! 0)
+        v1-fallback (volatile! 0)
+        unbounded-dec (volatile! 0)
+        raw-sign (volatile! 0)
+        pipe-strs (volatile! 0)
+        leg-bypass (volatile! 0)
+        rev-stores (volatile! #{})]
+    (when src-bitecho?
+      (doseq [form forms]
+        (walk-code
+         form
+         (fn [x]
+           ;; Keywords: unregistered :fx/* families & revocation store keys
+           (when (keyword? x)
+             (when (and (= "fx" (namespace x))
+                        (not= :fx/type x)
+                        (not (contains? fx/effect-families x)))
+               (vswap! fx-unreg conj x))
+             (when (re-matches #"(?:revoked-.*|grant-revocations)" (name x))
+               (vswap! rev-stores conj x)))
+           ;; Strings: pipe-signing-strings
+           (when (and (string? x)
+                      (re-find #"bitecho-[a-zA-Z0-9_-]+-v\d+\|" x))
+             (vswap! pipe-strs inc))
+           ;; Symbols: cell-legacy-branches
+           (when (and (symbol? x) (#{"active-cutover?" "cutover?"} (name x)))
+             (vswap! cell-branches inc))
+           ;; Maps
+           (when (map? x)
+             (when (and (keyword? (:fx/type x))
+                        (= "fx" (namespace (:fx/type x)))
+                        (keyword? (:op x)))
+               (vswap! fx-op-pairs conj [(:fx/type x) (:op x)]))
+             (when (true? (:allow-backrefs? x))
+               (vswap! v1-fallback inc))
+             (when (contains? x :legacy-verify-fn)
+               (vswap! leg-bypass inc))
+             (when (true? (:legacy-adapter-verified? x))
+               (vswap! leg-bypass inc))
+             (when (true? (:allow-legacy-adapter? x))
+               (vswap! leg-bypass inc))
+             (doseq [k (keys x)]
+               (when (underscore-state-key? k)
+                 (vswap! underscore-keys inc))))
+           ;; Call sites
+           (when (seq? x)
+             (let [hd (first x)
+                   hd-name (when (symbol? hd) (name hd))]
+               ;; assoc-based fx-op pairs, backrefs, legacy bypass, underscore state keys
+               (when (= 'assoc hd)
+                 (let [kvs (partition 2 (drop 2 x))
+                       m (into {} (keep (fn [[k v]] (when (keyword? k) [k v])) kvs))]
+                   (when (and (keyword? (:fx/type m))
+                              (= "fx" (namespace (:fx/type m)))
+                              (keyword? (:op m)))
+                     (vswap! fx-op-pairs conj [(:fx/type m) (:op m)]))
+                   (doseq [[k v] kvs]
+                     (when (and (= :allow-backrefs? k) (true? v))
+                       (vswap! v1-fallback inc))
+                     (when (= :legacy-verify-fn k)
+                       (vswap! leg-bypass inc))
+                     (when (and (#{:legacy-adapter-verified? :allow-legacy-adapter?} k) (true? v))
+                       (vswap! leg-bypass inc))
+                     (when (underscore-state-key? k)
+                       (vswap! underscore-keys inc)))))
+               ;; diag-writes: update-in/assoc-in/update targeting :diagnostics & bump-diag
+               (when (and (#{'update-in 'assoc-in 'update} hd)
+                          (some #(or (= :diagnostics %)
+                                     (and (vector? %) (some #{:diagnostics} %)))
+                                (rest x)))
+                 (vswap! diag-updates inc))
+               (when (= "bump-diag" hd-name)
+                 (vswap! bump-diags inc))
+               ;; dropped-effects: (:state (transition ...)) or (get (transition ...) :state)
+               (when (or (and (= :state hd)
+                              (seq? (second x))
+                              (symbol? (first (second x)))
+                              (re-find #"^(?:transition|step|apply-|reduce-|admit-|handle-)"
+                                       (name (first (second x)))))
+                         (and (= 'get hd)
+                              (= :state (nth x 2 nil))
+                              (seq? (second x))
+                              (symbol? (first (second x)))
+                              (re-find #"^(?:transition|step|apply-|reduce-|admit-|handle-)"
+                                       (name (first (second x))))))
+                 (vswap! dropped-calls inc))
+               ;; pointer-table-writers outside core/record.cljc (direct & threaded ->/cond->)
+               (when (and (not record-file?)
+                          (write-ops hd)
+                          (some #(or (pointer-table-key? %)
+                                     (and (vector? %) (some pointer-table-key? %)))
+                                (rest x)))
+                 (vswap! ptr-writers inc))
+               ;; v2-projection-sites outside envelope_v2.cljc
+               (when (and (not env2-file?)
+                          hd-name
+                          (or (#{"internal-call->v1-req"
+                                 "internal-reply->v1-res"
+                                 "decode-inbound-wire-v1-or-v2"} hd-name)
+                              (re-find #"(?:v2->v1|envelope-v2->v1)" hd-name)))
+                 (vswap! v2-proj inc))
+               ;; unbounded-wire-decodes
+               (when (and (= "decode-wire" hd-name)
+                          (symbol? hd)
+                          (some? (namespace hd)))
+                 (vswap! unbounded-dec inc))
+               ;; raw-signing-calls outside crypto
+               (when (and (not crypto-file?)
+                          (symbol? hd)
+                          (or (raw-signing-fn-names hd-name)
+                              (and (#{"sign" "verify"} hd-name)
+                                   (#{"crypto" "bitecho.crypto"} (namespace hd)))))
+                 (vswap! raw-sign inc))))))))
+    {:path path
+     :fn-names fn-names
+     :re-export-aliases re-export-aliases
+     :primitive-callers prim-callers
+     :mutable-cells mut-cells
+     :effect-executors-broad executors-broad
+     :legacy-effect-shapes leg-fx
+     :fx-op-pairs @fx-op-pairs
+     :fx-unregistered-families @fx-unreg
+     :kernel-clock-rng clk-rng
+     :diag-writes (+ @diag-updates @bump-diags diag-helpers)
+     :diag-breakdown {:updates @diag-updates :bump-diag @bump-diags :helpers diag-helpers}
+     :dropped-effect-calls @dropped-calls
+     :underscore-state-keys @underscore-keys
+     :pointer-table-writers @ptr-writers
+     :cell-legacy-branches @cell-branches
+     :v2-projection-sites @v2-proj
+     :v1-fallback-decodes @v1-fallback
+     :unbounded-wire-decodes @unbounded-dec
+     :raw-signing-calls @raw-sign
+     :pipe-signing-strings @pipe-strs
+     :legacy-adapter-bypass @leg-bypass
+     :revocation-stores @rev-stores
+     :domain-fns-in-config domain-in-cfg}))
+
+;; =============================================================================
+;; Core-to-Shell Snapshot Effect Coverage (Prism 369)
+;; =============================================================================
+
+(defn extract-emitted-fx-pairs
+  "Extracts the set of `[fx-type op]` pairs emitted by map literals in `forms`
+   (where `op` is `nil` for `:fx/diagnose` maps without `:op`)."
+  [forms]
+  (let [pairs (volatile! #{})]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (when (and (map? x) (keyword? (:fx/type x)) (= "fx" (namespace (:fx/type x))))
+           (vswap! pairs conj [(:fx/type x) (when (keyword? (:op x)) (:op x))])))))
+    @pairs))
+
+(defn extract-handled-snapshot-ops
+  "Extracts the set of `[fx-type op]` snapshot pairs handled by shell `forms`:
+   - Direct match `(= :fx/persist (:fx/type ...))` + `(= :write-snapshot|:prune-snapshots (:op ...))`
+   - `kernel-exec` dispatch keys `:write-snapshot` / `:prune-snapshots` / `:write-snapshot!` / `:prune-snapshots!`
+   - `:fx/diagnose` or `:on-diagnose!`."
+  [forms]
+  (let [handled (volatile! #{})
+        kws (volatile! #{})]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (when (keyword? x)
+           (vswap! kws conj x)))))
+    (let [ks @kws]
+      (when (or (ks :write-snapshot) (ks :write-snapshot!))
+        (vswap! handled conj [:fx/persist :write-snapshot]))
+      (when (or (ks :prune-snapshots) (ks :prune-snapshots!))
+        (vswap! handled conj [:fx/persist :prune-snapshots]))
+      (when (or (ks :fx/diagnose) (ks :on-diagnose!))
+        (vswap! handled conj [:fx/diagnose nil])))
+    @handled))
+
+(defn compute-snapshot-effect-coverage
+  "Computes Core-to-Shell coverage for `snapshot/core.cljc` vs JVM (`shell/mesh.clj`)
+   and Node.js (`shell/kernel_exec.cljc` + `full_node_main.cljs`)."
+  ([]
+   (compute-snapshot-effect-coverage
+    (ratchet/read-parsed-forms "src/bitecho/snapshot/core.cljc")
+    (ratchet/read-parsed-forms "src/bitecho/shell/mesh.clj")
+    (concat (ratchet/read-parsed-forms "src/bitecho/shell/kernel_exec.cljc")
+            (ratchet/read-parsed-forms "src/bitecho/full_node_main.cljs"))))
+  ([core-forms jvm-forms node-forms]
+   (let [emitted (extract-emitted-fx-pairs core-forms)
+         jvm-handled (extract-handled-snapshot-ops jvm-forms)
+         node-handled (extract-handled-snapshot-ops node-forms)]
+     {:emitted emitted
+      :jvm-handled jvm-handled
+      :node-handled node-handled
+      :jvm-unhandled (set/difference emitted jvm-handled)
+      :node-unhandled (set/difference emitted node-handled)})))
+
+;; =============================================================================
+;; Full Ratchet v3 Snapshot Aggregator
+;; =============================================================================
+
+(defn compute-ratchet-v3-metrics
+  "Computes all Gap Analysis #3 §6 architectural invariant metrics in a single
+   parallel Edamame pass over `src/` and `services/`."
+  ([] (compute-ratchet-v3-metrics ["src" "services"]))
+  ([roots]
+   (let [paths (ratchet/list-source-paths roots)
+         file-metrics (->> paths
+                           (pmap (fn [p] (analyze-v3-file p (ratchet/read-parsed-forms p))))
+                           vec)
+         prim-callers (apply merge-with + (map :primitive-callers file-metrics))
+         zero-prims (vec (sort (for [[k v] prim-callers :when (zero? v)] k)))
+         mut-breakdown (apply merge-with + (map :mutable-cells file-metrics))
+         leg-breakdown (apply merge-with + (map :legacy-effect-shapes file-metrics))
+         executors-broad (vec (mapcat :effect-executors-broad file-metrics))
+         fx-op-pairs (reduce into #{} (map :fx-op-pairs file-metrics))
+         fx-unreg (reduce into #{} (map :fx-unregistered-families file-metrics))
+         clk-rng (vec (mapcat :kernel-clock-rng file-metrics))
+         fn-file-map (reduce (fn [acc {:keys [path fn-names]}]
+                               (reduce (fn [m n] (update m n (fnil conj #{}) path)) acc fn-names))
+                             {}
+                             file-metrics)
+         dup-ge2 (->> fn-file-map
+                      (filter #(>= (count (val %)) 2))
+                      (map key)
+                      (remove dup-allowlist)
+                      sort
+                      vec)
+         re-export-count (reduce + 0 (map #(count (:re-export-aliases %)) file-metrics))
+         diag-breakdown (apply merge-with + (map :diag-breakdown file-metrics))
+         rev-stores (reduce into #{} (map :revocation-stores file-metrics))
+         domain-in-cfg (vec (mapcat :domain-fns-in-config file-metrics))
+         snap-cov (compute-snapshot-effect-coverage)]
+     {:primitive-prod-callers prim-callers
+      :zero-caller-primitives zero-prims
+      :zero-caller-primitives-count (count zero-prims)
+      :mutable-cells (:total mut-breakdown 0)
+      :mutable-cells-breakdown (dissoc mut-breakdown :total)
+      :effect-executors-broad-count (count executors-broad)
+      :effect-executors-broad executors-broad
+      :legacy-effect-shapes (:total leg-breakdown 0)
+      :legacy-effect-shapes-breakdown (dissoc leg-breakdown :total)
+      :fx-op-pair-count (count fx-op-pairs)
+      :fx-unregistered-families (vec (sort fx-unreg))
+      :fx-unregistered-family-count (count fx-unreg)
+      :kernel-clock-rng-count (count clk-rng)
+      :kernel-clock-rng clk-rng
+      :dup-names-ge2-count (count dup-ge2)
+      :dup-names-ge2 dup-ge2
+      :re-export-aliases-count re-export-count
+      :diag-writes (reduce + 0 (map :diag-writes file-metrics))
+      :diag-breakdown diag-breakdown
+      :dropped-effect-calls (reduce + 0 (map :dropped-effect-calls file-metrics))
+      :underscore-state-keys (reduce + 0 (map :underscore-state-keys file-metrics))
+      :pointer-table-writers (reduce + 0 (map :pointer-table-writers file-metrics))
+      :cell-legacy-branches (reduce + 0 (map :cell-legacy-branches file-metrics))
+      :v2-projection-sites (reduce + 0 (map :v2-projection-sites file-metrics))
+      :v1-fallback-decodes (reduce + 0 (map :v1-fallback-decodes file-metrics))
+      :unbounded-wire-decodes (reduce + 0 (map :unbounded-wire-decodes file-metrics))
+      :raw-signing-calls (reduce + 0 (map :raw-signing-calls file-metrics))
+      :pipe-signing-strings (reduce + 0 (map :pipe-signing-strings file-metrics))
+      :legacy-adapter-bypass (reduce + 0 (map :legacy-adapter-bypass file-metrics))
+      :revocation-stores (vec (sort rev-stores))
+      :revocation-stores-count (count rev-stores)
+      :domain-fns-in-config-count (count domain-in-cfg)
+      :domain-fns-in-config domain-in-cfg
+      :snapshot-coverage snap-cov})))
+
+;; =============================================================================
+;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
+;; =============================================================================
+
+(def ^:private gen-var-ident
+  (gen/fmap #(str "v-" %) (gen/not-empty gen/string-alphanumeric)))
+
+(defspec ^{:fast true
+           :doc "Ratchet v3 mutable-cells scanner catches alter-var-root, non-interop set!, defonce ^:dynamic, and ignores JS property interop set!."}
+  prop-mutable-cells-catches-alter-var-root-and-set 50
+  (prop/for-all [vname gen-var-ident
+                 prop-name gen-var-ident]
+                (let [src (str "(defonce ^:dynamic *" vname "* nil)\n"
+                               "(alter-var-root #'*" vname "* (constantly 1))\n"
+                               "(set! *" vname "* 2)\n"
+                               "(set! (.-" prop-name " obj) 3)\n"
+                               "(def c (make-io-cell 0))")
+                      forms (e/parse-string-all src ratchet/parse-opts)
+                      res (scan-mutable-cells forms)]
+                  (and (= 1 (:defonce-dynamic res))
+                       (= 1 (:alter-var-root res))
+                       (= 1 (:non-interop-set res))
+                       (= 1 (:io-cell res))
+                       (= 4 (:total res))))))
+
+(defspec ^{:fast true
+           :doc "Ratchet v3 legacy-effect-shapes scanner catches {:keys [effect]} destructures (C1 pattern), (assoc m :effect ...), and :net-envelopes."}
+  prop-legacy-effect-shapes-catches-effect-destructure 50
+  (prop/for-all [extra-key (gen/elements ['payload 'epoch 'node-id 'generation])
+                 val-kw (gen/elements [:write-snapshot :send-vote :broadcast])]
+                (let [src (str "(defn handle [{:keys [effect " extra-key "]}] effect)\n"
+                               "(defn build [m] (assoc m :effect " val-kw " :net-envelopes []))")
+                      forms (e/parse-string-all src ratchet/parse-opts)
+                      res (scan-legacy-effect-shapes "src/bitecho/shell/demo.clj" forms)]
+                  (and (= 1 (:effect-destructures res))
+                       (= 1 (:effect-maps-and-assocs res))
+                       (= 1 (:legacy-return-keys res))
+                       (= 3 (:total res))))))
+
+(defspec ^{:fast true
+           :doc "Ratchet v3 dup-names-ge2 scanner catches (def ^:private f #(...)) and (def f (fn ...)) across >=2 files, closing the Wave 5A def-lambda loophole."}
+  prop-dup-names-ge2-catches-def-lambda 50
+  (prop/for-all [fn-name (gen/fmap #(str "helper-" %) (gen/not-empty gen/string-alphanumeric))
+                 use-anon? gen/boolean]
+                (let [def-src (if use-anon?
+                                (str "(def ^:private " fn-name " #(+ % 1))")
+                                (str "(def ^:private " fn-name " (fn [x] (+ x 1)))"))
+                      defn-src (str "(defn- " fn-name " [x] (+ x 1))")
+                      r1 (collect-fn-def-names (e/parse-string-all def-src ratchet/parse-opts))
+                      r2 (collect-fn-def-names (e/parse-string-all defn-src ratchet/parse-opts))]
+                  (and (contains? (:fn-names r1) fn-name)
+                       (contains? (:fn-names r2) fn-name)))))
+
+(defspec ^{:fast true
+           :doc "Ratchet v3 extended kernel-clock-rng scanner catches Date., Instant/now, System/nanoTime, rand*, random-uuid, Math/random, SecureRandom., and ignores quoted symbols."}
+  prop-kernel-clock-rng-catches-date-and-rand 50
+  (prop/for-all [dirty-expr (gen/elements ["(Date.)"
+                                           "(Instant/now)"
+                                           "(System/nanoTime)"
+                                           "(rand)"
+                                           "(rand-int 10)"
+                                           "(random-uuid)"
+                                           "(Math/random)"
+                                           "(SecureRandom.)"
+                                           "(crypto/random-bytes 32)"])]
+                (let [clean-src "(defn pure-fn [x] {:quoted '(rand Date.) :explicit-dt (Date. 1735689600000) :v (inc x)})"
+                      dirty-src (str "(defn impure-fn [] " dirty-expr ")")
+                      clean-hits (scan-kernel-clock-rng "src/bitecho/core/demo.cljc"
+                                                        (e/parse-string-all clean-src ratchet/parse-opts))
+                      dirty-hits (scan-kernel-clock-rng "src/bitecho/core/demo.cljc"
+                                                        (e/parse-string-all dirty-src ratchet/parse-opts))]
+                  (and (empty? clean-hits)
+                       (= 1 (count dirty-hits))))))
+
+(defspec ^{:fast true
+           :doc "Ratchet v3 primitive-prod-callers counts qualified calls outside defining ns and ignores calls inside defining ns or unrelated namespaces."}
+  prop-primitive-prod-callers-ignores-defining-ns-and-counts-qualified 40
+  (prop/for-all [alias-sym (gen/elements ["p" "prin" "principal"])]
+                (let [caller-src (str "(ns bitecho.caller (:require [bitecho.crypto.principal :as " alias-sym "]))\n"
+                                      "(defn f [x] (" alias-sym "/prove x))")
+                      self-src "(ns bitecho.crypto.principal)\n(defn g [x] (bitecho.crypto.principal/prove x))"
+                      other-src "(ns bitecho.other (:require [bitecho.unrelated :as u]))\n(defn h [x] (u/prove x))"
+                      scan-one (fn [s]
+                                 (let [fs (e/parse-string-all s ratchet/parse-opts)
+                                       [ns-s al] (extract-ns-aliases fs)]
+                                   (scan-primitive-callers ns-s al fs target-primitives)))]
+                  (and (= 1 (:principal/prove (scan-one caller-src)))
+                       (= 0 (:principal/prove (scan-one self-src)))
+                       (= 0 (:principal/prove (scan-one other-src)))))))
+
+(defspec ^{:fast true
+           :doc "Prism 369 Core-to-Shell snapshot coverage detects when a shell drops :write-snapshot or :prune-snapshots."}
+  prop-snapshot-effect-coverage-detects-missing-handler 40
+  (prop/for-all [include-prune? gen/boolean]
+                (let [core-src "(defn step [] [{:fx/type :fx/persist :op :write-snapshot} {:fx/type :fx/persist :op :prune-snapshots} {:fx/type :fx/diagnose :reason :x}])"
+                      good-shell "(defn run [] {:write-snapshot! identity :prune-snapshots! identity :on-diagnose! identity})"
+                      bad-shell (if include-prune?
+                                  "(defn run [] {:prune-snapshots! identity :on-diagnose! identity})"
+                                  "(defn run [] {:write-snapshot! identity :on-diagnose! identity})")
+                      cov (compute-snapshot-effect-coverage
+                           (e/parse-string-all core-src ratchet/parse-opts)
+                           (e/parse-string-all bad-shell ratchet/parse-opts)
+                           (e/parse-string-all good-shell ratchet/parse-opts))]
+                  (and (empty? (:node-unhandled cov))
+                       (= 1 (count (:jvm-unhandled cov)))
+                       (contains? (:jvm-unhandled cov)
+                                  (if include-prune?
+                                    [:fx/persist :write-snapshot]
+                                    [:fx/persist :prune-snapshots]))))))
+
+;; =============================================================================
+;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)
+;; =============================================================================
+
+(deftest ^:fast architecture-invariants-ratchet-v3-test
+  (let [m (compute-ratchet-v3-metrics)
+        snap-cov (:snapshot-coverage m)
+        snapshot-summary (select-keys m [:primitive-prod-callers
+                                         :zero-caller-primitives-count
+                                         :zero-caller-primitives
+                                         :mutable-cells
+                                         :mutable-cells-breakdown
+                                         :effect-executors-broad-count
+                                         :legacy-effect-shapes
+                                         :legacy-effect-shapes-breakdown
+                                         :fx-op-pair-count
+                                         :fx-unregistered-family-count
+                                         :fx-unregistered-families
+                                         :kernel-clock-rng-count
+                                         :kernel-clock-rng
+                                         :dup-names-ge2-count
+                                         :re-export-aliases-count
+                                         :diag-writes
+                                         :diag-breakdown
+                                         :dropped-effect-calls
+                                         :underscore-state-keys
+                                         :pointer-table-writers
+                                         :cell-legacy-branches
+                                         :v2-projection-sites
+                                         :v1-fallback-decodes
+                                         :unbounded-wire-decodes
+                                         :raw-signing-calls
+                                         :pipe-signing-strings
+                                         :legacy-adapter-bypass
+                                         :revocation-stores-count
+                                         :revocation-stores
+                                         :domain-fns-in-config-count
+                                         :domain-fns-in-config])]
+    (println "RATCHET-V3 SNAPSHOT:"
+             (pr-str (assoc snapshot-summary
+                            :snapshot-emitted (:emitted snap-cov)
+                            :snapshot-jvm-unhandled (:jvm-unhandled snap-cov)
+                            :snapshot-node-unhandled (:node-unhandled snap-cov))))
+
+    (testing "§6 Target-architecture primitives production callers"
+      (is (<= (:zero-caller-primitives-count m) (:max-zero-caller-primitives ratchets-v3))
+          (str "Zero-caller primitives exceeded ceiling: " (pr-str (:zero-caller-primitives m)))))
+
+    (testing "§6 Mutable cells (all cell types, zero loophole)"
+      (is (<= (:mutable-cells m) (:max-mutable-cells ratchets-v3))
+          (str "Mutable cells exceeded ceiling: " (:mutable-cells m) " " (pr-str (:mutable-cells-breakdown m)))))
+
+    (testing "§6 Effect executors (broad) & legacy effect shapes"
+      (is (<= (:effect-executors-broad-count m) (:max-effect-executors-broad ratchets-v3))
+          (str "Broad effect executors exceeded ceiling: " (:effect-executors-broad-count m)))
+      (is (<= (:legacy-effect-shapes m) (:max-legacy-effect-shapes ratchets-v3))
+          (str "Legacy effect shapes exceeded ceiling: " (:legacy-effect-shapes m) " "
+               (pr-str (:legacy-effect-shapes-breakdown m)))))
+
+    (testing "§6 :fx/* op vocabulary & unregistered families"
+      (is (<= (:fx-op-pair-count m) (:max-fx-op-pairs ratchets-v3))
+          (str "Distinct (:fx/type, :op) pairs exceeded ceiling: " (:fx-op-pair-count m)))
+      (is (<= (:fx-unregistered-family-count m) (:max-fx-unregistered-families ratchets-v3))
+          (str "Unregistered :fx/* families exceeded ceiling: " (pr-str (:fx-unregistered-families m)))))
+
+    (testing "§6 Extended kernel clock/RNG purity & dup-names >= 2 (incl. def-lambda)"
+      (is (<= (:kernel-clock-rng-count m) (:max-kernel-clock-rng ratchets-v3))
+          (str "Extended kernel clock/RNG violations exceeded ceiling: " (pr-str (:kernel-clock-rng m))))
+      (is (<= (:dup-names-ge2-count m) (:max-dup-names-ge2 ratchets-v3))
+          (str "Duplicate fn names (>=2 files, incl. def-lambda) exceeded ceiling: " (:dup-names-ge2-count m)))
+      (is (<= (:re-export-aliases-count m) (:max-re-export-aliases ratchets-v3))
+          (str "Re-export aliases exceeded ceiling: " (:re-export-aliases-count m))))
+
+    (testing "§6 Rule 5 diagnostics writes & dropped effects"
+      (is (<= (:diag-writes m) (:max-diag-writes ratchets-v3))
+          (str "Diagnostics writes/helpers exceeded ceiling: " (:diag-writes m) " " (pr-str (:diag-breakdown m))))
+      (is (<= (:dropped-effect-calls m) (:max-dropped-effect-calls ratchets-v3))
+          (str "(:state (transition ...)) dropped effects exceeded ceiling: " (:dropped-effect-calls m)))
+      (is (<= (:underscore-state-keys m) (:max-underscore-state-keys ratchets-v3))
+          (str "Underscore state keys (:_*) exceeded ceiling: " (:underscore-state-keys m))))
+
+    (testing "§6 Record, Cell, Envelope, Crypto, Grant & Config hygiene"
+      (is (<= (:pointer-table-writers m) (:max-pointer-table-writers ratchets-v3))
+          (str "Direct pointer-table writers outside core/record.cljc exceeded ceiling: " (:pointer-table-writers m)))
+      (is (<= (:cell-legacy-branches m) (:max-cell-legacy-branches ratchets-v3))
+          (str "Cell legacy cutover branches exceeded ceiling: " (:cell-legacy-branches m)))
+      (is (<= (:v2-projection-sites m) (:max-v2-projection-sites ratchets-v3))
+          (str "v2->v1 projection sites exceeded ceiling: " (:v2-projection-sites m)))
+      (is (<= (:v1-fallback-decodes m) (:max-v1-fallback-decodes ratchets-v3))
+          (str ":allow-backrefs? true decodes exceeded ceiling: " (:v1-fallback-decodes m)))
+      (is (<= (:unbounded-wire-decodes m) (:max-unbounded-wire-decodes ratchets-v3))
+          (str "Unbounded fressian/decode-wire calls exceeded ceiling: " (:unbounded-wire-decodes m)))
+      (is (<= (:raw-signing-calls m) (:max-raw-signing-calls ratchets-v3))
+          (str "Raw signing calls outside crypto/ exceeded ceiling: " (:raw-signing-calls m)))
+      (is (<= (:pipe-signing-strings m) (:max-pipe-signing-strings ratchets-v3))
+          (str "Pipe signing strings exceeded ceiling: " (:pipe-signing-strings m)))
+      (is (<= (:legacy-adapter-bypass m) (:max-legacy-adapter-bypass ratchets-v3))
+          (str "Legacy adapter bypasses exceeded ceiling: " (:legacy-adapter-bypass m)))
+      (is (<= (:revocation-stores-count m) (:max-revocation-stores ratchets-v3))
+          (str "Distinct revocation store keys exceeded ceiling: " (pr-str (:revocation-stores m))))
+      (is (<= (:domain-fns-in-config-count m) (:max-domain-fns-in-config ratchets-v3))
+          (str "Domain defs in config/* exceeded ceiling: " (pr-str (:domain-fns-in-config m)))))
+
+    (testing "Prism 369: Core-to-Shell snapshot effect coverage (JVM & Node.js)"
+      (is (contains? (:jvm-handled snap-cov) [:fx/persist :write-snapshot])
+          "JVM shell/mesh.clj MUST handle [:fx/persist :write-snapshot] (C1 regression guard)")
+      (is (contains? (:jvm-handled snap-cov) [:fx/diagnose nil])
+          "JVM shell/mesh.clj MUST handle :fx/diagnose")
+      (is (contains? (:node-handled snap-cov) [:fx/persist :write-snapshot])
+          "Node.js kernel_exec/full_node_main MUST handle [:fx/persist :write-snapshot]")
+      (is (contains? (:node-handled snap-cov) [:fx/persist :prune-snapshots])
+          "Node.js kernel_exec/full_node_main MUST handle [:fx/persist :prune-snapshots]")
+      (is (<= (count (:node-unhandled snap-cov)) (:max-node-unhandled-snapshot-ops ratchets-v3))
+          (str "Node.js unhandled snapshot effects: " (pr-str (:node-unhandled snap-cov))))
+      (is (<= (count (:jvm-unhandled snap-cov)) (:max-jvm-unhandled-snapshot-ops ratchets-v3))
+          (str "JVM unhandled snapshot effects: " (pr-str (:jvm-unhandled snap-cov)))))))

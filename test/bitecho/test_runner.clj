@@ -2,6 +2,7 @@
   "Test runner for Bitecho"
   (:require [bitecho.ab-dedup-cache-test]
             [bitecho.anchor-webauthn-test]
+            [bitecho.architecture-invariants-test]
             [bitecho.basalt.core-test]
             [bitecho.batch2-matrix-v2-fixes-test]
             [bitecho.batch3-faucet-spend-dac-test]

@@ -90,14 +90,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (Wave 9B tightened)
-   :max-test-files 279
-   :max-test-sexprs 339885
-   :max-test-prod-sexpr-ratio 1.02182
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (Ratchet v3 architecture_invariants_test.clj)
+   :max-test-files 280
+   :max-test-sexprs 341614
+   :max-test-prod-sexpr-ratio 1.02702
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 51
-   :min-defspec-share 0.3216})
+   :min-defspec-share 0.3229})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
@@ -139,7 +139,8 @@
    :max-test-private-var-pokes 10
    :min-defspec-share 0.450})
 
-(def ^:private parse-opts
+(def parse-opts
+  "Shared `edamame.core/parse-string-all` options preserving reader conditionals and literals."
   {:all true
    :read-cond :preserve
    :fn true
@@ -305,7 +306,7 @@
 ;; Pure AST Scanners (Single-Pass Edamame)
 ;; =============================================================================
 
-(defn- walk-ast
+(defn walk-ast
   "Pre-order traversal over an `edamame` AST form, recursing into `ReaderConditional`
    before `coll?`."
   [form f]
@@ -496,7 +497,8 @@
   (or (contains? full-node-forbidden-exact-nses ns-sym)
       (str/starts-with? (name ns-sym) "bitecho.light-node.")))
 
-(defn- list-source-paths
+(defn list-source-paths
+  "Lists sorted `.clj`/`.cljc`/`.cljs` file paths under `roots`."
   [roots]
   (->> (for [root roots
              :let [dir (io/file root)]
@@ -509,7 +511,8 @@
        sort
        vec))
 
-(defn- read-parsed-forms
+(defn read-parsed-forms
+  "Reads and parses all top-level forms from `path` using `parse-opts`."
   [path]
   (e/parse-string-all (slurp path) parse-opts))
 
