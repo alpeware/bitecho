@@ -50,7 +50,7 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (Wave 8B tightened).
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (Wave 9A tightened).
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
@@ -91,13 +91,13 @@
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
-   :max-test-files 430
-   :max-test-sexprs 364470
-   :max-test-prod-sexpr-ratio 1.09721
-   :max-historical-test-files 316
-   :max-test-slurp-calls 775
-   :max-test-private-var-pokes 123
-   :min-defspec-share 0.2841})
+   :max-test-files 369
+   :max-test-sexprs 355579
+   :max-test-prod-sexpr-ratio 1.07045
+   :max-historical-test-files 255
+   :max-test-slurp-calls 623
+   :max-test-private-var-pokes 92
+   :min-defspec-share 0.2957})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

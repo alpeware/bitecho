@@ -6,17 +6,24 @@
    - Browser IndexedDB persistence sanitization & roundtrip.
    - Deterministic multi-peer browser subnet demo verification."
   (:refer-clojure :exclude [bytes?])
-  (:require #?(:cljs [bitecho.browser-main :as browser-main])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.browser-cli :as browser-cli]
+            #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.config :as config]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.rpc.envelope-v2 :as env2]
             #?(:clj [bitecho.shell.bootstrap-codec :as bc])
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as state-machine]
+            [bitecho.status.core :as status-core]
             #?(:cljs [bitecho.test-env2-helpers :as env2-h])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.java.shell :as sh])
@@ -1429,3 +1436,490 @@
              (is (= config/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)) label)
              (is (true? (:ok? r0)) (str label " failed at epoch 0: " (pr-str r0)))
              (is (true? (:ok? r900)) (str label " failed at epoch 900: " (pr-str r900)))))))))
+
+;; =============================================================================
+;; Graduated Browser Shell Invariants (BIP-060 Wave 9A)
+;; =============================================================================
+
+(def ^:private gen-str-of-len
+  (gen/fmap
+   (fn [[n ch]] (apply str (repeat n ch)))
+   (gen/tuple (gen/choose 0 900) (gen/elements [\a \b \x \0 \f]))))
+
+(def ^:private gen-map-candidate
+  (gen/one-of
+   [(gen/return {"candidate" "candidate:1 1 udp 2122260287 192.0.2.1 54400 typ host"
+                 "sdpMid" "0"
+                 "sdpMLineIndex" 0})
+    (gen/return {:type :host :port 5015 :protocol "udp"})
+    (gen/fmap (fn [s] {"candidate" s}) gen-str-of-len)
+    (gen/fmap (fn [k] {k "ok"}) gen-str-of-len)
+    (gen/return {"nested" {"big" (apply str (repeat 700 "x"))}})
+    (gen/return {"arr" [1 2 3]})
+    (gen/return {"" "blank-key"})
+    (gen/return {123 "non-str-key"})
+    (gen/return (into {} (map (fn [i] [(str "k" i) "v"]) (range 20))))]))
+
+(defspec ^{:doc "Generative proof that map ICE candidates enforce key-len, string-value-len, key-count, and scalar-only bounds."}
+  prop-map-candidate-bounds-enforced 80
+  (prop/for-all [cands (gen/vector gen-map-candidate 0 45)]
+                (let [norm (browser-cli/normalize-browser-event
+                            {}
+                            {"type" "p2p-offer-received"
+                             "sessionId" "sess-w15c"
+                             "candidates" cands})
+                      out (:candidates norm)]
+                  (and (<= (count out) browser-cli/max-browser-event-candidates)
+                       (every? (fn [m]
+                                 (and (map? m)
+                                      (<= (count m) browser-cli/max-browser-event-candidate-map-keys)
+                                      (every? (fn [[k v]]
+                                                (and (cond
+                                                       (string? k) (and (pos? (count k))
+                                                                        (<= (count k) browser-cli/max-browser-event-candidate-key-len))
+                                                       (keyword? k) (<= (count (name k)) browser-cli/max-browser-event-candidate-key-len)
+                                                       :else false)
+                                                     (cond
+                                                       (nil? v) true
+                                                       (boolean? v) true
+                                                       (number? v) true
+                                                       (string? v) (<= (count v) browser-cli/max-browser-event-candidate-str-len)
+                                                       (keyword? v) (<= (count (name v)) browser-cli/max-browser-event-candidate-key-len)
+                                                       :else false)))
+                                              m)))
+                               out)))))
+
+(deftest test-map-candidate-oversized-values-and-nested-blobs-dropped
+  (testing "Drops oversized string values, oversized keys, nested maps/vectors, while keeping valid scalar maps"
+    (let [good {"candidate" "candidate:1 1 udp 1 192.0.2.1 5015 typ host" "sdpMid" "0" "sdpMLineIndex" 0}
+          huge-val {"candidate" (apply str (repeat 600 "x"))}
+          huge-key {(apply str (repeat 80 "k")) "ok"}
+          nested {"nested" {"inner" "x"}}
+          norm (browser-cli/normalize-browser-event
+                {}
+                {"type" "p2p-offer-received"
+                 "sessionId" "sess-w15c-unit"
+                 "candidates" [good huge-val huge-key nested]})]
+      (is (= [good] (:candidates norm))))))
+
+(deftest test-status-core-honors-user-disconnected
+  (testing "user-disconnected? forces closed/disconnected even with open p2p session & relay-fallback"
+    (let [st {:pubkey "pk-self"
+              :subnet-id "devnet.bitecho.org"
+              :sessions {"sid-1" {:peer "pk-peer"
+                                  :state "open"
+                                  :p2p {:connected? true :phase :open :transport :webrtc}}}}
+          rctx {:runtime :browser
+                :user-disconnected? true
+                :connected? true
+                :relay-fallback-active? true
+                :mesh-summary {:user-disconnected? true
+                               :phase :open
+                               :open-peers ["node1" "ns1"]
+                               :dialing-peers ["ns2"]
+                               :relay-fallback-active? true
+                               :degraded? true}}
+          rendered (status-core/render-status st rctx)]
+      (is (false? (get rendered "connected")))
+      (is (= "closed" (get rendered "phase")))
+      (is (= 0 (get rendered "mesh_open_peers")))
+      (is (false? (get rendered "relay_fallback_active")))
+      (is (empty? (get rendered "open_peers"))))))
+
+(deftest test-select-effective-browser-transport-disconnected
+  (testing "user-disconnected? returns disconnected even when relay-url is configured"
+    (is (= "disconnected"
+           (browser/select-effective-browser-transport
+            {:open-peer-count 0
+             :relay-fallback-active? true
+             :conn-transport "webrtc"
+             :relay-url "https://ns1.bitecho.org/relay/v1"
+             :user-disconnected? true})))
+    (is (= "webrtc"
+           (browser/select-effective-browser-transport
+            {:open-peer-count 2
+             :relay-fallback-active? false
+             :conn-transport "webrtc"
+             :relay-url "https://ns1.bitecho.org/relay/v1"
+             :user-disconnected? false})))))
+
+(deftest test-disconnect-sessions-p2p
+  (testing "Clears :p2p :connected? and :phase :closed while leaving non-p2p sessions intact"
+    (let [out (browser/disconnect-sessions-p2p
+               {"s1" {:peer "a" :state "open" :p2p {:connected? true :phase :open :transport :webrtc}}
+                "s2" {:peer "b" :state "open"}})]
+      (is (false? (get-in out ["s1" :p2p :connected?])))
+      (is (= :closed (get-in out ["s1" :p2p :phase])))
+      (is (= "open" (get-in out ["s1" :state])))
+      (is (= {:peer "b" :state "open"} (get out "s2"))))))
+
+(deftest test-consecutive-rpc-timeout-tracker
+  (testing "Triggers redial on 3rd consecutive timeout and resets cleanly on response"
+    (let [r1 (browser/record-peer-rpc-timeout {} "ns1")
+          r2 (browser/record-peer-rpc-timeout (:counts r1) "ns1")
+          r2-reset (browser/reset-peer-rpc-timeouts (:counts r2) "ns1")
+          r1-again (browser/record-peer-rpc-timeout r2-reset "ns1")
+          r2-again (browser/record-peer-rpc-timeout (:counts r1-again) "ns1")
+          r3 (browser/record-peer-rpc-timeout (:counts r2-again) "ns1")]
+      (is (false? (:redial? r1)))
+      (is (false? (:redial? r2)))
+      (is (false? (:redial? r1-again)))
+      (is (false? (:redial? r2-again)))
+      (is (true? (:redial? r3)))
+      (is (= 0 (get (:counts r3) "ns1"))))))
+
+(defspec ^{:doc "Generative proof that peer timeout redial fires iff consecutive streak hits threshold without contaminating other peers."}
+  prop-peer-rpc-timeout-threshold-and-isolation 40
+  (prop/for-all
+   [ops (gen/vector
+         (gen/hash-map
+          :peer (gen/elements ["ns1" "ns2" "ns3"])
+          :kind (gen/elements [:timeout :ok]))
+         1 40)]
+   (let [final (reduce
+                (fn [{:keys [counts model ok-acc]} {:keys [peer kind]}]
+                  (if (= :ok kind)
+                    {:counts (browser/reset-peer-rpc-timeouts counts peer)
+                     :model (assoc model peer 0)
+                     :ok-acc ok-acc}
+                    (let [res (browser/record-peer-rpc-timeout counts peer 3)
+                          exp-n (inc (long (get model peer 0)))
+                          exp-redial? (>= exp-n 3)
+                          next-model (assoc model peer (if exp-redial? 0 exp-n))]
+                      {:counts (:counts res)
+                       :model next-model
+                       :ok-acc (and ok-acc
+                                    (= exp-redial? (:redial? res))
+                                    (= (get next-model peer) (get (:counts res) peer)))})))
+                {:counts {} :model {} :ok-acc true}
+                ops)]
+     (:ok-acc final))))
+
+(def ^:private env2-wire-ed-kp
+  (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes "wave19b-ed25519-seed"))))
+
+(def ^:private env2-wire-mldsa-kp
+  (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "wave19b-mldsa65-seed"))))
+
+(def ^:private env2-wire-mldsa-signer
+  {:signer-alg :mldsa65
+   :signer-pk (:public-key env2-wire-mldsa-kp)
+   :signer-sk (:private-key env2-wire-mldsa-kp)})
+
+(defn- make-signed-browser-wire-envelopes
+  [req-id n]
+  (let [pub-hex (basalt/bytes->hex (:public env2-wire-ed-kp))
+        priv-bytes (:private env2-wire-ed-kp)
+        req {:bitecho/type :rpc-req
+             :type :rpc-req
+             :req-id req-id
+             :op :pointer-get
+             :payload {:seq n}
+             :ts-ms 1797992800000}
+        det-v2 (core-mesh/wrap-agent-event-detailed
+                req pub-hex priv-bytes nil
+                {:envelope-v2-emit? true
+                 :peer-id "ns1"
+                 :peer-supports-v2? true
+                 :net-uri env2/default-net-uri
+                 :mldsa65-signer env2-wire-mldsa-signer})]
+    {:env-v2 (:envelope det-v2)
+     :wire-v2 (:wire-version det-v2)}))
+
+(defspec ^{:doc "Canonical browser outbound encoder emits zero-backref bytes for signed v2 envelopes accepted by strict v2 decoders."}
+  prop-browser-encode-agent-envelope-wire-zero-backref 25
+  (prop/for-all [req-id (gen/fmap #(str "w19b-" %) (gen/not-empty gen/string-alphanumeric))
+                 n (gen/choose 1 50000)]
+                (let [{:keys [env-v2 wire-v2]} (make-signed-browser-wire-envelopes req-id n)
+                      canon-v2 (env2/canonical-envelope-v2-bytes env-v2)
+                      good-v2 (core-mesh/encode-agent-envelope-wire env-v2)
+                      dec-v2 (env2/decode-inbound-wire-v1-or-v2 good-v2 {:net-uri env2/default-net-uri})]
+                  (and (= :v2 wire-v2)
+                       (= (vec canon-v2) (vec good-v2))
+                       (:ok? dec-v2)
+                       (= 2 (:wire-version dec-v2))
+                       (= :rpc/call (:type dec-v2))))))
+
+#?(:cljs
+   (deftest send-webrtc-envelope-zero-backref-cljs-test
+     (testing "shell.browser/send-webrtc-envelope! emits canonical zero-backref bytes for signed v2"
+       (let [sent (atom [])
+             mock-dc #js {:readyState "open"
+                          :send (fn [payload] (swap! sent conj payload))}
+             conn-atom (atom (assoc (browser/initial-conn-state)
+                                    :phase :open
+                                    :channel mock-dc))
+             {:keys [env-v2]} (make-signed-browser-wire-envelopes "w19b-cljs-1" 42)
+             canon-v2 (env2/canonical-envelope-v2-bytes env-v2)
+             r2 (browser/send-webrtc-envelope! conn-atom env-v2)
+             [b2] @sent
+             d2 (env2/decode-inbound-wire-v1-or-v2 b2 {:net-uri env2/default-net-uri})]
+         (is (true? (:ok? r2)))
+         (is (= (vec canon-v2) (vec b2)))
+         (is (true? (:ok? d2)))
+         (is (= 2 (:wire-version d2)))
+         (is (= :rpc/call (:type d2)))))))
+
+(deftest post-dissoc-ignored-stale-counted-exactly-once-test
+  (testing "dispatch-p2p-dial-conn-event! nil-entry branch emits :counted? true and increments :ignored-stale exactly once"
+    (let [node-atom (atom {:subnet-id "global"
+                           :p2p-dial-conns {}
+                           :p2p-dial-gen-seq 2
+                           :light-state {:diagnostics {}}})
+          closed (atom [])
+          exec-eff! (fn [eff]
+                      (case (:type eff)
+                        :close-transport (swap! closed conj [(:transport eff) (:channel eff)])
+                        :diagnose (when (and (= :ignored-stale (:kind eff))
+                                             (not (:counted? eff)))
+                                    (swap! node-atom update-in [:light-state :diagnostics :ignored-stale] (fnil inc 0)))
+                        nil))
+          effs (browser/dispatch-p2p-dial-conn-event!
+                node-atom
+                "peer-dead"
+                {:type :attach-transport :generation 1 :transport :tp-x :channel :dc-x}
+                exec-eff!)]
+      (is (some #(and (= :ignored-stale (:kind %)) (true? (:counted? %))) effs))
+      (is (= 1 (get-in @node-atom [:light-state :diagnostics :ignored-stale])))
+      (is (= [[:tp-x :dc-x]] @closed))
+      (is (nil? (get-in @node-atom [:p2p-dial-conns "peer-dead"]))))))
+
+(deftest canonical-prune-ghost-sessions-test
+  (testing "browser/prune-ghost-sessions preserves keyed open/offered sessions, drops ghosts, and strips :p2p"
+    (let [sessions {"open-ok" {:state "open" :tx-key "k" :p2p {:live true}}
+                    "open-ghost" {:state "open"}
+                    "offered-ok" {:status :offered :ephemeral-priv "e" :p2p {:live true}}
+                    "offered-ghost" {:status :offered}
+                    "other" {:state "closed"}}
+          pruned (browser/prune-ghost-sessions sessions)]
+      (is (= #{"open-ok" "offered-ok"} (set (keys pruned))))
+      (is (nil? (:p2p (get pruned "open-ok"))))
+      (is (nil? (:p2p (get pruned "offered-ok"))))
+      (is (= {} (browser/prune-ghost-sessions nil))))))
+
+(defn- make-test-bytes
+  [n b]
+  #?(:clj (byte-array n (byte b))
+     :cljs (let [u (js/Uint8Array. n)] (.fill u b) u)))
+
+(deftest bounded-browser-decode-and-strict-v2-bounds-test
+  (testing "Valid encoded :v 2 map preserves :v and classifies :env2-kind :v2"
+    (let [wire-bytes (fressian/encode-canonical {:v 2 :type :rpc-res :req-id "w31c-1" :ok? true})
+          res (browser/decode-browser-wire-bounded wire-bytes)]
+      (is (true? (:ok? res)))
+      (is (= 2 (get-in res [:value :v])))
+      (is (= :v2 (:env2-kind res)))
+      (is (= :rpc-res (get-in res [:value :type]))))
+    (let [res (browser/decode-browser-wire-bounded {:v 2 :type :dm})]
+      (is (true? (:ok? res)))
+      (is (= :v2 (:env2-kind res)))))
+
+  (testing "Oversized, empty, corrupted, large-collection, symbol, and backref frames fail closed with counted :diagnose"
+    (let [oversized (make-test-bytes (+ 262144 64) 1)
+          res (browser/decode-browser-wire-bounded oversized)]
+      (is (false? (:ok? res)))
+      (is (= :rejected (:env2-kind res)))
+      (is (= :wire-size-exceeded (:error res)))
+      (is (= :wire-bounds-exceeded (browser/env2-rejection-detail-counter (:error res))))
+      (is (map? (:diagnose res))))
+    (let [res (browser/decode-browser-wire-bounded (make-test-bytes 0 0))]
+      (is (false? (:ok? res)))
+      (is (= :wire-empty (:error res)))
+      (is (map? (:diagnose res))))
+    (let [res (browser/decode-browser-wire-bounded (make-test-bytes 16 (unchecked-byte 0xFF)))]
+      (is (false? (:ok? res)))
+      (is (some? (:error res)))
+      (is (map? (:diagnose res))))
+    (let [wire-large (fressian/encode-wire {:v 2 :type :env2-frame :entries (vec (range 1200))})
+          res-large (browser/decode-browser-wire-bounded wire-large)
+          res-override (browser/decode-browser-wire-bounded
+                        wire-large
+                        {:strict-v2? true :allow-backrefs? true :max-collection-len 65536 :max-nodes 131072})]
+      (is (false? (:ok? res-large)))
+      (is (= :rejected (:env2-kind res-large)))
+      (is (false? (:ok? res-override)))
+      (is (= :rejected (:env2-kind res-override))))
+    (let [wire-sym (fressian/encode-wire {:v 2 :type :env2-frame :sym 'bitecho/alpha})
+          res-sym (browser/decode-browser-wire-bounded wire-sym {:strict-v2? true :forbidden-tags #{}})]
+      (is (false? (:ok? res-sym)))
+      (is (= :rejected (:env2-kind res-sym))))
+    (let [wire-small (fressian/encode-canonical {:v 2 :t :ping :id "small-1"})
+          res-small (browser/decode-browser-wire-bounded wire-small)]
+      (is (true? (:ok? res-small)))
+      (is (= :v2 (:env2-kind res-small))))
+    (is (= :env2-forbidden-wire-backref (browser/env2-rejection-detail-counter :env2-forbidden-wire-backref)))
+    (is (= :wire-bounds-exceeded (browser/env2-rejection-detail-counter :wire-depth-exceeded)))
+    (is (nil? (browser/env2-rejection-detail-counter :wire-empty)))))
+
+(defspec ^{:doc "apply-browser-env2-opts handles camelCase/kebab-case and defaults unconditionally to enforcing at t=0."}
+  prop-browser-env2-boot-opts-roundtrip 50
+  (prop/for-all [emit? gen/boolean
+                 enforce? gen/boolean
+                 use-camel? gen/boolean]
+                (let [eff-enforce? (and emit? enforce?)
+                      opts (if use-camel?
+                             {:envelopeV2Emit emit?
+                              :envelopeV2PinEnforce eff-enforce?}
+                             {:envelope-v2-emit? emit?
+                              :envelope-v2-pin-enforce? eff-enforce?})
+                      base-node {:light-state {}
+                                 :config-pointer-env2-override {:envelope-v2-emit? true
+                                                                :envelope-v2-pin-persist? true
+                                                                :envelope-v2-pin-enforce? true}}
+                      n-applied (browser/apply-browser-env2-opts base-node opts)
+                      pol (browser/resolve-browser-env2-policy n-applied)
+                      n-unchanged (browser/apply-browser-env2-opts n-applied {})
+                      pol-unchanged (browser/resolve-browser-env2-policy n-unchanged)
+                      pol-default (browser/resolve-browser-env2-policy {:light-state {}})]
+                  (and (= emit? (boolean (:envelope-v2-emit? pol)))
+                       (= eff-enforce? (boolean (:envelope-v2-pin-enforce? pol)))
+                       (= pol pol-unchanged)
+                       (true? (:envelope-v2-emit? pol-default))
+                       (true? (:envelope-v2-pin-enforce? pol-default))
+                       (= "enforcing" (:env2-pin-status pol-default))))))
+
+(deftest browser-env2-policy-restore-and-v1-retired-test
+  (testing "Pin-enforce fails closed without emit, authenticated :v 1 frames reject unconditionally, and restores preserve explicit boot flags"
+    (let [pol-enf-no-emit (browser/resolve-browser-env2-policy
+                           {:config-pointer-env2-override {:envelope-v2-emit? false
+                                                           :envelope-v2-pin-enforce? true}
+                            :light-state {}})]
+      (is (true? (:envelope-v2-pin-enforce? pol-enf-no-emit)))
+      (is (= :envelope-v2-pin-requires-emit (:policy-error pol-enf-no-emit))))
+    (let [pinned-pk (str "302a300506032b6570032100" (apply str (repeat 64 "a")))
+          unpinned-pk (str "302a300506032b6570032100" (apply str (repeat 64 "b")))
+          base-node {:light-state {:finalized-epoch 365500}}
+          n1 (browser/record-browser-inbound-env2-event
+              base-node {:from pinned-pk :type :sealed-message} :v2 nil {:authenticated? true})
+          n2 (browser/record-browser-inbound-env2-event
+              n1 {:sender pinned-pk :type :p2p-link-bind} :v1 nil {:authenticated? true})
+          n3 (browser/record-browser-inbound-env2-event
+              n2 {:sender unpinned-pk :type :p2p-link-bind} :v1 nil {:authenticated? true})]
+      (is (false? (:last-env2-downgrade-rejected? n1)))
+      (is (= 1 (get-in n1 [:light-state :diagnostics :env2-rx-count])))
+      (is (true? (:last-env2-downgrade-rejected? n2)))
+      (is (= :env2-v1-wire-retired (:last-env2-downgrade-reason n2)))
+      (is (= 2 (get-in n3 [:light-state :diagnostics :env2-v1-wire-retired]))))
+    (let [boot-on (browser/apply-browser-env2-opts
+                   {:light-state {:pubkey "old"}}
+                   {:envelopeV2Emit true :envelopeV2PinEnforce true})
+          restored-on (browser/preserve-restored-env2-light-state boot-on {:pubkey "saved" :finalized-epoch 365500})
+          boot-off (browser/apply-browser-env2-opts
+                    {:light-state {:config-pointer-env2-override {:envelope-v2-emit? true
+                                                                  :envelope-v2-pin-enforce? true}}}
+                    {:envelopeV2Emit false :envelopeV2PinEnforce false})
+          restored-off (browser/preserve-restored-env2-light-state
+                        boot-off
+                        {:pubkey "saved"
+                         :config-pointer-env2-override {:envelope-v2-emit? true
+                                                        :envelope-v2-pin-enforce? true}})
+          n0 (browser/apply-browser-env2-opts
+              {:light-state {:env2-state {:tier-a-pins {"p1" {:first-v2-epoch 10}}}}}
+              {:envelopeV2Emit true :envelopeV2PinPersist nil})
+          out (browser/build-browser-env2-opts n0)]
+      (is (true? (:envelope-v2-emit? restored-on)))
+      (is (true? (:envelope-v2-pin-enforce? restored-on)))
+      (is (= "enforcing" (get (browser/build-browser-env2-counters restored-on) "env2_pin_status")))
+      (is (false? (:envelope-v2-emit? restored-off)))
+      (is (= "disabled" (get (browser/build-browser-env2-counters restored-off) "env2_pin_status")))
+      (is (= {:tier-a-pins {"p1" {:first-v2-epoch 10}}} (:env2-state out)))
+      (is (not (contains? (:explicit-env2-keys n0) :envelope-v2-pin-persist?))))))
+
+(def ^:private test-pk-hex
+  (basalt/bytes->hex (:public env2-wire-ed-kp)))
+
+(def ^:private gen-relay-url
+  (gen/elements ["https://ns1.bitecho.org"
+                 "https://ns2.bitecho.org/"
+                 "https://ns3.bitecho.org/relay/v1"
+                 "https://ns1.bitecho.org/relay/v1/"]))
+
+(def ^:private gen-nonce
+  (gen/fmap (fn [s] (str "n-" s))
+            (gen/not-empty gen/string-alphanumeric)))
+
+(defspec ^{:doc "Wave 20C: build-relay-submit-request and build-relay-chain-state-request produce normalized URLs and canonical envelopes/params."}
+  prop-relay-submit-and-chain-state-request-builders 25
+  (prop/for-all [rurl gen-relay-url
+                 env-hex (gen/fmap #(str "deadbeef" %) (gen/not-empty gen/string-alphanumeric))
+                 nonce gen-nonce]
+                (let [sub (relay/build-relay-submit-request rurl env-hex)
+                      cs (relay/build-relay-chain-state-request rurl {:pubkey test-pk-hex :nonce nonce})]
+                  (and (= "POST" (:method sub))
+                       (not (re-find #"//relay/v1" (:url sub)))
+                       (re-find #"/relay/v1/send$" (:url sub))
+                       (= {"Content-Type" "application/json"} (:headers sub))
+                       (= {"envelope_hex" env-hex} (:body-map sub))
+                       (= "GET" (:method cs))
+                       (re-find #"/relay/v1/chain-state\?" (:url cs))
+                       (re-find (re-pattern (str "nonce=" nonce)) (:url cs))))))
+
+(defspec ^{:doc "Wave 20C r2 (Axiom M1): dispatch-p2p-dial-conn-event! preserves monotonic generations across redials, rejects stale callbacks from dial1 without touching dial2, atomically dissocs on terminal close, ignores post-dissoc stale events, and bounds active entries."}
+  prop-p2p-dial-conn-monotonic-gen-and-stale-isolation 40
+  (prop/for-all [peer-suffix (gen/not-empty gen/string-alphanumeric)
+                 max-conns (gen/choose 1 4)
+                 extra-peers (gen/choose 1 5)]
+                (let [peer-pk (str "peer-" peer-suffix)
+                      node-atom (atom {:subnet-id "global" :light-state {:diagnostics {}}})
+                      closed (atom [])
+                      exec-eff! (fn [eff]
+                                  (when (= :close-transport (:type eff))
+                                    (swap! closed conj [(:transport eff) (:channel eff)])))
+                      ;; Dial 1: attach & open
+                      d1-effs (browser/dispatch-p2p-dial-conn-event!
+                               node-atom peer-pk {:type :dial :target-url "udp://1"} exec-eff! {:max-conns max-conns})
+                      g1 (:generation (some #(when (= :dial (:type %)) %) d1-effs))
+                      _ (browser/dispatch-p2p-dial-conn-event!
+                         node-atom peer-pk {:type :attach-transport :generation g1 :transport :tp1 :channel :dc1} exec-eff! {:max-conns max-conns})
+                      _ (browser/dispatch-p2p-dial-conn-event!
+                         node-atom peer-pk {:type :open :generation g1 :transport :tp1 :channel :dc1} exec-eff! {:max-conns max-conns})
+                      ;; Redial same peer (Dial 2): must increment gen and close Dial 1 transport
+                      d2-effs (browser/dispatch-p2p-dial-conn-event!
+                               node-atom peer-pk {:type :dial :target-url "udp://2"} exec-eff! {:max-conns max-conns})
+                      g2 (:generation (some #(when (= :dial (:type %)) %) d2-effs))
+                      _ (browser/dispatch-p2p-dial-conn-event!
+                         node-atom peer-pk {:type :attach-transport :generation g2 :transport :tp2 :channel :dc2} exec-eff! {:max-conns max-conns})
+                      _ (browser/dispatch-p2p-dial-conn-event!
+                         node-atom peer-pk {:type :open :generation g2 :transport :tp2 :channel :dc2} exec-eff! {:max-conns max-conns})
+                      ;; Stale Dial 1 callbacks must NOT close or mutate Dial 2
+                      s-fail (browser/dispatch-p2p-dial-conn-event!
+                              node-atom peer-pk {:type :dial-failed :generation g1 :error "late-d1"} exec-eff! {:max-conns max-conns})
+                      s-close (browser/dispatch-p2p-dial-conn-event!
+                               node-atom peer-pk {:type :close :generation g1 :cause "late-d1"} exec-eff! {:max-conns max-conns})
+                      s-ice (browser/dispatch-p2p-dial-conn-event!
+                             node-atom peer-pk {:type :ice-state-change :generation g1 :ice-state "failed"} exec-eff! {:max-conns max-conns})
+                      _ (browser/cleanup-p2p-dial-conn! node-atom peer-pk g1)
+                      d2-live (get-in @node-atom [:p2p-dial-conns peer-pk])
+                      ;; Close Dial 2: must dissoc entry while preserving high-water gen-seq
+                      _ (browser/dispatch-p2p-dial-conn-event!
+                         node-atom peer-pk {:type :close :generation g2 :cause "normal"} exec-eff! {:max-conns max-conns})
+                      after-close (get-in @node-atom [:p2p-dial-conns peer-pk])
+                      seq-after-close (long (:p2p-dial-gen-seq @node-atom))
+                      ;; Post-dissoc stale callback must NEVER re-create entry & must close stray handles
+                      post-effs (browser/dispatch-p2p-dial-conn-event!
+                                 node-atom peer-pk {:type :attach-transport :generation g1 :transport :tp-stray :channel :dc-stray} exec-eff! {:max-conns max-conns})
+                      after-post (get-in @node-atom [:p2p-dial-conns peer-pk])
+                      ;; Redial after dissoc: must get strictly higher gen (> g2)
+                      d3-effs (browser/dispatch-p2p-dial-conn-event!
+                               node-atom peer-pk {:type :dial :target-url "udp://3"} exec-eff! {:max-conns max-conns})
+                      g3 (:generation (some #(when (= :dial (:type %)) %) d3-effs))
+                      ;; Bounded cap across distinct peers
+                      _ (doseq [i (range (+ max-conns extra-peers))]
+                          (browser/dispatch-p2p-dial-conn-event!
+                           node-atom (str "flood-" i) {:type :dial :target-url "udp://f"} exec-eff! {:max-conns max-conns}))
+                      bounded-cnt (count (:p2p-dial-conns @node-atom))]
+                  (and (= 1 g1)
+                       (> g2 g1)
+                       (some #(= [:tp1 :dc1] %) @closed)
+                       (every? #(= :ignored-stale (:kind %)) (concat s-fail s-close s-ice))
+                       (= :open (:phase d2-live))
+                       (= :tp2 (:transport d2-live))
+                       (= :dc2 (:channel d2-live))
+                       (= g2 (:generation d2-live))
+                       (nil? after-close)
+                       (>= seq-after-close g2)
+                       (some #(= :ignored-stale (:kind %)) post-effs)
+                       (some #(= [:tp-stray :dc-stray] %) @closed)
+                       (nil? after-post)
+                       (> g3 g2)
+                       (<= bounded-cnt max-conns)))))

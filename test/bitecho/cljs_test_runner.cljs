@@ -65,17 +65,7 @@
             [bitecho.bip059-s5b1-grant-issuance-test]
             [bitecho.bip059-s5b2-record-codec-test]
             [bitecho.bip059-s5b3-tracker-marker-test]
-            [bitecho.bip059-s6-1-storage-hub-test]
-            [bitecho.bip059-s6-2-messaging-hub-test]
-            [bitecho.bip059-s6-3-sync-hub-test]
             [bitecho.bip059-s6-4-ishell-convergence-test]
-            [bitecho.bip059-s6-5a-unified-kernel-and-runtime-adapter-test]
-            [bitecho.bip059-s6-5b-economy-hub-test]
-            [bitecho.bip059-s6-5c-identity-hub-test]
-            [bitecho.bip059-s6-5d-ops-hub-test]
-            [bitecho.bip059-s6-5e-session-hub-test]
-            [bitecho.bip059-s6-5f-airgap-hub-test]
-            [bitecho.bip059-s6-6c-federation-hub-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -181,7 +171,6 @@
             [bitecho.option-b-genesis-reset-test]
             [bitecho.option-b-light-genesis-cache-clear-test]
             [bitecho.p1-2a-single-authority-conn-lifecycle-test]
-            [bitecho.p1-2b-n8-and-architectural-ratchets-test]
             [bitecho.p1a-chain-mount-and-hub-ratchet-test]
             [bitecho.p1b-kernel-exec-collapse-test]
             [bitecho.p1c-persistent-kernel-and-chain-live-test]
@@ -227,7 +216,6 @@
             [bitecho.wave14c-event-and-inventory-hardening-test]
             [bitecho.wave15a-browser-webrtc-redial-backoff-test]
             [bitecho.wave15b-relay-shedding-hysteresis-and-read-tier-test]
-            [bitecho.wave15c-webapp-p2p-badge-test]
             [bitecho.wave16a-bip058-bft-config-cutover-test]
             [bitecho.wave16b-defense-and-env2-flip-prep-test]
             [bitecho.wave16c-light-node-hub-migration-and-l1-test]
@@ -241,7 +229,6 @@
             [bitecho.wave46-gate3-pin-enforce-wiring-test]
             [bitecho.wave46b-relay-poll-backoff-test]
             [bitecho.wave47-gate4-pre-auth-cookie-test]
-            [bitecho.wave48-browser-env2-cutover-test]
             [bitecho.wave49-v1-wire-and-d5-deletion-test]
             [bitecho.wave50-cell-shadow-read-only-test]
             [bitecho.wave7a-streamlet-cache-and-l1-polish-test]
@@ -465,17 +452,7 @@
                'bitecho.bip059-s4a2-live-wiring-test
                'bitecho.bip059-s4b-server-ctx-and-envelope-v2-test
                'bitecho.bip059-s5-1b-dual-read-test
-               'bitecho.bip059-s6-1-storage-hub-test
-               'bitecho.bip059-s6-2-messaging-hub-test
-               'bitecho.bip059-s6-3-sync-hub-test
                'bitecho.bip059-s6-4-ishell-convergence-test
-               'bitecho.bip059-s6-5a-unified-kernel-and-runtime-adapter-test
-               'bitecho.bip059-s6-5b-economy-hub-test
-               'bitecho.bip059-s6-5c-identity-hub-test
-               'bitecho.bip059-s6-5d-ops-hub-test
-               'bitecho.bip059-s6-5e-session-hub-test
-               'bitecho.bip059-s6-5f-airgap-hub-test
-               'bitecho.bip059-s6-6c-federation-hub-test
                'bitecho.hub-persistence-test
                'bitecho.bip059-s5-envelope-v2-test
                'bitecho.bip059-s5b1-grant-issuance-test
@@ -502,7 +479,6 @@
                'bitecho.wave14c-event-and-inventory-hardening-test
                'bitecho.wave15a-browser-webrtc-redial-backoff-test
                'bitecho.wave15b-relay-shedding-hysteresis-and-read-tier-test
-               'bitecho.wave15c-webapp-p2p-badge-test
                'bitecho.wave16a-bip058-bft-config-cutover-test
                'bitecho.wave16b-defense-and-env2-flip-prep-test
                'bitecho.wave16c-light-node-hub-migration-and-l1-test
@@ -517,7 +493,6 @@
                'bitecho.wave46-gate3-pin-enforce-wiring-test
                'bitecho.wave46b-relay-poll-backoff-test
                'bitecho.wave47-gate4-pre-auth-cookie-test
-               'bitecho.wave48-browser-env2-cutover-test
                'bitecho.wave49-v1-wire-and-d5-deletion-test
                'bitecho.wave50-cell-shadow-read-only-test
                'bitecho.gate-a-wave49b-v2-only-cutover-test
@@ -545,7 +520,6 @@
                'bitecho.s2-epoch-anchored-freshness-test
                'bitecho.chunked-artifact-put-get-fix-test
                'bitecho.p1-2a-single-authority-conn-lifecycle-test
-               'bitecho.p1-2b-n8-and-architectural-ratchets-test
                'bitecho.p6-2a-type-table-hop-and-msgid-test
                'bitecho.p4-b-blob-manifest-cid-unification-test
                'bitecho.fast-test-plan-test)))
