@@ -1776,6 +1776,8 @@
       :rt rt
       :live-st live-st
       :validator-keys val-keys
+      :kernel-diagnostics (or (get-in @(:shell-atom rt) [:validator-kernel :diagnostics])
+                              (get-in rt-metrics [:validator-kernel :diagnostics]))
       :shell-summaries {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                         :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                         :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
@@ -4246,8 +4248,10 @@
                         (kernel/step-chain-event
                          (assoc-in (:validator-kernel @k-holder) [:durable :chain] st)
                          ev
-                         {:ingress (if from-network? :wire (if (= (:type ev) :tick) :timer :internal))
-                          :scope :chain})
+                         {:ingress (or (:ingress ev)
+                                       (if from-network? :wire (if (= (:type ev) :tick) :timer :internal)))
+                          :scope :chain
+                          :generation (long (or (:generation ev) (:generation @k-holder) 1))})
                         (catch :default t {:exception t}))]
               (if-let [t (:exception res)]
                 (do

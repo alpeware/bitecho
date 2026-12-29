@@ -2213,7 +2213,12 @@
                          seen-seqs (vec (sort (:seen (:window chk))))
                          ack-env (hub-msg/build-session-ack-envelope state session-id (:sender msg) new-contiguous msg-seq seen-seqs privkey-bytes)
                          rpc-frame (peer-rpc/decode-peer-rpc-v2-bytes decrypted)
-                         text (when-not rpc-frame
+                         rpc-like? (and (nil? rpc-frame) (fressian/bytes? decrypted)
+                                        (let [n (fressian/count-bytes decrypted)]
+                                          (and (pos? n)
+                                               (or (= 0xc0 (bit-and 0xff (int #?(:clj (aget ^bytes decrypted 0) :cljs (aget decrypted 0)))))
+                                                   (and (>= n 5) (= "BPR1:" (try (subs (fressian/bytes->utf8 decrypted) 0 5) (catch #?(:clj Exception :cljs :default) _ nil))))))))
+                         text (when-not (or rpc-frame rpc-like?)
                                 (try (fressian/bytes->utf8 decrypted) (catch #?(:clj Exception :cljs :default) _ nil)))
                          sender-pname (common/pubkey->petname state (:sender msg))
                          next-hashes (-> (or (:rx-ciphertext-hashes session) {})
@@ -2226,12 +2231,29 @@
                                              :rx-ciphertext-hashes next-hashes)
                          base-state (cond-> (assoc-in state [:sessions session-id] updated-sess)
                                       rx-gap? (common/bump-diag :session-rx-gap-detected))]
-                     (if rpc-frame
+                     (cond
+                       rpc-frame
                        (if-let [rpc-fn (:handle-peer-rpc-frame-fn transport-opts)]
                          (rpc-fn base-state session-id (:sender msg) msg-seq rpc-frame ack-env privkey-bytes (dissoc transport-opts :handle-peer-rpc-frame-fn))
                          {:state base-state
                           :net-envelopes (if ack-env [ack-env] [])
                           :stdout-events []})
+
+                       rpc-like?
+                       (let [diag-fx {:fx/type :fx/diagnose
+                                      :type :diagnose
+                                      :code :session-rpc-decode-failed
+                                      :reason :session-rpc-decode-failed
+                                      :severity :error
+                                      :session-id session-id
+                                      :sender (:sender msg)
+                                      :seq msg-seq}]
+                         {:state (common/bump-diag base-state :session-rpc-decode-failed)
+                          :net-envelopes (if ack-env [ack-env] [])
+                          :stdout-events []
+                          :effects [diag-fx]})
+
+                       :else
                        (let [inbox-item {:type :direct
                                          :session-id session-id
                                          :session_id session-id

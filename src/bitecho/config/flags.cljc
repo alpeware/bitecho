@@ -584,26 +584,42 @@
   [s]
   (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
 
+(defn cell-cutover-genesis?
+  "Returns true iff `s` carries an immutable genesis/schema Cell cutover marker."
+  [s]
+  (boolean
+   (and (map? s)
+        (or (cell-schema-v3? s)
+            (true? (or (:cell-cutover-genesis? s) (get-in s [:config :cell-cutover-genesis?])))
+            (and (not= false (:cell-cutover-genesis? s)) (not= false (get-in s [:config :cell-cutover-genesis?]))
+                 (let [tv (or (get-in s [:config :tokenomics-version]) (:tokenomics-version s))]
+                   (and (integer? tv) (>= (long tv) 2))))))))
+
 (defn consensus-requires-cutover?
-  "Returns true iff consensus/snapshot state carries Schema v3+ or non-empty Cell tables."
+  "Returns true iff consensus/snapshot state carries Schema v3+, immutable genesis cutover marker,
+   or non-empty Cell tables."
   [state]
   (boolean (and (map? state)
-                (or (cell-schema-v3? state) (seq (:cells state)) (seq (:rev-by-origin state)) (seq (:cell-nullifiers state))))))
+                (or (cell-cutover-genesis? state)
+                    (seq (:cells state))
+                    (seq (:rev-by-origin state))
+                    (seq (:cell-nullifiers state))))))
 
 (defn resolve-cell-mode
-  "Single-authority Cell lifecycle mode resolver across `state`."
+  "Single-authority Cell lifecycle mode resolver across `state`.
+   Immutable genesis/schema cutover markers (`cell-cutover-genesis?`) ALWAYS resolve to `:active-cutover`."
   [state]
   (let [m (when (map? state)
             (or (:cell-shadow-mode state)
                 (get-in state [:config :cell-shadow-mode])
                 (get-in state [:cell-shadow :mode])))]
     (cond
-      (contains? valid-cell-modes m) m
       (not (map? state)) :disabled
-      (or (cell-schema-v3? state)
-          (and (consensus-requires-cutover? state)
-               (not (some #(seq (get-in state %))
-                          [[:escrows] [:bounty-escrows] [:vaults] [:rollup-ledger :escrows] [:durable :bridge/htlc :htlcs]]))))
+      (cell-cutover-genesis? state) :active-cutover
+      (contains? valid-cell-modes m) m
+      (and (consensus-requires-cutover? state)
+           (not (some #(seq (get-in state %))
+                      [[:escrows] [:bounty-escrows] [:vaults] [:rollup-ledger :escrows] [:durable :bridge/htlc :htlcs]])))
       :active-cutover
       :else :disabled)))
 

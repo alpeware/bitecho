@@ -3366,7 +3366,10 @@
                                  st-treasury (apply-epoch-treasury-boundary st-cfg b-epoch)
                                  st-pruned (prune-treasury-epoch-state st-treasury b-epoch (:config st-treasury))
                                  st-promoted (:state (promote-active-validators st-pruned b-epoch))
-                                 st-checked (:state (check-cell-conservation st-promoted))]
+                                 chk-res (check-cell-conservation st-promoted)
+                                 st-checked (cond-> (:state chk-res)
+                                              (seq (:commands chk-res))
+                                              (update :_cell-cutover-receipt-fx (fnil into []) (:commands chk-res)))]
                              (assoc st-checked :last-executed-finalized-epoch b-epoch))
                            st-clean)
              [next-blocks next-blocks-ord] (fifo-track (:executed-finalized-blocks st-advanced)
@@ -5479,36 +5482,63 @@
                 (reject :htlc-stage-failed)))
             {:state (:state res) :commands []}))))))
 
+(defn- drain-cell-cutover-receipt-fx
+  "Gap3 H3: Drains `:_cell-cutover-receipt-fx` out of consensus state into `:commands`
+   so diagnostic/conservation effects are emitted and never accumulate unboundedly in state."
+  [res]
+  (if (and (map? res) (map? (:state res)) (contains? (:state res) :_cell-cutover-receipt-fx))
+    (let [st (:state res)
+          fx (vec (or (:_cell-cutover-receipt-fx st) []))]
+      (cond-> (assoc res :state (dissoc st :_cell-cutover-receipt-fx))
+        (seq fx) (update :commands (fn [cs] (into (vec (or cs [])) fx)))))
+    res))
+
 (defn- attach-cell-shadow-mirror
-  "Gate G-C2b-2 / Safety Gate 0A (N3): Rehydrates `:cell-shadow` working index on `:receive-checkpoint`
-   in `:active-cutover` and runs continuous 9-bucket conservation audit."
+  "Gate G-C2b-2 / Safety Gate 0A (N3) / Gap3 H1: Re-verifies Cell mode on `:receive-checkpoint`
+   catch-up, rehydrates `:cell-shadow` working index in `:active-cutover`, runs continuous
+   9-bucket conservation audit, and drains `:_cell-cutover-receipt-fx` into `:commands`."
   [prev-state event res]
-  (if-not (and (map? res) (map? (:state res))
-               (= :receive-checkpoint (:type event))
-               (cell-shadow/active-cutover? (:state res)))
-    res
-    (let [next-st (:state res)
-          applied? (> (long (or (get-in next-st [:diagnostics :checkpoints-applied]) 0))
-                      (long (or (get-in prev-state [:diagnostics :checkpoints-applied]) 0)))]
-      (if-not applied?
-        res
-        (let [[sh' fx] (cell-shadow/rehydrate-shadow-from-consensus-cells
-                        next-st {:mode :active-cutover
-                                 :network-uri (or (:network-uri next-st) (get-in next-st [:config :network-uri])
-                                                  (:network-uri prev-state) "devnet.bitecho.org")
-                                 :network-genesis-cid (or (:network-genesis-cid next-st)
-                                                          (get-in next-st [:config :network-genesis-cid])
-                                                          (:network-genesis-cid prev-state)
-                                                          (get-in prev-state [:config :network-genesis-cid]) "")})
-              err? (or (not (true? (:healthy? sh')))
-                       (boolean (some #(= :error (:severity %)) fx)))]
-          (if err?
-            {:state (update-in prev-state [:diagnostics :invalid-checkpoint-rejected] (fnil inc 0))
-             :commands (into (vec (:commands res)) (mapv #(assoc % :type :diagnose) fx))}
-            (let [chk (check-cell-conservation (assoc next-st :cell-shadow sh'))]
-              (cond-> (assoc res :state (:state chk))
-                (seq fx) (update :commands into (mapv #(assoc % :type :diagnose) fx))
-                (seq (:commands chk)) (update :commands into (:commands chk))))))))))
+  (let [res0 (drain-cell-cutover-receipt-fx res)]
+    (if-not (and (map? res0) (map? (:state res0))
+                 (= :receive-checkpoint (:type event)))
+      res0
+      (let [next-st (:state res0)
+            applied? (> (long (or (get-in next-st [:diagnostics :checkpoints-applied]) 0))
+                        (long (or (get-in prev-state [:diagnostics :checkpoints-applied]) 0)))
+            req-cut? (or (cell-shadow/active-cutover? next-st)
+                         (cell-shadow/consensus-requires-cutover? next-st))
+            explicit-mode (:explicit-cell-shadow-mode prev-state)]
+        (cond
+          (not applied?) res0
+
+          (and req-cut? (some? explicit-mode) (not= :active-cutover explicit-mode))
+          (let [rej (diag-reject prev-state :cell-mode-consensus-mismatch
+                                 {:requested-mode explicit-mode :required-mode :active-cutover})]
+            (update rej :commands #(into (vec (:commands res0)) %)))
+
+          req-cut?
+          (let [next-st' (-> next-st
+                             (assoc :cell-shadow-mode :active-cutover)
+                             (assoc-in [:config :cell-shadow-mode] :active-cutover))
+                [sh' fx] (cell-shadow/rehydrate-shadow-from-consensus-cells
+                          next-st' {:mode :active-cutover
+                                    :network-uri (or (:network-uri next-st') (get-in next-st' [:config :network-uri])
+                                                     (:network-uri prev-state) "devnet.bitecho.org")
+                                    :network-genesis-cid (or (:network-genesis-cid next-st')
+                                                             (get-in next-st' [:config :network-genesis-cid])
+                                                             (:network-genesis-cid prev-state)
+                                                             (get-in prev-state [:config :network-genesis-cid]) "")})
+                err? (or (not (true? (:healthy? sh')))
+                         (boolean (some #(= :error (:severity %)) fx)))]
+            (if err?
+              {:state (update-in prev-state [:diagnostics :invalid-checkpoint-rejected] (fnil inc 0))
+               :commands (into (vec (:commands res0)) (mapv #(assoc % :type :diagnose) fx))}
+              (let [chk (check-cell-conservation (assoc next-st' :cell-shadow sh'))]
+                (cond-> (assoc res0 :state (:state chk))
+                  (seq fx) (update :commands into (mapv #(assoc % :type :diagnose) fx))
+                  (seq (:commands chk)) (update :commands into (:commands chk))))))
+
+          :else res0)))))
 
 (defn- handle-vault-checked-op
   [state rcpt ev-type rid chk]
@@ -5694,12 +5724,29 @@
   "Lumen 926 L1: Narrowed consensus ingress set excluding `:rpc` for `:chain/{tick,propose,vote}`."
   #{:wire :timer :boot :internal})
 
+(defn- chain-command->fx
+  "Gap3 C2: Maps canonical `state_machine` command maps onto canonical `:fx/*` effects
+   so `fx/normalize-effects` never misclassifies consensus commands as `:unknown-effect-kind`."
+  [cmd]
+  (if-not (map? cmd)
+    cmd
+    (let [ft (:fx/type cmd)
+          t (:type cmd)]
+      (cond
+        (some? ft) cmd
+        (= :diagnose t) (assoc cmd :fx/type :fx/diagnose :code (or (:code cmd) (:reason cmd) :chain-diagnostic))
+        (and (keyword? t) (string/starts-with? (name t) "send-")) (assoc (dissoc cmd :type) :fx/type :fx/send :op t)
+        (= :app-event t) (assoc (dissoc cmd :type) :fx/type :fx/emit :channel :app :op :app-event)
+        (= :submit-transcript t) (assoc (dissoc cmd :type) :fx/type :fx/exec :op :submit-transcript)
+        :else cmd))))
+
 (def mount-chain
-  "Slice P1-A: Mounts `handle-event` at `[:durable :chain]` via
-   `bitecho.fx/mount` + `bitecho.fx/lift-commands-result`."
+  "Slice P1-A / Gap3 C2: Mounts `handle-event` at `[:durable :chain]` via
+   `bitecho.fx/mount`, lifting valid chain commands to canonical `:fx/*` effects."
   (fx/mount [:durable :chain]
             (fn [chain-st event]
-              (fx/lift-commands-result (handle-event chain-st (:sm-event event))))
+              (let [{:keys [state commands]} (handle-event chain-st (:sm-event event))]
+                [state (fx/normalize-effects (mapv chain-command->fx commands))]))
             {:init-fn (fn [] (init-state [] ""))}))
 
 (defn- apply-chain-event

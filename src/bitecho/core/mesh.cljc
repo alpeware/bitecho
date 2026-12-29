@@ -605,9 +605,13 @@
                                  :diagnose (assoc d :fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1))))))
       (let [mode (if (and consensus-req? (not explicit-mode?)) :active-cutover pol-mode)
             cut? (= :active-cutover mode)
+            genesis-cut? (flags/cell-cutover-genesis? state)
             net-uri (or (:network-uri scfg) (:network-uri state) "devnet.bitecho.org")
             gen-cid (or (:network-genesis-cid state) (:network-genesis-cid scfg) "")
-            st0 (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))]
+            st0 (cond-> (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))
+                  explicit-mode? (assoc :explicit-cell-shadow-mode pol-mode)
+                  genesis-cut? (-> (assoc :cell-cutover-genesis? true)
+                                   (assoc-in [:config :cell-cutover-genesis?] true)))]
         (if (= :disabled mode)
           (dissoc st0 :cell-shadow)
           (do
@@ -633,6 +637,29 @@
               (cond-> (assoc st0 :cell-shadow sh)
                 (and cut? (not has-cons?))
                 (assoc :cells (or (:cells sh) {}) :cell-nullifiers (or (:nullifiers sh) {}) :rev-by-origin (or (:rev-by-origin sh) {}))))))))))
+
+(defn verify-cell-mode-after-catchup
+  "Gap3 H1: Re-verifies Cell mode after catch-up snapshot load; fails closed on explicit mismatch."
+  ([state] (verify-cell-mode-after-catchup state {}))
+  ([state opts]
+   (let [exp (or (:explicit-cell-shadow-mode opts) (:explicit-cell-shadow-mode state))
+         req? (cell-shadow/consensus-requires-cutover? state)]
+     (cond
+       (and req? exp (not= :active-cutover exp))
+       {:ok? false :error :cell-mode-consensus-mismatch :state state
+        :diagnose {:fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1 :requested-mode exp :required-mode :active-cutover}}
+       req?
+       (let [st0 (-> state (assoc :cell-shadow-mode :active-cutover) (assoc-in [:config :cell-shadow-mode] :active-cutover))
+             sh-opts {:mode :active-cutover :network-uri (or (get-in state [:config :network-uri]) (:network-uri state) "devnet.bitecho.org")
+                      :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")}
+             [sh fx] (if (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0)))
+                       (cell-shadow/rehydrate-shadow-from-consensus-cells st0 sh-opts)
+                       [(cell-shadow/init-shadow-state sh-opts) []])]
+         (if (or (not (:healthy? sh)) (some #(= :error (:severity %)) fx))
+           {:ok? false :error :active-cutover-catchup-parity-mismatch :state state :effects fx
+            :diagnose {:fx/type :fx/diagnose :code :active-cutover-catchup-parity-mismatch :severity :error :count 1}}
+           {:ok? true :state (assoc st0 :cell-shadow sh) :effects fx}))
+       :else {:ok? true :state state :effects []}))))
 
 (defn- identity-pqc-fields
   [identity]

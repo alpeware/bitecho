@@ -69,15 +69,25 @@
       (fn? default-h) [default-h raw-eff])))
 
 (defn- emit-diag! [on-diag! diag]
-  (when (fn? on-diag!)
-    (try (on-diag! diag) (catch #?(:clj Throwable :cljs :default) _ nil)))
-  diag)
+  (if (fn? on-diag!)
+    (try
+      (on-diag! diag)
+      [diag nil]
+      (catch #?(:clj Throwable :cljs :default) e
+        [diag (diag-map :on-diagnose-handler-threw
+                        {:original-code (or (:code diag) (:reason diag))
+                         :error (err-message e)})]))
+    [diag nil]))
 
 (defn- record-diag [acc counter-k on-diag! diag]
-  (-> acc
-      (update counter-k inc)
-      (update :diagnosed inc)
-      (update :diagnostics conj (emit-diag! on-diag! diag))))
+  (let [[d err-d] (emit-diag! on-diag! diag)]
+    (cond-> (-> acc
+                (update counter-k inc)
+                (update :diagnosed inc)
+                (update :diagnostics conj d))
+      err-d (-> (update :errors inc)
+                (update :diag-callback-errors (fnil inc 0))
+                (update :diagnostics conj err-d)))))
 
 (defn exec-effects!
   "Canonical cross-platform effect executor (`AGENTS.md` Rules 2, 4, 5)."
@@ -121,18 +131,21 @@
                               (let [aborted (count (filter #(outbound-send-effect? (first %) (second %)) pairs))]
                                 (when (fn? on-barrier-rollback!)
                                   (try (on-barrier-rollback! bres) (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                (-> acc
-                                    (assoc :barrier-st :failed :barrier-failed? true)
-                                    (update :diagnosed inc)
-                                    (update :diagnostics conj
-                                            (emit-diag! on-diagnose!
-                                                        (diag-map :persist-barrier-failed {:aborted-sends aborted :error (:error bres)})))))))
+                                (let [[d err-d] (emit-diag! on-diagnose!
+                                                            (diag-map :persist-barrier-failed {:aborted-sends aborted :error (:error bres)}))]
+                                  (cond-> (-> acc
+                                              (assoc :barrier-st :failed :barrier-failed? true)
+                                              (update :diagnosed inc)
+                                              (update :diagnostics conj d))
+                                    err-d (-> (update :errors inc)
+                                              (update :diag-callback-errors (fnil inc 0))
+                                              (update :diagnostics conj err-d)))))))
                           acc)]
                (if (= :ok (:barrier-st acc1))
                  (dispatch-one! acc1 raw-eff norm-eff rt nt unk?)
                  (update acc1 :aborted-sends inc)))
              (dispatch-one! acc raw-eff norm-eff rt nt unk?))))
-       {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0
+       {:executed 0 :errors 0 :unknown 0 :diagnosed 0 :aborted-sends 0 :diag-callback-errors 0
         :barrier-failed? false :follow-up-events [] :diagnostics []
         :barrier-st init-barrier-st}
        pairs)
@@ -168,12 +181,14 @@
           :dropped-events 0 :diagnostics all-diags :summary totals}
 
          (>= depth max-depth)
-         (let [d (emit-diag! on-diag!
-                             (diag-map :kernel-exec-drain-cap-exceeded
-                                       {:max-depth max-depth :depth depth :dropped-events (count queue)}))]
+         (let [[d err-d] (emit-diag! on-diag!
+                                     (diag-map :kernel-exec-drain-cap-exceeded
+                                               {:max-depth max-depth :depth depth :dropped-events (count queue)}))]
            {:state @root-atom :steps depth :cap-exceeded? true
-            :dropped-events (count queue) :diagnostics (conj all-diags d)
-            :summary (update totals :diagnosed inc)})
+            :dropped-events (count queue) :diagnostics (cond-> (conj all-diags d) err-d (conj err-d))
+            :summary (cond-> (update totals :diagnosed inc)
+                       err-d (-> (update :errors inc)
+                                 (update :diag-callback-errors (fnil inc 0))))})
 
          :else
          (let [effs (swap-transition! root-atom

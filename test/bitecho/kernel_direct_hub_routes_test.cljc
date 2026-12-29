@@ -25,6 +25,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.spend-dac :as spend-dac]
@@ -8467,3 +8468,137 @@
                        (not (:v2? n1-dec)) (= kind (get-in n1-dec [:msg :type])) (nil? (get-in n1-dec [:msg :dtls-attestation]))
                        (every? #(nil? (:msg %)) [(dec v2-bs {}) (dec raw-bs {}) (dec (fressian/encode-wire [1 2 3]) {:dtls-attestation att})])
                        (not (:ok? agent-v1)) (= :env2-v1-wire-retired (:error agent-v1))))))
+
+;; =============================================================================
+;; Gap Analysis #3 P0 Batch 3 (C2, C5, H2, H3) Strict-TDD Tests
+;; =============================================================================
+
+(defspec ^{:doc "Gap3 C2: step-chain-event over generated chain events produces 0 :unknown-effect-kind diagnostics and 0 false :dropped."}
+  prop-step-chain-event-zero-unknown-effect-kind 30
+  (prop/for-all [ep (gen/choose 1 50)
+                 ev-kind (gen/elements [:tick :broadcast :request-checkpoint :receive-gossip])]
+                (let [kp1 (crypto/generate-keypair "c2-val-1")
+                      kp2 (crypto/generate-keypair "c2-val-2")
+                      pk1 (basalt/bytes->hex (:public kp1))
+                      pk2 (basalt/bytes->hex (:public kp2))
+                      p2 (basalt/make-peer "127.0.0.1" 8002 (:public kp2))
+                      gcid (basalt/bytes->hex (env2-h/det-bytes-32 "c2-gcid"))
+                      st0 (-> (sm/init-state [p2] pk1 (merge config/devnet-config
+                                                             {:network-genesis-cid gcid
+                                                              :validators [pk1 pk2]
+                                                              :mesh-nodes {pk1 1.0 pk2 1.0}}))
+                              (assoc :epoch ep :node-private-key (:private kp1)
+                                     :keypair kp1 :validators [pk1 pk2]
+                                     :peers-map {pk1 (:public kp1) pk2 (:public kp2)}))
+                      k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
+                      sm-ev (case ev-kind
+                              :tick {:type :tick :rng (crypto/make-random ep)}
+                              :broadcast {:type :broadcast :subnet-id "global" :body (str "hello-" ep)
+                                          :msg-id (str "m-" ep) :seq ep}
+                              :request-checkpoint {:type :request-checkpoint :target pk2}
+                              :receive-gossip {:type :receive-gossip :subnet-id "global" :sender pk2
+                                               :message {:id (str "g-" ep) :payload "p" :sender pk2}})
+                      res (kernel/step-chain-event k0 sm-ev {:genesis-cid gcid :ingress :internal
+                                                             :scope :chain :generation 1})
+                      unk-fx (filterv #(and (= :fx/diagnose (:fx/type %))
+                                            (= :unknown-effect-kind (:code %)))
+                                      (:effects res))
+                      unk-cnt (long (get-in res [:kernel :diagnostics :causes :unknown-effect-kind] 0))
+                      ;; Also verify chain-fx->command does NOT unwrap :unknown-effect-kind :raw
+                      raw-unk {:fx/type :fx/diagnose :code :unknown-effect-kind :raw {:type :send-vote :x 1}}
+                      conv (kernel/chain-fx->command raw-unk)]
+                  (and (empty? unk-fx)
+                       (zero? unk-cnt)
+                       (= :diagnose (:type conv))
+                       (= :unknown-effect-kind (:reason conv))))))
+
+(defspec ^{:doc "Gap3 H2: step-chain-event rejects stale generations (gen < cur-gen) with counted :stale-generation-ignored diagnostic and leaves chain state unchanged."}
+  prop-step-chain-event-stale-generation-rejected 40
+  (prop/for-all [cur-gen (gen/choose 2 100)
+                 delta (gen/choose 1 50)]
+                (let [stale-gen (max 0 (- cur-gen delta))
+                      gcid (basalt/bytes->hex (env2-h/det-bytes-32 "h2-gcid"))
+                      st0 (sm/init-state [] "aa" (merge config/devnet-config {:network-genesis-cid gcid}))
+                      k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
+                      r1 (kernel/step-chain-event k0 {:type :tick :rng (crypto/make-random 1)}
+                                                  {:genesis-cid gcid :ingress :timer
+                                                   :scope :chain :generation cur-gen})
+                      k1 (:kernel r1)
+                      st1 (:state r1)
+                      ;; resolve-kernel-root with nil gen must NOT auto-increment cur-gen
+                      [_ _ _ resolved-nil-gen] (kernel/resolve-kernel-root k1 gcid :chain nil)
+                      ;; Stale generation must be rejected fail-closed
+                      r2 (kernel/step-chain-event k1 {:type :tick :rng (crypto/make-random 2)}
+                                                  {:genesis-cid gcid :ingress :timer
+                                                   :scope :chain :generation stale-gen})]
+                  (and (= cur-gen resolved-nil-gen)
+                       (= st1 (:state r2))
+                       (some #(and (= :fx/diagnose (:fx/type %))
+                                   (= :stale-generation-ignored (:code %)))
+                             (:effects r2))
+                       (= 1 (long (get-in r2 [:kernel :diagnostics :causes :stale-generation-ignored] 0)))
+                       (>= (long (get-in r2 [:kernel :diagnostics :dropped] 0)) 1)))))
+
+(defspec ^{:doc "Gap3 C2/C5/H3: statusz surfaces kernel diagnostics, gossip forwarding preserves signed v2 bytes, and silent drops emit counted diagnostics."}
+  prop-gap3-c2-c5-h3-diagnostics-and-v2-forwarding 10
+  (prop/for-all [dropped (gen/choose 1 20)
+                 seq-n (gen/choose 1 50)]
+                (let [kdiag {:dropped dropped :causes {:stale-generation-ignored dropped} :info {}}
+                      sz (server-shared/build-full-node-statusz-payload
+                          {:runtime "nodejs" :version "0.1.0" :node-id :ns1
+                           :sub {:subnet-id "devnet.bitecho.org" :leader-election {:role :leader :term 1}}
+                           :fin-ep 10 :egress 0 :memory {} :rt-metrics {:validator-kernel {:diagnostics kdiag}}
+                           :ab-dm {} :pt-reg {} :cfg {:subnet-id "devnet.bitecho.org"} :rt {}
+                           :shell-summaries {} :now-ms 1000})
+                      ;; C5: signed :gossip/msg v2 forwarding preserves raw signed v2 bytes
+                      kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 "c5-signer"))
+                      pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
+                      payload {:id (str "m-c5-" seq-n) :payload "hello"}
+                      cid (env2/canonical-gossip-content-id payload)
+                      signed (env2/sign-envelope-v2
+                              {:v 2 :t :gossip/msg :id cid :net env2/default-net-uri
+                               :from pid :to {:kind :subnet :id "global"} :epoch 5 :ts-ms 1000
+                               :body {:kind :receive-gossip :subnet "global" :msg-id cid :seq seq-n :body payload}}
+                              {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)})
+                      raw-v2 (env2/canonical-envelope-v2-bytes (:envelope signed))
+                      fwd (server-shared/resolve-forwarded-gossip-wire-bytes
+                           :gossip/msg raw-v2 {:type :receive-gossip :subnet-id "global" :message payload})
+                      dec-fwd (env2/decode-inbound-wire-v1-or-v2 fwd {:envelope-v2-read? true :net-uri env2/default-net-uri})
+                      ;; H3.1: session RPC-like decode failure emits counted :session-rpc-decode-failed
+                      kp-a (crypto/generate-keypair "h3-alice")
+                      kp-b (crypto/generate-keypair "h3-bob")
+                      pk-a (basalt/bytes->hex (:public kp-a))
+                      pk-b (basalt/bytes->hex (:public kp-b))
+                      sid "sess-h3-rpc-fail"
+                      rx-key (env2-h/det-bytes-32 "h3-rx-key")
+                      st0 {:pubkey pk-b :inbox [] :diagnostics {}
+                           :sessions {sid {:session-id sid :state "open" :peer pk-a :rx-key rx-key :tx-key rx-key
+                                           :suite sealed/suite-v1-chacha20poly1305 :replay-window {:highest-seq 0 :seen #{}}
+                                           :rx-high-seq 0 :contiguous-rx-seq 0}}}
+                      s-res (sealed/seal-message rx-key seq-n (fressian/utf8->bytes "BPR1:bad") (fressian/utf8->bytes sid) sealed/suite-v1-chacha20poly1305)
+                      sess-res (hub-sess/handle-wire-sealed-msg
+                                st0 {:type :session-msg :session-id sid :sender pk-a :recipient pk-b :seq seq-n :nonce "n1"
+                                     :ciphertext (basalt/bytes->hex (if (map? s-res) (:ciphertext s-res) s-res))
+                                     :suite sealed/suite-v1-chacha20poly1305}
+                                (:private kp-b) {})
+                      ;; H3.3: N-1 DTLS & :rpc-res fallbacks emit counted :diagnose
+                      att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term 1})
+                      dtls-res (server-shared/decode-peer-mesh-frame (fressian/encode-wire {:type :keepalive :epoch 1}) {:dtls-attestation att})
+                      rpc-res (rpc/decode-rpc-res-wire (fressian/encode-wire {:type :rpc-res :req-id "r-1" :ok? true :data {:x 1}}))
+                      ;; H3.4: kernel-exec/exec-effects! does not swallow on-diagnose! throw
+                      kex-res (kernel-exec/exec-effects!
+                               [{:fx/type :fx/diagnose :code :test-diag :severity :error}] {}
+                               {:on-diagnose! (fn [_] (throw (ex-info "sink-down" {})))})]
+                  (and (= dropped (get-in sz [:diagnostics :kernel_dropped]))
+                       (= kdiag (get-in sz [:diagnostics :kernel_diagnostics]))
+                       (:ok? dec-fwd)
+                       (= 2 (:wire-version dec-fwd))
+                       (= :gossip/msg (get-in dec-fwd [:envelope :t]))
+                       (some? (get-in dec-fwd [:envelope :proof]))
+                       (empty? (get-in sess-res [:state :inbox]))
+                       (= 1 (long (get-in sess-res [:state :diagnostics :session-rpc-decode-failed] 0)))
+                       (some #(= :session-rpc-decode-failed (:code %)) (:effects sess-res))
+                       (= :peer-mesh-n1-fressian-fallback (get-in dtls-res [:diagnose :code]))
+                       (= :rpc-res-n1-fressian-fallback (get-in rpc-res [:diagnose :code]))
+                       (>= (long (:diag-callback-errors kex-res 0)) 1)
+                       (some #(= :on-diagnose-handler-threw (:code %)) (:diagnostics kex-res))))))

@@ -1393,16 +1393,19 @@
 
 (defn rpc-pointer-get
   "Pure RPC `pointer/get` lookup against subnet instance `inst`."
-  [{:keys [subnet-id subnet_id path]} inst sid-default]
-  (let [sid (or subnet-id subnet_id sid-default)]
+  [req inst sid-default]
+  (let [subnet-id (or (:subnet-id req) (:subnet_id req))
+        path (:path req)
+        sid (or subnet-id sid-default)]
     (if-let [ptr (core-infra/lookup-hosted-pointer inst sid path)]
       {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
       {:ok? false :error :not-found})))
 
 (defn rpc-pointer-list
   "Pure RPC `pointer/list` prefix scan against subnet instance `inst`."
-  [{:keys [subnet-id subnet_id prefix]} inst sid-default]
-  (let [sid (or subnet-id subnet_id sid-default)]
+  [req inst sid-default]
+  (let [sid (or (:subnet-id req) (:subnet_id req) sid-default)
+        prefix (:prefix req)]
     {:ok? true
      :data {:subnet_id sid
             :pointers (into []
@@ -1413,9 +1416,9 @@
 
 (defn rpc-capability-invoke
   "Pure RPC `capability/invoke` pointer lookup against subnet instance `inst`."
-  [{:keys [capability-id capability_id subnet-id subnet_id]} inst sid-default]
-  (let [cap-id (or capability-id capability_id)
-        sid (or subnet-id subnet_id sid-default)]
+  [req inst sid-default]
+  (let [cap-id (or (:capability-id req) (:capability_id req))
+        sid (or (:subnet-id req) (:subnet_id req) sid-default)]
     (if (or (nil? cap-id) (str/blank? (str cap-id)))
       {:ok? false :error :missing-capability-id}
       (if-let [ptr (get-in inst [:data :pointers [sid (str "capabilities/" cap-id)]])]
@@ -2334,7 +2337,7 @@
            shell-summaries telem-missing-cnt all-missing agent-conns-cnt live-agent-conns-cnt
            ice-pwds-cnt hot-blob-bytes relay-q-bytes dc-q-bytes scratch-ab-bytes st-ab-bytes
            dc-sess-ab-bytes tls-ab-bytes mem-acct storage-metering-state voucher-ledger-state
-           validator-keys now-ms]}]
+           validator-keys kernel-diagnostics now-ms]}]
   (let [le (:leader-election sub)
         blob-store (get-in sub [:data :blobs])
         opt #(or (get cfg %) (get rt %))
@@ -2345,6 +2348,11 @@
         env2-sz (server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
         dm (:diagnostics rt-metrics)
         dg #(long (get dm % 0))
+        kdiag (or kernel-diagnostics
+                  (get-in rt-metrics [:validator-kernel :diagnostics])
+                  (get-in live-st [:kernel :diagnostics])
+                  {:dropped 0 :causes {} :info {}})
+        k-dropped (long (or (:dropped kdiag) 0))
         base {:ok true
               :runtime (or runtime "nodejs")
               :version version
@@ -2408,7 +2416,11 @@
                       :ab_dedup_cache_hits (long (get ab-dm :ab-dedup-cache-hits 0))
                       :ab_dedup_cache_misses (long (get ab-dm :ab-dedup-cache-misses 0))
                       :telemetry_source_missing telem-missing-cnt
-                      :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)}
+                      :missing_sources (mapv #(if (keyword? %) (subs (str %) 1) (str %)) all-missing)
+                      :kernel_dropped k-dropped
+                      :kernel_diagnostics {:dropped k-dropped
+                                           :causes (or (:causes kdiag) {})
+                                           :info (or (:info kdiag) {})}}
                      (map (fn [k] [(keyword (str/replace (name k) "-" "_")) (dg k)])
                           [:event-loop-lag-high :snapshot-encode-slow :snapshot-encode-backoff-shedding
                            :pointer-snapshot-backoff-shedding :pointer-snapshot-shutdown-flushed
@@ -3162,8 +3174,27 @@
                                  payload
                                  (assoc env2/consensus-wire-decode-opts :allow-backrefs? true)))]
                   (when (and (map? v) (not (env2/envelope-v2-candidate-map? v)))
-                    (env2/strip-forged-dtls-attestation v)))))]
-    {:v2? v2? :msg msg :dec-res dec-res}))
+                    (env2/strip-forged-dtls-attestation v)))))
+        fallback-diag (when (and (not v2?) (map? msg))
+                        {:fx/type :fx/diagnose
+                         :code :peer-mesh-n1-fressian-fallback
+                         :reason :peer-mesh-n1-fressian-fallback
+                         :severity :info
+                         :count 1
+                         :v2-error (:error dec-res)
+                         :msg-type (:type msg)})]
+    (cond-> {:v2? v2? :msg msg :dec-res dec-res}
+      fallback-diag (assoc :diagnose fallback-diag))))
+
+(defn resolve-forwarded-gossip-wire-bytes
+  "Gap3 C5: Preserves original signed Envelope v2 wire bytes when forwarding gossip to `agent-conns`."
+  [envelope-type raw-bytes ev]
+  (let [raw-ok? (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))]
+    (cond
+      (and (= :gossip/msg envelope-type) raw-ok?) raw-bytes
+      (and (map? (:message ev)) (= 2 (:v (:message ev)))) (core-mesh/encode-agent-envelope-wire (:message ev))
+      raw-ok? raw-bytes
+      :else (fressian/encode-wire ev))))
 
 (defn deliver-net-out-targets!
   "Delivers an outbound network event across DataChannel `peer-conns` (wrapped in canonical
@@ -3189,7 +3220,7 @@
   [ctx pid peer-cfg
    {:keys [apply-event! create-peer-node! get-state-map on-dial-invalid! on-init-error!
            on-ledger-sync-response! handle-chunk-req! on-chunk-res!
-           dispatch-peer-event! forward-gossip!]}]
+           dispatch-peer-event! forward-gossip! on-diagnose!]}]
   (try
     (let [peer-hex (:pubkey peer-cfg)
           raw-fp (:fingerprint peer-cfg)
@@ -3261,12 +3292,15 @@
                      (let [dtls-att (env2/make-dtls-attestation
                                      {:peer-fp peer-fp :peer-pubkey peer-hex :generation next-gen
                                       :term (get-in (get-state-map) [:consensus :view] 0)})
-                           {:keys [v2? msg dec-res]}
+                           {:keys [v2? msg dec-res diagnose]}
                            (decode-peer-mesh-frame
                             (:payload evt)
                             {:envelope-v2-read? (get-in ctx [:config :envelope-v2-read?] true)
                              :net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
-                             :dtls-attestation dtls-att})]
+                             :dtls-attestation dtls-att})
+                           _ (when (and diagnose on-diagnose!) (on-diagnose! diagnose))
+                           stamp-wire #(cond-> %
+                                         (map? %) (assoc :generation next-gen :ingress :wire))]
                        (cond
                          (not (map? msg))
                          (apply-event! peer-conns peer-hex
@@ -3283,25 +3317,31 @@
                                                      :message (:body body) :envelope-version 2}
                                                     {:type :broadcast :subnet-id (or (:subnet body) (:subnet msg))
                                                      :body (:body body) :msg-id (:msg-id body) :seq (:seq body) :envelope-version 2})]
-                                           (dispatch-peer-event! peer-hex ev)
+                                           (dispatch-peer-event! peer-hex (stamp-wire ev))
                                            (when (= :receive-gossip (:type ev))
-                                             (forward-gossip! agent-conns (fressian/encode-wire ev) nil)))
+                                             (forward-gossip! agent-conns
+                                                              (resolve-forwarded-gossip-wire-bytes :gossip/msg (:payload evt) ev)
+                                                              nil)))
                              :chain/consensus (let [ev (if (map? (:payload body))
                                                          (assoc (:payload body) :envelope-version 2)
                                                          (assoc body :type (:kind body) :envelope-version 2))]
                                                 (dispatch-peer-event!
                                                  peer-hex
-                                                 (cond-> ev
-                                                   (env2/dtls-attestation? (:dtls-attestation msg))
-                                                   (assoc :dtls-attestation (:dtls-attestation msg))))
+                                                 (stamp-wire
+                                                  (cond-> ev
+                                                    (env2/dtls-attestation? (:dtls-attestation msg))
+                                                    (assoc :dtls-attestation (:dtls-attestation msg)))))
                                                 (when (= :receive-gossip (:type ev))
-                                                  (forward-gossip! agent-conns (fressian/encode-wire ev) nil)))
+                                                  (forward-gossip! agent-conns
+                                                                   (resolve-forwarded-gossip-wire-bytes :chain/consensus (:payload evt) ev)
+                                                                   nil)))
                              :rpc/call (dispatch-peer-event!
                                         peer-hex
-                                        (if (= :bitecho.env2/agent-event (:op body))
-                                          (assoc (get-in body [:payload :event]) :envelope-version 2)
-                                          (assoc (env2/internal-call->v1-req (assoc body :t :rpc/call)) :envelope-version 2)))
-                             (dispatch-peer-event! peer-hex msg)))
+                                        (stamp-wire
+                                         (if (= :bitecho.env2/agent-event (:op body))
+                                           (assoc (get-in body [:payload :event]) :envelope-version 2)
+                                           (assoc (env2/internal-call->v1-req (assoc body :t :rpc/call)) :envelope-version 2))))
+                             (dispatch-peer-event! peer-hex (stamp-wire msg))))
 
                          :else
                          (case (:type msg)

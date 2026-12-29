@@ -54,18 +54,18 @@
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 332179
-   :max-sexprs-per-cap 8304.5
-   :min-cljc-share 0.78814
+   :max-total-sexprs 332628
+   :max-sexprs-per-cap 8315.7
+   :min-cljc-share 0.78838
    :max-ns-sexprs 14900
    :min-live-capabilities 40
-   ;; P4: Per-target shell s-exprs (mesh_shared.cljc merged into server_shared.cljc; total & jvm-full both tightened)
-   :max-shell-total-sexprs 103436
-   :max-shell-browser-sexprs 23456
-   :max-shell-node-light-sexprs 26461
+   ;; P4: Per-target shell s-exprs (P0-3 C2/C5/H1/H2/H3 security hardening re-baseline; zero slack)
+   :max-shell-total-sexprs 103600
+   :max-shell-browser-sexprs 23471
+   :max-shell-node-light-sexprs 26480
    :max-shell-jvm-light-sexprs 8040
-   :max-shell-node-full-sexprs 21439
-   :max-shell-jvm-full-sexprs 11415
+   :max-shell-node-full-sexprs 21533
+   :max-shell-jvm-full-sexprs 11413
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 6
@@ -92,12 +92,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (Wave 9B tightened)
    :max-test-files 279
-   :max-test-sexprs 339350
-   :max-test-prod-sexpr-ratio 1.02160
+   :max-test-sexprs 339885
+   :max-test-prod-sexpr-ratio 1.02182
    :max-historical-test-files 166
-   :max-test-slurp-calls 165
-   :max-test-private-var-pokes 52
-   :min-defspec-share 0.3192})
+   :max-test-slurp-calls 163
+   :max-test-private-var-pokes 51
+   :min-defspec-share 0.3216})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

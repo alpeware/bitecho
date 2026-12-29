@@ -499,8 +499,9 @@
   [f]
   (let [ft (:fx/type f)]
     (cond
-      (and (= :fx/diagnose ft) (= :unknown-effect-kind (:code f)) (map? (:raw f))) (:raw f)
       (= :fx/send ft) (assoc (dissoc f :fx/type :op) :type (:op f))
+      (and (= :fx/emit ft) (= :app-event (:op f))) (assoc (dissoc f :fx/type :op :channel) :type :app-event)
+      (and (= :fx/exec ft) (= :submit-transcript (:op f))) (assoc (dissoc f :fx/type :op) :type :submit-transcript)
       (= :fx/diagnose ft) (assoc (dissoc f :fx/type) :type :diagnose :reason (or (:reason f) (:code f)))
       :else f)))
 
@@ -755,13 +756,16 @@
 
 (defn resolve-kernel-root
   "Reuses persistent `raw-k` if valid, else initializes `{:genesis-cid gcid}`, and computes
-   `[k0 gcid eff-scope eff-gen]` with monotonic generation fallback."
+   `[k0 gcid eff-scope eff-gen]`. Never auto-increments `cur-gen` when `gen-opt` is `nil`."
   [raw-k raw-gcid scope gen-opt]
   (let [gcid (if (and (string? raw-gcid) (= 64 (count raw-gcid))) raw-gcid zero-genesis-cid)
         k0 (if (and (map? raw-k) (map? (:ephemeral raw-k))) raw-k (init-kernel-state {:genesis-cid gcid}))
         eff-scope (or scope :light/command)
         cur-gen (long (or (get-in k0 [:ephemeral :kernel/generations [gcid eff-scope]]) 0))]
-    [k0 gcid eff-scope (if (integer? gen-opt) (long gen-opt) (inc cur-gen))]))
+    [k0 gcid eff-scope (cond
+                         (integer? gen-opt) (long gen-opt)
+                         (= :chain eff-scope) (max 1 cur-gen)
+                         :else (inc cur-gen))]))
 
 (defn step-chain-event
   "Slice P1-C: Steps a live validator `state-machine` event through `kernel/step-one` (`:chain/event`)."

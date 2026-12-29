@@ -382,7 +382,8 @@
   (cond-> m (and (map? m) (not-any? m [:now-ms "now_ms" :timestamp "timestamp"])) (assoc :now-ms (now-ms))))
 
 (defn- handle-cmd-now [st cmd priv]
-  (hub-dispatch/handle-command st cmd priv {:now-ms (now-ms)}))
+  (hub-dispatch/handle-command st cmd priv {:now-ms (now-ms) :ingress :internal
+                                            :generation (or (:shell-generation st) (reduce max 1 (vals (get-in st [:kernel :ephemeral :kernel/generations]))))}))
 
 (defn- with-storage-nonce [m]
   (cond-> (with-now-ms m) (not-any? m ["nonce" :nonce]) (assoc :nonce (crypto/random-bytes 24))))
@@ -391,7 +392,8 @@
   "Builds merged PQC + Envelope v2 command opts for `hub-dispatch/handle-command`."
   ([st identity cli-opts] (build-cmd-opts st identity cli-opts nil))
   ([st identity cli-opts peer-id]
-   (merge {:now-ms (now-ms)
+   (merge {:now-ms (now-ms) :ingress (or (:ingress cli-opts) :cli)
+           :generation (or (:generation cli-opts) (:shell-generation st) (reduce max 1 (vals (get-in st [:kernel :ephemeral :kernel/generations]))))
            :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
           (light-rt/identity->pqc-cmd-opts identity)
           (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id})))))

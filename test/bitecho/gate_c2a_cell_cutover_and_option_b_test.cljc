@@ -1448,3 +1448,40 @@
       (is (= 150 (:channel-expiry-epoch ch-stripped)))
       (is (= ch-full ch-stripped))
       (is (= ch-full ch-shadow)))))
+
+;; =============================================================================
+;; Gap Analysis #3 P0 Batch 3 (H1, H3) Strict-TDD Tests
+;; =============================================================================
+
+(defspec ^{:doc "Gap3 H1/H3: Cell mode is an immutable genesis/schema marker re-verified on catch-up; conservation diagnostics preserved and :_cell-cutover-receipt-fx drained."}
+  prop-gap3-h1-cell-mode-and-h3-conservation-drain 10
+  (prop/for-all [bad-mode (gen/elements [:disabled :shadow-read-only :genesis-reserved])
+                 extra-bal (gen/choose 100 5000)]
+                (let [ed (make-ed "h1-fresh-val")
+                      id {:node-id :n1 :pubkey-hex (:pubkey ed) :keypair (:kp ed)}
+                      cfg {:node/id :n1 :network :devnet :protocol {:network-genesis-cid fx-gen2-cid :snapshot-schema-version 3}}
+                      st-auto (core-mesh/build-initial-node-state cfg id)
+                      mismatch? (try (core-mesh/build-initial-node-state (assoc cfg :cell-shadow-mode bad-mode :explicit-cli-keys #{:cell-shadow-mode}) id) false
+                                     (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (= :cell-mode-consensus-mismatch (:error (ex-data e)))))
+                      caught {:snapshot-schema-version 3 :network-genesis-cid fx-gen2-cid :network-uri net-uri :cell-shadow-mode :disabled
+                              :config {:snapshot-schema-version 3 :network-genesis-cid fx-gen2-cid :cell-shadow-mode :disabled}}
+                      ok-cu (core-mesh/verify-cell-mode-after-catchup caught {})
+                      bad-cu (core-mesh/verify-cell-mode-after-catchup (assoc caught :explicit-cell-shadow-mode bad-mode) {:explicit-cell-shadow-mode bad-mode})
+                      st0 (-> (sm/init-state [] (:pubkey ed))
+                              (update :config merge {:network-genesis-cid fx-gen2-cid :snapshot-schema-version 3 :validators [(:pubkey ed)] :mesh-nodes {(:pubkey ed) 1.0}})
+                              (assoc :cell-shadow-mode :active-cutover :genesis-custody-supply 1000 :total-minted 0 :last-executed-finalized-epoch 0
+                                     :ledger {(:pubkey ed) (account/map->AccountState {:balance (+ 1000 extra-bal) :nonce 0})}
+                                     :node-private-key (:privkey ed) :keypair (:kp ed) :peers-map {(:pubkey ed) (:public (:kp ed))}))
+                      st1 (sm/execute-finalized-blocks st0 [{:epoch 1 :hash "blk-h3-1" :prev-hash "genesis" :proposer (:pubkey ed) :receipts [] :transactions []}])
+                      tick-res (sm/handle-event st1 {:type :tick :rng (crypto/make-random 1)})]
+                  (and (= :active-cutover (flags/resolve-cell-mode {:cell-shadow-mode :disabled :config {:snapshot-schema-version 3}}))
+                       (= :active-cutover (flags/resolve-cell-mode {:cell-shadow-mode :disabled :cell-cutover-genesis? true}))
+                       (= :active-cutover (flags/resolve-cell-mode {:cell-shadow-mode :disabled :config {:tokenomics-version 2}}))
+                       (= :active-cutover (:cell-shadow-mode st-auto))
+                       mismatch?
+                       (:ok? ok-cu) (= :active-cutover (get-in ok-cu [:state :cell-shadow-mode]))
+                       (not (:ok? bad-cu)) (= :cell-mode-consensus-mismatch (:error bad-cu))
+                       (pos? (long (get-in st1 [:diagnostics :cell-conservation-mismatch] 0)))
+                       (some #(= :cell-conservation-mismatch (or (:code %) (:reason %))) (:_cell-cutover-receipt-fx st1))
+                       (nil? (:_cell-cutover-receipt-fx (:state tick-res)))
+                       (some #(= :cell-conservation-mismatch (or (:code %) (:reason %))) (:commands tick-res))))))

@@ -47,7 +47,7 @@
             [bitecho.ops.incident :as incident]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
-            #?(:clj [bitecho.rpc.server-ctx :as rpc-server-ctx])
+            [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             #?(:cljs [bitecho.shell.bootstrap-codec :as boot-codec])
             [bitecho.shell.browser :as browser]
@@ -7146,122 +7146,118 @@
                     :principal-id pid}
      :rot-reg (:registry reg-res)}))
 
-#?(:clj
-   (defn- make-spend-dac-voucher [anchor-kp holder-id cap]
-     (spend-dac/issue-spend-dac
-      (basalt/bytes->hex (:public anchor-kp))
-      (:private anchor-kp)
-      {:dac-id (str "dac-w35-" (subs holder-id 0 12))
-       :holder holder-id
-       :cap cap
-       :issued-epoch 346800
-       :expiry-epoch 999999})))
+(defn- make-spend-dac-voucher [anchor-kp holder-id cap]
+  (spend-dac/issue-spend-dac
+   (basalt/bytes->hex (:public anchor-kp))
+   (:private anchor-kp)
+   {:dac-id (str "dac-w35-" (subs holder-id 0 12))
+    :holder holder-id
+    :cap cap
+    :issued-epoch 346800
+    :expiry-epoch 999999}))
 
-;; NOTE: JVM-only until src/bitecho/shell/server_shared.cljc:1396 (`rpc-pointer-get`) stops destructuring
-;; both `subnet-id` and `subnet_id` in the same `:keys` vector (CLJS munges both to `var subnet_id`).
-#?(:clj
-   (deftest wave35a-cold-cache-v2-storage-rpc-with-verified-rotation-registry-test
-     (testing "35A: cold-cache :pointer-get, :blob-get-chunk (Spend-DAC), and :pointer-put over Envelope v2 succeed for verified rotated principal and fail closed for unrotated/unrelated principal"
-       (let [seat (make-rotated-seat)
-             other-seat (make-rotated-seat)
-             anchor (crypto/generate-keypair)
-             anchor-pk (basalt/bytes->hex (:public anchor))
-             voucher (make-spend-dac-voucher anchor (:ed-pk-hex seat) 50000)
-             blob-bytes (fressian/utf8->bytes "{:actor :lumen :seq 138 :cold-cache true}")
-             blob-cid (data/compute-cid blob-bytes)
-             ptr (data/sign-pointer
-                  (:ed-sk seat)
-                  {:pointer/subnet "bitecho.org/dev"
-                   :pointer/path "plans/tracker/actors/lumen.edn"
-                   :pointer/seq 138
-                   :pointer/target blob-cid
-                   :pointer/authority (:ed-pk-hex seat)
-                   :pointer/timestamp 1798061000000})
+(deftest wave35a-cold-cache-v2-storage-rpc-with-verified-rotation-registry-test
+  (testing "35A: cold-cache :pointer-get, :blob-get-chunk (Spend-DAC), and :pointer-put over Envelope v2 succeed for verified rotated principal and fail closed for unrotated/unrelated principal"
+    (let [seat (make-rotated-seat)
+          other-seat (make-rotated-seat)
+          anchor (crypto/generate-keypair)
+          anchor-pk (basalt/bytes->hex (:public anchor))
+          voucher (make-spend-dac-voucher anchor (:ed-pk-hex seat) 50000)
+          blob-bytes (fressian/utf8->bytes "{:actor :lumen :seq 138 :cold-cache true}")
+          blob-cid (data/compute-cid blob-bytes)
+          ptr (data/sign-pointer
+               (:ed-sk seat)
+               {:pointer/subnet "bitecho.org/dev"
+                :pointer/path "plans/tracker/actors/lumen.edn"
+                :pointer/seq 138
+                :pointer/target blob-cid
+                :pointer/authority (:ed-pk-hex seat)
+                :pointer/timestamp 1798061000000})
           ;; Pointer stored under [:pointers k] (not [:data :pointers k]) to prove lookup-hosted-pointer parity!
-             subnet-st {:subnet-id "bitecho.org/infra"
-                        :pointers {["bitecho.org/dev" "plans/tracker/actors/lumen.edn"] ptr}}
-             meter-atom (atom (rpc/init-storage-metering-state))
-             voucher-atom (atom (rpc/init-voucher-ledger-state))
-             make-ctx (fn [rot-reg-val]
-                        (rpc-server-ctx/build-server-rpc-ctx
-                         {:runtime-name "test"
-                          :config {:paid-reads-enabled? true
-                                   :storage-metering-mode :enforce
-                                   :read-ech-per-kib 10
-                                   :pointer-read-ech 0
-                                   :pointer-write-ech 0
-                                   :trusted-dac-anchors #{anchor-pk}
-                                   :envelope-v2-read? true}
-                          :subnet-read-fn (constantly subnet-st)
-                          :rotation-registry-fn (when rot-reg-val (constantly rot-reg-val))
-                          :current-epoch-fn (constantly 346850)
-                          :now-ms-fn (constantly 1798061500000)
-                          :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
-                          :meter-read-fn #(deref meter-atom)
-                          :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
-                          :voucher-read-fn #(deref voucher-atom)
-                          :pointer-get-fn server-shared/rpc-pointer-get
-                          :resolve-cid-blob-fn (fn [c]
-                                                 (when (= c blob-cid)
-                                                   {:ok? true :blob {:blob/cid blob-cid :blob/bytes blob-bytes :blob/media-type "application/edn"}}))
-                          :submit-event-fn (fn [_] {:ok? true :applied? true})}))
-             wrap-v2 (fn [req s]
-                       (ln-shared/build-signed-storage-rpc-envelope
-                        req {:pubkey-hex (:ed-pk-hex s)
-                             :privkey-bytes (:ed-sk s)
-                             :envelope-v2-emit? true
-                             :mldsa65-signer (:mldsa-signer s)
-                             :peer-id "https://ns1.bitecho.org/relay/v1"
-                             :peer-supports-v2? true}))]
+          subnet-st {:subnet-id "bitecho.org/infra"
+                     :pointers {["bitecho.org/dev" "plans/tracker/actors/lumen.edn"] ptr}}
+          meter-atom (atom (rpc/init-storage-metering-state))
+          voucher-atom (atom (rpc/init-voucher-ledger-state))
+          make-ctx (fn [rot-reg-val]
+                     (rpc-server-ctx/build-server-rpc-ctx
+                      {:runtime-name "test"
+                       :config {:paid-reads-enabled? true
+                                :storage-metering-mode :enforce
+                                :read-ech-per-kib 10
+                                :pointer-read-ech 0
+                                :pointer-write-ech 0
+                                :trusted-dac-anchors #{anchor-pk}
+                                :envelope-v2-read? true}
+                       :subnet-read-fn (constantly subnet-st)
+                       :rotation-registry-fn (when rot-reg-val (constantly rot-reg-val))
+                       :current-epoch-fn (constantly 346850)
+                       :now-ms-fn (constantly 1798061500000)
+                       :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
+                       :meter-read-fn #(deref meter-atom)
+                       :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
+                       :voucher-read-fn #(deref voucher-atom)
+                       :pointer-get-fn server-shared/rpc-pointer-get
+                       :resolve-cid-blob-fn (fn [c]
+                                              (when (= c blob-cid)
+                                                {:ok? true :blob {:blob/cid blob-cid :blob/bytes blob-bytes :blob/media-type "application/edn"}}))
+                       :submit-event-fn (fn [_] {:ok? true :applied? true})}))
+          wrap-v2 (fn [req s]
+                    (ln-shared/build-signed-storage-rpc-envelope
+                     req {:pubkey-hex (:ed-pk-hex s)
+                          :privkey-bytes (:ed-sk s)
+                          :envelope-v2-emit? true
+                          :mldsa65-signer (:mldsa-signer s)
+                          :peer-id "https://ns1.bitecho.org/relay/v1"
+                          :peer-supports-v2? true}))]
 
       ;; 1. Cold-cache :pointer-get over :v2 -> 200 OK
-         (let [req (rpc/make-rpc-req "w35-pg-1" :pointer-get {:subnet-id "bitecho.org/dev" :path "plans/tracker/actors/lumen.edn"})
-               built (wrap-v2 req seat)
-               _ (is (= :v2 (:wire-version built)))
-               disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
-           (is (true? (:handled? disp)))
-           (is (= 200 (:status disp)) (pr-str disp))
-           (is (= blob-cid (get-in disp [:rpc-res :data :pointer :pointer/target]))))
+      (let [req (rpc/make-rpc-req "w35-pg-1" :pointer-get {:subnet-id "bitecho.org/dev" :path "plans/tracker/actors/lumen.edn"})
+            built (wrap-v2 req seat)
+            _ (is (= :v2 (:wire-version built)))
+            disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
+        (is (true? (:handled? disp)))
+        (is (= 200 (:status disp)) (pr-str disp))
+        (is (= blob-cid (get-in disp [:rpc-res :data :pointer :pointer/target]))))
 
       ;; 2. Cold-cache :blob-get-chunk over :v2 WITH Spend-DAC issued to legacy Ed25519 holder:
       ;;    (a) WITH verified server :rotation-registry -> 200 OK + exact uncached bytes!
-         (let [req (rpc/make-rpc-req "w35-bg-1" :blob-get-chunk {:cid blob-cid :offset 0 :length 4096 :subnet "bitecho.org/dev"} voucher)
-               built (wrap-v2 req seat)
-               _ (is (= :v2 (:wire-version built)))
-               disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
-           (is (= 200 (:status disp)) (pr-str disp))
-           (is (= (vec blob-bytes) (vec (get-in disp [:rpc-res :data :bytes])))))
+      (let [req (rpc/make-rpc-req "w35-bg-1" :blob-get-chunk {:cid blob-cid :offset 0 :length 4096 :subnet "bitecho.org/dev"} voucher)
+            built (wrap-v2 req seat)
+            _ (is (= :v2 (:wire-version built)))
+            disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
+        (is (= 200 (:status disp)) (pr-str disp))
+        (is (= (vec blob-bytes) (vec (get-in disp [:rpc-res :data :bytes])))))
 
       ;;    (b) WITHOUT server :rotation-registry (even if attacker smuggles :rotation-registry in payload!) -> FAIL CLOSED!
-         (let [req (rpc/make-rpc-req "w35-bg-2" :blob-get-chunk
-                                     {:cid blob-cid :offset 0 :length 4096 :subnet "bitecho.org/dev"
-                                      :rotation-registry (:rot-reg seat)}
-                                     voucher)
-               built (wrap-v2 req seat)
-               disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx nil) {:envelope-v2-read? true})]
-           (is (= 400 (:status disp)) (str "must fail closed without server rot-reg, got: " (pr-str disp)))
-           (is (= :voucher-holder-mismatch (get-in disp [:rpc-res :error]))))
+      (let [req (rpc/make-rpc-req "w35-bg-2" :blob-get-chunk
+                                  {:cid blob-cid :offset 0 :length 4096 :subnet "bitecho.org/dev"
+                                   :rotation-registry (:rot-reg seat)}
+                                  voucher)
+            built (wrap-v2 req seat)
+            disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx nil) {:envelope-v2-read? true})]
+        (is (= 400 (:status disp)) (str "must fail closed without server rot-reg, got: " (pr-str disp)))
+        (is (= :voucher-holder-mismatch (get-in disp [:rpc-res :error]))))
 
       ;;    (c) Unrelated/unrotated ML-DSA-65 sender using seat's Spend-DAC -> FAIL CLOSED!
-         (let [req (rpc/make-rpc-req "w35-bg-3" :blob-get-chunk {:cid blob-cid :offset 0 :length 4096 :subnet "bitecho.org/dev"} voucher)
-               built (wrap-v2 req other-seat)
-               disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
-           (is (= 400 (:status disp)) (str "unrelated sender must fail closed, got: " (pr-str disp)))
-           (is (= :voucher-holder-mismatch (get-in disp [:rpc-res :error]))))
+      (let [req (rpc/make-rpc-req "w35-bg-3" :blob-get-chunk {:cid blob-cid :offset 0 :length 4096 :subnet "bitecho.org/dev"} voucher)
+            built (wrap-v2 req other-seat)
+            disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
+        (is (= 400 (:status disp)) (str "unrelated sender must fail closed, got: " (pr-str disp)))
+        (is (= :voucher-holder-mismatch (get-in disp [:rpc-res :error]))))
 
       ;; 3. :pointer-put over :v2 with legacy Ed25519 :pointer/authority:
       ;;    (a) Verified rotated principal -> 200 OK
-         (let [req (rpc/make-rpc-req "w35-pp-1" :pointer-put {:subnet-id "bitecho.org/dev" :pointer ptr} voucher)
-               built (wrap-v2 req seat)
-               disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
-           (is (= 200 (:status disp)) (pr-str disp)))
+      (let [req (rpc/make-rpc-req "w35-pp-1" :pointer-put {:subnet-id "bitecho.org/dev" :pointer ptr} voucher)
+            built (wrap-v2 req seat)
+            disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
+        (is (= 200 (:status disp)) (pr-str disp)))
 
       ;;    (b) Unrelated ML-DSA-65 sender -> FAIL CLOSED 403 :unauthorized-pointer-sender
-         (let [req (rpc/make-rpc-req "w35-pp-2" :pointer-put {:subnet-id "bitecho.org/dev" :pointer ptr} voucher)
-               built (wrap-v2 req other-seat)
-               disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
-           (is (= 403 (:status disp)) (pr-str disp))
-           (is (= :unauthorized-pointer-sender (get-in disp [:rpc-res :error]))))))))
+      (let [req (rpc/make-rpc-req "w35-pp-2" :pointer-put {:subnet-id "bitecho.org/dev" :pointer ptr} voucher)
+            built (wrap-v2 req other-seat)
+            disp (rpc/try-dispatch-relay-rpc-envelope (:wire-bytes built) (make-ctx (:rot-reg seat)) {:envelope-v2-read? true})]
+        (is (= 403 (:status disp)) (pr-str disp))
+        (is (= :unauthorized-pointer-sender (get-in disp [:rpc-res :error])))))))
 
 (deftest wave35b-receive-gossip-envelope-v2-lossless-roundtrip-test
   (testing "35B: live :receive-gossip (sieve-wrapped) encodes to :v2 :gossip/msg and unwraps losslessly with zero wire backrefs"

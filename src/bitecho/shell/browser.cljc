@@ -2987,24 +2987,17 @@
        :net-envelopes []
        :stdout-events []}
       (if (or (cli/help-requested? opts) (cli/help-requested? cmd-map))
-        {:ok? true
-         :state state
-         :verb verb
-         :response (assoc (cli/public-help-payload) "verb" verb)
-         :net-envelopes []
-         :stdout-events []
-         :cache-effects []}
+        {:ok? true :state state :verb verb :response (assoc (cli/public-help-payload) "verb" verb)
+         :net-envelopes [] :stdout-events [] :cache-effects []}
         (let [has-light-state? (map? (:light-state state))
               base-target (if has-light-state? (:light-state state) state)
               liveness-target (if (and has-light-state? (= "status" verb))
                                 (let [mc (:mesh-conns state)
-                                      open-from-mc (count (filter #(= :open (:phase (val %))) (if (map? (:peers mc)) (:peers mc) mc)))]
+                                      open-mc (count (filter #(= :open (:phase (val %))) (or (:peers mc) mc)))]
                                   (project-light-state-liveness
                                    base-target
-                                   {:mesh-open-peers (long (or (:mesh-open-peers state)
-                                                               (when (pos? open-from-mc) open-from-mc)
-                                                               (when (= :open (get-in state [:conn :phase])) 1)
-                                                               0))
+                                   {:mesh-open-peers (long (or (:mesh-open-peers state) (when (pos? open-mc) open-mc)
+                                                               (if (= :open (get-in state [:conn :phase])) 1 0)))
                                     :relay-fallback-active? (boolean (kget state :relay-fallback-healthy? :relay-fallback-active?))
                                     :connection-error (or (get-in state [:conn :last-error]) (:connection-error state))}))
                                 base-target)
@@ -3014,23 +3007,18 @@
               {:keys [response net-envelopes p2p-dial stdout-events cache-effects effects] :as res}
               (hub-dispatch/handle-command
                liveness-target cmd-in privkey-bytes
-               {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis))
+               {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)) :ingress :cli
+                :generation (or (:shell-generation liveness-target) (:shell-generation state)
+                                (reduce max 1 (vals (get-in liveness-target [:kernel :ephemeral :kernel/generations]))))
                 :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))})
               legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
               next-light (if (= "status" verb)
-                           (cond-> base-target
-                             (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
+                           (cond-> base-target legacy-cnt (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
                            (:state res))]
-          {:ok? (boolean (get response "ok" true))
-           :state (if has-light-state? (assoc state :light-state next-light) next-light)
-           :verb verb
-           :cmd (get cmd-map "cmd")
-           :response response
-           :net-envelopes (or net-envelopes [])
-           :p2p-dial p2p-dial
-           :stdout-events (or stdout-events [])
-           :cache-effects (or cache-effects [])
-           :effects (vec (or effects []))})))))
+          {:ok? (boolean (get response "ok" true)) :state (if has-light-state? (assoc state :light-state next-light) next-light)
+           :verb verb :cmd (get cmd-map "cmd") :response response :p2p-dial p2p-dial
+           :net-envelopes (or net-envelopes []) :stdout-events (or stdout-events [])
+           :cache-effects (or cache-effects []) :effects (vec (or effects []))})))))
 
 (defn- parse-semver-tuple
   [v]
@@ -3923,7 +3911,10 @@
                                     "descriptor" raw-desc}
                              dir-pk
                              (assoc "directory_pubkey" dir-pk))
-                v-res (hub-dispatch/handle-command light-state verify-cmd nil)]
+                v-res (hub-dispatch/handle-command light-state verify-cmd nil
+                                                   {:ingress :internal
+                                                    :generation (or (:shell-generation light-state)
+                                                                    (reduce max 1 (vals (get-in light-state [:kernel :ephemeral :kernel/generations]))))})]
             (if (true? (get-in v-res [:response "ok"]))
               {:ok? true
                :state (:state v-res)
