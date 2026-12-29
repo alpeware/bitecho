@@ -42,12 +42,11 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-062 Wave 1: v1-fallback-decodes 3->0,
-   v2-projection-sites 3->0, zero-caller-primitives 7->6, legacy-effect-shapes 446->438,
-   re-export-aliases 368->366)."
+   (zero slack, monotonic — tightened in BIP-062 Wave 2: wire-ingress-decoders 11->1,
+   effect-executors-broad 74->73, unbounded-wire-decodes 50->49)."
   {:max-zero-caller-primitives 6
    :max-mutable-cells 247
-   :max-effect-executors-broad 74
+   :max-effect-executors-broad 73
    :max-legacy-effect-shapes 438
    :max-fx-op-pairs 137
    :max-fx-unregistered-families 4
@@ -61,7 +60,7 @@
    :max-cell-legacy-branches 58
    :max-v2-projection-sites 0
    :max-v1-fallback-decodes 0
-   :max-unbounded-wire-decodes 50
+   :max-unbounded-wire-decodes 49
    :max-raw-signing-calls 238
    :max-pipe-signing-strings 59
    :max-legacy-adapter-bypass 10
@@ -69,7 +68,8 @@
    :max-domain-fns-in-config 13
    :max-node-unhandled-snapshot-ops 0
    :max-jvm-unhandled-snapshot-ops 0
-   :max-verb-registry-any-fields 0})
+   :max-verb-registry-any-fields 0
+   :max-wire-ingress-decoders 1})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -501,6 +501,33 @@
        (str/starts-with? (name k) "_")
        (> (count (name k)) 1)))
 
+(def ^:private wire-ingress-bypass-fn-names
+  #{"decode-envelope-v2-wire"
+    "unwrap-authenticated-agent-event-detailed"})
+
+(defn scan-wire-ingress-decoder-bypasses
+  "BIP-062 Wave 2: Pure AST scanner returning distinct `[path def-name callee]` triples
+   for any prod function outside `src/bitecho/rpc/envelope_v2.cljc` that directly calls
+   `decode-envelope-v2-wire` or `unwrap-authenticated-agent-event-detailed` instead of
+   routing through the single canonical `admit-wire-frame` ingress fold."
+  [path forms]
+  (if (or (not (str/starts-with? path "src/bitecho/"))
+          (= path "src/bitecho/rpc/envelope_v2.cljc"))
+    []
+    (let [top-defs (expand-top-level-defs forms)
+          hits (volatile! #{})]
+      (doseq [d top-defs]
+        (when (or (#{'defn 'defn-} (first d)) (def-lambda? d))
+          (let [fn-name (name (second d))]
+            (walk-code
+             d
+             (fn [x]
+               (when (and (seq? x) (symbol? (first x)))
+                 (let [hd-name (name (first x))]
+                   (when (contains? wire-ingress-bypass-fn-names hd-name)
+                     (vswap! hits conj [path fn-name hd-name])))))))))
+      (vec (sort @hits)))))
+
 (defn- analyze-v3-file
   "Single-pass Ratchet v3 AST analyzer over a single file's parsed `forms`."
   [path forms]
@@ -537,6 +564,7 @@
                              (filter #(re-find #"(?i)(?:cell|escrow|voucher|vault)" (name (second %))))
                              (mapv #(vector path (name (second %)))))
                         [])
+        wire-bypasses (scan-wire-ingress-decoder-bypasses path forms)
         fx-op-pairs (volatile! #{})
         fx-unreg (volatile! #{})
         diag-updates (volatile! 0)
@@ -681,7 +709,8 @@
      :pipe-signing-strings @pipe-strs
      :legacy-adapter-bypass @leg-bypass
      :revocation-stores @rev-stores
-     :domain-fns-in-config domain-in-cfg}))
+     :domain-fns-in-config domain-in-cfg
+     :wire-ingress-decoder-bypasses wire-bypasses}))
 
 ;; =============================================================================
 ;; Core-to-Shell Snapshot Effect Coverage (Prism 369)
@@ -777,6 +806,7 @@
          diag-breakdown (apply merge-with + (map :diag-breakdown file-metrics))
          rev-stores (reduce into #{} (map :revocation-stores file-metrics))
          domain-in-cfg (vec (mapcat :domain-fns-in-config file-metrics))
+         wire-bypasses (vec (sort (mapcat :wire-ingress-decoder-bypasses file-metrics)))
          snap-cov (compute-snapshot-effect-coverage)
          verb-any-fields (->> schema/verb-registry
                               (mapcat (fn [[op spec]]
@@ -819,7 +849,9 @@
       :domain-fns-in-config domain-in-cfg
       :snapshot-coverage snap-cov
       :verb-registry-any-fields verb-any-fields
-      :verb-registry-any-fields-count (count verb-any-fields)})))
+      :verb-registry-any-fields-count (count verb-any-fields)
+      :wire-ingress-decoder-bypasses wire-bypasses
+      :wire-ingress-decoders (+ 1 (count wire-bypasses))})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
@@ -976,7 +1008,9 @@
                                          :revocation-stores-count
                                          :revocation-stores
                                          :domain-fns-in-config-count
-                                         :domain-fns-in-config])]
+                                         :domain-fns-in-config
+                                         :wire-ingress-decoders
+                                         :wire-ingress-decoder-bypasses])]
     (println "RATCHET-V3 SNAPSHOT:"
              (pr-str (assoc snapshot-summary
                             :snapshot-emitted (:emitted snap-cov)
@@ -1064,4 +1098,9 @@
 
     (testing "BIP-061 Wave 2A: schema/verb-registry zero :any fields"
       (is (<= (:verb-registry-any-fields-count m) (:max-verb-registry-any-fields ratchets-v3))
-          (str "schema/verb-registry still has :any fields: " (pr-str (:verb-registry-any-fields m)))))))
+          (str "schema/verb-registry still has :any fields: " (pr-str (:verb-registry-any-fields m)))))
+
+    (testing "BIP-062 Wave 2 (P6): Single canonical wire-ingress fold (0 bypass callers)"
+      (is (<= (:wire-ingress-decoders m) (:max-wire-ingress-decoders ratchets-v3))
+          (str "Wire-ingress decoder bypass callers found outside canonical admit-wire-frame: "
+               (pr-str (:wire-ingress-decoder-bypasses m)))))))

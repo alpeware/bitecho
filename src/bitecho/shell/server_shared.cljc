@@ -2165,29 +2165,19 @@
     {:v2-ev (when v2? (or inner env)) :ev-type ev-type :gossip-msg gossip-msg :sub-id sub-id}))
 
 (defn unwrap-server-agent-event-and-track
-  "Unwraps an inbound `:v 2` agent envelope in a single bounded pass via
-   `core-mesh/unwrap-authenticated-agent-event-detailed` (zero double-decode)
-   and unconditionally rejects retired `:v 1` agent wire frames with `:env2-v1-wire-retired`
-   and a counted Rule 5 `:diagnose` map + `:effects` (zero silent drops)."
+  "Unwraps an inbound `:v 2` agent envelope via canonical `env2/admit-wire-frame`."
   [raw-msg unwrap-opts]
-  (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed raw-msg unwrap-opts)
-        u (:event u-res)]
-    (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
-      (let [snd (:sender u)]
-        {:unwrapped u :wire-version :v2 :effects (:effects u-res)
-         :metric-event {:type :rx-v2 :peer-id snd :authenticated? (boolean (schema/non-blank-str? snd))}})
-      (let [err-kw (:error u-res)
+  (let [r (env2/admit-wire-frame raw-msg (assoc (if (map? unwrap-opts) unwrap-opts {}) :mode :agent-event))
+        u (:event r)]
+    (if (and (:ok? r) (map? u) (= 2 (:envelope-version u)))
+      {:unwrapped u :wire-version :v2 :effects (:effects r)
+       :metric-event {:type :rx-v2 :peer-id (:sender u) :authenticated? (boolean (schema/non-blank-str? (:sender u)))}}
+      (let [err-kw (:error r)
             retired? (= :env2-v1-wire-retired err-kw)
-            eff-err (cond retired? :env2-v1-wire-retired
-                          (env2-rejection-error? err-kw) err-kw
-                          :else :wire-malformed)
-            diag (or (:diagnose u-res) {:fx/type :fx/diagnose :reason eff-err})]
-        {:unwrapped nil
-         :wire-version (if retired? :v1 :v2)
-         :error eff-err
+            eff-err (cond retired? :env2-v1-wire-retired (env2-rejection-error? err-kw) err-kw :else :wire-malformed)]
+        {:unwrapped nil :wire-version (if retired? :v1 :v2) :error eff-err
          :metric-event {:type :rejected-v2 :error eff-err}
-         :diagnose diag
-         :effects (vec (or (seq (:effects u-res)) [diag]))}))))
+         :diagnose (:diagnose r) :effects (:effects r)}))))
 
 (defn make-relay-send-v2-verifier
   "Shared JVM/Node Wave 39 H2 `:verify-v2-fn` builder for `relay/extract-authenticated-relay-send-source`:
@@ -3151,23 +3141,16 @@
               (on-reconnect-error! pid e))))))))
 
 (defn decode-peer-mesh-frame
-  "BIP-062 Wave 1: Strictly decodes an inbound DTLS peer-mesh frame via canonical Envelope v2
-   (`:v 2`, `:enforce-dtls-attestation? true`). Rejects all non-v2 / backref frames fail-closed
-   with a counted `:diagnose` effect (zero N-1 fallback)."
+  "BIP-062 Wave 2: Strictly decodes an inbound DTLS peer-mesh frame via canonical `env2/admit-wire-frame`."
   [payload {:keys [envelope-v2-read? net-uri dtls-attestation]}]
-  (let [dec-res (env2/decode-envelope-v2-wire
-                 payload
-                 {:envelope-v2-read? (not (false? envelope-v2-read?))
-                  :net-uri (or net-uri env2/default-net-uri)
-                  :enforce-dtls-attestation? true
-                  :dtls-attestation dtls-attestation})
-        v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
-        diag (when-not v2?
-               (or (first (:effects dec-res))
-                   (fx/diag-fx (or (:error dec-res) :wire-malformed) {})))]
-    (cond-> {:v2? v2? :msg (when v2? (:envelope dec-res))
-             :dec-res (cond-> dec-res diag (assoc :diagnose diag))}
-      diag (assoc :diagnose diag))))
+  (let [r (env2/admit-wire-frame
+           payload
+           {:mode :envelope-v2 :envelope-v2-read? (not (false? envelope-v2-read?))
+            :net-uri (or net-uri env2/default-net-uri)
+            :enforce-dtls-attestation? true :dtls-attestation dtls-attestation})
+        v2? (and (:ok? r) (= 2 (:wire-version r)))]
+    (cond-> {:v2? v2? :msg (when v2? (:envelope r)) :dec-res r}
+      (:diagnose r) (assoc :diagnose (:diagnose r)))))
 
 (defn resolve-forwarded-gossip-wire-bytes
   "Gap3 C5: Preserves original signed Envelope v2 wire bytes when forwarding gossip to `agent-conns`."

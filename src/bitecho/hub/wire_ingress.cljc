@@ -38,24 +38,15 @@
       (recur thawed)
       nil)
 
-    (and (map? raw-payload-or-event) (map? (:event raw-payload-or-event)))
+    (and (map? raw-payload-or-event)
+         (or (map? (:event raw-payload-or-event)) (map? (:message raw-payload-or-event))))
     (let [ver (or (:protocol-version raw-payload-or-event) (get raw-payload-or-event "protocol_version"))
           sub (or (:subnet-id raw-payload-or-event) (get raw-payload-or-event "subnet_id") (get raw-payload-or-event "subnet-id"))
-          unwrapped (unwrap-wire-message (:event raw-payload-or-event))]
-      (cond-> unwrapped
-        (and (map? unwrapped) ver (not (contains? unwrapped :protocol-version)) (not (contains? unwrapped "protocol_version")))
-        (assoc :protocol-version ver)
-        (and (map? unwrapped) sub (not (contains? unwrapped :subnet-id)) (not (contains? unwrapped "subnet_id")) (not (contains? unwrapped "subnet-id")))
-        (assoc :subnet-id (str sub))))
-
-    (and (map? raw-payload-or-event) (map? (:message raw-payload-or-event)))
-    (let [ver (or (:protocol-version raw-payload-or-event) (get raw-payload-or-event "protocol_version"))
-          sub (or (:subnet-id raw-payload-or-event) (get raw-payload-or-event "subnet_id") (get raw-payload-or-event "subnet-id"))
-          p (:payload (:message raw-payload-or-event))
-          unwrapped (if (fressian/bytes? p)
-                      (unwrap-wire-message (try (hub-common/thaw-payload p)
-                                                (catch #?(:clj Exception :cljs :default) _ nil)))
-                      (if (map? p) (unwrap-wire-message p) nil))]
+          inner (if (map? (:event raw-payload-or-event))
+                  (:event raw-payload-or-event)
+                  (let [p (:payload (:message raw-payload-or-event))]
+                    (when (or (fressian/bytes? p) (map? p)) p)))
+          unwrapped (when inner (unwrap-wire-message inner))]
       (cond-> unwrapped
         (and (map? unwrapped) ver (not (contains? unwrapped :protocol-version)) (not (contains? unwrapped "protocol_version")))
         (assoc :protocol-version ver)
@@ -63,36 +54,15 @@
         (assoc :subnet-id (str sub))))
 
     (and (map? raw-payload-or-event)
-         (or (= :receive-gossip (:type raw-payload-or-event))
-             (= :receive-gossip (:bitecho/type raw-payload-or-event))
-             (= "receive-gossip" (:type raw-payload-or-event))
-             (= "receive-gossip" (get raw-payload-or-event "type"))))
-    (let [inner (or (:envelope raw-payload-or-event)
-                    (:message raw-payload-or-event)
-                    (:payload raw-payload-or-event)
-                    (get raw-payload-or-event "envelope")
-                    (get raw-payload-or-event "message")
-                    (get raw-payload-or-event "payload"))]
-      (if (fressian/bytes? inner)
-        (unwrap-wire-message (try (hub-common/thaw-payload inner)
-                                  (catch #?(:clj Exception :cljs :default) _ nil)))
-        (unwrap-wire-message inner)))
+         (contains? #{:receive-gossip "receive-gossip"}
+                    (or (:type raw-payload-or-event) (:bitecho/type raw-payload-or-event) (get raw-payload-or-event "type"))))
+    (unwrap-wire-message (some raw-payload-or-event [:envelope :message :payload "envelope" "message" "payload"]))
 
     (and (map? raw-payload-or-event)
-         (or (contains? raw-payload-or-event :bitecho/type)
-             (contains? raw-payload-or-event :type)
-             (contains? raw-payload-or-event "type")
-             (contains? raw-payload-or-event "cmd")
-             (contains? raw-payload-or-event :transfer)
-             (contains? raw-payload-or-event "transfer")
-             (contains? raw-payload-or-event :validator-pubkey)
-             (contains? raw-payload-or-event "validator-pubkey")
-             (contains? raw-payload-or-event "validator_pubkey")))
-    (fressian/strip-untrusted-crypto-tags raw-payload-or-event)
-
-    (and (map? raw-payload-or-event)
-         (or (contains? raw-payload-or-event :protocol-version)
-             (contains? raw-payload-or-event "protocol_version")))
+         (some #(contains? raw-payload-or-event %)
+               [:bitecho/type :type "type" "cmd" :transfer "transfer"
+                :validator-pubkey "validator-pubkey" "validator_pubkey"
+                :protocol-version "protocol_version"]))
     (fressian/strip-untrusted-crypto-tags raw-payload-or-event)
 
     :else nil))
@@ -128,19 +98,16 @@
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
          verify-v2 (fn [raw-or-map]
-                     (let [u-res (env2/unwrap-authenticated-agent-event-detailed raw-or-map eff-opts)
-                           u (:event u-res)]
-                       (if (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))
+                     (let [r (env2/admit-wire-frame raw-or-map (assoc eff-opts :mode :agent-event))
+                           u (:event r)]
+                       (if (and (:ok? r) (map? u) (= 2 (:envelope-version u)))
                          (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
-                           {:ok? true :msg unwrapped :wire-version :v2 :peer-id (:sender u) :effects (:effects u-res)}
+                           {:ok? true :msg unwrapped :wire-version :v2 :peer-id (:sender u) :effects (:effects r)}
                            (let [d {:fx/type :fx/diagnose :reason :wire-ingress-decode-dropped}]
                              {:ok? false :error :wire-ingress-decode-dropped :wire-version :v2
-                              :diagnose d :effects (conj (vec (:effects u-res)) d)}))
-                         (let [err (or (:error u-res) :env2-invalid-signed-envelope)
-                               wv (if (= err :env2-v1-wire-retired) :v1 :v2)
-                               d (or (:diagnose u-res) {:fx/type :fx/diagnose :reason err})]
-                           {:ok? false :error err :wire-version wv
-                            :diagnose d :effects (vec (or (seq (:effects u-res)) [d]))}))))]
+                              :diagnose d :effects (conj (vec (:effects r)) d)}))
+                         (assoc (select-keys r [:error :diagnose :effects])
+                                :ok? false :wire-version (if (= :env2-v1-wire-retired (:error r)) :v1 :v2)))))]
      (cond
        (or (fressian/bytes? raw-payload-or-event)
            (env2-candidate-map? raw-payload-or-event))

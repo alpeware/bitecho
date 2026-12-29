@@ -1047,15 +1047,10 @@
      :rebind-sender! apply-agent-sender-rebind!
      :replay-gossip! #(replay-cached-gossip-to-agent! shell-node agent-conns %)
      :unwrap-event! (fn [payload]
-                      (let [u-res (core-mesh/unwrap-authenticated-agent-event-detailed
-                                   payload (server-shared/build-agent-unwrap-opts (:config shell-node)))]
-                        (if (:ok? u-res)
-                          (:event u-res)
-                          (do
-                            (default-mesh-conn-diagnose!
-                             (or (:diagnose u-res)
-                                 {:fx/type :fx/diagnose :reason (or (:error u-res) :wire-malformed)}))
-                            nil))))
+                      (let [r (server-shared/unwrap-server-agent-event-and-track
+                               payload (server-shared/build-agent-unwrap-opts (:config shell-node)))]
+                        (or (:unwrapped r)
+                            (do (default-mesh-conn-diagnose! (:diagnose r)) nil))))
      :on-ice-evict-diag! #(log-mesh-error (str "peer-ice-pwds evicted: " (pr-str %)) nil)
      :on-ignored-stale-rpc! (fn [ck evt-type gen]
                               (record-ignored-stale-rpc! agent-conns ck evt-type gen)

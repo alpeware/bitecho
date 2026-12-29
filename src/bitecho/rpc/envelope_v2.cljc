@@ -949,6 +949,9 @@
    :max-decompressed-bytes fressian/max-wire-decompressed-bytes
    :max-depth 64 :max-nodes 131072 :max-collection-len 65536 :allow-backrefs? false})
 
+(def ^:private wire-bound-opt-keys
+  [:class :max-raw-bytes :max-decompressed-bytes :max-depth :max-nodes :max-collection-len])
+
 (defn decode-envelope-v2-wire
   "BIP-062 Wave 1: Pure single-entry strict Envelope v2 wire decoder & verifier:
    - Accepts raw Fressian bytes (PREFERRED) or a pre-decoded map.
@@ -962,8 +965,7 @@
   ([raw-or-map] (decode-envelope-v2-wire raw-or-map {}))
   ([raw-or-map {:keys [verify? envelope-v2-read? net-uri allow-v0? dsa-provider
                        dtls-attestation enforce-dtls-attestation?
-                       allow-record-put? channel class
-                       max-raw-bytes max-decompressed-bytes max-depth max-nodes max-collection-len]
+                       allow-record-put? channel class max-raw-bytes]
                 :or {envelope-v2-read? true
                      allow-v0? false}
                 :as opts}]
@@ -977,61 +979,41 @@
          v1-retired {:ok? false
                      :error :env2-v1-wire-retired
                      :effects [(fx/diag-fx :env2-v1-wire-retired {:wire-version :v1})]}
+         bound-opts (select-keys opts-m wire-bound-opt-keys)
          decode-opts (cond
                        (dtls-attestation? dtls-attestation) consensus-wire-decode-opts
-                       (or class max-raw-bytes max-decompressed-bytes max-depth max-nodes max-collection-len)
-                       (assoc (select-keys opts-m [:class :max-raw-bytes :max-decompressed-bytes
-                                                   :max-depth :max-nodes :max-collection-len])
-                              :allow-backrefs? false)
+                       (seq bound-opts) (assoc bound-opts :allow-backrefs? false)
                        :else {:class :cas-chunk :allow-backrefs? false})
          decoded-res
-         (if (fressian/bytes? raw-or-map)
-           (let [raw-len (fressian/count-bytes raw-or-map)
-                 std-max (:standard fressian/wire-class-max-bytes)
-                 enforce-std-budget? (and (not (dtls-attestation? dtls-attestation))
-                                          (nil? max-raw-bytes)
-                                          (not= :cas-chunk class))
-                 dec-res (fressian/decode-wire-bounded raw-or-map decode-opts)]
-             (if-not (:ok? dec-res)
-               dec-res
-               (let [{val :value stats :stats} dec-res
-                     decomp (long (or (:decompressed-bytes stats) 0))]
-                 (cond
-                   (not (map? val)) {:ok? false :error :wire-malformed :effects [(fx/diag-fx :wire-malformed {:detail :not-map})]}
-                   (polyglot-map? val) {:ok? false :error :env2-polyglot-rejected :effects [(fx/diag-fx :env2-polyglot-rejected {})]}
-                   (not= 2 (get val :v)) v1-retired
-                   (and enforce-std-budget?
-                        (not (cas-chunk-wire-budget-envelope? val))
-                        (or (> raw-len std-max) (> decomp std-max)))
-                   {:ok? false :error :wire-size-exceeded :effects [(fx/diag-fx :wire-size-exceeded {:size (max raw-len decomp) :max std-max})]}
-                   :else (let [v-res (validate-envelope-v2 val {:from-wire? true})]
-                           (if (:ok? v-res)
-                             {:ok? true :wire-version 2 :type (:t (:envelope v-res))
-                              :envelope (:envelope v-res) :stats stats}
-                             v-res))))))
+         (let [bytes? (fressian/bytes? raw-or-map)
+               dec-res (when bytes? (fressian/decode-wire-bounded raw-or-map decode-opts))
+               val (if bytes? (:value dec-res) raw-or-map)
+               stats (when bytes? (:stats dec-res))]
            (cond
-             (not (map? raw-or-map))
-             {:ok? false :error :wire-malformed :effects [(fx/diag-fx :wire-malformed {:detail :not-map})]}
-
-             (polyglot-map? raw-or-map)
-             {:ok? false :error :env2-polyglot-rejected :effects [(fx/diag-fx :env2-polyglot-rejected {})]}
-
-             (not= 2 (get raw-or-map :v))
-             v1-retired
-
+             (and bytes? (not (:ok? dec-res))) dec-res
+             (not (map? val)) {:ok? false :error :wire-malformed :effects [(fx/diag-fx :wire-malformed {:detail :not-map})]}
+             (polyglot-map? val) {:ok? false :error :env2-polyglot-rejected :effects [(fx/diag-fx :env2-polyglot-rejected {})]}
+             (not= 2 (get val :v)) v1-retired
              :else
-             (let [v2-budget (if (cas-chunk-wire-budget-envelope? raw-or-map)
-                               (:cas-chunk fressian/wire-class-max-bytes)
-                               (:standard fressian/wire-class-max-bytes))
-                   b-res (check-predecoded-map-bounds
-                          raw-or-map
-                          {:max-depth (:max-depth fressian/default-bounded-decode-opts)
-                           :max-nodes (:max-nodes fressian/default-bounded-decode-opts)
-                           :max-collection-len (:max-collection-len fressian/default-bounded-decode-opts)
-                           :max-payload-bytes v2-budget})]
+             (let [cas-b? (cas-chunk-wire-budget-envelope? val)
+                   std-max (:standard fressian/wire-class-max-bytes)
+                   b-res (if bytes?
+                           (let [raw-len (fressian/count-bytes raw-or-map)
+                                 decomp (long (or (:decompressed-bytes stats) 0))]
+                             (if (and (not (dtls-attestation? dtls-attestation))
+                                      (nil? max-raw-bytes) (not= :cas-chunk class)
+                                      (not cas-b?)
+                                      (or (> raw-len std-max) (> decomp std-max)))
+                               {:ok? false :error :wire-size-exceeded
+                                :effects [(fx/diag-fx :wire-size-exceeded {:size (max raw-len decomp) :max std-max})]}
+                               {:ok? true :stats stats}))
+                           (check-predecoded-map-bounds
+                            val
+                            (assoc (select-keys fressian/default-bounded-decode-opts [:max-depth :max-nodes :max-collection-len])
+                                   :max-payload-bytes (if cas-b? (:cas-chunk fressian/wire-class-max-bytes) std-max))))]
                (if-not (:ok? b-res)
                  b-res
-                 (let [v-res (validate-envelope-v2 raw-or-map {:from-wire? true})]
+                 (let [v-res (validate-envelope-v2 val {:from-wire? true})]
                    (if (:ok? v-res)
                      {:ok? true :wire-version 2 :type (:t (:envelope v-res))
                       :envelope (:envelope v-res) :stats (:stats b-res)}
@@ -1926,7 +1908,7 @@
                            verified-sender)]
           (finalize base-event eff-sender))))))
 
-(defn- project-v2-agent-event
+(defn project-v2-agent-event
   "Projects a verified `:v 2` Envelope into an agent event map (preserving Axiom L2 `:session/msg` `:kind` allowlist)."
   [env verified-sender]
   (when (and (map? env) (= 2 (:v env)) (map? (:body env)))
@@ -1968,46 +1950,110 @@
 
         nil))))
 
+(defn- fail-ingress-res
+  [err wv effs d0 extra]
+  (let [e (if (keyword? err) err :wire-malformed)
+        d1 (or d0 (first (filter fx/diagnose? effs)))
+        d (if d1
+            (cond-> d1 (nil? (:reason d1)) (assoc :reason (or (:code d1) e))
+                    (nil? (:code d1)) (assoc :code (or (:reason d1) e)))
+            (fx/diag-fx e (merge {:reason e} extra)))
+        es (vec effs)]
+    {:ok? false :wire-version wv :error e :diagnose d
+     :effects (if (some fx/diagnose? es) es (conj es d))
+     :diagnostics {:dropped 1 :causes {e 1}}}))
+
 (defn unwrap-authenticated-agent-event-detailed
   "Unwraps and verifies an authenticated `:v 2` agent envelope in a single bounded pass
-   through `decode-envelope-v2-wire` (`:agent-only? true`).
-   Returns `{:ok? true :event ev :envelope env :verified-sender s :wire-version :v2 :effects [...]}`
-   or `{:ok? false :error err :wire-version v :diagnose d :effects [...]}` (Rule 5)."
+   through `decode-envelope-v2-wire` (`:agent-only? true`)."
   ([raw-msg] (unwrap-authenticated-agent-event-detailed raw-msg nil))
   ([raw-msg opts]
-   (let [fail-u (fn [err ver in-effs extra]
-                  (let [d0 (when-not extra (first (filter #(or (fx/diagnose? %) (= :diagnose (:type %))) in-effs)))
-                        d (if d0
-                            (cond-> d0 (nil? (:reason d0)) (assoc :reason (or (:code d0) err)))
-                            (merge {:fx/type :fx/diagnose :reason err} extra))]
-                    {:ok? false :error err :wire-version ver :diagnose d
-                     :effects (if (and (seq in-effs) (not extra)) in-effs (conj (vec in-effs) d))}))]
-     (try
-       (let [m? (map? opts)
-             inbound (decode-envelope-v2-wire
-                      raw-msg
-                      {:envelope-v2-read? (if (and m? (contains? opts :envelope-v2-read?)) (boolean (:envelope-v2-read? opts)) true)
-                       :agent-only? true
-                       :net-uri (or (when m? (or (:net-uri opts) (:network-uri opts))) default-net-uri)
-                       :channel (when m? (:channel opts))
-                       :allow-v0? (boolean (when m? (:allow-v0? opts)))
-                       :dsa-provider (when m? (:dsa-provider opts))})
-             in-effs (vec (:effects inbound))
-             in-ver (case (:wire-version inbound) (2 :v2) :v2 (1 :v1) :v1 (when (= :env2-v1-wire-retired (:error inbound)) :v1))
-             env (when (and (:ok? inbound) (= 2 (:wire-version inbound))) (:envelope inbound))
-             proj-ev (when (map? env) (project-v2-agent-event env (:verified-sender inbound)))]
-         (if-not (map? proj-ev)
-           (fail-u (or (:error inbound) :wire-malformed) in-ver in-effs nil)
-           (let [ev-type (:type proj-ev)]
-             (if-not (contains? allowed-agent-events ev-type)
-               (fail-u :disallowed-agent-event :v2 in-effs {:event-type ev-type})
-               (if-let [ev (validate-v2-agent-event proj-ev (:verified-sender inbound) opts)]
-                 {:ok? true :event ev :envelope env
-                  :verified-sender (:verified-sender inbound) :wire-version :v2 :effects in-effs}
-                 (fail-u :invalid-agent-event :v2 in-effs {:event-type ev-type}))))))
-       (catch #?(:clj Exception :cljs :default) e
-         (fail-u :unwrap-agent-event-exception nil []
-                 {:error #?(:clj (or (.getMessage e) (str e)) :cljs (or (.-message e) (str e)))}))))))
+   (try
+     (let [o (if (map? opts) opts {})
+           inbound (decode-envelope-v2-wire
+                    raw-msg
+                    {:envelope-v2-read? (if (contains? o :envelope-v2-read?) (boolean (:envelope-v2-read? o)) true)
+                     :agent-only? true
+                     :net-uri (or (:net-uri o) (:network-uri o) default-net-uri)
+                     :channel (:channel o)
+                     :allow-v0? (boolean (:allow-v0? o))
+                     :dsa-provider (:dsa-provider o)})
+           in-effs (vec (:effects inbound))
+           in-ver (case (:wire-version inbound) (2 :v2) :v2 (1 :v1) :v1 (when (= :env2-v1-wire-retired (:error inbound)) :v1))
+           env (when (and (:ok? inbound) (= 2 (:wire-version inbound))) (:envelope inbound))
+           proj-ev (when (map? env) (project-v2-agent-event env (:verified-sender inbound)))]
+       (if-not (map? proj-ev)
+         (fail-ingress-res (or (:error inbound) :wire-malformed) in-ver in-effs nil nil)
+         (let [ev-type (:type proj-ev)]
+           (if-not (contains? allowed-agent-events ev-type)
+             (fail-ingress-res :disallowed-agent-event :v2 in-effs nil {:event-type ev-type})
+             (if-let [ev (validate-v2-agent-event proj-ev (:verified-sender inbound) opts)]
+               {:ok? true :event ev :envelope env
+                :verified-sender (:verified-sender inbound) :wire-version :v2 :effects in-effs}
+               (fail-ingress-res :invalid-agent-event :v2 in-effs nil {:event-type ev-type}))))))
+     (catch #?(:clj Exception :cljs :default) e
+       (fail-ingress-res :unwrap-agent-event-exception nil [] nil
+                         {:error #?(:clj (or (.getMessage e) (str e)) :cljs (or (.-message e) (str e)))})))))
+
+(defn- fence-wire-map
+  "INC-2026-12-28: Unconditionally fences decoded wire frame/event maps so wire-forged
+   `:ingress`, `:generation`, and `:network-generation` are never trusted."
+  [m cur-gen net-gen]
+  (when (map? m)
+    (cond-> (-> m (dissoc :generation :network-generation) (assoc :ingress :wire))
+      cur-gen (assoc :generation cur-gen)
+      net-gen (assoc :network-generation net-gen))))
+
+(defn admit-wire-frame
+  "BIP-062 Wave 2 (P6): Single canonical pure Sans-IO wire-ingress fold.
+   Unifies bounded zero-backref Envelope v2 decode, signature/DTLS verification,
+   unconditional INC-2026-12-28 wire-fencing (`:ingress :wire`, shell-owned `:generation` /
+   `:network-generation`), and fail-closed Rule 5 `:fx/diagnose` + `dropped == sum(causes)`."
+  ([raw-bytes] (admit-wire-frame raw-bytes {}))
+  ([raw-bytes ctx]
+   (let [ctx-m (if (map? ctx) ctx {})
+         mode (or (:mode ctx-m) :envelope-v2)
+         dtls-att (:dtls-attestation ctx-m)
+         cur-gen (some #(when (integer? %) (long %))
+                       [(:cur-gen ctx-m) (:generation ctx-m)
+                        (when (dtls-attestation? dtls-att) (:generation dtls-att))])
+         net-gen (if (integer? (:network-generation ctx-m)) (long (:network-generation ctx-m)) cur-gen)
+         strip-ctx (dissoc ctx-m :mode :cur-gen :generation :network-generation :allow-rpc-call? :allowed-types)
+         ok-res (fn [r fenv fev]
+                  {:ok? true :frame fenv :envelope fenv :event fev
+                   :verified-sender (:verified-sender r) :wire-version (:wire-version r)
+                   :type (or (:type r) (:t fenv)) :stats (:stats r)
+                   :effects (vec (:effects r)) :diagnostics {:dropped 0 :causes {}}})]
+     (case mode
+       :agent-event
+       (let [r (unwrap-authenticated-agent-event-detailed raw-bytes strip-ctx)]
+         (if (:ok? r)
+           (ok-res r (fence-wire-map (:envelope r) cur-gen net-gen) (fence-wire-map (:event r) cur-gen net-gen))
+           (fail-ingress-res (:error r) (:wire-version r) (:effects r) (:diagnose r) nil)))
+
+       (:envelope-v2 :rpc-reply)
+       (let [rpc? (= :rpc-reply mode)
+             dec-opts (if (and rpc? (empty? (select-keys strip-ctx wire-bound-opt-keys)))
+                        (merge consensus-wire-decode-opts strip-ctx)
+                        strip-ctx)
+             allowed (or (:allowed-types ctx-m)
+                         (when rpc? (if (:allow-rpc-call? ctx-m) #{:rpc/reply :rpc/call} #{:rpc/reply})))
+             r (decode-envelope-v2-wire raw-bytes dec-opts)]
+         (cond
+           (not (:ok? r)) (fail-ingress-res (:error r) (:wire-version r) (:effects r) (:diagnose r) nil)
+           (and (set? allowed) (not (contains? allowed (:t (:envelope r)))))
+           (fail-ingress-res :env2-unexpected-envelope-type (:wire-version r) (:effects r) nil {:type (:t (:envelope r))})
+           :else (ok-res r (fence-wire-map (:envelope r) cur-gen net-gen) nil)))
+
+       (fail-ingress-res :wire-ingress-unknown-mode nil [] nil {:mode mode}))))
+  ([ingress-state raw-bytes ctx]
+   (let [res (admit-wire-frame raw-bytes ctx)
+         delta (:diagnostics res)
+         base (or (:diagnostics ingress-state) {:dropped 0 :causes {}})]
+     (assoc res :ingress-state
+            (assoc (if (map? ingress-state) ingress-state {})
+                   :diagnostics {:dropped (+ (long (or (:dropped base) 0)) (long (or (:dropped delta) 0)))
+                                 :causes (merge-with + (or (:causes base) {}) (:causes delta))})))))
 
 ;; =============================================================================
 ;; 7. BIP-061 Wave 2B: Shared Shell `:fx/crypto` Signing Boundary (`IShell` + `IKeyProvider`)

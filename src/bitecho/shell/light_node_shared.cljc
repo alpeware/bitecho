@@ -457,7 +457,7 @@
     envs))
 
 (def known-external-wire-effects
-  "Allowlisted wire-ingress effect kinds intentionally NOT executed by `dispatch-wire-effects!`,
+  "Allowlisted wire-ingress effect kinds intentionally handled outside `wire-effect-handlers`,
    mapped to their exact owning executor(s) per shell (Wave 14C, closes Axiom 2962 L3).
    Every kind added here MUST name its real executor(s) and is checked by the Wave 14C inventory test."
   {:diagnose {:executors ["passive diagnostic payload folded by shell/kernel telemetry collectors"]
@@ -471,36 +471,31 @@
    :http/replicate-pointer {:executors ["shell/light_node_shared.cljc execute-planned-effects-async!"]
                             :source-markers [{:path "src/bitecho/shell/light_node_shared.cljc" :contains ":http/replicate-pointer"}]}})
 
-(defn dispatch-wire-effects!
-  "Drains bounded wire-ingress effects (e.g. `:http/fetch-keybox-bundle`) via `kernel-exec/exec-effects!`.
-   Rule 5: never silently drops missing/throwing/unknown effects."
-  [effects io identity state-atom state-file event-out relay-url]
-  (if-not (seq effects)
-    {:dispatched 0 :missing-handler 0 :failed 0 :unknown-effects 0 :missing-state-atom 0}
-    (let [fetch-fn (:fetch-keybox-bundle! io)
-          bump! #(when state-atom (swap! state-atom core-infra/bump-diagnostic-counter %))
-          handlers (assoc (zipmap known-external-wire-effects (repeat (constantly nil)))
-                          :http/fetch-keybox-bundle
-                          (fn [eff]
-                            {:follow-up-events
-                             [(if fetch-fn
-                                (do (fetch-fn eff identity state-atom state-file event-out relay-url) :dispatched)
-                                (do (bump! :keybox-fetch-handler-missing) :missing-handler))]}))
-          res (kernel-exec/exec-effects!
-               effects
-               handlers
-               {:on-diagnose!
-                (fn [d]
-                  (case (:reason d)
-                    :effect-handler-threw (bump! :keybox-fetch-dispatch-failed)
-                    :unknown-effect-type (bump! :wire-effect-unknown)
-                    nil))})
-          counts (frequencies (:follow-up-events res))]
-      {:dispatched (get counts :dispatched 0)
-       :missing-handler (get counts :missing-handler 0)
-       :failed (:errors res)
-       :unknown-effects (:unknown res)
-       :missing-state-atom (if state-atom 0 (count effects))})))
+(defn wire-effect-handlers
+  "BIP-062 Wave 2: Pure handler-map builder for canonical `kernel-exec/step-and-exec!`
+   over bounded wire-ingress effects (`:http/fetch-keybox-bundle` + allowlisted external effects)."
+  [io identity state-atom state-file event-out relay-url]
+  (let [fetch-fn (:fetch-keybox-bundle! io)]
+    (assoc (zipmap (keys known-external-wire-effects) (repeat (constantly nil)))
+           :http/fetch-keybox-bundle
+           (fn [eff]
+             (if fetch-fn
+               (do (fetch-fn eff identity state-atom state-file event-out relay-url) nil)
+               (do (when state-atom
+                     (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-handler-missing))
+                   nil))))))
+
+(defn wire-effect-exec-opts
+  "BIP-062 Wave 2: Rule 5 `:on-diagnose!` options for canonical `kernel-exec/step-and-exec!`
+   over bounded wire-ingress effects (zero silent drops)."
+  [state-atom]
+  {:on-diagnose!
+   (fn [d]
+     (when state-atom
+       (case (:reason d)
+         :effect-handler-threw (swap! state-atom core-infra/bump-diagnostic-counter :keybox-fetch-dispatch-failed)
+         :unknown-effect-type (swap! state-atom core-infra/bump-diagnostic-counter :wire-effect-unknown)
+         nil)))})
 
 ;; =============================================================================
 ;; 1. Shared Envelope Routing (`route-net-envelope!`, `send-routed-envelopes!`)
@@ -846,8 +841,11 @@
                                         (fn [res]
                                           (when (:state res)
                                             (reset! state-atom (:state res)))
-                                          (when (seq (:effects res))
-                                            (dispatch-wire-effects! (:effects res) io identity state-atom state-file (:event-out conn-opts) relay-url))
+                                          (when (and state-atom (seq (:effects res)))
+                                            (kernel-exec/step-and-exec!
+                                             state-atom (fn [st _] [st (:effects res)]) :wire/effects
+                                             (wire-effect-handlers io identity state-atom state-file (:event-out conn-opts) relay-url)
+                                             (wire-effect-exec-opts state-atom)))
                                           (if (seq (:p2p-dials res))
                                             (doseq [dial-info (:p2p-dials res)]
                                               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit!
@@ -1892,8 +1890,11 @@
               (save-state-safe! io state-file state-atom))
             (doseq [ev (:stdout-events r)]
               ((:event-out io) ev))
-            (when (seq (:effects r))
-              (dispatch-wire-effects! (:effects r) io identity state-atom state-file (:event-out io) effective-relay-url))
+            (when (and state-atom (seq (:effects r)))
+              (kernel-exec/step-and-exec!
+               state-atom (fn [st _] [st (:effects r)]) :wire/effects
+               (wire-effect-handlers io identity state-atom state-file (:event-out io) effective-relay-url)
+               (wire-effect-exec-opts state-atom)))
             (when-let [dial-info (:p2p-dial r)]
               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) (:event-out io)
                                     (assoc-dial-env2-ctx dial-info identity (:opts io) effective-relay-url)))
@@ -2121,8 +2122,11 @@
                         (reset! state-atom (:state r))
                         (when (and state-file (seq (:cache-effects r)))
                           ((:execute-cache-effects! io) state-file (:cache-effects r) state-atom))
-                        (when (seq (:effects r))
-                          (dispatch-wire-effects! (:effects r) io identity state-atom state-file (:event-out opts) relay-url))
+                        (when (and state-atom (seq (:effects r)))
+                          (kernel-exec/step-and-exec!
+                           state-atom (fn [st _] [st (:effects r)]) :wire/effects
+                           (wire-effect-handlers io identity state-atom state-file (:event-out opts) relay-url)
+                           (wire-effect-exec-opts state-atom)))
                         (when (and (:p2p-dial r) (:p2p-peers-atom opts))
                           ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom opts) (:ingress-peers-atom opts)
                                                 (:mdns-atom opts) priv-bytes (:event-out opts)
@@ -3835,33 +3839,27 @@
             (let [cid (or (schema/kget evt :channel-id :stream-id) (get-in evt [:channel :id]) (get-in @ingress-peers-atom [peer-key :peer-cid] 0))]
               (upd-peer! :peer-cid cid)
               (when-let [payload (:payload evt)]
-                (let [decoded (try-nil #(if ((:bytes-pred io) payload) (fressian/decode-wire payload) payload))
-                      bind-info (hub-dispatch/unwrap-p2p-link-bind-frame decoded)
-                      v2-res (when (and (not bind-info) (map? decoded) (= 2 (:v decoded)))
-                               (env2/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true}))
-                      _ (when (and (map? v2-res) (not (:ok? v2-res)) state-atom)
-                          (let [err (:error v2-res)]
-                            (swap! state-atom
-                                   #(cond-> (update-in % [:diagnostics :env2-rejected-count] inc0)
-                                      (keyword? err) (update-in [:diagnostics err] inc0)))))
-                      v2-unwrapped (when (:ok? v2-res) (:event v2-res))
-                      inner-ev (cond
-                                 bind-info (:event bind-info)
-                                 (map? v2-unwrapped) v2-unwrapped
-                                 (and (map? decoded) (map? (:event decoded))) (:event decoded)
-                                 :else decoded)]
+                (let [cur-gen (schema/long0 (get-in @ingress-peers-atom [peer-key :bound-gen]))
+                      admitted (env2/admit-wire-frame
+                                payload
+                                (cond-> {:mode :agent-event :envelope-v2-read? true}
+                                  (pos? cur-gen) (assoc :cur-gen cur-gen)))
+                      inner-ev (:event admitted)
+                      v2-ok? (and (:ok? admitted) (map? inner-ev))
+                      bind-v2? (and v2-ok? (= :p2p-link-bind (:type inner-ev)))
+                      bind-failed? (and (not v2-ok?)
+                                        (map? payload)
+                                        (or (= :p2p-link-bind (get-in payload [:body :payload :event :type]))
+                                            (= :p2p-link-bind (or (:type payload) (get-in payload [:event :type])))))]
                   (cond
-                    bind-info
+                    (or bind-v2? bind-failed?)
                     (let [st (when state-atom @state-atom)
-                          v2-bind? (:v2? bind-info)
                           norm-sender (when (map? inner-ev) (hub-common/normalize-pubkey-hex (:sender inner-ev)))
                           sid (when (map? inner-ev) (:session-id inner-ev))
                           sess (when (and st sid) (get-in st [:sessions sid]))
                           expected-peer (when sess (hub-common/normalize-pubkey-hex (:peer sess)))
                           p2p-phase (when sess (get-in sess [:p2p :phase]))
-                          valid? (and v2-bind?
-                                      (:valid-v2? bind-info)
-                                      (map? inner-ev)
+                          valid? (and bind-v2?
                                       ((or (:verify-p2p-link-bind io) hub-msg/verify-p2p-link-bind) inner-ev)
                                       (some? sess)
                                       (= "open" (:state sess))
@@ -3878,16 +3876,15 @@
                              state-root/default-max-p2p-peers :shell/p2p-peers state-atom))
                           (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {:generation my-gen} nil nil))
                         (when state-atom
-                          (swap! state-atom
-                                 #(cond-> (core-infra/bump-diagnostic-counter % :p2p-signaling-rejected)
-                                    (not (and v2-bind? (:valid-v2? bind-info)))
-                                    (core-infra/bump-diagnostic-counter :env2-rejected-count)
-                                    (not v2-bind?)
-                                    (core-infra/bump-diagnostic-counter :env2-v1-wire-retired))))))
+                          (let [err (:error admitted)]
+                            (swap! state-atom
+                                   #(cond-> (core-infra/bump-diagnostic-counter % :p2p-signaling-rejected)
+                                      (not v2-ok?) (core-infra/bump-diagnostic-counter :env2-rejected-count)
+                                      (keyword? err) (core-infra/bump-diagnostic-counter err)))))))
 
-                    (and (map? inner-ev) (= :query-chain-state (schema/kget inner-ev :type :bitecho/type)))
+                    (and v2-ok? (= :query-chain-state (schema/kget inner-ev :type :bitecho/type)))
                     (let [st (if state-atom @state-atom {})
-                          target-pk (or (:pubkey inner-ev) (:agent-pubkey decoded) (:pubkey st) (:pubkey-hex identity))
+                          target-pk (or (:pubkey inner-ev) (:pubkey st) (:pubkey-hex identity))
                           fin-ep (long (or (get-in st [:account :finalized-epoch]) (:epoch st) 0))
                           bal (schema/long0 (get-in st [:account :balance]))
                           spend (long (or (get-in st [:account :spendable]) bal 0))
@@ -3907,18 +3904,26 @@
                     :else
                     (when state-atom
                       (let [st @state-atom
-                            st-rej (+ (schema/long0 (get-in st [:diagnostics :p2p-signaling-rejected]))
-                                      (schema/long0 (get-in st [:diagnostics :broadcast-rejected])))
-                            res (hub-dispatch/handle-wire-payload
-                                 st payload (:privkey-bytes identity)
-                                 {:transport-ip ((:node-transport-ip io) peer-node)
-                                  :now-ms (now-ms)})
+                            _ (when (and (not v2-ok?) (keyword? (:error admitted)))
+                                (swap! state-atom
+                                       #(-> %
+                                            (update-in [:diagnostics :env2-rejected-count] inc0)
+                                            (update-in [:diagnostics (:error admitted)] inc0))))
+                            st1 @state-atom
+                            st-rej (+ (schema/long0 (get-in st1 [:diagnostics :p2p-signaling-rejected]))
+                                      (schema/long0 (get-in st1 [:diagnostics :broadcast-rejected])))
+                            res (if v2-ok?
+                                  (hub-dispatch/handle-wire-payload
+                                   st1 (:envelope admitted) (:privkey-bytes identity)
+                                   {:transport-ip ((:node-transport-ip io) peer-node)
+                                    :now-ms (now-ms)})
+                                  {:state st1})
                             cache-effs (:cache-effects res)
                             new-st (:state res)
                             new-rej (+ (schema/long0 (get-in new-st [:diagnostics :p2p-signaling-rejected]))
                                        (schema/long0 (get-in new-st [:diagnostics :broadcast-rejected])))]
                         (when (and (<= new-rej st-rej)
-                                   (map? inner-ev)
+                                   v2-ok?
                                    (contains? #{:p2p-offer :p2p-answer :p2p-broadcast :p2p-hub-relay :sealed-message :session-ack}
                                               (schema/kget inner-ev :type :bitecho/type)))
                           (when-let [norm-sender (hub-common/normalize-pubkey-hex (:sender inner-ev))]
@@ -3933,8 +3938,11 @@
                         (when (and event-out (seq (:stdout-events res)))
                           (doseq [ev (:stdout-events res)] (event-out ev)))
                         (when (seq (:effects res))
-                          (dispatch-wire-effects! (:effects res) io identity state-atom state-file event-out
-                                                  (or (:relay-url opts) (:relay-url @state-atom))))
+                          (kernel-exec/step-and-exec!
+                           state-atom (fn [s _] [s (:effects res)]) :wire/effects
+                           (wire-effect-handlers io identity state-atom state-file event-out
+                                                 (or (:relay-url opts) (:relay-url @state-atom)))
+                           (wire-effect-exec-opts state-atom)))
                         (when-let [dial-info (:p2p-dial res)]
                           (let [conn-val (when (atom-instance? conn-atom) @conn-atom)]
                             ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out

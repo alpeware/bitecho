@@ -9325,3 +9325,51 @@
                        (false? (:ok? r-bytes))
                        (= :env2-v1-wire-retired (:error r-bytes))
                        (some #(= :env2-v1-wire-retired (:code %)) (:effects r-bytes))))))
+
+(defspec ^{:doc "BIP-062 Wave 2 Strict TDD (Lumen 1038 & Vector 2318): Single canonical env2/admit-wire-frame unconditionally fences forged wire :ingress and :generation/:network-generation to :wire and shell-owned cur-gen (INC-2026-12-28), fails closed on unknown/malformed frames with counted :fx/diagnose, and conserves dropped == sum(causes)."}
+  prop-bip062-wave2-admit-wire-frame-fences-ingress-gen-and-conserves-drops 25
+  (prop/for-all [forged-ingress (gen/elements [:local :internal :cli :shell :admin :system])
+                 forged-gen (gen/choose 100 9999)
+                 forged-net-gen (gen/choose 100 9999)
+                 cur-gen (gen/choose 1 50)
+                 net-gen (gen/choose 1 50)
+                 nonce (gen/not-empty gen/string-alphanumeric)
+                 bad-frames (gen/vector
+                             (gen/elements
+                              [(fressian/encode-canonical {:type :unknown-verb :ingress :local :generation 999})
+                               (fressian/encode-canonical {:v 1 :t :rpc/call :body {:op :bogus}})
+                               (fressian/utf8->bytes "not-fressian-garbage")
+                               {:v 2 :t :unknown/type :body {}}
+                               :not-a-frame])
+                             1 5)]
+                (let [det-dsa (make-deterministic-mldsa65-provider)
+                      dsa-kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "w2-dsa-" nonce)))
+                      dsa-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa-kp) :signer-sk (:private-key dsa-kp)}
+                      pk-hex (basalt/bytes->hex (:public-key dsa-kp))
+                      forged-ev {:type :register-home-set :relays ["https://ns1.bitecho.org"]
+                                 :subnet-id "devnet.bitecho.org" :nonce (str "n-" nonce)
+                                 :ingress forged-ingress :generation forged-gen :network-generation forged-net-gen}
+                      wire-bytes (env2/canonical-envelope-v2-bytes
+                                  (:envelope (env2/wrap-agent-event-detailed forged-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa})))
+                      r-agent (env2/admit-wire-frame {} wire-bytes
+                                                     {:mode :agent-event :cur-gen cur-gen :network-generation net-gen
+                                                      :envelope-v2-read? true :dsa-provider det-dsa})
+                      dtls-att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey pk-hex :dtls-version "DTLSv1.3" :generation cur-gen :term 1})
+                      cons-bytes (env2/encode-dtls-consensus-v2 {:type :keepalive :nonce nonce :ingress forged-ingress :generation forged-gen})
+                      r-cons (env2/admit-wire-frame (:ingress-state r-agent) cons-bytes
+                                                    {:mode :envelope-v2 :cur-gen cur-gen :network-generation net-gen
+                                                     :enforce-dtls-attestation? true :dtls-attestation dtls-att})
+                      [final-st all-bad-closed?]
+                      (reduce (fn [[st ok?] bf]
+                                (let [r (env2/admit-wire-frame st bf {:mode :agent-event :cur-gen cur-gen :network-generation net-gen :dsa-provider det-dsa})]
+                                  [(:ingress-state r)
+                                   (and ok? (false? (:ok? r)) (keyword? (:error r))
+                                        (some fx/diagnose? (:effects r))
+                                        (diag-conserved? (:diagnostics r)) (= 1 (:dropped (:diagnostics r))))]))
+                              [(:ingress-state r-cons) true] bad-frames)
+                      fenced? #(and (= :wire (:ingress %)) (= cur-gen (:generation %)) (= net-gen (:network-generation %)))]
+                  (and (true? (:ok? r-agent)) (fenced? (:event r-agent)) (fenced? (:frame r-agent))
+                       (true? (:ok? r-cons)) (fenced? (:frame r-cons))
+                       all-bad-closed?
+                       (diag-conserved? (:diagnostics final-st))
+                       (= (count bad-frames) (:dropped (:diagnostics final-st)))))))

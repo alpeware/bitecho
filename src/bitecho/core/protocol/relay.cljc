@@ -1422,9 +1422,10 @@
           (reject! :payload-too-large :too-large {:size payload-size :max (min max-payload max-total)})
 
           :else
-          (let [inbound (env2/decode-envelope-v2-wire
+          (let [inbound (env2/admit-wire-frame
                          wire-bytes
-                         {:envelope-v2-read? (boolean (get state :envelope-v2-read? true))
+                         {:mode :envelope-v2
+                          :envelope-v2-read? (boolean (get state :envelope-v2-read? true))
                           :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
                           :channel :http
                           :allow-v0? false})
@@ -1432,27 +1433,15 @@
                          (:envelope inbound))
                 v2-ok? (map? v2-env)
                 v2-ev (when v2-ok?
-                        (let [body (:body v2-env)
-                              sender (:verified-sender inbound)
-                              sub (or (:subnet body) (:subnet v2-env))
-                              base {:sender sender :envelope-version 2}]
-                          (case (:t v2-env)
-                            :rpc/call (if (= :bitecho.env2/agent-event (:op body))
-                                        (when-let [ev (get-in body [:payload :event])]
-                                          (cond-> (merge ev base) (and (nil? (:subnet-id ev)) sub) (assoc :subnet-id sub)))
-                                        (cond-> (assoc base :type :rpc-req :op (:op body) :payload (:payload body)) sub (assoc :subnet-id sub)))
-                            :gossip/msg (if (= :receive-gossip (:kind body))
-                                          (assoc base :type :receive-gossip :subnet-id sub :message (:body body) :from sender)
-                                          (merge (select-keys body [:body :msg-id :seq :burn-amount]) base {:type :broadcast :subnet-id sub :from sender}))
-                            :session/msg (assoc base :type (if (contains? env2/valid-session-msg-kinds (:kind body)) (:kind body) :session-msg))
-                            (assoc base :type (:t v2-env) :subnet-id sub))))
+                        (or (env2/project-v2-agent-event v2-env (:verified-sender inbound))
+                            {:sender (:verified-sender inbound) :envelope-version 2
+                             :type (:t v2-env) :subnet-id (or (:subnet (:body v2-env)) (:subnet v2-env))}))
                 plane3-snap? (and (map? raw-env) (= :chain-state-snapshot (or (:type raw-env) (:bitecho/type raw-env))))
                 in-err (:error inbound)
                 v1-retired? (and (not plane3-snap?) (not (:ok? inbound)) (= :env2-v1-wire-retired in-err))
                 v2-failed? (and (not plane3-snap?) (not (:ok? inbound)) (not v1-retired?)
                                 (or (= 2 (:wire-version inbound))
-                                    (and (keyword? in-err)
-                                         (or (str/starts-with? (name in-err) "env2-") (str/starts-with? (name in-err) "pqc-")))))
+                                    (and (keyword? in-err) (boolean (re-find #"^(?:env2|pqc)-" (name in-err))))))
                 bounds-err? #{:wire-bounds-exceeded :wire-size-exceeded :wire-depth-exceeded
                               :wire-nodes-exceeded :wire-collection-len-exceeded :wire-decompressed-size-exceeded}
                 outer-b-err (when (and (not plane3-snap?) (not (:ok? inbound)))

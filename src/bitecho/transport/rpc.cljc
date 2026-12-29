@@ -1769,7 +1769,7 @@
   "BIP-062 Wave 1: Strictly decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes fail-closed."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [{:keys [ok? envelope]} (env2/decode-envelope-v2-wire raw-bytes env2/consensus-wire-decode-opts)
+    (let [{:keys [ok? envelope]} (env2/admit-wire-frame raw-bytes (assoc env2/consensus-wire-decode-opts :mode :rpc-reply))
           res (when (and ok? (= :rpc/reply (:t envelope)))
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
@@ -1792,13 +1792,12 @@
   ([raw-env rpc-ctx {:keys [async?] :as opts}]
    (let [raw-input (normalize-relay-rpc-input raw-env)
          net-uri (or (:net-uri opts) (:network-uri rpc-ctx) (:net-uri rpc-ctx))
-         unwrap-opts (cond-> (assoc (or opts {}) :channel :http
-                                    :envelope-v2-read? (boolean (if (contains? opts :envelope-v2-read?)
-                                                                  (:envelope-v2-read? opts)
-                                                                  (get rpc-ctx :envelope-v2-read? true))))
-                       net-uri (assoc :net-uri net-uri))
+         ev2-read? (boolean (if (contains? opts :envelope-v2-read?) (:envelope-v2-read? opts) (get rpc-ctx :envelope-v2-read? true)))
          u-res (when (some? raw-input)
-                 (env2/unwrap-authenticated-agent-event-detailed raw-input unwrap-opts))
+                 (env2/admit-wire-frame
+                  raw-input
+                  (cond-> (assoc (or opts {}) :mode :agent-event :channel :http :envelope-v2-read? ev2-read?)
+                    net-uri (assoc :net-uri net-uri))))
          inner (when (:ok? u-res) (:event u-res))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        (cond-> {:handled? false}

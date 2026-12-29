@@ -64,7 +64,7 @@
       (and (= 2 (:v decoded))
            (= :bitecho.env2/agent-event (get-in decoded [:body :op]))
            (= :p2p-link-bind (get-in decoded [:body :payload :event :type])))
-      (let [u-res (env2/unwrap-authenticated-agent-event-detailed decoded {:envelope-v2-read? true})
+      (let [u-res (env2/admit-wire-frame decoded {:mode :agent-event :envelope-v2-read? true})
             u (:event u-res)
             ok? (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))]
         (cond-> {:v2? true :valid-v2? ok? :event (when ok? u) :effects (:effects u-res)}

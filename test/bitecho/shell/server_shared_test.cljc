@@ -5426,24 +5426,28 @@
         (is (= 1 (get-in @st-a [:diagnostics :p2p-peer-closed])))))))
 
 (deftest test-dispatch-wire-effects-unknown-and-nil-state-atom
-  (testing "counts genuinely unknown effects, skips passive diagnose, and reports missing state-atom"
+  (testing "wire-effect-handlers + kernel-exec/exec-effects! counts unknown effects, skips passive diagnose, and handles nil state-atom safely"
     (let [st-a (atom (hub-pers/init-light-state {:pubkey-hex self-pk} {}))
-          res1 (ln-shared/dispatch-wire-effects!
+          dispatched (atom 0)
+          res1 (kernel-exec/exec-effects!
                 [{:fx/type :fx/diagnose :code :info-only :reason :info-only}
                  {:fx/type :fx/diagnose :reason :passive}
                  {:effect :http/mystery-effect}
                  {:fx/type :fx/send :op :http/fetch-keybox-bundle :subnet-id "chat/team" :key-epoch 2}]
-                {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] nil)}
-                {:pubkey-hex self-pk} st-a nil nil "https://bitecho.org/relay/v1")
-          res-nil (ln-shared/dispatch-wire-effects!
+                (ln-shared/wire-effect-handlers
+                 {:fetch-keybox-bundle! (fn [_ _ _ _ _ _] (swap! dispatched inc))}
+                 {:pubkey-hex self-pk} st-a nil nil "https://bitecho.org/relay/v1")
+                (ln-shared/wire-effect-exec-opts st-a))
+          res-nil (kernel-exec/exec-effects!
                    [{:fx/type :fx/send :op :http/fetch-keybox-bundle :subnet-id "chat/team" :key-epoch 2}]
-                   {} {:pubkey-hex self-pk} nil nil nil "https://bitecho.org/relay/v1")]
-      (is (= 1 (:dispatched res1)))
-      (is (= 1 (:unknown-effects res1)))
-      (is (= 0 (:missing-handler res1)))
+                   (ln-shared/wire-effect-handlers
+                    {} {:pubkey-hex self-pk} nil nil nil "https://bitecho.org/relay/v1")
+                   (ln-shared/wire-effect-exec-opts nil))]
+      (is (= 1 @dispatched))
+      (is (= 1 (:unknown res1)))
+      (is (= 0 (:errors res1)))
       (is (= 1 (get-in @st-a [:diagnostics :wire-effect-unknown])))
-      (is (= 1 (:missing-state-atom res-nil)))
-      (is (= 1 (:missing-handler res-nil))))))
+      (is (= 0 (:errors res-nil))))))
 
 (deftest test-exec-subscribe-subnets-zero-silent-drops
   (testing "rejects legacy global, counts blank input, preserves cross-subnet subscribe with warning and keybox status"
@@ -10027,21 +10031,25 @@
           st-atom (atom (:state r-miss))
           ev-atom (atom [])
           dispatched-atom (atom [])]
-      (ln-shared/dispatch-wire-effects!
-       (:effects r-miss)
-       {:fetch-keybox-bundle!
-        (fn [eff id sa _sf eo rurl]
-          (swap! dispatched-atom conj [eff id rurl])
-          (let [res (atom nil)]
-            (swap! sa (fn [s]
-                        (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome
-                                 s eff {:ok? true :bundle bundle :verify-opts verify-opts})]
-                          (reset! res c)
-                          (:state c))))
-            (doseq [ev (:stdout-events @res)]
-              (eo ev))))}
-       {:pubkey-hex (:pubkey-hex recv-ed) :kem-member-keys member-keys}
-       st-atom nil #(swap! ev-atom conj %) "https://devnet.bitecho.org")
+      (kernel-exec/step-and-exec!
+       st-atom
+       (fn [s _] [s (:effects r-miss)])
+       :wire/effects
+       (ln-shared/wire-effect-handlers
+        {:fetch-keybox-bundle!
+         (fn [eff id sa _sf eo rurl]
+           (swap! dispatched-atom conj [eff id rurl])
+           (let [res (atom nil)]
+             (swap! sa (fn [s]
+                         (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome
+                                  s eff {:ok? true :bundle bundle :verify-opts verify-opts})]
+                           (reset! res c)
+                           (:state c))))
+             (doseq [ev (:stdout-events @res)]
+               (eo ev))))}
+        {:pubkey-hex (:pubkey-hex recv-ed) :kem-member-keys member-keys}
+        st-atom nil #(swap! ev-atom conj %) "https://devnet.bitecho.org")
+       (ln-shared/wire-effect-exec-opts st-atom))
       (is (= 1 (count @dispatched-atom)))
       (is (= "dispatch-ok" (get-in @st-atom [:broadcast-inbox 0 :text])))
       (is (= "broadcast-received" (get-in @ev-atom [0 "event"]))))))
