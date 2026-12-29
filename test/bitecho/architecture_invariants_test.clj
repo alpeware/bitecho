@@ -42,12 +42,13 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-062 Wave 3: unbounded-wire-decodes 49->0)."
+   (zero slack, monotonic — tightened in BIP-063 Wave 1: legacy-effect-shapes 438->434,
+   fx-op-pairs 137->136)."
   {:max-zero-caller-primitives 6
    :max-mutable-cells 247
    :max-effect-executors-broad 73
-   :max-legacy-effect-shapes 438
-   :max-fx-op-pairs 137
+   :max-legacy-effect-shapes 434
+   :max-fx-op-pairs 136
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 253

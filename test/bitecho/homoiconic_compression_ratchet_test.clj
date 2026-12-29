@@ -50,23 +50,23 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-062 Wave 3 re-baseline:
-   P6 bounded decode sweep eliminated all 49 remaining unbounded `fressian/decode-wire`
-   calls across prod `src/bitecho/` via `fressian/decode-wire-bounded` and
-   `fressian/decode-local-persistence-wire`; tightened :max-total-sexprs 330998->330961,
-   :max-sexprs-per-cap 8073.2->8072.3, :max-shell-node-full-sexprs 21459->21457,
-   :min-defspec-share 0.32869->0.32892; exact zero-slack ceilings for Wave 3). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-063 Wave 1 re-baseline:
+   P7 plugin_rpc + node_main cutover onto `rpc/pipeline` & deleted duplicate `:applied-req-ids`
+   ring; tightened :max-total-sexprs 330959->330950, :max-sexprs-per-cap 8072.3->8072.0,
+   :min-cljc-share 0.787822->0.787828, :max-shell-total-sexprs 103287->103283,
+   :max-shell-node-light-sexprs 26362->26358, :min-defspec-share 0.32916->0.32939;
+   exact zero-slack ceilings for Wave 1). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 330959
-   :max-sexprs-per-cap 8072.3
-   :min-cljc-share 0.787822
+   :max-total-sexprs 330950
+   :max-sexprs-per-cap 8072.0
+   :min-cljc-share 0.787828
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-062 Wave 3B; zero slack)
-   :max-shell-total-sexprs 103287
+   ;; P4: Per-target shell s-exprs (BIP-063 Wave 1; zero slack)
+   :max-shell-total-sexprs 103283
    :max-shell-browser-sexprs 23252
-   :max-shell-node-light-sexprs 26362
+   :max-shell-node-light-sexprs 26358
    :max-shell-jvm-light-sexprs 7925
    :max-shell-node-full-sexprs 21457
    :max-shell-jvm-full-sexprs 11435
@@ -86,7 +86,7 @@
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
    :max-reachable-browser 103
-   :max-reachable-node-light 102
+   :max-reachable-node-light 103
    :max-reachable-node-full 113
    :max-reachable-jvm-light 120
    :max-forbidden-browser 0
@@ -94,14 +94,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-062 Wave 3)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-063 Wave 1)
    :max-test-files 280
-   :max-test-sexprs 343314
-   :max-test-prod-sexpr-ratio 1.037331
+   :max-test-sexprs 343756
+   :max-test-prod-sexpr-ratio 1.038695
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.32916})
+   :min-defspec-share 0.32939})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

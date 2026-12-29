@@ -13,6 +13,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.cli :as cli]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [clojure.test :refer [deftest is testing]]
@@ -279,9 +280,9 @@
                      :now-ms 1000})
           spec1 (plugin-rpc/resolve-plugin-service-spec (get-in reg1 [:plugins "echo-calc" :active])
                                                         {:price-ech 25 :settlement-mode :burn})
-          gw0 (gw/init-gateway-state {:provider-principal prov-hex :provider-privkey (:private prov-kp)})
+          gw0 (pipeline/init-pipeline-state {:provider-principal prov-hex :signing-configured? true :role :light-node})
           gw-reloaded (plugin-rpc/register-reloaded-plugins-in-gateway gw0 reg1)
-          reloaded-spec (get-in gw-reloaded [:gateway :services "echo-calc"])
+          reloaded-spec (get-in gw-reloaded [:gateway :registry :services "echo-calc"])
           ;; Upgrade to v2 with a different override, then rollback -> restores v1 override!
           [reg2 _] (plugin-rpc/transition-plugin-registry
                     reg1

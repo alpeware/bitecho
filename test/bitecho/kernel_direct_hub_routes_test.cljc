@@ -3937,7 +3937,7 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest plugin-rpc-stale-service-gen-fressian-and-skip-idempotency-test
-  (testing "Stale :service-generation fails closed leaving live slot intact; :skip-idempotency? keeps paid single-authority"
+  (testing "Stale :service-generation fails closed leaving live slot intact; plugin_rpc keeps zero duplicate :applied-req-ids ring"
     (let [b-a (make-plugin-bundle {:service-id "svc-a" :version 1})
           r0 (install-and-enable (prpc/init-plugin-registry {}) b-a)
           [r1 fx1] (prpc/transition-plugin-registry
@@ -3946,7 +3946,6 @@
                         :sender pk-caller-1
                         :member-subnets #{"bitecho.org/dev"}
                         :req-id "paid-1"
-                        :skip-idempotency? true
                         :payload {:b 2 :a 1}
                         :now-ms 1000})
           ex1 (first (filter #(= :execute-plugin-invoke (:op %)) fx1))
@@ -3961,7 +3960,7 @@
                                   :ok? true
                                   :data {:bad true}
                                   :now-ms 1010})
-          ;; Valid completion with :skip-idempotency? true commits ZERO entries into :applied-req-ids!
+          ;; Valid completion stores ZERO entries in plugin_rpc (idempotency lives in rpc/pipeline)!
           [r2 fx2] (prpc/transition-plugin-registry
                     r-stale {:type :complete-invoke
                              :service-id "svc-a"
@@ -3975,7 +3974,7 @@
           audit2 (first (filter #(= :audit (:op %)) fx2))]
       (is (= :stale-generation-ignored (:reason (first (filter #(= :fx/diagnose (:fx/type %)) fx-stale)))))
       (is (some? (get-in r-stale [:plugins "svc-a" :in-flight])))
-      (is (empty? (get-in r2 [:plugins "svc-a" :applied-req-ids])))
+      (is (not (contains? (get-in r2 [:plugins "svc-a"]) :applied-req-ids)))
       ;; Canonical Fressian result-sha256 is key-order invariant
       (is (= (:result-sha256 audit2)
              (registry/canonical-payload-sha256 {:ok? true :data {:x 1 :y 2}}))))))
@@ -9434,3 +9433,148 @@
                                     "\n  DTLS Fingerprint: 95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B\n  ICE Credentials: ufrag=1ec0ae74 pwd=d928f1aac56a0d6e6fdda551\n")]
                   (and (= proof (:principal-proof (boot-codec/parse-bootstrap-descriptor desc-txt)))
                        (= proof (:principal-proof (hub-fed/parse-bootstrap-descriptor-pure desc-txt)))))))
+
+(defspec ^{:doc "BIP-063 Wave 1 (Lumen 1043 #1 & Axiom 3481): rpc/pipeline :channel-hwm is strictly monotonic and advances ONLY after durable WAL save (complete-wal-write + replay-wal-lines across crash/restart, zero regression / double-spend on crash-before-save), and plugin RPC calls deduplicate repeated req-ids via pipeline's :committed-receipts / :idempotency-ring with zero :applied-req-ids ring in plugin_rpc."}
+  prop-bip063-wave1-pipeline-hwm-monotonic-commit-after-save-and-plugin-idempotency 25
+  (prop/for-all [price (gen/choose 1 40)
+                 steps (gen/vector (gen/elements [:commit :crash-before-save]) 2 5)
+                 val-n (gen/choose 1 999)]
+                (let [prov (crypto/generate-keypair)
+                      caller (crypto/generate-keypair)
+                      prov-hex (fressian/bytes->hex (:public prov))
+                      caller-hex (fressian/bytes->hex (:public caller))
+                      prov-sign-fn #(crypto/sign (:private prov) %)
+                      b-paid (make-plugin-bundle {:service-id "svc-paid" :version 1})
+                      b-free (make-plugin-bundle {:service-id "svc-free" :version 1})
+                      r0 (prpc/init-plugin-registry {:allow-paid-billing? true})
+                      [r1 _] (prpc/transition-plugin-registry
+                              r0 {:type :install-plugin :manifest-bytes (:manifest-bytes b-paid)
+                                  :expected-manifest-cid (:manifest-cid b-paid) :source-bytes (:source-bytes b-paid)
+                                  :expected-authority pk-auth-1 :actual-authority pk-auth-1
+                                  :operator-policy {:granted-capabilities #{:cap/none}
+                                                    :caller-policy {:required-subnet "bitecho.org/dev"}}
+                                  :pricing-override {:price-ech price :settlement-mode :escrow
+                                                     :recipient-principal prov-hex}
+                                  :now-ms 1000})
+                      [r2 _] (prpc/transition-plugin-registry r1 {:type :enable-plugin :service-id "svc-paid" :now-ms 1001})
+                      [r3 _] (prpc/transition-plugin-registry
+                              r2 {:type :install-plugin :manifest-bytes (:manifest-bytes b-free)
+                                  :expected-manifest-cid (:manifest-cid b-free) :source-bytes (:source-bytes b-free)
+                                  :expected-authority pk-auth-1 :actual-authority pk-auth-1
+                                  :operator-policy {:granted-capabilities #{:cap/none}
+                                                    :caller-policy {:required-subnet "bitecho.org/dev"}}
+                                  :now-ms 1002})
+                      [r4 _] (prpc/transition-plugin-registry r3 {:type :enable-plugin :service-id "svc-free" :now-ms 1003})
+                      no-plugin-idemp-ring? (and (not (contains? (get-in r4 [:plugins "svc-paid"]) :applied-req-ids))
+                                                 (not (contains? (get-in r4 [:plugins "svc-paid"]) :applied-order))
+                                                 (not (contains? (get-in r4 [:plugins "svc-free"]) :applied-req-ids))
+                                                 (not (contains? (get-in r4 [:plugins "svc-free"]) :applied-order)))
+                      init-opts {:provider-principal prov-hex :signing-configured? true :role :light-node}
+                      p0 (pipeline/init-pipeline-state init-opts)
+                      {:keys [gateway]} (prpc/register-reloaded-plugins-in-gateway p0 r4)
+                      paid-svc (registry/lookup-service (:registry gateway) "svc-paid")
+                      free-svc (registry/lookup-service (:registry gateway) "svc-free")
+                      ch-id "esc-w1-hwm"
+                      raw-cap (* price 20)
+                      make-paid-req (fn [req-id seq-n payload]
+                                      (let [q {:schema gw/quote-schema :service-id "svc-paid" :op :plugin.svc-paid/run
+                                               :manifest-cid (:manifest-cid paid-svc)
+                                               :descriptor-hash (:descriptor-hash paid-svc)
+                                               :pricing-model :flat :max-price-ech price
+                                               :settlement-mode :escrow :recipient-principal (:recipient-principal paid-svc)
+                                               :quoted-epoch 10 :quote-expires-epoch 50}
+                                            psha (registry/canonical-payload-sha256 payload)
+                                            ca (gw/sign-caller-auth (:private caller)
+                                                                    {:channel-id ch-id :seq seq-n :holder caller-hex
+                                                                     :recipient-principal (:recipient-principal paid-svc)
+                                                                     :settlement-mode :escrow :max-price-ech price
+                                                                     :quote-hash (gw/compute-quote-hash q)
+                                                                     :req-id req-id :payload-sha256 psha})]
+                                        {:sender caller-hex :service-id "svc-paid" :op :plugin.svc-paid/run
+                                         :req-id req-id :payload payload :now-ms (+ 2000 (* 100 seq-n)) :current-epoch 10
+                                         :channel-id ch-id :channel-raw-cap raw-cap :channel-spent 0 :channel-expiry-epoch 500
+                                         :payment {:dac-id ch-id :voucher-nonce req-id :max-price-ech price
+                                                   :quote-binding q :caller-auth ca}}))]
+                  (if-not (and no-plugin-idemp-ring? (map? paid-svc) (map? free-svc))
+                    false
+                    (let [;; Part 1: Paid calls with commit vs crash-before-WAL-save + replay-wal-lines
+                          {:keys [wal-lines ok? last-committed-req last-seq last-spent]}
+                          (reduce
+                           (fn [{:keys [st wal-lines seq-n ok? last-committed-req last-seq last-spent]} mode]
+                             (let [req-id (str "paid-" seq-n)
+                                   req (make-paid-req req-id seq-n {:v (+ val-n seq-n)})
+                                   hwm-before (get-in st [:channel-hwm ch-id])
+                                   [st1 fx1] (pipeline/admit-call st req)
+                                   res-wal (first (filter #(= :wal-append-fsync (:op %)) fx1))
+                                   lid (:lease-id res-wal)
+                                   hwm-after-admit (get-in st1 [:channel-hwm ch-id])
+                                   [st2 fx2] (pipeline/complete-wal-write st1 {:lease-id lid :kind :reserve :ok? true})
+                                   exec-fx (first (filter #(= :fx/exec (:fx/type %)) fx2))
+                                   hwm-after-res (get-in st2 [:channel-hwm ch-id])
+                                   [st3 fx3] (pipeline/complete-execution
+                                              st2 {:lease-id lid
+                                                   :lease-generation (:lease-generation exec-fx)
+                                                   :service-generation (:service-generation exec-fx)
+                                                   :ok? true :result {:echo seq-n}
+                                                   :now-ms (+ 2010 (* 100 seq-n)) :current-epoch 10
+                                                   :provider-sign-fn prov-sign-fn})
+                                   com-wal (first (filter #(= :wal-append-fsync (:op %)) fx3))
+                                   hwm-before-save (get-in st3 [:channel-hwm ch-id])
+                                   wal-ok? (= :commit mode)
+                                   [st4 _] (pipeline/complete-wal-write st3 {:lease-id lid :kind :commit :ok? wal-ok?})
+                                   hwm-after-save (get-in st4 [:channel-hwm ch-id])
+                                   cur-seq (long (or (:seq hwm-after-save) 0))
+                                   cur-spent (long (or (:spent hwm-after-save) 0))
+                                   step-ok? (and (some? res-wal) (some? exec-fx) (some? com-wal)
+                                                 ;; HWM NEVER advances before durable WAL save!
+                                                 (= hwm-before hwm-after-admit hwm-after-res hwm-before-save)
+                                                 (if wal-ok?
+                                                   (and (> cur-seq last-seq)
+                                                        (= cur-spent (+ last-spent price)))
+                                                   ;; Crash before WAL save: ZERO HWM advance!
+                                                   (= hwm-before hwm-after-save)))]
+                               {:st st4
+                                :wal-lines (cond-> (conj wal-lines (pr-str (:record res-wal)))
+                                             wal-ok? (conj (pr-str (:record com-wal))))
+                                :seq-n (inc seq-n)
+                                :ok? (and ok? step-ok?)
+                                :last-committed-req (if wal-ok? req last-committed-req)
+                                :last-seq (if wal-ok? cur-seq last-seq)
+                                :last-spent (if wal-ok? cur-spent last-spent)}))
+                           {:st gateway :wal-lines [] :seq-n 1 :ok? true :last-committed-req nil :last-seq 0 :last-spent 0}
+                           steps)
+                          ;; Crash/restart replay via pipeline/replay-wal-lines
+                          replayed (:state (pipeline/replay-wal-lines init-opts wal-lines 99999))
+                          replayed-reg (:gateway (prpc/register-reloaded-plugins-in-gateway replayed r4))
+                          rep-hwm (get-in replayed-reg [:channel-hwm ch-id])
+                          replay-hwm-ok? (= {:seq last-seq :spent last-spent}
+                                            {:seq (long (or (:seq rep-hwm) 0))
+                                             :spent (long (or (:spent rep-hwm) 0))})
+                          paid-dedup-ok? (if-not last-committed-req
+                                           true
+                                           (let [[_ fx-rep] (pipeline/admit-call replayed-reg last-committed-req)
+                                                 s-fx (first (filter #(= :fx/send (:fx/type %)) fx-rep))]
+                                             (and (true? (:idempotent-replay? s-fx))
+                                                  (some? (:settlement-receipt s-fx)))))
+                          ;; Part 2: Free plugin idempotency via pipeline's :idempotency-ring
+                          free-req {:sender caller-hex :service-id "svc-free" :op :plugin.svc-free/run
+                                    :req-id "free-1" :payload {:x val-n} :now-ms 3000 :current-epoch 10}
+                          [fp1 ffx1] (pipeline/admit-call gateway free-req)
+                          fexec (first (filter #(= :fx/exec (:fx/type %)) ffx1))
+                          [fp2 _] (pipeline/complete-execution
+                                   fp1 {:lease-id (:lease-id fexec)
+                                        :lease-generation (:lease-generation fexec)
+                                        :service-generation (:service-generation fexec)
+                                        :ok? true :result {:out val-n} :now-ms 3010 :current-epoch 10})
+                          [_ ffx-dup] (pipeline/admit-call fp2 free-req)
+                          fsend-dup (first (filter #(= :fx/send (:fx/type %)) ffx-dup))
+                          [_ ffx-tamper] (pipeline/admit-call fp2 (assoc free-req :payload {:x (inc val-n)}))
+                          fdiag-tamper (first (filter fx/diagnose? ffx-tamper))]
+                      (and ok?
+                           replay-hwm-ok?
+                           paid-dedup-ok?
+                           (some? fexec)
+                           (= 1 (count (:idempotency-ring fp2)))
+                           (true? (:idempotent-replay? fsend-dup))
+                           (= {:out val-n} (:result fsend-dup))
+                           (= :rpc-idempotency-payload-mismatch (:code fdiag-tamper))))))))

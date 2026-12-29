@@ -14,6 +14,7 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.transport.plugin-rpc :as prpc]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -313,33 +314,30 @@
                         :now-ms 1012})
           _ (is (some #(= :send-peer-rpc-res (:op %)) fx4))
           _ (is (= {:counter 1} (get-in s4 [:plugins "echo-calc" :kv-state])))
-          ;; Retry 1: same caller, same op, same req-id, SAME payload -> returns cached response!
-          [s5 fx5] (prpc/transition-plugin-registry
-                    s4 {:type :admit-invoke
-                        :sender pk-caller-1
-                        :member-subnets #{"bitecho.org/dev"}
-                        :op :plugin.echo-calc/set
-                        :req-id "req-1"
-                        :payload {:n 10}
-                        :now-ms 1020})
-          cached-fx (first (filter #(= :return-cached-plugin-response (:op %)) fx5))
+          _ (is (not (contains? (get-in s4 [:plugins "echo-calc"]) :applied-req-ids)))
+          ;; BIP-063 Wave 1: completed-invocation idempotency is single-authority in rpc/pipeline!
+          p0 (:gateway (prpc/register-reloaded-plugins-in-gateway (pipeline/init-pipeline-state {:role :light-node}) s4))
+          [p1 pfx1] (pipeline/admit-call p0 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
+                                             :req-id "req-1" :payload {:n 10} :now-ms 1010 :current-epoch 1})
+          pexec1 (first (filter #(= :fx/exec (:fx/type %)) pfx1))
+          [p2 _] (pipeline/complete-execution p1 {:lease-id (:lease-id pexec1)
+                                                  :lease-generation (:lease-generation pexec1)
+                                                  :service-generation (:service-generation pexec1)
+                                                  :ok? true :result {:saved 10} :now-ms 1012 :current-epoch 1})
+          ;; Retry 1: same caller, same op, same req-id, SAME payload -> returns cached response via pipeline!
+          [_ pfx-dup] (pipeline/admit-call p2 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
+                                               :req-id "req-1" :payload {:n 10} :now-ms 1020 :current-epoch 1})
+          cached-fx (first (filter #(and (= :fx/send (:fx/type %)) (true? (:idempotent-replay? %))) pfx-dup))
           _ (is (some? cached-fx))
-          _ (is (= {:saved 10} (get-in cached-fx [:cached-response :data])))
+          _ (is (= {:saved 10} (:result cached-fx)))
           ;; Retry 2 (Axiom M1): same caller/service/op/req-id, DIFFERENT payload -> FAIL CLOSED!
-          [s6 fx6] (prpc/transition-plugin-registry
-                    s5 {:type :admit-invoke
-                        :sender pk-caller-1
-                        :member-subnets #{"bitecho.org/dev"}
-                        :op :plugin.echo-calc/set
-                        :req-id "req-1"
-                        :payload {:n 999}
-                        :now-ms 1025})
-          mismatch-diag (first (filter fx/diagnose? fx6))
-          _ (is (= :plugin-idempotency-payload-mismatch (:reason mismatch-diag)))
-          _ (is (= 1 (get-in s6 [:diagnostics :plugin-idempotency-payload-mismatch])))
+          [_ pfx-mis] (pipeline/admit-call p2 {:sender pk-caller-1 :service-id "echo-calc" :op :plugin.echo-calc/set
+                                               :req-id "req-1" :payload {:n 999} :now-ms 1025 :current-epoch 1})
+          mismatch-diag (first (filter fx/diagnose? pfx-mis))
+          _ (is (= :rpc-idempotency-payload-mismatch (:code mismatch-diag)))
           ;; Caller 2 using SAME req-id "req-1" MUST NOT collide with Caller 1!
           [s7 fx7] (prpc/transition-plugin-registry
-                    s6 {:type :admit-invoke
+                    s4 {:type :admit-invoke
                         :sender pk-caller-2
                         :member-subnets #{"bitecho.org/dev"}
                         :op :plugin.echo-calc/set
@@ -498,7 +496,7 @@
                                          cmds)
                                         diag-total (reduce + 0 (vals (dissoc (:diagnostics state) :last-error)))]
                                     (and (<= (count (get-in state [:plugins "echo-calc" :queue])) prpc/max-service-queue)
-                                         (<= (count (get-in state [:plugins "echo-calc" :applied-req-ids])) prpc/max-applied-req-ids)
+                                         (not (contains? (get-in state [:plugins "echo-calc"]) :applied-req-ids))
                                          (= diag-emitted diag-total)))))]
       (is (true? (:pass? prop-res)) (pr-str prop-res)))))
 

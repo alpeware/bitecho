@@ -10,6 +10,7 @@
   (:require
    [bitecho.crypto :as crypto]
    [bitecho.fressian :as fressian]
+   [bitecho.rpc.pipeline :as pipeline]
    [bitecho.rpc.service-gateway :as gw]
    [bitecho.transport.peer-rpc :as peer-rpc]
    [bitecho.transport.plugin-rpc :as plugin-rpc]
@@ -259,13 +260,13 @@
           blobs {(:manifest-cid b) (:manifest-bytes b)
                  (:source-cid b) (:source-bytes b)}
           reloaded (plugin-rpc/reload-durable-pins {:allow-paid-billing? true} pins2 #(get blobs %) 2000)
-          gw0 (gw/init-gateway-state {:provider-principal prov-hex :provider-privkey (:private prov-kp)})
+          gw0 (pipeline/init-pipeline-state {:provider-principal prov-hex :signing-configured? true :role :light-node})
           gw-reloaded (plugin-rpc/register-reloaded-plugins-in-gateway gw0 (:registry reloaded))]
       (is (some? reg2))
       (is (empty? (:diagnostics reloaded)))
       (is (empty? (:diagnostics gw-reloaded)))
-      (is (= 75 (get-in gw-reloaded [:gateway :services "echo-calc" :price-ech])))
-      (is (= :escrow (get-in gw-reloaded [:gateway :services "echo-calc" :settlement-mode]))))))
+      (is (= 75 (get-in gw-reloaded [:gateway :registry :services "echo-calc" :price-ech])))
+      (is (= :escrow (get-in gw-reloaded [:gateway :registry :services "echo-calc" :settlement-mode]))))))
 
 (deftest r2-axiom-h1-m2-l2-regressions-test
   (testing "Axiom H1: paid :escrow plugin without :recipient-principal fails gateway registration with :diagnose"

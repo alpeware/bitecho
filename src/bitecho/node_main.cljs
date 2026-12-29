@@ -17,7 +17,6 @@
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -37,6 +36,8 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.rpc.registry :as rpc-reg]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
@@ -4169,23 +4170,21 @@
           (or gw-fx [])))
 
 (defn- load-service-gateway-node!
-  "BIP-057 Phase 1b: Replays `0600` `<state-dir>/rpc-receipts.wal.edn` on boot via
-   `service-gw/replay-wal-lines` (boot-expiring stale `:active-reserves`, trimming torn tail,
+  "BIP-057/063: Replays `0600` `<state-dir>/rpc-receipts.wal.edn` on boot via
+   `pipeline/replay-wal-lines` (boot-expiring stale `:active-leases`, trimming torn tail,
    and halting paid admission fail-closed on interior corruption)."
   [state-dir provider-pk provider-sk]
   (let [init-opts {:provider-principal provider-pk
-                   :signing-configured? (some? provider-sk)}
+                   :signing-configured? (some? provider-sk)
+                   :role :light-node}
         wfile (when (non-blank-str? state-dir)
                 (.join ^js node-path state-dir "rpc-receipts.wal.edn"))]
     (if-not (and wfile (.existsSync ^js node-fs wfile))
-      (service-gw/init-gateway-state init-opts)
+      (pipeline/init-pipeline-state init-opts)
       (try
-        (let [raw (.readFileSync ^js node-fs wfile "utf8")
-              lines (str/split-lines raw)
-              replayed (service-gw/replay-wal-lines init-opts lines (.now js/Date))]
-          (:state replayed))
+        (:state (pipeline/replay-wal-lines init-opts (str/split-lines (.readFileSync ^js node-fs wfile "utf8")) (.now js/Date)))
         (catch :default _
-          (-> (service-gw/init-gateway-state init-opts)
+          (-> (pipeline/init-pipeline-state init-opts)
               (assoc :paid-admission-halted? true)
               (update-in [:diagnostics :rpc-receipts-load-failed] inc0)))))))
 
@@ -4246,6 +4245,10 @@
                         (or (:plugins registry) {}))]
     (select-keys (or sources {}) live-cids)))
 
+(defn- err-fx?
+  [e]
+  (and (fx/diagnose? e) (not= :info (:severity e))))
+
 (defn- handle-ctl-plugin-node!
   "Local operator-only `ctl plugin <install|enable|disable|rollback|remove|list|status>` handler
    for BIP-056 Wave 2. Uses single-authority `runtime-atom` (`[:plugin-rpc]`, 0 new top-level atoms)."
@@ -4262,7 +4265,7 @@
             parsed-price (when (some? raw-price)
                            (let [s (str/trim (str raw-price))
                                  n (when (re-matches #"^\d+$" s) (js/Number s))]
-                             (if (and n (service-gw/safe-ech-int? n))
+                             (if (and n (schema/nat-int-val? n))
                                {:ok? true :val n}
                                {:ok? false :error "plugin-invalid-price-ech"})))]
         (if (and parsed-price (not (:ok? parsed-price)))
@@ -4287,7 +4290,7 @@
                                      (let [cur (or (get-in rt [:plugin-rpc :registry])
                                                    (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
                                            [nxt fx] (plugin-rpc/transition-plugin-registry cur ev')
-                                           ok-ev? (not (some fx/diagnose? fx))
+                                           ok-ev? (not (some err-fx? fx))
                                            srcs0 (or (get-in rt [:plugin-rpc :sources]) {})
                                            srcs2 (prune-unreferenced-plugin-sources
                                                   nxt (if (and extra-src ok-ev?)
@@ -4295,20 +4298,18 @@
                                                         srcs0))
                                            routes' (plugin-rpc/prune-cancelled-reply-routes
                                                     (get-in rt [:plugin-rpc :reply-routes]) fx)
-                                           gw0 (or (:service-gateway rt) (service-gw/init-gateway-state {}))
+                                           gw0 (or (:service-gateway rt) (pipeline/init-pipeline-state {:role :light-node}))
                                            inst-svc (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx)))
                                                         svc
                                                         (first (remove (set (keys (:plugins cur))) (keys (:plugins nxt)))))
                                            ev-t (:type ev')
-                                           rel-gw #(service-gw/transition-gateway
-                                                    gw0 {:type :release-service-reserves :service-id svc :reason :plugin-cancelled-by-lifecycle})
+                                           rel-gw #(pipeline/release-service-leases gw0 svc :plugin-cancelled-by-lifecycle now-ms)
                                            [gw1 gw-fx]
                                            (cond
                                              (not ok-ev?) [gw0 []]
                                              (= :install-plugin ev-t)
                                              (if-let [active-b (get-in nxt [:plugins inst-svc :active])]
-                                               (service-gw/transition-gateway
-                                                gw0 {:type :register-service :service (plugin-rpc/resolve-plugin-service-spec active-b pricing-ov)})
+                                               (pipeline/register-service gw0 (plugin-rpc/resolve-plugin-service-spec active-b pricing-ov))
                                                [gw0 []])
                                              (= :enable-plugin ev-t)
                                              (reg-entry gw0 (get-in nxt [:plugins svc]))
@@ -4318,10 +4319,10 @@
                                                [gw-reg (into fx-rel fx-reg)])
                                              (#{:remove-plugin :disable-plugin} ev-t)
                                              (let [[gw-rel fx-rel] (rel-gw)
-                                                   [gw-unreg fx-unreg] (service-gw/transition-gateway gw-rel {:type :unregister-service :service-id svc})]
-                                               [gw-unreg (into fx-rel fx-unreg)])
+                                                   [reg-u fx-unreg] (rpc-reg/unregister-service (:registry gw-rel) svc)]
+                                               [(assoc gw-rel :registry reg-u) (into fx-rel fx-unreg)])
                                              :else [gw0 []])
-                                           gw-diag? (boolean (some fx/diagnose? gw-fx))
+                                           gw-diag? (boolean (some err-fx? gw-fx))
                                            rt' (if (and (#{:install-plugin :enable-plugin :rollback-plugin} ev-t) gw-diag?)
                                                  ;; Nexus H1 / Lumen M1: fail closed atomically — do NOT mutate :plugin-rpc if gateway registration failed!
                                                  (assoc rt :service-gateway gw1)
@@ -4335,7 +4336,7 @@
                                                        cap-pk (:provider-principal gw1)
                                                        should-pack? (and ok-ev? (#{:enable-plugin :disable-plugin :rollback-plugin :remove-plugin} ev-t)
                                                                          (fn? pack-cap-fn) (some? cap-pk))
-                                                       meta-map (when should-pack? (service-gw/build-rpc-service-capability-metadata (vals (:services gw1))))
+                                                       meta-map (when should-pack? (service-gw/build-rpc-service-capability-metadata (vals (get-in gw1 [:registry :services]))))
                                                        cap-sub (config/normalize-subnet-id
                                                                 (or (get cmd-map "subnet_id") (get-in rt1 [:core :subnet-id]))
                                                                 (or (get-in rt1 [:core :network-uri]) config/default-network-uri))
@@ -4355,8 +4356,8 @@
                                                      (update-in rt1 [:service-gateway :diagnostics (or (:error pack-res) :capability-pack-failed)] inc0)
                                                      :else rt1)))]
                                        [rt' [rt' fx gw-fx]])))
-                                  diag (or (first (filter fx/diagnose? fx))
-                                           (first (filter fx/diagnose? gw-fx)))]
+                                  diag (or (first (filter err-fx? fx))
+                                           (first (filter err-fx? gw-fx)))]
                               (flush-gateway-wal-effects! rt-atom state-dir gw-fx)
                               (when (and extra-src (not diag))
                                 (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
@@ -4365,7 +4366,7 @@
                                 (doseq [f fx :when (= :persist-plugin-pins (:op f))]
                                   (persist-plugin-pins-node! state-dir (:pins f))))
                               (if diag
-                                (done-fn {"ok" false "error" (name (:reason diag)) "detail" (:detail diag)})
+                                (err-done (name (or (:reason diag) (:code diag))) {"detail" (:detail diag)})
                                 (done-fn {"ok" true "subcommand" sub
                                           "service_id" (or (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx))) svc)
                                           "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
@@ -4513,11 +4514,12 @@
                           (map? rcpt) (assoc "settlement_receipt" rcpt)
                           (not ok?) (assoc "error" (if (keyword? err-kw) (name err-kw) (str (or err-kw "plugin-rpc-error")))))))
           fail-req! #(reply-for! sid-wire req-id op-str false nil % nil)
-          step-gw! (fn [ev]
-                     (rt-adapter/step-atom-in!
-                      runtime-atom [:service-gateway]
-                      #(service-gw/transition-gateway (or % (service-gw/init-gateway-state {})) ev)))
-          first-fx (fn [fxs eff] (first (filter (if (= :diagnose eff) fx/diagnose? #(= eff (:op %))) fxs)))]
+          step-pipe! #(rt-adapter/step-atom-in! runtime-atom [:service-gateway]
+                                                (fn [p] (% (or p (pipeline/init-pipeline-state {:role :light-node})))))
+          ack-wal! (fn [lid k res]
+                     (step-pipe! #(pipeline/complete-wal-write % {:lease-id lid :kind k :ok? (:ok? res) :error (:error res)})))
+          first-fx (fn [fxs eff] (first (filter (if (= :diagnose eff) err-fx? #(= eff (:op %))) fxs)))
+          first-t (fn [fxs t] (first (filter #(= t (:fx/type %)) fxs)))]
       (if (= op-kw :plugin/describe)
         (let [fx (rt-adapter/step-atom-in!
                   runtime-atom [:plugin-rpc :registry]
@@ -4533,46 +4535,55 @@
               svc-name (when (and (keyword? op-kw) (namespace op-kw) (str/starts-with? (namespace op-kw) "plugin."))
                          (subs (namespace op-kw) 7))
               rt-init-snap @runtime-atom
-              gw-svc (when svc-name (get-in rt-init-snap [:service-gateway :services svc-name]))
+              gw-svc (when svc-name (rpc-reg/lookup-service (get-in rt-init-snap [:service-gateway :registry]) svc-name))
               manifest-price (when svc-name
                                (let [p-entry (get-in rt-init-snap [:plugin-rpc :registry :plugins svc-name])]
                                  (long (or (get-in p-entry [:pricing-override :price-ech])
                                            (get-in p-entry [:active :manifest :price-ech]) 0))))
               unregistered-paid? (and (nil? gw-svc) (pos? (schema/long0 manifest-price)))
-              paid-svc? (and (map? gw-svc) (pos? (schema/long0 (:price-ech gw-svc))))
+              paid-svc? (and (map? gw-svc) (not= :free (:settlement-mode gw-svc)))
               wire-payment (let [p (or (get req-evt "payment") (:payment req-evt))] (when (map? p) p))
               cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
               ;; Lumen L1 / Prism L2 / Axiom L2 / Lumen H2: derive channel cap, expiry, faucet status strictly from local verified map-keyed core-st
               local-ch-id (when (map? wire-payment)
                             (or (:dac-id wire-payment) (get wire-payment "dac_id") (get wire-payment "dac-id")))
-              ch-meta (service-gw/resolve-local-channel-meta
-                       core-st local-ch-id cur-ep {:sender sender :settlement-mode (:settlement-mode gw-svc)
-                                                   :rotation-registry (:rotation-registry core-st)})
-              gw-admit-fx (when paid-svc?
-                            (step-gw! (cond-> {:type :admit-paid-rpc :sender sender :service-id svc-name :op op-kw
-                                               :req-id req-id :payload raw-payload :current-epoch cur-ep :now-ms now-ms
-                                               :channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
-                                               :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                               :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
-                                               :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
-                                               :rotation-registry (:rotation-registry core-st)}
-                                        (some? (:channel-raw-cap ch-meta)) (assoc :channel-raw-cap (:channel-raw-cap ch-meta))
-                                        (some? (:channel-spent ch-meta)) (assoc :channel-spent (:channel-spent ch-meta)))))
-              wal-admit-res (if (seq gw-admit-fx) (flush-gateway-wal-effects! runtime-atom state-dir gw-admit-fx) {:ok? true})
-              gw-cached-fx (first-fx gw-admit-fx :return-cached-gateway-response)
-              gw-disp-fx (first-fx gw-admit-fx :dispatch-gateway-service)
-              gw-diag-fx (first-fx gw-admit-fx :diagnose)
-              release-gw! (fn [err-kw flush?]
-                            (when-let [lid (:lease-id gw-disp-fx)]
-                              (let [rfx (step-gw! {:type :complete-paid-rpc :lease-id lid :generation (:generation gw-disp-fx)
-                                                   :ok? false :error err-kw :now-ms (.now js/Date) :current-epoch cur-ep})]
-                                (when flush? (flush-gateway-wal-effects! runtime-atom state-dir rfx)))))
-              _ (when-not (:ok? wal-admit-res) (release-gw! :rpc-wal-write-failed false))]
+              ch-meta (when paid-svc?
+                        (service-gw/resolve-local-channel-meta
+                         core-st local-ch-id cur-ep {:sender sender :settlement-mode (:settlement-mode gw-svc)
+                                                     :rotation-registry (:rotation-registry core-st)}))
+              pipe-admit-fx (when gw-svc
+                              (step-pipe!
+                               #(pipeline/admit-call
+                                 % (cond-> {:sender sender :service-id svc-name :op op-kw
+                                            :req-id req-id :payload raw-payload :current-epoch cur-ep :now-ms now-ms}
+                                     paid-svc?
+                                     (assoc :channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
+                                            :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
+                                            :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
+                                            :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
+                                            :rotation-registry (:rotation-registry core-st))
+                                     (and paid-svc? (some? (:channel-raw-cap ch-meta)))
+                                     (assoc :channel-raw-cap (:channel-raw-cap ch-meta))
+                                     (and paid-svc? (some? (:channel-spent ch-meta)))
+                                     (assoc :channel-spent (:channel-spent ch-meta))))))
+              res-wal-fx (first-fx pipe-admit-fx :wal-append-fsync)
+              wal-admit-res (if res-wal-fx (flush-gateway-wal-effects! runtime-atom state-dir pipe-admit-fx) {:ok? true})
+              res-ack-fx (when res-wal-fx (ack-wal! (:lease-id res-wal-fx) :reserve wal-admit-res))
+              pipe-cached-fx (let [s (first-t pipe-admit-fx :fx/send)] (when (true? (:idempotent-replay? s)) s))
+              pipe-exec-fx (or (first-t pipe-admit-fx :fx/exec) (first-t res-ack-fx :fx/exec))
+              pipe-diag-fx (first-fx pipe-admit-fx :diagnose)
+              release-pipe! (fn [err-kw flush?]
+                              (when-let [lid (:lease-id pipe-exec-fx)]
+                                (let [rfx (step-pipe!
+                                           #(pipeline/complete-execution
+                                             % (assoc (select-keys pipe-exec-fx [:lease-generation :service-generation])
+                                                      :lease-id lid :ok? false :error err-kw :now-ms (.now js/Date) :current-epoch cur-ep)))]
+                                  (when flush? (flush-gateway-wal-effects! runtime-atom state-dir rfx)))))]
           (cond
             unregistered-paid? (fail-req! :rpc-service-not-registered)
             (not (:ok? wal-admit-res)) (fail-req! :rpc-wal-write-failed)
-            gw-cached-fx (reply-for! sid-wire req-id op-str true (:result gw-cached-fx) nil (:settlement-receipt gw-cached-fx))
-            (and paid-svc? gw-diag-fx) (fail-req! (:reason gw-diag-fx))
+            pipe-cached-fx (reply-for! sid-wire req-id op-str true (:result pipe-cached-fx) nil (:settlement-receipt pipe-cached-fx))
+            pipe-diag-fx (fail-req! (or (:code pipe-diag-fx) (:reason pipe-diag-fx)))
             :else
             (let [route-key [(peer-rpc/normalize-pubkey sender) op-kw req-id]
                   [fx wire-dac-diag]
@@ -4600,29 +4611,22 @@
                            [reg' fx] (plugin-rpc/transition-plugin-registry
                                       reg-pre {:type :admit-invoke :sender sender :member-subnets member-subs
                                                :rotation-registry (:rotation-registry core-st) :revoked-ids revoked-ids
-                                               :dac verified-dac :op op-kw :req-id req-id :skip-idempotency? paid-svc?
+                                               :dac verified-dac :op op-kw :req-id req-id
                                                :payload raw-payload :now-ms now-ms})
-                           queued-or-exec? (and (not (first-fx fx :diagnose)) (not (first-fx fx :return-cached-plugin-response)))]
+                           queued-or-exec? (not (first-fx fx :diagnose))]
                        [(cond-> (assoc-in rt [:plugin-rpc :registry] reg')
                           queued-or-exec?
                           (assoc-in [:plugin-rpc :reply-routes route-key]
-                                    (cond-> {:session-id sid-wire :op-str op-str}
-                                      gw-disp-fx (assoc :lease-id (:lease-id gw-disp-fx)
-                                                        :gw-generation (:generation gw-disp-fx)
-                                                        :claim-deadline-epoch (max cur-ep (dec (:channel-expiry-epoch ch-meta)))))))
+                                    (cond-> (merge {:session-id sid-wire :op-str op-str}
+                                                   (select-keys pipe-exec-fx [:lease-id :lease-generation :service-generation]))
+                                      (and pipe-exec-fx ch-meta)
+                                      (assoc :claim-deadline-epoch (max cur-ep (dec (:channel-expiry-epoch ch-meta)))))))
                         [fx dg]])))]
               (when wire-dac-diag
                 (emit-stderr-diagnose! wire-dac-diag))
-              (let [cached-fx (first-fx fx :return-cached-plugin-response)
-                    exec-fx (first-fx fx :execute-plugin-invoke)
+              (let [exec-fx (first-fx fx :execute-plugin-invoke)
                     diag-fx (first-fx fx :diagnose)]
                 (cond
-                  cached-fx
-                  (let [cr (:cached-response cached-fx)]
-                    ;; Axiom M2: release any gateway reserve acquired for this call so the HWM channel is not wedged until TTL
-                    (release-gw! :plugin-cached-response true)
-                    (reply-for! sid-wire req-id op-str (boolean (:ok? cr)) (:data cr) (:error cr) nil))
-
                   exec-fx
                   ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`, `Axiom L2`)
                   (loop [cur-exec exec-fx initial? true]
@@ -4634,7 +4638,7 @@
                             lease-id (get-in rt-snap [:plugin-rpc :reply-routes rkey :lease-id])
                             ;; Re-verify reserve liveness before executing promoted queued calls (`Twin B H2`)
                             lease-alive? (or (nil? lease-id)
-                                             (boolean (first-fx (step-gw! {:type :check-reserve-liveness :lease-id lease-id :now-ms (.now js/Date)}) :reserve-alive)))
+                                             (pipeline/lease-alive? (:service-gateway rt-snap) lease-id (.now js/Date)))
                             cur-core (:core rt-snap)
                             active-plug (get-in rt-snap [:plugin-rpc :registry :plugins svc :active])
                             src-str (get-in rt-snap [:plugin-rpc :sources (:source-cid active-plug)])
@@ -4672,25 +4676,27 @@
                                                              :req-id e-req :generation e-gen
                                                              :service-generation e-sgen :now-ms (.now js/Date)}
                                                             eval-res))
-                                     res-accepted? (boolean (first-fx cfx :send-peer-rpc-res))
+                                     res-fx (first-fx cfx :send-peer-rpc-res)
+                                     res-accepted? (boolean res-fx)
+                                     resp (:response res-fx)
                                      rinfo (get-in rt [:plugin-rpc :reply-routes rkey])
                                      [gw' gcfx] (if (and res-accepted? (:lease-id rinfo))
-                                                  (service-gw/transition-gateway
+                                                  (pipeline/complete-execution
                                                    (:service-gateway rt)
-                                                   (cond-> {:type :complete-paid-rpc :lease-id (:lease-id rinfo) :generation (:gw-generation rinfo)
-                                                            :ok? (boolean (:ok? eval-res)) :result (:data eval-res) :error (:error eval-res)
-                                                            :now-ms (.now js/Date)
-                                                            :current-epoch (long (or (:finalized-epoch (:core rt)) (:epoch (:core rt)) 0))
-                                                            :claim-deadline-epoch (:claim-deadline-epoch rinfo)}
-                                                     (fn? (:service-gateway-proof-fn rt)) (assoc :provider-proof-fn (:service-gateway-proof-fn rt))
+                                                   (cond-> (assoc (select-keys rinfo [:lease-id :lease-generation :service-generation :claim-deadline-epoch])
+                                                                  :ok? (boolean (:ok? resp)) :result (:data resp) :error (:error resp)
+                                                                  :now-ms (.now js/Date)
+                                                                  :current-epoch (long (or (:finalized-epoch (:core rt)) (:epoch (:core rt)) 0)))
                                                      (fn? (:service-gateway-sign-fn rt)) (assoc :provider-sign-fn (:service-gateway-sign-fn rt))))
                                                   [(:service-gateway rt) nil])]
                                  [(cond-> (-> rt (assoc-in [:plugin-rpc :registry] reg') (assoc :service-gateway gw'))
                                     res-accepted? (update-in [:plugin-rpc :reply-routes] dissoc rkey))
                                   [cfx rinfo gcfx]])))
+                            com-wal-fx (let [w (first-fx gcfx :wal-append-fsync)] (when (= :commit (get-in w [:record :kind])) w))
                             wal-comp-res (if (seq gcfx) (flush-gateway-wal-effects! runtime-atom state-dir gcfx) {:ok? true})
-                            gw-send-fx (first-fx gcfx :send-gateway-response)
-                            gw-late-fx (first (filter #(= :rpc-late-commit-dropped (:reason %)) gcfx))
+                            com-ack-fx (when com-wal-fx (ack-wal! (:lease-id rt-info) :commit wal-comp-res))
+                            gw-send-fx (or (first-t com-ack-fx :fx/send) (first-t gcfx :fx/send))
+                            gw-late-fx (some #(= :rpc-late-commit-dropped (:code %)) gcfx)
                             resp (:response (first-fx cfx :send-peer-rpc-res))
                             target-sid (or (:session-id rt-info) (when initial? sid-wire))]
                         (when (and resp (not gw-late-fx))
@@ -4704,8 +4710,8 @@
 
                   diag-fx
                   (do
-                    ;; If plugin-rpc rejected after gateway reserved, release the reserve cleanly
-                    (release-gw! (:reason diag-fx) true)
+                    ;; If plugin-rpc rejected after pipeline reserved, release the lease cleanly
+                    (release-pipe! (:reason diag-fx) true)
                     (reply-for! sid-wire req-id op-str false nil (:reason diag-fx) nil))
 
                   :else nil)))))))))
@@ -4968,9 +4974,6 @@
                                                                                       (or (:principal-id identity) (:pubkey-hex identity))
                                                                                       (or (rt-adapter/identity->server-mldsa65-signer identity)
                                                                                           (:privkey-bytes identity)))
-                                         :service-gateway-proof-fn (when-let [ps (rt-adapter/identity->server-mldsa65-signer identity)]
-                                                                     (let [s (assoc ps :context :tx)]
-                                                                       #(some-> (principal/sign-principal-proof s %) :proof service-gw/hex-normalize-proof)))
                                          :service-gateway-sign-fn (when-let [sk (:privkey-bytes identity)]
                                                                     (fn [msg-bytes] (crypto/sign sk msg-bytes)))
                                          :service-gateway-pack-cap-fn (when-let [sk (:privkey-bytes identity)]

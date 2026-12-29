@@ -15,15 +15,15 @@
      or allowlisted pure primitive symbols (zero anonymous `fn` / higher-order values).
    - Synchronous `step!`, `depth!`, `alloc!`, and `deadline!` metering; strictly
      realized vectors for `concat`/`keys`/`vals`; literal-substring-only `split`.
-   - Scoped idempotency ring buffer keyed by `[sender service-id op req-id]` with
-     `:payload-sha256` verification (`:plugin-idempotency-payload-mismatch`)."
+   - Single-authority idempotency delegated to `bitecho.rpc.pipeline` (`:committed-receipts` / `:idempotency-ring`)."
   (:require [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-reg]
-            [bitecho.rpc.service-gateway :as gw]
+            [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.set :as set]
@@ -70,7 +70,6 @@
 (def ^:const ^{:doc "Hard ceiling on wall-clock evaluation ms per invocation."} max-eval-ms-cap 5000)
 (def ^:const ^{:doc "Default ceiling on wall-clock evaluation ms per invocation."} default-eval-ms 1500)
 (def ^:const ^{:doc "Max queued pending invocations per plugin service."} max-service-queue 8)
-(def ^:const ^{:doc "Max entries in per-service scoped idempotency ring buffer."} max-applied-req-ids 256)
 (def ^:const ^{:doc "Max bytes for `:cap/artifact-ro` fetch (single-chunk MTU)."} max-artifact-ro-bytes 196608)
 (def ^:const ^{:doc "Max timeout ms for `:cap/artifact-ro` fetch."} max-artifact-ro-timeout-ms 2000)
 
@@ -702,7 +701,7 @@
               (seq unsupported)
               (fail-diag :plugin-capability-unsupported {:unsupported (mapv str unsupported)})
 
-              (not (gw/safe-ech-int? price))
+              (not (schema/nat-int-val? price))
               (fail-diag :plugin-invalid-price {:price-ech price})
 
               (and (pos? (long price)) (not (true? allow-paid-billing?)))
@@ -735,16 +734,17 @@
   90000)
 
 (defn resolve-plugin-service-spec
-  "BIP-057 Phase 1b/2: Projects a validated `BIP-056` plugin bundle + local operator pricing overrides
-   into a canonical `service-gateway` service registration map.
+  "BIP-057/063: Projects a validated `BIP-056` plugin bundle + local operator pricing overrides
+   into a canonical `rpc/pipeline` service descriptor.
    - Operator `:price-ech` strictly overrides manifest `:price-ech` (including `0 ECH` allowlists).
    - Clamps `:reserve-ttl-ms` to `[1000 .. 90000]` for `BIP-056` plugins (`Axiom L1`).
    - Preserves opt-in `:advertise?` (default `false`, private)."
   [validated-bundle {:keys [price-ech settlement-mode recipient-principal reserve-ttl-ms split-policy advertise?]}]
   (let [m (:manifest validated-bundle)
         eff-price (long (if (some? price-ech) price-ech (or (:price-ech m) 0)))
-        eff-mode (or settlement-mode (if (pos? eff-price) :escrow :burn))
-        raw-ttl (long (or reserve-ttl-ms gw/default-reserve-ttl-ms))
+        eff-mode (or settlement-mode (if (pos? eff-price) :escrow :free))
+        free? (= :free eff-mode)
+        raw-ttl (long (or reserve-ttl-ms rpc-reg/default-reserve-ttl-ms))
         clamped-ttl (max 1000 (min max-plugin-reserve-ttl-ms raw-ttl))
         ops-vec (mapv :op (:ops m))
         base (cond-> {:service-id (:service-id m)
@@ -752,13 +752,16 @@
                       :manifest-cid (:manifest-cid validated-bundle)
                       :ops ops-vec
                       :settlement-mode eff-mode
-                      :recipient-principal recipient-principal
-                      :pricing-model :flat
+                      :pricing-model (if free? :free :flat)
                       :price-ech eff-price
+                      :retention (if free? :durable-ring :wal-pinned)
+                      :require-grant? false
                       :reserve-ttl-ms clamped-ttl
                       :advertise? (boolean advertise?)}
-               split-policy (assoc :split-policy split-policy))]
-    (assoc base :descriptor-hash (gw/compute-local-service-spec-hash base))))
+               recipient-principal (assoc :recipient-principal recipient-principal)
+               split-policy (assoc :split-policy split-policy))
+        v (rpc-reg/validate-service-descriptor base)]
+    (if (:ok? v) (:service v) base)))
 
 (defn intersect-operator-policy
   "Computes operator-tightened intersection of capabilities, bounds, and caller policy
@@ -1100,13 +1103,6 @@
       (when (and ns-str (str/starts-with? ns-str "plugin."))
         (subs ns-str 7)))))
 
-(defn- evict-applied-ring
-  [applied order]
-  (let [drop-n (- (count order) max-applied-req-ids)]
-    (if (pos? drop-n)
-      [(apply dissoc applied (subvec order 0 drop-n)) (subvec order drop-n)]
-      [applied order])))
-
 (defn canonical-plugin-payload-sha256
   "BIP-059 S0/S4a-2: Computes canonical Fressian SHA-256 hex digest of a plugin RPC payload map,
    delegating to `bitecho.rpc.registry/canonical-payload-sha256` (key-order invariant, `0` `pr-str`)."
@@ -1233,9 +1229,7 @@
                                        :kv-state nil
                                        :service-seq 0
                                        :in-flight nil
-                                       :queue []
-                                       :applied-req-ids {}
-                                       :applied-order []}
+                                       :queue []}
                                 pricing-ov (assoc :pricing-override pricing-ov)))
                       [st-c cancel-fx] (if existing
                                          (cancel-pending-for-service st svc existing)
@@ -1344,25 +1338,9 @@
                          :revoked-ids (:revoked-ids event)})]
               (if-not (:ok? auth)
                 (fail (:error auth) (:detail auth))
-                (let [idem-key [pk svc op req-id]
-                      skip-idemp? (true? (:skip-idempotency? event))
-                      cached (when-not skip-idemp? (get-in p [:applied-req-ids idem-key]))
-                      pending-dup (when-not cached (find-pending-invoke p pk op req-id))
+                (let [pending-dup (find-pending-invoke p pk op req-id)
                       svc-gen (plugin-service-generation st svc)]
                   (cond
-                    (and cached (= payload-sha (:payload-sha256 cached)))
-                    [st [{:fx/type :fx/emit
-                          :op :return-cached-plugin-response
-                          :service-id svc
-                          :rpc-op op
-                          :sender pk
-                          :req-id req-id
-                          :cached-response (:response cached)}]]
-
-                    cached
-                    (fail :plugin-idempotency-payload-mismatch
-                          {:service-id svc :op op :sender pk :req-id req-id})
-
                     (and pending-dup (not= payload-sha (:payload-sha256 pending-dup)))
                     (fail :plugin-idempotency-payload-mismatch
                           {:service-id svc :op op :sender pk :req-id req-id :pending? true})
@@ -1375,7 +1353,7 @@
                     (let [next-seq (inc (long (or (:service-seq p) 0)))
                           req-rec {:req-id req-id :sender pk :op op :payload payload
                                    :payload-sha256 payload-sha :service-seq next-seq
-                                   :service-generation svc-gen :skip-idempotency? skip-idemp?
+                                   :service-generation svc-gen
                                    :now-ms (long (or (:now-ms event) 0))}
                           act (:active p)
                           st' (-> st
@@ -1392,7 +1370,7 @@
                     :else
                     (let [q-rec {:req-id req-id :sender pk :op op :payload payload
                                  :payload-sha256 payload-sha :service-generation svc-gen
-                                 :skip-idempotency? skip-idemp? :now-ms (long (or (:now-ms event) 0))}]
+                                 :now-ms (long (or (:now-ms event) 0))}]
                       [(update-in st [:plugins svc :queue] conj q-rec) []])))))))
 
         :complete-invoke
@@ -1450,15 +1428,6 @@
                          {:ok? true :data redacted-data}
                          {:ok? false :error eff-err})
                   result-sha (rpc-reg/canonical-payload-sha256 resp)
-                  idem-key [pk svc op req-id]
-                  [applied' order'] (if (true? (:skip-idempotency? inflight))
-                                      [(:applied-req-ids p) (:applied-order p)]
-                                      (evict-applied-ring
-                                       (assoc (:applied-req-ids p)
-                                              idem-key
-                                              {:payload-sha256 (:payload-sha256 inflight)
-                                               :response resp})
-                                       (conj (:applied-order p) idem-key)))
                   q (:queue p)
                   [next-inflight rem-q next-seq next-exec-fx]
                   (if (seq q)
@@ -1474,9 +1443,7 @@
                   p' (cond-> (-> p
                                  (assoc :in-flight next-inflight
                                         :queue rem-q
-                                        :service-seq next-seq
-                                        :applied-req-ids applied'
-                                        :applied-order order'))
+                                        :service-seq next-seq))
                        (and eff-ok? kv-granted? (contains? event :next-state))
                        (assoc :kv-state next-st))
                   st' (cond-> (assoc-in st [:plugins svc] p')
@@ -1551,31 +1518,31 @@
      (or pins {}))))
 
 (defn register-plugin-entry-in-gateway
-  "Purely registers a single plugin registry entry into `gw-state`, preserving `:pricing-override`
-   and `:advertise?` while keeping `:burn` `:recipient-principal` nil. Returns `[gw' fx]`."
-  [gw entry]
+  "Purely registers a single plugin registry entry into `pipeline-state`, preserving `:pricing-override`
+   and `:advertise?` while keeping `:burn` / `:free` `:recipient-principal` nil. Returns `[pipe' fx]`."
+  [pipe entry]
   (let [b (:active entry)]
     (if-not (map? b)
-      [gw []]
+      [pipe []]
       (let [ov0 (if (map? (:pricing-override entry)) (:pricing-override entry) {})
             eff-p (long (if (some? (:price-ech ov0)) (:price-ech ov0) (or (get-in b [:manifest :price-ech]) 0)))
-            eff-m (or (:settlement-mode ov0) (if (pos? eff-p) :escrow :burn))
-            prov (:provider-principal gw)
+            eff-m (or (:settlement-mode ov0) (if (pos? eff-p) :escrow :free))
+            prov (:provider-principal pipe)
             ov (cond-> (assoc ov0 :advertise? (boolean (:advertise? entry)))
                  (and (= :escrow eff-m) prov (nil? (:recipient-principal ov0)))
                  (assoc :recipient-principal prov))]
-        (gw/transition-gateway gw {:type :register-service :service (resolve-plugin-service-spec b ov)})))))
+        (pipeline/register-service pipe (resolve-plugin-service-spec b ov))))))
 
 (defn register-reloaded-plugins-in-gateway
-  "BIP-057 Phase 1b/2 (`Nexus H1`, `Lumen L1`): Purely registers all reloaded plugins from `registry`
-   into `gw-state` at boot, preserving each plugin's persisted `:pricing-override` and `:advertise?`
-   so paid plugins NEVER fall back to free execution across restart, and `:burn` plugins keep
+  "BIP-057/063 (`Nexus H1`, `Lumen L1`): Purely registers all reloaded plugins from `registry`
+   into `pipeline-state` at boot, preserving each plugin's persisted `:pricing-override` and `:advertise?`
+   so paid plugins NEVER fall back to free execution across restart, and `:burn` / `:free` plugins keep
    `nil` `:recipient-principal` (preserving exact `:descriptor-hash`).
-   Returns `{:gateway gw' :diagnostics [...]}`."
-  [gw-state registry]
+   Returns `{:gateway pipe' :diagnostics [...]}`."
+  [pipe-state registry]
   (reduce-kv
    (fn [{:keys [gateway diagnostics]} _svc entry]
      (let [[gw' fx] (register-plugin-entry-in-gateway gateway entry)]
-       {:gateway gw' :diagnostics (into diagnostics (filter fx/diagnose?) fx)}))
-   {:gateway (or gw-state (gw/init-gateway-state {})) :diagnostics []}
+       {:gateway gw' :diagnostics (into diagnostics (filter #(and (fx/diagnose? %) (not= :info (:severity %)))) fx)}))
+   {:gateway (or pipe-state (pipeline/init-pipeline-state {:role :light-node})) :diagnostics []}
    (or (:plugins registry) {})))

@@ -68,6 +68,10 @@
   [lease-id rec]
   {:fx/type :fx/persist :op :wal-append-fsync :lease-id lease-id :record rec})
 
+(defn- release-wal-fx
+  [lease-id reason now-ms]
+  (wal-fx lease-id {:kind :release :lease-id lease-id :reason reason :now-ms now-ms}))
+
 (defn- norm-cid64
   [x]
   (when-let [s (schema/norm-str x)]
@@ -114,6 +118,14 @@
   [state desc]
   (let [[reg' fx] (registry/register-service (:registry state) desc)]
     [(assoc state :registry reg') fx]))
+
+(defn lease-alive?
+  "Returns true iff `lease-id` is currently `:executing` in `state` and not expired at `now-ms`."
+  [state lease-id now-ms]
+  (let [lease (get-in state [:active-leases lease-id])]
+    (boolean (and (map? lease)
+                  (= :executing (:phase lease))
+                  (< (long (or now-ms 0)) (long (:expires-at-ms lease)))))))
 
 (defn- count-vals [m pred] (reduce-kv #(if (pred %3) (inc %1) %1) 0 m))
 (defn- pinned-escrow-count [state] (count-vals (:committed-receipts state) :pinned-unclaimed-escrow?))
@@ -164,6 +176,25 @@
           (update :active-leases dissoc lease-id)
           (update :active-by-idemp dissoc (:idemp-key lease))))
     state))
+
+(defn release-service-leases
+  "Releases all non-committing active leases for `service-id` (e.g. on plugin disable/remove/rollback),
+   emitting `:fx/persist` `:release` WAL records for paid leases and `:rpc-reserve-released` diagnostics."
+  [state service-id reason now-ms]
+  (let [sid (schema/norm-str service-id)
+        t (if (schema/safe-long-int? now-ms) (long now-ms) 0)
+        matching (filter (fn [[_ l]]
+                           (and (= sid (:service-id l))
+                                (not= :wal-commit-pending (:phase l))))
+                         (:active-leases state))]
+    (reduce (fn [[st fx] [lid lease]]
+              (let [paid? (not= :free (:settlement-mode lease))
+                    s' (release-lease-and-bucket st lid)]
+                [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
+                 (cond-> (conj fx (fx/diag-fx :rpc-reserve-released :info {:lease-id lid :service-id sid :reason reason}))
+                   paid? (conj (release-wal-fx lid reason t)))]))
+            [state []]
+            matching)))
 
 (defn- record-committed-receipt
   [state idemp-key entry]
@@ -663,7 +694,7 @@
       (let [st' (release-lease-and-bucket state lease-id)
             paid? (not= :free (:settlement-mode lease))
             fx (cond-> [(fx/diag-fx :rpc-late-commit-dropped {:lease-id lease-id :reason :expired})]
-                 paid? (conj (wal-fx lease-id {:kind :release :lease-id lease-id :reason :expired :now-ms t})))]
+                 paid? (conj (release-wal-fx lease-id :expired t)))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
 
       ;; Transient failure -> NEVER cache in idempotency ring (`H4`)!
@@ -673,7 +704,7 @@
             err (or error :rpc-handler-failed)
             fx (cond-> [(fx/diag-fx :rpc-reserve-released {:lease-id lease-id :error err})
                         (send-fx lease {:ok? false :error err})]
-                 paid? (conj (wal-fx lease-id {:kind :release :lease-id lease-id :reason err :now-ms t})))]
+                 paid? (conj (release-wal-fx lease-id err t)))]
         [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
 
       ;; Free service success
@@ -696,7 +727,7 @@
         (if (nil? transient-signer)
           [(-> (release-lease-and-bucket state lease-id)
                (update :wal-record-count (fnil inc 0)))
-           [(wal-fx lease-id {:kind :release :lease-id lease-id :reason :rpc-missing-provider-key :now-ms t})
+           [(release-wal-fx lease-id :rpc-missing-provider-key t)
             (fx/diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
             (send-fx lease {:ok? false :error :rpc-missing-provider-key})]]
           (let [reserved (long (:reserved-ech lease))
@@ -771,7 +802,7 @@
                         s' (release-lease-and-bucket st lid)]
                     [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
                      (cond-> (conj fx (fx/diag-fx :rpc-reserve-expired {:lease-id lid :service-id (:service-id lease)}))
-                       paid? (conj (wal-fx lid {:kind :release :lease-id lid :reason :expired :now-ms t})))]))
+                       paid? (conj (release-wal-fx lid :expired t)))]))
                 [state []]
                 expired-leases)
         ;; 2. Auto-unpin escrows strictly past BOTH claim-deadline-epoch AND replay-window-epochs!
