@@ -44,15 +44,15 @@
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
    (zero slack, monotonic — tighten as each structural wave lands)."
   {:max-zero-caller-primitives 7
-   :max-mutable-cells 293
+   :max-mutable-cells 268
    :max-effect-executors-broad 76
    :max-legacy-effect-shapes 446
-   :max-fx-op-pairs 141
+   :max-fx-op-pairs 137
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 256
+   :max-dup-names-ge2 255
    :max-re-export-aliases 368
-   :max-diag-writes 753
+   :max-diag-writes 747
    :max-dropped-effect-calls 16
    :max-underscore-state-keys 7
    :max-pointer-table-writers 69

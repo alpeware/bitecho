@@ -10589,15 +10589,16 @@
         (is (= 3 (get-in c3 [:shell-lifecycle :generation])))
         (is (some #(= :ignore-stale (:op %)) (:diagnostics c3))))))
 
-  (testing "apply-shell-lifecycle-event! with nil opts records :fx/diagnose instead of dropping silently"
-    (let [conn-atom (atom {:shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :direct-peer})})]
-      (ln-shared/apply-shell-lifecycle-event! conn-atom :direct-peer {:type :dial-started})
-      (let [lc (ln-shared/apply-shell-lifecycle-event! conn-atom :direct-peer {:type :dial-ok})]
+  (testing "apply-conn-event! with nil opts records :fx/diagnose instead of dropping silently"
+    (let [conn-atom (atom {:generation 0 :phase :idle
+                           :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :direct-peer})})]
+      (ln-shared/apply-conn-event! :direct-peer (fn [_] nil) conn-atom {:type :dial-started})
+      (let [lc (:shell-lifecycle (ln-shared/apply-conn-event! :direct-peer (fn [_] nil) conn-atom {:type :dial-ok}))]
         (is (= :dialing (:phase lc)))
         (is (= 1 (:ignored-stale lc)))
         (is (= 1 (:dropped lc)))
         (is (some #(= :missing-or-stale-generation (:code %)) (:diagnostics @conn-atom))
-            "apply-shell-lifecycle-event! with nil opts MUST record :fx/diagnose non-silently")))))
+            "apply-conn-event! with nil opts MUST record :fx/diagnose non-silently")))))
 
 ;; =============================================================================
 ;; 3. JVM shell/infra.clj Non-Silent apply-shell-event! & Static Invariants

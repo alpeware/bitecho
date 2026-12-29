@@ -278,3 +278,24 @@
       :restore-lkg-light-bundle #(opt :restore-lkg! %)
       :diagnose #(opt :on-diagnose! %)
       :obs-record #(opt :on-obs-record! %)})))
+
+(defn make-shell-exec-handlers
+  "BIP-061 Wave 4A/4B: Builds a canonical cross-platform `step-and-exec!` handler map
+   delegating all 6 `:fx/*` families + `:fx/emit` to any `bitecho.fx/IShell` instance."
+  [shell]
+  (let [delegate! (fn [eff]
+                    #?(:clj
+                       (let [fevs (java.util.ArrayList.)]
+                         (fx/exec-effects! shell [eff] #(doseq [ev %] (.add fevs ev)))
+                         {:follow-up-events (vec fevs)})
+                       :cljs
+                       (let [fevs #js []]
+                         (fx/exec-effects! shell [eff] #(doseq [ev %] (.push fevs ev)))
+                         {:follow-up-events (vec (array-seq fevs))})))]
+    {:fx/cas delegate!
+     :fx/persist delegate!
+     :fx/crypto delegate!
+     :fx/timer delegate!
+     :fx/stream delegate!
+     :fx/telemetry delegate!
+     :fx/emit delegate!}))

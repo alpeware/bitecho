@@ -1034,33 +1034,27 @@
 ;; =============================================================================
 
 (deftest shell-lifecycle-bridge-explicit-generation-fail-closed-test
-  (testing "Lumen 462 L1 / Axiom 2901 L2: conn-event->shell-lifecycle-event NEVER backfills cur-gen; conn-core events with explicit :generation advance cleanly while omitted :generation fails closed"
-    (let [conn-atom (atom {:shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :bridge-test})})
-          diags (volatile! [])]
+  (testing "Lumen 462 L1 / Axiom 2901 L2: conn-event->shell-lifecycle-event NEVER backfills cur-gen; apply-conn-event! with explicit :generation advances cleanly while omitted :generation fails closed"
+    (let [conn-atom (atom {:generation 0 :phase :idle
+                           :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id :bridge-test})})
+          diags (volatile! [])
+          apply! #(ln-shared/apply-conn-event! :bridge-test (fn [_] nil) conn-atom % {:on-diagnose! (fn [d] (vswap! diags conj d))})]
       ;; 1) :dial-started advances generation 0 -> 1
-      (let [lc1 (ln-shared/apply-shell-lifecycle-event!
-                 conn-atom :bridge-test {:type :dial-started}
-                 {:on-diagnose! #(vswap! diags conj %)})]
+      (let [lc1 (:shell-lifecycle (apply! {:type :dial-started}))]
         (is (= :dialing (:phase lc1)))
         (is (= 1 (:generation lc1))))
       ;; 2) :dial-ok WITHOUT :generation MUST fail closed (no silent backfill!)
-      (let [lc-bad (ln-shared/apply-shell-lifecycle-event!
-                    conn-atom :bridge-test {:type :dial-ok}
-                    {:on-diagnose! #(vswap! diags conj %)})]
+      (let [lc-bad (:shell-lifecycle (apply! {:type :dial-ok}))]
         (is (= :dialing (:phase lc-bad)) "missing :generation MUST NOT open lifecycle")
         (is (= 1 (:ignored-stale lc-bad)))
         (is (= 1 (:dropped lc-bad)))
         (is (some #(= :missing-or-stale-generation (:code %)) @diags)))
       ;; 3) :dial-ok WITH explicit :generation 1 opens cleanly
-      (let [lc-open (ln-shared/apply-shell-lifecycle-event!
-                     conn-atom :bridge-test {:type :dial-ok :generation 1}
-                     {:on-diagnose! #(vswap! diags conj %)})]
+      (let [lc-open (:shell-lifecycle (apply! {:type :dial-ok :generation 1}))]
         (is (= :open (:phase lc-open)))
         (is (rt-adapter/connected? lc-open)))
-      ;; 4) :on-close / :shutdown WITH explicit :generation 1 closes cleanly
-      (let [lc-closed (ln-shared/apply-shell-lifecycle-event!
-                       conn-atom :bridge-test {:type :shutdown :generation 1}
-                       {:on-diagnose! #(vswap! diags conj %)})]
+      ;; 4) :shutdown WITH explicit :generation 1 closes cleanly
+      (let [lc-closed (:shell-lifecycle (apply! {:type :shutdown :generation 1}))]
         (is (= :closed (:phase lc-closed)))
         (is (not (rt-adapter/connected? lc-closed)))))))
 
@@ -4695,59 +4689,57 @@
       (is (:result res) (str "Property failed: " (pr-str res))))))
 
 (deftest ishell-platform-adapter-failure-injection-and-zero-silent-drops-test
-  (testing "IShell make-platform-shell executes all 6 canonical :fx/* families, catches injected failures, and diagnoses invalid/unhandled effects"
+  (testing "kernel-exec/exec-effects! + fx/partition-effects executes all 6 canonical :fx/* families, catches injected failures, and diagnoses invalid/unhandled effects"
     (let [seen (atom [])
-          enqueued (atom [])
-          enqueue! (fn [evs] (swap! enqueued into evs))
-          adapter (rt-adapter/make-platform-shell
-                   {:stream (fn [fx _enq]
+          diags (atom [])
+          {:keys [valid invalid]}
+          (fx/partition-effects
+           [{:fx/type :fx/stream :op :send}
+            {:fx/type :fx/stream :op :send :fail? true}
+            {:fx/type :fx/cas :op :get :cid "abc"}
+            {:fx/type :fx/persist :op :save :req-id :r1}
+            {:fx/type :fx/persist :op :save :req-id :r2 :fail? true}
+            {:fx/type :fx/crypto :op :sign}
+            {:fx/type :fx/timer :op :schedule :ms 100}
+            {:fx/type :fx/telemetry :op :emit}
+            {:fx/type :fx/unknown-rogue :op :noop}])
+          res (kernel-exec/exec-effects!
+               valid
+               {:fx/stream (fn [fx]
+                             (swap! seen conj (:fx/type fx))
+                             (when (:fail? fx)
+                               (throw (ex-info "injected-stream-failure" {:code :stream-boom}))))
+                :fx/cas (fn [fx]
+                          (swap! seen conj (:fx/type fx))
+                          {:follow-up-events [{:op :cas-done :cid (:cid fx)}]})
+                :fx/persist (fn [fx]
                               (swap! seen conj (:fx/type fx))
-                              (when (:fail? fx)
-                                (throw (ex-info "injected-stream-failure" {:code :stream-boom}))))
-                    :cas (fn [fx enq]
-                           (swap! seen conj (:fx/type fx))
-                           (enq [{:op :cas-done :cid (:cid fx)}]))
-                    :persist (fn [fx enq]
-                               (swap! seen conj (:fx/type fx))
-                               (if (:fail? fx)
-                                 (throw (ex-info "injected-disk-full" {:code :disk-full}))
-                                 (enq [{:op :persist-ack :req-id (:req-id fx)}])))
-                    :crypto (fn [fx _enq] (swap! seen conj (:fx/type fx)))
-                    :timer (fn [fx _enq] (swap! seen conj (:fx/type fx)))
-                    :telemetry (fn [fx _enq] (swap! seen conj (:fx/type fx)))})
-          summary (fx/exec-effects!
-                   adapter
-                   [{:fx/type :fx/stream :op :send}
-                    {:fx/type :fx/stream :op :send :fail? true}
-                    {:fx/type :fx/cas :op :get :cid "abc"}
-                    {:fx/type :fx/persist :op :save :req-id :r1}
-                    {:fx/type :fx/persist :op :save :req-id :r2 :fail? true}
-                    {:fx/type :fx/crypto :op :sign}
-                    {:fx/type :fx/timer :op :schedule :ms 100}
-                    {:fx/type :fx/telemetry :op :emit}
-                    {:fx/type :fx/unknown-rogue :op :noop}]
-                   enqueue!)]
-      (is (= 8 (:executed summary)))
-      (is (= 2 (:errors summary)))
-      (is (= 1 (:invalid summary)))
+                              (if (:fail? fx)
+                                (throw (ex-info "injected-disk-full" {:code :disk-full}))
+                                {:follow-up-events [{:op :persist-ack :req-id (:req-id fx)}]}))
+                :fx/crypto (fn [fx] (swap! seen conj (:fx/type fx)))
+                :fx/timer (fn [fx] (swap! seen conj (:fx/type fx)))
+                :fx/telemetry (fn [fx] (swap! seen conj (:fx/type fx)))}
+               {:on-diagnose! #(swap! diags conj %)})]
+      (is (= 6 (:executed res)))
+      (is (= 2 (:errors res)))
+      (is (= 1 (count invalid)))
       (is (= [:fx/stream :fx/stream :fx/cas :fx/persist :fx/persist :fx/crypto :fx/timer :fx/telemetry]
              @seen))
-      (is (some #(= :cas-done (:op %)) @enqueued))
-      (is (some #(= :persist-ack (:op %)) @enqueued))
-      (is (= 2 (count (filter #(= :shell-effect-failed (:code %)) @enqueued))))
-      (is (= 1 (count (filter #(= :invalid-shell-effect (:code %)) @enqueued))))))
+      (is (some #(= :cas-done (:op %)) (:follow-up-events res)))
+      (is (some #(= :persist-ack (:op %)) (:follow-up-events res)))
+      (is (= 2 (count (filter #(= :effect-handler-threw (:reason %)) @diags))))))
 
-  (testing "IShell adapter diagnoses missing handler cleanly (zero silent drops)"
-    (let [enqueued (atom [])
-          adapter (rt-adapter/make-platform-shell {:stream (fn [_ _] nil)})
-          summary (fx/exec-effects!
-                   adapter
-                   [{:fx/type :fx/stream :op :send}
-                    {:fx/type :fx/timer :op :schedule :ms 50}]
-                   #(swap! enqueued into %))]
-      (is (= 1 (:executed summary)))
-      (is (= 1 (:unhandled summary)))
-      (is (= 1 (count (filter #(= :unhandled-shell-effect (:code %)) @enqueued)))))))
+  (testing "kernel-exec/exec-effects! diagnoses missing handler cleanly (zero silent drops)"
+    (let [diags (atom [])
+          res (kernel-exec/exec-effects!
+               [{:fx/type :fx/stream :op :send}
+                {:fx/type :fx/timer :op :schedule :ms 50}]
+               {:fx/stream (fn [_] nil)}
+               {:on-diagnose! #(swap! diags conj %)})]
+      (is (= 1 (:executed res)))
+      (is (= 1 (:unknown res)))
+      (is (= 1 (count (filter #(= :unknown-effect-type (:reason %)) @diags)))))))
 
 (def ^:private sample-pk-64
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
@@ -9345,7 +9337,7 @@
                                :on-stream-send #(swap! hooks update :stream conj %)
                                :on-telemetry #(swap! hooks update :telemetry conj %)})
                          rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} jsh)
-                         handlers (jvm-shell/make-kernel-exec-handlers jsh)
+                         handlers (kernel-exec/make-shell-exec-handlers jsh)
                          rid (str "cutover-" req-suffix)
                          res (kernel-exec/step-and-exec!
                               (:state-atom rt)
@@ -9381,3 +9373,62 @@
                           (>= (count (:telemetry h)) 1)
                           (nil? (get-in @(:state-atom jsh) [:signer-sk]))
                           (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))))))
+
+(defspec ^{:doc "BIP-061 Wave 4B Strict TDD: asserts superseded primitives (`make-platform-shell`, `exec-shell-lifecycle-effects!`, `apply-shell-lifecycle-event!`, `reduce-runtime-event`) are deleted and verifies `NodeShell` (CLJS) / `SimShell` (JVM) + `runtime/create-runtime` + `kernel-exec/step-and-exec!` live cutover with `IKeyProvider` and all 5 hooks."}
+  prop-wave4b-superseded-primitives-deleted-and-node-shell-live 20
+  (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
+                 gen-n (gen/choose 1 25)]
+                (let [kp-map (crypto/generate-keypair)
+                      kprov (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)
+                      rid (str "w4b-" req-suffix)]
+                  #?(:clj
+                     (let [_ (require 'bitecho.light-node.runtime)
+                           deleted? (every? nil?
+                                            [(ns-resolve 'bitecho.shell.runtime-adapter 'make-platform-shell)
+                                             (ns-resolve 'bitecho.shell.runtime-adapter 'exec-shell-lifecycle-effects!)
+                                             (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)
+                                             (ns-resolve 'bitecho.light-node.runtime 'reduce-runtime-event)])
+                           rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} (sim/create-sim-shell {:key-provider kprov}))
+                           noop (fn [_] {:follow-up-events []})
+                           res (kernel-exec/step-and-exec!
+                                (:state-atom rt) kernel/step-one
+                                {:op :conn/dial-started :ingress :shell :genesis-cid p1a-genesis-cid
+                                 :scope :conn :generation gen-n :peer-id rid}
+                                {:fx/stream noop :fx/telemetry noop :fx/emit noop})
+                           d (:diagnostics @(:state-atom rt))]
+                       (and deleted? (false? (:cap-exceeded? res))
+                            (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))
+                     :cljs
+                     (let [hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
+                           rec (fn [k] #(swap! hooks update k conj %))
+                           nsh (node-shell/create-node-shell
+                                {:allow-memory-only? true :key-provider kprov
+                                 :on-cas (fn [fx] (swap! hooks update :cas conj fx) :cas-ok)
+                                 :on-persist (rec :persist) :on-timer (rec :timer)
+                                 :on-stream-send (rec :stream) :on-telemetry (rec :telemetry)})
+                           rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} nsh)
+                           res (kernel-exec/step-and-exec!
+                                (:state-atom rt) kernel/step-one
+                                {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
+                                 :scope :crypto :generation gen-n :req-id rid
+                                 :crypto-op :sign-ed25519 :payload (js/Uint8Array. #js [7 8 9])}
+                                (kernel-exec/make-shell-exec-handlers nsh))
+                           cas-res (node-shell/exec-node-cas!
+                                    nsh {:op :put-chunk :cid (str "cid-" req-suffix) :bytes (js/Uint8Array. #js [1])})
+                           _ (fx/exec-effects!
+                              nsh
+                              [{:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
+                               {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
+                               {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
+                              (fn [_] nil))
+                           st-end @(:state-atom rt)
+                           h @hooks
+                           d (:diagnostics st-end)]
+                       (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
+                            (empty? (get-in st-end [:ephemeral :crypto-pending]))
+                            (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
+                            (= :cas-ok cas-res)
+                            (every? #(= 1 (count (get h %))) [:cas :persist :timer :stream])
+                            (>= (count (:telemetry h)) 1)
+                            (nil? (:signer-sk @(:state-atom nsh)))
+                            (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))))))

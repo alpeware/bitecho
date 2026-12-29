@@ -199,12 +199,14 @@
       (swap! node-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
-    (case (:op fx)
-      :put-chunk
-      (swap! node-atom assoc-in [:cas (:cid fx)] (:bytes fx))
-      :delete-chunk
-      (swap! node-atom update :cas dissoc (:cid fx))
-      (swap! node-atom update :cas-ops schema/conj-bounded fx))
+    (let [res (when-let [f (:on-cas @node-atom)] (f fx))]
+      (swap! node-atom
+             (fn [st]
+               (case (:op fx)
+                 :put-chunk (assoc-in st [:cas (:cid fx)] (:bytes fx))
+                 :delete-chunk (update st :cas dissoc (:cid fx))
+                 (update st :cas-ops schema/conj-bounded fx))))
+      res)
 
     :fx/persist
     (let [st @node-atom
@@ -250,6 +252,8 @@
                                  :seq (:seq fx)
                                  :error :parent-dir-fsync-failed}])
               (do
+                (when-let [f (:on-persist @node-atom)]
+                  (f fx))
                 (swap! node-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (.-length encoded)})
                 (enqueue-events! [{:op :persist/saved
                                    :ingress :shell
@@ -271,9 +275,12 @@
           (enqueue-events! [ev]))))
 
     :fx/timer
-    (swap! node-atom update :timers schema/conj-bounded fx)
+    (do
+      (when-let [f (:on-timer @node-atom)]
+        (f fx))
+      (swap! node-atom update :timers schema/conj-bounded fx))
 
-    :fx/telemetry
+    (:fx/telemetry :fx/emit)
     (do
       (when-let [f (:on-telemetry @node-atom)]
         (f fx))
@@ -295,6 +302,10 @@
    - `:allow-memory-only?` — explicit opt-in for in-memory test runs without `:state-file`
    - `:strict-dir-fsync?` — when true, parent-dir fsync failure emits `:persist/failed` (`M1`)
    - `:initial-voted-epochs` — optional initial monotonic `:voted-epochs` floor set (`M2`)
+   - `:key-provider` — `IKeyProvider` / `IHybridKeyProvider` for `:fx/crypto` (never raw `:signer-sk`)
+   - `:on-cas` — optional `(fn [fx])` hook for `:fx/cas` disk/cache integration
+   - `:on-persist` — optional `(fn [fx])` hook for `:fx/persist` integration
+   - `:on-timer` — optional `(fn [fx])` hook for `:fx/timer` scheduling integration
    - `:on-stream-send` — optional `(fn [fx])` hook for live transport integration
    - `:on-telemetry` — optional `(fn [fx])` hook for telemetry sink integration"
   ([]
@@ -307,6 +318,9 @@
            :key-provider (:key-provider opts)
            :dsa-provider (:dsa-provider opts)
            :voted-epochs-floor (set (filter integer? (or (:initial-voted-epochs opts) #{})))
+           :on-cas (:on-cas opts)
+           :on-persist (:on-persist opts)
+           :on-timer (:on-timer opts)
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
            :tmp-seq 0
@@ -318,6 +332,12 @@
            :crypto-requests []
            :timers []
            :telemetry []}))))
+
+(defn exec-node-cas!
+  "BIP-061 Wave 4B (Lumen 1029): Executes a single `:fx/cas` effect through `node-shell`
+   and returns the `:on-cas` result directly (no shared-atom read race)."
+  [node-shell cas-fx]
+  (execute-node-effect! (:state-atom node-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))
 
 (defn persist-durable-barrier!
   "Synchronously executes an `SC-4` `:fx/persist` barrier through `node-shell`,

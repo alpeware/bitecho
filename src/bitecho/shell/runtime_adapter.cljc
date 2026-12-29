@@ -17,13 +17,6 @@
   #?(:clj (:import [java.util.concurrent.atomic AtomicReference])))
 
 (def ^:private inc0 (fnil inc 0))
-(def ^:private fx-family->handler-key
-  {:fx/stream :stream
-   :fx/cas :cas
-   :fx/persist :persist
-   :fx/crypto :crypto
-   :fx/timer :timer
-   :fx/telemetry :telemetry})
 
 (defn init-shell-lifecycle
   "Initializes a single-authority generation-tagged shell connection/persist lifecycle map.
@@ -188,38 +181,17 @@
          :code :unknown-shell-lifecycle-op
          :op op}]])))
 
-(defn make-platform-shell
-  "Constructs a concrete `bitecho.fx/IShell` implementation backed by a map of
-   platform effect handlers `{:stream :cas :persist :crypto :timer :telemetry}`,
-   delegating execution to canonical `bitecho.shell.kernel-exec/exec-effects!`."
-  [handlers]
-  (let [hmap (if (map? handlers) handlers {})]
-    (reify fx/IShell
-      (exec-effects! [_ effects enqueue-events!]
-        (let [{:keys [valid invalid]} (fx/partition-effects effects)
-              enq! (if (fn? enqueue-events!) enqueue-events! (fn [_] nil))
-              diag-ev (fn [code d]
-                        (cond-> {:op :shell/diagnose :fx/type :fx/diagnose
-                                 :code code :effect-type (or (:effect-type d) (:fx/type d))}
-                          (:effect-op d) (assoc :effect-op (:effect-op d))
-                          (:error d) (assoc :error (:error d))))]
-          (when (seq invalid)
-            (enq! (mapv #(diag-ev :invalid-shell-effect %) invalid)))
-          (let [fx-handlers (into {} (keep (fn [[fx-type hkey]]
-                                             (when-let [hfn (get hmap hkey)]
-                                               (when (fn? hfn) [fx-type #(hfn % enq!)]))))
-                                  fx-family->handler-key)
-                res (kernel-exec/exec-effects!
-                     valid fx-handlers
-                     {:on-diagnose!
-                      #(enq! [(case (:reason %)
-                                :unknown-effect-type (diag-ev :unhandled-shell-effect %)
-                                :effect-handler-threw (diag-ev :shell-effect-failed %)
-                                (assoc % :op :shell/diagnose))])})]
-            {:executed (+ (:executed res) (:errors res))
-             :errors (:errors res)
-             :unhandled (:unknown res)
-             :invalid (count invalid)}))))))
+(defn dial-shell-lifecycle!
+  "Advances `:shell-lifecycle` on `node-atom` with `:dial-start` and routes any
+   `:fx/diagnose` effects to `on-diag!` outside `swap!`."
+  [node-atom on-diag!]
+  (let [lfx (kernel-exec/swap-transition!
+             node-atom
+             #(let [[nlc e] (transition-shell-lifecycle
+                             (or (:shell-lifecycle %) (init-shell-lifecycle {:peer-id (:peer-id %)}))
+                             {:op :dial-start})]
+                [(assoc % :shell-lifecycle nlc) e]))]
+    (run! #(when (and (fn? on-diag!) (fx/diagnose? %)) (on-diag! %)) lfx)))
 
 ;; =============================================================================
 ;; Role-Agnostic Shell Helpers (BIP-060 Wave 1A Decoupling)
@@ -894,3 +866,14 @@
       (when (and pk sk)
         (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
           (and (string? pid) (not (str/blank? pid))) (assoc :principal-id pid))))))
+
+(defn resolve-key-provider
+  "BIP-061 Wave 4A/4B (`Lumen 1023` L2): Resolves an `IKeyProvider` from an identity map
+   (preferring an existing `:key-provider`, or wrapping `:privkey-bytes` in an in-memory
+   provider so `IShell` implementations never hold raw `:signer-sk` maps)."
+  [identity]
+  (or (:key-provider identity)
+      (when (:privkey-bytes identity)
+        (kp/make-memory-key-provider
+         (:privkey-bytes identity)
+         (or (:keystore-security-tier identity) :ephemeral-memory)))))

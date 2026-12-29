@@ -307,6 +307,55 @@
        min-burn (assoc :min-signaling-burn min-burn)
        gen-cid (assoc :network-genesis-cid gen-cid)))))
 
+(defn parse-bootstrap-descriptor
+  "Auto-detects EDN, `bitecho-bootstrap-v1:<base64-edn>`, or canonical text format
+   and parses into a validated descriptor map."
+  ([str-or-map]
+   (parse-bootstrap-descriptor str-or-map {}))
+  ([str-or-map opts]
+   (cond
+     (map? str-or-map)
+     (parse-bootstrap-edn str-or-map opts)
+
+     (string? str-or-map)
+     (let [trimmed (str/trim str-or-map)]
+       (cond
+         (str/starts-with? trimmed "{")
+         (parse-bootstrap-edn trimmed opts)
+
+         (str/starts-with? trimmed "bitecho-bootstrap-v1:")
+         (let [b64 (str/replace (subs trimmed (count "bitecho-bootstrap-v1:")) #"\s+" "")]
+           (when (or (str/blank? b64)
+                     (not (zero? (mod (count b64) 4)))
+                     (not (re-matches #"^[A-Za-z0-9+/]+={0,2}$" b64)))
+             (throw (ex-info "Invalid descriptor: malformed bitecho-bootstrap-v1 base64 payload"
+                             {:error :invalid-descriptor})))
+           (let [decoded #?(:clj
+                            (try
+                              (String. (.decode (java.util.Base64/getDecoder) ^String b64)
+                                       java.nio.charset.StandardCharsets/UTF_8)
+                              (catch Exception e
+                                (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
+                                                {:error :invalid-descriptor} e))))
+                            :cljs
+                            (if (exists? js/Buffer)
+                              (.toString (js/Buffer.from b64 "base64") "utf8")
+                              (js/atob b64)))]
+             (parse-bootstrap-edn decoded opts)))
+
+         (str/starts-with? trimmed ";;")
+         (try
+           (parse-bootstrap-edn trimmed opts)
+           (catch #?(:clj Exception :cljs :default) _
+             (parse-bootstrap-txt trimmed opts)))
+
+         :else
+         (parse-bootstrap-txt trimmed opts)))
+
+     :else
+     (throw (ex-info "Unsupported descriptor format: expected EDN map or string"
+                     {:error :invalid-descriptor :input str-or-map})))))
+
 ;; =============================================================================
 ;; Authority-Signed Bootstrap Descriptor Verification (BIP-059-S5 §5.7 Acyclic Edge)
 ;; =============================================================================

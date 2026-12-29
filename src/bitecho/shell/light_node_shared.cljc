@@ -4307,34 +4307,6 @@
        :cljs (when (exists? js/console) (.warn js/console "[conn-diag]" (pr-str d))))
     d))
 
-(defn- noop2 [_ _])
-
-(defn- exec-shell-lifecycle-effects!
-  [emitted a {:keys [handlers on-diagnose!]}]
-  (let [df (if (fn? on-diagnose!) on-diagnose! #(default-shell-diagnose! a %))
-        enq! #(run! df %)
-        [diags sh-fx] ((juxt filter remove) fx-diag? emitted)]
-    (enq! diags)
-    (when (seq sh-fx)
-      (fx/exec-effects!
-       (rt-adapter/make-platform-shell
-        (merge {:stream noop2 :persist noop2 :telemetry noop2} handlers))
-       sh-fx enq!))))
-
-(defn apply-shell-lifecycle-event!
-  "BIP-059-S6-5a: Drives `:shell-lifecycle` inside `a` via `rt-adapter/transition-shell-lifecycle`
-   and executes canonical `:fx/*` effects outside `swap!` with non-silent diagnostics."
-  ([a peer-id ev] (apply-shell-lifecycle-event! a peer-id ev nil))
-  ([a peer-id ev opts]
-   (when (and (atom-instance? a) (map? ev))
-     (when-let [lc-ev (conn-event->shell-lifecycle-event @a ev)]
-       (exec-shell-lifecycle-effects!
-        (kernel-exec/swap-transition!
-         a #(let [[nlc e] (rt-adapter/transition-shell-lifecycle (init-lc % peer-id) lc-ev)]
-              [(reduce conn-core/push-diagnostic (assoc % :shell-lifecycle nlc) (filter fx-diag? e)) e]))
-        a opts)
-       (:shell-lifecycle @a)))))
-
 ;; =============================================================================
 ;; 14. Canonical Shared Shell Helpers (Wave 20B Northstar S6 Deduplication)
 ;; =============================================================================
@@ -4628,7 +4600,17 @@
    (let [df (or (:on-diagnose! opts) (:diagnose-fn opts) #(default-shell-diagnose! conn-atom %))
          [cfx lfx] (kernel-exec/swap-transition! conn-atom #(transition-conn-with-lifecycle peer-id % ev))]
      (execute-conn-effects! cfx (assoc opts :close-node! close-node! :on-diagnose! df))
-     (exec-shell-lifecycle-effects! lfx conn-atom {:handlers (:handlers opts) :on-diagnose! df})
+     (when (seq lfx)
+       (let [hs (:handlers opts)
+             enq! #(run! df %)
+             wrap (fn [k] (if-let [h (get hs k)] #(h % enq!) (fn [_] nil)))]
+         (kernel-exec/exec-effects!
+          lfx
+          {:fx/diagnose df
+           :fx/stream (wrap :stream)
+           :fx/persist (wrap :persist)
+           :fx/telemetry (wrap :telemetry)}
+          {:on-diagnose! df})))
      @conn-atom)))
 
 (defn send-all-envelopes!

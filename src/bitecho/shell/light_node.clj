@@ -36,6 +36,7 @@
             [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
@@ -1144,19 +1145,11 @@
 
 (declare submit-relay-envelope!)
 
-(defn- resolve-key-provider
-  [identity]
-  (or (:key-provider identity)
-      (when (:privkey-bytes identity)
-        (kp/make-memory-key-provider
-         (:privkey-bytes identity)
-         (or (:keystore-security-tier identity) :ephemeral-memory)))))
-
 (defn- handle-jvm-stage-c-verb!
   "Handles Stage C verbs (`backup-put`, `backup-restore`, `identity-migrate`, `rotate-principal`) on JVM."
   [verb cmd-map state-atom identity relay-url opts]
   (let [state @state-atom
-        kp (resolve-key-provider identity)
+        kp (rt-adapter/resolve-key-provider identity)
         {:keys [subnet-id slot voucher spend-dac-id] parsed-relay :relay-url}
         (light-rt/extract-stage-c-backup-opts cmd-map opts (or (:relay-url opts) relay-url "https://ns1.bitecho.org") "state-backup-v1")
         art-relay (or parsed-relay "https://ns1.bitecho.org")
@@ -1246,7 +1239,7 @@
   "BIP-022 Stage C §3.2.2 (F3b): Delegates to `ln-shared/maybe-auto-restore-corrupt-state!`."
   [state-atom identity state-file relay-url opts]
   (when (:pending-corrupt-auto-restore? @state-atom)
-    (let [kp (resolve-key-provider identity)
+    (let [kp (rt-adapter/resolve-key-provider identity)
           slot (or (:slot opts) "state-backup-v1")
           fetch-fn (or (:fetch-backup-fn opts) default-http-fetch-backup-pointer-and-blob!)
           emit-diag! (fn [{:keys [reason detail]}]
@@ -3201,7 +3194,7 @@
             initial-state (:state arch-rec)
             _ (when (or (:needs-save? hyd) (not= (:state floor-rec) initial-state))
                 (try (save-light-state! state-file initial-state) (catch Exception _)))
-            key-provider (resolve-key-provider identity)
+            key-provider (rt-adapter/resolve-key-provider identity)
             jsh (jvm-shell/create-jvm-shell
                  {:state-file state-file
                   :allow-memory-only? (boolean (:embedded? opts))
@@ -3211,7 +3204,7 @@
                                   (when-let [c (or (get-in item [:diagnostic :code]) (:op item))]
                                     (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics c] inc0)))})
             rt (runtime/create-runtime initial-state jsh)
-            jsh-handlers (jvm-shell/make-kernel-exec-handlers jsh)
+            jsh-handlers (kernel-exec/make-shell-exec-handlers jsh)
             step-runtime! (fn [ev]
                             (kernel-exec/step-and-exec!
                              (:state-atom rt) kernel/step-one ev jsh-handlers

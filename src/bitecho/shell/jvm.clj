@@ -102,11 +102,11 @@
     (let [res (when-let [f (:on-cas @jvm-atom)] (f fx))]
       (swap! jvm-atom
              (fn [st]
-               (let [st1 (assoc st :last-cas-result res)]
-                 (case (:op fx)
-                   :put-chunk (assoc-in st1 [:cas (:cid fx)] (:bytes fx))
-                   :delete-chunk (update st1 :cas dissoc (:cid fx))
-                   (update st1 :cas-ops schema/conj-bounded fx))))))
+               (case (:op fx)
+                 :put-chunk (assoc-in st [:cas (:cid fx)] (:bytes fx))
+                 :delete-chunk (update st :cas dissoc (:cid fx))
+                 (update st :cas-ops schema/conj-bounded fx))))
+      res)
 
     :fx/persist
     (let [state-file (:state-file @jvm-atom)
@@ -231,27 +231,8 @@
   [jvm-shell]
   (:sent-stream-frames @(:state-atom jvm-shell)))
 
-(defn make-kernel-exec-handlers
-  "BIP-061 Wave 4A: Builds a canonical `kernel-exec/step-and-exec!` handler map
-   delegating `:fx/cas`, `:fx/persist`, `:fx/crypto`, `:fx/timer`, `:fx/stream`,
-   and `:fx/telemetry` to `jvm-shell`."
-  [jvm-shell]
-  (let [st-atom (:state-atom jvm-shell)
-        delegate! (fn [eff]
-                    (let [fevs (java.util.ArrayList.)]
-                      (execute-jvm-effect! st-atom eff #(doseq [ev %] (.add fevs ev)))
-                      {:follow-up-events (vec fevs)}))]
-    {:fx/cas delegate!
-     :fx/persist delegate!
-     :fx/crypto delegate!
-     :fx/timer delegate!
-     :fx/stream delegate!
-     :fx/telemetry delegate!
-     :fx/emit delegate!}))
-
 (defn exec-cas-op!
-  "BIP-061 Wave 4A: Executes a single `:fx/cas` effect through `jvm-shell` and returns the `:on-cas` result."
+  "BIP-061 Wave 4A/4B (Lumen 1029): Executes a single `:fx/cas` effect through `jvm-shell`
+   and returns the `:on-cas` result directly (no shared-atom read race)."
   [jvm-shell cas-fx]
-  (let [st-atom (:state-atom jvm-shell)]
-    (execute-jvm-effect! st-atom (assoc cas-fx :fx/type :fx/cas) (fn [_] nil))
-    (:last-cas-result @st-atom)))
+  (execute-jvm-effect! (:state-atom jvm-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))

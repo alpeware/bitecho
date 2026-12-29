@@ -657,127 +657,30 @@
                   :rpc-duplicate-register 0
                   :unexpected-runtime-phase 0}}))
 
-(defn reduce-runtime-event
-  "Pure generation-tagged state reducer `(reduce-runtime-event rt event) -> [new-rt effects]`
-   for the unified light-node single-root runtime (BIP-039 Wave A, Rules 2, 4, 5).
-   Wave A wires `:control-enqueue`, `:control-complete`, and `:shutdown` in `node_main.cljs`;
-   `:conn-*`, `:rpc-*`, and `:p2p-*`/`:ingress-*` transitions are shape-preserving and ready
-   for Wave C (`bitecho.transport.rpc`) wiring.
-   Stale-generation callbacks (`gen < current`), invalid phase transitions, and unknown or
-   duplicate RPC registrations/settlements never corrupt authority state and always emit
-   counted `:diagnose` effects."
-  [rt event]
-  (let [etype (:type event)
-        cur-gen (long (get-in rt [:conn :generation] 0))]
-    (case etype
-      :conn-start
-      (let [next-gen (inc cur-gen)
-            tr (:transport event)
-            target (:target event)
-            rt' (update rt :conn merge {:phase :connecting
-                                        :generation next-gen
-                                        :transport tr
-                                        :target target
-                                        :last-error nil})]
-        [rt' [{:fx/type :fx/stream :op :dial-transport :generation next-gen :transport tr :target target}]])
+(defn step-shutdown-once
+  "Pure idempotent shutdown transition `[rt first-shutdown?]` for serve control state."
+  [rt]
+  (if (true? (get-in rt [:control :shutting-down?]))
+    [rt false]
+    [(assoc-in rt [:control :shutting-down?] true) true]))
 
-      :conn-open
-      (let [ev-gen (long (or (:generation event) 0))
-            cur-phase (get-in rt [:conn :phase])]
-        (cond
-          (< ev-gen cur-gen)
-          (let [diag {:fx/type :fx/diagnose :reason :stale-runtime-generation
-                      :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
-            [(update-in rt [:diagnostics :ignored-stale] inc0) [diag]])
+(defn step-control-enqueue
+  "Pure serialized control-line enqueue transition `[rt next-line-or-nil]`."
+  [rt line]
+  (let [q (conj (vec (get-in rt [:control :queue] [])) line)]
+    (if (true? (get-in rt [:control :processing?]))
+      [(assoc-in rt [:control :queue] q) nil]
+      [(-> rt (assoc-in [:control :queue] (vec (rest q))) (assoc-in [:control :processing?] true))
+       (first q)])))
 
-          (> ev-gen cur-gen)
-          (let [diag {:fx/type :fx/diagnose :reason :unexpected-runtime-generation
-                      :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
-            [rt [diag]])
-
-          (not= :connecting cur-phase)
-          (let [diag {:fx/type :fx/diagnose :reason :unexpected-runtime-phase
-                      :event-type :conn-open :phase cur-phase :generation cur-gen}]
-            [(update-in rt [:diagnostics :unexpected-runtime-phase] inc0) [diag]])
-
-          :else
-          [(assoc-in rt [:conn :phase] :open) []]))
-
-      :conn-close
-      (let [ev-gen (long (or (:generation event) 0))
-            reason (or (:reason event) :closed)]
-        (if (< ev-gen cur-gen)
-          (let [diag {:fx/type :fx/diagnose :reason :stale-runtime-generation
-                      :event-type :conn-close :event-gen ev-gen :current-gen cur-gen :close-reason reason}]
-            [(update-in rt [:diagnostics :ignored-stale] inc0) [diag]])
-          (if (> ev-gen cur-gen)
-            (let [diag {:fx/type :fx/diagnose :reason :unexpected-runtime-generation
-                        :event-type :conn-close :event-gen ev-gen :current-gen cur-gen :close-reason reason}]
-              [rt [diag]])
-            [(-> rt
-                 (assoc-in [:conn :phase] :closed)
-                 (assoc-in [:conn :last-error] reason))
-             [{:fx/type :fx/stream :op :close-node :generation cur-gen :reason reason}]])))
-
-      :rpc-register
-      (let [req-id (str (:req-id event))
-            op (:op event)]
-        (if (contains? (get-in rt [:rpc :pending]) req-id)
-          (let [diag {:fx/type :fx/diagnose :reason :rpc-duplicate-register
-                      :req-id req-id :op op}]
-            [(update-in rt [:diagnostics :rpc-duplicate-register] inc0) [diag]])
-          [(assoc-in rt [:rpc :pending req-id] {:op op :registered? true}) []]))
-
-      (:rpc-complete :rpc-timeout)
-      (let [req-id (str (:req-id event))]
-        (if-not (contains? (get-in rt [:rpc :pending]) req-id)
-          (let [diag {:fx/type :fx/diagnose :reason :rpc-unknown-or-settled
-                      :event-type etype :req-id req-id}]
-            [(update-in rt [:diagnostics :rpc-unknown-or-settled] inc0) [diag]])
-          [(update-in rt [:rpc :pending] dissoc req-id)
-           (if (= etype :rpc-timeout)
-             [{:fx/type :fx/diagnose :reason :rpc-timeout :req-id req-id}]
-             [])]))
-
-      :p2p-peer-put
-      [(assoc-in rt [:p2p :peers (:session-id event)] (:peer event)) []]
-
-      :p2p-peer-remove
-      [(update-in rt [:p2p :peers] dissoc (:session-id event)) []]
-
-      :ingress-peer-put
-      [(assoc-in rt [:p2p :ingress (:peer-id event)] (:peer event)) []]
-
-      :ingress-peer-remove
-      [(update-in rt [:p2p :ingress] dissoc (:peer-id event)) []]
-
-      :control-enqueue
-      (let [q (conj (vec (get-in rt [:control :queue] [])) (:line event))
-            busy? (boolean (get-in rt [:control :processing?]))]
-        (if busy?
-          [(assoc-in rt [:control :queue] q) []]
-          [(-> rt
-               (assoc-in [:control :queue] (vec (rest q)))
-               (assoc-in [:control :processing?] true))
-           [{:fx/type :fx/exec :op :process-control-line :line (first q)}]]))
-
-      :control-complete
-      (let [q (vec (get-in rt [:control :queue] []))]
-        (if (empty? q)
-          [(assoc-in rt [:control :processing?] false) []]
-          [(-> rt
-               (assoc-in [:control :queue] (vec (rest q)))
-               (assoc-in [:control :processing?] true))
-           [{:fx/type :fx/exec :op :process-control-line :line (first q)}]]))
-
-      :shutdown
-      (if (true? (get-in rt [:control :shutting-down?]))
-        [rt []]
-        [(assoc-in rt [:control :shutting-down?] true)
-         [{:fx/type :fx/host :op :shutdown-cleanup :generation cur-gen}]])
-
-      ;; Unrecognized event -> counted :diagnose (Rule 5)
-      [rt [{:fx/type :fx/diagnose :reason :unknown-runtime-event :event-type etype}]])))
+(defn step-control-complete
+  "Pure serialized control-line completion transition `[rt next-line-or-nil]`."
+  [rt]
+  (let [q (vec (get-in rt [:control :queue] []))]
+    (if (empty? q)
+      [(assoc-in rt [:control :processing?] false) nil]
+      [(-> rt (assoc-in [:control :queue] (vec (rest q))) (assoc-in [:control :processing?] true))
+       (first q)])))
 
 (defn runtime-atom-summary
   "Pure projection of the single-root runtime state for status/diagnostics reporting."

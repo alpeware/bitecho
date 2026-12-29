@@ -3319,8 +3319,7 @@
          [new-conn effects] (browser/transition-conn (:conn @na)
                                                      {:type :dial :target-url target-url})]
      (swap! na assoc :conn new-conn)
-     (ln-shared/apply-shell-lifecycle-event! na (:peer-id @na) {:type :dial-start}
-                                             {:on-diagnose! rec!})
+     (rt-adapter/dial-shell-lifecycle! na rec!)
      (kernel-exec/exec-effects!
       effects
       {:diagnose rec!
