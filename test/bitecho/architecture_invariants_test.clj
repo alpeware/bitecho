@@ -42,18 +42,19 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-063 Wave 1: legacy-effect-shapes 438->434,
-   fx-op-pairs 137->136)."
+   (zero slack, monotonic — tightened in BIP-063 Wave 2: wal-replay-implementations 2->1,
+   gateway-reducers 3->0, effect-executors-broad 73->72, legacy-effect-shapes 434->426,
+   fx-op-pairs 136->131, dup-names-ge2 253->242, diag-writes 744->738)."
   {:max-zero-caller-primitives 6
    :max-mutable-cells 247
-   :max-effect-executors-broad 73
-   :max-legacy-effect-shapes 434
-   :max-fx-op-pairs 136
+   :max-effect-executors-broad 72
+   :max-legacy-effect-shapes 426
+   :max-fx-op-pairs 131
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 253
+   :max-dup-names-ge2 242
    :max-re-export-aliases 366
-   :max-diag-writes 744
+   :max-diag-writes 738
    :max-dropped-effect-calls 16
    :max-underscore-state-keys 7
    :max-pointer-table-writers 69
@@ -69,7 +70,9 @@
    :max-node-unhandled-snapshot-ops 0
    :max-jvm-unhandled-snapshot-ops 0
    :max-verb-registry-any-fields 0
-   :max-wire-ingress-decoders 1})
+   :max-wire-ingress-decoders 1
+   :max-wal-replay-implementations 1
+   :max-gateway-reducers 0})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -807,6 +810,20 @@
          rev-stores (reduce into #{} (map :revocation-stores file-metrics))
          domain-in-cfg (vec (mapcat :domain-fns-in-config file-metrics))
          wire-bypasses (vec (sort (mapcat :wire-ingress-decoder-bypasses file-metrics)))
+         wal-replay-impls (->> file-metrics
+                               (filter #(and (str/starts-with? (:path %) "src/bitecho/")
+                                             (contains? (:fn-names %) "replay-wal-lines")))
+                               (map :path)
+                               sort
+                               vec)
+         gateway-reducers (->> file-metrics
+                               (filter #(str/starts-with? (:path %) "src/bitecho/"))
+                               (mapcat (fn [{:keys [path fn-names]}]
+                                         (for [nm ["transition-gateway" "init-gateway-state" "ensure-pipeline-gw"]
+                                               :when (contains? fn-names nm)]
+                                           [path nm])))
+                               sort
+                               vec)
          snap-cov (compute-snapshot-effect-coverage)
          verb-any-fields (->> schema/verb-registry
                               (mapcat (fn [[op spec]]
@@ -851,7 +868,11 @@
       :verb-registry-any-fields verb-any-fields
       :verb-registry-any-fields-count (count verb-any-fields)
       :wire-ingress-decoder-bypasses wire-bypasses
-      :wire-ingress-decoders (+ 1 (count wire-bypasses))})))
+      :wire-ingress-decoders (+ 1 (count wire-bypasses))
+      :wal-replay-implementations wal-replay-impls
+      :wal-replay-implementations-count (count wal-replay-impls)
+      :gateway-reducers gateway-reducers
+      :gateway-reducers-count (count gateway-reducers)})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
@@ -1010,7 +1031,11 @@
                                          :domain-fns-in-config-count
                                          :domain-fns-in-config
                                          :wire-ingress-decoders
-                                         :wire-ingress-decoder-bypasses])]
+                                         :wire-ingress-decoder-bypasses
+                                         :wal-replay-implementations-count
+                                         :wal-replay-implementations
+                                         :gateway-reducers-count
+                                         :gateway-reducers])]
     (println "RATCHET-V3 SNAPSHOT:"
              (pr-str (assoc snapshot-summary
                             :snapshot-emitted (:emitted snap-cov)
@@ -1103,4 +1128,15 @@
     (testing "BIP-062 Wave 2 (P6): Single canonical wire-ingress fold (0 bypass callers)"
       (is (<= (:wire-ingress-decoders m) (:max-wire-ingress-decoders ratchets-v3))
           (str "Wire-ingress decoder bypass callers found outside canonical admit-wire-frame: "
-               (pr-str (:wire-ingress-decoder-bypasses m)))))))
+               (pr-str (:wire-ingress-decoder-bypasses m)))))
+
+    (testing "BIP-063 Wave 2 (P7): Single canonical WAL replay (rpc/pipeline) & zero duplicate gateway reducers"
+      (is (<= (:wal-replay-implementations-count m) (:max-wal-replay-implementations ratchets-v3))
+          (str "Multiple replay-wal-lines implementations found: "
+               (pr-str (:wal-replay-implementations m))))
+      (is (= ["src/bitecho/rpc/pipeline.cljc"] (:wal-replay-implementations m))
+          (str "Only src/bitecho/rpc/pipeline.cljc may define replay-wal-lines, found: "
+               (pr-str (:wal-replay-implementations m))))
+      (is (<= (:gateway-reducers-count m) (:max-gateway-reducers ratchets-v3))
+          (str "Legacy gateway reducer defs found: "
+               (pr-str (:gateway-reducers m)))))))

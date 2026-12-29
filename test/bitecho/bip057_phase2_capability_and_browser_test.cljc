@@ -150,9 +150,9 @@
                  :allow-paid-billing? true})
           spec (plugin-rpc/resolve-plugin-service-spec
                 vres {:recipient-principal prov-hex :advertise? true})
-          [gw1 _] (gw/transition-gateway
-                   (gw/init-gateway-state {:provider-principal prov-hex :provider-privkey (:private prov-kp)})
-                   {:type :register-service :service spec})
+          [gw1 _] (pipeline/register-service
+                   (pipeline/init-pipeline-state {:provider-principal prov-hex :signing-configured? true})
+                   spec)
           listed (gw/list-registered-services gw1)
           q-res (gw/dry-run-quote-service gw1 {:service-id "echo-calc"
                                                :op :plugin.echo-calc/eval
@@ -329,7 +329,7 @@
                      :reserve-ttl-ms 60000
                      :advertise? false
                      :descriptor-hash (apply str (repeat 64 "e"))}
-          [gw-priv _] (gw/transition-gateway (gw/init-gateway-state {}) {:type :register-service :service priv-spec})
+          [gw-priv _] (pipeline/register-service (pipeline/init-pipeline-state {}) priv-spec)
           ;; Bob advertises a remote :capability/rpc-service descriptor
           bob-meta (gw/build-rpc-service-capability-metadata
                     [{:service-id "remote-calc"
@@ -400,9 +400,9 @@
                       :reserve-ttl-ms 60000
                       :advertise? true}
             bob-spec (assoc bob-spec :descriptor-hash (gw/compute-local-service-spec-hash bob-spec))
-            [bob-gw0 _] (gw/transition-gateway
-                         (gw/init-gateway-state {:provider-principal bob-pk :provider-privkey (:private bob-kp)})
-                         {:type :register-service :service bob-spec})
+            [bob-gw0 _] (pipeline/register-service
+                         (pipeline/init-pipeline-state {:provider-principal bob-pk :signing-configured? true})
+                         bob-spec)
             payload {:x 7}
             ca (gw/sign-caller-auth (:private charlie-kp)
                                     {:channel-id "ch-remote-e2e"
@@ -414,26 +414,29 @@
                                      :quote-hash (:quote-hash remote-q)
                                      :req-id "req-remote-e2e-1"
                                      :payload-sha256 (gw/canonical-payload-sha256 payload)})
-            [_ admit-fx] (gw/transition-gateway
-                          bob-gw0 {:type :admit-paid-rpc
-                                   :sender charlie-pk
-                                   :service-id "remote-calc"
-                                   :op :plugin.remote-calc/eval
-                                   :req-id "req-remote-e2e-1"
-                                   :payload payload
-                                   :current-epoch 500
-                                   :now-ms 1000
-                                   :channel-id "ch-remote-e2e"
-                                   :channel-cap 500
-                                   :channel-expiry-epoch 2000
-                                   :faucet-dac? false
-                                   :payment {:dac-id "ch-remote-e2e"
-                                             :voucher-nonce "vn-e2e-1"
-                                             :max-price-ech 88
-                                             :quote-binding (:quote remote-q)
-                                             :caller-auth ca}})]
+            [bob-gw1 admit-fx] (pipeline/admit-call
+                                bob-gw0 {:sender charlie-pk
+                                         :service-id "remote-calc"
+                                         :op :plugin.remote-calc/eval
+                                         :req-id "req-remote-e2e-1"
+                                         :payload payload
+                                         :current-epoch 500
+                                         :now-ms 1000
+                                         :channel-id "ch-remote-e2e"
+                                         :channel-cap 500
+                                         :channel-expiry-epoch 2000
+                                         :faucet-dac? false
+                                         :payment {:dac-id "ch-remote-e2e"
+                                                   :voucher-nonce "vn-e2e-1"
+                                                   :max-price-ech 88
+                                                   :quote-binding (:quote remote-q)
+                                                   :caller-auth ca}}
+                                {})
+            wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) admit-fx))
+            [_ exec-fx] (pipeline/complete-wal-write bob-gw1 {:lease-id (:lease-id wal-fx) :kind :reserve :ok? true})]
         (is (true? (:ok? remote-q)))
-        (is (some #(= :dispatch-gateway-service (:op %)) admit-fx)))
+        (is (some? wal-fx))
+        (is (some #(= :fx/exec (:fx/type %)) exec-fx)))
       ;; Axiom M1: strip-payment-fields also strips operator-only "all" / :all from bridged app args
       (let [s-all (artifact-browser/strip-payment-fields {"cmd" "service" "all" true "args" {"subcommand" "list" "all" true}})]
         (is (nil? (get s-all "all")))

@@ -50,10 +50,9 @@
   (sum-reserves voucher-st :active-storage-reserves :dac-id :charge-amount dac-id))
 
 (defn active-gw-reserved
-  "Returns total ECH currently reserved in-flight by `pipeline`/`service-gateway` on `dac-id`."
+  "Returns total ECH currently reserved in-flight by `rpc/pipeline` on `dac-id`."
   [gw-st dac-id]
-  (+ (sum-reserves gw-st :active-leases :channel-id :reserved-ech dac-id)
-     (sum-reserves gw-st :active-reserves :channel-id :reserved-ech dac-id)))
+  (sum-reserves gw-st :active-leases :channel-id :reserved-ech dac-id))
 
 (defn effective-cross-stack-used
   "Exact algebraic spend+reserve total across storage (`voucher-st`) and gateway (`gw-st`)
@@ -315,26 +314,6 @@
   [config subnet-st k default]
   (or (get config k) (get subnet-st k) (get-in subnet-st [:data k]) default))
 
-(defn- ensure-pipeline-gw
-  [gst role]
-  (let [r (or role :relay)]
-    (if (map? (:registry gst))
-      (assoc-in gst [:registry :role] r)
-      (let [st0 (pipeline/init-pipeline-state {:provider-principal (:provider-principal gst)
-                                               :signing-configured? (:signing-configured? gst) :role r})
-            st1 (reduce-kv
-                 (fn [acc sid svc]
-                   (let [[s' _] (pipeline/register-service
-                                 acc (assoc svc :service-id sid :ops (set (or (:ops svc) [:datalog-query]))
-                                            :retention (if (= :free (:settlement-mode svc)) :none :wal-pinned)
-                                            :executor-id (or (:executor-id svc) :exec/datalog)))]
-                     (cond-> s' (and (:descriptor-hash svc) (get-in s' [:registry :services sid]))
-                             (assoc-in [:registry :services sid :descriptor-hash] (:descriptor-hash svc)))))
-                 st0 (:services gst))]
-        (merge st1 (select-keys gst [:generation :lease-seq :paid-admission-halted? :channel-hwm
-                                     :committed-receipts :committed-order :active-by-idemp])
-               {:active-leases (into {} (map (fn [[k v]] [k (assoc v :phase :executing)]) (:active-reserves gst)))})))))
-
 (defn- fx-by [fx pred] (first (filter pred fx)))
 (defn- fx-type [fx t] (fx-by fx #(= t (:fx/type %))))
 (defn- fx-wal [fx] (fx-by fx #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %)))))
@@ -371,7 +350,9 @@
         (if-not (:ok? r1) [l1 r1] (step-payment-ledger l1 {:op :commit-storage :reserve-id (:reserve-id r1) :opts opts})))
 
       :admit-gateway
-      (let [pgw (ensure-pipeline-gw gst node-role)
+      (let [pgw (if (map? gst)
+                  (assoc-in gst [:registry :role] (or node-role (get-in gst [:registry :role]) :relay))
+                  (pipeline/init-pipeline-state {:role (or node-role :relay)}))
             sid service-gw/native-datalog-service-id
             svc (registry/lookup-service (:registry pgw) sid)
             eff-req-id (or req-id (str "dl-" now-ms))
@@ -425,7 +406,7 @@
             :service-generation (:service-generation lease) :channel-meta ch-meta :remaining-balance rem-bal :effects fx}]
 
           :else
-          [(if (map? (:registry gst)) (assoc l0 :gateway pgw') l0)
+          [(assoc l0 :gateway pgw')
            {:ok? false :error (or (:code dfx) :rpc-payment-rejected)
             :diagnose (or dfx (diag-fx :rpc-payment-rejected {})) :effects fx}]))
 

@@ -2633,15 +2633,35 @@
 (defn- make-gw-state
   [prov-pub]
   (first
-   (gw/transition-gateway
-    (gw/init-gateway-state {:provider-principal prov-pub
-                            :signing-configured? true})
-    {:type :register-service
-     :service (assoc (gw/make-native-datalog-service-spec
-                      {:recipient-principal prov-pub
-                       :settlement-mode :burn
-                       :price-ech 1})
-                     :pricing-model :fuel-ceiling)})))
+   (pipeline/register-service
+    (pipeline/init-pipeline-state {:provider-principal prov-pub
+                                   :signing-configured? true
+                                   :role :relay})
+    (assoc (gw/make-native-datalog-service-spec
+            {:recipient-principal prov-pub
+             :settlement-mode :burn
+             :price-ech 1})
+           :pricing-model :fuel-ceiling
+           :executor-id :exec/datalog))))
+
+(defn- test-init-dl-pipeline
+  [{:keys [provider-principal signing-configured? price-ech settlement-mode recipient-principal advertise? wal-lines now-ms]}]
+  (let [init-opts {:provider-principal provider-principal
+                   :signing-configured? (if (some? signing-configured?) (boolean signing-configured?) true)
+                   :role :relay}
+        {:keys [state diagnostics]} (if (seq wal-lines)
+                                      (pipeline/replay-wal-lines init-opts wal-lines (long (or now-ms 0)))
+                                      {:state (pipeline/init-pipeline-state init-opts) :diagnostics []})
+        spec (gw/make-native-datalog-service-spec
+              (cond-> {:advertise? (true? advertise?)}
+                (some? price-ech) (assoc :price-ech price-ech)
+                (some? settlement-mode) (assoc :settlement-mode settlement-mode)
+                (some? recipient-principal) (assoc :recipient-principal recipient-principal)))
+        [st' reg-fx] (pipeline/register-service state (assoc spec :executor-id :exec/datalog))]
+    (assoc st' :boot-diagnostics (into (vec (or diagnostics [])) (filter #(= :fx/diagnose (:fx/type %)) reg-fx)))))
+
+(def ^:private test-admit-dl-pipeline env2-h/admit-dl-pipeline)
+(def ^:private test-complete-dl-pipeline env2-h/complete-dl-pipeline)
 
 (def ^:private gen-ledger-cmd
   (gen/one-of
@@ -2659,7 +2679,7 @@
         prov (make-test-kp "p7a-prov")
         dac-id "dac-p7a-unified-1"
         gw0 (make-gw-state (:pub prov))
-        svc (get-in gw0 [:services gw/native-datalog-service-id])]
+        svc (get-in gw0 [:registry :services gw/native-datalog-service-id])]
     (prop/for-all [raw-cap (gen/choose 20 150)
                    core-frac (gen/choose 0 40)
                    cmds (gen/vector gen-ledger-cmd 1 20)]
@@ -2887,7 +2907,7 @@
           dac-id "dac-p7a-xseq-1"
           dac (make-signed-spend-dac issuer (:pub caller) dac-id 100 500)
           gw0 (make-gw-state (:pub prov))
-          svc (get-in gw0 [:services gw/native-datalog-service-id])
+          svc (get-in gw0 [:registry :services gw/native-datalog-service-id])
           v-opts {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}}
           l0 (server-ctx/init-payment-ledger nil gw0)
           [l1 r1] (server-ctx/step-payment-ledger
@@ -3862,15 +3882,15 @@
                  :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}})]
       (is (true? (:ok? ok-v)))))
 
-  (testing "Axiom 2854 L2: service_gateway/init-gateway-state never throws on non-numeric/negative operator opts"
-    (let [gw-bad (gw/init-gateway-state {:committed-ring-cap "not-a-num"
-                                         :active-reserve-cap -5
-                                         :max-pinned-escrows :bogus
-                                         :replay-window-epochs -10})]
-      (is (= gw/default-committed-ring-cap (:committed-ring-cap gw-bad)))
-      (is (= gw/default-active-reserve-cap (:active-reserve-cap gw-bad)))
-      (is (= gw/default-max-pinned-escrows (:max-pinned-escrows gw-bad)))
-      (is (= gw/default-replay-window-epochs (:replay-window-epochs gw-bad))))))
+  (testing "Axiom 2854 L2: pipeline/init-pipeline-state never throws on non-numeric/negative operator opts"
+    (let [gw-bad (pipeline/init-pipeline-state {:committed-ring-cap "not-a-num"
+                                                :active-reserve-cap -5
+                                                :max-pinned-escrows :bogus
+                                                :replay-window-epochs -10})]
+      (is (= pipeline/default-committed-ring-cap (:committed-ring-cap gw-bad)))
+      (is (= pipeline/default-active-reserve-cap (:active-reserve-cap gw-bad)))
+      (is (= pipeline/default-max-pinned-escrows (:max-pinned-escrows gw-bad)))
+      (is (= pipeline/default-replay-window-epochs (:replay-window-epochs gw-bad))))))
 
 (deftest prop-plugin-rpc-sibling-lifecycle-isolation-test
   (testing "H2b: sibling svc-b lifecycle transitions NEVER wedge svc-a live :in-flight completion"
@@ -6750,13 +6770,12 @@
           c-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key c-kp)))
           c-signer {:signer-alg :mldsa65 :signer-pk (:public-key c-kp) :signer-sk (:private-key c-kp)
                     :principal-id c-pid}
-          gw0 (gw/init-gateway-state {:provider-principal p-pid :signing-configured? true})
-          [gw1 _] (gw/transition-gateway
-                   gw0 {:type :register-service
-                        :service {:service-id "echo-calc" :version 1 :ops [:plugin.echo-calc/eval]
-                                  :settlement-mode :burn :recipient-principal p-pid
-                                  :pricing-model :flat :price-ech 5 :reserve-ttl-ms 5000}})
-          svc (get-in gw1 [:services "echo-calc"])
+          gw0 (pipeline/init-pipeline-state {:provider-principal p-pid :signing-configured? true})
+          [gw1 _] (pipeline/register-service
+                   gw0 {:service-id "echo-calc" :version 1 :ops [:plugin.echo-calc/eval]
+                        :settlement-mode :burn :recipient-principal p-pid
+                        :pricing-model :flat :price-ech 5 :reserve-ttl-ms 5000})
+          svc (get-in gw1 [:registry :services "echo-calc"])
           quote-map (gw/make-quote
                      {:service-id "echo-calc" :op :plugin.echo-calc/eval
                       :manifest-cid (:manifest-cid svc) :descriptor-hash (:descriptor-hash svc)
@@ -6770,24 +6789,28 @@
                        {:channel-id "dac-hh3a-1" :seq 1 :max-price-ech 5 :holder c-pid
                         :settlement-mode :burn :recipient-principal (:recipient-principal svc)
                         :quote-hash quote-hash :req-id "req-hh3a-1" :payload-sha256 payload-sha})
-          [gw2 afx] (gw/transition-gateway
-                     gw1 {:type :admit-paid-rpc
-                          :sender c-pid :service-id "echo-calc" :op :plugin.echo-calc/eval
-                          :req-id "req-hh3a-1" :payload payload :current-epoch 10 :now-ms 1000
-                          :channel-id "dac-hh3a-1" :channel-cap 100 :channel-expiry-epoch 500
-                          :require-pqc-identity? true
-                          :payment {:dac-id "dac-hh3a-1" :seq 1 :max-price-ech 5
-                                    :quote-binding quote-map :caller-auth caller-auth}})
-          disp (first (filter #(= :dispatch-gateway-service (:op %)) afx))
+          [gw2a afx0] (pipeline/admit-call
+                       gw1 {:sender c-pid :service-id "echo-calc" :op :plugin.echo-calc/eval
+                            :req-id "req-hh3a-1" :payload payload :current-epoch 10 :now-ms 1000
+                            :channel-id "dac-hh3a-1" :channel-cap 100 :channel-expiry-epoch 500
+                            :require-pqc-identity? true
+                            :payment {:dac-id "dac-hh3a-1" :seq 1 :max-price-ech 5
+                                      :quote-binding quote-map :caller-auth caller-auth}}
+                       {})
+          wal-res (first (filter #(= :fx/persist (:fx/type %)) afx0))
+          [gw2 afx] (pipeline/complete-wal-write gw2a {:lease-id (:lease-id wal-res) :kind :reserve :ok? true})
+          disp (first (filter #(= :fx/exec (:fx/type %)) afx))
           proof-fn #(some-> (principal/sign-principal-proof p-signer % prov) :proof gw/hex-normalize-proof)
-          [_ cfx] (gw/transition-gateway
-                   gw2 {:type :complete-paid-rpc
-                        :lease-id (:lease-id disp) :generation (:generation disp)
-                        :ok? true :result {:total 6} :now-ms 1100 :current-epoch 10
-                        :provider-proof-fn proof-fn})
-          wal-rec (:record (first (filter #(= :wal-append-fsync (:op %)) cfx)))
+          [gw3 cfx0] (pipeline/complete-execution
+                      gw2 {:lease-id (:lease-id disp)
+                           :lease-generation (:lease-generation disp)
+                           :service-generation (:service-generation disp)
+                           :ok? true :result {:total 6} :now-ms 1100 :current-epoch 10
+                           :provider-sign-fn proof-fn})
+          [_ cfx] (pipeline/complete-wal-write gw3 {:lease-id (:lease-id disp) :kind :commit :ok? true})
+          wal-rec (:record (first (filter #(= :wal-append-fsync (:op %)) cfx0)))
           wal-str (pr-str wal-rec)
-          rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:op %)) cfx)))]
+          rcpt (:settlement-receipt (first (filter #(= :fx/send (:fx/type %)) cfx)))]
       (is (some? disp) (pr-str afx))
       (is (map? (:provider-principal-proof rcpt)))
       (is (not (str/includes? wal-str "#object")) wal-str)
@@ -6851,9 +6874,9 @@
           prov-pk (fressian/bytes->hex (:public prov-kp))
           caller-kp (crypto/generate-keypair)
           caller-pk (fressian/bytes->hex (:public caller-kp))
-          gw0 (gw/init-native-datalog-gateway-state
+          gw0 (test-init-dl-pipeline
                {:provider-principal prov-pk
-                :provider-privkey (:private prov-kp)
+                :signing-configured? true
                 :price-ech 100
                 :settlement-mode :burn
                 :advertise? false})
@@ -6872,7 +6895,7 @@
                                    :quote-hash (:quote-hash q)
                                    :req-id "req-wal-1"
                                    :payload-sha256 (gw/canonical-payload-sha256 payload)})
-          admit (gw/admit-native-datalog-gateway-request
+          admit (test-admit-dl-pipeline
                  gw0 {:sender caller-pk
                       :req-id "req-wal-1"
                       :payload payload
@@ -6887,10 +6910,11 @@
                                 :max-price-ech 100
                                 :quote-binding (:quote q)
                                 :caller-auth ca}})
-          comp (gw/complete-native-datalog-gateway-request
+          comp (test-complete-dl-pipeline
                 (:gateway admit)
                 {:lease-id (:lease-id admit)
-                 :generation (:generation admit)
+                 :lease-generation (:lease-generation admit)
+                 :service-generation (:service-generation admit)
                  :ok? true
                  :result {:results [[1 :p "v"]] :count 1}
                  :fuel-used 5
@@ -6901,15 +6925,15 @@
           wal-lines (mapv #(pr-str (:record %))
                           (filter #(= :wal-append-fsync (:op %))
                                   (concat (:effects admit) (:effects comp))))
-          gw-restarted (gw/init-native-datalog-gateway-state
+          gw-restarted (test-init-dl-pipeline
                         {:provider-principal prov-pk
-                         :provider-privkey (:private prov-kp)
+                         :signing-configured? true
                          :price-ech 100
                          :settlement-mode :burn
                          :advertise? false
                          :wal-lines wal-lines
                          :now-ms 1020})
-          retry (gw/admit-native-datalog-gateway-request
+          retry (test-admit-dl-pipeline
                  gw-restarted {:sender caller-pk
                                :req-id "req-wal-1"
                                :payload payload
@@ -6924,7 +6948,7 @@
                                          :max-price-ech 100
                                          :quote-binding (:quote q)
                                          :caller-auth ca}})]
-      (is (= 100 (get-in gw0 [:services gw/native-datalog-service-id :price-ech])))
+      (is (= 100 (get-in gw0 [:registry :services gw/native-datalog-service-id :price-ech])))
       (is (pos? (count wal-lines)))
       (is (= 100 (get-in gw-restarted [:channel-hwm "dac-wal-1" :spent])))
       (is (true? (:cached? retry)))
@@ -6984,7 +7008,7 @@
                                           :quote-hash (:quote-hash q)
                                           :req-id "req-jvm-wal-1"
                                           :payload-sha256 (gw/canonical-payload-sha256 payload)})
-                 admit (gw/admit-native-datalog-gateway-request
+                 admit (test-admit-dl-pipeline
                         @gw-atom {:sender caller-pk
                                   :req-id "req-jvm-wal-1"
                                   :payload payload
@@ -7001,9 +7025,10 @@
                                             :caller-auth ca}})
                  _ (reset! gw-atom (:gateway admit))
                  _ (wal-fn (:effects admit))
-                 comp (gw/complete-native-datalog-gateway-request
+                 comp (test-complete-dl-pipeline
                        @gw-atom {:lease-id (:lease-id admit)
-                                 :generation (:generation admit)
+                                 :lease-generation (:lease-generation admit)
+                                 :service-generation (:service-generation admit)
                                  :ok? true
                                  :result {:results [[42 :k "v"]] :count 1}
                                  :fuel-used 7
@@ -7018,7 +7043,7 @@
                  ;; Cold restart: fresh gateway replays WAL from disk
                  gw-ctx-2 (http-shell/maybe-init-native-datalog-service-gateway! opt-cfg ident)
                  gw2 @(:service-gateway-atom gw-ctx-2)
-                 retry2 (gw/admit-native-datalog-gateway-request
+                 retry2 (test-admit-dl-pipeline
                          gw2 {:sender caller-pk
                               :req-id "req-jvm-wal-1"
                               :payload payload
@@ -7088,9 +7113,9 @@
                                      spec (gw/make-native-datalog-service-spec
                                            {:price-ech price :settlement-mode mode
                                             :recipient-principal rec-p :advertise? true})
-                                     [gw0 _] (gw/transition-gateway
-                                              (gw/init-gateway-state {:provider-principal prov-pid :signing-configured? true})
-                                              {:type :register-service :service spec})
+                                     [gw0 _] (pipeline/register-service
+                                              (pipeline/init-pipeline-state {:provider-principal prov-pid :signing-configured? true :role :relay})
+                                              (assoc spec :executor-id :exec/datalog))
                                      q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
                                                                       :op :datalog-query
                                                                       :current-epoch 500})
@@ -7105,7 +7130,7 @@
                                                               :quote-hash (:quote-hash q)
                                                               :req-id (str "req-pqc-" seq-n)
                                                               :payload-sha256 (gw/canonical-payload-sha256 payload)})
-                                     admit (gw/admit-native-datalog-gateway-request
+                                     admit (test-admit-dl-pipeline
                                             gw0 {:sender active-pid
                                                  :req-id (str "req-pqc-" seq-n)
                                                  :payload payload
@@ -7123,10 +7148,11 @@
                                                            :quote-binding (:quote q)
                                                            :caller-auth ca}})
                                      comp (when (:ok? admit)
-                                            (gw/complete-native-datalog-gateway-request
+                                            (test-complete-dl-pipeline
                                              (:gateway admit)
                                              {:lease-id (:lease-id admit)
-                                              :generation (:generation admit)
+                                              :lease-generation (:lease-generation admit)
+                                              :service-generation (:service-generation admit)
                                               :ok? true
                                               :result {:results [[1 :a "v"]] :count 1}
                                               :fuel-used 4
@@ -7369,9 +7395,9 @@
                                      spec (gw/make-native-datalog-service-spec
                                            {:price-ech price :settlement-mode mode
                                             :recipient-principal rec-p :advertise? true})
-                                     [gw0 _] (gw/transition-gateway
-                                              (gw/init-gateway-state {:provider-principal prov-pid :signing-configured? true})
-                                              {:type :register-service :service spec})
+                                     [gw0 _] (pipeline/register-service
+                                              (pipeline/init-pipeline-state {:provider-principal prov-pid :signing-configured? true :role :relay})
+                                              (assoc spec :executor-id :exec/datalog))
                                      q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
                                                                       :op :datalog-query
                                                                       :current-epoch 500})
@@ -7394,7 +7420,7 @@
                                                     :caller-auth ca}
                                                    snake?)
                                      norm-pay (gw/normalize-wire-payment json-payment)
-                                     admit (gw/admit-native-datalog-gateway-request
+                                     admit (test-admit-dl-pipeline
                                             gw0 {:sender active-pid
                                                  :req-id (str "req-json-pqc-" seq-n)
                                                  :payload payload
@@ -7407,10 +7433,11 @@
                                                  :require-pqc-identity? req-pqc?
                                                  :payment json-payment})
                                      comp (when (:ok? admit)
-                                            (gw/complete-native-datalog-gateway-request
+                                            (test-complete-dl-pipeline
                                              (:gateway admit)
                                              {:lease-id (:lease-id admit)
-                                              :generation (:generation admit)
+                                              :lease-generation (:lease-generation admit)
+                                              :service-generation (:service-generation admit)
                                               :ok? true
                                               :result {:results [[1 :a "v"]] :count 1}
                                               :fuel-used 4
@@ -7473,9 +7500,9 @@
                                 a3 (gen/elements [:old :new])]
                                (let [spec (gw/make-native-datalog-service-spec
                                            {:price-ech 100 :settlement-mode :burn :advertise? true})
-                                     [gw0 _] (gw/transition-gateway
-                                              (gw/init-gateway-state {:provider-principal prov-pk :signing-configured? true})
-                                              {:type :register-service :service spec})
+                                     [gw0 _] (pipeline/register-service
+                                              (pipeline/init-pipeline-state {:provider-principal prov-pk :signing-configured? true :role :relay})
+                                              (assoc spec :executor-id :exec/datalog))
                                      q (gw/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
                                                                       :op :datalog-query
                                                                       :current-epoch 500})
@@ -7496,7 +7523,7 @@
                                                            :quote-hash (:quote-hash q)
                                                            :req-id req-id
                                                            :payload-sha256 (gw/canonical-payload-sha256 payload)})]
-                                                  (gw/admit-native-datalog-gateway-request
+                                                  (test-admit-dl-pipeline
                                                    gw {:sender sender
                                                        :req-id req-id
                                                        :payload payload
@@ -7591,7 +7618,7 @@
                                           :quote-hash (:quote-hash q)
                                           :req-id req-id
                                           :payload-sha256 (gw/canonical-payload-sha256 payload)})
-                                     adm (gw/admit-native-datalog-gateway-request
+                                     adm (test-admit-dl-pipeline
                                           gw0 {:sender sender
                                                :req-id req-id
                                                :payload payload
@@ -7607,23 +7634,26 @@
                                                          :max-price-ech 100
                                                          :quote-binding (:quote q)
                                                          :caller-auth ca}})
-                                     [gw2 effs2] (gw/transition-gateway
-                                                  (:gateway adm)
-                                                  {:type :complete-paid-rpc
-                                                   :ok? true
-                                                   :lease-id (:lease-id adm)
-                                                   :generation (:generation (:gateway adm))
-                                                   :current-epoch 500
-                                                   :actual-charge-ech 100
-                                                   :now-ms 2005
-                                                   :provider-sign-fn sign-fn})
-                                     _ ((:service-gateway-wal-fn gw-ctx) (concat (:effects adm) effs2))
+                                     comp (test-complete-dl-pipeline
+                                           (:gateway adm)
+                                           {:ok? true
+                                            :lease-id (:lease-id adm)
+                                            :lease-generation (:lease-generation adm)
+                                            :service-generation (:service-generation adm)
+                                            :current-epoch 500
+                                            :actual-charge-ech 100
+                                            :now-ms 2005
+                                            :provider-sign-fn sign-fn})
+                                     gw2 (:gateway comp)
+                                     _ ((:service-gateway-wal-fn gw-ctx) (concat (:effects adm) (:effects comp)))
                                      wal-text (apply str @wal-buf)
                                      wal-lines (remove str/blank? (str/split-lines wal-text))
-                                     replayed (gw/init-native-datalog-gateway-state
+                                     replayed (test-init-dl-pipeline
                                                {:provider-principal prov-pid
                                                 :signing-configured? true
-                                                :policy {:enabled? true :price-ech 100 :settlement-mode :burn :advertise? true}
+                                                :price-ech 100
+                                                :settlement-mode :burn
+                                                :advertise? true
                                                 :wal-lines wal-lines
                                                 :now-ms 3000})
                                      receipt (:receipt (first (vals (:committed-receipts replayed))))
@@ -7803,10 +7833,11 @@
           caller-kp (crypto/generate-keypair)
           caller-pk (fressian/bytes->hex (:public caller-kp))
           caller-sk (:private caller-kp)
-          gw0 (gw/init-gateway-state {:provider-principal prov-pk
-                                      :signing-configured? true})
-          gw0-legacy-arg (gw/init-gateway-state {:provider-principal prov-pk
-                                                 :provider-privkey prov-sk})
+          gw0 (pipeline/init-pipeline-state {:provider-principal prov-pk
+                                             :signing-configured? true})
+          gw0-legacy-arg (pipeline/init-pipeline-state {:provider-principal prov-pk
+                                                        :provider-privkey prov-sk
+                                                        :signing-configured? true})
           mcid (crypto/sha256-hex (fressian/utf8->bytes "manifest-svc-s0"))
           base-spec {:service-id "svc/s0"
                      :version 1
@@ -7818,7 +7849,7 @@
                      :recipient-principal prov-pk
                      :reserve-ttl-ms 60000}
           spec (assoc base-spec :descriptor-hash (gw/compute-local-service-spec-hash base-spec))
-          [gw1 _] (gw/transition-gateway gw0 {:type :register-service :service spec})
+          [gw1 _] (pipeline/register-service gw0 spec)
           payload {:k "v"}
           req-id "req-gw-s0-1"
           p-sha (gw/canonical-payload-sha256 payload)
@@ -7844,59 +7875,62 @@
                         :quote-hash q-hash
                         :req-id req-id
                         :payload-sha256 p-sha})
-          [gw2 fx2] (gw/transition-gateway
-                     gw1
-                     {:type :admit-paid-rpc
-                      :sender caller-pk
-                      :service-id "svc/s0"
-                      :op :svc/echo
-                      :req-id req-id
-                      :payload payload
-                      :current-epoch 100
-                      :now-ms 1000
-                      :channel-id "dac-gw-s0"
-                      :channel-cap 100
-                      :channel-expiry-epoch 2000
-                      :faucet-dac? false
-                      :payment {:max-price-ech 10
-                                :quote-binding quote-m
-                                :caller-auth caller-auth
-                                :dac-id "dac-gw-s0"
-                                :voucher-nonce "n-1"}})
-          disp (first (filter #(= :dispatch-gateway-service (:op %)) fx2))]
-      (is (not (contains? gw0 :provider-privkey)) "init-gateway-state must never store :provider-privkey")
-      (is (not (contains? gw0-legacy-arg :provider-privkey)) "even if passed :provider-privkey, init-gateway-state must strip it and store only :signing-configured? true")
+          [gw2a fx2a] (pipeline/admit-call
+                       gw1
+                       {:sender caller-pk
+                        :service-id "svc/s0"
+                        :op :svc/echo
+                        :req-id req-id
+                        :payload payload
+                        :current-epoch 100
+                        :now-ms 1000
+                        :channel-id "dac-gw-s0"
+                        :channel-cap 100
+                        :channel-expiry-epoch 2000
+                        :faucet-dac? false
+                        :payment {:max-price-ech 10
+                                  :quote-binding quote-m
+                                  :caller-auth caller-auth
+                                  :dac-id "dac-gw-s0"
+                                  :voucher-nonce "n-1"}}
+                       {})
+          wal2 (first (filter #(= :fx/persist (:fx/type %)) fx2a))
+          [gw2 fx2] (pipeline/complete-wal-write gw2a {:lease-id (:lease-id wal2) :kind :reserve :ok? true})
+          disp (first (filter #(= :fx/exec (:fx/type %)) fx2))]
+      (is (not (contains? gw0 :provider-privkey)) "init-pipeline-state must never store :provider-privkey")
+      (is (not (contains? gw0-legacy-arg :provider-privkey)) "even if passed :provider-privkey, init-pipeline-state must strip it and store only :signing-configured? true")
       (is (true? (:signing-configured? gw0-legacy-arg)))
-      (is (some? disp) (str "expected dispatch effect, got: " (pr-str fx2)))
+      (is (some? disp) (str "expected exec effect, got: " (pr-str fx2)))
       ;; Completion WITHOUT transient signer/privkey fails closed (zero silent unsigned receipt)
       (let [[gw-no-sk fx-no-sk]
-            (gw/transition-gateway
+            (pipeline/complete-execution
              gw2
-             {:type :complete-paid-rpc
-              :lease-id (:lease-id disp)
-              :generation (:generation disp)
+             {:lease-id (:lease-id disp)
+              :lease-generation (:lease-generation disp)
+              :service-generation (:service-generation disp)
               :ok? true
               :result {:echo "hi"}
               :actual-charge-ech 10
               :current-epoch 100
               :now-ms 1005})]
-        (is (some #(= :rpc-missing-provider-key (:reason %)) fx-no-sk))
+        (is (some #(= :rpc-missing-provider-key (:code %)) fx-no-sk))
         (is (not (contains? gw-no-sk :provider-privkey))))
       ;; Completion WITH transient :provider-sign-fn succeeds and produces verified receipt
       (let [sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
-            [gw3 fx3]
-            (gw/transition-gateway
+            [gw3a _]
+            (pipeline/complete-execution
              gw2
-             {:type :complete-paid-rpc
-              :lease-id (:lease-id disp)
-              :generation (:generation disp)
+             {:lease-id (:lease-id disp)
+              :lease-generation (:lease-generation disp)
+              :service-generation (:service-generation disp)
               :ok? true
               :result {:echo "hi"}
               :actual-charge-ech 10
               :current-epoch 100
               :now-ms 1005
               :provider-sign-fn sign-fn})
-            send-fx (first (filter #(= :send-gateway-response (:op %)) fx3))
+            [gw3 fx3] (pipeline/complete-wal-write gw3a {:lease-id (:lease-id disp) :kind :commit :ok? true})
+            send-fx (first (filter #(= :fx/send (:fx/type %)) fx3))
             rcpt (:settlement-receipt send-fx)]
         (is (not (contains? gw3 :provider-privkey)))
         (is (some? rcpt))

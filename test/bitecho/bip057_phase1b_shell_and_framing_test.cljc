@@ -107,18 +107,19 @@
     (let [prov-kp (crypto/generate-keypair)
           prov-hex (fressian/bytes->hex (:public prov-kp))
           lines [(pr-str {:kind :compaction-meta :generation 7 :lease-seq 42})]
-          replayed (gw/replay-wal-lines {:provider-principal prov-hex} lines 1000)
-          st0 (gw/init-gateway-state {:provider-principal prov-hex})
-          [_ fx-bad-sp] (gw/transition-gateway
+          replayed (pipeline/replay-wal-lines {:provider-principal prov-hex} lines 1000)
+          st0 (pipeline/init-pipeline-state {:provider-principal prov-hex})
+          [_ fx-bad-sp] (pipeline/register-service
                          st0
-                         {:type :register-service
-                          :service {:service-id "free-bad-sp"
-                                    :price-ech 0
-                                    :settlement-mode :burn
-                                    :split-policy {:burn-bps 100 :operator-bps 9900 :subnet-bps 0}}})]
+                         {:service-id "free-bad-sp"
+                          :ops #{:eval}
+                          :pricing-model :flat
+                          :price-ech 0
+                          :settlement-mode :burn
+                          :split-policy {:burn-bps 100 :operator-bps 9900 :subnet-bps 0}})]
       (is (= 7 (:generation (:state replayed))))
       (is (= 42 (:lease-seq (:state replayed))))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-invalid-split-policy (:reason %))) fx-bad-sp)))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :rpc-burn-floor-violated (:code %))) fx-bad-sp)))))
 
 (deftest end-to-end-paid-plugin-gateway-and-sci-flow-test
   (testing "BIP-057 Phase 1b: full paid plugin flow (gateway reserve -> plugin admit -> liveness -> SCI eval -> gateway commit -> dual-sig receipt + lifecycle cancel release)"
@@ -138,9 +139,9 @@
                     v-paid
                     {:settlement-mode :escrow
                      :recipient-principal prov-hex})
-          gw0 (-> (gw/init-gateway-state {:provider-principal prov-hex
-                                          :provider-privkey (:private prov-kp)})
-                  (gw/transition-gateway {:type :register-service :service svc-spec})
+          gw0 (-> (pipeline/init-pipeline-state {:provider-principal prov-hex
+                                                 :signing-configured? true})
+                  (pipeline/register-service svc-spec)
                   first)
           [reg1 _] (plugin-rpc/transition-plugin-registry
                     (plugin-rpc/init-plugin-registry {:allow-paid-billing? true})
@@ -177,22 +178,24 @@
                  :quote-hash (gw/compute-quote-hash q)
                  :req-id "e2e-1"
                  :payload-sha256 p-sha})
-          [gw1 gw-fx1] (gw/transition-gateway
-                        gw0
-                        {:type :admit-paid-rpc
-                         :sender caller-hex
-                         :service-id "echo-calc"
-                         :op :plugin.echo-calc/eval
-                         :req-id "e2e-1"
-                         :payload payload
-                         :current-epoch 500
-                         :now-ms 2000
-                         :channel-id "ch-e2e"
-                         :channel-cap 1000
-                         :channel-expiry-epoch 2000
-                         :faucet-dac? false
-                         :payment {:max-price-ech 50 :quote-binding q :caller-auth auth :dac-id "ch-e2e" :voucher-nonce "n-1"}})
-          disp (first (filter #(= :dispatch-gateway-service (:op %)) gw-fx1))
+          [gw1a gw-fx1a] (pipeline/admit-call
+                          gw0
+                          {:sender caller-hex
+                           :service-id "echo-calc"
+                           :op :plugin.echo-calc/eval
+                           :req-id "e2e-1"
+                           :payload payload
+                           :current-epoch 500
+                           :now-ms 2000
+                           :channel-id "ch-e2e"
+                           :channel-cap 1000
+                           :channel-expiry-epoch 2000
+                           :faucet-dac? false
+                           :payment {:max-price-ech 50 :quote-binding q :caller-auth auth :dac-id "ch-e2e" :voucher-nonce "n-1"}}
+                          {})
+          wal-res1 (first (filter #(= :fx/persist (:fx/type %)) gw-fx1a))
+          [gw1 gw-fx1] (pipeline/complete-wal-write gw1a {:lease-id (:lease-id wal-res1) :kind :reserve :ok? true})
+          disp (first (filter #(= :fx/exec (:fx/type %)) gw-fx1))
           [reg3 p-fx] (plugin-rpc/transition-plugin-registry
                        reg2
                        {:type :admit-invoke
@@ -203,8 +206,7 @@
                         :payload payload
                         :now-ms 2001})
           exec-fx (first (filter #(= :execute-plugin-invoke (:op %)) p-fx))
-          [_ live-fx] (gw/transition-gateway gw1 {:type :check-reserve-liveness :lease-id (:lease-id disp) :now-ms 2002})
-          _ (is (some #(= :reserve-alive (:op %)) live-fx))
+          _ (is (true? (pipeline/lease-alive? gw1 (:lease-id disp) 2002)))
           eval-res (sci-plugin/eval-plugin-invocation
                     {:source (:source-str b)
                      :handler-symbol "handle"
@@ -212,18 +214,19 @@
                      :granted-capabilities #{:cap/none}
                      :ctx {:caller caller-hex :op :plugin.echo-calc/eval}
                      :payload (:payload exec-fx)})
-          [gw2 gw-fx2] (gw/transition-gateway
-                        gw1
-                        {:type :complete-paid-rpc
-                         :lease-id (:lease-id disp)
-                         :generation (:generation disp)
-                         :ok? (:ok? eval-res)
-                         :result (:data eval-res)
-                         :now-ms 2050
-                         :current-epoch 500
-                         :claim-deadline-epoch 1900
-                         :provider-privkey (:private prov-kp)})
-          send-fx (first (filter #(= :send-gateway-response (:op %)) gw-fx2))
+          [gw2a _] (pipeline/complete-execution
+                    gw1
+                    {:lease-id (:lease-id disp)
+                     :lease-generation (:lease-generation disp)
+                     :service-generation (:service-generation disp)
+                     :ok? (:ok? eval-res)
+                     :result (:data eval-res)
+                     :now-ms 2050
+                     :current-epoch 500
+                     :claim-deadline-epoch 1900
+                     :provider-privkey (:private prov-kp)})
+          [gw2 gw-fx2] (pipeline/complete-wal-write gw2a {:lease-id (:lease-id disp) :kind :commit :ok? true})
+          send-fx (first (filter #(= :fx/send (:fx/type %)) gw-fx2))
           rcpt (:settlement-receipt send-fx)]
       (is (true? (:ok? eval-res)))
       (is (= {:sum 42} (:result send-fx)))
@@ -281,11 +284,11 @@
                  :actual-authority prov-hex
                  :allow-paid-billing? true})
           spec (plugin-rpc/resolve-plugin-service-spec vres {})
-          [gw1 fx1] (gw/transition-gateway (gw/init-gateway-state {}) {:type :register-service :service spec})
+          [gw1 fx1] (pipeline/register-service (pipeline/init-pipeline-state {}) spec)
           diag1 (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
       (is (true? (:ok? vres)))
-      (is (nil? (get-in gw1 [:services "echo-calc"])))
-      (is (= :rpc-missing-recipient-principal (:reason diag1)))))
+      (is (nil? (get-in gw1 [:registry :services "echo-calc"])))
+      (is (= :rpc-missing-recipient-principal (:code diag1)))))
 
   (testing "Axiom L2: resolve-local-channel-meta reads map-keyed :spend-dacs, :faucet-spend-dacs, and :escrow-channels"
     (let [core-st {:spend-dacs {"dac-paid" {:dac-id "dac-paid" :cap 500 :expiry-epoch 2500}}
@@ -315,9 +318,9 @@
                  :actual-authority prov-hex
                  :allow-paid-billing? true})
           spec (plugin-rpc/resolve-plugin-service-spec vres {:recipient-principal prov-hex})
-          [gw0 _] (gw/transition-gateway
-                   (gw/init-gateway-state {:provider-principal prov-hex :provider-privkey (:private prov-kp)})
-                   {:type :register-service :service spec})
+          [gw0 _] (pipeline/register-service
+                   (pipeline/init-pipeline-state {:provider-principal prov-hex :signing-configured? true})
+                   spec)
           q (gw/make-quote {:service-id "echo-calc"
                             :op :plugin.echo-calc/eval
                             :manifest-cid (:manifest-cid spec)
@@ -341,23 +344,27 @@
                                                   :payload-sha256 (gw/canonical-payload-sha256 payload)})]
                      {:dac-id "ch-m2" :voucher-nonce (str "vn-" seq-n)
                       :max-price-ech 50 :quote-binding q :caller-auth ca}))
-          [gw1 fx1] (gw/transition-gateway gw0 {:type :admit-paid-rpc :sender caller-hex :service-id "echo-calc"
+          [gw1a fx1a] (pipeline/admit-call gw0 {:sender caller-hex :service-id "echo-calc"
                                                 :op :plugin.echo-calc/eval :req-id "r-m2-1" :payload {:a 1 :b 2}
                                                 :current-epoch 500 :now-ms 1000 :channel-id "ch-m2"
                                                 :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
-                                                :payment (mk-pay "r-m2-1" 1 {:a 1 :b 2})})
-          disp1 (first (filter #(= :dispatch-gateway-service (:op %)) fx1))
-          [gw2 _] (gw/transition-gateway gw1 {:type :complete-paid-rpc :lease-id (:lease-id disp1)
-                                              :generation (:generation disp1) :ok? false
-                                              :error :plugin-cached-response :now-ms 1010 :current-epoch 500})
-          [gw3 fx3] (gw/transition-gateway gw2 {:type :admit-paid-rpc :sender caller-hex :service-id "echo-calc"
-                                                :op :plugin.echo-calc/eval :req-id "r-m2-2" :payload {:a 3 :b 4}
-                                                :current-epoch 500 :now-ms 1020 :channel-id "ch-m2"
-                                                :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
-                                                :payment (mk-pay "r-m2-2" 2 {:a 3 :b 4})})]
-      (is (empty? (:active-reserves gw2)))
+                                                :payment (mk-pay "r-m2-1" 1 {:a 1 :b 2})} {})
+          wal1 (first (filter #(= :fx/persist (:fx/type %)) fx1a))
+          [gw1 fx1] (pipeline/complete-wal-write gw1a {:lease-id (:lease-id wal1) :kind :reserve :ok? true})
+          disp1 (first (filter #(= :fx/exec (:fx/type %)) fx1))
+          [gw2 _] (pipeline/complete-execution gw1 {:lease-id (:lease-id disp1)
+                                                    :lease-generation (:lease-generation disp1)
+                                                    :service-generation (:service-generation disp1)
+                                                    :ok? false
+                                                    :error :plugin-cached-response :now-ms 1010 :current-epoch 500})
+          [gw3 fx3] (pipeline/admit-call gw2 {:sender caller-hex :service-id "echo-calc"
+                                              :op :plugin.echo-calc/eval :req-id "r-m2-2" :payload {:a 3 :b 4}
+                                              :current-epoch 500 :now-ms 1020 :channel-id "ch-m2"
+                                              :channel-cap 500 :channel-expiry-epoch 2000 :faucet-dac? false
+                                              :payment (mk-pay "r-m2-2" 2 {:a 3 :b 4})} {})]
+      (is (empty? (:active-leases gw2)))
       (is (some? gw3))
-      (is (some #(= :dispatch-gateway-service (:op %)) fx3))))
+      (is (some #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) fx3))))
 
   (testing "Lumen H2: resolve-local-channel-meta enforces holder match, revocation, pre-existing :spent, and :escrow-only isolation"
     (let [alice "aa11"
@@ -388,9 +395,9 @@
                  :actual-authority prov-hex
                  :allow-paid-billing? true})
           spec (plugin-rpc/resolve-plugin-service-spec vres {:recipient-principal prov-hex})
-          [gw0 _] (gw/transition-gateway
-                   (gw/init-gateway-state {:provider-principal prov-hex :provider-privkey (:private prov-kp)})
-                   {:type :register-service :service spec})
+          [gw0 _] (pipeline/register-service
+                   (pipeline/init-pipeline-state {:provider-principal prov-hex :signing-configured? true})
+                   spec)
           q (gw/make-quote {:service-id "echo-calc"
                             :op :plugin.echo-calc/eval
                             :manifest-cid (:manifest-cid spec)
@@ -436,17 +443,16 @@
                                    "req_id" "r-json-1"
                                    "payload_sha256" (:payload-sha256 ca)
                                    "sig" (:sig ca)}}
-          [_ fx-json] (gw/transition-gateway gw0 {:type :admit-paid-rpc
-                                                  :sender caller-hex
-                                                  :service-id "echo-calc"
-                                                  :op :plugin.echo-calc/eval
-                                                  :req-id "r-json-1"
-                                                  :payload {:a 1 :b 2}
-                                                  :current-epoch 500
-                                                  :now-ms 1000
-                                                  :channel-id "ch-json"
-                                                  :channel-cap 500
-                                                  :channel-expiry-epoch 2000
-                                                  :faucet-dac? false
-                                                  :payment json-pay})]
-      (is (some #(= :dispatch-gateway-service (:op %)) fx-json)))))
+          [_ fx-json] (pipeline/admit-call gw0 {:sender caller-hex
+                                                :service-id "echo-calc"
+                                                :op :plugin.echo-calc/eval
+                                                :req-id "r-json-1"
+                                                :payload {:a 1 :b 2}
+                                                :current-epoch 500
+                                                :now-ms 1000
+                                                :channel-id "ch-json"
+                                                :channel-cap 500
+                                                :channel-expiry-epoch 2000
+                                                :faucet-dac? false
+                                                :payment json-pay} {})]
+      (is (some #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) fx-json)))))

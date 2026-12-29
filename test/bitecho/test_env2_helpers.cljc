@@ -16,6 +16,8 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.rpc.service-gateway :as gw]
             [bitecho.schema :as schema]))
 
 (declare native->compat)
@@ -358,3 +360,33 @@
              :missed-slots (long (or (get resp "missed_slots") 0)))
       (and (map? resp) (contains? resp "delivered_count") (not (contains? c :delivered-count)))
       (assoc :delivered-count (long (get resp "delivered_count"))))))
+
+(defn admit-dl-pipeline
+  "Test helper: admits a native `:datalog-query` call on `rpc/pipeline` and acks its `:reserve` WAL write."
+  [gw-st req]
+  (let [[s1 fx1] (pipeline/admit-call gw-st (assoc req :service-id gw/native-datalog-service-id :op :datalog-query) {})
+        cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx1))
+        wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) fx1))
+        diag-fx (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
+    (cond
+      cached {:ok? true :cached? true :gateway s1 :result (:result cached) :settlement-receipt (:settlement-receipt cached) :effects fx1}
+      wal-fx (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id wal-fx) :kind :reserve :ok? true})
+                   ex (first (filter #(= :fx/exec (:fx/type %)) fx2))]
+               {:ok? (some? ex) :cached? false :gateway s2 :lease-id (:lease-id ex)
+                :lease-generation (:lease-generation ex) :service-generation (:service-generation ex)
+                :effects (into fx1 fx2)})
+      :else {:ok? false :gateway s1 :error (or (:code diag-fx) :rpc-payment-rejected) :effects fx1})))
+
+(defn complete-dl-pipeline
+  "Test helper: completes a native `:datalog-query` call on `rpc/pipeline` and acks its `:commit` WAL write."
+  [gw-st req]
+  (let [[s1 fx1] (pipeline/complete-execution gw-st req)
+        wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :commit (get-in % [:record :kind]))) fx1))
+        send1 (first (filter #(= :fx/send (:fx/type %)) fx1))
+        diag1 (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
+    (if wal-fx
+      (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id req) :kind :commit :ok? true})
+            send2 (first (filter #(= :fx/send (:fx/type %)) fx2))]
+        {:ok? (boolean (:ok? send2)) :gateway s2 :result (:result send2) :settlement-receipt (:settlement-receipt send2)
+         :effects (into fx1 fx2)})
+      {:ok? (boolean (:ok? send1)) :gateway s1 :error (or (:error send1) (:code diag1) :datalog-query-failed) :effects fx1})))

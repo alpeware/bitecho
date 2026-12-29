@@ -10,14 +10,24 @@
   (:require [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?(:clj [bitecho.shell.http :as http])
-            #?(:clj [bitecho.test-env2-helpers :as env2-h])))
+            #?(:clj [bitecho.shell.http :as http])))
+
+(defn- init-dl-pipeline
+  [prov-pk spec]
+  (first (pipeline/register-service
+          (pipeline/init-pipeline-state {:provider-principal prov-pk :signing-configured? true :role :relay})
+          (assoc spec :executor-id :exec/datalog))))
+
+(def ^:private admit-dl-call env2-h/admit-dl-pipeline)
+(def ^:private complete-dl-call env2-h/complete-dl-pipeline)
 
 ;; =============================================================================
 ;; 1. Axiom M1 / Lumen L1: Private-Service Local Quote Gate
@@ -35,7 +45,7 @@
                      :reserve-ttl-ms 60000
                      :advertise? false}
           priv-spec (assoc priv-spec :descriptor-hash (gw/compute-local-service-spec-hash priv-spec))
-          [gw0 _] (gw/transition-gateway (gw/init-gateway-state {}) {:type :register-service :service priv-spec})
+          [gw0 _] (pipeline/register-service (pipeline/init-pipeline-state {}) priv-spec)
           q-default (gw/dry-run-quote-service gw0 {:service-id "hidden-oracle"
                                                    :op :plugin.hidden-oracle/eval
                                                    :current-epoch 500})
@@ -101,9 +111,7 @@
           _ (is (= [:datalog-query] (:ops burn-spec)))
           _ (is (= 100 (:price-ech burn-spec)))
           _ (is (= :burn (:settlement-mode burn-spec)))
-          [gw0 _] (gw/transition-gateway
-                   (gw/init-gateway-state {:provider-principal prov-pk :provider-privkey (:private prov-kp)})
-                   {:type :register-service :service burn-spec})
+          gw0 (init-dl-pipeline prov-pk burn-spec)
           q-burn (gw/dry-run-quote-service gw0 {:service-id "core.datalog"
                                                 :op :datalog-query
                                                 :current-epoch 500})
@@ -118,7 +126,7 @@
                                         :quote-hash (:quote-hash q-burn)
                                         :req-id "dl-req-1"
                                         :payload-sha256 (gw/canonical-payload-sha256 query-payload)})
-          admit-res (gw/admit-native-datalog-gateway-request
+          admit-res (admit-dl-call
                      gw0 {:sender caller-pk
                           :req-id "dl-req-1"
                           :payload query-payload
@@ -135,10 +143,11 @@
                                     :caller-auth ca-burn}})
           _ (is (true? (:ok? admit-res)))
           _ (is (some? (:lease-id admit-res)))
-          comp-res (gw/complete-native-datalog-gateway-request
+          comp-res (complete-dl-call
                     (:gateway admit-res)
                     {:lease-id (:lease-id admit-res)
-                     :generation (:generation admit-res)
+                     :lease-generation (:lease-generation admit-res)
+                     :service-generation (:service-generation admit-res)
                      :ok? true
                      :result {:results [[1 :p "v"]] :count 1 :total-count 1 :truncated? false}
                      :fuel-used 12
@@ -148,7 +157,7 @@
                      :provider-privkey (:private prov-kp)})
           rcpt (:settlement-receipt comp-res)
           ;; Idempotent retry returns cached result + receipt with 0 extra debit
-          retry-res (gw/admit-native-datalog-gateway-request
+          retry-res (admit-dl-call
                      (:gateway comp-res)
                      {:sender caller-pk
                       :req-id "dl-req-1"
@@ -180,9 +189,7 @@
           caller-kp (crypto/generate-keypair)
           caller-pk (fressian/bytes->hex (:public caller-kp))
           spec (gw/make-native-datalog-service-spec {:advertise? true})
-          [gw0 _] (gw/transition-gateway
-                   (gw/init-gateway-state {:provider-principal prov-pk :provider-privkey (:private prov-kp)})
-                   {:type :register-service :service spec})
+          gw0 (init-dl-pipeline prov-pk spec)
           gw-atom (atom gw0)
           q (gw/dry-run-quote-service gw0 {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
           mk-req (fn [req-id seq-n]
@@ -209,7 +216,7 @@
           handler (fn [payload auth-ctx]
                     (let [adm-cell (volatile! nil)]
                       (swap! gw-atom (fn [g]
-                                       (let [r (gw/admit-native-datalog-gateway-request
+                                       (let [r (admit-dl-call
                                                 g {:sender (:sender auth-ctx)
                                                    :req-id (:req-id auth-ctx)
                                                    :payload payload
@@ -227,9 +234,10 @@
                           {:ok? false :error (:error adm)}
                           (let [comp-cell (volatile! nil)]
                             (swap! gw-atom (fn [g]
-                                             (let [c (gw/complete-native-datalog-gateway-request
+                                             (let [c (complete-dl-call
                                                       g {:lease-id (:lease-id adm)
-                                                         :generation (:generation adm)
+                                                         :lease-generation (:lease-generation adm)
+                                                         :service-generation (:service-generation adm)
                                                          :ok? true
                                                          :result {:results [[1 :a :v]] :count 1}
                                                          :now-ms 1010
@@ -273,9 +281,7 @@
                                           :settlement-mode mode
                                           :recipient-principal (when (= :escrow mode) prov-pk)
                                           :advertise? true})
-                                   [gw0 _] (gw/transition-gateway
-                                            (gw/init-gateway-state {:provider-principal prov-pk :provider-privkey (:private prov-kp)})
-                                            {:type :register-service :service spec})
+                                   gw0 (init-dl-pipeline prov-pk spec)
                                    q (gw/dry-run-quote-service gw0 {:service-id "core.datalog"
                                                                     :op :datalog-query
                                                                     :current-epoch 500})
@@ -290,7 +296,7 @@
                                                             :quote-hash (:quote-hash q)
                                                             :req-id (str "gen-" price "-" (name mode))
                                                             :payload-sha256 (gw/canonical-payload-sha256 payload)})
-                                   adm (gw/admit-native-datalog-gateway-request
+                                   adm (admit-dl-call
                                         gw0 {:sender caller-pk
                                              :req-id (str "gen-" price "-" (name mode))
                                              :payload payload
@@ -305,10 +311,11 @@
                                                        :max-price-ech price
                                                        :quote-binding (:quote q)
                                                        :caller-auth ca}})
-                                   comp (gw/complete-native-datalog-gateway-request
+                                   comp (complete-dl-call
                                          (:gateway adm)
                                          {:lease-id (:lease-id adm)
-                                          :generation (:generation adm)
+                                          :lease-generation (:lease-generation adm)
+                                          :service-generation (:service-generation adm)
                                           :ok? ok?
                                           :result (when ok? {:results [] :count 0})
                                           :error (when-not ok? :datalog-query-failed)
@@ -324,7 +331,7 @@
                                         (= price (+ (:burn-ech rcpt) (:provider-credit-ech rcpt)))
                                         (>= (:burn-ech rcpt) min-burn)))
                                  (and (false? (:ok? comp))
-                                      (empty? (get-in comp [:gateway :active-reserves]))
+                                      (empty? (get-in comp [:gateway :active-leases]))
                                       (= 0 (long (get-in comp [:gateway :channel-hwm "ch-gen" :spent] 0))))))))]
       (is (true? (:result res))))))
 
@@ -336,9 +343,7 @@
              caller-kp (crypto/generate-keypair)
              caller-pk (fressian/bytes->hex (:public caller-kp))
              spec (gw/make-native-datalog-service-spec {:advertise? true})
-             [gw0 _] (gw/transition-gateway
-                      (gw/init-gateway-state {:provider-principal prov-pk :provider-privkey (:private prov-kp)})
-                      {:type :register-service :service spec})
+             gw0 (init-dl-pipeline prov-pk spec)
              gw-atom (atom gw0)
              wal-log (atom [])
              relay-atom (atom {})

@@ -21,7 +21,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.physics.receipt :as receipt]
-            [bitecho.rpc.service-gateway :as service-gw]
+            [bitecho.rpc.pipeline :as pipeline]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -1916,33 +1916,34 @@
                              (:effects res-low))))))
 
 (deftest service-gateway-rejects-validator-diversion-20-5-fail-closed-test
-  (testing "service-gateway :register-service rejects 20/5 validator diversion with counted :diagnose"
+  (testing "rpc/pipeline register-service rejects 20/5 validator diversion with counted :fx/diagnose"
     (let [prov-kp (crypto/generate-keypair "w3-gw-prov")
           prov-pk (env2-h/kp->pk-hex prov-kp)
-          gw0 (service-gw/init-gateway-state {:provider-principal prov-pk
-                                              :provider-privkey (:private prov-kp)})
-          [gw1 fx1] (service-gw/transition-gateway
+          gw0 (pipeline/init-pipeline-state {:provider-principal prov-pk
+                                             :signing-configured? true})
+          [gw1 fx1] (pipeline/register-service
                      gw0
-                     {:type :register-service
-                      :service {:service-id "paid-20-5"
-                                :price-ech 1000
-                                :settlement-mode :escrow
-                                :pricing-model :flat
-                                :recipient-principal prov-pk
-                                :split-policy {:burn-bps 2000 :validator-bps 500 :operator-bps 7500 :subnet-bps 0}}})
-          [gw2 fx2] (service-gw/transition-gateway
+                     {:service-id "paid-20-5"
+                      :ops #{:call}
+                      :price-ech 1000
+                      :settlement-mode :escrow
+                      :pricing-model :flat
+                      :recipient-principal prov-pk
+                      :split-policy {:burn-bps 2000 :validator-bps 500 :operator-bps 7500 :subnet-bps 0}})
+          [gw2 fx2] (pipeline/register-service
                      gw1
-                     {:type :register-service
-                      :service {:service-id "paid-25-0"
-                                :price-ech 1000
-                                :settlement-mode :escrow
-                                :pricing-model :flat
-                                :recipient-principal prov-pk
-                                :split-policy receipt/default-paid-rpc-split-policy}})]
-      (is (nil? (get-in gw1 [:services "paid-20-5"])))
-      (is (= 1 (get-in gw1 [:diagnostics :paid-rpc-validator-diversion-forbidden])))
+                     {:service-id "paid-25-0"
+                      :ops #{:call}
+                      :price-ech 1000
+                      :settlement-mode :escrow
+                      :pricing-model :flat
+                      :recipient-principal prov-pk
+                      :split-policy receipt/default-paid-rpc-split-policy})]
+      (is (nil? (get-in gw1 [:registry :services "paid-20-5"])))
       (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :paid-rpc-validator-diversion-forbidden (:reason %)))
+                      (= :paid-rpc-validator-diversion-forbidden (:code %)))
                 fx1))
-      (is (some? (get-in gw2 [:services "paid-25-0"])))
-      (is (empty? fx2)))))
+      (is (some? (get-in gw2 [:registry :services "paid-25-0"])))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
+                      (= :rpc-service-registered (:code %)))
+                fx2)))))

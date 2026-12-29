@@ -156,7 +156,9 @@
         (not (and (schema/nat-int-val? price) (schema/pos-int-val? ttl-ms))) (fail :rpc-invalid-price {:service-id sid :price-ech price})
         (or (not (map? sp)) (not (schema/nat-int-val? burn-bps)) (not (schema/nat-int-val? op-bps)) (not (schema/nat-int-val? sub-bps)))
         (fail :rpc-invalid-split-policy {:service-id sid :split-policy sp})
-        (and (= :escrow smode) (or (< (long burn-bps) min-escrow-burn-bps) (not= 10000 (+ (long burn-bps) (long op-bps) (long sub-bps)))))
+        (and (some? (:validator-bps sp)) (or (not (schema/nat-int-val? (:validator-bps sp))) (pos? (long (:validator-bps sp)))))
+        (fail :paid-rpc-validator-diversion-forbidden {:service-id sid :split-policy sp})
+        (and (not= :free smode) (or (< (long burn-bps) min-escrow-burn-bps) (not= 10000 (+ (long burn-bps) (long op-bps) (long sub-bps)))))
         (fail :rpc-burn-floor-violated {:service-id sid :split-policy sp})
         (and (= :escrow smode) (nil? recip)) (fail :rpc-missing-recipient-principal {:service-id sid})
 
@@ -181,7 +183,8 @@
                      (schema/pos-int-val? (:max-concurrency desc)) (assoc :max-concurrency (long (:max-concurrency desc)))
                      (schema/pos-int-val? (:rate-capacity desc)) (assoc :rate-capacity (long (:rate-capacity desc)))
                      (schema/nat-int-val? (:rate-refill-per-sec desc)) (assoc :rate-refill-per-sec (long (:rate-refill-per-sec desc))))
-              dhash (canonical-payload-sha256 (dissoc base :disabled? :service-generation))]
+              dhash (or (when (:descriptor-hash desc) (norm-cid64 (:descriptor-hash desc)))
+                        (canonical-payload-sha256 (dissoc base :disabled? :service-generation)))]
           {:ok? true
            :service (assoc base :descriptor-hash dhash)})))))
 

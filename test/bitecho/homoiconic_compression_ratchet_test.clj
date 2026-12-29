@@ -50,17 +50,17 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-063 Wave 1 re-baseline:
-   P7 plugin_rpc + node_main cutover onto `rpc/pipeline` & deleted duplicate `:applied-req-ids`
-   ring; tightened :max-total-sexprs 330959->330950, :max-sexprs-per-cap 8072.3->8072.0,
-   :min-cljc-share 0.787822->0.787828, :max-shell-total-sexprs 103287->103283,
-   :max-shell-node-light-sexprs 26362->26358, :min-defspec-share 0.32916->0.32939;
-   exact zero-slack ceilings for Wave 1). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-063 Wave 2 re-baseline:
+   deleted duplicate `service_gateway` reducer/WAL replay & `server_ctx/ensure-pipeline-gw`;
+   tightened :max-total-sexprs 330950->329330 (-1620), :max-sexprs-per-cap 8072.0->8032.5,
+   :max-diag-update-ins 304->300; re-baselined :min-cljc-share, :max-test-sexprs, and
+   :max-test-prod-sexpr-ratio for pure .cljc deletion + Ratchet v3 P7 scanners;
+   exact zero-slack ceilings for Wave 2). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 330950
-   :max-sexprs-per-cap 8072.0
-   :min-cljc-share 0.787828
+   :max-total-sexprs 329330
+   :max-sexprs-per-cap 8032.5
+   :min-cljc-share 0.786785
    :max-ns-sexprs 14900
    :min-live-capabilities 41
    ;; P4: Per-target shell s-exprs (BIP-063 Wave 1; zero slack)
@@ -81,7 +81,7 @@
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 0
    :max-duplicate-defn-names 5
-   :max-diag-update-ins 304
+   :max-diag-update-ins 300
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
@@ -94,10 +94,10 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-063 Wave 1)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-063 Wave 2)
    :max-test-files 280
-   :max-test-sexprs 343756
-   :max-test-prod-sexpr-ratio 1.038695
+   :max-test-sexprs 343911
+   :max-test-prod-sexpr-ratio 1.044275
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50

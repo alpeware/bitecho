@@ -614,23 +614,22 @@
       (is (:pass? res) (pr-str res)))))
 
 ;; =============================================================================
-;; 5. `service_gateway.cljc` H2a / H3 / H5 Regression Fixes
+;; 5. `rpc/pipeline` + `resolve-local-channel-meta` H2a / H3 / H5 Regression Fixes
 ;; =============================================================================
 
 (deftest service-gateway-h2a-h3-h5-regressions-test
   (testing "H2a stale-gen leaves live lease intact; H3 no spent double-subtraction; H5 bounded pinned escrows & safe channel prune"
     (let [prov (env2-h/kp-from-seed 51)
           caller (env2-h/kp-from-seed 52)
-          gw0 (gw/init-gateway-state {:provider-principal (:spki-hex prov)
-                                      :signing-configured? true
-                                      :max-pinned-escrows 1})
-          [gw1 _] (gw/transition-gateway
-                   gw0 {:type :register-service
-                        :service {:service-id "core.datalog" :ops #{:query} :pricing-model :flat
-                                  :settlement-mode :escrow :price-ech 40 :recipient-principal (:spki-hex prov)
-                                  :manifest-cid (apply str (repeat 64 "b"))
-                                  :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}}})
-          svc (get-in gw1 [:services "core.datalog"])
+          gw0 (pipeline/init-pipeline-state {:provider-principal (:spki-hex prov)
+                                             :signing-configured? true
+                                             :max-pinned-escrows 1})
+          [gw1 _] (pipeline/register-service
+                   gw0 {:service-id "core.datalog" :ops #{:query} :pricing-model :flat
+                        :settlement-mode :escrow :price-ech 40 :recipient-principal (:spki-hex prov)
+                        :manifest-cid (apply str (repeat 64 "b"))
+                        :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}})
+          svc (registry/lookup-service (:registry gw1) "core.datalog")
           ;; H3: resolve-local-channel-meta returns :channel-raw-cap & :channel-spent so prior spent=40 on cap=100 leaves 60 (NOT 20!)
           core-st {:escrow-channels {"esc-h3" {:locked-ech 100 :spent 40 :holder (:spki-hex caller) :expiry-epoch 50}}}
           meta-h3 (gw/resolve-local-channel-meta core-st "esc-h3" 10 {:sender (:spki-hex caller) :settlement-mode :escrow})
@@ -644,34 +643,41 @@
                                     :recipient-principal (:recipient-principal svc) :settlement-mode :escrow
                                     :max-price-ech 40 :quote-hash (gw/compute-quote-hash q)
                                     :req-id "r-h3-1" :payload-sha256 psha})
-          [gw2 fx2] (gw/transition-gateway
-                     (assoc-in gw1 [:channel-hwm "esc-h3"] {:seq 0 :spent 40 :expiry-epoch 50})
-                     (merge meta-h3
-                            {:type :admit-paid-rpc :sender (:spki-hex caller) :service-id "core.datalog"
-                             :op :query :req-id "r-h3-1" :payload {:q 1} :now-ms 1000 :current-epoch 10
-                             :payment {:dac-id "esc-h3" :voucher-nonce "r-h3-1" :max-price-ech 40
-                                       :quote-binding q :caller-auth ca1}}))
-          lid (get-in (first (filter #(= :dispatch-gateway-service (:op %)) fx2)) [:lease-id])]
+          [gw2a fx2a] (pipeline/admit-call
+                       (assoc-in gw1 [:channel-hwm "esc-h3"] {:seq 0 :spent 40 :expiry-epoch 50})
+                       (merge meta-h3
+                              {:sender (:spki-hex caller) :service-id "core.datalog"
+                               :op :query :req-id "r-h3-1" :payload {:q 1} :now-ms 1000 :current-epoch 10
+                               :payment {:dac-id "esc-h3" :voucher-nonce "r-h3-1" :max-price-ech 40
+                                         :quote-binding q :caller-auth ca1}})
+                       {})
+          lid (get-in (first (filter #(= :fx/persist (:fx/type %)) fx2a)) [:lease-id])
+          [gw2 fx2] (pipeline/complete-wal-write gw2a {:lease-id lid :kind :reserve :ok? true})
+          ex (first (filter #(= :fx/exec (:fx/type %)) fx2))]
       (is (= 100 (:channel-raw-cap meta-h3)))
       (is (= 40 (:channel-spent meta-h3)))
       ;; H3: 100 - max(40, 40) = 60 >= 40 -> ADMITTED! (Previously 60 - 40 = 20 < 40 -> wrongly rejected!)
       (is (some? lid))
+      (is (some? ex))
 
-      ;; H2a: stale ev-gen != lease-gen MUST NOT release live lease!
-      (let [[gw-stale fx-stale] (gw/transition-gateway
-                                 gw2 {:type :complete-paid-rpc :lease-id lid :generation 999
+      ;; H2a: stale lease-gen != live lease-gen MUST NOT release live lease!
+      (let [[gw-stale fx-stale] (pipeline/complete-execution
+                                 gw2 {:lease-id lid :lease-generation 999
+                                      :service-generation (:service-generation ex)
                                       :now-ms 1100 :current-epoch 10 :ok? true :result {:x 1}
                                       :provider-privkey (:private prov)})]
-        (is (contains? (:active-reserves gw-stale) lid))
-        (is (some #(= :rpc-stale-generation-callback (:reason %)) fx-stale)))
+        (is (contains? (:active-leases gw-stale) lid))
+        (is (some #(= :rpc-stale-generation-callback (:code %)) fx-stale)))
 
-      ;; H5: :prune-expired-channels MUST NOT drop a channel with an active reserve or live pinned escrow!
-      (let [[gw-pruned-active _] (gw/transition-gateway gw2 {:type :prune-expired-channels :current-epoch 999})
-            [gw3 _] (gw/transition-gateway
-                     gw2 {:type :complete-paid-rpc :lease-id lid :generation (:generation gw2)
-                          :now-ms 1200 :current-epoch 10 :claim-deadline-epoch 100
-                          :ok? true :result {:x 1} :provider-privkey (:private prov)})
-            [gw-pruned-pinned _] (gw/transition-gateway gw3 {:type :prune-expired-channels :current-epoch 60})]
+      ;; H5: tick-and-prune MUST NOT drop a channel with an active lease or live pinned escrow!
+      (let [[gw-pruned-active _] (pipeline/tick-and-prune gw2 {:now-ms 1150 :current-epoch 999})
+            [gw3a _] (pipeline/complete-execution
+                      gw2 {:lease-id lid :lease-generation (:lease-generation ex)
+                           :service-generation (:service-generation ex)
+                           :now-ms 1200 :current-epoch 10 :claim-deadline-epoch 100
+                           :ok? true :result {:x 1} :provider-privkey (:private prov)})
+            [gw3 _] (pipeline/complete-wal-write gw3a {:lease-id lid :kind :commit :ok? true})
+            [gw-pruned-pinned _] (pipeline/tick-and-prune gw3 {:now-ms 1300 :current-epoch 60})]
         (is (contains? (:channel-hwm gw-pruned-active) "esc-h3"))
         (is (contains? (:channel-hwm gw-pruned-pinned) "esc-h3"))))))
 
@@ -730,7 +736,7 @@
       (is (= 2 (get-in (:state boot-12) [:channel-hwm "ch-b" :seq])))
       (is (= 80 (get-in (:state boot-12) [:channel-hwm "ch-b" :spent])))))
 
-  (testing "Lumen H1: Cold :channel-hwm preserves core-spent floor in BOTH pipeline & service_gateway (no overdraw)"
+  (testing "Lumen H1: Cold :channel-hwm preserves core-spent floor in pipeline (no overdraw)"
     (let [prov (env2-h/kp-from-seed 63)
           caller (env2-h/kp-from-seed 64)
           ;; Pipeline cold HWM with raw-cap=100, pre-spent=40, price=35
@@ -753,43 +759,10 @@
           pc2 (assoc (make-paid-call {:caller caller :svc psvc :op :query :req-id "cold-2" :payload {:x 2}
                                       :ch-id "esc-cold" :seq-n 2 :cur-ep 10 :now-ms 1200 :max-price 35})
                      :channel-raw-cap 100 :channel-spent 40)
-          [p6 fxp6] (pipeline/admit-call p5 pc2 {})
-          ;; service_gateway cold HWM identical check!
-          gw0 (gw/init-gateway-state {:provider-principal (:spki-hex prov) :signing-configured? true})
-          [gw1 _] (gw/transition-gateway
-                   gw0 {:type :register-service
-                        :service {:service-id "core.datalog" :ops #{:query} :pricing-model :flat
-                                  :settlement-mode :escrow :price-ech 35 :recipient-principal (:spki-hex prov)
-                                  :manifest-cid (apply str (repeat 64 "a"))
-                                  :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}}})
-          gsvc (get-in gw1 [:services "core.datalog"])
-          core-st {:escrow-channels {"esc-cold" {:locked-ech 100 :spent 40 :holder (:spki-hex caller) :expiry-epoch 50}}}
-          meta-cold (gw/resolve-local-channel-meta core-st "esc-cold" 10 {:sender (:spki-hex caller) :settlement-mode :escrow})
-          make-gw-ev (fn [rid seq-n payload]
-                       (let [q {:service-id "core.datalog" :op :query :manifest-cid (:manifest-cid gsvc)
-                                :descriptor-hash (:descriptor-hash gsvc) :settlement-mode :escrow
-                                :recipient-principal (:recipient-principal gsvc) :pricing-model :flat
-                                :max-price-ech 35 :quoted-epoch 10 :quote-expires-epoch 30}
-                             ca (gw/sign-caller-auth (:private caller)
-                                                     {:channel-id "esc-cold" :seq seq-n :holder (:spki-hex caller)
-                                                      :recipient-principal (:recipient-principal gsvc) :settlement-mode :escrow
-                                                      :max-price-ech 35 :quote-hash (gw/compute-quote-hash q)
-                                                      :req-id rid :payload-sha256 (gw/canonical-payload-sha256 payload)})]
-                         (merge meta-cold {:type :admit-paid-rpc :sender (:spki-hex caller) :service-id "core.datalog"
-                                           :op :query :req-id rid :payload payload :now-ms 1000 :current-epoch 10
-                                           :payment {:dac-id "esc-cold" :voucher-nonce rid :max-price-ech 35
-                                                     :quote-binding q :caller-auth ca}})))
-          [gw2 fxg2] (gw/transition-gateway gw1 (make-gw-ev "g-cold-1" 1 {:a 1}))
-          glid (get-in (first (filter #(= :dispatch-gateway-service (:op %)) fxg2)) [:lease-id])
-          [gw3 _] (gw/transition-gateway gw2 {:type :complete-paid-rpc :lease-id glid :generation (:generation gw2)
-                                              :now-ms 1100 :current-epoch 10 :ok? true :result {:ok true}
-                                              :provider-privkey (:private prov)})
-          [_ fxg4] (gw/transition-gateway gw3 (make-gw-ev "g-cold-2" 2 {:a 2}))]
+          [p6 fxp6] (pipeline/admit-call p5 pc2 {})]
       (is (= 75 (get-in p5 [:channel-hwm "esc-cold" :spent])))
       (is (empty? (:active-leases p6)))
-      (is (some #(= :rpc-insufficient-balance (:code %)) fxp6))
-      (is (= 75 (get-in gw3 [:channel-hwm "esc-cold" :spent])))
-      (is (some #(= :rpc-insufficient-balance (:reason %)) fxg4)))))
+      (is (some #(= :rpc-insufficient-balance (:code %)) fxp6)))))
 
 (deftest s4a1-r2-grant-budget-window-spoof-and-caps-test
   (testing "Nexus H2/H3/M1/M2/M3/L1/L2 + Axiom L1/L2 + Lumen M1/M2/L1 fail-closed regressions"

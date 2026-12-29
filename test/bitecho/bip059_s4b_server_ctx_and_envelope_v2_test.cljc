@@ -11,8 +11,10 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -40,6 +42,18 @@
     :issued-epoch 1
     :expiry-epoch (long expiry-epoch)
     :allowed-ops #{:blob-put :blob-put-chunk :blob-get-chunk :pointer-put :datalog-query}}))
+
+(defn- init-test-datalog-pipeline
+  [prov-pub]
+  (first (pipeline/register-service
+          (pipeline/init-pipeline-state {:provider-principal prov-pub :signing-configured? true :role :relay})
+          (assoc (gw/make-native-datalog-service-spec
+                  {:recipient-principal prov-pub :settlement-mode :burn :price-ech 1})
+                 :pricing-model :fuel-ceiling
+                 :executor-id :exec/datalog))))
+
+(def ^:private admit-test-datalog-call env2-h/admit-dl-pipeline)
+(def ^:private complete-test-datalog-call env2-h/complete-dl-pipeline)
 
 (defn- make-voucher
   [dac vseq nonce]
@@ -79,17 +93,8 @@
                           cmds (gen/vector gen-cross-stack-cmd 1 25)]
                          (let [core-spent (quot (* raw-cap core-spent-frac) 100)
                                dac (make-signed-spend-dac issuer (:pub caller) dac-id raw-cap 500)
-                               gw0 (let [[g1 _] (gw/transition-gateway
-                                                 (gw/init-gateway-state {:provider-principal (:pub prov)
-                                                                         :signing-configured? true})
-                                                 {:type :register-service
-                                                  :service (assoc (gw/make-native-datalog-service-spec
-                                                                   {:recipient-principal (:pub prov)
-                                                                    :settlement-mode :burn
-                                                                    :price-ech 1})
-                                                                  :pricing-model :fuel-ceiling)})]
-                                     g1)
-                               svc (get-in gw0 [:services gw/native-datalog-service-id])
+                               gw0 (init-test-datalog-pipeline (:pub prov))
+                               svc (get-in gw0 [:registry :services gw/native-datalog-service-id])
                                init {:v-st (transport-rpc/init-voucher-ledger-state)
                                      :gw-st gw0
                                      :pending-storage []
@@ -213,7 +218,7 @@
                                               seq-ok? (server-ctx/cross-stack-seq-fresh? v-st dac-id next-seq)]
                                           (if-not seq-ok?
                                             (assoc acc :ok? (assert-inv v-st gw-st writes-committed writes-billed))
-                                            (let [adm (gw/admit-native-datalog-gateway-request
+                                            (let [adm (admit-test-datalog-call
                                                        gw-st
                                                        {:sender (:pub caller)
                                                         :req-id rid
@@ -233,10 +238,11 @@
                                                   gw1 (:gateway adm)]
                                               (if-not (:ok? adm)
                                                 (assoc acc :gw-st gw1 :ok? (assert-inv v-st gw1 writes-committed writes-billed))
-                                                (let [comp (gw/complete-native-datalog-gateway-request
+                                                (let [comp (complete-test-datalog-call
                                                             gw1
                                                             {:lease-id (:lease-id adm)
-                                                             :generation (:generation adm)
+                                                             :lease-generation (:lease-generation adm)
+                                                             :service-generation (:service-generation adm)
                                                              :ok? (:exec-ok? c)
                                                              :result {:rows []}
                                                              :error (when-not (:exec-ok? c) :boom)
@@ -317,15 +323,7 @@
           dac (make-signed-spend-dac issuer (:pub caller) dac-id 100 500)
           voucher-atom (atom (transport-rpc/init-voucher-ledger-state))
           meter-atom (atom (transport-rpc/init-storage-metering-state))
-          gw0 (first (gw/transition-gateway
-                      (gw/init-gateway-state {:provider-principal (:pub prov)
-                                              :signing-configured? true})
-                      {:type :register-service
-                       :service (assoc (gw/make-native-datalog-service-spec
-                                        {:recipient-principal (:pub prov)
-                                         :settlement-mode :burn
-                                         :price-ech 1})
-                                       :pricing-model :fuel-ceiling)}))
+          gw0 (init-test-datalog-pipeline (:pub prov))
           gw-atom (atom gw0)
           stored-blobs (atom {})
           fail-next-write? (atom false)
@@ -396,7 +394,7 @@
         (is (= 60 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0))))
 
       ;; 5. Cross-stack :datalog-query for 50 ECH on SAME dac-id (only 40 ECH left!) MUST FAIL CLOSED (Bug #9a)!
-      (let [svc (get-in @gw-atom [:services gw/native-datalog-service-id])
+      (let [svc (get-in @gw-atom [:registry :services gw/native-datalog-service-id])
             q-body {:where []}
             psha (gw/canonical-payload-sha256 {:datalog q-body})
             qb {:service-id gw/native-datalog-service-id
@@ -428,7 +426,7 @@
         (is (= :rpc-insufficient-balance (:error r-dl))))
 
       ;; 6. Cross-stack :datalog-query with replayed seq 2 (already used by :blob-put!) MUST FAIL CLOSED!
-      (let [svc (get-in @gw-atom [:services gw/native-datalog-service-id])
+      (let [svc (get-in @gw-atom [:registry :services gw/native-datalog-service-id])
             q-body {:where []}
             psha (gw/canonical-payload-sha256 {:datalog q-body})
             qb {:service-id gw/native-datalog-service-id
@@ -472,17 +470,9 @@
           dac (make-signed-spend-dac issuer (:pub caller) dac-id 100 500)
           voucher-atom (atom (transport-rpc/init-voucher-ledger-state))
           meter-atom (atom (transport-rpc/init-storage-metering-state))
-          gw0 (first (gw/transition-gateway
-                      (gw/init-gateway-state {:provider-principal (:pub prov)
-                                              :signing-configured? true})
-                      {:type :register-service
-                       :service (assoc (gw/make-native-datalog-service-spec
-                                        {:recipient-principal (:pub prov)
-                                         :settlement-mode :burn
-                                         :price-ech 1})
-                                       :pricing-model :fuel-ceiling)}))
+          gw0 (init-test-datalog-pipeline (:pub prov))
           gw-atom (atom gw0)
-          svc (get-in @gw-atom [:services gw/native-datalog-service-id])
+          svc (get-in @gw-atom [:registry :services gw/native-datalog-service-id])
           lock-calls (atom 0)
           wal-mode (atom :ok)
           throw-write? (atom false)
@@ -565,7 +555,7 @@
       (reset! throw-write? false)
 
       ;; 2. Vector M1: in-flight gateway reserve with seq 5 blocks storage voucher with seq 5!
-      (let [adm (gw/admit-native-datalog-gateway-request
+      (let [adm (admit-test-datalog-call
                  @gw-atom
                  {:sender (:pub caller)
                   :req-id "dl-inflight-5"
@@ -601,8 +591,10 @@
           (is (= :rpc-insufficient-balance (:error r-dl-over))))
 
         ;; Release gateway in-flight lease before WAL tests
-        (let [rel (gw/complete-native-datalog-gateway-request
-                   @gw-atom {:lease-id (:lease-id adm) :generation (:generation adm)
+        (let [rel (complete-test-datalog-call
+                   @gw-atom {:lease-id (:lease-id adm)
+                             :lease-generation (:lease-generation adm)
+                             :service-generation (:service-generation adm)
                              :ok? false :error :test-release :now-ms 20001 :current-epoch 10})]
           (reset! gw-atom (:gateway rel))))
 
@@ -625,7 +617,7 @@
                        {:sender (:pub caller) :req-id "dl-wal-r"})]
         (is (not (:ok? r-wal-res)))
         (is (= :rpc-wal-write-failed (:error r-wal-res)))
-        (is (empty? (:active-reserves @gw-atom))))
+        (is (empty? (:active-leases @gw-atom))))
 
       ;; 5. Vector M2 (commit WAL failure): fails closed :rpc-wal-write-failed WITHOUT returning un-fsynced receipt!
       (reset! wal-mode :fail-commit)

@@ -152,8 +152,11 @@
 (defn- active-reserved-for-channel [state ch-id]
   (reduce-kv #(if (= ch-id (:channel-id %3)) (+ %1 (long (or (:reserved-ech %3) 0))) %1) 0 (:active-leases state)))
 (defn- active-count-for-channel [state ch-id] (count-vals (:active-leases state) #(= ch-id (:channel-id %))))
-(defn- active-count-for-caller-service [state sender sid]
-  (count-vals (:active-leases state) #(and (= sender (:sender %)) (= sid (:service-id %)))))
+(defn- active-count-for-caller-service [state sender sid rot-reg]
+  (count-vals (:active-leases state)
+              #(and (= sid (:service-id %))
+                    (or (= sender (:sender %))
+                        (and (map? rot-reg) (principal/principal-equal? (:sender %) sender rot-reg))))))
 
 (defn- active-seq-in-flight?
   [state ch-id vseq]
@@ -535,7 +538,7 @@
                                (fail-after-bucket :rpc-hwm-channel-busy {:channel-id ch-id})
 
                                (and (= :burn smode)
-                                    (>= (active-count-for-caller-service st-b sender sid) max-burn-reserves-per-caller))
+                                    (>= (active-count-for-caller-service st-b sender sid (:rotation-registry req)) max-burn-reserves-per-caller))
                                (fail-after-bucket :rpc-caller-concurrency-limit {:sender sender})
 
                                :else
