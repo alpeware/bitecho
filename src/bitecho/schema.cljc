@@ -684,13 +684,68 @@
     :strict-cli? true
     :req {:op [:= :light/command]
           :genesis-cid :genesis-cid
-          :light-state :map
           :cmd-map :map}
-    :opt {:privkey-bytes :any
+    :opt {:light-state :map
+          :privkey-bytes :any
           :subnet-id :any
           :opts :any
           :dispatch-fn :any
-          :now-ms :nat-int}}})
+          :now-ms :nat-int}}
+
+   :conn/dial
+   {:doc "BIP-061 W1: Initiate a generation-fenced connection dial for `:peer-id`."
+    :strict-cli? true
+    :req {:op [:= :conn/dial]
+          :genesis-cid :genesis-cid
+          :peer-id :string}
+    :opt {:transport :keyword
+          :target :string
+          :reason :keyword}}
+
+   :conn/reconnect
+   {:doc "BIP-061 W1: Bump generation and reconnect `:peer-id`, closing any prior active generation."
+    :strict-cli? true
+    :req {:op [:= :conn/reconnect]
+          :genesis-cid :genesis-cid
+          :peer-id :string}
+    :opt {:transport :keyword
+          :target :string
+          :reason :keyword}}
+
+   :conn/open
+   {:doc "BIP-061 W1: Mark generation-fenced connection `:peer-id` as `:open`."
+    :strict-cli? true
+    :req {:op [:= :conn/open]
+          :genesis-cid :genesis-cid
+          :peer-id :string}
+    :opt {:transport :keyword
+          :target :string
+          :meta :map}}
+
+   :conn/fail
+   {:doc "BIP-061 W1: Record generation-fenced connection dial/transport failure for `:peer-id`."
+    :strict-cli? true
+    :req {:op [:= :conn/fail]
+          :genesis-cid :genesis-cid
+          :peer-id :string}
+    :opt {:error :string
+          :code :keyword}}
+
+   :conn/close
+   {:doc "BIP-061 W1: Close generation-fenced connection `:peer-id`."
+    :strict-cli? true
+    :req {:op [:= :conn/close]
+          :genesis-cid :genesis-cid
+          :peer-id :string}
+    :opt {:reason :keyword}}
+
+   :conn/shutdown
+   {:doc "BIP-061 W1: Shut down one or all kernel-managed connections, bumping generations to fence late callbacks."
+    :strict-cli? true
+    :req {:op [:= :conn/shutdown]
+          :genesis-cid :genesis-cid}
+    :opt {:peer-id :string
+          :reason :keyword}}})
 
 (def ^:private cli-verb-schema-ops
   {"get" :storage/get "storage-get" :storage/get "artifact-get" :storage/get

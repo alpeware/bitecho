@@ -659,7 +659,10 @@
                                      {:relay-url (schema/kget conn-opts :relay-url :http-url)})
                           hs-res (hub-dispatch/handle-command
                                   @state-atom {"cmd" "register-home-set" "price" price} privkey
-                                  (merge {:now-ms (now-fn)} (light-rt/identity->pqc-cmd-opts identity) env2-opts))
+                                  (merge {:now-ms (now-fn) :ingress :internal
+                                          :generation (or (:shell-generation @state-atom)
+                                                          (reduce max 1 (vals (get-in @state-atom [:kernel :ephemeral :kernel/generations]))))}
+                                         (light-rt/identity->pqc-cmd-opts identity) env2-opts))
                           raw-replays (hub-session/build-unacked-replay-envelopes @state-atom privkey nil env2-opts)
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
                                             (:state hs-res) raw-replays privkey env2-opts)
@@ -1562,7 +1565,11 @@
                                   (h cmd-map state-atom identity state-file effective-relay-url done-one!)
                                   (done-one! (hub-dispatch/handle-command
                                               @state-atom cmd-map (:privkey-bytes identity)
-                                              (assoc (light-rt/identity->pqc-cmd-opts identity) :now-ms (now-ms)))))
+                                              (assoc (light-rt/identity->pqc-cmd-opts identity)
+                                                     :now-ms (now-ms)
+                                                     :ingress (or (:ingress opts) :cli)
+                                                     :generation (or (:generation opts) (:shell-generation @state-atom)
+                                                                     (reduce max 1 (vals (get-in @state-atom [:kernel :ephemeral :kernel/generations]))))))))
 
                                 (:storage-put-net? cls)
                                 (if (:post-artifact! io)

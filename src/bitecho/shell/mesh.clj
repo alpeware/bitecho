@@ -178,12 +178,15 @@
   ([state-dir node-id state]
    (save-epoch-snapshot! state-dir node-id state nil))
   ([state-dir node-id state opts]
-   (let [ep (schema/long0 (or (:epoch opts) (:last-executed-finalized-epoch state) (:epoch state)))
+   (let [chain-st (kernel/chain-state state)
+         ep (schema/long0 (or (:epoch opts) (:last-executed-finalized-epoch chain-st) (:epoch chain-st)))
          fname (snap/snapshot-filename node-id ep)
          path (.getAbsolutePath (io/file state-dir fname))]
      (try
-       (save-state-to-disk path state)
-       {:ok? true :epoch ep :filename fname :path path :prune (prune-epoch-snapshots! state-dir node-id ep opts)}
+       (save-state-to-disk path chain-st)
+       {:ok? true :epoch ep :filename fname :path path
+        :prune (when-not (:skip-prune? opts)
+                 (prune-epoch-snapshots! state-dir node-id ep opts))}
        (catch Exception e
          {:ok? false :epoch ep :filename fname :error (.getMessage e)})))))
 
@@ -687,7 +690,7 @@
        (if-let [st-atom (or (:state-atom shell-node)
                             (get-in shell-node [:shell-node :state-atom]))]
          (when (instance? clojure.lang.IDeref st-atom)
-           @st-atom)
+           (kernel/chain-state @st-atom))
          (when-let [sh (if (:shell-node shell-node) (:shell-node shell-node) shell-node)]
            (when-let [ev-in (:events-in sh)]
              (let [reply-ch (async/promise-chan)]
@@ -701,7 +704,7 @@
   "Creates an HttpHandler for healthz, statusz, connz, burnsz, and accountz endpoints."
   [ctx total-peers fallback-state]
   (let [{:keys [shell-node peer-conns agent-conns transport in-mem-bus identity]} ctx
-        cur-st #(or (query-node-state shell-node 500) fallback-state)
+        cur-st #(or (query-node-state shell-node 500) (kernel/chain-state fallback-state))
         cur-diag #(mesh-conn-diagnostics-summary (when peer-conns @peer-conns) (when agent-conns @agent-conns))
         into-maps #(into {} (map (fn [[k v]] [k (into {} v)])) %)]
     (reify HttpHandler
@@ -814,7 +817,7 @@
    (check-and-reconnect-peers! ctx timeout-ms (System/currentTimeMillis)))
   ([ctx timeout-ms now-ms]
    (let [active-peers-map (when-let [sa (get-in ctx [:shell-node :state-atom])]
-                            (:peers-map @sa))]
+                            (:peers-map (kernel/chain-state @sa)))]
      (server-shared/check-and-reconnect-peers!
       ctx active-peers-map timeout-ms now-ms
       {:apply-event! apply-mesh-conn-event!
@@ -937,7 +940,7 @@
      {:apply-event! apply-mesh-conn-event!
       :create-peer-node! create-peer-datachannel-node
       :get-state-map (fn []
-                       (or (when-let [sa (:state-atom shell-node)] @sa)
+                       (or (when-let [sa (:state-atom shell-node)] (kernel/chain-state @sa))
                            (when shell-node (query-node-state shell-node 500))))
       :on-dial-invalid! (fn [reason p detail]
                           (when-let [[msg data] (case reason
@@ -1064,7 +1067,7 @@
                               (log-mesh-error (str "Ignored stale agent RPC (" evt-type ") on conn " ck) nil))
      :handle-chunk-req! (fn [agent-node unwrapped cid _ck _ng]
                           (let [req-cid (str (:cid unwrapped))
-                                st (or (when-let [sa (:state-atom shell-node)] @sa)
+                                st (or (when-let [sa (:state-atom shell-node)] (kernel/chain-state @sa))
                                        (when shell-node (query-node-state shell-node 500)))
                                 blob-bs (get-in st [:data :blob-store :entries req-cid :bytes])
                                 res-map (if (fressian/bytes? blob-bs)
@@ -1076,7 +1079,7 @@
                             (try (api/send! agent-node (fressian/encode-wire res-map) cid)
                                  (catch Exception e (log-mesh-error "Failed to send artifact-blob-chunk-res to agent" e)))))
      :handle-query-chain-state! (fn [agent-node unwrapped cid conn-key node-gen]
-                                  (let [st (or (when-let [sa (:state-atom shell-node)] @sa)
+                                  (let [st (or (when-let [sa (:state-atom shell-node)] (kernel/chain-state @sa))
                                                (when shell-node (query-node-state shell-node 500)))
                                         v-id (or validator-identity (:identity shell-node))
                                         snapshot (when (and (map? st) (seq st))
@@ -1181,41 +1184,63 @@
 (defn- persist-snapshot-step!
   [writer-st state-to-save snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]
   (try
-    (if (and node-id state-dir)
-      (let [ep (schema/long0 (or (:last-executed-finalized-epoch state-to-save) (:epoch state-to-save)))
-            diag! #(default-mesh-conn-diagnose! (assoc % :fx/type :fx/diagnose))
-            [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload state-to-save :node-id node-id})
-            [wst res wrote?]
-            (reduce
-             (fn [[wst ok-res wrote?] eff]
-               (cond
-                 (and (= :fx/persist (:fx/type eff)) (= :write-snapshot (:op eff)))
-                 (let [{:keys [payload epoch generation]} eff
-                       wres (save-epoch-snapshot!
-                             state-dir node-id payload
-                             {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
-                              :min-keep (or min-keep snap/default-min-keep)})
-                       ev (assoc (if (:ok? wres)
-                                   {:type :write-succeeded :filename (:filename wres)}
-                                   {:type :write-failed :error (:error wres)})
-                                 :generation generation :epoch epoch)]
-                   (when-not (:ok? wres) (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
-                   [(first (snap/transition-writer wst ev))
-                    (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})
-                    (or wrote? (boolean (:ok? wres)))])
-                 (= :fx/diagnose (:fx/type eff))
-                 (do (default-mesh-conn-diagnose! eff) [wst ok-res wrote?])
-                 :else
-                 (do (diag! {:reason :unrecognized-snapshot-effect :effect-type (:fx/type eff) :effect-op (:op eff) :epoch ep :node-id node-id})
-                     [wst {:ok? false :error :no-snapshot-effect-executed} wrote?])))
-             [st1 {:ok? true} false]
-             effs1)]
-        (if (and (:ok? res) (not wrote?))
-          (do (diag! {:reason :no-snapshot-effect-executed :epoch ep :node-id node-id})
-              [wst {:ok? false :error :no-snapshot-effect-executed}])
-          [wst res]))
-      (let [r (save-state-to-disk snapshot-filename state-to-save)]
-        [writer-st (if (false? (:ok? r)) {:ok? false :error (or (:error r) :snapshot-write-failed)} {:ok? true})]))
+    (let [chain-st (kernel/chain-state state-to-save)]
+      (if (and node-id state-dir)
+        (let [ep (schema/long0 (or (:last-executed-finalized-epoch chain-st) (:epoch chain-st)))
+              diag! #(default-mesh-conn-diagnose! (assoc % :fx/type :fx/diagnose))
+              [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload chain-st :node-id node-id})
+              exec-effs
+              (fn exec-effs [wst0 ok-res0 wrote0? effs]
+                (reduce
+                 (fn [[wst ok-res wrote?] eff]
+                   (cond
+                     (and (= :fx/persist (:fx/type eff)) (= :write-snapshot (:op eff)))
+                     (let [{:keys [payload epoch generation]} eff
+                           wres (save-epoch-snapshot!
+                                 state-dir node-id payload
+                                 {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
+                                  :min-keep (or min-keep snap/default-min-keep)
+                                  :skip-prune? true})
+                           ev (assoc (if (:ok? wres)
+                                       {:type :write-succeeded :filename (:filename wres)}
+                                       {:type :write-failed :error (:error wres)})
+                                     :generation generation :epoch epoch)
+                           [wst2 effs2] (snap/transition-writer wst ev)
+                           next-ok (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})
+                           next-wrote? (or wrote? (boolean (:ok? wres)))]
+                       (when-not (:ok? wres) (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
+                       (exec-effs wst2 next-ok next-wrote? effs2))
+
+                     (and (= :fx/persist (:fx/type eff)) (= :prune-snapshots (:op eff)))
+                     (let [{:keys [current-epoch generation]} eff
+                           pres (prune-epoch-snapshots!
+                                 state-dir (or (:node-id eff) node-id) current-epoch
+                                 {:keep-epochs (or (:keep-epochs eff) keep-epochs snap/default-keep-epochs)
+                                  :min-keep (or (:min-keep eff) min-keep snap/default-min-keep)})
+                           ev (assoc (if (:ok? pres)
+                                       {:type :prune-succeeded :deleted-count (long (:deleted pres 0))}
+                                       {:type :prune-failed :error (:errors pres)})
+                                     :generation generation)
+                           [wst2 effs2] (snap/transition-writer wst ev)]
+                       (doseq [d effs2 :when (= :fx/diagnose (:fx/type d))]
+                         (default-mesh-conn-diagnose! d))
+                       [wst2 ok-res wrote?])
+
+                     (= :fx/diagnose (:fx/type eff))
+                     (do (default-mesh-conn-diagnose! eff) [wst ok-res wrote?])
+
+                     :else
+                     (do (diag! {:reason :unrecognized-snapshot-effect :effect-type (:fx/type eff) :effect-op (:op eff) :epoch ep :node-id node-id})
+                         [wst {:ok? false :error :no-snapshot-effect-executed} wrote?])))
+                 [wst0 ok-res0 wrote0?]
+                 effs))
+              [wst res wrote?] (exec-effs st1 {:ok? true} false effs1)]
+          (if (and (:ok? res) (not wrote?))
+            (do (diag! {:reason :no-snapshot-effect-executed :epoch ep :node-id node-id})
+                [wst {:ok? false :error :no-snapshot-effect-executed}])
+            [wst res]))
+        (let [r (save-state-to-disk snapshot-filename chain-st)]
+          [writer-st (if (false? (:ok? r)) {:ok? false :error (or (:error r) :snapshot-write-failed)} {:ok? true})])))
     (catch Throwable t
       [writer-st {:ok? false :error (or (.getMessage ^Throwable t) (str (class t)))}])))
 
@@ -1248,34 +1273,47 @@
   ([initial-state snapshot-filename opts]
    (let [persist? (get opts :persist? true)
          persist-every? (get opts :persist-every-event? false)
-         state-atom (atom initial-state)
+         init-root (if (and (kernel/kernel-root? initial-state) (contains? (:durable initial-state) :chain))
+                     initial-state
+                     (kernel/init-kernel-state {:chain initial-state}))
+         state-atom (atom init-root)
          [events-in network-in net-out app-out] (repeatedly 4 #(async/chan 8192))
          persist-ch (when persist? (async/chan 2))
          persist-done-ch (when persist? (start-persistence-worker! persist-ch snapshot-filename opts))
          stop-ch (async/chan)
-         set-st! #(do (reset! state-atom %) %)]
-     (async/go-loop [state initial-state
-                     kst (kernel/init-kernel-state {:chain initial-state})
-                     voted-floor (set (or (:voted-epochs initial-state) #{}))]
-       (let [[val port] (async/alts! [events-in network-in stop-ch])]
+         set-root! #(do (reset! state-atom %) %)]
+     (async/go-loop [root init-root
+                     voted-floor (set (or (:voted-epochs (kernel/chain-state init-root)) #{}))]
+       (let [[val port] (async/alts! [events-in network-in stop-ch])
+             state (kernel/chain-state root)]
          (cond
            (= port stop-ch) nil
-           (nil? val) (recur state kst voted-floor)
+           (nil? val) (recur root voted-floor)
            (and (= port network-in) (not (valid-network-event? val)))
-           (recur (set-st! (update state :dropped-network-events-count inc0)) kst voted-floor)
+           (recur (set-root! (update-in root [:durable :chain :dropped-network-events-count] inc0)) voted-floor)
            (and (= port events-in) (= (:type val) :query-state))
-           (do (async/put! (:reply-chan val) state) (recur state kst voted-floor))
+           (do (async/put! (:reply-chan val) state) (recur root voted-floor))
            :else
-           (let [res (try
-                       (kernel/step-chain-event (assoc-in kst [:durable :chain] state) val
-                                                {:ingress (if (= port network-in) :wire (if (= (:type val) :tick) :timer :internal))
-                                                 :scope :chain})
+           (let [gcid (or (get-in state [:config :network-genesis-cid]) kernel/zero-genesis-cid)
+                 cur-gen (long (or (get-in root [:ephemeral :kernel/generations [gcid :chain]]) 1))
+                 from-net? (= port network-in)
+                 ev-gen (if from-net? cur-gen (long (or (:generation val) cur-gen)))
+                 res (try
+                       (kernel/step-chain-event root val
+                                                {:genesis-cid gcid
+                                                 :ingress (if from-net?
+                                                            :wire
+                                                            (or (:ingress val)
+                                                                (if (= (:type val) :tick) :timer :internal)))
+                                                 :scope :chain
+                                                 :generation ev-gen})
                        (catch Throwable t {:exception t}))]
              (if-let [t (:exception res)]
-               (recur (set-st! (-> state (update :event-errors-count inc0)
-                                   (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t))))))
-                      kst voted-floor)
-               (let [{new-state :state commands :commands kst' :kernel} res
+               (recur (set-root! (update-in root [:durable :chain]
+                                            #(-> % (update :event-errors-count inc0)
+                                                 (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))))
+                      voted-floor)
+               (let [{new-state :state commands :commands next-root :kernel} res
                      v-cmds (when persist? (filterv bip048-rt/vote-shaped-command? commands))
                      v-eps (keep bip048-rt/vote-command-epoch v-cmds)
                      has-vote? (boolean (seq v-cmds))
@@ -1307,13 +1345,14 @@
                                        :else [{:ok? true} false])]
                  (when-not stopped?
                    (if (:ok? pres)
-                     (do (set-st! new-state)
+                     (do (set-root! next-root)
                          (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
-                         (recur new-state (update kst' :durable dissoc :chain) next-floor))
+                         (recur next-root next-floor))
                      (let [err (or (:error pres) :persist-failed)]
-                       (recur (set-st! (-> state (update :persist-errors-count inc0) (assoc :last-persist-error err)
-                                           (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))
-                              kst voted-floor))))))))))
+                       (recur (set-root! (update-in root [:durable :chain]
+                                                    #(-> % (update :persist-errors-count inc0) (assoc :last-persist-error err)
+                                                         (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err))))
+                              voted-floor))))))))))
      {:events-in events-in :network-in network-in :net-out net-out :app-out app-out
       :persist-ch persist-ch :persist-done-ch persist-done-ch :stop-ch stop-ch :state-atom state-atom})))
 
@@ -1324,7 +1363,7 @@
   (doseq [k [:events-in :network-in :net-out :app-out]] (async/close! (k node)))
   (when-let [pch (:persist-ch node)]
     (when-let [st-atom (:state-atom node)]
-      (async/put! pch @st-atom))
+      (async/put! pch (kernel/chain-state @st-atom)))
     (async/close! pch)
     (when-let [done-ch (:persist-done-ch node)]
       (async/alts!! [done-ch (async/timeout 2000)]))))

@@ -1776,8 +1776,8 @@
       :rt rt
       :live-st live-st
       :validator-keys val-keys
-      :kernel-diagnostics (or (get-in @(:shell-atom rt) [:validator-kernel :diagnostics])
-                              (get-in rt-metrics [:validator-kernel :diagnostics]))
+      :kernel-diagnostics (or (when-let [ka (some-> vnode :kernel-atom)] (:diagnostics @ka))
+                              (get-in @(:shell-atom rt) [:diagnostics]))
       :shell-summaries {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                         :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                         :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
@@ -3991,7 +3991,8 @@
   ([filepath state force? {:keys [node-id keep-epochs min-keep]}]
    (when (and filepath (map? state))
      (try
-       (let [path-key (str filepath)
+       (let [state (kernel/chain-state state)
+             path-key (str filepath)
              state-dir (.dirname node-path path-key)
              nid (or node-id (:node-id state) (:node/id state) "node")
              now-ms (.now js/Date)
@@ -4242,17 +4243,23 @@
           (when (and (seq @queue-atom) (< steps 256))
             (let [ev (peek @queue-atom)
                   _ (swap! queue-atom pop)
-                  st @state-atom
-                  k-holder (or (:shell-atom ctx) runtime-metrics-atom)
+                  ka (:kernel-atom ctx)
+                  root0 (if ka
+                          @ka
+                          (kernel/init-kernel-state {:chain @state-atom}))
+                  gcid (or (get-in root0 [:durable :chain :config :network-genesis-cid])
+                           kernel/zero-genesis-cid)
+                  cur-gen (long (or (get-in root0 [:ephemeral :kernel/generations [gcid :chain]]) 1))
                   res (try
                         (kernel/step-chain-event
-                         (assoc-in (:validator-kernel @k-holder) [:durable :chain] st)
+                         root0
                          ev
-                         {:ingress (if from-network?
+                         {:genesis-cid gcid
+                          :ingress (if from-network?
                                      :wire
                                      (or (:ingress ev) (if (= (:type ev) :tick) :timer :internal)))
                           :scope :chain
-                          :generation (long (or (:generation @k-holder) 1))})
+                          :generation cur-gen})
                         (catch :default t {:exception t}))]
               (if-let [t (:exception res)]
                 (do
@@ -4273,8 +4280,9 @@
                                 (do (log-diag! :sc4-vote-persist-failed :epoch max-ep :cmd-type (:type (first v-cmds)) :error (:error p-res)) false)))
                           (do (log-diag! :sc4-vote-barrier-missing :epoch max-ep :cmd-type (:type (first v-cmds))) false)))]
                   (when barrier-ok?
-                    (reset! state-atom new-state)
-                    (swap! k-holder assoc :validator-kernel (update k1 :durable dissoc :chain))
+                    (if ka
+                      (swap! ka merge (select-keys k1 [:durable :ephemeral :diagnostics]))
+                      (reset! state-atom new-state))
                     (when-let [rr (:rotation-registry new-state)]
                       (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
                     (doseq [cmd commands]
@@ -5173,16 +5181,16 @@
                          (if loaded-floor
                            (bip048-rt/merge-voted-floor-into-state base loaded-floor)
                            base))
-         validator-root-atom (atom {:state initial-state
-                                    :peer-conns {}
-                                    :agent-conns {}
-                                    :peer-snapshot-waiters {}
-                                    :ledger-sync (core-mesh/init-ledger-sync-state)
-                                    :interval nil
-                                    :peer-ice-pwds {}
-                                    :val-aux {:stun-handle nil :stop-updater nil}
-                                    :http-srv nil})
-         state-atom (root-path-cursor validator-root-atom :state)
+         validator-root-atom (atom (assoc (kernel/init-kernel-state {:chain initial-state})
+                                          :peer-conns {}
+                                          :agent-conns {}
+                                          :peer-snapshot-waiters {}
+                                          :ledger-sync (core-mesh/init-ledger-sync-state)
+                                          :interval nil
+                                          :peer-ice-pwds {}
+                                          :val-aux {:stun-handle nil :stop-updater nil}
+                                          :http-srv nil))
+         state-atom (root-path-cursor validator-root-atom [:durable :chain])
          _ (when-let [rr (or (:rotation-registry initial-state) (:rotation-registry config))]
              (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
          peer-conns (root-path-cursor validator-root-atom :peer-conns)
@@ -5198,6 +5206,7 @@
               :state-dir state-dir
               :identity identity
               :transport transport
+              :kernel-atom validator-root-atom
               :state-atom state-atom
               :snapshot-file snapshot-file
               :vote-barrier-shell vote-barrier-shell
@@ -5367,6 +5376,7 @@
      {:node-id node-id
       :identity identity
       :transport transport
+      :kernel-atom validator-root-atom
       :state-atom state-atom
       :snapshot-file snapshot-file
       :peer-conns peer-conns

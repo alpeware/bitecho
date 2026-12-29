@@ -620,5 +620,5 @@
                          (= 1 (get-in res [:state :diagnostics :protocol-mismatch]))
                          (boolean (some #(= :protocol-mismatch (:reason %)) (:effects res)))
                          (= exp (select-keys (get-in reply [:payload :response]) ["ok" "error" "failure_type"]))
-                         (= 1 (get-in k1 [:ephemeral :light/last-state :diagnostics :protocol-mismatch]))
+                         (= 1 (get-in k1 [:durable :light :diagnostics :protocol-mismatch]))
                          (boolean (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx)))))))

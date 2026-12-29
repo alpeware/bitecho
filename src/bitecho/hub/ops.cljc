@@ -203,11 +203,19 @@
 (defn exec-status
   "Pure status query returning canonical `bitecho.status/v1` fields via `bitecho.status.core/render-status`
    plus backwards-compatible light-node fields (balances, inbox counts, sessions, merged diagnostics,
-   and BIP-020 Pillars 1-3 delivery telemetry)."
+   kernel diagnostics, and BIP-020 Pillars 1-3 delivery telemetry)."
   ([state] (exec-status state nil nil))
   ([state now-ms] (exec-status state now-ms nil))
   ([state now-ms runtime-ctx]
-   (let [inbox-items (or (:inbox state) [])
+   (let [root-in? (and (map? state) (map? (:durable state)) (map? (:ephemeral state)))
+         light-st (if root-in? (or (get-in state [:durable :light]) {}) state)
+         kdiag (or (:kernel-diagnostics runtime-ctx)
+                   (when root-in? (:diagnostics state))
+                   (get-in light-st [:kernel :diagnostics])
+                   {:dropped 0 :causes {} :info {}})
+         k-dropped (long (or (:dropped kdiag) 0))
+         state light-st
+         inbox-items (or (:inbox state) [])
          inbox-direct (count (filter (fn [m] (= (or (:type m) (get m "type")) :direct)) inbox-items))
          inbox-broadcast-items (filter (fn [m] (or (= (or (:type m) (get m "type")) :broadcast)
                                                    (true? (:broadcast? m))))
@@ -258,6 +266,8 @@
          resp (cond-> (merge canonical
                              {"delivery_telemetry" delivery-telemetry-resp
                               "diagnostics" combined-diags
+                              "kernel_diagnostics" kdiag
+                              "kernel_dropped" k-dropped
                               "autonomous" (:autonomous? state)
                               "pending_offers_count" (count (:pending-offers state))
                               "pending_rendezvous_count" (count (:pending-rendezvous state {}))

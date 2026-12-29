@@ -256,7 +256,7 @@
       (is (= (:response direct) (get-in reply [:payload :response])))
       (is (= false (get-in reply [:payload :response "ok"])))
       (is (= "invalid-offer-action" (get-in reply [:payload :response "error"])))
-      (is (= 1 (get-in k1 [:ephemeral :light/last-state :diagnostics :invalid-offer-action])))))
+      (is (= 1 (get-in (kernel/light-state k1) [:diagnostics :invalid-offer-action])))))
 
   (testing "broadcast routed via kernel preserves exact 0-ts-ms semantics when cmd omits now_ms"
     (let [{:keys [state privkey]} (fresh-light-state)
@@ -765,7 +765,7 @@
           (is (some? reply) (str "Expected :light/command-result emit for " (get cmd "cmd")))
           (is (= (:response direct) (get-in reply [:payload :response]))
               (str "Response parity mismatch for " (get cmd "cmd")))
-          (is (map? (get-in k1 [:ephemeral :light/last-state]))))))
+          (is (map? (get-in k1 [:durable :light]))))))
     (testing "Unknown verb fails closed with :protocol-mismatch diagnostic and ok=false response"
       (let [{:keys [state]} (fresh-light-state)
             k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
@@ -2523,7 +2523,9 @@
                   (and (not @fallback-called?)
                        (some? reply)
                        (not= "unknown-command" (get-in reply [:payload :response "error"]))
-                       (= (:durable k0) (:durable k1))
+                       (= (dissoc (:durable k0) :light) (dissoc (:durable k1) :light))
+                       (map? (get-in k1 [:durable :light]))
+                       (nil? (get-in k1 [:ephemeral :light/last-state]))
                        (not (p1a-tree-contains-sentinel? kfx privkey))
                        (not (p1a-tree-contains-any-key? kfx #{:privkey-bytes :privkey :mldsa65-privkey-bytes :seed-bytes}))
                        (= (get-in k1 [:diagnostics :dropped])
@@ -2613,14 +2615,16 @@
                        (pos? (get-in k-after [:diagnostics :causes :light-command-untrusted-ingress] 0))))))
 
 (deftest p1c-monotonic-generation-and-persistence-strip-test
-  (testing "Sequential handle-command calls monotonically advance :kernel/generations and strip :kernel before persistence"
+  (testing "Explicit shell-stamped generations monotonically advance :kernel/generations, omitted :generation does not auto-increment (H2), and :kernel is stripped before persistence"
     (let [{:keys [state privkey]} (p1c-fresh-light-state)
-          r1 (hub-dispatch/handle-command state {"cmd" "status"} privkey)
-          r2 (hub-dispatch/handle-command (:state r1) {"cmd" "status"} privkey)
-          r3 (hub-dispatch/handle-command (:state r2) {"cmd" "status"} privkey)
+          r1 (hub-dispatch/handle-command state {"cmd" "status"} privkey {:ingress :cli :generation 1})
+          r-nil (hub-dispatch/handle-command (:state r1) {"cmd" "status"} privkey {:ingress :cli})
+          r2 (hub-dispatch/handle-command (:state r-nil) {"cmd" "status"} privkey {:ingress :cli :generation 2})
+          r3 (hub-dispatch/handle-command (:state r2) {"cmd" "status"} privkey {:ingress :cli :generation 3})
           sanitized (hub-pers/strip-sensitive-keys (:state r3))
           deduped (hub-pers/dedup-light-state-for-persistence (:state r3))]
       (is (= 1 (get-in (:kernel r1) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
+      (is (= 1 (get-in (:kernel r-nil) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
       (is (= 2 (get-in (:kernel r2) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
       (is (= 3 (get-in (:kernel r3) [:ephemeral :kernel/generations [p1c-genesis-cid :light/command]])))
       (is (not (contains? sanitized :kernel))
@@ -8619,3 +8623,190 @@
                       cur-gen (get-in (:kernel r2) [:ephemeral :kernel/generations [gcid :chain]])]
                   (and (= (long shell-gen) (long cur-gen))
                        (zero? (long (get-in (:kernel r2) [:diagnostics :causes :stale-generation-ignored] 0)))))))
+
+;; =============================================================================
+;; BIP-061 Wave 1 (Strict TDD RED-before-GREEN):
+;; - SC-4a strip-ephemeral-for-disk & secret-key-names fail-closed (Lumen 1017)
+;; - Single Kernel Root ownership inversion (light & validator) + legacy boot migration
+;; - Complete H2 explicit generation stamping (never auto-increment on ANY scope)
+;; - Light-node `status` kernel diagnostics surfacing (kernel-diag-surfaced: 2/2)
+;; - Unified `:conn/*` kernel verbs command-sequence model
+;; =============================================================================
+
+(defspec ^{:doc "Lumen 1017 / SC-4a: strip-ephemeral-for-disk strips :ephemeral/:diagnostics/:connected?/:connection-error/:kernel and fails closed on every key in hub-common/secret-key-names."}
+  prop-bip061-w1-strip-ephemeral-and-secret-fail-closed 40
+  (prop/for-all [sec-k (gen/elements (vec (sort-by str hub-common/secret-key-names)))
+                 ep (gen/choose 1 1000)
+                 nested? gen/boolean]
+                (let [clean-durable {:epoch ep :pubkey "aa" :account {:balance 100}
+                                     :ephemeral {:leaked true}
+                                     :diagnostics {:dropped 5}
+                                     :connected? true
+                                     :connection-error "timeout"
+                                     :kernel {:ephemeral {:gen 1}}}
+                      clean-root {:durable clean-durable
+                                  :ephemeral {:kernel/generations {["g" :light/command] 3}
+                                              :conns {"p1" {:phase :open :generation 1}}}
+                                  :diagnostics {:dropped 2 :causes {:stale-generation-ignored 2} :info {}}}
+                      clean-res (bip048-rt/strip-ephemeral-for-disk clean-root)
+                      dirty-durable (if nested?
+                                      {:epoch ep :nested {sec-k "secret-val"}}
+                                      {:epoch ep sec-k "secret-val"})
+                      dirty-root {:durable dirty-durable
+                                  :ephemeral {:kernel/generations {}}
+                                  :diagnostics {:dropped 0 :causes {} :info {}}}
+                      dirty-res (bip048-rt/strip-ephemeral-for-disk dirty-root)]
+                  (and (:ok? clean-res)
+                       (= ep (get-in clean-res [:durable :epoch]))
+                       (not (contains? (:durable clean-res) :ephemeral))
+                       (not (contains? (:durable clean-res) :diagnostics))
+                       (not (contains? (:durable clean-res) :connected?))
+                       (not (contains? (:durable clean-res) :connection-error))
+                       (not (contains? (:durable clean-res) :kernel))
+                       (false? (:ok? dirty-res))
+                       (= :secret-persist-rejected (:code dirty-res))
+                       (seq (:forbidden-keys dirty-res))))))
+
+(defspec ^{:doc "BIP-061 W1: Single kernel root ownership for light/validator, zero :light/last-state shuttle, zero nested :kernel inside [:durable :light], legacy load migration, and light status kernel diagnostics surfacing."}
+  prop-bip061-w1-single-root-ownership-and-status-diagnostics 30
+  (prop/for-all [ep (gen/choose 1 500)
+                 stale-drops (gen/choose 1 5)]
+                (let [gcid (basalt/bytes->hex (env2-h/det-bytes-32 "w1-gcid"))
+                      light0 {:pubkey "aabbcc" :genesis-anchor-cid gcid :account {:balance (* ep 10)}}
+                      ;; 1. Direct kernel :light/command operates on [:durable :light], NOT [:ephemeral :light/last-state]
+                      root0 (kernel/with-light-state (kernel/init-kernel-state {:genesis-cid gcid}) light0)
+                      [root1 fx1] (kernel/step-one root0 {:op :light/command
+                                                          :ingress :cli
+                                                          :scope :light/command
+                                                          :generation 2
+                                                          :genesis-cid gcid
+                                                          :cmd-map {"cmd" "status"}
+                                                          :now-ms 1000})
+                      ;; Inject stale-generation drops to verify status surfaces (:diagnostics root)
+                      root2 (reduce (fn [r _]
+                                      (first (kernel/step-one r {:op :light/command
+                                                                 :ingress :cli
+                                                                 :scope :light/command
+                                                                 :generation 1
+                                                                 :genesis-cid gcid
+                                                                 :cmd-map {"cmd" "status"}
+                                                                 :now-ms 1001})))
+                                    root1
+                                    (range stale-drops))
+                      ;; 2. hub/dispatch/handle-command on canonical kernel root returns canonical root with ZERO nested :kernel
+                      disp-res (hub-dispatch/handle-command root2 {"cmd" "status"} nil
+                                                            {:ingress :cli :generation 2 :now-ms 1002})
+                      root3 (:state disp-res)
+                      status-resp (:response disp-res)
+                      ;; 3. Seamless read-back of legacy flat light-state map on boot
+                      legacy-res (hub-dispatch/handle-command light0 {"cmd" "status"} nil
+                                                              {:ingress :cli :generation 1 :now-ms 1003})
+                      ;; 4. Legacy validator chain snapshot extraction via kernel/chain-state
+                      chain0 (sm/init-state [] "aa" (merge config/devnet-config {:network-genesis-cid gcid}))
+                      val-root (kernel/with-chain-state (kernel/init-kernel-state {:genesis-cid gcid}) chain0)]
+                  (and (kernel/kernel-root? root1)
+                       (nil? (get-in root1 [:ephemeral :light/last-state]))
+                       (= "aabbcc" (:pubkey (kernel/light-state root1)))
+                       (seq fx1)
+                       (kernel/kernel-root? root3)
+                       (nil? (get-in root3 [:durable :light :kernel]))
+                       (= stale-drops (long (get status-resp "kernel_dropped" -1)))
+                       (= stale-drops (long (get-in status-resp ["kernel_diagnostics" :dropped] -1)))
+                       (true? (get-in legacy-res [:response "ok"]))
+                       (= chain0 (kernel/chain-state val-root))
+                       (= chain0 (kernel/chain-state chain0))))))
+
+(defspec ^{:doc "BIP-061 W1 / Lumen 1015 H2: resolve-kernel-root NEVER auto-increments cur-gen on ANY scope when gen-opt is nil."}
+  prop-bip061-w1-h2-resolve-kernel-root-never-auto-increments 40
+  (prop/for-all [scope (gen/elements [:chain :light/command :light/wire :conn :persist :crypto])
+                 cur-gen (gen/choose 0 500)]
+                (let [gcid (basalt/bytes->hex (env2-h/det-bytes-32 "w1-h2-gcid"))
+                      k0 (cond-> (kernel/init-kernel-state {:genesis-cid gcid})
+                           (pos? cur-gen) (assoc-in [:ephemeral :kernel/generations [gcid scope]] cur-gen))
+                      [_ _ eff-scope resolved-gen] (kernel/resolve-kernel-root k0 gcid scope nil)]
+                  (and (= scope eff-scope)
+                       (= (max 1 cur-gen) resolved-gen)))))
+
+(defspec ^{:doc "BIP-061 W1: Unified :conn/* kernel verbs single-authority lifecycle model (dial/open/fail/close/reconnect/stale-gen/shutdown) with strict generation fencing and diagnostic conservation."}
+  prop-kernel-conn-verbs-single-authority-lifecycle 60
+  (prop/for-all [cmds (gen/vector
+                       (gen/elements [:dial :open-cur :open-stale :fail-cur :fail-stale
+                                      :close-cur :close-stale :reconnect :shutdown])
+                       1 30)]
+                (let [gcid (basalt/bytes->hex (env2-h/det-bytes-32 "w1-conn-gcid"))
+                      peer-id "peer-alpha"
+                      init-k (kernel/init-kernel-state {:genesis-cid gcid})
+                      init-model {:phase :idle :gen 0 :shutdown? false}]
+                  (loop [k init-k
+                         m init-model
+                         xs cmds]
+                    (if (empty? xs)
+                      (let [d (:diagnostics k)
+                            c (get-in k [:ephemeral :conns peer-id])]
+                        (and (= (long (:dropped d 0))
+                                (reduce + 0 (vals (:causes d))))
+                             (or (nil? c)
+                                 (and (= (:phase m) (:phase c))
+                                      (= (:gen m) (long (:generation c 0)))))))
+                      (let [cmd (first xs)
+                            cur-gen (:gen m)
+                            stale-gen (max 0 (dec cur-gen))
+                            ev (case cmd
+                                 :dial {:op :conn/dial :genesis-cid gcid :ingress :internal
+                                        :peer-id peer-id :transport :webrtc :target "wss://ns1"}
+                                 :reconnect {:op :conn/reconnect :genesis-cid gcid :ingress :internal
+                                             :peer-id peer-id :transport :webrtc :target "wss://ns2"}
+                                 :open-cur {:op :conn/open :genesis-cid gcid :ingress :internal
+                                            :peer-id peer-id :generation cur-gen}
+                                 :open-stale {:op :conn/open :genesis-cid gcid :ingress :internal
+                                              :peer-id peer-id :generation stale-gen}
+                                 :fail-cur {:op :conn/fail :genesis-cid gcid :ingress :internal
+                                            :peer-id peer-id :generation cur-gen :error "ice-timeout"}
+                                 :fail-stale {:op :conn/fail :genesis-cid gcid :ingress :internal
+                                              :peer-id peer-id :generation stale-gen :error "old-timeout"}
+                                 :close-cur {:op :conn/close :genesis-cid gcid :ingress :internal
+                                             :peer-id peer-id :generation cur-gen :reason :peer-closed}
+                                 :close-stale {:op :conn/close :genesis-cid gcid :ingress :internal
+                                               :peer-id peer-id :generation stale-gen :reason :old-close}
+                                 :shutdown {:op :conn/shutdown :genesis-cid gcid :ingress :internal
+                                            :peer-id peer-id :reason :stop})
+                            [k' fx] (kernel/step-one k ev)
+                            d' (:diagnostics k')
+                            c' (get-in k' [:ephemeral :conns peer-id])
+                            conserved? (= (long (:dropped d' 0))
+                                          (reduce + 0 (vals (:causes d'))))
+                            m' (case cmd
+                                 (:dial :reconnect)
+                                 (if (:shutdown? m)
+                                   m
+                                   (assoc m :phase :dialing :gen (inc cur-gen)))
+
+                                 :open-cur
+                                 (if (and (pos? cur-gen) (= :dialing (:phase m)))
+                                   (assoc m :phase :open)
+                                   m)
+
+                                 :fail-cur
+                                 (if (and (pos? cur-gen) (not (:shutdown? m)) (#{:dialing :open} (:phase m)))
+                                   (assoc m :phase :degraded)
+                                   m)
+
+                                 :close-cur
+                                 (if (and (pos? cur-gen) (not= :idle (:phase m)))
+                                   (assoc m :phase :closed)
+                                   m)
+
+                                 (:open-stale :fail-stale :close-stale)
+                                 m
+
+                                 :shutdown
+                                 {:phase :closed :gen (inc cur-gen) :shutdown? true})
+                            stale-diag-ok? (if (#{:open-stale :fail-stale :close-stale} cmd)
+                                             (boolean (some #(= :fx/diagnose (:fx/type %)) fx))
+                                             true)
+                            gen-mono? (>= (long (:generation c' 0)) cur-gen)]
+                        (if (and conserved? stale-diag-ok? gen-mono?
+                                 (= (:phase m') (:phase c'))
+                                 (= (:gen m') (long (:generation c' 0))))
+                          (recur k' m' (rest xs))
+                          false)))))))

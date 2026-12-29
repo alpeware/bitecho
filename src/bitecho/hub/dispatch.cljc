@@ -574,126 +574,137 @@
   ([state cmd-map privkey-bytes]
    (handle-command state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [nested-args (cmd-get cmd-map "args" :args)
+   (let [root-in? (kernel/kernel-root? state)
+         orig-root (when root-in? state)
+         state (if root-in? (kernel/light-state state) state)
+         wrap-out (fn [r]
+                    (if root-in?
+                      (let [k-final (or (:kernel r) orig-root)
+                            l-final (kernel/light-state (:state r))]
+                        (assoc r :state (kernel/with-light-state k-final l-final)))
+                      r))
+         nested-args (cmd-get cmd-map "args" :args)
          raw-effective (if (map? nested-args) (merge nested-args (dissoc cmd-map "args" :args)) cmd-map)
          raw-cmd (cmd-get raw-effective "cmd" :cmd)]
-     (if (or (cli/help-requested? cmd-map) (cli/help-requested? raw-effective))
-       (plain-res state (assoc (cli/public-help-payload (when (and (string? raw-cmd) (not= raw-cmd "help")) raw-cmd))
-                               "verb" (str (or raw-cmd "help"))))
-       (let [effective-map (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "query" "wait-event"} (str raw-cmd))
-                             (cli/desugar-cli-cmd-map raw-effective)
-                             raw-effective)
-             legacy-verb (or (get effective-map "legacy_verb")
-                             (when (and (nil? (get raw-effective "canonical_cmd"))
-                                        (string? raw-cmd)
-                                        (contains? cli/legacy-verb-desugar-table raw-cmd)
-                                        (not (contains? cli/canonical-cli-verbs-set raw-cmd)))
-                               raw-cmd))
-             legacy-diag (when legacy-verb
-                           {:fx/type :fx/diagnose :type :diagnose :reason :legacy-verb-used
-                            :legacy-verb legacy-verb
-                            :canonical-verb (or (get effective-map "canonical_cmd")
-                                                (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})
-             state (if legacy-verb (hub-common/bump-diag state :legacy-verb-used) state)
-             cmd-name (cmd-get effective-map "cmd" :cmd)
-             raw-min-balance (cmd-get effective-map "min_balance" "min-balance" :min-balance :min_balance)
-             min-balance (when (some? raw-min-balance) (hub-common/parse-long-safe raw-min-balance nil))
-             offer-action (when (= cmd-name "offer")
-                            (when-let [raw-act (cmd-get effective-map "action" :action)]
-                              (str/lower-case (str/trim (str raw-act)))))
-             burn-bearing? (and (contains? #{"send" "broadcast" "offer" "rendezvous-offer" "transfer"} cmd-name)
-                                (not (and (= cmd-name "offer")
-                                          (some? offer-action)
-                                          (not (contains? #{"" "offer" "create"} offer-action)))))
-             sub-id-raw (or (cmd-get effective-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state))
-             sub-id-str (when sub-id-raw (str sub-id-raw))
-             spendable (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) 0))
-             burn-arg (cmd-get effective-map "burn" :burn)
-             required-burn (long (cond
-                                   (= cmd-name "transfer") (or (hub-common/parse-long-safe burn-arg nil) 500)
-                                   (= cmd-name "broadcast") (or (hub-common/parse-long-safe burn-arg nil)
-                                                                (hub-msg/effective-broadcast-burn-floor state (or sub-id-str "global") false))
-                                   :else (or (hub-common/parse-long-safe (or burn-arg (cmd-get effective-map "price" :price)) nil)
-                                             (hub-common/effective-signaling-burn-floor state))))
-             eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
-                               (:now-ms opts)
-                               (:now-ms state)
-                               (state-default-now-ms state)))]
-         (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
-           (let [ev {"event" "budget-floor-reached" "spendable" spendable
-                     "required_burn" required-burn "min_balance" (long min-balance)}]
-             {:state (enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
-              :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
-              :net-envelopes [] :stdout-events [ev]})
-           (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
-                       (hub-econ/keystore-locked-result state cmd-name)
-                       (let [[k0 gcid eff-scope eff-gen] (kernel/resolve-kernel-root
-                                                          (or (:kernel opts) (:kernel state))
-                                                          (:genesis-anchor-cid state)
-                                                          (:scope opts)
-                                                          (:generation opts))
-                             light-st-in (dissoc state :kernel)
-                             [k1 kfx] (kernel/step-one
-                                       k0
-                                       (cond-> {:op :light/command
-                                                :ingress (or (:ingress opts) :cli)
-                                                :scope eff-scope
-                                                :generation eff-gen
-                                                :genesis-cid gcid
-                                                :light-state light-st-in
-                                                :cmd-map effective-map
-                                                :privkey-bytes privkey-bytes
-                                                :subnet-id sub-id-str
-                                                :opts (assoc (if (map? opts) opts {})
-                                                             :now-ms eff-now
-                                                             :retransmit-fn retransmit-unacked-outbox
-                                                             :sync-account-fn hub-sync/exec-sync-account
-                                                             :public-help-fn cli/public-help-payload
-                                                             :encode-fn hub-pers/encode-light-state
-                                                             :decode-fn hub-pers/decode-light-state
-                                                             :send-fn hub-session/exec-send
-                                                             :correlate-ops peer-rpc-correlate-ops
-                                                             :handle-wire-payload handle-wire-payload
-                                                             :effective-subscribed-subnets effective-subscribed-subnets
-                                                             :enqueue-actionable-events-fn enqueue-actionable-events
-                                                             :bump-peer-rpc-generation-fn bump-peer-rpc-generation
-                                                             :dispatch-multiplexed-command dispatch-multiplexed-command)
-                                                :now-ms eff-now}
-                                         (integer? (:schema-version opts))
-                                         (assoc :schema-version (long (:schema-version opts)))))
-                             k1-clean (update k1 :ephemeral dissoc :light/last-state)
-                             reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)]
-                         (if (some? reply)
-                           (merge
-                            (when (map? (:extra reply)) (:extra reply))
-                            (cond-> {:state (assoc (or (get-in k1 [:ephemeral :light/last-state]) light-st-in) :kernel k1-clean)
-                                     :kernel k1-clean
-                                     :response (:response reply)
-                                     :net-envelopes (vec (or (:net-envelopes reply) []))
-                                     :stdout-events (vec (or (:stdout-events reply) []))}
-                              (seq (:effects reply)) (assoc :effects (:effects reply))))
-                           (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)
-                                 c (name (or (:code (first diags)) :kernel-rejected))]
-                             (assoc (plain-res (assoc light-st-in :kernel k1-clean) {"ok" false "error" c "code" c} diags)
-                                    :kernel k1-clean)))))
-                 res' (cond-> (if (seq (:net-envelopes res))
-                                (let [tagged (mapv (fn [e]
-                                                     (if (and (map? e)
-                                                              (not= 2 (:v e))
-                                                              (not (:v2-failed? e))
-                                                              (or (nil? (:subnet-id e)) (= (:subnet-id e) "global")))
-                                                       (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
-                                                       e))
-                                                   (:net-envelopes res))
-                                      upgraded (maybe-upgrade-command-envelopes (:state res) tagged privkey-bytes opts)]
-                                  (assoc res
-                                         :state (:state upgraded)
-                                         :net-envelopes (:net-envelopes upgraded)))
-                                res)
-                        legacy-diag (update :effects (fnil conj []) legacy-diag))]
-             (if (seq (:stdout-events res'))
-               (update res' :state enqueue-actionable-events (:stdout-events res') eff-now)
-               res'))))))))
+     (wrap-out
+      (if (or (cli/help-requested? cmd-map) (cli/help-requested? raw-effective))
+        (plain-res state (assoc (cli/public-help-payload (when (and (string? raw-cmd) (not= raw-cmd "help")) raw-cmd))
+                                "verb" (str (or raw-cmd "help"))))
+        (let [effective-map (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "query" "wait-event"} (str raw-cmd))
+                              (cli/desugar-cli-cmd-map raw-effective)
+                              raw-effective)
+              legacy-verb (or (get effective-map "legacy_verb")
+                              (when (and (nil? (get raw-effective "canonical_cmd"))
+                                         (string? raw-cmd)
+                                         (contains? cli/legacy-verb-desugar-table raw-cmd)
+                                         (not (contains? cli/canonical-cli-verbs-set raw-cmd)))
+                                raw-cmd))
+              legacy-diag (when legacy-verb
+                            {:fx/type :fx/diagnose :type :diagnose :reason :legacy-verb-used
+                             :legacy-verb legacy-verb
+                             :canonical-verb (or (get effective-map "canonical_cmd")
+                                                 (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})
+              state (if legacy-verb (hub-common/bump-diag state :legacy-verb-used) state)
+              cmd-name (cmd-get effective-map "cmd" :cmd)
+              raw-min-balance (cmd-get effective-map "min_balance" "min-balance" :min-balance :min_balance)
+              min-balance (when (some? raw-min-balance) (hub-common/parse-long-safe raw-min-balance nil))
+              offer-action (when (= cmd-name "offer")
+                             (when-let [raw-act (cmd-get effective-map "action" :action)]
+                               (str/lower-case (str/trim (str raw-act)))))
+              burn-bearing? (and (contains? #{"send" "broadcast" "offer" "rendezvous-offer" "transfer"} cmd-name)
+                                 (not (and (= cmd-name "offer")
+                                           (some? offer-action)
+                                           (not (contains? #{"" "offer" "create"} offer-action)))))
+              sub-id-raw (or (cmd-get effective-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state))
+              sub-id-str (when sub-id-raw (str sub-id-raw))
+              spendable (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) 0))
+              burn-arg (cmd-get effective-map "burn" :burn)
+              required-burn (long (cond
+                                    (= cmd-name "transfer") (or (hub-common/parse-long-safe burn-arg nil) 500)
+                                    (= cmd-name "broadcast") (or (hub-common/parse-long-safe burn-arg nil)
+                                                                 (hub-msg/effective-broadcast-burn-floor state (or sub-id-str "global") false))
+                                    :else (or (hub-common/parse-long-safe (or burn-arg (cmd-get effective-map "price" :price)) nil)
+                                              (hub-common/effective-signaling-burn-floor state))))
+              eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
+                                (:now-ms opts)
+                                (:now-ms state)
+                                (state-default-now-ms state)))]
+          (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
+            (let [ev {"event" "budget-floor-reached" "spendable" spendable
+                      "required_burn" required-burn "min_balance" (long min-balance)}]
+              {:state (enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
+               :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
+               :net-envelopes [] :stdout-events [ev]})
+            (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
+                        (hub-econ/keystore-locked-result state cmd-name)
+                        (let [[k0 gcid eff-scope eff-gen] (kernel/resolve-kernel-root
+                                                           (or orig-root (:kernel opts) (:kernel state))
+                                                           (:genesis-anchor-cid state)
+                                                           (:scope opts)
+                                                           (:generation opts))
+                              light-st-in (dissoc state :kernel)
+                              k0-mounted (kernel/with-light-state k0 light-st-in)
+                              [k1 kfx] (kernel/step-one
+                                        k0-mounted
+                                        (cond-> {:op :light/command
+                                                 :ingress (or (:ingress opts) :cli)
+                                                 :scope eff-scope
+                                                 :generation eff-gen
+                                                 :genesis-cid gcid
+                                                 :cmd-map effective-map
+                                                 :privkey-bytes privkey-bytes
+                                                 :subnet-id sub-id-str
+                                                 :opts (assoc (if (map? opts) opts {})
+                                                              :now-ms eff-now
+                                                              :retransmit-fn retransmit-unacked-outbox
+                                                              :sync-account-fn hub-sync/exec-sync-account
+                                                              :public-help-fn cli/public-help-payload
+                                                              :encode-fn hub-pers/encode-light-state
+                                                              :decode-fn hub-pers/decode-light-state
+                                                              :send-fn hub-session/exec-send
+                                                              :correlate-ops peer-rpc-correlate-ops
+                                                              :handle-wire-payload handle-wire-payload
+                                                              :effective-subscribed-subnets effective-subscribed-subnets
+                                                              :enqueue-actionable-events-fn enqueue-actionable-events
+                                                              :bump-peer-rpc-generation-fn bump-peer-rpc-generation
+                                                              :dispatch-multiplexed-command dispatch-multiplexed-command)
+                                                 :now-ms eff-now}
+                                          (integer? (:schema-version opts))
+                                          (assoc :schema-version (long (:schema-version opts)))))
+                              new-light (kernel/light-state k1)
+                              k1-meta (update k1 :durable dissoc :light)
+                              reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)]
+                          (if (some? reply)
+                            (merge
+                             (when (map? (:extra reply)) (:extra reply))
+                             (cond-> {:state (if root-in? new-light (assoc new-light :kernel k1-meta))
+                                      :kernel (if root-in? k1 k1-meta)
+                                      :response (:response reply)
+                                      :net-envelopes (vec (or (:net-envelopes reply) []))
+                                      :stdout-events (vec (or (:stdout-events reply) []))}
+                               (seq (:effects reply)) (assoc :effects (:effects reply))))
+                            (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)
+                                  c (name (or (:code (first diags)) :kernel-rejected))]
+                              (assoc (plain-res (if root-in? light-st-in (assoc light-st-in :kernel k1-meta)) {"ok" false "error" c "code" c} diags)
+                                     :kernel (if root-in? k1 k1-meta))))))
+                  res' (cond-> (if (seq (:net-envelopes res))
+                                 (let [tagged (mapv (fn [e]
+                                                      (if (and (map? e)
+                                                               (not= 2 (:v e))
+                                                               (not (:v2-failed? e))
+                                                               (or (nil? (:subnet-id e)) (= (:subnet-id e) "global")))
+                                                        (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
+                                                        e))
+                                                    (:net-envelopes res))
+                                       upgraded (maybe-upgrade-command-envelopes (:state res) tagged privkey-bytes opts)]
+                                   (assoc res
+                                          :state (:state upgraded)
+                                          :net-envelopes (:net-envelopes upgraded)))
+                                 res)
+                         legacy-diag (update :effects (fnil conj []) legacy-diag))]
+              (if (seq (:stdout-events res'))
+                (update res' :state enqueue-actionable-events (:stdout-events res') eff-now)
+                res')))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Wire Ingress, JSONL, Federation & Anchor Wrappers

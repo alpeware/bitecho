@@ -89,7 +89,14 @@
 
 (defn- handle-cmd
   [st cmd priv & [opts]]
-  (hub-dispatch/handle-command st cmd priv (assoc (or opts {}) :now-ms (.now js/Date))))
+  (let [o (or opts {})]
+    (hub-dispatch/handle-command
+     st cmd priv
+     (assoc o
+            :now-ms (.now js/Date)
+            :ingress (or (:ingress o) :cli)
+            :generation (or (:generation o) (:shell-generation st)
+                            (reduce max 1 (vals (get-in st [:kernel :ephemeral :kernel/generations]))))))))
 
 (defn- persist-node-state!
   "Sanitizes `state` and persists it to browser storage."

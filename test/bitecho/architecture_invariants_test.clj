@@ -65,7 +65,7 @@
    :max-revocation-stores 19
    :max-domain-fns-in-config 13
    :max-node-unhandled-snapshot-ops 0
-   :max-jvm-unhandled-snapshot-ops 1})
+   :max-jvm-unhandled-snapshot-ops 0})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -977,7 +977,9 @@
           (str "Broad effect executors exceeded ceiling: " (:effect-executors-broad-count m)))
       (is (<= (:legacy-effect-shapes m) (:max-legacy-effect-shapes ratchets-v3))
           (str "Legacy effect shapes exceeded ceiling: " (:legacy-effect-shapes m) " "
-               (pr-str (:legacy-effect-shapes-breakdown m)))))
+               (pr-str (:legacy-effect-shapes-breakdown m))))
+      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :effect-destructures]))
+          "C1 regression guard: {:keys [effect]} destructures MUST remain permanently locked at 0"))
 
     (testing "§6 :fx/* op vocabulary & unregistered families"
       (is (<= (:fx-op-pair-count m) (:max-fx-op-pairs ratchets-v3))

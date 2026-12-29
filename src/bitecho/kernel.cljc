@@ -34,11 +34,47 @@
   ([durable-init]
    {:durable (if (map? durable-init) durable-init {})
     :ephemeral {:kernel/generations {}
+                :conns {}
                 :pending-sends []
                 :crypto-results {}}
     :diagnostics {:dropped 0
                   :causes {}
                   :info {}}}))
+
+(defn kernel-root?
+  "Returns true iff `x` is a canonical `{:durable ... :ephemeral ...}` kernel root map."
+  [x]
+  (boolean (and (map? x) (map? (:durable x)) (map? (:ephemeral x)))))
+
+(defn light-state
+  "Projects the light-node durable slice `[:durable :light]` from a kernel root,
+   or returns a legacy flat light-state map with any nested `:kernel` stripped."
+  [x]
+  (cond
+    (kernel-root? x) (or (get-in x [:durable :light]) {})
+    (map? x) (dissoc x :kernel)
+    :else {}))
+
+(defn with-light-state
+  "Mounts `light-st` cleanly at `[:durable :light]` of `root` without any nested `:kernel` key."
+  [root light-st]
+  (let [r0 (if (kernel-root? root) root (init-kernel-state))
+        l0 (if (map? light-st) (dissoc light-st :kernel) {})]
+    (assoc-in r0 [:durable :light] l0)))
+
+(defn chain-state
+  "Projects the validator durable slice `[:durable :chain]` from a kernel root,
+   or returns a legacy flat chain-state map unchanged (backward-compatible snapshot load)."
+  [x]
+  (if (and (kernel-root? x) (contains? (:durable x) :chain))
+    (get-in x [:durable :chain])
+    x))
+
+(defn with-chain-state
+  "Mounts `chain-st` cleanly at `[:durable :chain]` of `root`."
+  [root chain-st]
+  (let [r0 (if (kernel-root? root) root (init-kernel-state))]
+    (assoc-in r0 [:durable :chain] chain-st)))
 
 (defn fold-diagnostics
   "Folds `:fx/diagnose` effects into `[:diagnostics]` preserving strict conservation:
@@ -626,24 +662,27 @@
                :op :light/command
                :cmd cmd-name
                :ingress (:ingress event)}]]
-      (let [light-st (or (:light-state event) {})
+      (let [light-st (or (get-in state [:durable :light]) (:light-state event) {})
             route (get light-command-hub-routes cmd-name)
             dispatch-fn (:dispatch-fn event)
+            eff-opts (let [o (if (map? (:opts event)) (:opts event) {})]
+                       (assoc o :runtime-ctx (assoc (if (map? (:runtime-ctx o)) (:runtime-ctx o) {})
+                                                    :kernel-diagnostics (:diagnostics state))))
             raw-res (cond
                       (some? route)
                       (dispatch-mounted-hub-light-command
                        route light-st cmd-map privkey-bytes
-                       (:subnet-id event) (:opts event) (:now-ms event))
+                       (:subnet-id event) eff-opts (:now-ms event))
 
                       (fn? dispatch-fn)
-                      (dispatch-fn light-st cmd-map privkey-bytes (:opts event))
+                      (dispatch-fn light-st cmd-map privkey-bytes eff-opts)
 
                       :else
                       {:state (hub-common/bump-diag light-st :protocol-mismatch)
                        :response {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name}
                        :net-envelopes [] :stdout-events []
                        :effects [{:fx/type :fx/diagnose :type :diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]})
-            new-light-st (or (:state raw-res) light-st)
+            new-light-st (dissoc (or (:state raw-res) light-st) :kernel)
             safe-resp (hub-common/strip-secret-keys (:response raw-res) privkey-bytes)
             safe-envs (hub-common/strip-secret-keys (vec (or (:net-envelopes raw-res) [])) privkey-bytes)
             safe-stdout (hub-common/strip-secret-keys (vec (or (:stdout-events raw-res) [])) privkey-bytes)
@@ -668,8 +707,191 @@
                                         :effects safe-raw-fx}
                                  (seq safe-extras)
                                  (assoc :extra safe-extras))}]
-        [(assoc-in state [:ephemeral :light/last-state] new-light-st)
+        [(assoc-in state [:durable :light] new-light-st)
          (into [reply-fx] safe-lifted-fx)]))))
+
+;; ---------------------------------------------------------------------------
+;; BIP-061 Wave 1: Unified Single-Authority `:conn/*` Kernel Verbs
+;; ---------------------------------------------------------------------------
+
+(defn- init-conn-entry
+  []
+  {:phase :idle
+   :generation 0
+   :transport nil
+   :target nil
+   :last-error nil
+   :shutdown? false
+   :ignored-stale 0
+   :dial-failures 0
+   :close-count 0
+   :dropped 0})
+
+(defn- conn-stale-or-missing-gen
+  [state peer-id entry event]
+  (let [cur-gen (long (:generation entry 0))
+        ev-gen (:generation event)
+        op (:op event)]
+    (cond
+      (not (integer? ev-gen))
+      [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+       [{:fx/type :fx/diagnose
+         :code :conn-missing-generation
+         :op op
+         :peer-id peer-id
+         :cur-gen cur-gen}]]
+
+      (or (zero? cur-gen) (not= (long ev-gen) cur-gen))
+      [(assoc-in state [:ephemeral :conns peer-id]
+                 (-> entry
+                     (update :ignored-stale (fnil inc 0))
+                     (update :dropped (fnil inc 0))))
+       [{:fx/type :fx/diagnose
+         :code :conn-stale-generation-ignored
+         :op op
+         :peer-id peer-id
+         :ev-gen (long ev-gen)
+         :cur-gen cur-gen}]]
+
+      :else nil)))
+
+(defn- apply-conn-dial
+  [state event]
+  (let [peer-id (:peer-id event)
+        entry (merge (init-conn-entry) (get-in state [:ephemeral :conns peer-id]))
+        cur-gen (long (:generation entry 0))]
+    (if (:shutdown? entry)
+      [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+       [{:fx/type :fx/diagnose
+         :code :conn-dial-after-shutdown
+         :op (:op event)
+         :peer-id peer-id
+         :cur-gen cur-gen}]]
+      (let [next-gen (max (inc cur-gen) (long (or (:generation event) 0)))
+            transport (or (:transport event) (:transport entry))
+            target (or (:target event) (:target entry))
+            next-entry (assoc entry
+                              :phase :dialing
+                              :generation next-gen
+                              :transport transport
+                              :target target
+                              :last-error nil)
+            fx (cond-> []
+                 (#{:dialing :open} (:phase entry))
+                 (conj {:fx/type :fx/stream
+                        :op :close
+                        :stream-id peer-id
+                        :generation cur-gen
+                        :reason :superseded})
+                 true
+                 (conj {:fx/type :fx/stream
+                        :op :open
+                        :stream-id peer-id
+                        :generation next-gen
+                        :transport transport
+                        :target target}))]
+        [(assoc-in state [:ephemeral :conns peer-id] next-entry) fx]))))
+
+(defmethod apply-verb :conn/dial
+  [state event]
+  (apply-conn-dial state event))
+
+(defmethod apply-verb :conn/reconnect
+  [state event]
+  (apply-conn-dial state event))
+
+(defmethod apply-verb :conn/open
+  [state event]
+  (let [peer-id (:peer-id event)
+        entry (merge (init-conn-entry) (get-in state [:ephemeral :conns peer-id]))]
+    (or (conn-stale-or-missing-gen state peer-id entry event)
+        (if (= :dialing (:phase entry))
+          (let [next-entry (assoc entry
+                                  :phase :open
+                                  :transport (or (:transport event) (:transport entry))
+                                  :target (or (:target event) (:target entry))
+                                  :last-error nil)]
+            [(assoc-in state [:ephemeral :conns peer-id] next-entry)
+             [{:fx/type :fx/telemetry
+               :op :emit-event
+               :event {:type :conn/opened
+                       :peer-id peer-id
+                       :generation (:generation entry)}}]])
+          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+           [{:fx/type :fx/diagnose
+             :code :conn-open-unexpected-phase
+             :peer-id peer-id
+             :phase (:phase entry)
+             :generation (:generation entry)}]]))))
+
+(defmethod apply-verb :conn/fail
+  [state event]
+  (let [peer-id (:peer-id event)
+        entry (merge (init-conn-entry) (get-in state [:ephemeral :conns peer-id]))]
+    (or (conn-stale-or-missing-gen state peer-id entry event)
+        (if (and (not (:shutdown? entry)) (#{:dialing :open} (:phase entry)))
+          (let [err (or (:error event) (:code event) :dial-failed)
+                next-entry (-> entry
+                               (assoc :phase :degraded :last-error err)
+                               (update :dial-failures (fnil inc 0)))]
+            [(assoc-in state [:ephemeral :conns peer-id] next-entry)
+             [{:fx/type :fx/diagnose
+               :code (or (:code event) :conn-dial-failed)
+               :peer-id peer-id
+               :generation (:generation entry)
+               :error err}]])
+          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+           [{:fx/type :fx/diagnose
+             :code :conn-fail-unexpected-phase
+             :peer-id peer-id
+             :phase (:phase entry)
+             :generation (:generation entry)}]]))))
+
+(defmethod apply-verb :conn/close
+  [state event]
+  (let [peer-id (:peer-id event)
+        entry (merge (init-conn-entry) (get-in state [:ephemeral :conns peer-id]))]
+    (or (conn-stale-or-missing-gen state peer-id entry event)
+        (if (= :idle (:phase entry))
+          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+           [{:fx/type :fx/diagnose
+             :code :conn-close-while-idle
+             :peer-id peer-id
+             :generation (:generation entry)}]]
+          (let [next-entry (-> entry
+                               (assoc :phase :closed)
+                               (update :close-count (fnil inc 0)))]
+            [(assoc-in state [:ephemeral :conns peer-id] next-entry)
+             [{:fx/type :fx/stream
+               :op :close
+               :stream-id peer-id
+               :generation (:generation entry)
+               :reason (or (:reason event) :closed)}]])))))
+
+(defmethod apply-verb :conn/shutdown
+  [state event]
+  (let [target-peers (if-let [pid (:peer-id event)]
+                       [pid]
+                       (vec (sort (keys (get-in state [:ephemeral :conns])))))
+        reason (or (:reason event) :shutdown)]
+    (reduce
+     (fn [[st fx] pid]
+       (let [entry (merge (init-conn-entry) (get-in st [:ephemeral :conns pid]))
+             cur-gen (long (:generation entry 0))
+             next-gen (inc cur-gen)
+             next-entry (-> entry
+                            (assoc :phase :closed :generation next-gen :shutdown? true)
+                            (update :close-count (fnil inc 0)))
+             fx' (if (#{:dialing :open} (:phase entry))
+                   (conj fx {:fx/type :fx/stream
+                             :op :close
+                             :stream-id pid
+                             :generation cur-gen
+                             :reason reason})
+                   fx)]
+         [(assoc-in st [:ephemeral :conns pid] next-entry) fx']))
+     [state []]
+     target-peers)))
 
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.
@@ -756,16 +978,15 @@
 
 (defn resolve-kernel-root
   "Reuses persistent `raw-k` if valid, else initializes `{:genesis-cid gcid}`, and computes
-   `[k0 gcid eff-scope eff-gen]`. Never auto-increments `cur-gen` when `gen-opt` is `nil`."
+   `[k0 gcid eff-scope eff-gen]`. Never auto-increments `cur-gen` on ANY scope when `gen-opt` is `nil`."
   [raw-k raw-gcid scope gen-opt]
   (let [gcid (if (and (string? raw-gcid) (= 64 (count raw-gcid))) raw-gcid zero-genesis-cid)
         k0 (if (and (map? raw-k) (map? (:ephemeral raw-k))) raw-k (init-kernel-state {:genesis-cid gcid}))
         eff-scope (or scope :light/command)
         cur-gen (long (or (get-in k0 [:ephemeral :kernel/generations [gcid eff-scope]]) 0))]
-    [k0 gcid eff-scope (cond
-                         (integer? gen-opt) (long gen-opt)
-                         (= :chain eff-scope) (max 1 cur-gen)
-                         :else (inc cur-gen))]))
+    [k0 gcid eff-scope (if (integer? gen-opt)
+                         (long gen-opt)
+                         (max 1 cur-gen))]))
 
 (defn step-chain-event
   "Slice P1-C: Steps a live validator `state-machine` event through `kernel/step-one` (`:chain/event`)."
