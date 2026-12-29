@@ -1992,7 +1992,8 @@
                            (fx/normalize-effects (:effects r))))
 
           :hub.sync/commit-faucet-claim
-          (fx/lift-result st0 (commit-faucet-claim-outcome st0 (:prep event) (:outcome event)))
+          (let [r (commit-faucet-claim-outcome st0 (:prep event) (:outcome event))]
+            (common/hub-ok (:state r) (:response r) (fx/normalize-effects (:effects r))))
 
           :hub.sync/exec-bip-submit
           (exec-bip-submit st0 cmd-with-ts priv sub-id)
@@ -2030,7 +2031,8 @@
                          [(common/send-fx (build-chain-state-query-envelope (:pubkey st0) priv cmd-with-ts))])
 
           :hub.sync/exec-faucet-claim
-          (fx/lift-result st0 (dissoc (prepare-faucet-claim st0 cmd-with-ts) :ok?))
+          (let [r (prepare-faucet-claim st0 cmd-with-ts)]
+            (common/hub-ok (:state r) (:response r) (fx/normalize-effects (:effects r))))
 
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-sync-hub-op

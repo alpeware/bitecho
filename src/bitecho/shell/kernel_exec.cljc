@@ -164,7 +164,7 @@
     @out))
 
 (defn step-and-exec!
-  "Atomically steps `root-atom` with `(step-fn state event)` via `fx/lift-result`,
+  "Atomically steps `root-atom` with native `(step-fn state event) -> [state' fx]`,
    executes emitted effects via `exec-effects!`, and drains follow-up events up to `:max-depth`."
   ([root-atom step-fn event handlers] (step-and-exec! root-atom step-fn event handlers nil))
   ([root-atom step-fn event handlers opts]
@@ -192,7 +192,7 @@
 
          :else
          (let [effs (swap-transition! root-atom
-                                      #(fx/lift-result % (step-fn % (first queue))))
+                                      #(fx/normalize-step-result % (step-fn % (first queue))))
                res (exec-effects! effs handlers opts)]
            (recur (into (subvec queue 1) (:follow-up-events res))
                   (inc depth)

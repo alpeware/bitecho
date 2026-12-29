@@ -1,7 +1,6 @@
 (ns bitecho.fx
-  "BIP-059 / BIP-060: Canonical 10-family `:fx/*` execution algebra, `IShell` protocol,
-   strict idempotent effect normalizer, return-shape lift adapters (`[state' effects]`),
-   and `mount` lens combinator.
+  "BIP-059 / BIP-060 / BIP-061: Canonical 10-family `:fx/*` execution algebra, `IShell` protocol,
+   strict idempotent effect normalizer, and native `[state' effects]` `mount` lens combinator.
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (Rule 2).
    - Zero silent drops: every unknown or malformed effect normalizes to a counted
      `:fx/diagnose` (`:unknown-effect-kind`, Rule 5)."
@@ -130,77 +129,26 @@
         (or effects [])))
 
 ;; =============================================================================
-;; Return-Shape Lift Adapters -> `[state' canonical-effects]`
-;; =============================================================================
-
-(defn lift-commands-result
-  "Lifts a `{:state s :commands cmds}` reducer map into `[s (normalize-effects cmds)]`."
-  [{:keys [state commands]}]
-  [state (normalize-effects commands)])
-
-(defn lift-effects-result
-  "Lifts a `{:state s :effects effs}` reducer map into `[s (normalize-effects effs)]`."
-  [{:keys [state effects]}]
-  [state (normalize-effects effects)])
-
-(defn lift-light-result
-  "Lifts a light-node `{:state s :response r :net-envelopes envs :stdout-events evts :effects effs}`
-   map into `[s canonical-effects]` via `:fx/send` and `:fx/emit`."
-  [{:keys [state response net-envelopes stdout-events effects]}]
-  (let [send-fx (mapv (fn [env]
-                        {:fx/type :fx/send
-                         :op :net-envelope
-                         :envelope env})
-                      (or net-envelopes []))
-        stdout-fx (mapv (fn [evt]
-                          {:fx/type :fx/emit
-                           :channel :stdout
-                           :op :stdout-event
-                           :event evt})
-                        (or stdout-events []))
-        resp-fx (if (some? response)
-                  [{:fx/type :fx/emit
-                    :channel :reply
-                    :op :response
-                    :payload response}]
-                  [])
-        extra-fx (normalize-effects effects)]
-    [state (into [] (concat send-fx resp-fx stdout-fx extra-fx))]))
-
-(defn lift-result
-  "Polymorphically lifts legacy reducer return shapes (`[s fx]`, `{:state :commands}`,
-   `{:state :effects}`, `{:state :response :net-envelopes :stdout-events}`) into canonical
-   `[state' canonical-effects]`. Malformed results emit a counted `:invalid-reducer-result`."
-  ([result] (lift-result nil result))
-  ([fallback-state result]
-   (cond
-     (and (vector? result) (= 2 (count result)))
-     [(first result) (normalize-effects (second result))]
-
-     (and (map? result) (contains? result :state))
-     (cond
-       (contains? result :commands) (lift-commands-result result)
-       (or (contains? result :net-envelopes)
-           (contains? result :stdout-events)
-           (contains? result :response)) (lift-light-result result)
-       (contains? result :effects) (lift-effects-result result)
-       :else [(:state result) []])
-
-     :else
-     [fallback-state [{:fx/type :fx/diagnose
-                       :code :invalid-reducer-result
-                       :severity :error
-                       :raw result}]])))
-
-;; =============================================================================
 ;; `mount` Lens Combinator
 ;; =============================================================================
 
+(defn normalize-step-result
+  "Validates a native `[state' fx]` reducer result and normalizes its effects.
+   Non-tuple results fail closed with a counted `:invalid-reducer-result` diagnostic."
+  [fallback-state res]
+  (if (and (vector? res) (= 2 (count res)))
+    [(first res) (normalize-effects (second res))]
+    [fallback-state [{:fx/type :fx/diagnose
+                      :code :invalid-reducer-result
+                      :severity :error
+                      :raw res}]]))
+
 (defn mount
-  "Lifts a slice reducer `(sub-reducer slice event)` onto `path` inside a root state map,
-   returning `(fn [root-state event] -> [root-state' canonical-effects])`.
+  "Lifts a native `[slice' fx]` slice reducer `(sub-reducer slice event)` onto `path` inside
+   a root state map, returning `(fn [root-state event] -> [root-state' canonical-effects])`.
    - Extracts `(get-in root-state path)` (initializing with `:init-fn` when `nil`).
-   - Normalizes all emitted effects via `lift-result`.
+   - Normalizes all emitted effects via `normalize-step-result` (malformed results fail closed
+     with `:invalid-reducer-result` instead of dropping silently).
    - Stamps `:scope path` on `:fx/diagnose` effects that do not already declare `:scope`.
    - Preserves all untouched siblings of `root-state`."
   ([path sub-reducer]
@@ -212,7 +160,7 @@
              slice0 (if (and (nil? cur-slice) (fn? init-fn))
                       (init-fn)
                       cur-slice)
-             [slice' raw-fx] (lift-result slice0 (sub-reducer slice0 event))
+             [slice' raw-fx] (normalize-step-result slice0 (sub-reducer slice0 event))
              tagged-fx (mapv (fn [fx]
                                (if (and (= :fx/diagnose (:fx/type fx))
                                         (nil? (:scope fx)))

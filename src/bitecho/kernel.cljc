@@ -645,36 +645,9 @@
    "hub.session"  [:hub/session   hub-session/mount-session-hub]
    "hub.airgap"   [:hub/airgap    hub-airgap/mount-airgap-hub]})
 
-(defn- unwrap-mounted-effect
-  [f]
-  (let [ft (:fx/type f)]
-    (cond
-      (and (= :fx/diagnose ft) (= :unknown-effect-kind (:code f)) (map? (:raw f)))
-      (:raw f)
-
-      (= :fx/diagnose ft)
-      (assoc f :reason (or (:reason f) (:code f)))
-
-      :else f)))
-
-(defn- mounted-fx->raw-res
-  [next-st hub-fx]
-  (reduce
-   (fn [acc f]
-     (let [ft (:fx/type f)
-           op (:op f)
-           ch (:channel f)]
-       (cond
-         (and (= :fx/emit ft) (= :reply ch)) (assoc acc :response (:payload f))
-         (and (= :fx/send ft) (= :net-envelope op)) (update acc :net-envelopes conj (:envelope f))
-         (and (= :fx/emit ft) (= :stdout ch) (= :stdout-event op)) (update acc :stdout-events conj (:event f))
-         :else (update acc :effects conj (unwrap-mounted-effect f)))))
-   {:state next-st :net-envelopes [] :stdout-events [] :effects []}
-   hub-fx))
-
 (defn- dispatch-mounted-hub-light-command
   "Routes `:light/command` directly through the 8 mounted native `[s fx]` hub reducers
-   with zero special-case bypasses (BIP-061 Wave 3B)."
+   with zero special-case bypasses and zero lift/unlift roundtrips (BIP-061 Wave 3D)."
   [action light-st cmd-map privkey-bytes sub-id opts now-ms]
   (let [hub-ns (namespace action)
         cmd-with-ts (if (and (integer? now-ms) (map? cmd-map)
@@ -699,7 +672,7 @@
                  (some? hub-sub) (assoc :subnet-id hub-sub)
                  (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
         [mounted-st hub-fx] (mount-fn {:durable {slice-k light-st}} hub-ev)]
-    (mounted-fx->raw-res (get-in mounted-st [:durable slice-k]) hub-fx)))
+    [(get-in mounted-st [:durable slice-k]) hub-fx]))
 
 (defmethod apply-verb :light/command
   [state event]
@@ -718,27 +691,33 @@
             eff-opts (let [o (if (map? (:opts event)) (:opts event) {})]
                        (assoc o :runtime-ctx (assoc (if (map? (:runtime-ctx o)) (:runtime-ctx o) {})
                                                     :kernel-diagnostics (:diagnostics state))))
-            raw-res (if (some? route)
-                      (dispatch-mounted-hub-light-command
-                       route light-st cmd-map privkey-bytes
-                       (:subnet-id event) eff-opts (:now-ms event))
-                      {:state (hub-common/bump-diag light-st :protocol-mismatch)
-                       :response {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name}
-                       :net-envelopes [] :stdout-events []
-                       :effects [{:fx/type :fx/diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]})
-            new-light-st (dissoc (or (:state raw-res) light-st) :kernel)
-            safe-resp (hub-common/strip-secret-keys (:response raw-res) privkey-bytes)
-            safe-envs (hub-common/strip-secret-keys (vec (or (:net-envelopes raw-res) [])) privkey-bytes)
-            safe-stdout (hub-common/strip-secret-keys (vec (or (:stdout-events raw-res) [])) privkey-bytes)
-            safe-raw-fx (hub-common/strip-secret-keys (vec (or (:effects raw-res) [])) privkey-bytes)
-            [_ lifted-fx] (fx/lift-result
-                           new-light-st
-                           {:state new-light-st
-                            :net-envelopes (if (true? (get-in event [:opts :defer-crypto?])) [] safe-envs)
-                            :stdout-events safe-stdout
-                            :effects safe-raw-fx})
-            safe-lifted-fx (hub-common/strip-secret-keys (vec lifted-fx) privkey-bytes)
+            [raw-light-st raw-hub-fx]
+            (if (some? route)
+              (dispatch-mounted-hub-light-command
+               route light-st cmd-map privkey-bytes
+               (:subnet-id event) eff-opts (:now-ms event))
+              [(hub-common/bump-diag light-st :protocol-mismatch)
+               [(hub-common/reply-fx {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name})
+                {:fx/type :fx/diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]])
+            new-light-st (dissoc (or raw-light-st light-st) :kernel)
+            safe-hub-fx (hub-common/strip-secret-keys (vec (or raw-hub-fx [])) privkey-bytes)
             defer-crypto? (true? (get-in event [:opts :defer-crypto?]))
+            safe-resp (hub-common/fx-reply safe-hub-fx)
+            safe-envs (hub-common/fx-envelopes safe-hub-fx)
+            safe-stdout (hub-common/fx-stdout-events safe-hub-fx)
+            safe-extra-fx (filterv (fn [f]
+                                     (let [ft (:fx/type f)]
+                                       (not (or (and (= :fx/emit ft) (= :reply (:channel f)))
+                                                (and (= :fx/send ft) (= :net-envelope (:op f)))
+                                                (and (= :fx/emit ft) (= :stdout (:channel f)) (= :stdout-event (:op f)))))))
+                                   safe-hub-fx)
+            forwarded-fx (filterv (fn [f]
+                                    (let [ft (:fx/type f)]
+                                      (and (not (and (= :fx/emit ft) (= :reply (:channel f))))
+                                           (not (and defer-crypto?
+                                                     (= :fx/send ft)
+                                                     (= :net-envelope (:op f)))))))
+                                  safe-hub-fx)
             eff-gen (long (or (:generation event) 1))
             [state-with-pending deferred-crypto-fx]
             (if-not defer-crypto?
@@ -772,9 +751,9 @@
                       :payload {:response safe-resp
                                 :net-envelopes safe-envs
                                 :stdout-events safe-stdout
-                                :effects safe-raw-fx}}]
+                                :effects safe-extra-fx}}]
         [(assoc-in state-with-pending [:durable :light] new-light-st)
-         (into [reply-fx] (concat safe-lifted-fx deferred-crypto-fx))]))))
+         (into [reply-fx] (concat forwarded-fx deferred-crypto-fx))]))))
 
 ;; ---------------------------------------------------------------------------
 ;; BIP-061 Wave 1: Unified Single-Authority `:conn/*` Kernel Verbs

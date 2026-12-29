@@ -693,7 +693,7 @@
                  :payload {:service "bitecho-validator"}
                  :grant g03
                  :ts-ms 1000000}
-          send-stub (fn [st _ _] {:state st :net-envelopes []})
+          send-stub (fn [st _ _] [st []])
           ;; Matching :network-uri & :network-genesis-cid -> admitted!
           res-ok (hub-ops/handle-peer-rpc-frame-in-session
                   base-st "sess-1" (:principal-id caller) 1 frame nil nil
@@ -734,7 +734,9 @@
     (let [captured (atom [])
           st {:sessions {"sess-w1" {:state "open" :peer pk-peer2}}}
           dummy-grant {:bitecho/type :grant-v1 :grant/id "g-w1-1" :grant/kind :peer-rpc}
-          opts {:send-fn (fn [s cmd _] (swap! captured conj (get cmd "payload_hex")) {:state s :response {"ok" true} :net-envelopes []})
+          opts {:send-fn (fn [s cmd _]
+                           (swap! captured conj (get cmd "payload_hex"))
+                           [s [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
                 :correlate-ops {:ensure-fn (constantly {:pending {} :generation 1}) :sync-fn (fn [s _] s)
                                 :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}}
           base {"session_id" "sess-w1" "op" "devops/service-status" "now_ms" 1000000}

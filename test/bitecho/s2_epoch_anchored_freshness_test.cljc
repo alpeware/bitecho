@@ -132,7 +132,7 @@
                          :transition-fn (fn [c _] [c [{:fx/type :fx/send}]])}
           send-fn (fn [st cmd _]
                     (reset! sent-wire (get cmd "payload_hex"))
-                    {:state st :response {"ok" true} :net-envelopes [] :stdout-events []})
+                    [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
           out (hub-ops/exec-peer-rpc-send
                state {"session_id" "s1" "op" "peer-diag"} nil
                {:send-fn send-fn :correlate-ops correlate-ops})
@@ -150,7 +150,8 @@
                  :now-ms now-ms
                  :peer-rpc-state (make-server-state-with-peer {})
                  :sessions {"s1" {:state "open" :peer pk-peer}}}
-          send-fn (fn [st _ _] {:state st :response {"ok" true} :net-envelopes [] :stdout-events []})
+          send-fn (fn [st _ _]
+                    [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
           res (hub-ops/handle-peer-rpc-frame-in-session
                state "s1" pk-peer 1 frame nil nil {:now-ms now-ms} {:send-fn send-fn})]
       (is (= 1 (get-in res [:state :peer-rpc-state :diagnostics :allowed])))

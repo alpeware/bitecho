@@ -700,7 +700,7 @@
                            (:mode-b-verify-opts cmd-map)
                            {})
                 r (apply-mode-b-query-result state (:q parsed-raw) mode-b-resp v-opts)]
-            (fx/lift-result state (dissoc r :ok? :error)))))
+            (common/hub-ok (:state r) (:response r) (fx/normalize-effects (:effects r))))))
 
       (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
         (common/hub-ok (common/bump-diag state :missing-datalog-query)
@@ -1140,7 +1140,8 @@
   ([state cmd-map privkey-bytes default-sub]
    (let [tokens (vcs-cmd-tokens cmd-map)
          fail! (fn [err-k detail]
-                 (fx/lift-result state (dissoc (vcs-fail-response state err-k detail) :ok?)))
+                 (let [r (vcs-fail-response state err-k detail)]
+                   (common/hub-ok (:state r) (:response r) (:effects r))))
          parsed (vcs-checkout/parse-vcs-ctl-command tokens)
          now-ms (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil)]
      (if-not (:ok? parsed)
@@ -1267,15 +1268,16 @@
                                         :total-bytes (reduce + 0 (map fressian/count-bytes (vals (:blobs applied))))
                                         :now-ms now-ms}
                                        privkey-bytes
-                                       default-sub)]
-                             (if-not (:ok? prep)
-                               (fx/lift-result state (dissoc prep :ok?))
-                               (fx/lift-result state
-                                               (dissoc (commit-vcs-write-outcome
-                                                        state
-                                                        (:write-intent prep)
-                                                        {:ok? true :uploaded-count 0})
-                                                       :ok?))))))))))))
+                                       default-sub)
+                                 r (if-not (:ok? prep)
+                                     prep
+                                     (commit-vcs-write-outcome
+                                      state
+                                      (:write-intent prep)
+                                      {:ok? true :uploaded-count 0}))]
+                             (common/hub-fx (:state r) {:reply (:response r)
+                                                        :envelopes (:net-envelopes r)
+                                                        :extra (fx/normalize-effects (:effects r))}))))))))))
 
            :vcs/import
            (fail! :vcs-shell-io-required {:op "import"})
@@ -1509,13 +1511,11 @@
                              {"ok" false "error" (if (:code corr-diag) (name (:code corr-diag)) "rpc-correlate-rejected")
                               "session_id" session-id "req_id" req-id}
                              (mapv common/stdout-fx (into (vec (:events swept)) corr-diag-evts)))
-               (let [[s-st s-fx] (fx/lift-result
-                                  (:state swept)
-                                  (send-fn (:state swept)
-                                           (assoc (dissoc cmd-map "text" "message" :text :message)
-                                                  "cmd" "send" "session_id" session-id
-                                                  "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
-                                           privkey-bytes))
+               (let [[s-st s-fx] (send-fn (:state swept)
+                                          (assoc (dissoc cmd-map "text" "message" :text :message)
+                                                 "cmd" "send" "session_id" session-id
+                                                 "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
+                                          privkey-bytes)
                      s-resp (some #(when (= :reply (:channel %)) (:payload %)) s-fx)
                      swept-fx (mapv common/stdout-fx (:events swept))]
                  (if-not (true? (get s-resp "ok"))
@@ -1589,13 +1589,11 @@
                [state []])]
          (if-not wire-bytes
            (peer-rpc-res state1 {"ok" false "error" "peer-rpc-response-too-large"} (mapv common/stdout-fx devops-diag-evts))
-           (let [[s-st s-fx] (fx/lift-result
-                              state1
-                              (send-fn state1
-                                       (assoc (dissoc cmd-map "text" "message" :text :message)
-                                              "cmd" "send" "session_id" session-id
-                                              "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
-                                       privkey-bytes))]
+           (let [[s-st s-fx] (send-fn state1
+                                      (assoc (dissoc cmd-map "text" "message" :text :message)
+                                             "cmd" "send" "session_id" session-id
+                                             "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
+                                      privkey-bytes)]
              [s-st (into (mapv common/stdout-fx devops-diag-evts) s-fx)])))))))
 
 (defn exec-peer-rpc-policy
@@ -2036,7 +2034,10 @@
           (exec-vcs st0 cmd priv sub-id)
 
           :hub.ops/commit-vcs-write
-          (fx/lift-result st0 (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event)))
+          (let [r (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event))]
+            (common/hub-fx (:state r) {:reply (:response r)
+                                       :envelopes (:net-envelopes r)
+                                       :extra (fx/normalize-effects (:effects r))}))
 
           :hub.ops/exec-peer-rpc-send
           (exec-peer-rpc-send st0 cmd priv eff-opts)

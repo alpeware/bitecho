@@ -1,9 +1,8 @@
 (ns bitecho.bip059-s1-step-effect-algebra-test
-  "BIP-059 Phase A Wave S1 Strict-TDD verification suite (Rules 1-6):
-   - `bitecho.fx`: 10-family `:fx/*` algebra, idempotent `normalize-effect`, return-shape
-     lift adapters (`lift-commands-result`, `lift-effects-result`, `lift-light-result`, `lift-result`),
-     `mount` lens combinator, diagnostic conservation through `kernel/fold-diagnostics`,
-     and `IShell` bridge (`to-ishell-effects`).
+  "BIP-059 Phase A Wave S1 / BIP-061 Wave 3D Strict-TDD verification suite (Rules 1-6):
+   - `bitecho.fx`: 10-family `:fx/*` algebra, idempotent `normalize-effect`, native `[state' fx]`
+     `mount` lens combinator (with fail-closed `:invalid-reducer-result`), diagnostic conservation
+     through `kernel/fold-diagnostics`, and `IShell` bridge (`to-ishell-effects`).
    - `bitecho.util.window`: monotonic HWM + gap-window + bounded FIFO/TTL seen-set invariants.
    - `bitecho.util.bucket`: exact integer token-bucket rate limiter + concurrency-cap lease invariants.
    - CI static ratchets: zero atoms / zero wall-clock / zero direct `:diagnostics` updates in S1
@@ -109,43 +108,35 @@
         (is (= [:fx/diagnose :unknown-effect-kind] [(:fx/type u) (:code u)]))))))
 
 ;; =============================================================================
-;; 2. Return-Shape Lift Adapters & Mount Lens Combinator
+;; 2. Native `[state' fx]` Mount Lens Combinator & Fail-Closed Normalization
 ;; =============================================================================
 
 (deftest prop-lift-adapters-and-mount-lens-laws-test
-  (testing "S1: return-shape adapters lift :commands, :effects, and light-node maps into [state' canonical-fx] without losing state or events"
-    (let [res (tc/quick-check
+  (testing "Wave 3D: mount fails closed with :invalid-reducer-result on non-[state fx] returns and normalizes native [state fx] tuples directly"
+    (let [bad-mounted (fx/mount [:durable :bad-slice]
+                                (fn [_slice ev] (:raw-return ev))
+                                {:init-fn (constantly {:n 0})})
+          res (tc/quick-check
                80
                (prop/for-all [counter (gen/choose 0 500)
-                              env-n (gen/choose 0 4)
-                              evt-n (gen/choose 0 4)
-                              has-resp? gen/boolean
-                              shape (gen/elements [:tuple :commands :effects :light])]
-                             (let [st {:counter counter}
-                                   envs (vec (repeat env-n {:type :chat :n counter}))
-                                   evts (vec (repeat evt-n {"event" "ping" "n" counter}))
-                                   raw (case shape
-                                         :tuple [st [{:fx/type :fx/diagnose :code :bad-sig :severity :error}]]
-                                         :commands {:state st :commands [{:fx/type :fx/send :op :send-envelope :to "p1"}]}
-                                         :effects {:state st :effects [{:fx/type :fx/persist :op :wal-append-fsync :seq 1}]}
-                                         :light (cond-> {:state st :net-envelopes envs :stdout-events evts}
-                                                  has-resp? (assoc :response {"ok" true})))
-                                   [st' out-fx] (fx/lift-result raw)
-                                   expected-count (case shape
-                                                    :light (+ env-n evt-n (if has-resp? 1 0))
-                                                    1)]
-                               (and (= st st')
-                                    (= expected-count (count out-fx))
+                              raw-ret (gen/elements [nil :bad {:state {:n 1} :effects []} [1 2 3]])]
+                             (let [root0 {:durable {:other counter :bad-slice {:n counter}}}
+                                   [root' out-fx] (bad-mounted root0 {:raw-return raw-ret})]
+                               (and (= root0 root')
+                                    (= 1 (count out-fx))
+                                    (= :fx/diagnose (:fx/type (first out-fx)))
+                                    (= :invalid-reducer-result (:code (first out-fx)))
+                                    (= [:durable :bad-slice] (:scope (first out-fx)))
                                     (every? fx/valid-effect? out-fx))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res))))
 
-  (testing "S1: mount lens preserves untouched siblings, updates only mounted path, normalizes effects, and stamps :scope on diagnostics"
+  (testing "S1 / Wave 3D: mount lens preserves untouched siblings, updates only mounted path, normalizes native [state fx] effects, and stamps :scope on diagnostics"
     (let [sub-reducer (fn [slice ev]
                         (if (= :fail (:op ev))
                           [slice [{:fx/type :fx/diagnose :code :sub-failed :severity :error}]]
-                          {:state (update slice :n (fnil inc 0))
-                           :effects [{:fx/type :fx/emit :op :emit-event :channel :event :event {:n (inc (or (:n slice) 0))}}]}))
+                          [(update slice :n (fnil inc 0))
+                           [{:fx/type :fx/emit :op :emit-event :channel :event :event {:n (inc (or (:n slice) 0))}}]]))
           mounted (fx/mount [:durable :counter-slice] sub-reducer {:init-fn (constantly {:n 0})})
           res (tc/quick-check
                80

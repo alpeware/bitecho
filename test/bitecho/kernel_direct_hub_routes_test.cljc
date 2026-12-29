@@ -1180,12 +1180,13 @@
                    :privkey-bytes priv
                    :cmd {"to" "alice"}
                    :opts {:exec-offer (fn [s _ _]
-                                        {:state s
-                                         :response {"ok" true
-                                                    "private_key" "leak1"
-                                                    :ephemeral-priv "leak2"}
-                                         :net-envelopes [{"privkey" "leak3"}]
-                                         :stdout-events [{"mldsa65_privkey_bytes" "leak4"}]})}})]
+                                        [s [{:fx/type :fx/emit :channel :reply :op :response
+                                             :payload {"ok" true
+                                                       "private_key" "leak1"
+                                                       :ephemeral-priv "leak2"}}
+                                            {:fx/type :fx/send :op :net-envelope :envelope {"privkey" "leak3"}}
+                                            {:fx/type :fx/emit :channel :stdout :op :stdout-event
+                                             :event {"mldsa65_privkey_bytes" "leak4"}}]])}})]
       (is (false? (contains-secret-key? fx))))))
 
 (deftest ^:fast hub-federation-fail-closed-callbacks-test
@@ -1230,10 +1231,7 @@
                 {"cmd" "export-send"}
                 nil
                 {:exec-send (fn [st _ _]
-                              {:state st
-                               :response {"ok" true}
-                               :net-envelopes []
-                               :stdout-events []})}))]
+                              [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])}))]
       (is (true? (get-in res [:response "ok"])))
       (is (not (contains? (:response res) "envelope_hex"))))))
 
@@ -2369,7 +2367,8 @@
                                                  :network-genesis-cid p1a-genesis-cid})
                                                :healthy? true)))
           chk (sm/check-cell-conservation c-bad)
-          [st-lifted fx-lifted] (fx/lift-commands-result chk)
+          st-lifted (:state chk)
+          fx-lifted (fx/normalize-effects (:commands chk))
           [k-folded fx-folded] (kernel/fold-diagnostics
                                 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid :chain st-lifted})
                                 fx-lifted)]
@@ -2378,11 +2377,11 @@
       (is (some #(= :cell-conservation-mismatch (:reason %)) (:commands chk))
           "Precondition: check-cell-conservation emits :cell-conservation-mismatch")
       (is (= (:state chk) st-lifted)
-          "fx/lift-commands-result MUST preserve exact state_machine state")
+          "fx/normalize-effects MUST preserve exact state_machine state")
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :cell-conservation-mismatch (:code %)))
                 fx-folded)
-          "fx/lift-commands-result MUST forward conservation diagnostic without dropping it")
+          "fx/normalize-effects MUST forward conservation diagnostic without dropping it")
       (is (pos? (get-in k-folded [:diagnostics :causes :cell-conservation-mismatch] 0)))
       (is (= (get-in k-folded [:diagnostics :dropped])
              (reduce + 0 (vals (get-in k-folded [:diagnostics :causes]))))))))
@@ -9252,3 +9251,25 @@
                                          'bitecho.hub.messaging/lift-hub-result])
                          :cljs true)]
                   (and native-ok? no-lift-hub-result?))))
+
+(defspec ^{:doc "BIP-061 Wave 3D (Strict TDD): All 3-way lift/unlift adapters are deleted (lift-roundtrips == 0) and :light/command across all 8 hubs produces canonical :fx/* directly with zero unlift/relift."}
+  prop-wave3d-zero-lift-roundtrip-adapters 30
+  (prop/for-all [hub-cmd (gen/elements
+                          [{"cmd" "vault-status"} {"cmd" "export-poll"} {"cmd" "identity"}
+                           {"cmd" "discover"} {"cmd" "sync-account"} {"cmd" "inbox"}
+                           {"cmd" "storage-list"}
+                           {"cmd" "p2p-channel-state" "session_id" "missing-w3d" "connected" false}])]
+                (let [{:keys [state privkey]} (fresh-light-state)
+                      [k1 kfx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid}) state hub-cmd privkey {})
+                      reply-p (:payload (first (filter #(= :light/command-result (:op %)) kfx)))]
+                  (and #?(:clj (not-any? resolve '[bitecho.fx/lift-result bitecho.fx/lift-light-result
+                                                   bitecho.fx/lift-commands-result bitecho.fx/lift-effects-result
+                                                   bitecho.kernel/mounted-fx->raw-res bitecho.kernel/unwrap-mounted-effect])
+                          :cljs true)
+                       (map? (get-in k1 [:durable :light]))
+                       (map? (:response reply-p))
+                       (every? #(and (fx/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
+                       (= [:enqueue {:type :submit-transcript :tx 1}]
+                          (core-mesh/classify-validator-fx {:fx/type :fx/exec :op :submit-transcript :tx 1}))
+                       (= :unhandled
+                          (first (core-mesh/classify-validator-fx {:fx/type :fx/timer :op :set})))))))

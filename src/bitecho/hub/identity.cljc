@@ -1335,7 +1335,8 @@
           (exec-directory-lookup st0 cmd)
 
           :hub.identity/commit-directory-register
-          (fx/lift-result st0 (commit-directory-register-outcome st0 (:res event) (:outcome event)))
+          (let [r (commit-directory-register-outcome st0 (:res event) (:outcome event))]
+            (common/hub-fx (:state r) {:reply (:response r) :extra (:effects r)}))
 
           :hub.identity/exec-subscribe-subnets
           (exec-subscribe-subnets st0 cmd)

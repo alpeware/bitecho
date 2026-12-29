@@ -4281,12 +4281,14 @@
                       (reset! state-atom new-state))
                     (when-let [rr (:rotation-registry new-state)]
                       (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
-                    (doseq [eff effects]
-                      (cond
-                        (core-mesh/app-event-command? eff) nil
-                        (or (fx/diagnose? eff) (= (:type eff) :diagnose)) (log-diagnostic! eff)
-                        (core-mesh/is-network-command? eff) (send-net-out-cmd! ctx eff)
-                        :else (swap! queue-atom conj eff))))))
+                    (doseq [eff effects
+                            :let [[kind v] (core-mesh/classify-validator-fx eff)]]
+                      (case kind
+                        :ignore nil
+                        :diagnose (log-diagnostic! v)
+                        :network (send-net-out-cmd! ctx v)
+                        :enqueue (swap! queue-atom conj v)
+                        (log-diag! :unhandled-validator-fx :fx-type (:fx/type v) :op (:op v)))))))
               (recur (inc steps)))))
         (when (and persist? snapshot-file tick?)
           (save-validator-state-to-disk!

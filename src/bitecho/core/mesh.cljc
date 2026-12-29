@@ -1658,6 +1658,21 @@
                 (or (and (= :fx/emit (:fx/type eff)) (= :app-event (:op eff)))
                     (= :app-event (:type eff))))))
 
+(defn classify-validator-fx
+  "Classifies a validator step effect into `[kind payload]` (`:ignore`, `:diagnose`,
+   `:network`, `:enqueue`, or `:unhandled`). Handles `:fx/exec` `:submit-transcript`
+   explicitly instead of letting arbitrary `:fx/*` effects fall through."
+  [eff]
+  (let [ft (:fx/type eff)]
+    (cond
+      (app-event-command? eff) [:ignore nil]
+      (= :fx/diagnose ft) [:diagnose eff]
+      (is-network-command? eff) [:network eff]
+      (and (= :fx/exec ft) (= :submit-transcript (:op eff)))
+      [:enqueue (assoc (dissoc eff :fx/type :op) :type :submit-transcript)]
+      (some? ft) [:unhandled eff]
+      :else [:enqueue eff])))
+
 (def allowed-network-events
   "Set of event types permitted on the peer-to-peer validator network channel."
   #{:receive-push-view

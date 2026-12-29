@@ -358,8 +358,7 @@
   [state cmd-map privkey-bytes opts fn-key default-fn missing-err pick-fn include-all?]
   (let [f (or (get opts fn-key) default-fn)
         res (if (fn? f)
-              (let [r (f state cmd-map privkey-bytes)]
-                (if (and (vector? r) (= 2 (count r))) r (fx/lift-result state r)))
+              (f state cmd-map privkey-bytes)
               (common/hub-ok state {"ok" false "error" missing-err}))]
     (attach-env-hex res pick-fn include-all?)))
 

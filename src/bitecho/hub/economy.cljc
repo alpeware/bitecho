@@ -874,9 +874,8 @@
                              [s]))
          sync-fn (or (:sync-account-fn opts) hub-sync/exec-sync-account)]
      (if (and raw-snapshots (fn? sync-fn))
-       (let [sync-res (sync-fn state cmd-map)
-             [sync-st sync-fx] (if (vector? sync-res) sync-res [(:state sync-res) (second (fx/lift-result state sync-res))])
-             sync-resp (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) sync-fx)]
+       (let [[sync-st sync-fx] (sync-fn state cmd-map)
+             sync-resp (common/fx-reply sync-fx)]
          (if (get sync-resp "ok")
            (exec-escrows sync-st (dissoc cmd-map "snapshots" :snapshots "snapshot" :snapshot) opts)
            [sync-st sync-fx]))
