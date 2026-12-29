@@ -11,12 +11,14 @@
       - `release-intent` `--amount` CLI flag parsing
       - `skill/SKILL.md` documents all 13 canonical verbs, concrete flag examples, and
         `:self-path-owner` `storage/<pubkey>/*` guidance (welcome-01 Friction #1 & #2)."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
+  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.index.datalog :as read-index]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -24,6 +26,8 @@
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 
 (def ^:private expected-13-canonical-verbs
   ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"])

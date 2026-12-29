@@ -19,6 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.storage.chunk-constants :as cc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -910,7 +911,7 @@
        (let [node-src (slurp "src/bitecho/node_main.cljs")
              args-src (slurp "src/bitecho/light_node/args.cljc")]
          (is (str/includes? node-src "\"aborted\""))
-         (is (str/includes? node-src "deploy/dispatch-updater-effect!"))
+         (is (str/includes? node-src "kernel-exec/dispatch-updater-effect!"))
          (is (or (str/includes? node-src "--auto-update-force-http")
                  (str/includes? args-src "--auto-update-force-http")))
          (is (str/includes? node-src "(if tls-sock")
@@ -920,17 +921,14 @@
              main-src (slurp "src/bitecho/main.clj")
              upd-src (slurp "src/bitecho/shell/updater.clj")
              full-src (slurp "src/bitecho/full_node_main.cljs")
-             deploy-src (slurp "src/bitecho/deploy/core.cljc")]
-         (is (str/includes? ln-src ":mesh-connected-fn"))
-         (is (str/includes? ln-src ":mesh-chunk-fetch-fn"))
-         (is (str/includes? main-src ":mesh-connected-fn"))
-         (is (str/includes? main-src ":mesh-chunk-fetch-fn"))
+             deploy-src (slurp "src/bitecho/state/root.cljc")]
+         (doseq [s [":mesh-connected-fn" ":mesh-chunk-fetch-fn"]]
+           (is (str/includes? ln-src s))
+           (is (str/includes? main-src s)))
          (is (str/includes? main-src "mesh/fetch-mesh-chunks-from-peers!"))
          (is (str/includes? upd-src "ByteArrayOutputStream"))
-         (is (str/includes? upd-src "deploy/dispatch-updater-effect!"))
-         (is (str/includes? full-src "deploy/dispatch-updater-effect!"))
-         (is (str/includes? deploy-src ":schedule-http-retry"))
-         (is (str/includes? deploy-src ":http-range-chunk-fetched"))
+         (doseq [src [upd-src full-src]] (is (str/includes? src "kernel-exec/dispatch-updater-effect!")))
+         (doseq [s [":schedule-http-retry" ":http-range-chunk-fetched"]] (is (str/includes? deploy-src s)))
          (is (not (str/includes? deploy-src "sci.core"))
              "deploy/core.cljc must never require sci.core")))))
 
@@ -1096,6 +1094,7 @@
     (let [events (atom [])
           log (atom [])
           staged (atom nil)
+          rec! (fn [& xs] (swap! log conj (vec xs)))
           cid (apply str (repeat 64 "d"))
           bs (fressian/utf8->bytes "hello-bundle")
           io-map {:pointer-url "https://bitecho.org/config/devnet/active.edn"
@@ -1103,24 +1102,21 @@
                   :mesh-connected? (constantly true)
                   :read-epoch (constantly 99)
                   :fetch-http! (fn [url opts cb]
-                                 (swap! log conj [:http url (:range opts)])
-                                 (cond
-                                   (str/ends-with? url "active.edn")
-                                   (cb {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:seq 1}))})
-                                   (str/ends-with? url "crl.edn")
-                                   (cb {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:crl-seq 1}))})
-                                   :else
-                                   (cb {:ok? true :status 200 :bytes bs})))
-                  :on-pointer-ok! #(swap! log conj [:ptr-ok (:verified-config-pointer? %)])
-                  :persist-policy! #(swap! log conj [:persist %])
-                  :fetch-mesh-chunks! (fn [eff _d] (swap! log conj [:mesh (:cid eff)]))
-                  :schedule-retry! (fn [ms f] (swap! log conj [:retry ms]) (f))
+                                 (rec! :http url (:range opts))
+                                 (cb {:ok? true :status 200
+                                      :bytes (cond (str/ends-with? url "active.edn") (fressian/utf8->bytes "{:seq 1}")
+                                                   (str/ends-with? url "crl.edn") (fressian/utf8->bytes "{:crl-seq 1}")
+                                                   :else bs)}))
+                  :on-pointer-ok! #(rec! :ptr-ok (:verified-config-pointer? %))
+                  :persist-policy! #(rec! :persist %)
+                  :fetch-mesh-chunks! (fn [eff _] (rec! :mesh (:cid eff)))
+                  :schedule-retry! (fn [ms f] (rec! :retry ms) (f))
                   :set-staged-bytes! #(reset! staged %)
-                  :stage-bundle! #(swap! log conj [:stage (:cid %)])
-                  :atomic-swap! (fn [eff _d] (swap! log conj [:swap (:cid eff)]))
-                  :restore-lkg! #(swap! log conj [:restore (:lkg-cid %)])
-                  :on-diagnose! #(swap! log conj [:diag (:reason %)])
-                  :on-obs-record! #(swap! log conj [:obs (get-in % [:record :data :transition])])}
+                  :stage-bundle! #(rec! :stage (:cid %))
+                  :atomic-swap! (fn [eff _] (rec! :swap (:cid eff)))
+                  :restore-lkg! #(rec! :restore (:lkg-cid %))
+                  :on-diagnose! #(rec! :diag (:reason %))
+                  :on-obs-record! #(rec! :obs (get-in % [:record :data :transition]))}
           dispatch! #(swap! events conj %)]
       (doseq [eff [{:effect :fetch-pointer :generation 1}
                    {:effect :fetch-crl :crl-url "https://bitecho.org/crl.edn" :from-poll? true :generation 1}
@@ -1133,15 +1129,8 @@
                    {:effect :restore-lkg-light-bundle :lkg-cid cid}
                    {:effect :diagnose :reason :test-diag}
                    {:effect :obs-record :record {:data {:transition :staged}}}]]
-        (deploy/dispatch-updater-effect! eff io-map dispatch!))
-      (is (= [:pointer-seen :apply-crl :http-retry-timer-fired :blob-fetched]
-             (mapv :type @events)))
+        (kernel-exec/dispatch-updater-effect! eff io-map dispatch!))
+      (is (= [:pointer-seen :apply-crl :http-retry-timer-fired :blob-fetched] (mapv :type @events)))
       (is (= bs @staged))
-      (is (some #(= [:retry 100] %) @log) "schedule-http-retry clamps delay-ms >= 100")
-      (is (some #(= [:persist {:crl-seq 1}] %) @log))
-      (is (some #(= [:mesh cid] %) @log))
-      (is (some #(= [:stage cid] %) @log))
-      (is (some #(= [:swap cid] %) @log))
-      (is (some #(= [:restore cid] %) @log))
-      (is (some #(= [:diag :test-diag] %) @log))
-      (is (some #(= [:obs :staged] %) @log)))))
+      (doseq [expected [[:retry 100] [:persist {:crl-seq 1}] [:mesh cid] [:stage cid] [:swap cid] [:restore cid] [:diag :test-diag] [:obs :staged]]]
+        (is (some #(= expected %) @log))))))

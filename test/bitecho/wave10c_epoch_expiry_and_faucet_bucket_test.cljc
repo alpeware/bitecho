@@ -22,12 +22,15 @@
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as datalog]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* datalog/read-index-ops] (f))))
 
 (def ^:private shared-kp (crypto/generate-keypair))
 (def ^:private shared-pub-hex (basalt/bytes->hex (:public shared-kp)))

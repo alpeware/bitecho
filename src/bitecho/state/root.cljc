@@ -14,7 +14,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
-            [bitecho.shell.kernel-exec :as kernel-exec]
             #?(:clj [bitecho.state.root-manifest :as rm])
             [bitecho.storage.chunk-constants :as chunk-const]
             #?(:clj [clojure.edn :as edn]
@@ -144,6 +143,7 @@
     :channel
     :node
     :read-index
+    :read-index-ops
     :storage-read-cache
     :datalog
     :datalog-in-flight
@@ -636,12 +636,6 @@
   (boolean (and (map? payload)
                 (or (some? (get payload "event"))
                     (some? (get payload :event))))))
-
-(def swap-transition!
-  "Single-authority reducer swap helper: applies pure `(step-fn st) -> [st' res]`
-   to atom or cursor `a`, stores `st'`, and returns `res` (`0` extra atoms).
-   Under JVM `swap!` retries, `step-fn` MUST be strictly pure and side-effect-free."
-  kernel-exec/swap-transition!)
 
 ;; =============================================================================
 ;; BIP-050 Wave 1a-2: Immutable Trust-Root Carrier, P-UPD-1 Guard, Monotonic
@@ -3522,67 +3516,3 @@
               (:total-bytes res) (assoc :total-bytes (:total-bytes res))
               (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
               (:etag res) (assoc :etag (:etag res)))}))
-
-(defn dispatch-updater-effect!
-  "Shared IO-injected effect dispatcher for `reduce-light-update-tick` across Node light-node,
-   Node full-node, and JVM updater shells, backed by `kernel-exec/exec-effects!`."
-  [eff io dispatch!]
-  (let [read-ep #(when-let [f (:read-epoch io)] (f))
-        opt-call (fn [k & args] (when-let [f (get io k)] (apply f args)))]
-    (kernel-exec/exec-effects!
-     [eff]
-     {:fetch-pointer
-      (fn [{:keys [generation proxy-url]}]
-        (let [p-url (:pointer-url io)]
-          ((:fetch-http! io)
-           p-url {:proxy-url proxy-url :timeout-ms 15000}
-           (fn [res]
-             (let [cls (classify-updater-pointer-response
-                        {:res res :pointer-url p-url
-                         :trusted-deploy-authorities (:trusted-deploy-authorities io)
-                         :mesh-connected? (boolean (opt-call :mesh-connected?))
-                         :epoch (read-ep) :generation generation})]
-               (if (:ok? cls)
-                 (do (opt-call :on-pointer-ok! cls) (dispatch! (:event cls)))
-                 (opt-call :on-pointer-error! cls)))))))
-
-      :fetch-crl
-      (fn [{:keys [crl-url proxy-url from-poll? generation]}]
-        (when (non-blank-str? crl-url)
-          ((:fetch-http! io)
-           crl-url {:proxy-url proxy-url :timeout-ms 15000}
-           (fn [res]
-             (let [cls (classify-updater-crl-response
-                        {:res res :crl-url crl-url :from-poll? from-poll?
-                         :epoch (read-ep) :generation generation})]
-               (when-not (:ok? cls) (opt-call :on-crl-error! cls))
-               (dispatch! (:event cls)))))))
-
-      :persist-updater-policy
-      #(when (map? (:policy %)) (opt-call :persist-policy! (:policy %)))
-
-      :fetch-bundle-mesh-chunks
-      #(opt-call :fetch-mesh-chunks! % dispatch!)
-
-      :schedule-http-retry
-      (fn [{:keys [generation delay-ms]}]
-        (opt-call :schedule-retry! (max 100 (long (or delay-ms 1000)))
-                  #(dispatch! {:type :http-retry-timer-fired :generation generation})))
-
-      :fetch-bundle-blob
-      (fn [{:keys [generation cid range url proxy-url]}]
-        (let [blob-url (or url (build-blob-fetch-url (:pointer-url io) cid))]
-          ((:fetch-http! io)
-           blob-url {:proxy-url proxy-url :timeout-ms (if range 15000 30000) :range range}
-           (fn [res]
-             (let [cls (classify-updater-blob-response
-                        {:res res :cid cid :range-vec range :generation generation :url blob-url})]
-               (when (:stage-bytes? cls) (opt-call :set-staged-bytes! (:bytes cls)))
-               (when (:diagnose? cls) (opt-call :on-blob-error! (:diagnose-detail cls)))
-               (dispatch! (:event cls)))))))
-
-      :stage-light-bundle #(opt-call :stage-bundle! %)
-      :atomic-swap-and-restart-light-node #(opt-call :atomic-swap! % dispatch!)
-      :restore-lkg-light-bundle #(opt-call :restore-lkg! %)
-      :diagnose #(opt-call :on-diagnose! %)
-      :obs-record #(opt-call :on-obs-record! %)})))

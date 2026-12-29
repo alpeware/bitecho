@@ -2008,4 +2008,3 @@
 (def classify-updater-pointer-response "Re-export of `bitecho.state.root/classify-updater-pointer-response`." state-root/classify-updater-pointer-response)
 (def classify-updater-crl-response "Re-export of `bitecho.state.root/classify-updater-crl-response`." state-root/classify-updater-crl-response)
 (def classify-updater-blob-response "Re-export of `bitecho.state.root/classify-updater-blob-response`." state-root/classify-updater-blob-response)
-(def dispatch-updater-effect! "Re-export of `bitecho.state.root/dispatch-updater-effect!`." state-root/dispatch-updater-effect!)

@@ -761,7 +761,7 @@
         (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
         (is (not (contains? pqc-sanitized :privkey-bytes)))
         ;; All 58 top-level init-light-state keys (57 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
-        (is (= 59 (count (keys base-light))))
+        (is (= 58 (count (keys base-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
         (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)

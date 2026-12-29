@@ -26,7 +26,7 @@
   ([conns-atom k event execute-effects! opts]
    (let [ev (cond-> event (and (map? event) (not (:now-ms event))) (assoc :now-ms (wall-ms)))
          max-tomb (long (or (:max-tombstones opts) 64))
-         effects (state-root/swap-transition!
+         effects (server-shared/step-atom-pair!
                   conns-atom
                   (fn [conns]
                     (let [[new-conn fx] (core-mesh/transition-mesh-conn (get conns k) ev)]
@@ -43,7 +43,7 @@
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
   ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
    (let [max-tomb (long (or (:max-tombstones opts) 64))
-         effects (state-root/swap-transition!
+         effects (server-shared/step-atom-pair!
                   agent-conns
                   (fn [conns]
                     (let [[new-conns fx] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]

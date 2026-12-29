@@ -19,7 +19,6 @@
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.datalog :as read-index]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -38,14 +37,13 @@
   ([state prev-state subnet bounty-id entry]
    (sync-read-index-bounty state prev-state subnet bounty-id entry nil nil nil))
   ([state prev-state subnet bounty-id entry cap-path cap-ptr cap-blob]
-   (let [prev-ri (:read-index prev-state)]
-     (if (read-index/source-refs-fresh? prev-ri prev-state)
-       (let [ri-1 (if (and cap-path cap-ptr cap-blob)
-                    (read-index/upsert-capability prev-ri subnet cap-path cap-ptr cap-blob)
-                    prev-ri)
-             ri-2 (read-index/upsert-bounty ri-1 subnet bounty-id entry)]
-         (assoc state :read-index (read-index/with-source-refs ri-2 state)))
-       (assoc state :read-index (read-index/hydrate-read-index state))))))
+   (common/sync-read-index-with
+    state prev-state
+    (fn [ops ri]
+      (let [ri-1 (if (and cap-path cap-ptr cap-blob)
+                   ((:upsert-capability ops) ri subnet cap-path cap-ptr cap-blob)
+                   ri)]
+        ((:upsert-bounty ops) ri-1 subnet bounty-id entry))))))
 
 (defn- check-dac-spend-authorization
   "Checks whether the current state's DAC permits spending `amount` in `required-scopes`.
@@ -638,20 +636,10 @@
                               :detail detail}]
                    :net-envelopes []
                    :stdout-events []}))
-        raw-url (or (get cmd-map "faucet_url")
-                    (get cmd-map "faucet-url")
-                    (:faucet-url cmd-map))
-        faucet-base (faucet/normalize-faucet-base-url raw-url)
-        raw-invite (or (get cmd-map "invite_code")
-                       (get cmd-map "invite-code")
-                       (:invite-code cmd-map))
-        invite-code (when (and (string? raw-invite) (not (str/blank? raw-invite)))
-                      (str/trim raw-invite))
-        net-uri (let [s (or (get cmd-map "subnet_id")
-                            (get cmd-map "subnet-id")
-                            (:subnet-id cmd-map)
-                            (:subnet-id state)
-                            "devnet.bitecho.org")]
+        faucet-base (faucet/normalize-faucet-base-url (common/kget cmd-map "faucet_url" "faucet-url" :faucet-url))
+        raw-invite (common/kget cmd-map "invite_code" "invite-code" :invite-code)
+        invite-code (when (and (string? raw-invite) (not (str/blank? raw-invite))) (str/trim raw-invite))
+        net-uri (let [s (or (common/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id state) "devnet.bitecho.org")]
                   (if (or (nil? s) (str/blank? (str s)) (= "global" (str s)))
                     "devnet.bitecho.org"
                     (str/trim (str s))))
@@ -804,27 +792,27 @@
 (defn exec-bip-submit
   "Submits a governance BIP proposal and builds its replication envelope."
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-            spec-map (or (parse-edn-safe (or (get effective-map "spec_edn") (get effective-map "spec-edn") (:spec-edn effective-map))) {})
-            policy-map (parse-edn-safe (or (get effective-map "policy_edn") (get effective-map "policy-edn") (:policy-edn effective-map)))
-            oracle-map (parse-edn-safe (or (get effective-map "oracle_receipts_edn") (get effective-map "oracle-receipts-edn") (:oracle-receipts-edn effective-map)))
-            defspec-csv (or (get effective-map "defspec_vars") (get effective-map "defspec-vars") (:defspec-vars effective-map))
-            bip-id (str (or (get effective-map "bip_id") (get effective-map "bip-id") (:bip-id effective-map) (:bip-id spec-map) ""))
-            title (str (or (get effective-map "title") (:title effective-map) (:title spec-map) bip-id))
-            act-ep (or (common/parse-long-safe (or (get effective-map "activate_at_epoch") (get effective-map "activate-at-epoch") (:activate-at-epoch effective-map)) nil)
+            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+            spec-map (or (parse-edn-safe (common/kget effective-map "spec_edn" "spec-edn" :spec-edn)) {})
+            policy-map (parse-edn-safe (common/kget effective-map "policy_edn" "policy-edn" :policy-edn))
+            oracle-map (parse-edn-safe (common/kget effective-map "oracle_receipts_edn" "oracle-receipts-edn" :oracle-receipts-edn))
+            defspec-csv (common/kget effective-map "defspec_vars" "defspec-vars" :defspec-vars)
+            bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) (:bip-id spec-map) ""))
+            title (str (or (common/kget effective-map "title" :title) (:title spec-map) bip-id))
+            act-ep (or (common/parse-long-safe (common/kget effective-map "activate_at_epoch" "activate-at-epoch" :activate-at-epoch) nil)
                        (:activate-at-epoch spec-map))
             defspec-vec (when (and (string? defspec-csv) (not (str/blank? defspec-csv)))
                           (vec (remove str/blank? (map str/trim (str/split defspec-csv #",")))))
-            jurisdiction-map (or (parse-edn-safe (or (get effective-map "jurisdiction_map") (get effective-map "jurisdiction-map") (:jurisdiction-map effective-map)))
+            jurisdiction-map (or (parse-edn-safe (common/kget effective-map "jurisdiction_map" "jurisdiction-map" :jurisdiction-map))
                                  (:jurisdiction-map spec-map))
-            human-anchor-sunset (or (get effective-map "human_anchor_sunset") (get effective-map "human-anchor-sunset") (:human-anchor-sunset effective-map)
+            human-anchor-sunset (or (common/kget effective-map "human_anchor_sunset" "human-anchor-sunset" :human-anchor-sunset)
                                     (:human-anchor-sunset spec-map))
-            inv-map (or (parse-edn-safe (or (get effective-map "invariant_diff_edn") (get effective-map "invariant-diff-edn") (:invariant-diff-edn effective-map)))
+            inv-map (or (parse-edn-safe (common/kget effective-map "invariant_diff_edn" "invariant-diff-edn" :invariant-diff-edn))
                         (:invariant-diff spec-map))
             eff-inv (cond
                       (and (map? inv-map) (seq defspec-vec) (empty? (:defspec-vars inv-map)))
@@ -910,15 +898,15 @@
 (defn exec-bip-consent
   "Records a circle consent vote on a BIP and builds its replication envelope."
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-            bip-id (str (or (get effective-map "bip_id") (get effective-map "bip-id") (:bip-id effective-map) ""))
-            circle-kw (normalize-circle-kw (or (get effective-map "circle") (:circle effective-map)))
-            weight (common/parse-long-safe (or (get effective-map "weight") (:weight effective-map)) 100)
+            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+            bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) ""))
+            circle-kw (normalize-circle-kw (common/kget effective-map "circle" :circle))
+            weight (common/parse-long-safe (common/kget effective-map "weight" :weight) 100)
             my-pub (common/normalize-pubkey-hex (:pubkey state))
             gov-st0 (or (:governance st-after-burn) (gov/init-governance-state))
             gov-st1 (ensure-default-circle-member gov-st0 subnet circle-kw my-pub weight)
@@ -952,16 +940,16 @@
 (defn exec-bip-object
   "Records a circle objection on a BIP and builds its replication envelope."
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+  (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
       {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-            bip-id (str (or (get effective-map "bip_id") (get effective-map "bip-id") (:bip-id effective-map) ""))
-            circle-kw (normalize-circle-kw (or (get effective-map "circle") (:circle effective-map)))
-            ce (parse-edn-safe (or (get effective-map "counterexample_edn") (get effective-map "counterexample-edn") (:counterexample-edn effective-map)))
-            weight (common/parse-long-safe (or (get effective-map "weight") (:weight effective-map)) 100)
+            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+            bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) ""))
+            circle-kw (normalize-circle-kw (common/kget effective-map "circle" :circle))
+            ce (parse-edn-safe (common/kget effective-map "counterexample_edn" "counterexample-edn" :counterexample-edn))
+            weight (common/parse-long-safe (common/kget effective-map "weight" :weight) 100)
             my-pub (common/normalize-pubkey-hex (:pubkey state))
             gov-st0 (or (:governance st-after-burn) (gov/init-governance-state))
             gov-st1 (ensure-default-circle-member gov-st0 subnet circle-kw my-pub weight)
@@ -1033,13 +1021,11 @@
          rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
          has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
                          (some? (:mldsa65-pk-hex opts)))
-         subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-         bounty-id (str/trim (str (or (get effective-map "bounty_id") (get effective-map "bounty-id") (:bounty-id effective-map) "")))
-         target-cid (str (or (get effective-map "target_bip_cid") (get effective-map "target-bip-cid") (:target-bip-cid effective-map)
-                             (get effective-map "bip_id") (get effective-map "bip-id") (:bip-id effective-map) ""))
-         gross (long (or (common/parse-long-safe (or (get effective-map "gross_amount") (get effective-map "gross-amount") (:gross-amount effective-map)
-                                                     (get effective-map "amount") (:amount effective-map)) 0) 0))
-         burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))]
+         subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+         bounty-id (str/trim (str (or (common/kget effective-map "bounty_id" "bounty-id" :bounty-id) "")))
+         target-cid (str (or (common/kget effective-map "target_bip_cid" "target-bip-cid" :target-bip-cid "bip_id" "bip-id" :bip-id) ""))
+         gross (long (or (common/parse-long-safe (common/kget effective-map "gross_amount" "gross-amount" :gross-amount "amount" :amount) 0) 0))
+         burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))]
      (cond
        (str/blank? bounty-id)
        {:state state :response {"ok" false "error" "missing-bounty-id"} :net-envelopes [] :stdout-events []}
@@ -1356,62 +1342,32 @@
           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
                           (some? (:mldsa65-pk-hex opts)))
-          subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-          bounty-id (str (or (get effective-map "bounty_id") (get effective-map "bounty-id") (:bounty-id effective-map) ""))
+          subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+          bounty-id (str (or (common/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
           payer-id (if rotated? principal-id (common/normalize-pubkey-hex (:pubkey state)))
-          raw-claimant (or (get effective-map "claimant")
-                           (get effective-map "claimant_pubkey")
-                           (:claimant effective-map)
-                           (:claimant-pubkey effective-map)
-                           (get effective-map "receiver")
-                           (:receiver effective-map)
-                           (get effective-map "recipient")
-                           (:recipient effective-map))
-          raw-amount (or (get effective-map "amount") (get effective-map "gross_amount")
-                         (:amount effective-map) (:gross-amount effective-map))
+          raw-claimant (common/kget effective-map "claimant" "claimant_pubkey" :claimant :claimant-pubkey
+                                    "receiver" :receiver "recipient" :recipient)
+          raw-amount (common/kget-some effective-map "amount" "gross_amount" :amount :gross-amount)
           amount (when (some? raw-amount) (common/parse-long-safe raw-amount :invalid))
           curr-ep (long (common/effective-chain-epoch state))
-          raw-exp (or (get effective-map "expires_epoch") (get effective-map "expires-epoch")
-                      (:expires_epoch effective-map) (:expires-epoch effective-map)
-                      (get effective-map "timeout_epoch") (:timeout-epoch effective-map))
+          raw-exp (common/kget-some effective-map "expires_epoch" "expires-epoch" :expires_epoch :expires-epoch
+                                    "timeout_epoch" :timeout-epoch)
           expires-ep (if (some? raw-exp) (common/parse-long-safe raw-exp :invalid) (+ curr-ep 10))
           floor-bps (long (max 1 (long (or (:settlement-take-bps state)
                                            (get-in state [:bootstrap :settlement-take-bps])
                                            burn/default-settlement-take-bps))))
-          raw-tb (if (contains? effective-map "take_bps")
-                   (get effective-map "take_bps")
-                   (or (get effective-map "take-bps") (:take_bps effective-map) (:take-bps effective-map)))
-          has-tb? (or (contains? effective-map "take_bps")
-                      (contains? effective-map "take-bps")
-                      (contains? effective-map :take_bps)
-                      (contains? effective-map :take-bps))
-          take-bps (if has-tb? (common/parse-long-safe raw-tb :invalid) floor-bps)
-          raw-min-tr (if (contains? effective-map "min_traces")
-                       (get effective-map "min_traces")
-                       (or (get effective-map "min-traces") (:min_traces effective-map) (:min-traces effective-map)))
+          raw-tb (common/kget-some effective-map "take_bps" "take-bps" :take_bps :take-bps)
+          take-bps (if (some? raw-tb) (common/parse-long-safe raw-tb :invalid) floor-bps)
+          raw-min-tr (common/kget-some effective-map "min_traces" "min-traces" :min_traces :min-traces)
           min-traces (if (some? raw-min-tr) (common/parse-long-safe raw-min-tr :invalid) 1)
-          raw-req-keys (or (get effective-map "required_keys") (get effective-map "required-keys")
-                           (:required_keys effective-map) (:required-keys effective-map))
-          req-keys (if (some? raw-req-keys)
-                     (parse-generalized-required-keys raw-req-keys)
-                     [:deliverable])
-          raw-scope (cond
-                      (contains? effective-map "scope") (get effective-map "scope")
-                      (contains? effective-map "bounty_scope") (get effective-map "bounty_scope")
-                      (contains? effective-map :scope) (:scope effective-map)
-                      (contains? effective-map :bounty/scope) (:bounty/scope effective-map)
-                      :else nil)
+          raw-req-keys (common/kget effective-map "required_keys" "required-keys" :required_keys :required-keys)
+          req-keys (if (some? raw-req-keys) (parse-generalized-required-keys raw-req-keys) [:deliverable])
+          raw-scope (common/kget-some effective-map "scope" "bounty_scope" :scope :bounty/scope)
           has-scope? (some? raw-scope)
-          bounty-scope (if has-scope?
-                         (read-index/normalize-bounty-scope raw-scope)
-                         :subnet-only)
-          raw-bounty-cap-type (or (get effective-map "capability_type")
-                                  (get effective-map "capability-type")
-                                  (:capability-type effective-map)
-                                  (:bounty/capability-type effective-map))
-          bounty-cap-type (when (some? raw-bounty-cap-type)
-                            (read-index/normalize-bounty-cap-type raw-bounty-cap-type))
-          burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+          bounty-scope (if has-scope? (common/normalize-bounty-scope raw-scope) :subnet-only)
+          raw-bounty-cap-type (common/kget effective-map "capability_type" "capability-type" :capability-type :bounty/capability-type)
+          bounty-cap-type (when (some? raw-bounty-cap-type) (common/normalize-bounty-cap-type raw-bounty-cap-type))
+          burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
           fail-gen (fn [err-str & [extra-diag]]
                      {:state (-> state
                                  (common/bump-diag :bounty-predicate-create-rejected)
@@ -1925,7 +1881,7 @@
                           (contains? cmd-map "caller_subnet")
                           (contains? cmd-map :caller-subnet))]
      (if use-indexed?
-       (let [scope-f (when (some? raw-scope) (read-index/normalize-bounty-scope raw-scope))]
+       (let [scope-f (when (some? raw-scope) (common/normalize-bounty-scope raw-scope))]
          (if (and (some? raw-scope) (nil? scope-f))
            (let [resp {"ok" false "error" "invalid-bounty-scope" "scope" (str raw-scope)}]
              (merge resp
@@ -1934,18 +1890,17 @@
                      :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-bounty-scope :scope raw-scope}]
                      :net-envelopes []
                      :stdout-events []}))
-           (let [ri (read-index/ensure-read-index state)
-                 sub-set (into (set (or (:subscribed-subnets state) #{}))
+           (let [sub-set (into (set (or (:subscribed-subnets state) #{}))
                                (when caller-sub [caller-sub]))
-                 rows (read-index/query-bounties
-                       ri
-                       (cond-> {:caller-subnet caller-sub
-                                :subscribed-subnets sub-set
-                                :cross-subnet? cross-subnet?}
-                         (and sub-filter (not= sub-filter "all")) (assoc :subnet sub-filter)
-                         (some? scope-f) (assoc :scope scope-f)
-                         (some? raw-ctype) (assoc :capability-type raw-ctype)
-                         (some? raw-status) (assoc :status raw-status)))
+                 {:keys [rows]} (common/query-bounties-for
+                                 state
+                                 (cond-> {:caller-subnet caller-sub
+                                          :subscribed-subnets sub-set
+                                          :cross-subnet? cross-subnet?}
+                                   (and sub-filter (not= sub-filter "all")) (assoc :subnet sub-filter)
+                                   (some? scope-f) (assoc :scope scope-f)
+                                   (some? raw-ctype) (assoc :capability-type raw-ctype)
+                                   (some? raw-status) (assoc :status raw-status)))
                  bounties-out (mapv (fn [r]
                                       (let [ct (:bounty/capability-type r)]
                                         (cond-> {"bounty_id" (:bounty/id r)

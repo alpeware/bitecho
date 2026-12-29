@@ -19,19 +19,15 @@
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.hub.messaging :as hub-msg]
-            [bitecho.index.datalog :as read-index]
             [bitecho.rendezvous.core :as rendezvous]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (defn- sync-read-index-subnets
   [state prev-state]
-  (let [prev-ri (:read-index prev-state)]
-    (if (read-index/source-refs-fresh? prev-ri prev-state)
-      (assoc state :read-index (read-index/with-source-refs
-                                 (read-index/sync-subscribed-subnets prev-ri (:subscribed-subnets state))
-                                 state))
-      (assoc state :read-index (read-index/hydrate-read-index state)))))
+  (common/sync-read-index-with
+   state prev-state
+   #((:sync-subscribed-subnets %1) %2 (:subscribed-subnets state))))
 
 (def ^:private petname-validation-reason
   "Petname must be 1-64 chars matching ^[a-zA-Z0-9._-]+$ (optional leading @) and must not be a hex pubkey or ech1... address.")

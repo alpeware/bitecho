@@ -18,8 +18,10 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.index.datalog :as read-index]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp :as mcp]
@@ -40,13 +42,15 @@
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]]))
+            #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]]))
   #?(:clj (:import [com.sun.net.httpserver HttpHandler HttpServer]
                    [java.net InetSocketAddress]
                    [java.nio.charset StandardCharsets]
                    [java.nio.file Files]
                    [java.nio.file.attribute PosixFilePermissions])))
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 
 (defn- make-kp []
   (let [kp (crypto/generate-keypair)]

@@ -6,6 +6,7 @@
    decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
   (:require [bitecho.config :as config]
             [bitecho.deploy.core :as deploy]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
@@ -18,29 +19,39 @@
            [java.time Duration]
            [java.util.concurrent Executors ScheduledExecutorService TimeUnit]))
 
+(def ^:private no-link-opts (into-array java.nio.file.LinkOption []))
+(def ^:private no-open-opts (into-array java.nio.file.OpenOption []))
+(def ^:private copy-replace-opts (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))
+(def ^:private move-atomic-opts (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+
+(defn- try-or [f fallback]
+  (try (f) (catch Exception _ fallback)))
+
+(defn- aborted-err? [^Exception e]
+  (when-let [m (.getMessage e)]
+    (let [lm (str/lower-case m)]
+      (boolean (or (str/includes? lm "eof") (str/includes? lm "reset") (str/includes? lm "aborted"))))))
+
 (defn- current-jar-path
   "Returns the Path of the currently executing uberjar, or nil when running from source."
   []
-  (try
-    (let [loc (-> (class (fn [])) .getProtectionDomain .getCodeSource .getLocation)
+  (try-or
+   #(let [loc (-> (class (fn [])) .getProtectionDomain .getCodeSource .getLocation)
           p (when loc (Path/of (.toURI loc)))]
-      (when (and p (str/ends-with? (str p) ".jar") (Files/isRegularFile p (into-array java.nio.file.LinkOption [])))
+      (when (and p (str/ends-with? (str p) ".jar") (Files/isRegularFile p no-link-opts))
         p))
-    (catch Exception _ nil)))
+   nil))
 
 (defn- file-sha256-hex
   [^Path p]
-  (when (and p (Files/isRegularFile p (into-array java.nio.file.LinkOption [])))
-    (try
-      (deploy/sha256-hex (Files/readAllBytes p))
-      (catch Exception _ nil))))
+  (when (and p (Files/isRegularFile p no-link-opts))
+    (try-or #(deploy/sha256-hex (Files/readAllBytes p)) nil)))
 
 (defn- fetch-bytes!
   "Fetches raw bytes from `url-str` over HTTP/HTTPS, streaming via `InputStream` into a
    `ByteArrayOutputStream` so mid-body `IOException`/premature EOF preserves already-received
    `:partial-bytes` for `206 Range` resume (BIP-022 Stage D.1 F5)."
-  ([^HttpClient client ^String url-str timeout-ms]
-   (fetch-bytes! client url-str timeout-ms nil))
+  ([^HttpClient client ^String url-str timeout-ms] (fetch-bytes! client url-str timeout-ms nil))
   ([^HttpClient client ^String url-str timeout-ms {:keys [range]}]
    (try
      (let [b (-> (HttpRequest/newBuilder (URI/create url-str))
@@ -49,95 +60,56 @@
                  (.GET))
            _ (when (and (vector? range) (= 2 (count range)))
                (.header b "Range" (str "bytes=" (first range) "-" (second range))))
-           req (.build b)
-           resp (.send client req (HttpResponse$BodyHandlers/ofInputStream))
+           resp (.send client (.build b) (HttpResponse$BodyHandlers/ofInputStream))
            status (.statusCode resp)
            hdrs (.headers resp)
-           cl-str (.orElse (.firstValue hdrs "content-length") nil)
-           expected-len (when cl-str
-                          (try (Long/parseLong (str/trim cl-str)) (catch Exception _ nil)))
-           cr-str (.orElse (.firstValue hdrs "content-range") nil)
-           etag (.orElse (.firstValue hdrs "etag") nil)
+           hdr #(.orElse (.firstValue hdrs %) nil)
+           expected-len (when-let [s (hdr "content-length")] (try-or #(Long/parseLong (str/trim s)) nil))
+           cr-str (hdr "content-range")
+           etag (hdr "etag")
            baos (ByteArrayOutputStream.)]
        (try
-         (with-open [^InputStream is (.body resp)]
-           (let [buf (byte-array 16384)]
-             (loop []
-               (let [n (.read is buf)]
-                 (when (pos? n)
-                   (.write baos buf 0 n)
-                   (recur))))))
+         (with-open [^InputStream is (.body resp)] (io/copy is baos))
          (let [body (.toByteArray baos)
-               actual-len (alength body)]
-           (if (and (>= status 200) (< status 300) expected-len (< actual-len expected-len))
-             {:ok? false
-              :status status
-              :aborted-mid-body? true
-              :received-bytes actual-len
-              :total-bytes expected-len
-              :partial-bytes (when (pos? actual-len) body)
-              :etag etag
-              :error "truncated-body"}
-             {:ok? (and (>= status 200) (< status 300))
-              :status status
-              :bytes body
-              :content-range cr-str
-              :etag etag
-              :total-bytes expected-len}))
+               n (alength body)
+               ok? (<= 200 status 299)]
+           (if (and ok? expected-len (< n expected-len))
+             {:ok? false :status status :aborted-mid-body? true :received-bytes n
+              :total-bytes expected-len :partial-bytes (when (pos? n) body) :etag etag :error "truncated-body"}
+             {:ok? ok? :status status :bytes body :content-range cr-str :etag etag :total-bytes expected-len}))
          (catch Exception e
            (let [partial-bs (.toByteArray baos)
                  n (alength partial-bs)]
-             {:ok? false
-              :status status
-              :aborted-mid-body? (or (pos? n)
-                                     (boolean (and (.getMessage e)
-                                                   (or (str/includes? (str/lower-case (.getMessage e)) "eof")
-                                                       (str/includes? (str/lower-case (.getMessage e)) "reset")
-                                                       (str/includes? (str/lower-case (.getMessage e)) "aborted")))))
-              :received-bytes n
-              :total-bytes expected-len
-              :partial-bytes (when (pos? n) partial-bs)
-              :etag etag
-              :error (or (.getMessage e) (str e))}))))
+             {:ok? false :status status :aborted-mid-body? (or (pos? n) (boolean (aborted-err? e)))
+              :received-bytes n :total-bytes expected-len :partial-bytes (when (pos? n) partial-bs)
+              :etag etag :error (or (.getMessage e) (str e))}))))
      (catch Exception e
-       {:ok? false
-        :status 500
-        :aborted-mid-body? (boolean (and (.getMessage e)
-                                         (or (str/includes? (str/lower-case (.getMessage e)) "eof")
-                                             (str/includes? (str/lower-case (.getMessage e)) "reset")
-                                             (str/includes? (str/lower-case (.getMessage e)) "aborted"))))
+       {:ok? false :status 500 :aborted-mid-body? (boolean (aborted-err? e))
         :error (or (.getMessage e) (str e))}))))
 
 (defn resolve-boot-trusted-root-manifest
   "Resolves JVM boot `:trusted-root-anchors` manifest from explicit option, config/env path,
    classpath resource, repo `resources/trusted-root-anchors.edn`, or compile-time embedded carrier."
   [opts]
-  (let [explicit-path (or (:trusted-root-manifest-path opts)
-                          (System/getenv "BITECHO_TRUSTED_ROOT_MANIFEST"))
-        lkg-cand (or (:lkg-path opts)
-                     (when-let [jp (:jar-path opts)] (str jp ".lkg"))
-                     (when-let [sd (:state-dir opts)] (str (io/file sd "bitecho.jar.lkg"))))
+  (let [explicit-path (or (:trusted-root-manifest-path opts) (System/getenv "BITECHO_TRUSTED_ROOT_MANIFEST"))
+        lkg-cand (or (:lkg-path opts) (some-> (:jar-path opts) (str ".lkg"))
+                     (some-> (:state-dir opts) (io/file "bitecho.jar.lkg") str))
         has-lkg? (boolean (and lkg-cand (.exists (io/file (str lkg-cand)))))
-        parse-edn-file (fn [src]
-                         (try
-                           (edn/read-string (slurp src))
-                           (catch Exception _ nil)))]
+        read-edn #(try-or (fn [] (edn/read-string (slurp %))) nil)]
     (cond
       (contains? opts :trusted-root-manifest)
       {:source :config :manifest (:trusted-root-manifest opts) :has-lkg? has-lkg?}
 
       (and (string? explicit-path) (not (str/blank? explicit-path)))
       (let [f (io/file explicit-path)]
-        {:source :override
-         :manifest (when (.exists f) (parse-edn-file f))
-         :has-lkg? has-lkg?})
+        {:source :override :manifest (when (.exists f) (read-edn f)) :has-lkg? has-lkg?})
 
       :else
       (let [res (io/resource "trusted-root-anchors.edn")
             disk-f (io/file "resources/trusted-root-anchors.edn")]
         (cond
-          res {:source :classpath :manifest (parse-edn-file res) :has-lkg? has-lkg?}
-          (.exists disk-f) {:source :disk :manifest (parse-edn-file disk-f) :has-lkg? has-lkg?}
+          res {:source :classpath :manifest (read-edn res) :has-lkg? has-lkg?}
+          (.exists disk-f) {:source :disk :manifest (read-edn disk-f) :has-lkg? has-lkg?}
           :else {:source :bundled :manifest state-root/bundled-trusted-root-manifest :has-lkg? has-lkg?})))))
 
 (defn verify-boot-trusted-root!
@@ -146,17 +118,13 @@
   ([] (verify-boot-trusted-root! {}))
   ([opts]
    (let [{:keys [source manifest has-lkg?]} (resolve-boot-trusted-root-manifest opts)
-         exp-dig (or (:expected-trust-root-digest opts)
-                     (:expected-digest opts)
-                     (let [ev (System/getenv "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
-                       (when (and (string? ev) (not (str/blank? ev))) ev)))
+         ev (System/getenv "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")
+         exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (state-root/non-blank-str? ev) ev))
          allow-ovr? (boolean (or (:allow-unpinned-override? opts)
                                  (= "1" (System/getenv "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
          res (state-root/verify-boot-trusted-root
               manifest
-              (cond-> {:source source
-                       :has-lkg? has-lkg?
-                       :allow-unpinned-override? allow-ovr?}
+              (cond-> {:source source :has-lkg? has-lkg? :allow-unpinned-override? allow-ovr?}
                 exp-dig (assoc :expected-digest exp-dig)
                 (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts))))]
      (when (:unpinned-override? res)
@@ -169,34 +137,25 @@
   "Reads `trusted-root-anchors.edn` from a staged JVM uberjar BEFORE swapping active JAR on disk."
   [^Path jar-path]
   (when jar-path
-    (try
-      (with-open [jf (java.util.jar.JarFile. (.toFile jar-path))]
+    (try-or
+     #(with-open [jf (java.util.jar.JarFile. (.toFile jar-path))]
         (when-let [entry (or (.getJarEntry jf "trusted-root-anchors.edn")
                              (.getJarEntry jf "resources/trusted-root-anchors.edn"))]
           (with-open [is (.getInputStream jf entry)]
             (let [parsed (edn/read-string (slurp is :encoding "UTF-8"))]
               (when (map? parsed) parsed)))))
-      (catch Exception _ nil))))
+     nil)))
 
 (defn verify-staged-jar-trust-root
   "Pre-swap P-UPD-1 gate on a staged JVM JAR (`W2.1`). Reads `trusted-root-anchors.edn` from
    the staged JAR without executing untrusted JAR code and enforces `verify-pupd1-trust-root-update`."
-  ([^Path staged-jar]
-   (verify-staged-jar-trust-root staged-jar {}))
-  ([^Path staged-jar {:keys [active-manifest commercial-operators expected-digest
-                             elapsed-days-since-pin elapsed-epochs-since-pin]}]
-   (let [cur-m (or active-manifest
-                   (:manifest (verify-boot-trusted-root! {}))
-                   state-root/bundled-trusted-root-manifest)
-         incoming-m (read-jar-trusted-root-manifest staged-jar)]
-     (state-root/plan-pupd1-pre-swap-trust-root-check
-      cur-m
-      incoming-m
-      (cond-> {}
-        expected-digest (assoc :expected-digest expected-digest)
-        commercial-operators (assoc :commercial-operators commercial-operators)
-        elapsed-days-since-pin (assoc :elapsed-days-since-pin elapsed-days-since-pin)
-        elapsed-epochs-since-pin (assoc :elapsed-epochs-since-pin elapsed-epochs-since-pin))))))
+  ([^Path staged-jar] (verify-staged-jar-trust-root staged-jar {}))
+  ([^Path staged-jar {:keys [active-manifest] :as opts}]
+   (state-root/plan-pupd1-pre-swap-trust-root-check
+    (or active-manifest (:manifest (verify-boot-trusted-root! {})) state-root/bundled-trusted-root-manifest)
+    (read-jar-trusted-root-manifest staged-jar)
+    (into {} (filter (comp some? val))
+          (select-keys opts [:expected-digest :commercial-operators :elapsed-days-since-pin :elapsed-epochs-since-pin])))))
 
 (defn- verify-staged-jar!
   "Pre-swap health & P-UPD-1 trust-root gate (`W2.1`): validates incoming JAR `trusted-root-anchors.edn`
@@ -205,49 +164,40 @@
   [^Path staged-jar]
   (let [tr-res (verify-staged-jar-trust-root staged-jar {})]
     (if-not (:ok? tr-res)
-      (do
-        (binding [*out* *err*]
-          (println (str "{\"event\":\"auto-update-diagnose\",\"reason\":\""
-                        (name (or (:error tr-res) :pupd1-trust-root-mismatch))
-                        "\",\"preserve_active\":true,\"preserve_lkg\":true}")))
-        false)
-      (try
-        (let [java-bin (str (System/getProperty "java.home") "/bin/java")
-              pb (ProcessBuilder. ^java.util.List [java-bin "-jar" (str staged-jar) "light-node" "--help"])
-              _ (.redirectErrorStream pb true)
-              proc (.start pb)
-              finished? (.waitFor proc 15 TimeUnit/SECONDS)]
-          (if finished?
+      (do (binding [*out* *err*]
+            (println (str "{\"event\":\"auto-update-diagnose\",\"reason\":\""
+                          (name (or (:error tr-res) :pupd1-trust-root-mismatch))
+                          "\",\"preserve_active\":true,\"preserve_lkg\":true}")))
+          false)
+      (try-or
+       #(let [pb (doto (ProcessBuilder. ^java.util.List [(str (System/getProperty "java.home") "/bin/java")
+                                                         "-jar" (str staged-jar) "light-node" "--help"])
+                   (.redirectErrorStream true))
+              proc (.start pb)]
+          (if (.waitFor proc 15 TimeUnit/SECONDS)
             (zero? (.exitValue proc))
-            (do
-              (.destroyForcibly proc)
-              false)))
-        (catch Exception _ false)))))
+            (do (.destroyForcibly proc) false)))
+       false))))
 
 (defn- load-persisted-updater-policy-jvm
   [state-dir]
-  (when (and (string? state-dir) (not (str/blank? state-dir)))
+  (when (state-root/non-blank-str? state-dir)
     (let [f (io/file state-dir "updater-policy.edn")]
       (when (.exists f)
-        (deploy/parse-persisted-updater-policy-str (try (slurp f) (catch Exception _ "{:unclosed")))))))
+        (deploy/parse-persisted-updater-policy-str (try-or #(slurp f) "{:unclosed"))))))
 
 (defn- persist-updater-policy-jvm!
   [state-dir policy]
-  (when (and (string? state-dir) (not (str/blank? state-dir)) (map? policy))
-    (try
-      (let [dir (io/file state-dir)
-            _ (.mkdirs dir)
-            target (io/file dir "updater-policy.edn")
+  (when (and (state-root/non-blank-str? state-dir) (map? policy))
+    (try-or
+     #(let [dir (doto (io/file state-dir) (.mkdirs))
+            target (.toPath (io/file dir "updater-policy.edn"))
             tmp (io/file dir "updater-policy.edn.tmp")]
         (spit tmp (pr-str policy))
-        (try
-          (Files/move (.toPath tmp) (.toPath target)
-                      (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING StandardCopyOption/ATOMIC_MOVE]))
-          (catch Exception _
-            (Files/move (.toPath tmp) (.toPath target)
-                        (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
+        (try (Files/move (.toPath tmp) target move-atomic-opts)
+             (catch Exception _ (Files/move (.toPath tmp) target copy-replace-opts)))
         true)
-      (catch Exception _ false))))
+     false)))
 
 (defn start-jvm-auto-updater!
   "Starts a background daemon `ScheduledExecutorService` polling `pointer-url` (and optional `crl-url`)
@@ -269,11 +219,6 @@
                         (set trusted-deploy-authorities)
                         config/default-trusted-deploy-authorities)
           persisted-pol (load-persisted-updater-policy-jvm state-dir)
-          read-epoch (fn [] (when (fn? current-epoch-fn)
-                              (try
-                                (let [ep (current-epoch-fn)]
-                                  (when (and (integer? ep) (pos? ep)) ep))
-                                (catch Exception _ nil))))
           init-cfg (deploy/build-updater-init-config-from-opts
                     opts
                     {:node-id (or node-id "jvm-node")
@@ -290,105 +235,75 @@
           updater-atom (server-shared/make-atom-cursor updater-root-atom [:updater])
           staged-bytes-atom (server-shared/make-atom-cursor updater-root-atom [:staged-bytes])
           staged-path-atom (server-shared/make-atom-cursor updater-root-atom [:staged-path])
-          emit! (fn [m] (when on-event (try (on-event m) (catch Exception _ nil))))
+          emit! (fn [m] (when on-event (try-or #(on-event m) nil)))
+          diag! (fn [reason & [extra]] (emit! (merge {"event" "auto-update-diagnose" "reason" reason} extra)))
           ^ScheduledExecutorService exec
           (Executors/newSingleThreadScheduledExecutor
            (reify java.util.concurrent.ThreadFactory
-             (newThread [_ r]
-               (doto (Thread. r "bitecho-jvm-auto-updater")
-                 (.setDaemon true)))))
+             (newThread [_ r] (doto (Thread. r "bitecho-jvm-auto-updater") (.setDaemon true)))))
           updater-io
           {:pointer-url pointer-url
            :trusted-deploy-authorities eff-trusted
-           :read-epoch read-epoch
+           :read-epoch (fn [] (when (fn? current-epoch-fn) (try-or #(let [ep (current-epoch-fn)] (when (and (integer? ep) (pos? ep)) ep)) nil)))
            :mesh-connected? #(boolean (and mesh-connected-fn (mesh-connected-fn)))
-           :fetch-http! (fn [url {:keys [timeout-ms range]} cb]
-                          (cb (fetch-bytes! client url timeout-ms {:range range})))
+           :fetch-http! (fn [url {:keys [timeout-ms range]} cb] (cb (fetch-bytes! client url timeout-ms {:range range})))
            :on-pointer-ok! (fn [{:keys [pointer verified-config-pointer?]}]
                              (when (and (fn? on-verified-pointer) verified-config-pointer?)
-                               (try (on-verified-pointer pointer) (catch Exception _ nil))))
-           :on-pointer-error! (fn [{:keys [reason error]}]
-                                (emit! (cond-> {"event" "auto-update-diagnose" "reason" (name reason)}
-                                         (some? error) (assoc "error" error))))
+                               (try-or #(on-verified-pointer pointer) nil)))
+           :on-pointer-error! (fn [{:keys [reason error]}] (diag! (name reason) (when (some? error) {"error" error})))
            :on-crl-error! (fn [{:keys [reason url error]}]
-                            (emit! (cond-> {"event" "auto-update-diagnose" "reason" (name reason) "url" url}
-                                     (some? error) (assoc "error" error))))
-           :persist-policy! (fn [pol]
-                              (when-not (persist-updater-policy-jvm! state-dir pol)
-                                (emit! {"event" "auto-update-diagnose" "reason" "persist-updater-policy-failed"})))
-           :fetch-mesh-chunks! (fn [eff dispatch!]
-                                 (let [gen (:generation eff)
-                                       cid (:cid eff)]
-                                   (if (fn? mesh-chunk-fetch-fn)
-                                     (let [mres (try (mesh-chunk-fetch-fn cid eff)
-                                                     (catch Exception e {:ok? false :reason (.getMessage e)}))]
-                                       (if (and (:ok? mres) (bytes? (:bytes mres)))
-                                         (do
-                                           (reset! staged-bytes-atom (:bytes mres))
-                                           (dispatch! {:type :blob-fetched
-                                                       :cid cid
-                                                       :bytes (:bytes mres)
-                                                       :source (or (:source mres) :mesh)
-                                                       :generation gen}))
-                                         (dispatch! {:type :mesh-fetch-failed
-                                                     :cid cid
-                                                     :reason (or (:reason mres) (:error mres) :mesh-chunk-fetch-failed)
-                                                     :generation gen})))
-                                     (dispatch! {:type :mesh-fetch-failed
-                                                 :cid cid
-                                                 :reason :mesh-chunk-unavailable-jvm
-                                                 :generation gen}))))
+                            (diag! (name reason) (cond-> {"url" url} (some? error) (assoc "error" error))))
+           :persist-policy! #(when-not (persist-updater-policy-jvm! state-dir %) (diag! "persist-updater-policy-failed"))
+           :fetch-mesh-chunks! (fn [{:keys [generation cid] :as eff} dispatch!]
+                                 (let [mres (if (fn? mesh-chunk-fetch-fn)
+                                              (try (mesh-chunk-fetch-fn cid eff)
+                                                   (catch Exception e {:ok? false :reason (.getMessage e)}))
+                                              {:ok? false :reason :mesh-chunk-unavailable-jvm})]
+                                   (if (and (:ok? mres) (bytes? (:bytes mres)))
+                                     (do (reset! staged-bytes-atom (:bytes mres))
+                                         (dispatch! {:type :blob-fetched :cid cid :bytes (:bytes mres)
+                                                     :source (or (:source mres) :mesh) :generation generation}))
+                                     (dispatch! {:type :mesh-fetch-failed :cid cid
+                                                 :reason (or (:reason mres) (:error mres) :mesh-chunk-fetch-failed)
+                                                 :generation generation}))))
            :schedule-retry! (fn [delay-ms f]
-                              (.schedule exec ^Runnable (fn [] (try (f) (catch Exception _ nil)))
-                                         (long delay-ms) TimeUnit/MILLISECONDS))
+                              (.schedule exec ^Runnable #(try-or f nil) (long delay-ms) TimeUnit/MILLISECONDS))
            :set-staged-bytes! #(reset! staged-bytes-atom %)
            :on-blob-error! (fn [{:keys [cid status error]}]
-                             (emit! {"event" "auto-update-diagnose" "reason" "fetch-bundle-blob-failed"
-                                     "cid" cid "status" status "error" error}))
+                             (diag! "fetch-bundle-blob-failed" {"cid" cid "status" status "error" error}))
            :stage-bundle! (fn [eff]
-                            (let [bs (or (:bytes eff) @staged-bytes-atom)]
-                              (when (and jar-path bs)
-                                (reset! staged-bytes-atom bs)
-                                (try
-                                  (let [dir (.getParent ^Path jar-path)
-                                        cid8 (subs (str (:cid eff)) 0 (min 8 (count (str (:cid eff)))))
-                                        tmp-p (.resolve dir (str ".bitecho-update-" cid8 ".jar.tmp"))]
-                                    (Files/write tmp-p ^bytes bs (into-array java.nio.file.OpenOption []))
-                                    (reset! staged-path-atom tmp-p))
-                                  (catch Exception e
-                                    (emit! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.getMessage e)}))))))
-           :atomic-swap! (fn [eff dispatch!]
-                           (let [gen (:generation eff)
-                                 cid (:cid eff)
-                                 ^Path tmp-p @staged-path-atom]
-                             (when (and jar-path tmp-p)
-                               (if-not (verify-staged-jar! tmp-p)
-                                 (dispatch! {:type :health-check-result :healthy? false :generation gen})
-                                 (try
-                                   (let [lkg-p (Path/of (str jar-path ".lkg") (into-array String []))]
-                                     (Files/copy ^Path jar-path lkg-p (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING]))
-                                     (Files/move tmp-p ^Path jar-path (into-array java.nio.file.CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
-                                     (emit! {"event" "auto-update-applied" "cid" cid "restarting" true})
-                                     (when stop-node-fn! (try (stop-node-fn!) (catch Exception _ nil)))
-                                     (System/exit 0))
-                                   (catch Exception e
-                                     (emit! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.getMessage e)})
-                                     (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))
+                            (when-let [bs (and jar-path (or (:bytes eff) @staged-bytes-atom))]
+                              (reset! staged-bytes-atom bs)
+                              (try
+                                (let [cid8 (subs (str (:cid eff)) 0 (min 8 (count (str (:cid eff)))))
+                                      tmp-p (.resolve (.getParent ^Path jar-path) (str ".bitecho-update-" cid8 ".jar.tmp"))]
+                                  (Files/write tmp-p ^bytes bs no-open-opts)
+                                  (reset! staged-path-atom tmp-p))
+                                (catch Exception e (diag! "stage-write-failed" {"detail" (.getMessage e)})))))
+           :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
+                           (when-let [^Path tmp-p (and jar-path @staged-path-atom)]
+                             (if-not (verify-staged-jar! tmp-p)
+                               (dispatch! {:type :health-check-result :healthy? false :generation generation})
+                               (try
+                                 (let [lkg-p (Path/of (str jar-path ".lkg") (into-array String []))]
+                                   (Files/copy ^Path jar-path lkg-p copy-replace-opts)
+                                   (Files/move tmp-p ^Path jar-path move-atomic-opts)
+                                   (emit! {"event" "auto-update-applied" "cid" cid "restarting" true})
+                                   (when stop-node-fn! (try-or stop-node-fn! nil))
+                                   (System/exit 0))
+                                 (catch Exception e
+                                   (diag! "atomic-swap-failed" {"detail" (.getMessage e)})
+                                   (dispatch! {:type :health-check-result :healthy? false :generation generation}))))))
            :restore-lkg! (fn [eff]
-                           (when-let [^Path tmp-p @staged-path-atom]
-                             (try (Files/deleteIfExists tmp-p) (catch Exception _ nil)))
+                           (when-let [^Path tmp-p @staged-path-atom] (try-or #(Files/deleteIfExists tmp-p) nil))
                            (emit! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version eff) "lkg_cid" (:lkg-cid eff)}))
-           :on-diagnose! (fn [eff] (emit! {"event" "auto-update-diagnose" "reason" (name (or (:reason eff) :unknown))}))
-           :on-obs-record! (fn [eff] (emit! {"event" "auto-update-obs" "transition" (name (or (get-in eff [:record :data :transition]) :unknown))}))}
+           :on-diagnose! #(diag! (name (or (:reason %) :unknown)))
+           :on-obs-record! #(emit! {"event" "auto-update-obs" "transition" (name (or (get-in % [:record :data :transition]) :unknown))})}
           dispatch!
           (fn dispatch! [ev]
-            (let [effs (server-shared/step-atom-pair! updater-atom #(deploy/reduce-light-update-tick % ev))]
-              (doseq [eff effs]
-                (deploy/dispatch-updater-effect! eff updater-io dispatch!))))]
-      (.scheduleAtFixedRate exec
-                            ^Runnable (fn [] (try (dispatch! {:type :poll-tick}) (catch Exception _ nil)))
-                            15000
-                            poll-ms
-                            TimeUnit/MILLISECONDS)
+            (doseq [eff (server-shared/step-atom-pair! updater-atom #(deploy/reduce-light-update-tick % ev))]
+              (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))]
+      (.scheduleAtFixedRate exec ^Runnable #(try-or (fn [] (dispatch! {:type :poll-tick})) nil)
+                            15000 poll-ms TimeUnit/MILLISECONDS)
       (fn []
         (.shutdownNow exec)))))

@@ -15,6 +15,7 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
@@ -22,7 +23,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.state.root :as root]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -30,6 +31,8 @@
 ;; =============================================================================
 ;; Generators
 ;; =============================================================================
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 
 (def ^:private gen-kw-or-str-key
   (gen/one-of [(gen/fmap keyword gen/string-alphanumeric)

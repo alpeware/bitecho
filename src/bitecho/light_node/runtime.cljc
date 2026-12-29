@@ -1521,7 +1521,7 @@
            send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
   (fn [cmd-map]
     (let [skey (or (:privkey-bytes identity) (:key-provider identity))
-          r (state-root/swap-transition!
+          r (rt-adapter/step-atom-pair!
              state-atom
              (fn [st]
                (let [res (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]

@@ -11,12 +11,12 @@
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.smtp :as smtp-shell]
             [bitecho.shell.updater :as updater]
             [bitecho.shell.upnp :as upnp]
-            [bitecho.state.root :as state-root]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -299,7 +299,7 @@
                :network-uri (or (:network-uri cfg) (:network-uri @state-atom))
                :network-genesis-cid (or (:network-genesis-cid cfg) (:network-genesis-cid @state-atom))
                :advisory-twin-pubkeys (:advisory-twin-pubkeys @state-atom)}]
-      (state-root/swap-transition!
+      (kernel-exec/swap-transition!
        state-atom
        (fn [st]
          (let [r (circle/verify-and-apply-cold-root-recovery-by-cid st norm-cid raw-bytes ctx)]

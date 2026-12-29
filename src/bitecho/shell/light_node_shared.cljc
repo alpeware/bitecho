@@ -737,7 +737,7 @@
       (fetch-seq-fn
        art-relay sub-str norm-path
        (fn [lookup-res]
-         (let [merged (state-root/swap-transition!
+         (let [merged (kernel-exec/swap-transition!
                        state-atom
                        (fn [st]
                          (let [m (hub-storage/merge-artifact-put-remote-seq st sub-str norm-path cmd-map lookup-res)]
@@ -3810,7 +3810,7 @@
                              (try ((:api-send! io) peer-node payload (int (get-in @ingress-peers-atom [peer-key :peer-cid] 0))) true
                                   (catch #?(:clj Throwable :cljs :default) _ false)))))
             on-close-fn (fn [_]
-                          (let [prev (state-root/swap-transition!
+                          (let [prev (kernel-exec/swap-transition!
                                       ingress-peers-atom
                                       #(vector (dissoc % peer-key) (get % peer-key)))]
                             (when (and (map? prev) (not (:on-close-fired? prev)))
@@ -4337,7 +4337,7 @@
    (when (and (atom-instance? a) (map? ev))
      (when-let [lc-ev (conn-event->shell-lifecycle-event @a ev)]
        (exec-shell-lifecycle-effects!
-        (state-root/swap-transition!
+        (kernel-exec/swap-transition!
          a #(let [[nlc e] (rt-adapter/transition-shell-lifecycle (init-lc % peer-id) lc-ev)]
               [(reduce conn-core/push-diagnostic (assoc % :shell-lifecycle nlc) (filter fx-diag? e)) e]))
         a opts)
@@ -4360,7 +4360,7 @@
      :error (when-not ok? (or (some :error outs) "send-routed-failed"))}))
 
 (defn admit-bounded-peer-entry!
-  "Canonical bounded peer-registry admission (`state-root/swap-transition!` +
+  "Canonical bounded peer-registry admission (`kernel-exec/swap-transition!` +
    `state-root/admit-bounded-peer`), executing `:close-peer` outside the `swap!`
    and counting `:diagnose` effects in `state-atom`. Supports both 4-arity opts map
    and 6-arity positional call sites across Node.js & JVM."
@@ -4368,7 +4368,7 @@
    (admit-bounded-peer-entry! peers-atom peer-id entry max-peers registry-name state-atom))
   ([peers-atom peer-id entry max-peers registry-name state-atom]
    (when peers-atom
-     (let [effs (state-root/swap-transition!
+     (let [effs (kernel-exec/swap-transition!
                  peers-atom
                  (fn [cur]
                    (let [cur-map (or cur {})
@@ -4636,7 +4636,7 @@
   ([peer-id close-node! conn-atom ev] (apply-conn-event! peer-id close-node! conn-atom ev nil))
   ([peer-id close-node! conn-atom ev opts]
    (let [df (or (:on-diagnose! opts) (:diagnose-fn opts) #(default-shell-diagnose! conn-atom %))
-         [cfx lfx] (state-root/swap-transition! conn-atom #(transition-conn-with-lifecycle peer-id % ev))]
+         [cfx lfx] (kernel-exec/swap-transition! conn-atom #(transition-conn-with-lifecycle peer-id % ev))]
      (execute-conn-effects! cfx (assoc opts :close-node! close-node! :on-diagnose! df))
      (exec-shell-lifecycle-effects! lfx conn-atom {:handlers (:handlers opts) :on-diagnose! df})
      @conn-atom)))
@@ -4963,7 +4963,7 @@
 (defn commit-keybox-bundle-outcome!
   "Atomically commits a `:http/fetch-keybox-bundle` fetch outcome into `state-atom`."
   [state-atom eff outcome event-out state-file save-state-async!]
-  (when-let [c (state-root/swap-transition!
+  (when-let [c (kernel-exec/swap-transition!
                 state-atom #(let [r (hub-dispatch/commit-keybox-bundle-fetch-outcome % eff outcome)] [(:state r) r]))]
     (when event-out (run! event-out (:stdout-events c)))
     (when (and state-file save-state-async!) (try-nil #(save-state-async! state-file @state-atom)))
@@ -5719,12 +5719,10 @@
 (defn normalize-keystore-opts
   "Normalizes passphrase, passphrase-file alias, ephemeral-keystore flag, and KDF iterations for keystore loading."
   [opts]
-  (cond-> {}
-    (:passphrase opts) (assoc :passphrase (:passphrase opts))
-    (:keystore-passphrase-file opts) (assoc :passphrase-file (:keystore-passphrase-file opts))
-    (:passphrase-file opts) (assoc :passphrase-file (:passphrase-file opts))
-    (true? (:ephemeral-keystore? opts)) (assoc :ephemeral-keystore? true)
-    (:kdf-iterations opts) (assoc :kdf-iterations (:kdf-iterations opts))))
+  (let [pf (or (:passphrase-file opts) (:keystore-passphrase-file opts))]
+    (cond-> (select-keys opts (filter #(get opts %) [:passphrase :kdf-iterations]))
+      pf (assoc :passphrase-file pf)
+      (true? (:ephemeral-keystore? opts)) (assoc :ephemeral-keystore? true))))
 
 (defn- chunked-artifact-ctx
   [cmd-map state-atom identity relay-url io fail-reason on-done]
@@ -5732,7 +5730,7 @@
         sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
         art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
         base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
-        owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (:pubkey-hex id-map) (:pubkey id-map) "")))
+        owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (schema/kget id-map :pubkey-hex :pubkey) "")))
         rpc-sk (:privkey-bytes id-map)
         can-rpc? (and (non-blank-str? owner-pk) ((or (:bytes-pred io) some?) rpc-sk) (fn? (:send-http-rpc! io)))
         rpc-opts (when can-rpc?
@@ -6658,7 +6656,7 @@
 (defn- apply-fetched-pointer!
   [state-atom norm-sub norm-path raw-ptr rpc-pk]
   (if state-atom
-    (state-root/swap-transition!
+    (kernel-exec/swap-transition!
      state-atom
      (fn [st]
        (let [h (hub-storage/hydrate-fetched-artifact-pointer st norm-sub norm-path raw-ptr)]

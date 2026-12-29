@@ -1708,7 +1708,7 @@
        (swap [_ f x y args]
          (get (swap! browser-storage-runtime-atom #(assoc % k (apply f (get % k) x y args))) k))
        (compareAndSet [_ o n]
-         (state-root/swap-transition!
+         (kernel-exec/swap-transition!
           browser-storage-runtime-atom
           #(if (= (get % k) o) [(assoc % k n) true] [% false]))))
      :cljs
@@ -2135,7 +2135,7 @@
   "Applies a connection lifecycle event to conn-atom via pure transition-conn reducer,
    then executes any returned effects outside the state transition (Rule 4)."
   [conn-atom event effect-handler-fn]
-  (let [effects (state-root/swap-transition! conn-atom #(transition-conn % event))]
+  (let [effects (kernel-exec/swap-transition! conn-atom #(transition-conn % event))]
     (when effect-handler-fn
       (doseq [eff effects]
         (effect-handler-fn eff)))
@@ -2157,7 +2157,7 @@
   ([node-atom peer-pk event effect-handler-fn {:keys [subnet-id max-conns]}]
    (let [cap (max 1 (long (or max-conns 128)))
          effects
-         (state-root/swap-transition!
+         (kernel-exec/swap-transition!
           node-atom
           (fn [st]
             (let [conns (or (:p2p-dial-conns st) {})

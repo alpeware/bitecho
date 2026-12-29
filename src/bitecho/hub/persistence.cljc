@@ -17,7 +17,6 @@
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
-            [bitecho.index.datalog :as read-index]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -202,7 +201,7 @@
                   (some? seen-order) (assoc :broadcast-seen-order seen-order)
                   (contains? state :grant-revocations)
                   (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state))))
-          (dissoc :event-history :artifact-pointers :broadcast-seen :read-index :storage-read-cache :kernel)))))
+          (dissoc :event-history :artifact-pointers :broadcast-seen :read-index :read-index-ops :storage-read-cache :kernel)))))
 
 (defn hydrate-light-state-after-decode
   "Pure helper (BIP-033 Item 2 + BIP-034 PR 1). Hydrates canonical persisted state after decode
@@ -229,7 +228,7 @@
                                               :artifact-pointers merged-ptrs)
                      (some? seen-set) (assoc :broadcast-seen seen-set)
                      (some? sub-set) (assoc :subscribed-subnets sub-set))]
-      (assoc hydrated :read-index (read-index/hydrate-read-index hydrated)))))
+      (hub-common/hydrate-read-index-into-state hydrated))))
 
 (defn should-attempt-inband-chain-state-fallback?
   "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only`, `http-relay`,
@@ -652,7 +651,7 @@
             :require-pqc? (boolean (:require-pqc? opts))
             :kem-keys (or (:kem-keys opts) (:kem-keys identity-pub-map))}
         st' (if (nil? (:kem-keys st)) (dissoc st :kem-keys) st)]
-    (assoc st' :read-index (read-index/hydrate-read-index st'))))
+    (hub-common/hydrate-read-index-into-state st')))
 
 (def stale-chain-cache-dissoc-keys
   "Chain/consensus cache keys cleared when `:network-genesis-cid` changes (Option B reset)."

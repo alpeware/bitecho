@@ -169,7 +169,7 @@
   ([metric-event _policy-ctx]
    (if-not (map? metric-event)
      {:downgrade-rejected? false :downgrade-diag nil}
-     (let [det (state-root/swap-transition!
+     (let [det (kernel-exec/swap-transition!
                 runtime-metrics-atom
                 (fn [rtm]
                   (let [d (server-shared/record-server-env2-metric-detailed (:env2-metrics rtm) metric-event nil)]
@@ -408,7 +408,7 @@
                               :cpu_steal_pct (:steal_pct cpu-pct)
                               :disk_free_bytes (:free_bytes disk)
                               :swap_used_bytes (:swap_used_bytes meminfo)}
-                   effs (state-root/swap-transition!
+                   effs (kernel-exec/swap-transition!
                          runtime-metrics-atom
                          (fn [m]
                            (let [[t-st effs] (status-core/evaluate-os-thresholds
@@ -510,7 +510,7 @@
   (try
     (let [now-ms (.now js/Date)
           {:keys [emit? diag-out]}
-          (state-root/swap-transition!
+          (kernel-exec/swap-transition!
            runtime-metrics-atom
            (fn [rtm]
              (let [[sm' dec] (defense/sample-banned-source-log
@@ -571,7 +571,7 @@
           (when-not @finished?
             (vreset! finished? true)
             (let [{:keys [effects completed-waiters]}
-                  (state-root/swap-transition!
+                  (kernel-exec/swap-transition!
                    runtime-metrics-atom
                    (fn [rtm]
                      (let [r (core-infra/complete-cold-blob-write (:cold-blob-write-queue rtm) ncid)]
@@ -632,7 +632,7 @@
               (fn [resolve _reject]
                 (let [item {:ncid ncid :dest dest :mdest mdest :buf buf :meta-str meta-str
                             :shell-atom shell-atom :waiter resolve}
-                      r (state-root/swap-transition!
+                      r (kernel-exec/swap-transition!
                          runtime-metrics-atom
                          (fn [rtm]
                            (let [res (core-infra/enqueue-cold-blob-write (:cold-blob-write-queue rtm) ncid item)]
@@ -999,7 +999,7 @@
 
 (defn- get-mem-blob!
   [rt ncid sid now-ms]
-  (state-root/swap-transition!
+  (kernel-exec/swap-transition!
    (:subnet-atom rt)
    (fn [cur]
      (let [r (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms now-ms})]
@@ -1182,7 +1182,7 @@
 
 (defn- step-peer-repl!
   [rt q-fn]
-  (let [effs (state-root/swap-transition!
+  (let [effs (kernel-exec/swap-transition!
               runtime-metrics-atom
               (fn [rtm]
                 (let [r (q-fn (:peer-replication-queue rtm))]
@@ -1276,7 +1276,7 @@
         eff-ev (if (map? rot-reg)
                  (assoc event :rotation-registry rot-reg)
                  (dissoc event :rotation-registry))
-        res (state-root/swap-transition!
+        res (kernel-exec/swap-transition!
              (:subnet-atom rt)
              (fn [inst]
                (let [r (subnet/reduce-subnet inst eff-ev)]
@@ -1351,7 +1351,7 @@
                  client-port (.-port rinfo)
                  subnet-key (dns-proto/ip->subnet-key client-ip)
                  now-ms (.now js/Date)
-                 allowed? (state-root/swap-transition!
+                 allowed? (kernel-exec/swap-transition!
                            limiter-atom
                            (fn [st]
                              (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
@@ -2038,7 +2038,7 @@
                              (get-in m0 [:os-telemetry :fd_utilization_pct])
                              0.0))
          [gate p-effs]
-         (state-root/swap-transition!
+         (kernel-exec/swap-transition!
           runtime-metrics-atom
           (fn [m]
             (let [dst (:defense-state m)
@@ -2511,7 +2511,7 @@
   "Applies `relay/reduce-relay` to `relay-atom` and returns the reducer result map
    without retaining the full `@relay-atom` snapshot in any caller `let` Context."
   [relay-atom ev]
-  (state-root/swap-transition!
+  (kernel-exec/swap-transition!
    relay-atom
    (fn [st]
      (let [r (relay/reduce-relay st ev)]
@@ -3175,7 +3175,7 @@
       :parse-json-fn parse-node-json-buf
       :resolve-claim-epoch-fn #(current-finalized-epoch rt)
       :resolve-spend-dac-epoch-fn (fn [_] (current-finalized-epoch rt))
-      :step-faucet! (fn [fa f] (state-root/swap-transition! fa #(let [r (f %)] [(:state r) r])))
+      :step-faucet! (fn [fa f] (kernel-exec/swap-transition! fa #(let [r (f %)] [(:state r) r])))
       :on-claim-ok! publish-nullifier!
       :on-spend-dac-ok! (fn [sd-res]
                           (let [ft (forward-faucet-spend-dac-issue! rt sd-res)]
@@ -3199,7 +3199,7 @@
 (defn- check-node-status-rate-limit!
   [req http-shell-atom now-ms]
   (let [client-ip (resolve-http-remote-ip req)
-        rl-res (state-root/swap-transition!
+        rl-res (kernel-exec/swap-transition!
                 runtime-metrics-atom
                 (fn [rm]
                   (let [r (incident/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
@@ -3844,7 +3844,7 @@
                            delete)))
                    (count delete))))
         (.then (fn [del-count]
-                 (doseq [d (state-root/swap-transition!
+                 (doseq [d (kernel-exec/swap-transition!
                             writer-atom
                             #(snap/transition-writer % {:type :prune-succeeded
                                                         :generation gen
@@ -3852,7 +3852,7 @@
                    (when (fx/diagnose? d)
                      (log-diagnostic! d)))))
         (.catch (fn [e]
-                  (doseq [d (state-root/swap-transition!
+                  (doseq [d (kernel-exec/swap-transition!
                              writer-atom
                              #(snap/transition-writer % {:type :prune-failed
                                                          :generation gen
@@ -4060,10 +4060,10 @@
                          (let [dest-path (.join node-path state-dir filename)
                                step-writer! (fn [ev]
                                               (run-writer!
-                                               (state-root/swap-transition! writer-atom #(snap/transition-writer % ev))))
+                                               (kernel-exec/swap-transition! writer-atom #(snap/transition-writer % ev))))
                                fail-writer! #(step-writer! {:type :write-failed :generation generation :epoch epoch :error %})
                                step-guard! (fn [ev]
-                                             (let [[res effs] (state-root/swap-transition!
+                                             (let [[res effs] (kernel-exec/swap-transition!
                                                                runtime-metrics-atom
                                                                (fn [rm]
                                                                  (let [[g' r es] (state-root/transition-scratch-buffer-guard (:scratch-guard rm) ev)]
@@ -4099,7 +4099,7 @@
                                 (fail-writer! (name (or reason :aborted))))
                               fail-err!)
                              (catch :default e (fail-err! e)))))}))
-                   effs (state-root/swap-transition!
+                   effs (kernel-exec/swap-transition!
                          writer-atom
                          #(snap/transition-writer % {:type :request-write
                                                      :epoch curr-fin-ep
@@ -4174,7 +4174,7 @@
          :max-tombstones core-mesh/default-max-agent-conn-tombstones
          :on-diagnostics! (fn [effs]
                             (let [def-effs
-                                  (state-root/swap-transition!
+                                  (kernel-exec/swap-transition!
                                    runtime-metrics-atom
                                    (fn [m]
                                      (let [m1 (update m :diagnostics
@@ -4436,7 +4436,7 @@
       :on-auth-rebound!
       (fn [anon-k]
         (let [auth-now-ms (.now js/Date)
-              auth-effs (state-root/swap-transition!
+              auth-effs (kernel-exec/swap-transition!
                          runtime-metrics-atom
                          (fn [m]
                            (let [sh (get-in m [:anon-source-hashes anon-k])
@@ -5095,41 +5095,33 @@
             :on-blob-error! (fn [{:keys [cid url status error]}]
                               (log-diag! :full-update-fetch-blob-failed :node-id nid :cid cid :url url :status status :error error))
             :stage-bundle! (fn [eff]
-                             (let [bs (or (:bytes eff) (:bytes @stage-atom))]
-                               (when (and bundle-path bs)
-                                 (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
-                                                   bundle-path ".bitecho-full-update-" (:cid eff) bs
-                                                   #(log-diag! :full-update-stage-failed :node-id nid :detail (.-message %)))]
-                                   (swap! stage-atom assoc :bytes bs :path tmp-p :write-promise wp)))))
-            :atomic-swap! (fn [eff dispatch!]
+                             (when-let [bs (and bundle-path (or (:bytes eff) (:bytes @stage-atom)))]
+                               (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
+                                                 bundle-path ".bitecho-full-update-" (:cid eff) bs
+                                                 #(log-diag! :full-update-stage-failed :node-id nid :detail (.-message %)))]
+                                 (swap! stage-atom assoc :bytes bs :path tmp-p :write-promise wp))))
+            :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
                             (let [{:keys [path write-promise]} @stage-atom]
                               (node-shell/execute-node-update-swap!
                                {:bundle-path bundle-path :tmp-p path :write-p write-promise
-                                :gen (:generation eff) :cid (:cid eff)
-                                :active-tr (or (:manifest (verify-full-node-boot-trusted-root! config))
-                                               state-root/bundled-trusted-root-manifest)
+                                :gen generation :cid cid
+                                :active-tr (or (:manifest (verify-full-node-boot-trusted-root! config)) state-root/bundled-trusted-root-manifest)
                                 :check-args ["--self-test"] :check-timeout-ms 15000
                                 :check-ok-fn (fn [err stdout _]
-                                               (and (nil? err)
-                                                    (try (true? (aget (js/JSON.parse (str stdout)) "ok"))
-                                                         (catch :default _ false))))
-                                :on-trust-fail! (fn [err-k]
-                                                  (inc-diag! err-k)
-                                                  (log-diag! err-k :node-id nid :preserve_active true :preserve_lkg true))
+                                               (and (nil? err) (try (true? (aget (js/JSON.parse (str stdout)) "ok")) (catch :default _ false))))
+                                :on-trust-fail! #(do (inc-diag! %) (log-diag! % :node-id nid :preserve_active true :preserve_lkg true))
                                 :on-applied! (fn [cid]
                                                (log-diagnostic! {:fx/type :fx/emit :op :auto-update-applied :node-id nid :cid cid :restarting true})
                                                (when stop-fn! (try (stop-fn!) (catch :default _ nil))))
                                 :on-swap-fail! #(log-diag! :full-update-swap-failed :node-id nid :detail (.-message %))
                                 :dispatch! dispatch!})))
             :restore-lkg! (fn [eff]
-                            (when-let [tmp-p (:path @stage-atom)]
-                              (-> (.unlink fsp tmp-p) (.catch (fn [_] nil))))
+                            (when-let [tmp-p (:path @stage-atom)] (-> (.unlink fsp tmp-p) (.catch (fn [_] nil))))
                             (log-diag! :full-update-rolled-back :node-id nid :lkg-version (:lkg-version eff)))
-            :on-diagnose! (fn [eff] (log-diagnostic! (assoc eff :node-id nid)))}
+            :on-diagnose! #(log-diagnostic! (assoc % :node-id nid))}
            dispatch! (fn dispatch! [ev]
-                       (let [effs (state-root/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
-                         (doseq [eff effs]
-                           (deploy/dispatch-updater-effect! eff updater-io dispatch!))))
+                       (doseq [eff (kernel-exec/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
+                         (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))
            t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 20000)
            iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
        (fn []
@@ -5248,7 +5240,7 @@
                                       @peer-conns)]
                (when (seq open-peers)
                  (let [nonce (str "ls-" (.now js/Date) "-" (:generation @ledger-sync-atom))
-                       effs (state-root/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :start-sync :nonce nonce}))
+                       effs (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :start-sync :nonce nonce}))
                        start-eff (first (filter #(= :send-ledger-sync-request (:op %)) effs))]
                    (when start-eff
                      (let [gen (:generation start-eff)
@@ -5260,10 +5252,10 @@
                            (catch :default _ nil)))
                        (js/setTimeout
                         (fn []
-                          (doseq [ef (state-root/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))]
+                          (doseq [ef (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))]
                             (cond
                               (= :reconcile-ledger (:op ef))
-                              (doseq [ref (state-root/swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
+                              (doseq [ref (kernel-exec/swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
                                 (when (fx/diagnose? ref)
                                   (log-diagnostic! ref)))
 
@@ -5690,7 +5682,7 @@
                :network-uri (or (:network-uri cfg) (:network-uri @state-atom))
                :network-genesis-cid (or (:network-genesis-cid cfg) (:network-genesis-cid @state-atom))
                :advisory-twin-pubkeys (:advisory-twin-pubkeys @state-atom)}]
-      (state-root/swap-transition!
+      (kernel-exec/swap-transition!
        state-atom
        (fn [st]
          (let [r (circle/verify-and-apply-cold-root-recovery-by-cid st norm-cid raw-bytes ctx)]

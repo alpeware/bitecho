@@ -11,14 +11,15 @@
    - `ensure-read-index` preservation of `:telemetry/*` entities across unrelated state mutations.
    - End-to-end `seal-telemetry-snapshot` -> `exec-telemetry-reconstruct` -> `exec-datalog-query`
      round-trip and ephemeral-node hydration skip."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
+  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
             [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.ops :as ops]
             [bitecho.index.datalog :as read-index]
             [bitecho.observability.core :as obs]
@@ -29,6 +30,8 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datalog.query :as dq]))
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 
 (def ^:private day-ms 86400000)
 (def ^:private base-ts 1797000000000)

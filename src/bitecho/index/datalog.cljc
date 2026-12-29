@@ -15,7 +15,8 @@
             [clojure.string :as str]
             [datalog.btree :as btree]
             [datalog.compare :as cmp]
-            [datalog.index :as idx]))
+            [datalog.index :as idx]
+            [datalog.query :as dq]))
 
 (def read-index-schema
   "Normalized scalar schema for BIP-034 PR 1 derived read indexes.
@@ -1884,3 +1885,25 @@
      :node-count node-cnt
      :rollup-count (count rollup-slices)
      :stall-event-count (count stall-slices)}))
+
+(def read-index-ops
+  "Pure Sans-IO read-index adapter map for `bitecho.hub.common/*read-index-ops*` / `:read-index-ops`."
+  {:source-refs-fresh? source-refs-fresh?
+   :with-source-refs with-source-refs
+   :hydrate-read-index hydrate-read-index
+   :ensure-read-index ensure-read-index
+   :upsert-pointer upsert-pointer
+   :tombstone-pointer tombstone-pointer
+   :upsert-capability upsert-capability
+   :upsert-bounty upsert-bounty
+   :sync-subscribed-subnets sync-subscribed-subnets
+   :query-petname-by-pubkey query-petname-by-pubkey
+   :query-pointers query-pointers
+   :resolve-capability resolve-capability
+   :query-capabilities query-capabilities
+   :query-cross-subnet-capabilities query-cross-subnet-capabilities
+   :query-bounties query-bounties
+   :hydrate-telemetry-digests hydrate-telemetry-digests
+   :exec-datalog-query (fn [ri q]
+                         (dq/q (:db ri) q {:allow-partial? true
+                                           :allow-full-scan? true}))})

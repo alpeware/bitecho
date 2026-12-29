@@ -9,6 +9,7 @@
      `:kernel-exec-drain-cap-exceeded`; persist-barrier failure aborts outbound
      sends and emits `:persist-barrier-failed`."
   (:require [bitecho.fx :as fx]
+            [bitecho.state.root :as state-root]
             [clojure.string :as str]))
 
 (def ^:const default-max-depth
@@ -209,3 +210,56 @@
      (fn? prune-snapshots!) (assoc :prune-snapshots prune-snapshots!)
      (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose!
                                :diagnose on-diagnose!))))
+
+(defn dispatch-updater-effect!
+  "Shared IO-injected effect dispatcher for `reduce-light-update-tick` across Node light-node,
+   Node full-node, browser, and JVM updater shells, backed by `exec-effects!`."
+  [eff io dispatch!]
+  (let [opt (fn [k & args] (when-let [f (get io k)] (apply f args)))
+        http! (:fetch-http! io)]
+    (exec-effects!
+     [eff]
+     {:fetch-pointer
+      (fn [{:keys [generation proxy-url]}]
+        (let [p-url (:pointer-url io)]
+          (http! p-url {:proxy-url proxy-url :timeout-ms 15000}
+                 (fn [res]
+                   (let [cls (state-root/classify-updater-pointer-response
+                              {:res res :pointer-url p-url
+                               :trusted-deploy-authorities (:trusted-deploy-authorities io)
+                               :mesh-connected? (boolean (opt :mesh-connected?))
+                               :epoch (opt :read-epoch) :generation generation})]
+                     (if (:ok? cls)
+                       (do (opt :on-pointer-ok! cls) (dispatch! (:event cls)))
+                       (opt :on-pointer-error! cls)))))))
+      :fetch-crl
+      (fn [{:keys [crl-url proxy-url from-poll? generation]}]
+        (when (state-root/non-blank-str? crl-url)
+          (http! crl-url {:proxy-url proxy-url :timeout-ms 15000}
+                 (fn [res]
+                   (let [cls (state-root/classify-updater-crl-response
+                              {:res res :crl-url crl-url :from-poll? from-poll?
+                               :epoch (opt :read-epoch) :generation generation})]
+                     (when-not (:ok? cls) (opt :on-crl-error! cls))
+                     (dispatch! (:event cls)))))))
+      :persist-updater-policy #(when (map? (:policy %)) (opt :persist-policy! (:policy %)))
+      :fetch-bundle-mesh-chunks #(opt :fetch-mesh-chunks! % dispatch!)
+      :schedule-http-retry
+      (fn [{:keys [generation delay-ms]}]
+        (opt :schedule-retry! (max 100 (long (or delay-ms 1000)))
+             #(dispatch! {:type :http-retry-timer-fired :generation generation})))
+      :fetch-bundle-blob
+      (fn [{:keys [generation cid range url proxy-url]}]
+        (let [blob-url (or url (state-root/build-blob-fetch-url (:pointer-url io) cid))]
+          (http! blob-url {:proxy-url proxy-url :timeout-ms (if range 15000 30000) :range range}
+                 (fn [res]
+                   (let [cls (state-root/classify-updater-blob-response
+                              {:res res :cid cid :range-vec range :generation generation :url blob-url})]
+                     (when (:stage-bytes? cls) (opt :set-staged-bytes! (:bytes cls)))
+                     (when (:diagnose? cls) (opt :on-blob-error! (:diagnose-detail cls)))
+                     (dispatch! (:event cls)))))))
+      :stage-light-bundle #(opt :stage-bundle! %)
+      :atomic-swap-and-restart-light-node #(opt :atomic-swap! % dispatch!)
+      :restore-lkg-light-bundle #(opt :restore-lkg! %)
+      :diagnose #(opt :on-diagnose! %)
+      :obs-record #(opt :on-obs-record! %)})))

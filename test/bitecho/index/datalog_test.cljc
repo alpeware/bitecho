@@ -12,17 +12,20 @@
   (:require [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as ridx]
             [bitecho.state.root :as sroot]
             [clojure.set :as set]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datalog.btree :as btree]))
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* ridx/read-index-ops] (f))))
 
 (def ^:private test-kp (crypto/generate-keypair))
 (def ^:private test-pub-hex (fressian/bytes->hex (:public test-kp)))
@@ -282,11 +285,8 @@
 
 (deftest persistence-stripping-and-legacy-4map-hydration-test
   (testing "Gate 2 (L1): :read-index stripped in BOTH state/root and dedup-light-state-for-persistence; legacy 4-map fixture hydrates deterministically"
-    (let [cap1 (make-signed-cap "bitecho.org/dev" "pin-legacy" :storage/blob-pinning 25 5 3)
-          cap-path (:path cap1)
-          cap-ptr (:pointer cap1)
-          cap-blob (:blob cap1)
-          cap-cid (:cid cap1)
+    (let [{cap-path :path cap-ptr :pointer cap-blob :blob cap-cid :cid}
+          (make-signed-cap "bitecho.org/dev" "pin-legacy" :storage/blob-pinning 25 5 3)
           art-ptr {:pointer/path "plans/legacy.md"
                    :pointer/target "cid-legacy-art"
                    :pointer/seq 7
@@ -315,11 +315,7 @@
           state-with-idx (assoc legacy-state :read-index hydrated-ri)
           ;; Belt-and-suspenders check #1: state/root sanitizer strips :read-index
           root-sanitized (sroot/sanitize-state-root-for-persistence
-                          {:core/validator state-with-idx
-                           :core/subnet {}
-                           :core/relay {}
-                           :core/defense {}
-                           :shell/meta {:runtime :light-node}})
+                          (assoc (sroot/init-state-root {:runtime :light-node}) :core/validator state-with-idx))
           ;; Belt-and-suspenders check #2: dedup-light-state-for-persistence strips :read-index
           deduped (hub-pers/dedup-light-state-for-persistence state-with-idx)
           ;; Encode -> raw wire decode -> full decode-light-state
@@ -327,23 +323,21 @@
           raw-decoded (fressian/decode-local-persistence-wire wire-bytes)
           full-decoded (hub-pers/decode-light-state wire-bytes)]
       (is (contains? sroot/forbidden-persistence-keys :read-index))
-      (is (nil? (get-in root-sanitized [:core/validator :read-index]))
-          "state/root sanitizer MUST strip :read-index")
-      (is (nil? (:read-index deduped))
-          "dedup-light-state-for-persistence MUST strip :read-index")
-      (is (nil? (:read-index raw-decoded))
-          "Encoded state.fressian MUST contain 0 bytes of :read-index")
+      (doseq [m [(:core/validator root-sanitized) deduped raw-decoded]]
+        (is (nil? (:read-index m)) ":read-index MUST be stripped before persistence"))
       (is (< (fressian/count-bytes wire-bytes) (* 1280 1024))
           "Compressed state.fressian MUST stay well within BIP-033 <= 1.28 MB budget")
       (is (map? (:read-index full-decoded))
           "decode-light-state MUST deterministically hydrate :read-index in memory")
       ;; Direct legacy 4-map hydration (with blobs present) indexes all 4 domains
-      (is (= 1 (count (ridx/query-capabilities hydrated-ri {:subnet "bitecho.org/dev"}))))
-      (is (= 1 (count (ridx/query-pointers hydrated-ri {:kind :artifact :subnet "bitecho.org/dev"}))))
-      ;; Post-decode hydration (BIP-025 strips inline blobs) preserves exact pointer separation
-      (is (= 1 (count (ridx/query-pointers (:read-index full-decoded) {:kind :artifact :subnet "bitecho.org/dev"}))))
-      (is (= 1 (count (ridx/query-pointers (:read-index full-decoded) {:kind :artifact :tombstoned-only? true}))))
-      (is (= 1 (count (ridx/query-pointers (:read-index full-decoded) {:kind :storage :subnet "bitecho.org/dev"})))))))
+      (let [q #(count (ridx/query-pointers %1 %2))]
+        (is (= 1 (count (ridx/query-capabilities hydrated-ri {:subnet "bitecho.org/dev"}))))
+        (is (= 1 (q hydrated-ri {:kind :artifact :subnet "bitecho.org/dev"})))
+        ;; Post-decode hydration (BIP-025 strips inline blobs) preserves exact pointer separation
+        (doseq [opts [{:kind :artifact :subnet "bitecho.org/dev"}
+                      {:kind :artifact :tombstoned-only? true}
+                      {:kind :storage :subnet "bitecho.org/dev"}]]
+          (is (= 1 (q (:read-index full-decoded) opts))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: Hard Secrets Boundary Guard

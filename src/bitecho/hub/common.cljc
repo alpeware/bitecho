@@ -10,7 +10,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.fressian :as fressian]
-            [bitecho.index.datalog :as read-index]
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
@@ -22,6 +21,9 @@
 (def bytes?
   "Portable byte-array predicate (`byte-array` on JVM, `Uint8Array` on CLJS)."
   fressian/bytes?)
+
+(def kget "Multi-key lookup returning first truthy value (re-export of `bitecho.schema/kget`)." schema/kget)
+(def kget-some "Multi-key lookup returning first non-nil value (re-export of `bitecho.schema/kget-some`)." schema/kget-some)
 
 (def current-wire-version
   "Current Bitecho wire protocol envelope version."
@@ -189,35 +191,268 @@
       (throw (ex-info (str "thaw-payload failed: " (name (or (:error res) :wire-malformed)))
                       {:error (:error res) :diagnose (:diagnose res)})))))
 
+(def ^:dynamic *read-index-ops*
+  "Optional pure read-index adapter map (e.g. `bitecho.index.datalog/read-index-ops`)."
+  nil)
+
+(defn resolve-read-index-ops
+  "Returns active pure read-index adapter map from `(:read-index-ops state)` or `*read-index-ops*`, or nil."
+  [state]
+  (or (when (map? state) (:read-index-ops state)) *read-index-ops*))
+
+(defn- norm-kw-lower [v]
+  (cond
+    (keyword? v) v
+    (and (string? v) (not (str/blank? v)))
+    (keyword (str/lower-case (str/replace (str/trim v) #"^:+" "")))))
+
+(defn normalize-capability-scope
+  "Normalizes a capability privacy scope onto `{:public :subnet-only :scenario-only}` (`:subnet` -> `:subnet-only`)."
+  [scope]
+  (case (norm-kw-lower scope)
+    :public :public
+    (:subnet-only :subnet) :subnet-only
+    :scenario-only :scenario-only
+    nil))
+
+(defn normalize-bounty-scope
+  "Normalizes a bounty discovery scope onto `{:subnet-only :global}` (`:subnet` -> `:subnet-only`)."
+  [scope]
+  (case (norm-kw-lower scope)
+    (:subnet-only :subnet) :subnet-only
+    :global :global
+    nil))
+
+(defn normalize-bounty-cap-type
+  "Normalizes an optional `:bounty/capability-type` tag to a keyword (supporting namespaced strings)."
+  [raw]
+  (cond
+    (keyword? raw) raw
+    (and (string? raw) (not (str/blank? raw)))
+    (let [c (str/replace (str/trim raw) #"^:+" "")
+          i (str/index-of c "/")]
+      (if (and i (pos? i) (< (inc i) (count c)))
+        (keyword (subs c 0 i) (subs c (inc i)))
+        (keyword c)))))
+
+(defn sync-read-index-with
+  "Incrementally updates `:read-index` via mounted `:read-index-ops` or rehydrates if stale; no-op when unmounted."
+  [state prev-state update-fn]
+  (if-let [ops (resolve-read-index-ops state)]
+    (let [prev-ri (:read-index prev-state)]
+      (assoc state :read-index
+             (if ((:source-refs-fresh? ops) prev-ri prev-state)
+               ((:with-source-refs ops) (update-fn ops prev-ri) state)
+               ((:hydrate-read-index ops) state))))
+    state))
+
+(defn hydrate-read-index-into-state
+  "Hydrates `:read-index` into `state` when a read-index adapter is mounted; no-op otherwise."
+  [state]
+  (if-let [ops (resolve-read-index-ops state)]
+    (assoc state :read-index ((:hydrate-read-index ops) state))
+    state))
+
 (defn sync-read-index-pointer
   "Incrementally updates `:read-index` with a verified pointer or rehydrates if stale."
   [state prev-state subnet path kind ptr]
-  (let [prev-ri (:read-index prev-state)]
-    (if (read-index/source-refs-fresh? prev-ri prev-state)
-      (assoc state :read-index (read-index/with-source-refs
-                                 (read-index/upsert-pointer prev-ri subnet path kind ptr)
-                                 state))
-      (assoc state :read-index (read-index/hydrate-read-index state)))))
+  (sync-read-index-with state prev-state #((:upsert-pointer %1) %2 subnet path kind ptr)))
 
 (defn sync-read-index-tombstone
   "Incrementally tombstones a pointer in `:read-index` or rehydrates if stale."
   [state prev-state subnet path kind ptr]
-  (let [prev-ri (:read-index prev-state)]
-    (if (read-index/source-refs-fresh? prev-ri prev-state)
-      (assoc state :read-index (read-index/with-source-refs
-                                 (read-index/tombstone-pointer prev-ri subnet path kind ptr)
-                                 state))
-      (assoc state :read-index (read-index/hydrate-read-index state)))))
+  (sync-read-index-with state prev-state #((:tombstone-pointer %1) %2 subnet path kind ptr)))
 
 (defn sync-read-index-capability
   "Incrementally updates `:read-index` with a verified capability pointer+blob or rehydrates if stale."
   [state prev-state subnet path ptr blob]
-  (let [prev-ri (:read-index prev-state)]
-    (if (read-index/source-refs-fresh? prev-ri prev-state)
-      (assoc state :read-index (read-index/with-source-refs
-                                 (read-index/upsert-capability prev-ri subnet path ptr blob)
-                                 state))
-      (assoc state :read-index (read-index/hydrate-read-index state)))))
+  (sync-read-index-with state prev-state #((:upsert-capability %1) %2 subnet path ptr blob)))
+
+(defn- infer-ptr-kind [path]
+  (let [p (str (or path ""))]
+    (cond (str/starts-with? p "storage/") :storage
+          (str/starts-with? p "capability/") :capability
+          (str/starts-with? p "dir/") :dir
+          (str/starts-with? p "dns/") :dns
+          :else :artifact)))
+
+(defn- ptr-tombstone? [ptr]
+  (boolean (and (map? ptr) (or (true? (:pointer/tombstone? ptr)) (= :tombstone (:pointer/mode ptr))))))
+
+(defn- norm-cap-type-str [raw]
+  (when (some? raw)
+    (if (keyword? raw) (subs (str raw) 1) (str/replace (str raw) #"^:+" ""))))
+
+(defn- run-ri-query [state k opts fallback-fn]
+  (if-let [ops (resolve-read-index-ops state)]
+    (let [ri ((:ensure-read-index ops) state)]
+      {:ri ri :out ((get ops k) ri opts)})
+    {:ri (:read-index state) :out (fallback-fn)}))
+
+(defn query-pointers-for
+  "Queries pointers via mounted `:read-index-ops` or pure native in-memory map scan."
+  [state {:keys [kind subnet prefix authority include-tombstoned? tombstoned-only?] :as opts}]
+  (let [{:keys [ri out]}
+        (run-ri-query
+         state :query-pointers opts
+         #(let [sub-f (some-> subnet str)
+                auth-f (some-> authority str str/lower-case)
+                pfx (when (and prefix (not (str/blank? (str prefix))))
+                      (str/replace (str/trim (str prefix)) #"^/+" ""))
+                tombs (or (:artifact-tombstones state) {})
+                stors (or (:storage-pointers state) {})
+                caps (or (:capabilities state) {})
+                put-all (fn [m src k-fn t-fn pred]
+                          (reduce (fn [a [[s p] ptr]]
+                                    (if (and (map? ptr) (pred s p ptr))
+                                      (assoc a [(str s) (str p)] {:kind (k-fn p) :ptr ptr :tomb? (t-fn ptr)})
+                                      a))
+                                  m (or src {})))
+                merged (-> {}
+                           (put-all (:pointers state) infer-ptr-kind ptr-tombstone? (constantly true))
+                           (put-all (:artifact-pointers state) (constantly :artifact) (constantly false)
+                                    (fn [s p ptr]
+                                      (and (not (ptr-tombstone? ptr)) (not (tombs [s p])) (not (stors [s p]))
+                                           (not (caps [s p])) (not (#{:storage :capability} (infer-ptr-kind p))))))
+                           (put-all tombs (constantly :artifact) (constantly true) (constantly true))
+                           (put-all stors (constantly :storage) (constantly false) (constantly true))
+                           (put-all caps (constantly :capability) (constantly false) (constantly true)))]
+            (->> merged
+                 (keep (fn [[[s p] {k :kind ptr :ptr t? :tomb?}]]
+                         (let [a (some-> (:pointer/authority ptr) str str/lower-case)]
+                           (when (and (or (nil? kind) (= k kind))
+                                      (or (nil? sub-f) (= s sub-f))
+                                      (or (nil? auth-f) (= a auth-f))
+                                      (or (nil? pfx) (str/starts-with? p pfx))
+                                      (cond tombstoned-only? t? include-tombstoned? true :else (not t?)))
+                             {:pointer/key [s p] :pointer/subnet s :pointer/path p :pointer/kind k
+                              :pointer/authority a :pointer/tombstoned? t?
+                              :pointer/target-cid (some-> (or (:pointer/target ptr) (:pointer/target-cid ptr)) str)
+                              :pointer/seq (long (or (:pointer/seq ptr) 0))}))))
+                 (sort-by (juxt :pointer/path :pointer/subnet))
+                 vec)))]
+    {:ri ri :rows out}))
+
+(defn query-capabilities-for
+  "Queries verified capabilities via mounted `:read-index-ops` or pure native in-memory map scan."
+  [state {:keys [subnet capability-type provider max-price-echo max-burn-floor] :as opts}]
+  (let [{:keys [ri out]}
+        (run-ri-query
+         state :query-capabilities opts
+         #(let [sub-f (some-> subnet str)
+                type-f (norm-cap-type-str capability-type)
+                prov-f (some-> provider str str/lower-case)
+                blobs (merge (:blobs state) (:capability-blobs state))]
+            (->> (:capabilities state)
+                 (keep (fn [[[s p] ptr]]
+                         (when-let [cid (and (map? ptr) (some-> (or (:pointer/target ptr) (:pointer/target-cid ptr)) str))]
+                           (let [b (get blobs cid)
+                                 v (when (map? b)
+                                     (core-storage/unpack-capability-descriptor
+                                      {:blob b :pointer ptr :min-expected-seq 0 :expected-path (str p)}))]
+                             (when (:ok? v)
+                               (let [d (:capability v)
+                                     cs (or (some-> (:capability/subnet d) str) (str s))
+                                     ct (or (norm-cap-type-str (:capability/type d)) "")
+                                     pr (or (some-> (or (:capability/provider d) (:pointer/authority ptr)) str str/lower-case) "")
+                                     pe (long (or (:capability/price-echo d) 0))
+                                     bf (long (or (:capability/burn-floor d) 0))]
+                                 (when (and (or (nil? sub-f) (= cs sub-f))
+                                            (or (nil? type-f) (= ct type-f))
+                                            (or (nil? prov-f) (= pr prov-f))
+                                            (or (nil? max-price-echo) (<= pe (long max-price-echo)))
+                                            (or (nil? max-burn-floor) (<= bf (long max-burn-floor))))
+                                   {:capability/key [(str s) (str p)] :capability/id (or (some-> (:capability/id d) str) "")
+                                    :capability/type ct :capability/provider pr :capability/subnet cs :capability/path (str p)
+                                    :capability/price-echo pe :capability/burn-floor bf
+                                    :capability/seq (long (or (:pointer/seq ptr) (:seq v) 0))
+                                    :capability/target-cid (some-> (:capability/target-cid d) str)
+                                    :capability/blob-cid cid :capability/metadata (:capability/metadata d) :capability/raw d})))))))
+                 (sort-by (juxt :capability/path :capability/subnet))
+                 vec)))]
+    {:ri ri :rows out}))
+
+(defn resolve-capability-for
+  "Resolves a cached capability via mounted `:read-index-ops` or returns `{:ri nil :row nil}` for native fallback."
+  [state opts]
+  (if-let [ops (resolve-read-index-ops state)]
+    (let [ri ((:ensure-read-index ops) state)]
+      {:ri ri :row ((:resolve-capability ops) ri opts)})
+    {:ri nil :row nil}))
+
+(defn query-cross-subnet-capabilities-for
+  "Queries cross-subnet capabilities via mounted `:read-index-ops` or fails visibly with `:datalog-index-unmounted`."
+  [state opts]
+  (let [{:keys [ri out]}
+        (run-ri-query
+         state :query-cross-subnet-capabilities opts
+         #(do {:ok? false :error :datalog-index-unmounted :matches []
+               :denied-diagnostics [{:code :datalog-index-unmounted :reason :datalog-index-unmounted}]
+               :denied-counts {:datalog-index-unmounted 1}}))]
+    {:ri ri :res out}))
+
+(defn query-bounties-for
+  "Queries bounties via mounted `:read-index-ops` or pure native in-memory map scan."
+  [state {:keys [subnet status creator escrowed? scope capability-type caller-subnet subscribed-subnets cross-subnet?] :as opts}]
+  (let [{:keys [ri out]}
+        (run-ri-query
+         state :query-bounties opts
+         (fn []
+           (let [sub-f (some-> subnet str)
+                 st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
+                 cr-f (some-> creator str str/lower-case)
+                 sc-f (when (some? scope) (normalize-bounty-scope scope))
+                 ct-f (normalize-bounty-cap-type capability-type)
+                 csub (some-> caller-subnet str str/trim not-empty)
+                 sset (when (coll? subscribed-subnets) (into #{} (keep #(some-> % str str/trim not-empty)) subscribed-subnets))
+                 priv? (or (true? cross-subnet?) csub sset)]
+             (if (and (some? scope) (nil? sc-f))
+               []
+               (->> (get-in state [:governance :bounties])
+                    (keep (fn [[k e]]
+                            (when (map? e)
+                              (let [[s bid] (if (and (vector? k) (= 2 (count k)))
+                                              [(str (first k)) (str (second k))]
+                                              [(str (or (:subnet e) (:subnet-id e) (:bounty/subnet e) "global")) (str k)])
+                                    rs (or (normalize-bounty-scope (or (:bounty/scope e) (:scope e))) :subnet-only)
+                                    st (or (:bounty/status e) (:status e) :open)
+                                    cr (some-> (or (:bounty/creator e) (:creator e)) str str/lower-case)
+                                    ct (normalize-bounty-cap-type (or (:bounty/capability-type e) (:capability-type e)))
+                                    esc? (boolean (if (contains? e :escrowed?) (:escrowed? e)
+                                                      (or (get (:bounty-escrows state) [s bid]) (get (:bounty-escrows state) bid))))]
+                                (when (and (or (nil? sub-f) (= s sub-f)) (or (nil? st-f) (= st st-f))
+                                           (or (nil? cr-f) (= cr cr-f)) (or (nil? escrowed?) (= esc? (boolean escrowed?)))
+                                           (or (nil? sc-f) (= rs sc-f)) (or (nil? ct-f) (= ct ct-f))
+                                           (or (not priv?) (= :global rs) (= s csub) (and sset (sset s))))
+                                  (cond-> {:bounty/key [s bid] :bounty/id bid :bounty/subnet s :bounty/status st
+                                           :bounty/amount (long (or (:bounty/amount e) (:amount e) 0))
+                                           :bounty/escrowed? esc? :bounty/scope rs}
+                                    cr (assoc :bounty/creator cr)
+                                    ct (assoc :bounty/capability-type ct)
+                                    (integer? (:bounty/capability-seq e)) (assoc :bounty/capability-seq (long (:bounty/capability-seq e)))))))))
+                    (sort-by :bounty/key)
+                    vec)))))]
+    {:ri ri :rows out}))
+
+(defn exec-datalog-query-for
+  "Runs a local Datalog query via mounted `:read-index-ops` or fails visibly with `:datalog-index-unmounted`."
+  [state q]
+  (let [{:keys [ri out]}
+        (run-ri-query
+         state :exec-datalog-query q
+         #(do {:ok? false :error :datalog-index-unmounted
+               :detail "Local Datalog read-index adapter is not mounted"}))]
+    {:ri ri :res out}))
+
+(defn hydrate-telemetry-digests-for
+  "Projects telemetry digest bundles into `:read-index` via mounted `:read-index-ops`; no-op when unmounted."
+  [state bundles]
+  (if-let [ops (resolve-read-index-ops state)]
+    (assoc state :read-index
+           (-> ((:ensure-read-index ops) state)
+               ((:hydrate-telemetry-digests ops) bundles)
+               ((:with-source-refs ops) state)))
+    state))
 
 (defn effective-signaling-burn-floor
   "Computes the effective signaling burn floor for P2P signaling envelopes."
@@ -308,9 +543,10 @@
   "Reverse lookup returning canonical petname bound to `(normalize-pubkey-hex pubkey)`, or nil."
   [state pubkey]
   (when-let [norm-pub (normalize-pubkey-hex pubkey)]
-    (let [ri (:read-index state)]
-      (if (and (map? ri) (read-index/source-refs-fresh? ri state))
-        (read-index/query-petname-by-pubkey ri norm-pub)
+    (let [ri (:read-index state)
+          ops (resolve-read-index-ops state)]
+      (if (and ops (map? ri) ((:source-refs-fresh? ops) ri state))
+        ((:query-petname-by-pubkey ops) ri norm-pub)
         (some (fn [[p k]] (when (= (normalize-pubkey-hex k) norm-pub) p)) (:petnames state))))))
 
 (defn petname->pubkey

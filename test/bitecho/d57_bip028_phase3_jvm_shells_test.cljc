@@ -1,7 +1,8 @@
 (ns bitecho.d57-bip028-phase3-jvm-shells-test
   "BIP-028 Phase 3 (JVM Shells + Layer 2 Telemetry + 60s CAS-Retry Instrumentation + CI Atom Inventory):
    Strict-TDD generative and static/lifecycle contract tests."
-  (:require [bitecho.state.root :as state-root]
+  (:require [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -375,9 +376,9 @@
              ":statusz payload must include :storage_rpc_metering summary")))))
 
 (deftest test-shared-state-root-swap-transition-and-log-sanitizer
-  (testing "state-root/swap-transition! applies pure [st' res] step cleanly"
+  (testing "kernel-exec/swap-transition! applies pure [st' res] step cleanly"
     (let [a (atom {:n 1})
-          res (state-root/swap-transition! a (fn [st] [(update st :n inc) {:prev (:n st)}]))]
+          res (kernel-exec/swap-transition! a (fn [st] [(update st :n inc) {:prev (:n st)}]))]
       (is (= {:n 2} @a))
       (is (= {:prev 1} res))))
   (testing "status-core/sanitize-log-payload strips raw byte arrays into keyword or string metadata maps"

@@ -437,7 +437,7 @@
             (hydrate-browser-kem-member-keys! na)
             (hydrate-browser-live-mldsa65! na)
             (when (map? (:kem-member-keys @na))
-              (let [plan (state-root/swap-transition!
+              (let [plan (kernel-exec/swap-transition!
                           na
                           (fn [curr]
                             (let [p (hub-msg/plan-keybox-boot-hydration (:light-state curr)
@@ -483,7 +483,7 @@
                                            (not= (get-in loaded [:light-state :network-genesis-cid])
                                                  (get-in clean-loaded [:light-state :network-genesis-cid]))))
                 reconciled?
-                (state-root/swap-transition!
+                (kernel-exec/swap-transition!
                  node-atom
                  (fn [curr]
                    (let [curr-kp (:keypair curr)
@@ -1041,7 +1041,7 @@
                     (inc-ls-diag! node-atom :webrtc-to-http-fallback)
                     (emit-diagnose-event! node-atom (assoc diag :kind :webrtc-to-http-fallback)))
                   (when (:poll? gate-res)
-                    (let [prev (state-root/swap-transition!
+                    (let [prev (kernel-exec/swap-transition!
                                 node-atom
                                 (fn [st] [(assoc-in st [:relay-poll :polling?] true) (:relay-poll st)]))]
                       (when-not (:polling? prev)
@@ -1634,7 +1634,7 @@
    executing effects outside `swap!`, and notifying UI listeners on lifecycle/diagnostic changes."
   [node-atom peer-id event effect-handler-fn]
   (when node-atom
-    (let [effs (state-root/swap-transition!
+    (let [effs (kernel-exec/swap-transition!
                 node-atom
                 (fn [curr]
                   (let [mesh0 (or (:mesh-conns curr) (browser/initial-mesh-conns-state))
@@ -1949,7 +1949,7 @@
                                            :dial-peer-key peer-pk
                                            :session-id sid
                                            :generation my-gen}
-                                effs (state-root/swap-transition!
+                                effs (kernel-exec/swap-transition!
                                       node-atom
                                       (fn [st]
                                         (let [cur (or (:p2p-channels st) {})
@@ -2052,7 +2052,7 @@
                         (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                         (when (deref-safe node-atom)
                           (inc-ls-diag! node-atom :wire-rpc-timeout)
-                          (let [redial? (state-root/swap-transition!
+                          (let [redial? (kernel-exec/swap-transition!
                                          browser-runtime-atom
                                          (fn [rt]
                                            (let [res (browser/record-peer-rpc-timeout
@@ -2139,7 +2139,7 @@
                                   (fn [outcome]
                                     (let [iso-ts (.toISOString (js/Date.))
                                           now-ms (.now js/Date)
-                                          proj (state-root/swap-transition!
+                                          proj (kernel-exec/swap-transition!
                                                 node-atom
                                                 #(let [p (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
                                                    [(:node p) p]))]
@@ -2356,7 +2356,7 @@
 (defn- dispatch-redial-event!
   [node-atom ev dial-validator-fn]
   (let [vis-str (if (and (exists? js/document) (= (.-visibilityState js/document) "hidden")) "hidden" "visible")
-        effs (state-root/swap-transition!
+        effs (kernel-exec/swap-transition!
               node-atom
               (fn [st]
                 (let [r0 (or (:redial-state st)
@@ -4863,7 +4863,7 @@
             dispatch!
             (fn dispatch! [ev]
               (doseq [eff (rt-adapter/step-atom-in! browser-runtime-atom [:updater] #(state-root/reduce-light-update-tick % ev))]
-                (state-root/dispatch-updater-effect! eff updater-io dispatch!)))
+                (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))
             t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 5000)
             iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
         (fn []
@@ -5452,7 +5452,7 @@
     (let [node @na
           guard-and-commit!
           (fn [candidate fallback-to-existing?]
-            (let [chk (state-root/swap-transition!
+            (let [chk (kernel-exec/swap-transition!
                        na
                        (fn [curr]
                          (let [c (browser/guard-browser-live-mldsa65-node
@@ -6396,7 +6396,7 @@
                                           :done? false})]
                          (letfn [(finish! [res-obj]
                                    (let [was-done?
-                                         (state-root/swap-transition!
+                                         (kernel-exec/swap-transition!
                                           browser-runtime-atom
                                           (fn [rt]
                                             (let [cur (get-in rt [:artifact-fetches fetch-id])]
@@ -6406,7 +6406,7 @@
                                        (resolve res-obj))))
                                  (record-pool-event! [ev]
                                    (let [effs
-                                         (state-root/swap-transition!
+                                         (kernel-exec/swap-transition!
                                           browser-runtime-atom
                                           (fn [rt]
                                             (if-let [cur (get-in rt [:artifact-fetches fetch-id])]

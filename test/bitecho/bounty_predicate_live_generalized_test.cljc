@@ -7,8 +7,8 @@
       burn floor `tau >= configured-bps`, and failing closed on cross-bounty replay).
    2. `light_node/core` generalized `bounty-create` / `bounty-settle`, capability projection
       + `read-index/query-bounties`, CLI (`cli.cljc`/`args.cljc`), and MCP `bitecho_escrow`."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
+  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [bitecho.basalt.core :as basalt]
@@ -19,6 +19,7 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
@@ -29,6 +30,8 @@
             [clojure.string :as str]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
 
 (def ^:private dsa-prov (pqc/default-mldsa65-provider))
 

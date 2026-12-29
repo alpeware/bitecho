@@ -583,7 +583,7 @@
     (let [path-key (str state-file)
           step-writer!
           (fn [ev]
-            (state-root/swap-transition!
+            (kernel-exec/swap-transition!
              jvm-light-runtime-atom
              (fn [rt]
                (let [[wst' effs] (snap/transition-writer
@@ -725,21 +725,18 @@
     ([state-dir state-atom eff-verb cmd-map relay-urls rpc-opts]
      (let [urls (or (seq relay-urls)
                     (seq (remove str/blank? [(get cmd-map "relay_url") (get cmd-map "relay")])))
-           raw-cid (or (get cmd-map "cid") (:cid cmd-map))
+           raw-cid (schema/kget cmd-map "cid" :cid)
            explicit-cid (when (not (str/blank? (str raw-cid)))
                           (str/lower-case (str/trim (str raw-cid))))
-           local-only? (boolean (or (true? (get cmd-map "local_only"))
-                                    (true? (get cmd-map "local-only"))
-                                    (true? (:local-only cmd-map))
-                                    (true? (:local-only? cmd-map))))
+           local-only? (true? (schema/kget cmd-map "local_only" "local-only" :local-only :local-only?))
            sync-plan (when (= eff-verb "artifact-get")
                        (hub-storage/plan-artifact-get-pointer-sync @state-atom cmd-map (boolean (seq urls))))
-           req-path (or (get cmd-map "path") (:path cmd-map))
+           req-path (schema/kget cmd-map "path" :path)
            norm-path (when (not (str/blank? (str req-path)))
                        (let [p (str/replace (str/trim (str req-path)) #"^/+" "")]
                          (when-not (str/blank? p) p)))
-           req-sub (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
-                            (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri))
+           req-sub (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id)
+                            (:subnet-id @state-atom) config/default-network-uri))
            cached-ptr-cid (when (and (= eff-verb "artifact-get") (nil? explicit-cid))
                             (or (when norm-path
                                   (get-in @state-atom [:artifact-pointers [req-sub norm-path] :pointer/target]))
@@ -815,11 +812,8 @@
                             chain-cids)
                     st)]
        (if (and sync-attempted?
-                (let [req-path (or (get cmd-map "path") (:path cmd-map))
-                      norm-path (when req-path (str/replace (str/trim (str req-path)) #"^/+" ""))
-                      req-sub (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
-                                       (:subnet-id cmd-map) (:subnet-id hyd-st) config/default-network-uri))
-                      tcid (when norm-path (get-in hyd-st [:artifact-pointers [req-sub norm-path] :pointer/target]))]
+                norm-path
+                (let [tcid (get-in hyd-st [:artifact-pointers [req-sub norm-path] :pointer/target])]
                   (and tcid (or (get-in hyd-st [:artifact-blobs tcid])
                                 (get-in hyd-st [:blobs tcid])))))
          (vary-meta hyd-st assoc :bitecho/sync-completed? true)
@@ -2094,7 +2088,7 @@
   "BIP-028 Phase 3: Bounded FIFO (max 512) admission into light-node `peer-ice-pwds`."
   [pwds-atom ufrag pwd owner state-atom]
   (when pwds-atom
-    (doseq [d (state-root/swap-transition!
+    (doseq [d (kernel-exec/swap-transition!
                pwds-atom
                #(core-infra/put-bounded-peer-ice-pwd % ufrag pwd owner 512))]
       (when (and state-atom (:reason d))
@@ -2766,46 +2760,29 @@
 (defn- normalize-ctl-request-map
   "Normalizes a control server request map, translating {\"argv\": [...]} into a command map."
   [req-map]
-  (if (and (map? req-map) (sequential? (or (get req-map "argv") (:argv req-map))))
-    (let [raw-tokens (mapv str (or (get req-map "argv") (:argv req-map)))
+  (if-let [argv (let [a (schema/kget req-map "argv" :argv)] (when (sequential? a) a))]
+    (let [raw-tokens (mapv str argv)
           global-valued #{"--state-dir" "--bootstrap" "--port" "--control-port"
                           "--ice-ufrag" "--ice-pwd" "--events-out" "--cmd-file" "--transport"}
           global-bool #{"--auto-sync" "--no-auto-sync" "--autonomous"
                         "--auto-register-home-set" "--no-auto-register-home-set"}
-          cleaned (loop [in (vec raw-tokens)
-                         out []]
-                    (if (empty? in)
-                      out
-                      (let [t (first in)]
-                        (cond
-                          (and (empty? out) (contains? #{"light-node" "ctl"} t))
-                          (recur (vec (rest in)) out)
-
-                          (contains? global-valued t)
-                          (recur (vec (drop 2 in)) out)
-
-                          (contains? global-bool t)
-                          (recur (vec (rest in)) out)
-
-                          :else
-                          (recur (vec (rest in)) (conj out t))))))
+          cleaned (loop [in raw-tokens out []]
+                    (if-let [t (first in)]
+                      (cond
+                        (or (and (empty? out) (#{"light-node" "ctl"} t)) (global-bool t)) (recur (rest in) out)
+                        (global-valued t) (recur (drop 2 in) out)
+                        :else (recur (rest in) (conj out t)))
+                      out))
           subverb (first cleaned)
           subargs (vec (rest cleaned))]
       (cond
-        (or (nil? subverb) (str/blank? subverb))
-        {"error" "missing-subverb"}
-
-        (= subverb "wait-event")
-        (build-one-shot-cmd-map "wait" subargs)
-
+        (not (schema/non-blank-str? subverb)) {"error" "missing-subverb"}
+        (= subverb "wait-event") (build-one-shot-cmd-map "wait" subargs)
         :else
-        (let [sync-flag? (or (light-args/has-bool-flag? raw-tokens "--sync")
-                             (light-args/has-bool-flag? raw-tokens "--auto-sync"))
+        (let [sync-flag? (some #(light-args/has-bool-flag? raw-tokens %) ["--sync" "--auto-sync"])
               m (build-one-shot-cmd-map subverb subargs)]
-          (if (and sync-flag?
-                   (not (contains? m "sync"))
-                   (not (contains? m :sync))
-                   (contains? #{"account" "escrows"} (get m "cmd")))
+          (if (and sync-flag? (not (contains? m "sync")) (not (contains? m :sync))
+                   (#{"account" "escrows"} (get m "cmd")))
             (assoc m "sync" true)
             m))))
     req-map))
@@ -2916,8 +2893,8 @@
 
                                             :else
                                             (let [raw-res (locking cmd-lock (handle-serve-line! cmd-map ctx))
-                                                  sid (when (map? raw-res) (or (get raw-res "session_id") (:session-id raw-res)))
-                                                  explicit-wait (or (get cmd-map "wait_open_ms") (get cmd-map "wait-open-ms") (:wait-open-ms cmd-map))
+                                                  sid (schema/kget raw-res "session_id" :session-id)
+                                                  explicit-wait (schema/kget cmd-map "wait_open_ms" "wait-open-ms" :wait-open-ms)
                                                   live-net? (and (:conn-atom ctx) (connection-live? @(:conn-atom ctx) @state-atom))
                                                   wait-ms (schema/long0 explicit-wait (if live-net? 3000 0))]
                                               (if (and (= (get cmd-map "cmd") "offer") (true? (get raw-res "ok")) (string? sid))
@@ -2942,13 +2919,15 @@
       (.createContext server "/ctl" handler)
       (.setExecutor server executor)
       (.start server)
-      (let [tmp-file (java.io.File/createTempFile "control-" ".tmp" (io/file state-dir))]
+      (let [tmp-p (.toPath (java.io.File/createTempFile "control-" ".tmp" (io/file state-dir)))
+            ctrl-p (.toPath ctrl-file)
+            cp-opts #(into-array java.nio.file.CopyOption %)]
         (try
-          (Files/write (.toPath tmp-file) (.getBytes (json/write-str ctrl-info) "UTF-8") (into-array java.nio.file.OpenOption []))
-          (try (Files/setPosixFilePermissions (.toPath tmp-file) (PosixFilePermissions/fromString "rw-------")) (catch Exception _ nil))
-          (Files/move (.toPath tmp-file) (.toPath ctrl-file) (into-array java.nio.file.CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+          (Files/write tmp-p (.getBytes (json/write-str ctrl-info) "UTF-8") (into-array java.nio.file.OpenOption []))
+          (try (Files/setPosixFilePermissions tmp-p (PosixFilePermissions/fromString "rw-------")) (catch Exception _ nil))
+          (Files/move tmp-p ctrl-p (cp-opts [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
           (catch Exception _
-            (Files/move (.toPath tmp-file) (.toPath ctrl-file) (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING])))))
+            (Files/move tmp-p ctrl-p (cp-opts [StandardCopyOption/REPLACE_EXISTING])))))
       {:server server
        :port actual-port
        :token token
@@ -3583,7 +3562,7 @@
                                  (:kem-member-keys identity)))
                     (future
                       (try
-                        (let [plan (state-root/swap-transition!
+                        (let [plan (kernel-exec/swap-transition!
                                     state-atom
                                     (fn [st]
                                       (let [p (hub-msg/plan-keybox-boot-hydration st {:now-ms (System/currentTimeMillis)})]

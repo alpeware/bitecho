@@ -18,7 +18,6 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.datalog :as read-index]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
@@ -26,8 +25,7 @@
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
             [clojure.edn :as edn]
-            [clojure.string :as str]
-            [datalog.query :as dq]))
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Delivery Telemetry Constants, Status & Actionable Event Queue / Wait
@@ -385,23 +383,16 @@
         block? (or (true? (get cmd-map "block"))
                    (true? (:block cmd-map))
                    (= (get cmd-map "block") "true"))
-        non-destructive? (or (contains? cmd-map "cursor")
-                             (contains? cmd-map :cursor)
-                             (true? (get cmd-map "non_destructive"))
-                             (true? (:non-destructive cmd-map)))
-        req-cursor (when-let [c (or (get cmd-map "cursor") (:cursor cmd-map))]
-                     (common/parse-long-safe c nil))
-        min-seq (when-let [ms (or (get cmd-map "min_seq") (get cmd-map "min-seq") (:min-seq cmd-map))]
-                  (common/parse-long-safe ms nil))
-        min-bseq (when-let [mb (or (get cmd-map "min_broadcast_seq") (get cmd-map "min-broadcast-seq") (:min-broadcast-seq cmd-map))]
-                   (common/parse-long-safe mb nil))
-        sub-filter (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet cmd-map))
-        sid-filter (or (get cmd-map "session_id") (get cmd-map "session-id") (:session-id cmd-map))
-        after-ts (when-let [at (or (get cmd-map "after_ts") (get cmd-map "after-ts") (:after-ts cmd-map))]
-                   (common/parse-long-safe at nil))
-        until-ev (let [ue (or (get cmd-map "until_event") (get cmd-map "until-event") (:until-event cmd-map))]
-                   (when (and (string? ue) (not (str/blank? ue)))
-                     (str/trim ue)))
+        non-destructive? (or (contains? cmd-map "cursor") (contains? cmd-map :cursor)
+                             (true? (common/kget cmd-map "non_destructive" :non-destructive)))
+        req-cursor (some-> (common/kget cmd-map "cursor" :cursor) (common/parse-long-safe nil))
+        min-seq (some-> (common/kget cmd-map "min_seq" "min-seq" :min-seq) (common/parse-long-safe nil))
+        min-bseq (some-> (common/kget cmd-map "min_broadcast_seq" "min-broadcast-seq" :min-broadcast-seq) (common/parse-long-safe nil))
+        sub-filter (common/kget cmd-map "subnet_id" "subnet-id" :subnet-id :subnet)
+        sid-filter (common/kget cmd-map "session_id" "session-id" :session-id)
+        after-ts (some-> (common/kget cmd-map "after_ts" "after-ts" :after-ts) (common/parse-long-safe nil))
+        until-ev (when-let [ue (common/kget cmd-map "until_event" "until-event" :until-event)]
+                   (when (and (string? ue) (not (str/blank? ue))) (str/trim ue)))
         net-uri (or (:network-uri state)
                     (config/resolve-network-uri (:bootstrap state))
                     "devnet.bitecho.org")
@@ -488,8 +479,7 @@
 (defn exec-puzzle-eval
   "Evaluates an SCI puzzle behind the `#9` isolated fuel-bounded executor boundary."
   [state cmd-map]
-  (let [src (or (get cmd-map "puzzle_source") (get cmd-map "puzzle-source")
-                (:puzzle_source cmd-map) (:puzzle-source cmd-map))]
+  (let [src (common/kget cmd-map "puzzle_source" "puzzle-source" :puzzle_source :puzzle-source)]
     (cond
       (or (nil? src) (and (string? src) (str/blank? src)))
       {:state state :response {"ok" false "error" "missing-puzzle-source"} :net-envelopes [] :stdout-events []}
@@ -498,51 +488,30 @@
       {:state state :response {"ok" false "error" "sci-runtime-not-loaded"} :net-envelopes [] :stdout-events []}
 
       :else
-      (let [raw-sol (or (get cmd-map "solution") (:solution cmd-map))
+      (let [raw-sol (common/kget cmd-map "solution" :solution)
             solution (if (some? raw-sol) (common/parse-structured-arg raw-sol) {})
-            amount (long (or (get cmd-map "amount") (:amount cmd-map) 1000))
-            raw-payer (or (get cmd-map "payer") (:payer cmd-map))
+            amount (long (or (common/kget cmd-map "amount" :amount) 1000))
+            raw-payer (common/kget cmd-map "payer" :payer)
             payer (if raw-payer
                     (or (:pubkey (common/resolve-counterparty state raw-payer)) raw-payer)
                     (or (:pubkey state) "0000000000000000000000000000000000000000000000000000000000000000"))
-            raw-recv (or (get cmd-map "receiver") (get cmd-map "recipient")
-                         (:receiver cmd-map) (:recipient cmd-map))
+            raw-recv (common/kget cmd-map "receiver" "recipient" :receiver :recipient)
             receiver (if raw-recv
                        (or (:pubkey (common/resolve-counterparty state raw-recv)) raw-recv)
                        (or (:pubkey state) "1111111111111111111111111111111111111111111111111111111111111111"))
-            raw-dh (or (get cmd-map "deliverable_hash") (get cmd-map "deliverable-hash")
-                       (:deliverable_hash cmd-map) (:deliverable-hash cmd-map))
+            raw-dh (common/kget cmd-map "deliverable_hash" "deliverable-hash" :deliverable_hash :deliverable-hash)
             src-cid (puzzle/puzzle-cid (str src))
-            puzzle-hash (or (get cmd-map "puzzle_hash") (get cmd-map "puzzle-hash")
-                            (:puzzle_hash cmd-map) (:puzzle-hash cmd-map)
-                            src-cid)
+            puzzle-hash (or (common/kget cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash) src-cid)
             d-hash (or raw-dh puzzle-hash)
-            to-epoch (long (or (get cmd-map "timeout_epoch") (get cmd-map "timeout-epoch")
-                               (get cmd-map "expires_epoch") (get cmd-map "expires-epoch")
-                               (:timeout_epoch cmd-map) (:timeout-epoch cmd-map)
-                               100))
-            epoch (long (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch state) 1))
-            intent-id (str (or (get cmd-map "intent_id") (get cmd-map "intent-id")
-                               (get cmd-map "escrow_id") (get cmd-map "escrow-id")
-                               (:intent_id cmd-map) (:intent-id cmd-map)
-                               "eval-intent"))
-            env-ctx {:amount amount
-                     :receiver receiver
-                     :payer payer
-                     :deliverable-hash d-hash
-                     :puzzle-hash puzzle-hash
-                     :timeout-epoch to-epoch
-                     :epoch epoch
-                     :escrow-id intent-id}
-            fuel-budget (long (or (common/parse-long-safe (or (get cmd-map "fuel_budget")
-                                                              (get cmd-map "fuel-budget")
-                                                              (get cmd-map "max_steps")
-                                                              (get cmd-map "max-steps")
-                                                              (:fuel_budget cmd-map)
-                                                              (:fuel-budget cmd-map)
-                                                              (:max_steps cmd-map)
-                                                              (:max-steps cmd-map))
-                                                          nil)
+            to-epoch (long (or (common/kget cmd-map "timeout_epoch" "timeout-epoch" "expires_epoch" "expires-epoch" :timeout_epoch :timeout-epoch) 100))
+            epoch (long (or (common/kget cmd-map "epoch" :epoch) (:epoch state) 1))
+            intent-id (str (or (common/kget cmd-map "intent_id" "intent-id" "escrow_id" "escrow-id" :intent_id :intent-id) "eval-intent"))
+            env-ctx {:amount amount :receiver receiver :payer payer :deliverable-hash d-hash
+                     :puzzle-hash puzzle-hash :timeout-epoch to-epoch :epoch epoch :escrow-id intent-id}
+            fuel-budget (long (or (common/parse-long-safe
+                                   (common/kget cmd-map "fuel_budget" "fuel-budget" "max_steps" "max-steps"
+                                                :fuel_budget :fuel-budget :max_steps :max-steps)
+                                   nil)
                                   executor/default-fuel-budget))
             req (executor/make-exec-request
                  {:behavior-cid puzzle-hash
@@ -579,31 +548,16 @@
 (defn prepare-statusz-query
   "Pure Sans-IO pre-flight normalizer for `ctl statusz` CLI queries."
   [state cmd-map opts]
-  (let [raw-url (or (get cmd-map "relay_url")
-                    (get cmd-map "relay-url")
-                    (:relay-url cmd-map)
+  (let [raw-url (or (common/kget cmd-map "relay_url" "relay-url" :relay-url)
                     (:relay-url opts)
                     (get-in state [:bootstrap :relay-url])
                     (get-in state [:bootstrap :relay :url])
                     "https://ns1.bitecho.org")
-        http-url (when (and (string? raw-url) (not (str/blank? raw-url)))
-                   (str/trim raw-url))
-        raw-peer (or (get cmd-map "peer")
-                     (get cmd-map "node_id")
-                     (:peer cmd-map)
-                     (:node-id cmd-map)
-                     (:node-id opts))
-        node-id (when (and (some? raw-peer) (not (str/blank? (str raw-peer))))
-                  (str/trim (str raw-peer)))
-        relay-only? (boolean (or (get cmd-map "relay_only")
-                                 (get cmd-map "relay-only")
-                                 (:relay-only? cmd-map)
-                                 (:relay-only? opts)))
-        raw-tms (or (get cmd-map "timeout_ms")
-                    (get cmd-map "timeout-ms")
-                    (:timeout-ms cmd-map)
-                    (:timeout-ms opts)
-                    5000)
+        http-url (when (and (string? raw-url) (not (str/blank? raw-url))) (str/trim raw-url))
+        raw-peer (or (common/kget cmd-map "peer" "node_id" :peer :node-id) (:node-id opts))
+        node-id (when (and (some? raw-peer) (not (str/blank? (str raw-peer)))) (str/trim (str raw-peer)))
+        relay-only? (boolean (or (common/kget cmd-map "relay_only" "relay-only" :relay-only?) (:relay-only? opts)))
+        raw-tms (or (common/kget cmd-map "timeout_ms" "timeout-ms" :timeout-ms) (:timeout-ms opts) 5000)
         timeout-ms (long (max 500 (if (number? raw-tms) raw-tms 5000)))]
     (cond-> {:http-url http-url
              :relay-only? relay-only?
@@ -733,9 +687,7 @@
   "BIP-037 Wave 4 §B #5 & Wave 5 §C #6: Protocol introspection verb."
   [state effective-map]
   (let [sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
-        caps (if (and (:read-index state) (map? (:read-index state)))
-               (read-index/query-capabilities (:read-index state) (cond-> {} sub-filter (assoc :subnet (str sub-filter))))
-               [])
+        caps (:rows (common/query-capabilities-for state (cond-> {} sub-filter (assoc :subnet (str sub-filter)))))
         b-cid (or (executor/normalize-cid64 (:behavior-cid state))
                   (executor/compute-behavior-cid {:runtime-role :light-node
                                                   :version config/version
@@ -875,15 +827,17 @@
                         :detail (or (:detail parsed) "edn-parse-failed")}]
              :net-envelopes []
              :stdout-events []}
-            (let [ri (read-index/ensure-read-index state)
-                  st-with-ri (assoc state :read-index ri)
-                  qres (try
-                         (dq/q (:db ri) (:q parsed) {:allow-partial? true
-                                                     :allow-full-scan? true})
-                         (catch #?(:clj Exception :cljs :default) e
-                           {:ok? false
-                            :error :datalog-query-failed
-                            :detail #?(:clj (.getMessage e) :cljs (.-message e))}))]
+            (let [{:keys [ri res]} (try
+                                     (common/exec-datalog-query-for state (:q parsed))
+                                     (catch #?(:clj Exception :cljs :default) e
+                                       {:ri (:read-index state)
+                                        :res {:ok? false
+                                              :error :datalog-query-failed
+                                              :detail #?(:clj (.getMessage e) :cljs (.-message e))}}))
+                  st-with-ri (if (and ri (not (identical? ri (:read-index state))))
+                               (assoc state :read-index ri)
+                               state)
+                  qres res]
               (if (:ok? qres)
                 (let [rows (datalog-val->json (:results qres))]
                   {:state st-with-ri
@@ -936,43 +890,30 @@
                        state)]
       (if (empty? bundles)
         {:state st-skipped :indexed-count 0 :skipped-count skipped}
-        (let [ri0 (read-index/ensure-read-index st-skipped)
-              ri1 (-> ri0
-                      (read-index/hydrate-telemetry-digests bundles)
-                      (read-index/with-source-refs st-skipped))]
-          {:state (assoc st-skipped :read-index ri1)
-           :indexed-count indexed-count
-           :skipped-count skipped})))))
+        {:state (common/hydrate-telemetry-digests-for st-skipped bundles)
+         :indexed-count indexed-count
+         :skipped-count skipped}))))
 
 (defn exec-telemetry-reconstruct
   "BIP-050 Wave 2 (`W2.5`) + Wave 11C: Pure Sans-IO bounded archival telemetry reconstruction
    with non-ephemeral derived `clj-datalog` `:telemetry/*` hydration."
   [state cmd-map]
-  (let [raw-sub (or (get cmd-map "subnet_id")
-                    (get cmd-map "subnet")
-                    (:subnet-id cmd-map)
-                    (:subnet cmd-map)
-                    (:subnet-id state)
-                    "devnet.bitecho.org")
+  (let [raw-sub (or (common/kget cmd-map "subnet_id" "subnet" :subnet-id :subnet) (:subnet-id state) "devnet.bitecho.org")
         norm-sub (sb/normalize-subnet-id raw-sub)
-        raw-head (or (get cmd-map "head_cid") (:head-cid cmd-map))
+        raw-head (common/kget cmd-map "head_cid" :head-cid)
         head-cid (when (string? raw-head) (str/lower-case (str/trim raw-head)))
-        raw-rpk (or (get cmd-map "reader_pubkey") (:reader-pubkey cmd-map))
+        raw-rpk (common/kget cmd-map "reader_pubkey" :reader-pubkey)
         norm-rpk (when (string? raw-rpk) (str/lower-case (str/trim raw-rpk)))
-        reader (or (get cmd-map "reader")
-                   (:reader cmd-map)
+        reader (or (common/kget cmd-map "reader" :reader)
                    (get-in state [:kem-member-keys :reader])
-                   (get state :kem-member-keys))
-        ent (or (get cmd-map "reader_entitlement") (:reader-entitlement cmd-map))
-        proof (or (get cmd-map "archival_proof") (:archival-proof cmd-map))
-        ep-raw (or (get cmd-map "key_epoch")
-                   (:key-epoch cmd-map)
-                   (get-in proof [:epoch-keybox :key-epoch])
-                   1)
+                   (:kem-member-keys state))
+        ent (common/kget cmd-map "reader_entitlement" :reader-entitlement)
+        proof (common/kget cmd-map "archival_proof" :archival-proof)
+        ep-raw (or (common/kget cmd-map "key_epoch" :key-epoch) (get-in proof [:epoch-keybox :key-epoch]) 1)
         ep (if (integer? ep-raw) (long ep-raw) 1)
-        max-raw (or (get cmd-map "max_snapshots") (:max-snapshots cmd-map) tarchive/max-range-snapshots)
+        max-raw (or (common/kget cmd-map "max_snapshots" :max-snapshots) tarchive/max-range-snapshots)
         max-snaps (if (integer? max-raw) (long max-raw) tarchive/max-range-snapshots)
-        skip-w? (true? (or (get cmd-map "skip_witness_verify") (:skip-witness-verify cmd-map)))
+        skip-w? (true? (common/kget cmd-map "skip_witness_verify" :skip-witness-verify))
         ephemeral? (true? (:ephemeral-node? state))
         arch-kboxes (when-not ephemeral? (:archival-keyboxes state))
         sub-pol (or (get-in state [:subnet-policies norm-sub])

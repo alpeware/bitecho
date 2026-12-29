@@ -1176,7 +1176,7 @@
             _ (when-not (contains? @light-state-writers-atom path-key)
                 (swap! light-state-writers-atom assoc path-key (snap/init-writer-state {:node-id "light-node"})))
             writer-atom (cursor process-runtime-atom [:writers path-key])
-            step-writer! #(state-root/swap-transition! writer-atom (fn [w] (snap/transition-writer w %)))
+            step-writer! #(kernel-exec/swap-transition! writer-atom (fn [w] (snap/transition-writer w %)))
             run-writer!
             (fn run-writer! [effects]
               (kernel-exec/exec-writer-effects!
@@ -1185,7 +1185,7 @@
                 (fn [{:keys [generation epoch payload]}]
                   (js/setImmediate
                    (fn []
-                     (let [acq-res (state-root/swap-transition!
+                     (let [acq-res (kernel-exec/swap-transition!
                                     light-snapshot-scratch-guard-atom
                                     (fn [g]
                                       (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
@@ -4099,46 +4099,34 @@
             :set-staged-bytes! #(reset! staged-bytes-atom %)
             :on-blob-error! (fn [{:keys [cid url status error]}]
                               (emit-json-line! {"event" "auto-update-diagnose" "reason" "fetch-bundle-blob-failed"
-                                                "cid" cid "url" url "status" status "error" error}
-                                               events-out))
+                                                "cid" cid "url" url "status" status "error" error} events-out))
             :stage-bundle! (fn [eff]
-                             (let [bs (or (:bytes eff) @staged-bytes-atom)]
-                               (when (and bundle-path bs)
-                                 (reset! staged-bytes-atom bs)
-                                 (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
-                                                   bundle-path ".bitecho-update-" (:cid eff) bs
-                                                   #(emit-json-line! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.-message %)} events-out))]
-                                   (reset! staged-path-atom tmp-p)
-                                   (reset! stage-write-promise-atom wp)))))
-            :atomic-swap! (fn [eff dispatch!]
+                             (when-let [bs (and bundle-path (or (:bytes eff) @staged-bytes-atom))]
+                               (reset! staged-bytes-atom bs)
+                               (let [[tmp-p wp] (node-shell/stage-node-update-bundle!
+                                                 bundle-path ".bitecho-update-" (:cid eff) bs
+                                                 #(emit-json-line! {"event" "auto-update-diagnose" "reason" "stage-write-failed" "detail" (.-message %)} events-out))]
+                                 (reset! staged-path-atom tmp-p)
+                                 (reset! stage-write-promise-atom wp))))
+            :atomic-swap! (fn [{:keys [generation cid]} dispatch!]
                             (node-shell/execute-node-update-swap!
                              {:bundle-path bundle-path :tmp-p @staged-path-atom :write-p @stage-write-promise-atom
-                              :gen (:generation eff) :cid (:cid eff)
-                              :active-tr (or (:manifest (verify-node-boot-trusted-root! opts))
-                                             state-root/bundled-trusted-root-manifest)
+                              :gen generation :cid cid
+                              :active-tr (or (:manifest (verify-node-boot-trusted-root! opts)) state-root/bundled-trusted-root-manifest)
                               :check-args ["--help"] :check-timeout-ms 10000
                               :check-ok-fn (fn [err _ _] (nil? err))
-                              :on-trust-fail! (fn [err-k]
-                                                (inc-diag! err-k)
-                                                (emit-json-line! {"event" "auto-update-diagnose" "reason" (name err-k) "preserve_active" true "preserve_lkg" true} events-out))
-                              :on-applied! (fn [cid]
-                                             (when save-state-fn! (save-state-fn!))
-                                             (when stop-all! (stop-all!))
-                                             (emit-json-line! {"event" "auto-update-applied" "cid" cid "restarting" true} events-out))
+                              :on-trust-fail! #(do (inc-diag! %) (emit-json-line! {"event" "auto-update-diagnose" "reason" (name %) "preserve_active" true "preserve_lkg" true} events-out))
+                              :on-applied! #(do (when save-state-fn! (save-state-fn!)) (when stop-all! (stop-all!)) (emit-json-line! {"event" "auto-update-applied" "cid" % "restarting" true} events-out))
                               :on-swap-fail! #(emit-json-line! {"event" "auto-update-diagnose" "reason" "atomic-swap-failed" "detail" (.-message %)} events-out)
                               :dispatch! dispatch!}))
             :restore-lkg! (fn [eff]
-                            (when-let [tmp-p @staged-path-atom]
-                              (-> (.unlink node-fsp tmp-p) (.catch (fn [_] nil))))
+                            (when-let [tmp-p @staged-path-atom] (-> (.unlink node-fsp tmp-p) (.catch (fn [_] nil))))
                             (emit-json-line! {"event" "auto-update-rolled-back" "lkg_version" (:lkg-version eff) "lkg_cid" (:lkg-cid eff)} events-out))
-            :on-diagnose! (fn [eff]
-                            (emit-json-line! {"event" "auto-update-diagnose" "reason" (name (or (:reason eff) :unknown)) "cause" (when (:cause eff) (name (:cause eff)))} events-out))
-            :on-obs-record! (fn [eff]
-                              (emit-json-line! {"event" "auto-update-obs" "transition" (name (or (get-in eff [:record :data :transition]) :unknown))} events-out))}
+            :on-diagnose! #(emit-json-line! {"event" "auto-update-diagnose" "reason" (name (or (:reason %) :unknown)) "cause" (when (:cause %) (name (:cause %)))} events-out)
+            :on-obs-record! #(emit-json-line! {"event" "auto-update-obs" "transition" (name (or (get-in % [:record :data :transition]) :unknown))} events-out)}
            dispatch! (fn dispatch! [ev]
-                       (let [effs (state-root/swap-transition! updater-atom #(state-root/reduce-light-update-tick % ev))]
-                         (doseq [eff effs]
-                           (state-root/dispatch-updater-effect! eff updater-io dispatch!))))
+                       (doseq [eff (kernel-exec/swap-transition! updater-atom #(state-root/reduce-light-update-tick % ev))]
+                         (kernel-exec/dispatch-updater-effect! eff updater-io dispatch!)))
            t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 15000)
            iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
        (fn []
@@ -4414,7 +4402,7 @@
                                         ev)
                                   reg-entry plugin-rpc/register-plugin-entry-in-gateway
                                   [reg' fx gw-fx]
-                                  (state-root/swap-transition!
+                                  (kernel-exec/swap-transition!
                                    rt-atom
                                    (fn [rt]
                                      (let [cur (or (get-in rt [:plugin-rpc :registry])
@@ -4709,7 +4697,7 @@
             :else
             (let [route-key [(peer-rpc/normalize-pubkey sender) op-kw req-id]
                   [fx wire-dac-diag]
-                  (state-root/swap-transition!
+                  (kernel-exec/swap-transition!
                    runtime-atom
                    (fn [rt]
                      (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
@@ -4796,7 +4784,7 @@
                                                      {:status {:finalized-epoch (:finalized-epoch cur-core) :version (or (:version cur-core) "unknown")}
                                                       :peers (:sessions cur-core)})}))
                             [cfx rt-info gcfx]
-                            (state-root/swap-transition!
+                            (kernel-exec/swap-transition!
                              runtime-atom
                              (fn [rt]
                                (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry {:allow-paid-billing? true}))
@@ -5311,7 +5299,7 @@
                                  (if (and (not (js/isNaN p)) (> (long p) 0)) (long p) 0))
                        graceful-shutdown!
                        (fn []
-                         (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :shutdown}))]
+                         (let [effs (kernel-exec/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :shutdown}))]
                            (when (some #(= :shutdown-cleanup (:op %)) effs)
                              (let [wd (js/setTimeout
                                        (fn []
@@ -5342,12 +5330,12 @@
                              (.on js/process "SIGINT" graceful-shutdown!)
                              (.on js/process "SIGTERM" graceful-shutdown!))
                        drain-queue! (fn drain! []
-                                      (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-complete}))]
+                                      (let [effs (kernel-exec/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-complete}))]
                                         (when-let [line (some #(when (= :process-control-line (:op %)) (:line %)) effs)]
                                           (handle-serve-line! line ctx (fn [_] (drain!))))))
                        enqueue-line! (fn [line]
                                        (when-not (str/blank? line)
-                                         (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-enqueue :line line}))]
+                                         (let [effs (kernel-exec/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-enqueue :line line}))]
                                            (when-let [next-line (some #(when (= :process-control-line (:op %)) (:line %)) effs)]
                                              (handle-serve-line! next-line ctx (fn [_] (drain-queue!)))))))
                        _ (reset! maint-timer

@@ -324,7 +324,7 @@
                      (vswap! attempts inc)
                      (f cur)))]
     (when cas-window-atom
-      (doseq [eff (state-root/swap-transition!
+      (doseq [eff (kernel-exec/swap-transition!
                    cas-window-atom
                    #(state-root/record-cas-retry % (System/currentTimeMillis) @attempts label))]
         (log-mesh-error (str "CAS high contention: " (pr-str eff)) nil)))

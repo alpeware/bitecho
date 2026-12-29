@@ -723,9 +723,7 @@
    (serve-dist-request path ctx :GET))
   ([path ctx method]
    (let [req-headers (or (:headers ctx) (get-in ctx [:req :request/headers]) {})
-         if-match-hdr (first (or (get req-headers :header/if-match)
-                                 (get req-headers "if-match")
-                                 (get req-headers "If-Match")))
+         if-match-hdr (first (some req-headers [:header/if-match "if-match" "If-Match"]))
          parsed (server-shared/parse-dist-request
                  {:raw-path path
                   :query-str (or (:query ctx) (get-in ctx [:req :request/uri :query]))
@@ -1011,10 +1009,8 @@
 (defn- verify-jvm-relay-replication-auth
   [req config endpoint ^bytes body-bytes]
   (let [headers (:request/headers req)
-        rep-hdr (first (or (get headers :header/x-bitecho-relay-replicated)
-                           (get headers "x-bitecho-relay-replicated")))
-        auth-hdr (first (or (get headers :header/x-bitecho-relay-auth)
-                            (get headers "x-bitecho-relay-auth")))
+        rep-hdr (first (or (:header/x-bitecho-relay-replicated headers) (get headers "x-bitecho-relay-replicated")))
+        auth-hdr (first (or (:header/x-bitecho-relay-auth headers) (get headers "x-bitecho-relay-auth")))
         vf (:verify-relay-auth-fn config)]
     (server-shared/verify-relay-replication-auth
      {:replicated-header rep-hdr
@@ -1086,7 +1082,7 @@
    and returns the winning step map. Under JVM `swap!` CAS retries, `f` MUST be strictly pure
    and side-effect-free."
   [a f]
-  (state-root/swap-transition! a (fn [st] (let [r (f st)] [(:state r) r]))))
+  (server-shared/step-atom-pair! a (fn [st] (let [r (f st)] [(:state r) r]))))
 
 (defn- read-jvm-config-blob-utf8
   "Reads an immutable local blob by CID as UTF-8 string for `resolve-public-config-asset-cids-cached`."
@@ -1341,7 +1337,7 @@
 (defn- record-http-env2-metric!
   "Atomically applies a server Envelope v2 metric event to `relay-atom`, returning detailed outcome."
   [relay-atom ev pol]
-  (state-root/swap-transition!
+  (server-shared/step-atom-pair!
    relay-atom
    (fn [st]
      (let [det (server-shared/record-server-env2-metric-detailed (:env2-metrics st) ev pol)]
@@ -1869,7 +1865,7 @@
             (or (= method :GET) (= method :HEAD))
             (let [qparams (parse-query-params (get-in req [:request/uri :query]))
                   req-path (or (get qparams "path") "")
-                  req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
+                  req-subnet (some qparams ["subnet" "subnet_id"])
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))]
               (server-shared/execute-artifact-pointer-get!
                {:inst inst :req-subnet req-subnet :req-path req-path
@@ -1908,7 +1904,7 @@
           (if-not (or (= method :GET) (= method :HEAD))
             (send-http-405! exchange "GET, HEAD")
             (let [query-params (parse-query-params (get-in req [:request/uri :query]))
-                  prefix (or (get query-params "prefix") (get query-params "path_prefix") "")]
+                  prefix (or (some query-params ["prefix" "path_prefix"]) "")]
               (send-http-ok! exchange method "application/json; charset=utf-8"
                              (when-not (= method :HEAD)
                                (json/write-str

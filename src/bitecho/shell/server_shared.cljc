@@ -1078,12 +1078,16 @@
                     "rpc_res_hex" (:rpc-res-hex rpc-out)}
              (:error rpc-res) (assoc "error" (name (:error rpc-res))))}))
 
+(defn- bq-get
+  ([body query k] (or (get body k) (get query k)))
+  ([body query hdr k hk] (or (get body k) (get query k) (hdr hk))))
+
 (defn- parse-relay-pop-inputs
   [body-json query-params hdr]
-  (let [pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
+  (let [pubkey (bq-get body-json query-params hdr "pubkey" "x-bitecho-pubkey")
         raw-poll-epoch (first-present-key body-json query-params hdr ["poll_epoch" "poll-epoch"] "x-bitecho-poll-epoch")
         nonce (or (get body-json "nonce") (hdr "x-bitecho-nonce"))
-        sig (or (get body-json "signature") (get body-json "sig") (hdr "x-bitecho-signature"))
+        sig (or (schema/kget body-json "signature" "sig") (hdr "x-bitecho-signature"))
         query-pop? (boolean (and (map? query-params)
                                  (some #(contains? query-params %)
                                        ["signature" "sig" "nonce" "poll_epoch" "poll-epoch"])))]
@@ -1100,11 +1104,12 @@
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))
         pop (parse-relay-pop-inputs body-json query-params hdr)
-        since-seq (schema/parse-long-safe (first-present-key body-json query-params hdr ["since_seq" "since-seq"] "x-bitecho-since-seq") 0)
-        since-bseq (schema/parse-long-safe (first-present-key body-json query-params hdr ["since_broadcast_seq" "since-broadcast-seq"] "x-bitecho-since-broadcast-seq") 0)
-        raw-wait (first-present-key body-json query-params hdr ["wait_ms" "wait-ms" "timeout_ms" "timeout-ms"] "x-bitecho-wait-ms")
+        fp #(first-present-key body-json query-params hdr %1 %2)
+        since-seq (schema/parse-long-safe (fp ["since_seq" "since-seq"] "x-bitecho-since-seq") 0)
+        since-bseq (schema/parse-long-safe (fp ["since_broadcast_seq" "since-broadcast-seq"] "x-bitecho-since-broadcast-seq") 0)
+        raw-wait (fp ["wait_ms" "wait-ms" "timeout_ms" "timeout-ms"] "x-bitecho-wait-ms")
         parsed-wait (parse-long-strict raw-wait)
-        raw-subs (or (get body-json "subnets") (get query-params "subnets") (hdr "x-bitecho-subnets"))
+        raw-subs (bq-get body-json query-params hdr "subnets" "x-bitecho-subnets")
         subs (let [v (cond
                        (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
                        (schema/non-blank-str? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
@@ -1155,18 +1160,16 @@
   "Pure cross-platform parser for `/relay/v1/chain-state` body, query params, and HTTP headers."
   [{:keys [body-json query-params header-fn]}]
   (let [hdr (or header-fn (constantly nil))
-        ep-raw (or (get body-json "epoch") (get query-params "epoch"))]
-    {:pubkey (or (get body-json "pubkey") (get query-params "pubkey") (hdr "x-bitecho-pubkey"))
-     :nonce (or (get body-json "nonce") (get query-params "nonce"))
-     :op (or (get body-json "op") (get query-params "op"))
-     :signer (or (get body-json "signer") (get query-params "signer") (hdr "x-bitecho-signer"))
-     :sig (or (get body-json "sig") (get body-json "signature") (get query-params "sig") (hdr "x-bitecho-signature"))
+        ep-raw (bq-get body-json query-params "epoch")]
+    {:pubkey (bq-get body-json query-params hdr "pubkey" "x-bitecho-pubkey")
+     :nonce (bq-get body-json query-params "nonce")
+     :op (bq-get body-json query-params "op")
+     :signer (bq-get body-json query-params hdr "signer" "x-bitecho-signer")
+     :sig (or (schema/kget body-json "sig" "signature") (get query-params "sig") (hdr "x-bitecho-signature"))
      :epoch (when (some? ep-raw) (schema/parse-long-safe ep-raw 0))
      :local-only? (contains? #{"true" "1"}
-                             (str/lower-case (str (or (get body-json "local_only")
-                                                      (get body-json "local-only")
-                                                      (get query-params "local_only")
-                                                      (get query-params "local-only")
+                             (str/lower-case (str (or (schema/kget body-json "local_only" "local-only")
+                                                      (schema/kget query-params "local_only" "local-only")
                                                       ""))))}))
 
 (defn parse-directory-route
@@ -1244,25 +1247,21 @@
   "Normalizes WebAuthn/hardware attestation JSON map for `/faucet/v1/{claim,spend-dac}`."
   [raw-att]
   (when (map? raw-att)
-    {:attestation-object-hex (or (get raw-att "attestation_object_hex")
-                                 (get raw-att "attestation-object-hex")
-                                 (get raw-att "attestationObject"))
-     :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
-                               (get raw-att "client-data-hash-hex")
-                               (get raw-att "clientDataHash"))
-     :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
-     :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
-     :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
-     :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))}))
+    {:attestation-object-hex (schema/kget raw-att "attestation_object_hex" "attestation-object-hex" "attestationObject")
+     :client-data-hash-hex (schema/kget raw-att "client_data_hash_hex" "client-data-hash-hex" "clientDataHash")
+     :hw-pubkey (schema/kget raw-att "hw_pubkey" "hw-pubkey")
+     :assertion-sig (schema/kget raw-att "assertion_sig" "assertion-sig")
+     :claimant-pop-sig (schema/kget raw-att "claimant_pop_sig" "claimant-pop-sig")
+     :cred-hash-bound? (boolean (schema/kget raw-att "cred_hash_bound?" "cred-hash-bound?"))}))
 
 (defn build-faucet-claim-req
   "Builds fail-closed `/faucet/v1/claim` request map (always forces `:authenticator-verified? false`)."
   [body-json {:keys [default-net-uri epoch]}]
-  (let [voucher-comm (or (get body-json "voucher_commitment") (get body-json "voucher-commitment"))
+  (let [voucher-comm (schema/kget body-json "voucher_commitment" "voucher-commitment")
         attestation (normalize-faucet-attestation (get body-json "attestation"))]
     (cond-> {:nonce (get body-json "nonce")
-             :credential-id-hash (or (get body-json "credential_id_hash") (get body-json "credential_hash"))
-             :claimant-pubkey (or (get body-json "claimant_pubkey") (get body-json "pubkey"))
+             :credential-id-hash (schema/kget body-json "credential_id_hash" "credential_hash")
+             :claimant-pubkey (schema/kget body-json "claimant_pubkey" "pubkey")
              :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
              :authenticator-verified? false}
       (integer? epoch) (assoc :epoch (long epoch))
@@ -1276,31 +1275,28 @@
     {:status 400
      :body {"ok" false "error" (name (or (:error claim-res) :faucet-claim-rejected)) "reason" (:reason claim-res)}}
     {:status 200
-     :body (cond-> {"ok" true
+     :body (reduce (fn [m [k sk]] (if-let [v (get claim-res k)] (assoc m sk v) m))
+                   {"ok" true
                     "mode" (name (or (:mode claim-res) :direct))
                     "nullifier_path" (:nullifier-path claim-res)
                     "nullifier_cid" (:nullifier-cid claim-res)
                     "hardware_nullifier" (:hardware-nullifier claim-res)}
-             (:blinded-voucher claim-res) (assoc "blinded_voucher" (:blinded-voucher claim-res))
-             (:transfer-intent claim-res) (assoc "transfer_intent" (:transfer-intent claim-res))
-             (:receipt-path claim-res) (assoc "receipt_path" (:receipt-path claim-res))
-             (:receipt-cid claim-res) (assoc "receipt_cid" (:receipt-cid claim-res))
-             (:signed-transfer claim-res) (assoc "signed_transfer" (:signed-transfer claim-res)))}))
+                   [[:blinded-voucher "blinded_voucher"] [:transfer-intent "transfer_intent"]
+                    [:receipt-path "receipt_path"] [:receipt-cid "receipt_cid"]
+                    [:signed-transfer "signed_transfer"]])}))
 
 (defn build-faucet-spend-dac-req
   "Builds canonical `/faucet/v1/spend-dac` request map."
   [body-json {:keys [default-net-uri epoch]}]
   (let [attestation (normalize-faucet-attestation (get body-json "attestation"))]
-    (cond-> {:nonce (get body-json "nonce")
-             :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
-             :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
-             :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
-             :epoch (schema/long0 epoch)}
-      (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
-      (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
-      (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
-      (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
-      (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
+    (cond-> (reduce (fn [m [sk k]] (if-some [v (get body-json sk)] (assoc m k v) m))
+                    {:nonce (get body-json "nonce")
+                     :network-uri (or (get body-json "network_uri") default-net-uri "devnet.bitecho.org")
+                     :holder-pubkey (schema/kget body-json "holder_pubkey" "holder")
+                     :holder-pop-sig (schema/kget body-json "holder_pop_sig" "pop_sig")
+                     :epoch (schema/long0 epoch)}
+                    [["invite_code" :invite-code] ["credential_id_hash" :credential-id-hash]
+                     ["cap" :cap] ["max_per_epoch_bps" :max-per-epoch-bps] ["ttl_epochs" :ttl-epochs]])
       attestation (assoc :attestation attestation))))
 
 (defn build-faucet-spend-dac-response
@@ -1311,22 +1307,18 @@
      {:status (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
       :body {"ok" false "error" (name (or (:error sd-res) :faucet-spend-dac-rejected)) "reason" (:reason sd-res)}}
      {:status 200
-      :body (cond-> {"ok" true
-                     "dac_id" (:dac-id sd-res)
-                     "vault_id" (:vault-id sd-res)
-                     "issuer" (:issuer sd-res)
-                     "holder" (:holder sd-res)
-                     "cap" (:cap sd-res)
-                     "max_per_epoch_bps" (:max-per-epoch-bps sd-res)
-                     "issued_epoch" (:issued-epoch sd-res)
-                     "expires_epoch" (:expires-epoch sd-res)
-                     "auth_mode" (name (or (:auth-mode sd-res) :invite))
-                     "vault_spend_dac_issue_payload" (:vault-spend-dac-issue-payload sd-res)
-                     "signed_spend_dac" (:signed-spend-dac sd-res)}
-              (some? fwd-targets) (assoc "validator_forward_targets" fwd-targets)
-              (:nullifier-path sd-res) (assoc "nullifier_path" (:nullifier-path sd-res)
-                                              "nullifier_cid" (:nullifier-cid sd-res)
-                                              "hardware_nullifier" (:hardware-nullifier sd-res)))})))
+      :body (let [base (into {"ok" true "auth_mode" (name (or (:auth-mode sd-res) :invite))}
+                             (map (fn [[k sk]] [sk (get sd-res k)]))
+                             [[:dac-id "dac_id"] [:vault-id "vault_id"] [:issuer "issuer"] [:holder "holder"]
+                              [:cap "cap"] [:max-per-epoch-bps "max_per_epoch_bps"]
+                              [:issued-epoch "issued_epoch"] [:expires-epoch "expires_epoch"]
+                              [:vault-spend-dac-issue-payload "vault_spend_dac_issue_payload"]
+                              [:signed-spend-dac "signed_spend_dac"]])]
+              (cond-> base
+                (some? fwd-targets) (assoc "validator_forward_targets" fwd-targets)
+                (:nullifier-path sd-res) (assoc "nullifier_path" (:nullifier-path sd-res)
+                                                "nullifier_cid" (:nullifier-cid sd-res)
+                                                "hardware_nullifier" (:hardware-nullifier sd-res))))})))
 
 ;; =============================================================================
 ;; 11. Wave 28A: /dist/*, RPC Context, Legacy-HTTP Sunset & Web Route Planners
@@ -1439,11 +1431,11 @@
                   {:ok? true :event (cond-> {:type :relay-submit :envelope (:envelope p) :now-ms now-ms}
                                       (integer? current-epoch) (assoc :current-epoch current-epoch))})
     :relay-poll {:ok? true :event (assoc p :type :relay-poll
-                                         :subnet-id (or (:subnet-id p) (:subnet_id p))
-                                         :since-seq (long (or (:since-seq p) (:since_seq p) 0))
+                                         :subnet-id (schema/kget p :subnet-id :subnet_id)
+                                         :since-seq (long (or (schema/kget p :since-seq :since_seq) 0))
                                          :now-ms now-ms)}
-    :relay-ack (let [up (long (or (:up-to-seq p) (:up_to_seq p) (:ack-seq p) (:ack_seq p) 0))
-                     raw-ep (or (:poll-epoch p) (:poll_epoch p))]
+    :relay-ack (let [up (long (or (schema/kget p :up-to-seq :up_to_seq :ack-seq :ack_seq) 0))
+                     raw-ep (schema/kget-some p :poll-epoch :poll_epoch)]
                  {:ok? true :ack-seq up
                   :event (cond-> (assoc p :type :relay-ack :ack-seq up :up-to-seq up :now-ms now-ms)
                            (integer? current-epoch) (assoc :current-epoch current-epoch)
@@ -1550,13 +1542,12 @@
       {:ok? false :status 400 :body "Invalid incident path"}
       (let [ptr-path (str "incidents/" fname)
             ptrs (get-in sub [:data :pointers])
-            ptr (or (get ptrs [(str (:subnet-id sub)) ptr-path])
-                    (get ptrs ["bitecho.org/infra" ptr-path])
+            ptr (or (schema/kget ptrs [(str (:subnet-id sub)) ptr-path] ["bitecho.org/infra" ptr-path])
                     (some (fn [[[_ p] v]] (when (= p ptr-path) v)) ptrs))
-            ct (cond (str/ends-with? fname ".md") "text/markdown; charset=utf-8"
-                     (str/ends-with? fname ".edn") "application/edn; charset=utf-8"
-                     (str/ends-with? fname ".json") "application/json; charset=utf-8"
-                     :else "text/plain; charset=utf-8")]
+            ct (or (some (fn [[ext m]] (when (str/ends-with? fname ext) m))
+                         [[".md" "text/markdown; charset=utf-8"] [".edn" "application/edn; charset=utf-8"]
+                          [".json" "application/json; charset=utf-8"]])
+                   "text/plain; charset=utf-8")]
         (if-let [cid (:pointer/target ptr)]
           {:ok? true :cid cid :content-type ct}
           {:ok? false :status 404 :body "Not Found"})))))
@@ -1564,14 +1555,13 @@
 (defn check-legacy-http-sunset
   "Evaluates `transport-rpc/legacy-http-route-allowed?` from unified runtime/config/env inputs."
   [clean-path {:keys [rt env-enforced? env-epoch current-epoch]}]
-  (transport-rpc/legacy-http-route-allowed?
-   clean-path
-   {:paid-reads-enabled? (boolean (or (:paid-reads-enabled? rt) (get-in rt [:config :paid-reads-enabled?])))
-    :legacy-http-sunset-enforced? (boolean (or (:legacy-http-sunset-enforced? rt)
-                                               (get-in rt [:config :legacy-http-sunset-enforced?])
-                                               env-enforced?))
-    :legacy-http-sunset-epoch (or (:legacy-http-sunset-epoch rt) (get-in rt [:config :legacy-http-sunset-epoch]) env-epoch)
-    :current-epoch current-epoch}))
+  (let [opt #(or (get rt %) (get-in rt [:config %]))]
+    (transport-rpc/legacy-http-route-allowed?
+     clean-path
+     {:paid-reads-enabled? (boolean (opt :paid-reads-enabled?))
+      :legacy-http-sunset-enforced? (boolean (or (opt :legacy-http-sunset-enforced?) env-enforced?))
+      :legacy-http-sunset-epoch (or (opt :legacy-http-sunset-epoch) env-epoch)
+      :current-epoch current-epoch})))
 
 ;; =============================================================================
 ;; 12. Wave 29A: /artifact/v1/*, /directory/v1/*, Chain-State & Quorum Planners
