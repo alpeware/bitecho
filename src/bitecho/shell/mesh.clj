@@ -110,21 +110,16 @@
           file (io/file filepath)
           safe-state (strip-unserializable-state state)
           prev-state (get-in @jvm-mesh-runtime-atom [:last-saved-snapshots path-key :state])]
-      (if (and (.exists file)
-               (pos? (.length file))
-               (some? prev-state)
-               (= safe-state prev-state))
+      (if (and (.exists file) (pos? (.length file)) (some? prev-state) (= safe-state prev-state))
+        (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] inc0)
         (do
-          (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] (fnil inc 0))
-          true)
-        (let [encoded-bytes ^bytes (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state))]
-          (jvm-shell/write-atomic-fsync! (.getAbsolutePath file) encoded-bytes)
+          (jvm-shell/write-atomic-fsync! (.getAbsolutePath file)
+                                         (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state)))
           (swap! jvm-mesh-runtime-atom
-                 (fn [m]
-                   (-> m
-                       (assoc-in [:last-saved-snapshots path-key :state] safe-state)
-                       (update-in [:last-saved-snapshots path-key :saved-count] (fnil inc 0)))))
-          true)))))
+                 #(-> %
+                      (assoc-in [:last-saved-snapshots path-key :state] safe-state)
+                      (update-in [:last-saved-snapshots path-key :saved-count] inc0)))))
+      true)))
 
 (defn load-state-from-disk
   "Reads a Fressian-serialized state map (standard or canonical) from the specified filepath and restores domain records and collection types.
@@ -1001,17 +996,18 @@
        []
        (let [n-str (str (or nonce ""))
              k [target-pubkey n-str]
-             snaps-atom (server-shared/make-atom-cursor w-atom [k :snapshots])
              done-prom (promise)
              payload (server-shared/encode-peer-chain-state-query target-pubkey n-str)]
          (swap! w-atom assoc k {:snapshots []
-                                :snapshots-atom snaps-atom
+                                :add-snap! (fn [s]
+                                             (get-in (swap! w-atom update-in [k :snapshots] (fnil conj []) s)
+                                                     [k :snapshots]))
                                 :done-promise done-prom
                                 :target-count (count open-conns)})
          (try
            (server-shared/send-peer-chain-state-queries! open-conns payload api/send! conn-channel-id)
            (deref done-prom (schema/long0 timeout-ms 800) false)
-           (or @snaps-atom [])
+           (or (get-in @w-atom [k :snapshots]) [])
            (finally
              (swap! w-atom dissoc k))))))))
 
@@ -1152,35 +1148,9 @@
 (def allowed-network-events "Alias for `core-mesh/allowed-network-events`." core-mesh/allowed-network-events)
 (def ^:private valid-network-event? "Alias for `core-mesh/valid-network-event?`." core-mesh/valid-network-event?)
 
-(defn- dispatch-commands!
-  "Routes generated canonical `:fx/*` effects to appropriate shell output channels via `kernel-exec/exec-effects!`."
-  [effects app-out net-out events-in node-pubkey]
-  (kernel-exec/exec-effects!
-   effects
-   {:fx/emit #(when (= :app-event (:op %))
-                (async/put! app-out (assoc % :node-pubkey node-pubkey)))
-    :fx/diagnose default-mesh-conn-diagnose!}
-   {:default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)}))
-
 (defn- voted-floor-path
   [state-dir node-id]
   (str (io/file state-dir (str "voted-floor-" (snap/sanitize-node-id node-id) ".fressian"))))
-
-(defn- persist-voted-floor!
-  [state-dir node-id floor-epochs new-state]
-  (try
-    (let [payload (merge {:epoch (long (reduce max 0 (conj floor-epochs (or (:epoch new-state) 0))))
-                          :voted-epochs floor-epochs}
-                         (select-keys new-state [:voted-epoch :locked-epoch]))
-          san (bip048-rt/sanitize-persist-durable payload)]
-      (cond
-        (not (:ok? san)) {:ok? false :error (or (:code san) :voted-floor-sanitize-failed)}
-        (false? (:ok? (jvm-shell/write-atomic-fsync! (voted-floor-path state-dir node-id)
-                                                     (fressian/encode-canonical (:durable san)))))
-        {:ok? false :error :parent-dir-fsync-failed}
-        :else {:ok? true}))
-    (catch Throwable t
-      {:ok? false :error (or (.getMessage ^Throwable t) (str (class t)))})))
 
 (defn- persist-snapshot-step!
   [writer-st state-to-save snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]
@@ -1261,9 +1231,11 @@
             (recur next-writer)))))))
 
 (defn start-node
-  "Starts a transparent go-loop wrapping the state machine.
-   Returns a map with channels :events-in, :network-in, :net-out, :app-out, :persist-ch, :stop-ch, and :state-atom.
-   Snapshots state to disk via dedicated async/thread worker with acked persist-before-send (R9).
+  "Starts a validator shell loop backed by `JvmShell`, `runtime/create-runtime`, and `kernel-exec/step-and-exec!`.
+   Returns a map with channels :events-in, :network-in, :net-out, :app-out, :persist-ch, :stop-ch,
+   :state-atom, :runtime, and :jvm-shell.
+   Enforces SC-4b persist-before-vote barrier + rollback, INC-2026-12-28 wire-generation guard,
+   and acked snapshot persistence via dedicated async/thread worker (R9).
    Accepts an optional opts map:
      :persist?  — when false, disables persistence entirely (default true)
      :persist-every-event? — when true, persists on every event rather than throttling to :tick"
@@ -1274,88 +1246,90 @@
   ([initial-state snapshot-filename opts]
    (let [persist? (get opts :persist? true)
          persist-every? (get opts :persist-every-event? false)
-         init-root (if (and (kernel/kernel-root? initial-state) (contains? (:durable initial-state) :chain))
-                     initial-state
-                     (kernel/init-kernel-state {:chain initial-state}))
-         state-atom (atom init-root)
+         has-vf? (boolean (and (:node-id opts) (:state-dir opts)))
+         jvm-sh (jvm-shell/create-jvm-shell
+                 {:state-file (when has-vf? (voted-floor-path (:state-dir opts) (:node-id opts)))
+                  :allow-memory-only? (not has-vf?)
+                  :strict-dir-fsync? true})
+         root? (and (kernel/kernel-root? initial-state) (contains? (:durable initial-state) :chain))
+         rt (bip048-rt/create-runtime {:chain (if root? (get-in initial-state [:durable :chain]) initial-state)} jvm-sh)
+         state-atom (:state-atom rt)
+         _ (when root? (swap! state-atom merge (select-keys initial-state [:durable :ephemeral :diagnostics])))
          [events-in network-in net-out app-out] (repeatedly 4 #(async/chan 8192))
          persist-ch (when persist? (async/chan 2))
          persist-done-ch (when persist? (start-persistence-worker! persist-ch snapshot-filename opts))
          stop-ch (async/chan)
-         set-root! #(do (reset! state-atom %) %)]
-     (async/go-loop [root init-root
-                     voted-floor (set (or (:voted-epochs (kernel/chain-state init-root)) #{}))]
-       (let [[val port] (async/alts! [events-in network-in stop-ch])
-             state (kernel/chain-state root)]
-         (cond
-           (= port stop-ch) nil
-           (nil? val) (recur root voted-floor)
-           (and (= port network-in) (not (valid-network-event? val)))
-           (recur (set-root! (update-in root [:durable :chain :dropped-network-events-count] inc0)) voted-floor)
-           (and (= port events-in) (= (:type val) :query-state))
-           (do (async/put! (:reply-chan val) state) (recur root voted-floor))
-           :else
-           (let [gcid (or (get-in state [:config :network-genesis-cid]) kernel/zero-genesis-cid)
-                 cur-gen (long (or (get-in root [:ephemeral :kernel/generations [gcid :chain]]) 1))
-                 from-net? (= port network-in)
-                 ev-gen (if from-net? cur-gen (long (or (:generation val) cur-gen)))
-                 res (try
-                       (kernel/step-chain-event root val
-                                                {:genesis-cid gcid
-                                                 :ingress (if from-net?
-                                                            :wire
-                                                            (or (:ingress val)
-                                                                (if (= (:type val) :tick) :timer :internal)))
-                                                 :scope :chain
-                                                 :generation ev-gen})
-                       (catch Throwable t {:exception t}))]
-             (if-let [t (:exception res)]
-               (recur (set-root! (update-in root [:durable :chain]
-                                            #(-> % (update :event-errors-count inc0)
-                                                 (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))))
-                      voted-floor)
-               (let [{new-state :state effects :effects next-root :kernel} res
-                     v-cmds (when persist? (filterv bip048-rt/vote-shaped-command? effects))
-                     v-eps (keep bip048-rt/vote-command-epoch v-cmds)
-                     has-vote? (boolean (seq v-cmds))
-                     unioned (into voted-floor (concat (or (:voted-epochs new-state) #{}) v-eps))
-                     next-floor (if (> (count unioned) 1024) (set (take-last 1024 (sort unioned))) unioned)
-                     floor-changed? (or has-vote?
-                                        (not= next-floor voted-floor)
-                                        (not= (:voted-epoch state) (:voted-epoch new-state))
-                                        (not= (:locked-epoch state) (:locked-epoch new-state)))
-                     has-vf? (boolean (and (:node-id opts) (:state-dir opts)))
-                     vf-res (if (and persist? floor-changed? has-vf?)
-                              (let [r (persist-voted-floor! (:state-dir opts) (:node-id opts) next-floor new-state)]
-                                (when-not (:ok? r)
-                                  (default-mesh-conn-diagnose!
-                                   {:fx/type :fx/diagnose :reason :sc4-vote-persist-failed :error (:error r)}))
-                                r)
-                              {:ok? true})
-                     need-persist? (and persist? (:ok? vf-res)
-                                        (or persist-every?
-                                            (and has-vote? (not has-vf?))
-                                            (and (= port events-in) (= (:type val) :tick))))
-                     [pres stopped?] (cond
-                                       (not (:ok? vf-res)) [vf-res false]
-                                       need-persist?
-                                       (let [ack-ch (async/chan 1)
-                                             _ (async/>! persist-ch {::persist-state new-state ::ack-ch ack-ch})
-                                             [r p] (async/alts! [ack-ch stop-ch])]
-                                         [r (= p stop-ch)])
-                                       :else [{:ok? true} false])]
-                 (when-not stopped?
-                   (if (:ok? pres)
-                     (do (set-root! next-root)
-                         (dispatch-commands! effects app-out net-out events-in (:node-pubkey new-state))
-                         (recur next-root next-floor))
-                     (let [err (or (:error pres) :persist-failed)]
-                       (recur (set-root! (update-in root [:durable :chain]
-                                                    #(-> % (update :persist-errors-count inc0) (assoc :last-persist-error err)
-                                                         (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err))))
-                              voted-floor))))))))))
+         handlers {:fx/emit #(when (= :app-event (:op %))
+                               (async/put! app-out (assoc % :node-pubkey (:node-pubkey (kernel/chain-state @state-atom)))))
+                   :fx/send #(async/put! net-out %)
+                   :fx/diagnose default-mesh-conn-diagnose!}]
+     (async/thread
+       (loop []
+         (let [[val port] (async/alts!! [events-in network-in stop-ch])]
+           (cond
+             (= port stop-ch) nil
+             (nil? val) (recur)
+             (and (= port network-in) (not (valid-network-event? val)))
+             (do (swap! state-atom update-in [:durable :chain :dropped-network-events-count] inc0) (recur))
+             (and (= port events-in) (= (:type val) :query-state))
+             (do (async/put! (:reply-chan val) (kernel/chain-state @state-atom)) (recur))
+             :else
+             (let [from-net? (= port network-in)
+                   prev-root @state-atom
+                   prev-st (kernel/chain-state prev-root)
+                   barrier-ran (promise)
+                   stopped-flag (promise)
+                   run-barrier!
+                   (fn []
+                     (deliver barrier-ran true)
+                     (let [cur-root @state-atom
+                           new-st (kernel/chain-state cur-root)
+                           pvb (get-in cur-root [:ephemeral :pending-vote-barrier])
+                           vf-res (if (and persist? has-vf?
+                                           (or pvb (some #(not= (% prev-st) (% new-st)) [:voted-epochs :voted-epoch :locked-epoch])))
+                                    (let [eps (into (set (:voted-epochs new-st)) (:voted-epochs pvb))
+                                          r (jvm-shell/persist-jvm-barrier!
+                                             jvm-sh (merge {:epoch (long (reduce max 0 (conj eps (or (:max-ep pvb) 0) (or (:epoch new-st) 0))))
+                                                            :voted-epochs eps}
+                                                           (select-keys new-st [:voted-epoch :locked-epoch])))]
+                                      (if (:ok? r)
+                                        (do (swap! state-atom update :ephemeral dissoc :pending-vote-barrier) r)
+                                        (do (default-mesh-conn-diagnose! {:fx/type :fx/diagnose :reason :sc4-vote-persist-failed :error (:error r)}) r)))
+                                    (do (when pvb (swap! state-atom update :ephemeral dissoc :pending-vote-barrier)) {:ok? true}))]
+                       (cond
+                         (not (:ok? vf-res)) vf-res
+                         (and persist? (or persist-every? (and pvb (not has-vf?)) (and (not from-net?) (= (:type val) :tick))))
+                         (let [ack-ch (async/chan 1)
+                               _ (async/>!! persist-ch {::persist-state new-st ::ack-ch ack-ch})
+                               [r p] (async/alts!! [ack-ch stop-ch])]
+                           (if (= p stop-ch)
+                             (do (deliver stopped-flag true) {:ok? false :error :node-stopped})
+                             (or r {:ok? false :error :persist-failed})))
+                         :else {:ok? true})))
+                   rollback!
+                   (fn [{:keys [error]}]
+                     (when-not (realized? stopped-flag)
+                       (let [err (or error :persist-failed)]
+                         (swap! state-atom
+                                #(let [r (if (get-in % [:ephemeral :pending-vote-barrier])
+                                           (bip048-rt/rollback-pending-vote-barrier %)
+                                           (merge % (select-keys prev-root [:durable :ephemeral :diagnostics])))]
+                                   (update-in r [:durable :chain]
+                                              (fn [c] (-> c (update :persist-errors-count inc0) (assoc :last-persist-error err)
+                                                          (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))))))))
+                   _ (kernel-exec/step-and-exec!
+                      state-atom #(bip048-rt/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers
+                      {:max-depth 32 :persist-barrier-fn (when persist? run-barrier!)
+                       :on-barrier-rollback! rollback! :on-diagnose! default-mesh-conn-diagnose!
+                       :default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)})]
+               (when (and persist? (not (realized? barrier-ran)) (not (realized? stopped-flag))
+                          (= (:event-errors-count prev-st) (:event-errors-count (kernel/chain-state @state-atom))))
+                 (let [bres (run-barrier!)]
+                   (when-not (:ok? bres) (rollback! bres))))
+               (when-not (realized? stopped-flag) (recur)))))))
      {:events-in events-in :network-in network-in :net-out net-out :app-out app-out
-      :persist-ch persist-ch :persist-done-ch persist-done-ch :stop-ch stop-ch :state-atom state-atom})))
+      :persist-ch persist-ch :persist-done-ch persist-done-ch :stop-ch stop-ch
+      :state-atom state-atom :runtime rt :jvm-shell jvm-sh})))
 
 (defn stop-node
   "Gracefully stops a running shell node."
@@ -1432,29 +1406,28 @@
                           :cas-retry (state-root/init-cas-retry-window)
                           :state-root nil})
          cur #(server-shared/make-atom-cursor mesh-root-atom [%])
-         [peer-conns agent-conns peer-ice-pwds peer-snapshot-waiters ledger-sync-atom cas-retry-atom]
-         (mapv cur [:peer-conns :agent-conns :peer-ice-pwds :peer-snapshot-waiters :ledger-sync :cas-retry])
-         state-root-atom (server-shared/init-atom-cursor!
-                          mesh-root-atom [:state-root]
-                          (reduce #(first (state-root/register-resource-registry %1 %2))
-                                  (state-root/register-persistence-sanitizer
-                                   (state-root/init-state-root {:node-id node-id :runtime :jvm-mesh})
-                                   strip-unserializable-state)
-                                  (let [reg (fn [nm mx ev rp d]
-                                              {:registry/name nm :registry/bound {:max-entries mx :max-bytes nil :eviction ev}
-                                               :registry/reaper rp :registry/destroy! d})]
-                                    [(reg :shell/mesh-agent-conns state-root/default-max-agent-conns :oldest-idle
-                                          {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
-                                          #(when-let [n (:node %)] (safe-close-dc! n)))
-                                     (reg :shell/mesh-peer-ice-pwds 512 :fifo {:on-insert-evict true}
-                                          #(when-let [u (if (map? %) (:ufrag %) %)]
-                                             (record-mesh-cas-swap!
-                                              cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
-                                              (fn [m] (server-shared/dissoc-peer-ice-pwd m u)))))
-                                     (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
-                                          #(when % (try (deliver % nil) (catch Exception _ nil))))
-                                     (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
-                                          #(swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc %))])))
+         [peer-conns agent-conns peer-ice-pwds peer-snapshot-waiters ledger-sync-atom cas-retry-atom state-root-atom]
+         (mapv cur [:peer-conns :agent-conns :peer-ice-pwds :peer-snapshot-waiters :ledger-sync :cas-retry :state-root])
+         _ (reset! state-root-atom
+                   (reduce #(first (state-root/register-resource-registry %1 %2))
+                           (state-root/register-persistence-sanitizer
+                            (state-root/init-state-root {:node-id node-id :runtime :jvm-mesh})
+                            strip-unserializable-state)
+                           (let [reg (fn [nm mx ev rp d]
+                                       {:registry/name nm :registry/bound {:max-entries mx :max-bytes nil :eviction ev}
+                                        :registry/reaper rp :registry/destroy! d})]
+                             [(reg :shell/mesh-agent-conns state-root/default-max-agent-conns :oldest-idle
+                                   {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
+                                   #(when-let [n (:node %)] (safe-close-dc! n)))
+                              (reg :shell/mesh-peer-ice-pwds 512 :fifo {:on-insert-evict true}
+                                   #(when-let [u (if (map? %) (:ufrag %) %)]
+                                      (record-mesh-cas-swap!
+                                       cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
+                                       (fn [m] (server-shared/dissoc-peer-ice-pwd m u)))))
+                              (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
+                                   #(when % (try (deliver % nil) (catch Exception _ nil))))
+                              (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
+                                   #(swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc %))])))
          nodes-cfg (get-in config [:cluster :nodes] {})
          node-idx (into {} (map-indexed (fn [i k] [k i]) (sort-by name (keys nodes-cfg))))
          ctx {:node-id node-id :config config :identity identity :transport transport

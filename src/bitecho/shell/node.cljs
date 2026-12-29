@@ -320,15 +320,10 @@
   [node-shell durable-map]
   (let [st-after (swap! (:state-atom node-shell)
                         (fn [st]
-                          (let [prev-floor (or (:voted-epochs-floor st) #{})
-                                incoming (set (or (:voted-epochs durable-map) #{}))
-                                unioned (into prev-floor incoming)
-                                bounded (if (> (count unioned) 1024)
-                                          (set (take-last 1024 (sort unioned)))
-                                          unioned)]
-                            (-> st
-                                (update :barrier-seq (fnil inc 0))
-                                (assoc :voted-epochs-floor bounded)))))
+                          (-> st
+                              (update :barrier-seq (fnil inc 0))
+                              (assoc :voted-epochs-floor
+                                     (runtime/merge-bounded-voted-floor (:voted-epochs-floor st) (:voted-epochs durable-map))))))
         bseq (:barrier-seq st-after)
         merged-durable (if (contains? durable-map :voted-epochs)
                          (assoc durable-map :voted-epochs (:voted-epochs-floor st-after))

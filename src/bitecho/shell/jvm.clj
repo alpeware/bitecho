@@ -192,6 +192,8 @@
            :on-timer (:on-timer opts)
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
+           :voted-epochs-floor #{}
+           :barrier-seq 0
            :last-persist-meta nil
            :sent-stream-frames []
            :cas {}
@@ -210,3 +212,23 @@
    and returns the `:on-cas` result directly (no shared-atom read race)."
   [jvm-shell cas-fx]
   (execute-jvm-effect! (:state-atom jvm-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))
+
+(defn persist-jvm-barrier!
+  "Synchronously executes an `SC-4` `:fx/persist` barrier through `jvm-shell`,
+   monotonically unioning `:voted-epochs` with `:voted-epochs-floor` (bounded to 1024 epochs)
+   and committing `:voted-epochs-floor` ONLY after `:persist/saved`."
+  [jvm-shell durable-map]
+  (let [a (:state-atom jvm-shell)
+        st0 (swap! a update :barrier-seq (fnil inc 0))
+        bounded (runtime/merge-bounded-voted-floor (:voted-epochs-floor st0) (:voted-epochs durable-map))
+        durable' (cond-> durable-map (contains? durable-map :voted-epochs) (assoc :voted-epochs bounded))
+        outcome (promise)]
+    (execute-jvm-effect!
+     a
+     {:fx/type :fx/persist :op :save-root :gen 1 :seq (:barrier-seq st0) :durable durable'}
+     (fn [[ev]]
+       (when ev
+         (if (= :persist/saved (:op ev))
+           (do (swap! a assoc :voted-epochs-floor bounded) (deliver outcome {:ok? true}))
+           (deliver outcome {:ok? false :error (or (:error ev) :persist-failed)})))))
+    (if (realized? outcome) @outcome {:ok? false :error :persist-no-outcome})))

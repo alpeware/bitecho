@@ -16,6 +16,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
             [bitecho.hub.common :as hub-common]
@@ -58,6 +59,12 @@
            [java.nio.charset StandardCharsets]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute PosixFilePermissions]))
+
+(defn- make-temp-dir [prefix]
+  (.toFile (Files/createTempDirectory prefix (make-array FileAttribute 0))))
+
+(defn- rm-tree! [^File dir]
+  (doseq [f (reverse (file-seq dir))] (.delete ^File f)))
 
 ;; ---------------------------------------------------------------------------
 ;; Generators
@@ -291,7 +298,7 @@
 
 (deftest test-load-or-create-node-identity
   (testing "persistence lifecycle of node identity"
-    (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-test-id-" (into-array FileAttribute [])))
+    (let [temp-dir (make-temp-dir "bitecho-test-id-")
           state-dir (.getAbsolutePath temp-dir)
           id-file (io/file state-dir "identity" "node-identity.edn")]
       (try
@@ -316,8 +323,7 @@
             (is (= (:fingerprint id1) (:fingerprint id2)))
             (is (= (:ice-creds id1) (:ice-creds id2)))))
         (finally
-          (doseq [f (reverse (file-seq temp-dir))]
-            (.delete ^File f)))))))
+          (rm-tree! temp-dir))))))
 
 (deftest test-ice-random-credentials-generation-and-rotation
   (testing "HIGH 1: random ICE credential generation and automatic rotation of legacy deterministic credentials"
@@ -333,8 +339,8 @@
       (is (not= (:pwd rnd1) (:pwd det)) "Random ICE creds must not equal deterministic creds")
 
       ;; 2. New identity gets random ICE creds and persists across reload
-      (let [temp-dir1 (.toFile (Files/createTempDirectory "bitecho-test-rnd-id1-" (into-array FileAttribute [])))
-            temp-dir2 (.toFile (Files/createTempDirectory "bitecho-test-rnd-id2-" (into-array FileAttribute [])))
+      (let [temp-dir1 (make-temp-dir "bitecho-test-rnd-id1-")
+            temp-dir2 (make-temp-dir "bitecho-test-rnd-id2-")
             sd1 (.getAbsolutePath temp-dir1)
             sd2 (.getAbsolutePath temp-dir2)]
         (try
@@ -378,8 +384,8 @@
               (let [reloaded (identity/load-or-create-node-identity! sd1 :node-legacy)]
                 (is (= upgraded-creds (:ice-creds reloaded))))))
           (finally
-            (doseq [f (reverse (file-seq temp-dir1))] (.delete ^File f))
-            (doseq [f (reverse (file-seq temp-dir2))] (.delete ^File f))))))))
+            (rm-tree! temp-dir1)
+            (rm-tree! temp-dir2)))))))
 
 (deftest test-generate-ed25519-keypair-map
   (testing "generate-ed25519-keypair-map creates verifiable keypair"
@@ -408,7 +414,7 @@
 
 (deftest test-build-initial-node-state
   (testing "build-initial-node-state shapes treasury, custody, validators, and mesh-nodes"
-    (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-test-init-state-" (into-array FileAttribute [])))
+    (let [temp-dir (make-temp-dir "bitecho-test-init-state-")
           state-dir (.getAbsolutePath temp-dir)
           id (identity/load-or-create-node-identity! state-dir :node-1)
           treasury-kp (identity/generate-ed25519-keypair-map)
@@ -431,8 +437,7 @@
           (is (map? (:state res)))
           (is (= 1 (:epoch (:state res)))))
         (finally
-          (doseq [f (reverse (file-seq temp-dir))]
-            (.delete ^File f)))))))
+          (rm-tree! temp-dir))))))
 
 (deftest test-render-statusz
   (testing "statusz line format"
@@ -482,7 +487,7 @@
 
 (deftest test-in-memory-mesh-lifecycle
   (testing "start, run consensus ticks, and stop 3-node in-memory cluster"
-    (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-mesh-cluster-" (into-array FileAttribute [])))
+    (let [temp-dir (make-temp-dir "bitecho-mesh-cluster-")
           state-root (.getAbsolutePath temp-dir)
           id-a (identity/load-or-create-node-identity! (str state-root "/a") :node-a)
           id-b (identity/load-or-create-node-identity! (str state-root "/b") :node-b)
@@ -529,7 +534,7 @@
           (is (= 16 (count d))))
         (finally
           (doseq [n [node-a node-b node-c]] ((:stop! n)))
-          (doseq [f (reverse (file-seq temp-dir))] (.delete ^File f)))))))
+          (rm-tree! temp-dir))))))
 
 (deftest test-agent-envelope-allowed-and-disallowed
   (let [kp (crypto/generate-keypair)
@@ -591,7 +596,7 @@
           (is (nil? res)))))))
 
 (deftest test-http-server-loopback-host
-  (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-http-test-" (into-array FileAttribute [])))
+  (let [temp-dir (make-temp-dir "bitecho-http-test-")
         state-root (.getAbsolutePath temp-dir)
         id (identity/load-or-create-node-identity! state-root :node-1)
         cfg {:node/id :node-1
@@ -605,12 +610,11 @@
         (is (= "127.0.0.1" (.getHostString addr))))
       (finally
         ((:stop! node))
-        (doseq [f (reverse (file-seq temp-dir))]
-          (.delete ^File f))))))
+        (rm-tree! temp-dir)))))
 
 (deftest test-http-accountz-endpoint
   (testing "/accountz and /accountz?pubkey=<hex> query functionality"
-    (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-http-acc-test-" (into-array FileAttribute [])))
+    (let [temp-dir (make-temp-dir "bitecho-http-acc-test-")
           state-root (.getAbsolutePath temp-dir)
           id (identity/load-or-create-node-identity! state-root :node-1)
           pk-alice "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -653,11 +657,10 @@
           (is (= 0 (:finalized-epoch unknown-resp))))
         (finally
           ((:stop! node))
-          (doseq [f (reverse (file-seq temp-dir))]
-            (.delete ^File f)))))))
+          (rm-tree! temp-dir))))))
 
 (deftest test-snapshot-strips-secrets-and-rebinds-on-restore
-  (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-snap-test-" (into-array FileAttribute [])))
+  (let [temp-dir (make-temp-dir "bitecho-snap-test-")
         snap-file (io/file temp-dir "snapshot.bin")
         kp (crypto/generate-keypair)
         id-map {:node-id :node-1
@@ -694,8 +697,7 @@
           (is (some? (:treasury-privkey rebound)))
           (is (= (:pubkey-hex id-map) (:node-pubkey rebound)))))
       (finally
-        (doseq [f (reverse (file-seq temp-dir))]
-          (.delete ^File f))))))
+        (rm-tree! temp-dir)))))
 
 (deftest test-rebind-restored-state-upgrade-safety-and-genesis-ledger-merge
   (testing "rebind-restored-state initializes missing finalized epoch & blocks and merges new genesis accounts safely"
@@ -753,7 +755,7 @@
       (is (= 256 (get-in rebound [:config :streamlet-retention-epochs]))))))
 
 (deftest test-peer-init-malformed-fingerprint-resilient
-  (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-malformed-peer-" (into-array FileAttribute [])))
+  (let [temp-dir (make-temp-dir "bitecho-malformed-peer-")
         state-root (.getAbsolutePath temp-dir)
         id (identity/load-or-create-node-identity! state-root :node-1)
         cfg {:node/id :node-1
@@ -768,11 +770,10 @@
       (is (fn? (:stop! node)))
       (finally
         ((:stop! node))
-        (doseq [f (reverse (file-seq temp-dir))]
-          (.delete ^File f))))))
+        (rm-tree! temp-dir)))))
 
 (deftest test-build-initial-node-state-network-preset
-  (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-preset-test-" (into-array FileAttribute [])))
+  (let [temp-dir (make-temp-dir "bitecho-preset-test-")
         state-root (.getAbsolutePath temp-dir)
         id (identity/load-or-create-node-identity! state-root :node-1)]
     (try
@@ -781,11 +782,10 @@
         (is (= 10000 (get-in dev-st [:config :tick-interval-ms])))
         (is (= 3600000 (get-in def-st [:config :tick-interval-ms]))))
       (finally
-        (doseq [f (reverse (file-seq temp-dir))]
-          (.delete ^File f))))))
+        (rm-tree! temp-dir)))))
 
 (deftest test-write-keypair-file
-  (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-kp-file-test-" (into-array FileAttribute [])))
+  (let [temp-dir (make-temp-dir "bitecho-kp-file-test-")
         kp-file (io/file temp-dir "secret-keypair.edn")
         kp-map (identity/generate-ed25519-keypair-map)]
     (try
@@ -797,8 +797,7 @@
         (is (= (:pubkey-hex kp-map) (:pubkey-hex read-kp)))
         (is (= (:privkey-hex kp-map) (:privkey-hex read-kp))))
       (finally
-        (doseq [f (reverse (file-seq temp-dir))]
-          (.delete ^File f))))))
+        (rm-tree! temp-dir)))))
 
 (deftest test-validate-node-config
   (let [valid-peer-fp "11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF"
@@ -1227,7 +1226,7 @@
       (is (= "open" (get-in summary [:peers "peer1" :phase])))
       (is (= 2 (get-in summary [:peers "peer1" :dropped])))
       (is (= 1 (get-in summary [:peers "peer1" :ignored_stale]))))
-    (let [temp-dir (.toFile (Files/createTempDirectory "bitecho-http-connz-test-" (into-array FileAttribute [])))
+    (let [temp-dir (make-temp-dir "bitecho-http-connz-test-")
           state-root (.getAbsolutePath temp-dir)
           id (identity/load-or-create-node-identity! state-root :node-1)
           cfg {:node/id :node-1
@@ -1251,8 +1250,7 @@
           (is (str/includes? statusz-resp "conn_stale=4")))
         (finally
           ((:stop! node))
-          (doseq [f (reverse (file-seq temp-dir))]
-            (.delete ^File f)))))))
+          (rm-tree! temp-dir))))))
 
 (deftest test-agent-connection-handler-rebind-and-stale-callback-isolation
   (testing "make-agent-connection-handler rebinds sender, closes superseded node, and isolates delayed stale callbacks"
@@ -1858,39 +1856,38 @@
       (is (= (str "transfer:" tx-hash) (:receipt-id (first (:pending-receipts s2))))))))
 
 (deftest test-gate-0b-r9-jvm-validator-persist-before-send-and-fail-closed
-  (let [orig-dispatch @#'mesh/dispatch-commands!
-        run-r9! (fn [pk snap opts ch-k ev marker]
-                  (let [events (atom [])]
+  (let [run-r9! (fn [pk snap opts ch-k ev marker]
+                  (let [events (atom [])
+                        node-ref (atom nil)]
                     (with-redefs [sm/handle-event (fn [st _]
                                                     {:state (assoc st :r9-marker marker)
                                                      :commands [{:type :send-gossip :targets ["p1"] :payload "hi"}]})
-                                  mesh/save-state-to-disk (fn [_ st] (swap! events conj [:persist (:r9-marker st)]) true)
-                                  mesh/dispatch-commands! (fn [cmds a n e p]
-                                                            (swap! events conj [:dispatch (mapv #(or (:op %) (:type %)) cmds)])
-                                                            (orig-dispatch cmds a n e p))]
+                                  mesh/save-state-to-disk (fn [_ st]
+                                                            (let [pre-send (when-let [n @node-ref]
+                                                                             (async/poll! (:net-out n)))]
+                                                              (swap! events conj [:persist (:r9-marker st) (nil? pre-send)]))
+                                                            true)]
                       (let [node (mesh/start-node (sm/init-state [] pk) snap opts)]
+                        (reset! node-ref node)
                         (try
                           (async/>!! (ch-k node) ev)
                           (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
                             (is (= :send-gossip (or (:op cmd) (:type cmd))))
-                            (is (= [[:persist marker] [:dispatch [:send-gossip]]] (take 2 @events))))
+                            (is (= [[:persist marker true]] (take 1 @events))))
                           (finally (mesh/stop-node node)))))))]
-    (testing "R9: events-in (:tick) persists state BEFORE dispatch-commands! sends outbound commands"
+    (testing "R9: events-in (:tick) persists state BEFORE outbound command reaches :net-out"
       (run-r9! "test-pubkey-r9-ev" "/tmp/r9-ev-snap.bin" {:persist? true} :events-in {:type :tick} :ev-persisted))
-    (testing "R9: network-in (with :persist-every-event? true) persists state BEFORE dispatch-commands!"
+    (testing "R9: network-in (with :persist-every-event? true) persists state BEFORE outbound command reaches :net-out"
       (run-r9! "test-pubkey-r9-net" "/tmp/r9-net-snap.bin" {:persist? true :persist-every-event? true}
                :network-in {:type :receive-gossip :message {:payload "x"}} :net-persisted)))
 
-  (testing "R9 + Rule 5: persistence failure blocks dispatch-commands! and records counted diagnostic"
-    (let [dispatched? (atom false)
-          initial (sm/init-state [] "test-pubkey-r9-fail")]
+  (testing "R9 + Rule 5: persistence failure blocks outbound send, rolls back state, and records counted diagnostic"
+    (let [initial (sm/init-state [] "test-pubkey-r9-fail")]
       (with-redefs [sm/handle-event (fn [st _ev]
                                       {:state (assoc st :r9-marker :should-not-commit)
                                        :commands [{:type :send-gossip :targets ["p1"] :payload "blocked"}]})
                     mesh/save-state-to-disk (fn [_path _st]
-                                              (throw (ex-info "disk full" {:reason :enospc})))
-                    mesh/dispatch-commands! (fn [& _]
-                                              (reset! dispatched? true))]
+                                              (throw (ex-info "disk full" {:reason :enospc})))]
         (let [node (mesh/start-node initial "/tmp/r9-fail-snap.bin" {:persist? true :persist-every-event? true})]
           (try
             (async/>!! (:events-in node) {:type :tick})
@@ -1898,8 +1895,8 @@
                   _ (async/>!! (:events-in node) {:type :query-state :reply-chan reply-ch})
                   [st _] (async/alts!! [reply-ch (async/timeout 2000)])
                   [cmd _] (async/alts!! [(:net-out node) (async/timeout 100)])]
-              (is (false? @dispatched?))
               (is (nil? cmd))
+              (is (not= :should-not-commit (:r9-marker st)))
               (is (= 1 (long (or (:persist-errors-count st) 0))))
               (is (= 1 (long (or (get-in st [:diagnostics :persist-failed]) 0))))
               (is (some? (:last-persist-error st))))
@@ -4950,9 +4947,6 @@
 
 ;; Graduated from test/bitecho/d36_bip010_yubikey_faucet_and_node_infra_test.clj (Wave 9B)
 
-(defn- make-temp-dir [prefix]
-  (.toFile (Files/createTempDirectory prefix (into-array FileAttribute []))))
-
 (defspec ^{:doc "BIP-010 Prop 1 (P-WEB-1): YubiKey recovery succeeds across raw user-handle, PRF output, top-level redacted credential, nested {:identity ...} redacted credential, and Closure-mangled assertion shapes without overwriting an already-unlocked private-key with nil."}
   prop-yubikey-recovery-redacted-and-advanced-mangled-roundtrip 50
   (prop/for-all
@@ -6011,7 +6005,7 @@
                 (let [ep2 (+ ep1 delta)
                       nid (keyword (str "jvm-val-" n))
                       sid (snap/sanitize-node-id nid)
-                      dir (.toFile (Files/createTempDirectory "c1-durable" (make-array FileAttribute 0)))
+                      dir (make-temp-dir "c1-durable")
                       sdir (.getAbsolutePath dir)
                       sfile (str (io/file dir (str "snapshot-" sid ".edn")))
                       vfile (str (io/file dir (str "voted-floor-" sid ".fressian")))
@@ -6047,4 +6041,43 @@
                                  [cmd _] (async/alts!! [(:net-out node) (async/timeout 150)])]
                              (and (nil? cmd) (= 1 (:persist-errors-count st)) (= :no-snapshot-effect-executed (:last-persist-error st))))
                            (finally (mesh/stop-node node))))))
-                    (finally (doseq [f (reverse (file-seq dir))] (.delete ^File f)))))))
+                    (finally (rm-tree! dir))))))
+
+(defspec ^{:doc "BIP-061 Wave 5B: jvm-full mesh/start-node runs on JvmShell + runtime/create-runtime + kernel-exec/step-and-exec!, enforcing SC-4b persist-before-vote barrier + rollback on persist failure and INC-2026-12-28 wire-generation guard."}
+  prop-jvm-full-node-ishell-sc4b-barrier-and-rollback
+  12
+  (prop/for-all [ep1 (gen/choose 1 400) delta (gen/choose 1 40) n (gen/choose 1 99)]
+                (let [ep2 (+ ep1 delta)
+                      nid (keyword (str "jvm-w5b-" n))
+                      sid (snap/sanitize-node-id nid)
+                      dir (make-temp-dir "w5b-sc4b")
+                      vfile (str (io/file dir (str "voted-floor-" sid ".fressian")))
+                      vote-res (fn [st ep] {:state (-> st (assoc :epoch ep :last-executed-finalized-epoch ep) (update :voted-epochs (fnil conj #{}) ep))
+                                            :commands [{:type :send-vote :vote {:epoch ep :block-hash (str "bh-" ep)}}]})
+                      phase (atom :ok-ep1)]
+                  (try
+                    (with-redefs [sm/handle-event (fn [st ev] (case @phase :ok-ep1 (vote-res st ep1) :fail-ep2 (vote-res st ep2) {:state (assoc st :last-wire-seen (:type ev)) :commands []}))]
+                      (let [node (mesh/start-node (sm/init-state [] (str "pk-" sid)) (str (io/file dir (str "snapshot-" sid ".edn"))) {:persist? true :node-id nid :state-dir (.getAbsolutePath dir)})
+                            {:keys [runtime jvm-shell]} node]
+                        (try
+                          (and (some? runtime) (satisfies? fx/IShell jvm-shell) (identical? (:state-atom node) (:state-atom runtime))
+                               (do (async/>!! (:events-in node) {:type :tick})
+                                   (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 3000)])]
+                                     (and (= :send-vote (or (:op cmd) (:type cmd)))
+                                          (contains? (:voted-epochs (jvm-shell/load-durable-state vfile)) ep1))))
+                               (do (reset! phase :fail-ep2)
+                                   (with-redefs [jvm-shell/write-atomic-fsync! (fn [_ _] (throw (ex-info "disk fail" {:code :enospc})))]
+                                     (async/>!! (:events-in node) {:type :tick})
+                                     (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 250)])
+                                           st (mesh/query-node-state node 1000)]
+                                       (and (nil? cmd) (not (contains? (:voted-epochs st) ep2)) (contains? (:voted-epochs st) ep1)
+                                            (not (contains? (:voted-epochs (jvm-shell/load-durable-state vfile)) ep2))
+                                            (nil? (get-in @(:state-atom node) [:ephemeral :pending-vote-barrier]))
+                                            (pos? (long (or (:persist-errors-count st) 0)))))))
+                               (do (reset! phase :spoof-wire)
+                                   (async/>!! (:network-in node) {:type :receive-gossip :generation 999999 :ingress :shell :message {:payload "x"}})
+                                   (let [rch (async/chan 1) _ (async/>!! (:events-in node) {:type :query-state :reply-chan rch})
+                                         [st _] (async/alts!! [rch (async/timeout 2000)])]
+                                     (= :receive-gossip (:last-wire-seen st)))))
+                          (finally (mesh/stop-node node)))))
+                    (finally (rm-tree! dir))))))

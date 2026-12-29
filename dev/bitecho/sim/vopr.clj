@@ -20,16 +20,24 @@
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.kernel :as kernel]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.runtime :as bip048-rt]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.kernel-exec :as kernel-exec]
+            [bitecho.shell.sim :as sim-shell]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [clojure.set :as set]
@@ -1104,11 +1112,14 @@
                                       :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                                       :pointer/leader-term 1 :pointer/seq 99
                                       :pointer/proof {:proof/type :self}})
+          ctx-03 {:path-acl [{:pattern "p" :principal {:type :leader :signers #{pub}}}]
+                  :leader-pubkeys #{pub}
+                  :trust-anchors #{pub}}
           scenario-03
           (fn []
             (let [w (-> (create-initial-world seed)
-                        (schedule-event 100 {:type :apply-subnet-pointer :node-id "node1" :pointer p1})
-                        (schedule-event 200 {:type :apply-subnet-pointer :node-id "node1" :pointer p2})
+                        (schedule-event 100 {:type :apply-subnet-pointer :node-id "node1" :pointer p1 :ctx ctx-03})
+                        (schedule-event 200 {:type :apply-subnet-pointer :node-id "node1" :pointer p2 :ctx ctx-03})
                         (run-simulation 10))]
               (check-pointer-linearizability w)))
           mutated-03
@@ -1536,7 +1547,6 @@
     (let [kp (crypto/generate-keypair)
           pub (streamlet/bytes->hex (:public kp))
           priv (:private kp)
-          k ["sub1" "test"]
           ctx {:path-acl [{:pattern "test" :principal {:type :pubkey :pubkey pub}}]}
           p1 (data/sign-pointer priv {:pointer/authority pub
                                       :pointer/subnet "sub1"
@@ -1554,24 +1564,21 @@
                                       :pointer/proof {:proof/type :self}})
           scenario-08
           (fn []
-            (let [node-a (-> (data/init-data-state {})
-                             (data/apply-pointer p1 ctx)
-                             :state
-                             (data/apply-pointer p2 ctx)
-                             :state)
-                  node-b (-> (data/init-data-state {})
-                             (data/apply-pointer p2 ctx)
-                             :state
-                             (data/apply-pointer p1 ctx)
-                             :state)
-                  ptr-a (get-in node-a [:pointers k])
-                  ptr-b (get-in node-b [:pointers k])
-                  converged? (and (some? ptr-a)
-                                  (some? ptr-b)
-                                  (= ptr-a ptr-b))]
-              {:valid? (boolean converged?)
-               :ptr-a ptr-a
-               :ptr-b ptr-b}))
+            (let [res-a (-> (data/init-data-state {})
+                            (data/apply-pointer p1 ctx)
+                            :state
+                            (data/apply-pointer p2 ctx))
+                  res-b (-> (data/init-data-state {})
+                            (data/apply-pointer p2 ctx)
+                            :state
+                            (data/apply-pointer p1 ctx))
+                  equiv-detected? (and (false? (:applied? res-a))
+                                       (false? (:applied? res-b))
+                                       (= :remote-pointer-equivocation (:error res-a))
+                                       (= :remote-pointer-equivocation (:error res-b)))]
+              {:valid? (boolean equiv-detected?)
+               :error-a (:error res-a)
+               :error-b (:error res-b)}))
           mutated-08
           (fn [sc-fn]
             (let [orig record/compare-record-order]
@@ -1774,8 +1781,24 @@
           recip-b (streamlet/bytes->hex (:public kp-recip-b))
           recip-c (streamlet/bytes->hex (:public kp-recip-c))
           payload (fressian/utf8->bytes "payload-c")
-          sig (crypto/sign (:private kp-sender) payload)
-          env-c {:sender sender :recipient recip-c :payload payload :signature (streamlet/bytes->hex sig)}
+          signer-c (let [pqc-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (:private kp-sender)))
+                         pk (:public-key pqc-kp)
+                         sk (:private-key pqc-kp)]
+                     {:principal-id (:principal-id (principal/derive-principal-id :mldsa65 pk))
+                      :signer-alg :mldsa65
+                      :signer-pk pk
+                      :signer-sk sk})
+          env-c (:envelope
+                 (env2/sign-envelope-v2
+                  (-> (env2/sample-envelope-v2 :rpc/call {:from (:principal-id signer-c) :epoch 100})
+                      (assoc :net env2/default-net-uri
+                             :body {:id "call-001"
+                                    :op :bitecho.env2/agent-event
+                                    :payload {:event {:type :sealed-message
+                                                      :sender sender
+                                                      :recipient recip-c
+                                                      :payload payload}}}))
+                  signer-c))
           entry-a {:relay-seq 5 :relay_seq 5 :received-at 1000 :received_at 1000 :byte-size 50 :envelope-id "ea"}
           entry-b {:relay-seq 10 :relay_seq 10 :received-at 1000 :received_at 1000 :byte-size 50 :envelope-id "eb"}
           base-relay (relay/init-relay-state {:max-recipients 2 :max-inbox-size 10})
@@ -1787,8 +1810,8 @@
                       :inbox-seqs {recip-b 10 recip-a 5})
           scenario-12
           (fn []
-            (let [res-a (relay/submit-envelope st-a {:type :relay-submit :envelope env-c :now-ms 2000})
-                  res-b (relay/submit-envelope st-b {:type :relay-submit :envelope env-c :now-ms 2000})
+            (let [res-a (relay/reduce-relay st-a {:type :relay-submit :envelope env-c :now-ms 2000})
+                  res-b (relay/reduce-relay st-b {:type :relay-submit :envelope env-c :now-ms 2000})
                   sta (:state res-a)
                   stb (:state res-b)
                   keys-a (set (keys (:inboxes sta)))
@@ -1807,10 +1830,10 @@
                :diag-b diag-b}))
           mutated-12
           (fn [sc-fn]
-            (let [orig-submit relay/submit-envelope]
-              (with-redefs [relay/submit-envelope
+            (let [orig-reduce relay/reduce-relay]
+              (with-redefs [relay/reduce-relay
                             (fn [st ev]
-                              (let [res (orig-submit st ev)]
+                              (let [res (orig-reduce st ev)]
                                 (update res :state (fn [s]
                                                      (let [inb (:inboxes s)]
                                                        (-> s
@@ -2153,8 +2176,9 @@
           cmd {"cmd" "wait" "min_seq" 5}
           scenario-12
           (fn []
-            (let [res (hub-ops/exec-wait st cmd)
-                  evs (get-in res [:response "events"])
+            (let [[_st' effs] (hub-ops/exec-wait st cmd)
+                  resp-eff (first (filter #(= :response (:op %)) effs))
+                  evs (get-in resp-eff [:payload "events"])
                   valid? (= 1 (count evs))]
               {:valid? valid? :events-count (count evs)}))
           mutated-12
@@ -2162,7 +2186,8 @@
             (with-redefs [hub-ops/exec-wait
                           (fn [s _c]
                             ;; pre-fix: short-circuited on event_id 0 and failed min_seq 5
-                            {:state s :response {"ok" true "events" [] "cursor" 0}})]
+                            [s [{:fx/type :fx/emit :channel :reply :op :response
+                                 :payload {"ok" true "events" [] "cursor" 0}}]])]
               (sc-fn)))]
       (swap! results assoc :DCT-12 (verify-jepsen-bug :DCT-12 "light-node/ctl-wait-min-seq-short-circuit" scenario-12 mutated-12)))
 
@@ -2786,3 +2811,172 @@
      :author-balance author-bal
      :oracle-balance oracle-bal
      :settlement-take settled-take}))
+
+;; =============================================================================
+;; 11. BIP-061 Wave 5B: SimShell + create-runtime + step-and-exec! SC-4b Sim
+;; =============================================================================
+
+(defn run-sim-shell-validator-barrier-sim
+  "Deterministic VOPR/Jepsen simulation of the slim `SimShell` + `runtime/create-runtime` +
+   `runtime/step-validator-root` + `kernel-exec/step-and-exec!` validator persist-before-vote
+   barrier (`SC-4b`). Verifies:
+   1. Persist-failure rollback: failed `SimShell` persist aborts outbound vote emission,
+      restores `:voted-epochs` / `:epoch` via `rollback-pending-vote-barrier`, and leaves
+      simulated disk untouched.
+   2. Persist-success vote emission: simulated disk durably contains `:voted-epochs` BEFORE
+      outbound vote frame is emitted through `SimShell`.
+   3. Stale-generation callback rejection: stale `:persist/saved` with `generation < current`
+      is rejected fail-closed with counted `:diagnostics :dropped` and never releases votes."
+  [{:keys [seed total-epochs fail-epochs stale-gen-epochs]
+    :or {seed 20261229 total-epochs 5 fail-epochs #{2} stale-gen-epochs #{3}}}]
+  (let [rng (crypto/make-random (long seed))
+        kp (crypto/generate-keypair rng)
+        pub-hex (basalt/bytes->hex (:public kp))
+        init-chain (sm/init-state
+                    [] pub-hex
+                    (merge config/default-config
+                           {:validators [pub-hex]
+                            :keypair kp
+                            :peers-map {pub-hex (:public kp)}
+                            :mesh-nodes {pub-hex 1.0}}))
+        sim-sh (sim-shell/create-sim-shell {:persist-mode :manual})
+        rt (bip048-rt/create-runtime {:chain init-chain} sim-sh)
+        root-atom (:state-atom rt)
+        fail-set (set fail-epochs)
+        stale-set (set stale-gen-epochs)
+        diags (atom [])
+        acc (atom {:rolled-back #{}
+                   :persisted #{}
+                   :stale-rejections 0
+                   :disk-before-vote-ok? true
+                   :fail-ok? true
+                   :success-ok? true})]
+    (doseq [ep (range 1 (inc (long total-epochs)))]
+      (let [before-root @root-atom
+            before-voted (set (:voted-epochs (kernel/chain-state before-root)))
+            before-frames (count (sim-shell/sent-stream-frames sim-sh))
+            before-disk (sim-shell/last-persisted-bytes sim-sh)
+            inject-fail? (contains? fail-set ep)
+            inject-stale? (contains? stale-set ep)
+            persist-barrier-fn
+            (fn []
+              (if-let [{:keys [max-ep voted-epochs]} (get-in @root-atom [:ephemeral :pending-vote-barrier])]
+                (let [dur-floor (into (or (when-let [bs (sim-shell/last-persisted-bytes sim-sh)]
+                                            (:voted-epochs (fressian/decode-canonical bs)))
+                                          #{})
+                                      voted-epochs)
+                      durable-payload {:epoch (long max-ep) :voted-epochs dur-floor}
+                      cur-gen (long (or (get-in @root-atom [:ephemeral :persist :generation]) 1))]
+                  ;; Queue :fx/persist on SimShell (manual mode)
+                  (fx/exec-effects!
+                   sim-sh
+                   [{:fx/type :fx/persist :op :save-root :gen cur-gen :seq ep :durable durable-payload}]
+                   (fn [_] nil))
+                  ;; Optional stale-generation callback injection via runtime/dispatch-runtime-event
+                  (when inject-stale?
+                    (let [req-st0 (-> (bip048-rt/init-runtime-state {:epoch (dec ep) :voted-epochs before-voted})
+                                      (bip048-rt/dispatch-runtime-event
+                                       {:op :vote/request
+                                        :epoch ep
+                                        :vote-envelope {:epoch ep :block-hash (str "bh-" ep)}})
+                                      first)
+                          req-gen (long (get-in req-st0 [:ephemeral :persist :generation] 1))
+                          dropped0 (long (get-in req-st0 [:diagnostics :dropped] 0))
+                          [after-stale stale-fx]
+                          (bip048-rt/dispatch-runtime-event
+                           req-st0
+                           {:op :persist/saved
+                            :ingress :shell
+                            :generation (dec req-gen)
+                            :seq ep})
+                          dropped1 (long (get-in after-stale [:diagnostics :dropped] 0))
+                          emitted-stream? (boolean (some #(= :fx/stream (:fx/type %)) stale-fx))]
+                      (when (and (> dropped1 dropped0) (not emitted-stream?))
+                        (swap! acc update :stale-rejections inc))))
+                  ;; Complete head pending persist in SimShell
+                  (let [outcome (promise)]
+                    (sim-shell/complete-next-persist!
+                     sim-sh
+                     (fn [evs]
+                       (when-let [ev (first evs)]
+                         (deliver outcome
+                                  (if (= :persist/saved (:op ev))
+                                    {:ok? true}
+                                    {:ok? false :error (or (:error ev) :injected-disk-failure)}))))
+                     (if inject-fail?
+                       {:ok? false :error :injected-disk-failure}
+                       {:ok? true}))
+                    (let [res (if (realized? outcome) @outcome {:ok? false :error :no-outcome})]
+                      (if (:ok? res)
+                        (do
+                          ;; Verify disk bytes contain max-ep BEFORE barrier returns ok
+                          (let [disk-bs (sim-shell/last-persisted-bytes sim-sh)
+                                disk-map (when disk-bs (fressian/decode-canonical disk-bs))
+                                on-disk? (contains? (set (:voted-epochs disk-map)) (long max-ep))]
+                            (when-not on-disk?
+                              (swap! acc assoc :disk-before-vote-ok? false)))
+                          (swap! root-atom update :ephemeral dissoc :pending-vote-barrier)
+                          {:ok? true})
+                        res))))
+                {:ok? true}))
+            handlers
+            {:fx/emit (fn [_] nil)
+             :fx/diagnose #(swap! diags conj %)
+             :fx/send
+             (fn [eff]
+               (when (bip048-rt/vote-shaped-command? eff)
+                 (let [disk-bs (sim-shell/last-persisted-bytes sim-sh)
+                       disk-map (when disk-bs (fressian/decode-canonical disk-bs))
+                       cmd-ep (bip048-rt/vote-command-epoch eff)]
+                   (when-not (and disk-map (contains? (set (:voted-epochs disk-map)) (long cmd-ep)))
+                     (swap! acc assoc :disk-before-vote-ok? false))))
+               (fx/exec-effects! sim-sh [{:fx/type :fx/stream :op :send :cmd eff}] (fn [_] nil)))}]
+        (kernel-exec/step-and-exec!
+         root-atom
+         #(bip048-rt/step-validator-root %1 %2 {:from-network? false :persist? true})
+         {:type :tick :rng (crypto/make-random (+ (long seed) ep))}
+         handlers
+         {:max-depth 32
+          :persist-barrier-fn persist-barrier-fn
+          :on-barrier-rollback! (fn [_] (swap! root-atom bip048-rt/rollback-pending-vote-barrier))
+          :on-diagnose! #(swap! diags conj %)})
+        (let [after-st (kernel/chain-state @root-atom)
+              after-voted (set (:voted-epochs after-st))
+              after-frames (count (sim-shell/sent-stream-frames sim-sh))
+              after-disk (sim-shell/last-persisted-bytes sim-sh)]
+          (if inject-fail?
+            (let [rolled-ok? (and (= before-frames after-frames)
+                                  (= before-voted after-voted)
+                                  (not (contains? after-voted ep))
+                                  (nil? (get-in @root-atom [:ephemeral :pending-vote-barrier]))
+                                  (= (when before-disk (vec before-disk))
+                                     (when after-disk (vec after-disk))))]
+              (swap! acc (fn [m]
+                           (cond-> (update m :rolled-back conj ep)
+                             (not rolled-ok?) (assoc :fail-ok? false))))
+              ;; Advance epoch clock past failed epoch without voting so subsequent epochs progress
+              (swap! root-atom assoc-in [:durable :chain :epoch] ep))
+            (let [disk-map (when after-disk (fressian/decode-canonical after-disk))
+                  succ-ok? (and (> after-frames before-frames)
+                                (contains? after-voted ep)
+                                (contains? (set (:voted-epochs disk-map)) ep))]
+              (swap! acc (fn [m]
+                           (cond-> (update m :persisted conj ep)
+                             (not succ-ok?) (assoc :success-ok? false)))))))))
+    (let [{:keys [rolled-back persisted stale-rejections disk-before-vote-ok? fail-ok? success-ok?]} @acc
+          emitted-votes (count (filter #(bip048-rt/vote-shaped-command? (:cmd %))
+                                       (sim-shell/sent-stream-frames sim-sh)))
+          stale-ok? (if (seq stale-set) (pos? stale-rejections) true)
+          fail-checked? (and fail-ok? (= fail-set rolled-back))
+          succ-checked? (and success-ok? (pos? emitted-votes))]
+      {:valid? (boolean (and fail-checked? succ-checked? stale-ok? disk-before-vote-ok?))
+       :seed seed
+       :persist-fail-rolled-back? fail-checked?
+       :persist-success-emitted? succ-checked?
+       :stale-gen-rejected? stale-ok?
+       :disk-before-vote-always-held? disk-before-vote-ok?
+       :emitted-votes-count emitted-votes
+       :rolled-back-epochs rolled-back
+       :persisted-epochs persisted
+       :stale-rejections-count stale-rejections
+       :diagnostics-count (count @diags)})))

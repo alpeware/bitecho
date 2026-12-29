@@ -367,6 +367,12 @@
                     (update :ephemeral dissoc :pending-vote-barrier))]
         [root1 effects]))))
 
+(defn merge-bounded-voted-floor
+  "Purely unions `incoming` epochs into `prev-floor`, bounding to the latest 1024 epochs."
+  [prev-floor incoming]
+  (let [u (into (set (or prev-floor #{})) (or incoming #{}))]
+    (if (> (count u) 1024) (set (take-last 1024 (sort u))) u)))
+
 (defn rollback-pending-vote-barrier
   "Pure `SC-4b` rollback helper restoring `:prev` kernel slices when vote-floor persistence fails."
   [st]

@@ -57,48 +57,17 @@
       (let [branch-a (vopr/fork-world root-world "branch-a-partition")
             branch-b (vopr/fork-world root-world "branch-b-mtu-blackhole")
             branch-c (vopr/fork-world root-world "branch-c-honest")
-
-            ;; Verify PRNG isolation: drawing from branch-a does NOT mutate root-world or branch-b
-            nid (first (keys (:nodes root-world)))
-            root-rng (get-in root-world [:nodes nid :state :rng])
-            b-rng    (get-in branch-b [:nodes nid :state :rng])
-            a-rng    (get-in branch-a [:nodes nid :state :rng])
-            root-dc-rng (get-in root-world [:nodes nid :webrtc-conn :rng])
-            b-dc-rng    (get-in branch-b [:nodes nid :webrtc-conn :rng])
-            a-dc-rng    (get-in branch-a [:nodes nid :webrtc-conn :rng])
-
-            init-root-val @root-rng
-            init-b-val    @b-rng
-            init-root-dc  @root-dc-rng
-            init-b-dc     @b-dc-rng
-
-            _ (crypto/next-long a-rng)
-            _ (b/next-u64 a-dc-rng)]
-        (is (= init-root-val @root-rng) "Root world :state :rng was mutated by branch-a draw!")
-        (is (= init-b-val @b-rng) "Branch-b :state :rng was mutated by branch-a draw!")
-        (is (= init-root-dc @root-dc-rng) "Root world :webrtc-conn :rng was mutated by branch-a draw!")
-        (is (= init-b-dc @b-dc-rng) "Branch-b :webrtc-conn :rng was mutated by branch-a draw!")
-
-        ;; Also test explicit "val-0" isolation with custom validator-ids
-        (let [val0-root (vopr/create-initial-world 42 {:validator-ids ["val-0" "val-1" "val-2" "val-3"]})
-              val0-a (vopr/fork-world val0-root "val0-a")
-              val0-b (vopr/fork-world val0-root "val0-b")
-              val0-root-rng (get-in val0-root [:nodes "val-0" :state :rng])
-              val0-b-rng    (get-in val0-b [:nodes "val-0" :state :rng])
-              val0-a-rng    (get-in val0-a [:nodes "val-0" :state :rng])
-              val0-root-dc  (get-in val0-root [:nodes "val-0" :webrtc-conn :rng])
-              val0-b-dc     (get-in val0-b [:nodes "val-0" :webrtc-conn :rng])
-              val0-a-dc     (get-in val0-a [:nodes "val-0" :webrtc-conn :rng])
-              init-v0-root-state @val0-root-rng
-              init-v0-b-state    @val0-b-rng
-              init-v0-root-dc    @val0-root-dc
-              init-v0-b-dc       @val0-b-dc]
-          (crypto/next-long val0-a-rng)
-          (b/next-u64 val0-a-dc)
-          (is (= init-v0-root-state @val0-root-rng) "val-0 root :state :rng mutated by branch draw!")
-          (is (= init-v0-b-state @val0-b-rng) "val-0 branch-b :state :rng mutated by branch draw!")
-          (is (= init-v0-root-dc @val0-root-dc) "val-0 root :webrtc-conn :rng mutated by branch draw!")
-          (is (= init-v0-b-dc @val0-b-dc) "val-0 branch-b :webrtc-conn :rng mutated by branch draw!"))
+            check-rng-iso! (fn [rw ba bb nid]
+                             (let [[rr br ar] (map #(get-in % [:nodes nid :state :rng]) [rw bb ba])
+                                   [rd bd ad] (map #(get-in % [:nodes nid :webrtc-conn :rng]) [rw bb ba])
+                                   [ir ib ird ibd] (map deref [rr br rd bd])]
+                               (crypto/next-long ar)
+                               (b/next-u64 ad)
+                               (is (= [ir ib ird ibd] (map deref [rr br rd bd]))
+                                   (str nid " PRNG mutated by sibling branch draw!"))))]
+        (check-rng-iso! root-world branch-a branch-b (first (keys (:nodes root-world))))
+        (let [val0-root (vopr/create-initial-world 42 {:validator-ids ["val-0" "val-1" "val-2" "val-3"]})]
+          (check-rng-iso! val0-root (vopr/fork-world val0-root "val0-a") (vopr/fork-world val0-root "val0-b") "val-0"))
 
         (let [sim-a (-> branch-a
                         (vopr/nemesis-partition #{"node1" "node2"} #{"node3" "node4"})
@@ -201,11 +170,8 @@
       (is (nil? (:error oracle-2)))))
 
   (testing "Oracle 3: Tokenomics v2.1 conservation fold"
-    (let [w (vopr/create-initial-world 1002)
-          oracle-3 (vopr/check-tokenomics-conservation w)]
-      (is (true? (:valid? oracle-3)))
-      (is (true? (:conservation? oracle-3)))
-      (is (true? (:within-ceiling? oracle-3))))))
+    (let [oracle-3 (vopr/check-tokenomics-conservation (vopr/create-initial-world 1002))]
+      (is (every? #(true? (% oracle-3)) [:valid? :conservation? :within-ceiling?])))))
 
 ;; =============================================================================
 ;; 5. Zero-Pollution Non-Vacuity Mutation Testing Gate (MUT-01..MUT-08)
@@ -214,15 +180,12 @@
 (deftest test-mutation-testing-gate
   (testing "All 8 protocol mutations (MUT-01..MUT-08) are caught and killed by oracles"
     (let [results (vopr/run-mutation-suite {:seed 20261112})]
-      (doseq [mut [:MUT-01 :MUT-02 :MUT-03 :MUT-04 :MUT-05 :MUT-06 :MUT-07 :MUT-08]]
-        (let [res (get results mut)]
-          (is (some? res) (str "Missing result for mutation " mut))
-          (is (true? (:caught? res))
-              (str "Mutation " mut " failed to be caught by its oracle! Result: " res))
-          (is (true? (:baseline-valid? res))
-              (str "Mutation " mut " failed baseline check! Result: " res))
-          (is (false? (:mutated-valid? res))
-              (str "Mutation " mut " failed mutated check! Result: " res)))))))
+      (doseq [mut [:MUT-01 :MUT-02 :MUT-03 :MUT-04 :MUT-05 :MUT-06 :MUT-07 :MUT-08]
+              :let [res (get results mut)]]
+        (is (some? res) (str "Missing result for mutation " mut))
+        (doseq [k [:caught? :baseline-valid?]]
+          (is (true? (k res)) (str "Mutation " mut " failed " k "! Result: " res)))
+        (is (false? (:mutated-valid? res)) (str "Mutation " mut " failed mutated check! Result: " res))))))
 
 ;; =============================================================================
 ;; 6. Generative Property Tests for Invariants
@@ -258,12 +221,11 @@
       (is (true? (:ok? res)))
       (is (= 12 (:remediated-count res)))
       (doseq [jep [:JEP-01 :JEP-02 :JEP-03 :JEP-04 :JEP-05 :JEP-06
-                   :JEP-07 :JEP-08 :JEP-09 :JEP-10 :JEP-11 :JEP-12]]
-        (let [bug (get-in res [:results jep])]
-          (is (some? bug) (str "Missing result for bug " jep))
-          (is (true? (:remediated-valid? bug)) (str "Bug " jep " failed remediated check: " bug))
-          (is (true? (:pre-fix-caught? bug)) (str "Bug " jep " failed pre-fix caught check: " bug))
-          (is (true? (:bug-reproduced? bug)) (str "Bug " jep " failed reproduction: " bug)))))))
+                   :JEP-07 :JEP-08 :JEP-09 :JEP-10 :JEP-11 :JEP-12]
+              :let [bug (get-in res [:results jep])]]
+        (is (some? bug) (str "Missing result for bug " jep))
+        (doseq [k [:remediated-valid? :pre-fix-caught? :bug-reproduced?]]
+          (is (true? (k bug)) (str "Bug " jep " failed " k ": " bug)))))))
 
 ;; =============================================================================
 ;; 7b. Transport-Layer Jepsen Bug-Hunt Verification (DCT-01..DCT-12)
@@ -275,12 +237,11 @@
       (is (true? (:ok? res)))
       (is (= 12 (:remediated-count res)))
       (doseq [dct [:DCT-01 :DCT-02 :DCT-03 :DCT-04 :DCT-05 :DCT-06
-                   :DCT-07 :DCT-08 :DCT-09 :DCT-10 :DCT-11 :DCT-12]]
-        (let [bug (get-in res [:results dct])]
-          (is (some? bug) (str "Missing result for bug " dct))
-          (is (true? (:remediated-valid? bug)) (str "Bug " dct " failed remediated check: " bug))
-          (is (true? (:pre-fix-caught? bug)) (str "Bug " dct " failed pre-fix caught check: " bug))
-          (is (true? (:bug-reproduced? bug)) (str "Bug " dct " failed reproduction: " bug)))))))
+                   :DCT-07 :DCT-08 :DCT-09 :DCT-10 :DCT-11 :DCT-12]
+              :let [bug (get-in res [:results dct])]]
+        (is (some? bug) (str "Missing result for bug " dct))
+        (doseq [k [:remediated-valid? :pre-fix-caught? :bug-reproduced?]]
+          (is (true? (k bug)) (str "Bug " dct " failed " k ": " bug)))))))
 
 ;; =============================================================================
 ;; 8. WebRTC DataChannel Sans-IO Packet-Drop & Retransmission Simulation
@@ -290,40 +251,26 @@
   (testing "WebRTC DataChannel sans-IO packet-drop and retransmission simulation across seeds and fault schedules"
     ;; 1. Default fault schedule (DTLS flight loss, DATA drops, bit-flips, reordering)
     (let [res (vopr/run-datachannel-packet-drop-sim {:seed 20261114})]
-      (is (true? (:valid? res)) (str "Default simulation failed: " res))
-      (is (true? (:dtls-established? res)))
-      (is (true? (:sctp-established? res)))
-      (is (true? (:dtls-flight-rtx-recovered? res)))
-      (is (= 2 (:dropped-packets-count res)))
-      (is (= 1 (:bitflipped-packets-count res)))
-      (is (= 5 (:sent-count res)))
-      (is (= 5 (:delivered-count res)))
-      (is (true? (:delivered-order-matches? res)))
-      (is (pos? (:t3-rtx-retransmissions res)))
-      (is (zero? (:client-unacked-remaining res))))
+      (doseq [k [:valid? :dtls-established? :sctp-established? :dtls-flight-rtx-recovered? :delivered-order-matches?]]
+        (is (true? (k res)) (str "Default simulation failed " k ": " res)))
+      (is (= [2 1 5 5 0] (mapv res [:dropped-packets-count :bitflipped-packets-count :sent-count :delivered-count :client-unacked-remaining])))
+      (is (pos? (:t3-rtx-retransmissions res))))
 
     ;; 2. Multi-seed and fault matrix verification
     (doseq [opts [{:seed 1337 :drop-indices #{0} :bitflip-indices #{} :reorder? false :payload-count 3}
                   {:seed 4242 :drop-indices #{1} :bitflip-indices #{0} :reorder? true :payload-count 4}
-                  {:seed 9999 :drop-indices #{} :bitflip-indices #{} :reorder? false :payload-count 5 :dtls-flight-drop? false}]]
-      (let [res (vopr/run-datachannel-packet-drop-sim opts)]
-        (is (true? (:valid? res)) (str "Matrix scenario failed for opts: " opts " -> " res))
-        (is (true? (:dtls-established? res)))
-        (is (true? (:sctp-established? res)))
-        (is (= (:payload-count opts) (:delivered-count res)))
-        (is (true? (:delivered-order-matches? res)))
-        (is (zero? (:client-unacked-remaining res)))
-        (if (:dtls-flight-drop? opts true)
-          (is (true? (:dtls-flight-rtx-recovered? res)))
-          (is (false? (:dtls-flight-rtx-recovered? res))))
-        (if (empty? (concat (:drop-indices opts) (:bitflip-indices opts)))
-          (is (zero? (:t3-rtx-retransmissions res)))
-          (is (pos? (:t3-rtx-retransmissions res))))))
+                  {:seed 9999 :drop-indices #{} :bitflip-indices #{} :reorder? false :payload-count 5 :dtls-flight-drop? false}]
+            :let [res (vopr/run-datachannel-packet-drop-sim opts)]]
+      (doseq [k [:valid? :dtls-established? :sctp-established? :delivered-order-matches?]]
+        (is (true? (k res)) (str "Matrix scenario failed " k " for " opts " -> " res)))
+      (is (= [(:payload-count opts) 0 (boolean (:dtls-flight-drop? opts true))]
+             [(:delivered-count res) (:client-unacked-remaining res) (:dtls-flight-rtx-recovered? res)]))
+      (is ((if (empty? (concat (:drop-indices opts) (:bitflip-indices opts))) zero? pos?) (:t3-rtx-retransmissions res))))
 
     ;; 3. Determinism: identical seed produces identical diagnostics
-    (let [run-1 (vopr/run-datachannel-packet-drop-sim {:seed 55555})
-          run-2 (vopr/run-datachannel-packet-drop-sim {:seed 55555})]
-      (is (= run-1 run-2) "Two runs with identical seed must yield identical diagnostic maps"))))
+    (is (= (vopr/run-datachannel-packet-drop-sim {:seed 55555})
+           (vopr/run-datachannel-packet-drop-sim {:seed 55555}))
+        "Two runs with identical seed must yield identical diagnostic maps")))
 
 ;; =============================================================================
 ;; 8. Milestone Priority 2 & 3: Storage & Smart Contract VOPR Simulations
@@ -331,35 +278,36 @@
 
 (deftest test-nexus-e2ee-storage-simulation
   (testing "Nexus E2EE Storage Simulation verifies zero plaintext leakage, rollback protection, tamper rejection, and capability resolution"
-    (doseq [seed [20261116 1337 4242]]
-      (let [res (vopr/run-nexus-e2ee-storage-sim {:seed seed})]
-        (is (true? (:valid? res)))
-        (is (true? (:zero-plaintext-leakage? res)))
-        (is (true? (:exact-restore-v2? res)))
-        (is (true? (:rollback-rejected? res)))
-        (is (true? (:tamper-rejected? res)))
-        (is (true? (:capability-resolved? res)))))
+    (doseq [seed [20261116 1337 4242]
+            :let [res (vopr/run-nexus-e2ee-storage-sim {:seed seed})]
+            k [:valid? :zero-plaintext-leakage? :exact-restore-v2? :rollback-rejected? :tamper-rejected? :capability-resolved?]]
+      (is (true? (k res))))
     (testing "Identical seed produces identical result"
-      (let [r1 (vopr/run-nexus-e2ee-storage-sim {:seed 9999})
-            r2 (vopr/run-nexus-e2ee-storage-sim {:seed 9999})]
-        (is (= r1 r2))))))
+      (is (= (vopr/run-nexus-e2ee-storage-sim {:seed 9999})
+             (vopr/run-nexus-e2ee-storage-sim {:seed 9999}))))))
 
 (deftest test-sci-smart-contract-simulation
   (testing "ChiaLisp-Style SCI Smart Contract Simulation verifies 90/10 split, tau settlement burn, and adversarial rejection"
-    (doseq [seed [20261116 1337 4242]]
-      (let [res (vopr/run-sci-smart-contract-sim {:seed seed})]
-        (is (true? (:valid? res)))
-        (is (true? (:scenario-1-valid? res)))
-        (is (true? (:scenario-2-valid? res)))
-        (is (= 895 (:author-balance res)))
-        (is (= 100 (:oracle-balance res)))
-        (is (= 5 (:settlement-take res)))
-        (is (true? (:tampered-source-rejected? res)))
-        (is (true? (:forged-sig-rejected? res)))
-        (is (true? (:overspend-rejected? res)))
-        (is (true? (:fuel-exhaustion-rejected? res)))))
+    (doseq [seed [20261116 1337 4242]
+            :let [res (vopr/run-sci-smart-contract-sim {:seed seed})]]
+      (doseq [k [:valid? :scenario-1-valid? :scenario-2-valid? :tampered-source-rejected? :forged-sig-rejected? :overspend-rejected? :fuel-exhaustion-rejected?]]
+        (is (true? (k res))))
+      (is (= [895 100 5] [(:author-balance res) (:oracle-balance res) (:settlement-take res)])))
     (testing "Identical seed produces identical result"
-      (let [r1 (vopr/run-sci-smart-contract-sim {:seed 9999})
-            r2 (vopr/run-sci-smart-contract-sim {:seed 9999})]
-        (is (= r1 r2))))))
+      (is (= (vopr/run-sci-smart-contract-sim {:seed 9999})
+             (vopr/run-sci-smart-contract-sim {:seed 9999}))))))
+
+;; =============================================================================
+;; 9. BIP-061 Wave 5B: SimShell + create-runtime + step-and-exec! SC-4b Jepsen Sim
+;; =============================================================================
+
+#_{:clj-kondo/ignore [:missing-docstring]}
+(defspec prop-sim-shell-jepsen-persist-before-vote 25
+  (prop/for-all [seed (gen/choose 1 100000) fail-ep (gen/choose 1 4) stale-ep (gen/choose 1 4)]
+                (let [opts {:seed seed :total-epochs 5 :fail-epochs #{fail-ep} :stale-gen-epochs #{stale-ep}}
+                      r1 (vopr/run-sim-shell-validator-barrier-sim opts)]
+                  (and (every? #(true? (% r1)) [:valid? :persist-fail-rolled-back? :persist-success-emitted? :stale-gen-rejected? :disk-before-vote-always-held?])
+                       (pos? (:emitted-votes-count r1)) (pos? (:stale-rejections-count r1))
+                       (= #{fail-ep} (:rolled-back-epochs r1)) (not (contains? (:persisted-epochs r1) fail-ep))
+                       (= r1 (vopr/run-sim-shell-validator-barrier-sim opts))))))
 

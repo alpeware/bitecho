@@ -273,12 +273,7 @@
 
 (def default-dev-signers
   "Canonical set of core agent & root keys authorized for `bitecho.org/dev` and `bitecho.org/infra` docs/blog/BIP streams (`P-SOAK-3`)."
-  #{(str/lower-case (str/trim K_cold))
-    (str/lower-case (str/trim K_nexus))
-    (str/lower-case (str/trim K_axiom))
-    (str/lower-case (str/trim K_lumen))
-    (str/lower-case (str/trim K_vector))
-    (str/lower-case (str/trim K_prism))})
+  (into #{} (map #(str/lower-case (str/trim %))) [K_cold K_nexus K_axiom K_lumen K_vector K_prism]))
 
 (defn default-infra-policy
   "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map via `core-infra/default-infra-policy`
@@ -312,12 +307,7 @@
           tmp (File/createTempFile "ptrs-" ".tmp" parent)]
       (try
         (Files/write (.toPath tmp) ^bytes (server-shared/encode-pointers-snapshot subnet-state) (into-array OpenOption []))
-        (try
-          (Files/move (.toPath tmp) (.toPath f)
-                      (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
-          (catch Exception _
-            (Files/move (.toPath tmp) (.toPath f)
-                        (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
+        (atomic-move! tmp f)
         (finally
           (when (.exists tmp) (.delete tmp)))))))
 
@@ -524,15 +514,11 @@
           (set-runtime-epoch! rt (long fin-ep)))
         {:ok? true :finalized-epoch (some-> fin-ep long)}))))
 
-(defn- active-peer-sender
-  [rt]
-  (or (:send-to-peers! rt)
-      (when-let [a (:send-to-peers!-atom rt)] @a)))
+(defn- active-rt-fn [rt k ak]
+  (or (k rt) (some-> (:runtime-root-atom rt) deref k) (some-> (ak rt) deref)))
 
-(defn- active-blob-fetcher
-  [rt]
-  (or (:on-fetch-blob rt)
-      (when-let [a (:on-fetch-blob-atom rt)] @a)))
+(defn- active-peer-sender [rt] (active-rt-fn rt :send-to-peers! :send-to-peers!-atom))
+(defn- active-blob-fetcher [rt] (active-rt-fn rt :on-fetch-blob :on-fetch-blob-atom))
 
 (defn- submit-async-disk-io!
   "Offloads disk persistence work onto the runtime's bounded `:io-executor` so Netty/WebRTC
@@ -555,14 +541,17 @@
    onto the runtime's bounded `:io-executor` (Rules 4 & 5, P-ASYNC-3)."
   [rt]
   (when-let [state-dir (:state-dir rt)]
-    (let [writer-atom (:pointer-writer-atom rt)
+    (let [root-atom (:runtime-root-atom rt)
+          writer-atom (:pointer-writer-atom rt)
+          step-writer! (cond
+                         root-atom #(server-shared/step-atom-in! root-atom [:pointer-writer] %)
+                         writer-atom #(server-shared/step-atom-pair! writer-atom %)
+                         :else nil)
           sub-snap @(:subnet-atom rt)
           ep (schema/long0 (current-runtime-epoch rt))]
-      (if writer-atom
+      (if step-writer!
         (let [diag! #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))
-              effs (server-shared/step-atom-pair!
-                    writer-atom
-                    #(snap/transition-writer % {:type :request-write :epoch ep :payload sub-snap}))]
+              effs (step-writer! #(snap/transition-writer % {:type :request-write :epoch ep :payload sub-snap}))]
           (kernel-exec/exec-effects!
            effs
            {:diagnose diag!
@@ -576,8 +565,7 @@
                                   (catch Exception e
                                     (diag! {:reason :pointers-snapshot-write-failed :message (.getMessage e)})
                                     false))
-                         next-effs (server-shared/step-atom-pair!
-                                    writer-atom
+                         next-effs (step-writer!
                                     #(snap/transition-writer
                                       % (cond-> {:type (if ok? :write-succeeded :write-failed)
                                                  :generation (:generation cur) :epoch (:epoch cur)}
@@ -981,7 +969,6 @@
                 validator-bootstrap (:validator-bootstrap opts)
                 val-node (:validator-node opts)
                 poll-ms (schema/long0 (:validator-poll-interval-ms opts) 10000)
-                last-poll-atom (server-shared/make-atom-cursor runtime-root-atom [:last-poll])
                 ticker (when (or (:heartbeat-ticker? opts) (some? validator-bootstrap) (some? val-node))
                          (Executors/newSingleThreadScheduledExecutor))
                 io-executor (Executors/newSingleThreadExecutor
@@ -990,7 +977,6 @@
                                  (doto (Thread. ^Runnable r)
                                    (.setName "bitecho-infra-async-io")
                                    (.setDaemon true)))))
-                pointer-writer-atom (server-shared/make-atom-cursor runtime-root-atom [:pointer-writer])
                 app-release-atom (server-shared/init-atom-cursor!
                                   runtime-root-atom
                                   [:app-release]
@@ -1002,7 +988,8 @@
                                     :threshold (or (:release-threshold opts) 2)
                                     :require-pqc-identity? (boolean (:require-pqc-identity? opts))
                                     :max-bytes (:app-release-max-bytes opts)}))
-                rt {:shell-atom shell-atom
+                rt {:runtime-root-atom runtime-root-atom
+                    :shell-atom shell-atom
                     :subnet-atom subnet-atom
                     :app-release-atom app-release-atom
                     :compressed-cache-atom (server-shared/make-atom-cursor runtime-root-atom [:compressed-cache])
@@ -1018,53 +1005,37 @@
                     :tls-manager (:tls-manager opts)
                     :tls-secret (or resolved-secret (when-not multi-node? (:node-privkey opts)))
                     :send-to-peers! (:send-to-peers! opts)
-                    :send-to-peers!-atom (server-shared/make-atom-cursor runtime-root-atom [:send-to-peers!])
                     :on-leader-elected (:on-leader-elected opts)
                     :on-fetch-blob (:on-fetch-blob opts)
-                    :on-fetch-blob-atom (server-shared/make-atom-cursor runtime-root-atom [:on-fetch-blob])
                     :ticker ticker
-                    :io-executor io-executor
-                    :pointer-writer-atom pointer-writer-atom}]
-            (if val-node
-              (try
-                (let [st @(:state-atom val-node)
-                      pub (or (:pubkey-hex (:peer-identity rt)) (:default-sender rt))
-                      nonce (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
-                      snap (when (and st (:identity val-node))
-                             ((requiring-resolve 'bitecho.shell.mesh/build-validator-chain-state-snapshot)
-                              st (:identity val-node) pub nonce))]
-                  (when snap
-                    (ingest-validator-chain-state! rt snap)))
-                (catch Exception _ nil))
-              (when (some? validator-bootstrap)
-                (reset! last-poll-atom (System/currentTimeMillis))
-                (try (sync-runtime-epoch-from-validators! rt validator-bootstrap (:inband-snapshot-fetcher opts))
-                     (catch Exception _ nil))))
+                    :io-executor io-executor}
+                sync-epoch! (fn []
+                              (try
+                                (if val-node
+                                  (let [st @(:state-atom val-node)
+                                        pub (or (:pubkey-hex (:peer-identity rt)) (:default-sender rt))
+                                        nonce (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))]
+                                    (when-let [snap (and st (:identity val-node)
+                                                         ((requiring-resolve 'bitecho.shell.mesh/build-validator-chain-state-snapshot)
+                                                          st (:identity val-node) pub nonce))]
+                                      (ingest-validator-chain-state! rt snap)))
+                                  (when (some? validator-bootstrap)
+                                    (sync-runtime-epoch-from-validators! rt validator-bootstrap (:inband-snapshot-fetcher opts))))
+                                (catch Exception _ nil)))]
+            (when (and (not val-node) (some? validator-bootstrap))
+              (swap! runtime-root-atom assoc :last-poll (System/currentTimeMillis)))
+            (sync-epoch!)
             (when ticker
               (let [hb-ms (long (get-in inst0 [:leader-election :heartbeat-interval-ms] 2000))]
                 (.scheduleAtFixedRate ^ScheduledExecutorService ticker
                                       ^Runnable (fn []
                                                   (try
-                                                    (when (:heartbeat-ticker? opts)
-                                                      (tick-runtime! rt))
-                                                    (if val-node
+                                                    (when (:heartbeat-ticker? opts) (tick-runtime! rt))
+                                                    (when (or val-node (some? validator-bootstrap))
                                                       (let [now (System/currentTimeMillis)]
-                                                        (when (>= (- now @last-poll-atom) poll-ms)
-                                                          (reset! last-poll-atom now)
-                                                          (let [st @(:state-atom val-node)
-                                                                pub (or (:pubkey-hex (:peer-identity rt)) (:default-sender rt))
-                                                                nonce (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
-                                                                snap (when (and st (:identity val-node))
-                                                                       ((requiring-resolve 'bitecho.shell.mesh/build-validator-chain-state-snapshot)
-                                                                        st (:identity val-node) pub nonce))]
-                                                            (when snap
-                                                              (ingest-validator-chain-state! rt snap)))))
-                                                      (when (some? validator-bootstrap)
-                                                        (let [now (System/currentTimeMillis)]
-                                                          (when (>= (- now @last-poll-atom) poll-ms)
-                                                            (reset! last-poll-atom now)
-                                                            (sync-runtime-epoch-from-validators!
-                                                             rt validator-bootstrap (:inband-snapshot-fetcher opts))))))
+                                                        (when (>= (- now (long (or (:last-poll @runtime-root-atom) 0))) poll-ms)
+                                                          (swap! runtime-root-atom assoc :last-poll now)
+                                                          (sync-epoch!))))
                                                     (catch Exception _ nil)))
                                       hb-ms hb-ms TimeUnit/MILLISECONDS)))
             (apply-shell-event! shell-atom {:type :started :generation gen :resources {:ticker ticker :io-executor io-executor}})
@@ -1131,12 +1102,13 @@
    - If `<state-dir>/cluster/node-identity.edn` also contains `:pubkey-hex` / `:privkey-hex`, cryptographically
      validates (`crypto/sign` + `crypto/verify` probe, failing closed on corruption/mismatch) and uses that Ed25519 keypair."
   [state-dir node-id]
-  (let [legacy-file (io/file state-dir "cluster" "node-identity.edn")]
+  (let [legacy-file (io/file state-dir "cluster" "node-identity.edn")
+        load-base! (fn []
+                     (let [base-id (identity/load-or-create-node-identity! state-dir node-id)]
+                       (assoc base-id :privkey-bytes
+                              (or (get-in base-id [:keypair :private]) (basalt/hex->bytes (:privkey-hex base-id))))))]
     (if-not (.exists legacy-file)
-      (let [base-id (identity/load-or-create-node-identity! state-dir node-id)
-            priv-bytes (or (get-in base-id [:keypair :private])
-                           (basalt/hex->bytes (:privkey-hex base-id)))]
-        (assoc base-id :privkey-bytes priv-bytes))
+      (load-base!)
       (let [d (edn/read-string (slurp legacy-file))
             cert (identity/parse-cert-pem (:cert-pem d))
             k (identity/parse-private-key-pem (:key-pem d))
@@ -1146,21 +1118,12 @@
         (when (or (nil? cert) (nil? k))
           (throw (ex-info "Corrupt DTLS certificate/key in legacy node-identity.edn"
                           {:file (.getAbsolutePath legacy-file)})))
-        (if has-legacy-ed?
-          (let [ed (validate-legacy-ed25519-pair! (:pubkey-hex d) (:privkey-hex d) (.getAbsolutePath legacy-file))]
-            (cond-> (merge ed
-                           {:node-id node-id
-                            :fingerprint fp
-                            :cert-data {:cert cert :key k :fingerprint fp}})
-              ice-creds (assoc :ice-creds ice-creds)))
-          (let [base-id (identity/load-or-create-node-identity! state-dir node-id)
-                priv-bytes (or (get-in base-id [:keypair :private])
-                               (basalt/hex->bytes (:privkey-hex base-id)))]
-            (cond-> (assoc base-id
-                           :privkey-bytes priv-bytes
-                           :fingerprint fp
-                           :cert-data {:cert cert :key k :fingerprint fp})
-              ice-creds (assoc :ice-creds ice-creds))))))))
+        (let [base (if has-legacy-ed?
+                     (assoc (validate-legacy-ed25519-pair! (:pubkey-hex d) (:privkey-hex d) (.getAbsolutePath legacy-file))
+                            :node-id node-id)
+                     (load-base!))]
+          (cond-> (assoc base :fingerprint fp :cert-data {:cert cert :key k :fingerprint fp})
+            ice-creds (assoc :ice-creds ice-creds)))))))
 
 (defn- push-anti-entropy-snapshot-to-peer!
   [rt send-one!]
@@ -1227,17 +1190,18 @@
         peer-conns-atom (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
         local-ident (load-or-create-infra-peer-identity! state-dir node-id)
         local-fp (identity/normalize-fingerprint (:fingerprint local-ident))
-        send-to-conn! (fn [conn msg]
+        send-to-conn! (fn [pid conn msg]
                         (when-let [dc-node (:node conn)]
-                          (let [ch-id (if (= :peer-heartbeat (:type msg))
-                                        (or @(:heartbeat-id conn) @(:control-id conn))
-                                        @(:control-id conn))]
+                          (let [ch-map (get-in @mesh-root-atom [:peer-channels pid])
+                                ch-id (if (= :peer-heartbeat (:type msg))
+                                        (or (:heartbeat-id ch-map) (:control-id ch-map))
+                                        (:control-id ch-map))]
                             (when ch-id
                               (api/send! dc-node (fressian/encode-wire msg) ch-id)))))
         broadcast! (fn [msg]
                      (doseq [[pid conn] @peer-conns-atom]
                        (try
-                         (send-to-conn! conn msg)
+                         (send-to-conn! pid conn msg)
                          (catch Exception e
                            (apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :peer-dc-send-failed :peer pid :detail (.getMessage e)})))))
         connect-peer! (fn [pid]
@@ -1268,29 +1232,27 @@
                                                                             :ice-pwd (:pwd local-ice)
                                                                             :fingerprint local-fp
                                                                             :setup setup))
-                                    ctrl-id (server-shared/init-atom-cursor! mesh-root-atom [:peer-channels pid :control-id] nil)
-                                    hb-id (server-shared/init-atom-cursor! mesh-root-atom [:peer-channels pid :heartbeat-id] nil)
+                                    _ (swap! mesh-root-atom assoc-in [:peer-channels pid] {:control-id nil :heartbeat-id nil})
                                     conn-entry {:node dc-node
-                                                :control-id ctrl-id
-                                                :heartbeat-id hb-id
                                                 :created-at (System/currentTimeMillis)}
                                     callbacks {:on-open
                                                (fn [evt]
                                                  (if-let [ch-id (:channel-id evt)]
                                                    (let [lbl (str (:label evt))]
                                                      (cond
-                                                       (= lbl "heartbeat") (reset! hb-id ch-id)
-                                                       (nil? @ctrl-id) (reset! ctrl-id ch-id)))
+                                                       (= lbl "heartbeat")
+                                                       (swap! mesh-root-atom assoc-in [:peer-channels pid :heartbeat-id] ch-id)
+                                                       (nil? (get-in @mesh-root-atom [:peer-channels pid :control-id]))
+                                                       (swap! mesh-root-atom assoc-in [:peer-channels pid :control-id] ch-id)))
                                                    ;; SCTP association established -> both active & passive sides register control/heartbeat channels
                                                    (let [cid (api/create-data-channel! dc-node "control" {:ordered true})
                                                          hid (api/create-data-channel! dc-node "heartbeat" {:ordered false :max-retransmits 0})]
-                                                     (reset! ctrl-id cid)
-                                                     (reset! hb-id hid)
+                                                     (swap! mesh-root-atom assoc-in [:peer-channels pid] {:control-id cid :heartbeat-id hid})
                                                      (submit-event! rt {:type :peer-connected :peer-id pid :now-ms (System/currentTimeMillis)})
                                                      (future
                                                        (try
                                                          (Thread/sleep 30)
-                                                         (push-anti-entropy-snapshot-to-peer! rt #(send-to-conn! conn-entry %))
+                                                         (push-anti-entropy-snapshot-to-peer! rt #(send-to-conn! pid conn-entry %))
                                                          (catch Exception _ nil))))))
                                                :on-message
                                                (fn [evt]
@@ -1322,10 +1284,11 @@
                                 (swap! peer-conns-atom assoc pid conn-entry))
                               (catch Exception e
                                 (apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :peer-dial-error :peer pid :detail (.getMessage e)}))))))]
-    (reset! (:send-to-peers!-atom rt) broadcast!)
-    (reset! (:on-fetch-blob-atom rt)
-            (fn [{:keys [cid]}]
-              (broadcast! {:type :peer-fetch-blob :cid cid})))
+    (let [fetch-fn (fn [{:keys [cid]}] (broadcast! {:type :peer-fetch-blob :cid cid}))]
+      (if-let [ra (:runtime-root-atom rt)]
+        (swap! ra assoc :send-to-peers! broadcast! :on-fetch-blob fetch-fn)
+        (do (when-let [a (:send-to-peers!-atom rt)] (reset! a broadcast!))
+            (when-let [a (:on-fetch-blob-atom rt)] (reset! a fetch-fn)))))
     (doseq [pid peer-ids]
       (connect-peer! pid))
     (.scheduleWithFixedDelay scheduler
@@ -1359,8 +1322,10 @@
       {:shell-atom shell-atom
        :peer-conns-atom peer-conns-atom
        :stop-fn (fn []
-                  (reset! (:send-to-peers!-atom rt) nil)
-                  (reset! (:on-fetch-blob-atom rt) nil)
+                  (if-let [ra (:runtime-root-atom rt)]
+                    (swap! ra assoc :send-to-peers! nil :on-fetch-blob nil)
+                    (do (when-let [a (:send-to-peers!-atom rt)] (reset! a nil))
+                        (when-let [a (:on-fetch-blob-atom rt)] (reset! a nil))))
                   (apply-shell-event! shell-atom {:type :stop} close-fn))})))
 
 (defn stop-datachannel-peer-mesh!
@@ -1376,36 +1341,26 @@
 
 (defn- content-type-for-filename
   [name-str]
-  (let [l (str/lower-case (or name-str ""))]
-    (cond
-      (or (str/ends-with? l ".html") (str/ends-with? l ".htm")) "text/html; charset=utf-8"
-      (str/ends-with? l ".md") "text/markdown; charset=utf-8"
-      (str/ends-with? l ".json") "application/json; charset=utf-8"
-      (or (str/ends-with? l ".js") (str/ends-with? l ".mjs")) "application/javascript; charset=utf-8"
-      (str/ends-with? l ".css") "text/css; charset=utf-8"
-      (or (str/ends-with? l ".edn") (str/ends-with? l ".txt")) "text/plain; charset=utf-8"
-      :else "application/octet-stream")))
+  (let [l (str/lower-case (or name-str ""))
+        ext (second (re-find #"\.([^.]+)$" l))]
+    (get {"html" "text/html; charset=utf-8" "htm" "text/html; charset=utf-8"
+          "md" "text/markdown; charset=utf-8" "json" "application/json; charset=utf-8"
+          "js" "application/javascript; charset=utf-8" "mjs" "application/javascript; charset=utf-8"
+          "css" "text/css; charset=utf-8" "edn" "text/plain; charset=utf-8" "txt" "text/plain; charset=utf-8"}
+         ext "application/octet-stream")))
 
 (defn- parse-eml-headers-and-body
   [^String raw-eml]
   (let [[hdr-block body-part] (str/split (or raw-eml "") #"\r?\n\r?\n" 2)
-        lines (str/split (or hdr-block "") #"\r?\n")
         hdrs (reduce (fn [acc line]
-                       (cond
-                         (re-matches #"(?i)^From:\s*(.*)$" line)
-                         (assoc acc :from (str/trim (second (re-matches #"(?i)^From:\s*(.*)$" line))))
-                         (re-matches #"(?i)^To:\s*(.*)$" line)
-                         (assoc acc :to (str/trim (second (re-matches #"(?i)^To:\s*(.*)$" line))))
-                         (re-matches #"(?i)^Subject:\s*(.*)$" line)
-                         (assoc acc :subject (str/trim (second (re-matches #"(?i)^Subject:\s*(.*)$" line))))
-                         :else acc))
+                       (if-let [[_ k v] (re-matches #"(?i)^(From|To|Subject):\s*(.*)$" line)]
+                         (assoc acc (keyword (str/lower-case k)) (str/trim v))
+                         acc))
                      {}
-                     lines)
+                     (str/split (or hdr-block "") #"\r?\n"))
         clean-to (when-let [t (:to hdrs)]
                    (str/lower-case (or (second (re-find #"<([^>]+)>" t)) t)))]
-    (assoc hdrs
-           :recipient clean-to
-           :body (str/trim (or body-part "")))))
+    (assoc hdrs :recipient clean-to :body (str/trim (or body-part "")))))
 
 (defn- next-seq-for-path
   [rt path]
@@ -1649,6 +1604,8 @@
          sock (DatagramSocket. port (InetAddress/getByName bind-ip))
          bound-port (.getLocalPort sock)
          running? (AtomicBoolean. true)
+         diag! (fn [eff] (when diagnose-fn (try (diagnose-fn eff) (catch Exception _ nil))))
+         io-err! (fn [e] (when (.get running?) (diag! {:fx/type :fx/diagnose :reason :stun-server-io-error :message (.getMessage ^Throwable e)})))
          worker (doto (Thread.
                        ^Runnable
                        (fn []
@@ -1664,27 +1621,11 @@
                                     limiter-target req-bytes peer-ip peer-port (System/currentTimeMillis)
                                     {:send-response! (fn [^bytes resp-bytes]
                                                        (.send sock (DatagramPacket. resp-bytes (alength resp-bytes) (.getAddress pkt) peer-port)))
-                                     :on-rate-limited! (fn [sk]
-                                                         (when diagnose-fn
-                                                           (try (diagnose-fn {:fx/type :fx/diagnose :reason :stun-rate-limited :detail sk})
-                                                                (catch Exception _ nil))))
-                                     :on-invalid! (fn [res]
-                                                    (when diagnose-fn
-                                                      (doseq [eff (:effects res)]
-                                                        (try (diagnose-fn eff) (catch Exception _ nil)))))
-                                     :on-send-error! (fn [e]
-                                                       (when (and (.get running?) diagnose-fn)
-                                                         (try (diagnose-fn {:fx/type :fx/diagnose :reason :stun-server-io-error :message (.getMessage e)})
-                                                              (catch Exception _ nil))))})))
-                               (catch SocketException _
-                                 nil)
-                               (catch Exception e
-                                 (when (and (.get running?) diagnose-fn)
-                                   (try
-                                     (diagnose-fn {:fx/type :fx/diagnose
-                                                   :reason :stun-server-io-error
-                                                   :message (.getMessage e)})
-                                     (catch Exception _ nil))))))))
+                                     :on-rate-limited! #(diag! {:fx/type :fx/diagnose :reason :stun-rate-limited :detail %})
+                                     :on-invalid! #(doseq [eff (:effects %)] (diag! eff))
+                                     :on-send-error! io-err!})))
+                               (catch SocketException _ nil)
+                               (catch Exception e (io-err! e))))))
                        "bitecho-stun-udp-server")
                   (.setDaemon true))]
      (.start worker)
