@@ -13,7 +13,6 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.core.delta :as delta]
             [bitecho.core.grant :as grant]
-            [bitecho.core.protocol.acme :as acme]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -1073,13 +1072,13 @@
                                  (:cert-der decoded)
 
                                  (and (map? decoded) (string? (:cert-pem decoded)))
-                                 (acme/extract-first-pem-cert-der (:cert-pem decoded))
+                                 (fressian/extract-pem-cert-der (:cert-pem decoded))
 
                                  (map? decoded)
                                  nil
 
                                  :else
-                                 (or (acme/extract-first-pem-cert-der (fressian/bytes->utf8 blob-bs))
+                                 (or (fressian/extract-pem-cert-der (fressian/bytes->utf8 blob-bs))
                                      blob-bs))
                       actual-fp (when (bytes? cert-der)
                                   (str/lower-case (basalt/bytes->hex (crypto/sha256 cert-der))))]

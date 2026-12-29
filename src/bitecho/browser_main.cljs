@@ -42,8 +42,10 @@
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.browser-shell :as browser-shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
@@ -77,10 +79,15 @@
          :broadcast-channel-bridge nil
          :artifact-fetches {}
          :artifact-fetch-seq 0
+         :nodes {}
+         :node-seq 0
          :mcp-bridge-stats {}}))
 
+(defn- runtime-cursor-path [path]
+  (rt-adapter/make-atom-cursor browser-runtime-atom path))
+
 (defn- runtime-cursor [k]
-  (rt-adapter/make-atom-cursor browser-runtime-atom [k]))
+  (runtime-cursor-path [k]))
 
 (def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
 (def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
@@ -142,8 +149,21 @@
 
 (def ^:private inc0 (fnil inc 0))
 (defn- derefable-arg? [x] (and (some? x) (fn? (.-deref x))))
-(defn- deref-ref? [x] (or (satisfies? IAtom x) (derefable-arg? x)))
+(defn- deref-ref? [x] (or (satisfies? IAtom x) (satisfies? IDeref x) (derefable-arg? x)))
 (defn- deref-safe [a] (when a @a))
+(defn- exec-browser-cache!
+  [effs na]
+  (when (seq effs)
+    (let [bsh (when (deref-safe na) (:browser-shell @na))]
+      (browser/execute-browser-cache-effects!
+       effs na
+       (when bsh
+         {:put-blob! (fn [cid bs meta cb]
+                       (browser-shell/exec-browser-cas!
+                        bsh {:op :put-chunk :cid cid :bytes bs :meta meta :cb cb}))
+          :delete-blob! (fn [cid]
+                          (browser-shell/exec-browser-cas!
+                           bsh {:op :delete-chunk :cid cid}))})))))
 (defn- active-na [a] (or a @active-node-atom))
 (defn- persist-na! [na] (persist-node-state! @na))
 (defn- node-privkey [n] (:private-key (:keypair n)))
@@ -253,38 +273,9 @@
 
 (def ^:private effective-dev-subnet browser/effective-dev-subnet)
 
-(def default-bootstrap-nodes
-  "Default bootstrap devnet validator nodes for browser WebRTC connection."
-  {:node1 {:node-id "node1" :ip "35.212.129.138" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "node1.ingress.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086" :fingerprint "80:60:37:04:F2:4E:17:9F:74:E4:51:B7:F2:6E:09:3E:87:B8:5E:A4:8E:CE:96:85:67:04:61:26:DC:45:B0:FE" :ice-ufrag "b4441963" :ice-pwd "37034e63f401d5278ce54927"}
-   :node2 {:node-id "node2" :ip "35.206.120.143" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "node2.ingress.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100592ab794dea07da278ef3853e8cc2d2f6ac5e3417eac80d93ab01e1fc61653ba" :fingerprint "23:17:EA:1D:5B:8B:C5:45:EE:3D:3D:F8:9F:19:76:2F:16:01:0D:21:6B:C5:2A:F4:04:F9:E5:0F:1E:82:CA:E8" :ice-ufrag "c48dae22" :ice-pwd "93dafdeff26d5d03bfa4411b"}
-   :node3 {:node-id "node3" :ip "35.211.71.139" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "node3.ingress.bitecho.org" :ingress-port 443 :pubkey "302a300506032b65700321007b7f58652a2c26b4180aeee45ff12f927a45d92e00fc3462c5d854f6203351f1" :fingerprint "31:E2:BC:50:07:B8:8E:E4:AD:D5:4A:10:0C:DB:9A:EE:B2:B6:FB:ED:63:AC:00:41:1D:74:B8:AE:89:37:3F:CA" :ice-ufrag "f124b906" :ice-pwd "7335f53ad8ef472040cfb48b"}
-   :ns1 {:node-id "ns1" :ip "35.212.172.159" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "ns1.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100cd5be4b2c2f08ac78178db2e8f7d57ea3e01b09373a18a15c17f64294033ce3a" :fingerprint "09:BA:52:D1:48:79:37:34:9D:AE:F8:61:06:9A:CF:5C:4A:16:BE:82:C1:A4:23:F3:06:01:36:7A:31:58:C0:07" :ice-ufrag "78bed216" :ice-pwd "d436ccba8f39acf45fe9a137"}
-   :ns2 {:node-id "ns2" :ip "35.209.253.119" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "ns2.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100e4e5921c1b4bd6444da44493d2e63fcb916b91dad7ad32f10e92d850c8ba501c" :fingerprint "8E:74:B7:A8:69:9C:E6:9A:B9:ED:44:FA:CB:13:5E:AA:15:34:79:46:93:52:F2:39:42:47:1D:F6:15:51:6C:86" :ice-ufrag "228a3488" :ice-pwd "d2611c1b6e7c0ef108457a8c"}
-   :ns3 {:node-id "ns3" :ip "35.211.30.106" :port 5000 :agent-port 5010 :agent-tcp-port 5010 :ingress-host "ns3.bitecho.org" :ingress-port 443 :pubkey "302a300506032b6570032100c9cee982d272e9761035aea742378daebf06e20bf1edead46254c8c8b0c90013" :fingerprint "07:E8:5C:30:B1:20:B6:10:D2:78:7F:E5:7E:60:D5:47:74:B2:F3:AF:2A:FA:6E:B7:CD:3D:F1:CB:92:48:0A:5E" :ice-ufrag "155e0342" :ice-pwd "b2f54d989597ec7a278a2a61"}})
-
 (def default-bootstrap-descriptor
-  "Default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`
-   with embedded 2-of-3 W4_MS ML-DSA-65 `:principal-proof` (`:issued-epoch 0`, Gen-2 seq 17)."
-  {:network :devnet
-   :network-uri "devnet.bitecho.org"
-   :domain "bitecho.org"
-   :authority-pubkey config/devnet-w4-pqc-deploy-authority-principal
-   :issued-epoch 0
-   :expires-epoch 1000000000
-   :treasury-pubkey config/devnet-w4-pqc-deploy-authority-principal
-   :custody-pubkey config/devnet-w4-pqc-deploy-authority-principal
-   :directory-pubkey config/devnet-w4-pqc-deploy-authority-principal
-   :stewards ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
-              "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
-              "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]
-   :steward-threshold 2
-   :principal-proof {:principal-id "echp1wl86v6ealhun3cau97kh63duexkp2lcvtk76xf2frp89lqgk9u5sn6z5m0", :signer-alg :multisig-mldsa65, :multisig-descriptor {:version 1, :threshold 2, :members ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj" "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d" "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]}, :member-proofs [{:principal-id "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d", :signer-alg :mldsa65, :signer-pk "4e4f7bc02df1b9a47e8a15399c254ead5c50b071efc7e90efaffd5234cec6b60833e01e7c5c1c9ada36420096ed32e7ab7458d2590d519cb1eab3b0c2830e34ad1dce36c69f872399340aa8871478f23adc93a0443879eab3ce470d37519f10699e59ad9ed4d4d29c1c0ad8220c561e13210e8ef594fd2babc879f37d23a03d97c49ae428b80be0e994a7904aedf4da1b923ce1a17ced6409f43810e50c424c0695b64b86b1c8529f41384296ffed7917fc70ffc5cac7e103372f277e7f12bbefe5d9412c4612ac5ba5e3d130f946c6a64dac7859027b265cb84f5d739a5a152da20d1cc95b289a0ec4aab609a54157fbf56d9e4f5a6c3089f1db46e620e819d78cae909599f3d1d721884438ff5861cda4f53130447b3d3fb056a95ddc398024273ef9981a5eb522b6227f346c62f9ee18cd9fef0fdf9ab37a3dd39e1194bcecb078d616a6376a87677d662f333cf18a94761e69d96e8f21c69ecda2cae55b95a16fd5cc05742c2247096fb529c954170f30ba4eaaf4ed390dd053ab72bb21a8b6a8fd25362f8569bbf70e3c56aba0b983bbeb400d50a2dd9327f75be4c4866edbe7f9dfef4d058262dcc6926a55d468de96b7395c908acd30ea6708d342acfb85fa717b563c4a5a5f1b278d280d1983d585f9b8481c239434048054b11c4570499be4986ba7055fb0418d83c0e1c131d2a153cf9d1e5add58dc67e8e68320d07e3a62cf981886c92c48379dba4c787877e71b601869286e4902a236002a7934fb29ddca2672cb883b3f4f20995195efaf21479661d7bc2bfae53b636de2850425ff0f98462c13cdc4fece6723875c36188c872e095a0c220d5302b6b38a85adf020a8a708ed2f7deb0754f1687177f43858a328dc8df8a3d4e1727dbbc4014623a71527f223b3a1f07f9cd09008bed789fa0181f6688216f84ed5f8c7938e8b0f67cdd387ad4eb7ed795c066fbec148ff3c308d717292092f1571768517d11e795af4b6f8b3665de7d6024c70d4498909f7aec55de0bb2617ef0dbc3c438b5638aec2ffca38b57befa95c14e871436b7ff0a6c0830b8e1cb82a4c9d831e0724df97ee5308c1956d5d4b3cbd967e7a785cb30cbc9672eddbce4daab2665c92f25588ff85c9070cb45ff53b738e9783328fc1fc52e6558a55631132a324703a034c0ba42bbcb7c5dca25ee892267367b90c584bcad874d94a5e366c3f1997d7344dd8a7436d693668f5b98e39df496121fcbf4bf23793bac36b1f76b4caf8198ae2b379101c824c53ebaf1499b2e82bcee3cc79a6ba0b5f9acffede7ef18701d3a80a9909085b9ae7c92b4d2785bec014f4347fe1d91a88a6360371d36431ee7d68941b4ca194f200971e01f64fa421ef6590a3f7055d0662cddede986b323def5c436dfb0ff537dc7c40482bf345bd953d6a9809261129ed8f97d480b5edd100d2719e8670794454c9352df2e08e12b64adb94fdb985b59f5a10a7ff15d579458a833555d1235de56b9dc543e15e7d882a7d3109ede198e6b8dcb15be43b0023180e1ef21826389e8b4ad245eb6b0356153c2a4fc7d24135e6e87593d39071e0f1ea587fd910c7b6e777c005b7d28f05b6be1acec44d85747ddba5d6f64363c6c315665de791ac57283c21e11cadfee4e4a99e95444183719433e706c2950eb26cd7a4dcfea247c04c22825fbe8baa7a589278af813accd382b1fd717c78d344e8d47c84914a600843e4a92276a987d98fd74d1dfaa0e78a4f2d0a15dcaed136ead6962861e767ef097ba354f59702fdab192dfa9492cdb3839ef5e833fe9307b62c9bc2e1f44800e9b40b6c761d2bc62c7b087e37ebf5bdc936341fcb2f11134b0c367260671ff6aeab793b67139ac0fa041fbcb4a732ed5a3a4bccc489e9637af0ed94f7a1978bea829ecbda90329243640cc48b2931fa847fe9aede29ea9495cb590dd098d0c2a52f2e40f71816fe257a08503aed56c11d5569b8190ea10baec040c55e8318808d6206967cb26bdb87e7feec65af5033c9c8fc4fdb78d36c6eea49701c16e33520e8ae1d863e82a79c803d7066609ab9f50ad3fd557727f3f30aeae8ba5fdf71762b229a30dfe144fcbd58f30e801eee694a7012feb327cabb49fd6dff13a79ead9255888d552512f4a03b068d2b9f014cf23b68140ddc31c7dc1055a573ad52de247d17221d595598610d522fff292b88185b75065336471d38eddb7ce9ec0623b1208b95354644c0f460ca48cb00e89cc7a40237d0a40d2ba08e04273131786e9ceaf36be345133bbd851be502b615ddc402ba8ac7e5e7674387dbc8ad35727774dd39d28e9b4ef669f10e11074ca113a362cfe7884102967ac0227f654a049481f5c53b515d6235e8a50c6f2d002e89781f19cf2376944ba0461461e029a09a54a2a7ed274cdffe25ca141c758204895f3dcbeaf589a3ca9b1d3faaa406613a5b1a9f3d2a66f9e2c8b4e819780a0118464c21423505df53106146b7c4369c702144b4def501ada73b56481a8ec5900e980700b1c90d0b6a41f7596825cd1d89a1e5c3e91ae7d8b908a6c70d76c67ae96ad991f4f0d9ec3b14175a6a3abc91ef5d57f707949c603a5506260efb956cad8db4744548df36620c958b90d4d03ff4c1776009d78aa7ad3a1d5c6066d8aa50dcf621c7155622afeefdb72d108f97e6598e00e2764c8cc4db1045ec7d242f84afff5c93273984810b287a8bb37908ec3998ffd6beeb31f4d8314f841a1280445fcd4dd44d817", :sig "e504614c27472329bb75638e50190019f42761e1b302f31bb739419312865c54404cd588c289ac80a3ca1ee588c867a82aa1c1d7a7d5ce82edacdf4c498080a2f73e7648c706f211bb0e9dbe64be4d1eadbe5dc8279b6d0f7b72911bfa1c5befecdfab01e8b362542d544b63916ec4c237ffd0c9e7e2265ec7bfc94440ba39f857d91bb14f7b7dbb59c2145d6fc9512ee2bb4cbc9fbc1cca27f13e9209227baca31771ba5e76e0a92c4eae88fd0b160c3ffc932fcdb9223b1c90cbb627605d7fbf9ee3bb1c975cd892f5a4b0e2149a086a40e66335a5c6c4c604d0045a251d29df9c1a9a60c780edd7871a0a5b881d04541ea234b24e31852f075281558ad80c75828750ac4d160ea591b6ddf7d168d7b84768f9d842c1341a95849f2d0d18452ea78bb8f098069dc5e29c4e0344a5f83ab3710fb9ca8c516916e8bdece10d096756a5b763e8dae25968923c2be55d2637568fd59a2301d9b7866e238f884962eac76117d125ed8e2eccc64e1256990edaf02db0316486856fd763646a98e8f06f566ec05cc7a90c28365e8317b946186246505640bd4ebb8de757aa19d8371e5b1051e4daf92863c3a6dac9f874ea6ba331c7e20a4287bd41ebd4a86bd298624cfa1ff787aadca1ce366db014f6ebb6eb125ec117d70ff39d132b4d27766d5351847d9489c7b29b47724cbe8bcbc3de83c1f0fd437acb9befd9f20ad134d29fde0c4e003f6cf98df30e65f7c37b53a22e40be1de646b8d24b541e77b701b50ccdac3044d566142f56278f48104ab7d9471ce4d44579bcb677db967405d6bf96ac6e4e8b2627bacdbb5a335c0a3e295991034b6733af35b4b3a4ef0b462bb1a336cd6e461516909c425eebd62ba0556c516a370449a7e6c917a9837ef3f986081c7551dd3141c6123f58bc9cbd1892f7ad07fe6b8768c01e3dbd5fcac501ddd3d740bf49e56f3fa68fe394f949737ea6ea9a04c62c584ffe64fbf5fafaaacaadc7078e36e1073001c218d3082803d0bde1f4dd116601336457f7aa5067b30da884220b5ce337b320e9b04e9ec316c6e364def4cf3ef71c9121ad054b05637a95f448c3c0d55d4f674fe934e22f916cf585ca7b7cd090da54cb860291e263db7aa35155088dacd46d9d2d4a6b58ae2002c1bd655b847d71cffca26fe9610912a52c0a4fc732d242caa5d2ceb422c35a81e5806701f5b95a5ad6c0c824769c303b3e3b9822eefcc9f18107e4a10822579fcca09d3c75c3e3fbb99154c5dad4447865e90b0f5fbe035f98b7d68b64634c52ba04c437203bc5554a238a366bd6822c076a5f996050b95f7dd2a2de34643378d4f416864f01db9a6c607a1ffd2461103f60ccd006bde81a866b80c92c4a8f152e8082989bfb0f8ba559bcb1bfc8bd1c1cb43e9a4e8dd69588f461a01e50931e90fadaaaa3b681dd7b6a339a3787e33e1c843fb08f51f92ebc586abeac7643178f2422ac21622df12b427486f642a631a6ac8e59f0891cb39fd4b262f648c146e34eac9ec67b35b1e5a596d0340400d566cc41903ee93d45f0cb38ac0ee4c957634993a0a3a567d62c6af69cf4130e27fd156ba46ceadf8598b2d21640330345c7ac28d74bc92139e23dd8ae611ea0355bd9e924ca03f388d2fb824e9c2b6febcb7e638055620d8f05c255c3a488a7e74399af511871b4bccade3cbfd980969e3fad0e1bac9e630e5dbe7d798b2674f5943ef14f17d360137d713510e2cc0a91e518cea1e89e14708c958518ee1d29307fd7e13b2d3bed98ed228c6df4e4ddde73aa891023fc307fa333f237f1a70a69f9aa291af70898cc300189992dd071fed2745b36af841f2375f55a42ed7556eb3cc36afac816f52a0b7d2ef643d91d3d36d2938cf4730b5e9131212dd249d3d2cb08b58f9b6b1172827cf12ca1921d084aec600d0dff5f7bb771ca328d33b0d24afd6e1dd774c43989001433cef211e6574e970f4585f31994e1ebe81df7813e55304681d6c41afc78b1172d816898fd35bbf49270e5dd5ecdd1c737b43ab185f704f7019d920fea2172b349b441a1179567accfaf5c1a720f862cc7cdb9fb07c688f40d52e4c38b5142d2266ddbd0803202c521abc1e944a96dd4f471b27fb0bf715ec0a1f2c6b306f60cc57c5ead5a14a11f265d0431894f3a7ccd08659b309e303d8597072b31bea69a76e7fb11c1fca23d589d0ae0fa81d90db17ea67543c2ca63890d2edcfabe6ab927f417e7bf2f84b24e66d45cb07930a2c21c70af198d4ba52872840ee9e98aa5322cdc29a7e1c551c25f3d4a0d4b6c4be1b8692d11cb088e1d101f7277b4c41821cede28a522cbef101136e76ea0e307e6e8eb0fa0cdfe9b7ea16d434dd7f650647a3493bb1f91514c22f594c35f8357ffd3a5067f6be3048a65f750c709e5a1bff9cbc74fac1bb907787ed940e668ae65a8465320c83f50efe02e4dd7a34078b12d6aed65564ec5c971942c96a09c37258f945f599b3426b4c11c8b0efd459f4ec4b39dd53d7a117249d67bb72fc7bf3c2f45d4a1401f41578296b2765767c122001760b4b8372602cee087c1b1022a69b324cac421ce8613cf4913f2730b2038df2274bcb5b215b21db2806bcd3f9ad4bc0e04cf487737668bb6472bde4e90da2e29ebe235522980965524b87a539ded5f7f45ffbc509c8c95b30a4027855615a7f8c072c73278b370d9d13fbf4bb07ee675e30c106a089ae88c2ba299b8561b63b6391897d3ef2ebd77b2ad149e8782fda15b1c72e5cc8b6515e9b8199a0044e1e8077ce7e8dece65bc74e8cfa4b47fef1b3db0f5d02358441ee95362a2ef73467b3d2603fc5edb5858e36b6b828e7e7ed8ea0fa5242ce723b48fce5f5326c88ffb4aa7cfc1df87f4eaebc694e56caf9861d34fb390aa5b7bf17f6d27363ae9a5dff914a03c8096bcca63ef6768cec6712d62e3a634ae9928de9bbcfb220be24891a1ef7c5c7cfd6f5bbd473bed0473ac0e8986563f30d2ea8a4f1d3c599a9b4488ed5bd891590af5bd423ec6b5512cb23c51adaf45cc0dc9f52cc035ad676de35ec8e6ff40d701f97ef095efbe31c6dff9ec49696fe349a21e6cab38050f171140d3b64a0a7469d1e8f555f7f62822272642052409075cb7b5f47c8b055894ab0d67158275bb6291756c123475e4a079a2538c6fdb3874e6ce58acd337a422a58493fc60aba089e1768779ddb287f613cab1874cf40f04a5e8d4a5f43621a6286101ceffc53e170087d9fa0867c742de56c48ed9c69dd2a0eb78068f2f0bad8f5a1001559c639100dae7d0fe8f5d36e7e4bef13dca48922777de3d7fd391a55a733b7ca6fb2d8f9d587c25aede9c0b780bb270e5d912c31bd8b930246469bf4ca2af6ea7459558a7c7e9dcd5cc04f53d5905a9075f595ddc3da2b5a91df192c0c8c5afff40d2ef5684e7d8c35a6cabf6145d9e9368501f776f575786b39ce15f9440124fb17031ffdb752e3b4221754b2ca8af7a39fd76471aa93554ec97335066ef9d872e21e25a62f4ea656d2af3fd8e026637a390d33a0a7a3a89e42aca7b28d6f704e56da9582bc859de0ef1302f4dff4d410a7754c0d913860e8cbaf569f11dd5526c10550b81c13a4948d2c8f73a7b8bde17d0395274e33afa796b27b19a84f5b9a41e02be7721fa4c5477184468bca0e64daf8e541a5cb5d5811b0e4ab01218e6f11d7820931022589feef693d2d422aa4d9d8ed76bbf9d55c03418dab2f9e20641aff1dd2058379cf95fb9ad37ad47f29ccfc721e3d4cb584c2a4b2da532bc2c8788ac261a51d9e2d45d1d8c1b188f63fbc72cfd6f9e6daa874fcb58389f51224b01ee4132ccf201935e8f310273306a1c660811e297279727c8896186bd513fdb185069cb737c8c3a4288d1dc8caa0e2bcf12276fb453a81419f8c6af1d8321262f93a00bed16e5d886ce50666260e3e4f1cf34da3e9b5ca58ee13a3c98001ceec3d6b817fac81f296ee0e496626d69a9d81442bb5e60c707ad5e90a1ca35de1cb6227a875fdb36e64790c3288c38df808363341da5be78be37fbe45cbfde2a4a49a7a6fe9ea1d68cb2410bc97b2c67ca24dd74974e3ae411a213a75a455b4343ec4c16921b38a3a162422358a01e94e7e1b02548a34963cc50773a162b71d9b995922ab638713ef0662fea53ef7d66cc76417080a3bcb17cc10a1bfd2f81d3fc1034f48653525649a13212ae2ff201e3b95229dc36d8af9347f23b552ab8b1489d0f675c4d7e15f1e05de1564f8b28bf762943d13660220b4a9fab36deed6c043cab8bca5211234b7d2e456239222031eeaa155910bc6b0267d00e252a4ba55faef484da57533d3cac6f2339cc795875cea1d0b0edb24d2b1adf20673229253d02a87fa9dd12062ae8c16498bc00b8f7ee8d092f37a5a7f47f8981b267fa59e1cc4506ba6dddf621027f0b219b57d1f6086f54a7bc3c820a49359848d7109b40a0ff9dc291af33afe9e287661d9b2911e07f78cd37b90c1398c1e08e8c94e45a237b7e7f5cbfd5ffdd0610cb8f82cddf1ef7cd0a2a098c8a9243fb4c21a583834bcd81ccb1458e069ec0c4a45b4a9cb02b71a3c9c20198ff78b36e08b33214868ed8dcf0fb03cbea2b83c50709122d831543748ccb6386dc0000000000000000000000000000000000000000000000000000000000070a0d12171a", :context :pointer} {:principal-id "echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj", :signer-alg :mldsa65, :signer-pk "91758c3b7cd51884ecf71594d976775e4462a60782b072f35dd165a33eacd50adec09b8598785078d7eea90bf1caa01834818cb29adc7b415878d2615cc4133ff602966d7ecac517929cfae3211999bf96037af6f06ce500d0717cac87cee88b79da182fdc388df341f9830a4154da2be2f0463bea4fe5603b2d86cdbd249e49fcb1eb34410e5fd53b07b6e4a7b5536959ae8756e695e2ade40ca611d23dffce84ac4ef9943791a634228aa58474f4f5104fd216336bcc34a51b0437150b6995ebb12d73a5528294eca737d59abc74be95c6da5a03496cb7bbb42b7006b6950dd03551980eda76839cac84a4bd3292c61da5c79387856a3cf4a3b145b6fa74b1e4e2e1e908d8e8578ac178de163919255ea7bf26087bd51ba0c7f27d232101e707eda3fe0b956774774ef28c86cb01636b17e53cbb2efca3d4afd4aa96d9c8636592fef66764f2eed344ca36a34ecde7e139197fa83b9882da75c5fb92555a6bc550008ee4207cdf93936e92546858aed2f742afb281632e7d1f18e4224c32fd38988d743b63ac08b899d96f9e437aa51ca4d19b167e090199b6e681e61ce8deb7fe40458e1ded7e93d90be00ebaf473741fe27f2971ad81df307b9c10cacc7b03eecc49e3cc167d4bb19539f1f4d7c020519ebe54f5a4ce412883e66a3fc365a25be43a647d9555ad722dd0ecd6d801bda2da69987406ee66342221c78bdc487134fa5a2baf93ac4f55629b10b8cb57d3aad2077c227f77b703e2d140fd81906e1a87452c4ea7e40958f90a2d5ac180a3d2ced4368d6eccb538394ce61ad8624508dd9616c6925b0e051d6b98150543190b3e7636a8efd0c7f7baf8506df9e34b1bfd4b9e4c006dda3944ecf43b697db825c6414d27b35d78cef495a0190b25fc7bb44c28537ab8fdacab225f332ed01469ddad4b7f6ee94b80fbe3231186d8c4ca9f661793d332475fe7c404982e0be489cd249890cf264038fdaaf5f24ad9db47b84d436b5dc39a6a5235fb4fc432146273f5511ed873f8be4bd87bc153114a0e3117a8b2a3b6af6d6bedadad55fbe15c28c262f41dc3723ceb3c0ecb56bc45823cbdfefbebcc47d3df1ebd3bcdbcd0cd745660c08240d8f281eecab943a6ea2832358ecb7e814905096f669da19195a6f375a0322f003e62c322e0b2c85153f147121951b74fd23eab69f4c4f676bc758b3fb918cac4711233c06bd9dc2e3b3a8aa3744c65a0c934e3528ff2ffe53964855141ae51a3194a7d634219b162d3b4cfff223b8ad4ec3767e39ccab0cc7573f0aac52a75ccf4709fd3889dfa885f41af8e35f83262d469e5c845750e6cc8bf5d1bfa5ec60a7944ffc006454f98873215d486131e37e6bb6a89eb507099b16c4431924788354709b6594385b1fe2f073f75f1eb1ffc03c5c4dc1946120181c4260f08e2a6b6e0a5d466c9c39490807aa8c970fcba46fb7eb49f95a551ca6eb904788e5e257be4a425bd4fd3cbfd80f2c930c3e6176c6400b8b3f4d27d2baa52732cb798db5baf23a05a3d23cc4896da63c4c1cf16b7e9c85fef1f923bc2714cd9373792e36696c2f5e3b4b8c27832cfdb67f731b29bdf46682b3a5d6d1ca4491776cb379058073c74d5840e241f8b4431bfa10e0447c7407e85636ecfd8f862e56c488ae35d1d71286f9e822ae6bfdcc1e3ebb744878a72dfb76001d10f9f2729e9cdf8dbe13d8b4471bf7d1facd67f08172e8e6200051c3a65cdbd9b95b9cfe5e02f20509988627057f665544416c6172a5851214220e23adacf24251a3ae871d3478870dfba37ea374a798906f5db93ba1f2cc4970d89812890180321f7b2b651833355c92380e335ec6486fcca953d8cde0c6169461afb80eba512034777d7e69c62d5829265a29661a0b021f0551c2646fb0d818cd38b4db74392c5d4747cfb337dd9a1026542a826f15798bcd59c63c635282aa309e190fde5f0ded00af1281247ed230b9fec467915082b193bf5f95660d58c408de27b2ee5093bd2bcbeaea475dc1b76cdd96b1eb7a55a88311140e866a427ba7d2544bb3c645947bcf31ef3c3fffe585a7c2a9fea251b94f6e183331d38fcd0df36691dc37f4d3de918a4fcfb00b5dca5f6f35bbb7bda7f351cb99adcb8d32cdd9d3f6ef507b9201decd13876d0e6de9e7b0a3fd8b0cb6eaba7b1f444d1331e9ce389d13b6674f3a6d832042246931b33143021ddf7265695050ea7c4fdb9a27811e41a897a4f5c6f79e182ec04f151726a41ba61b53de6d85b73a1d7d7cda51f707312d46b09a555b0d12e86dfcaa33120ec85474046b53019f38634b57297cf132777b89137a2eb706bd736c61f128f10dd0fc58a8fc1e8c6de33412d6a99f4972dba06c73e7337c5283771f5322d80d490ddd669fa03eb7ea49f132178f3617ad4a93ec51f89cdf0972d13454f150b236b68e2f2a8637cf539ee7b91293347f125c314fc9fe164dfddbb59e6554ab05feaf21dc5ae985987d0718c4137821f5756a89837db752c738eb0ebe5abde93ca6f1cf5343aa3e40c53045697cc20712c02949420298b6c2dfc032e8249ef80e27e77704638d50ef290dc80ec8c384025c198727c1dd9c2a39a8ff6cd97461d4fffff38d588ce637c9279d2c9c51639dc8c844716dc65efe264614046287de0d5171c08541373b856cfada3fd86fbf1e75afc7d03a366a2f68fb49ff63f577c5da50a11091c3b4238b64e3ab0519f72a9472e23f85963f9cdd5345dc470ac245cb9dd8df965", :sig "3275c017f77be7c6bc297231366778202cea41a514010fa9c213c62586c09855b0d51252ab2d3d6e70d91806ea69c904930b3182b1f230434e98e1ff4860927ff313ea322886ae85078a0c834671e5937abff41df06b7f08386932ab7433a055231862d4a7b62fd80682d21cb351f05ff47b78749ff771396f53611bf5fe3b7e754ad9496ac6d43f8cf0896e5d9684687284d09bb416ef4d008aaddc24d5ddd1433dcec488054f2a890d719298895ad2779ae71b72922b4aabb4aaa64f97a38cae4c04e6f465d304c996a76adbff3b32b5f7b94216f3a342a56dc82ebb67f518614f90d97d541d776deb91ce221288de776ad0d3e827edf99ee5063316c96935b62d975f6c78b2567b08a01d556e9f6a804af8d43f2470b3b25aa3e54070660b04b5fb2cdf8a57400ac21ac845118fd35c143c605252e697819795a0685e90aeac5b359c7a67042373222aafca62f02255968c21dc6546f32187748feec3a566f5f7661d450fd50f1c739730098e78b15365c504ff9fdbefdc78085f170a252eabcb83ea2b800f1fadb4633535144f7af69d773143decee677bb434b61230c872ce8cc49e24349efc0fd2b472eb52401ec8e5b0fb158f0429cabc64bf0b151da43b835601bd678cb6ddc68c773b4110ccd75050bc3ef6f8897473de6a41fe917cf3bf0b271277107c67d0881e85710890b07faacd8c3107051df2e06d2635b8d6866ab499b7ea6d2b97dd6f55aaf7d89a38ecaf4589ee00cde69bfb08e3a3bad0479ceb5e89ca2afaaa242cfb10df89926aab172101412d38980bf663d54c19136dc397a86ca0de1cdf266e3cee6ec55c6b81222a673f8b028f0ff1b26ab03f89630a6b4d258a609da825b79d158a7a553ce0794386aa25fef96de605c008a77126b6aaf551196f2ec57ee7afe40dd622de1b175e2c1a3efdad6e9cd53eeee3bb7644c976bee2ea4489119b484c9e414d51dea3cd9779ed3ccc85f0ad9ea489b431f0f4eb81beddb0bd9d90aec2b1350c6eb666c9b699c1e5737861d480646d2c927a5a6cac20b11a8a3d111749d069b58fe39dc88205dad776e36961521590ebe723f627c1346c4fd8dac33b90c732b92c56e7f0c5cf15865e404654a5007bbbce8b32c4ccaff7341090ad5809ce1b66830e8ff879d970f1d56baa84532643d23749c4edb8292313881e259a6e20a41b6af1b993702e2947f297dfa6a7d40891806e830641675e9bb9bdf42f36ee55163cafd280273890db872faab1a7900169862dd8e291d3b24ae4102c4e6c519d4c385097ef4ebbcf467e3bc5183b54a1fa87491c945a2ce8abf942f175ce6a973877b475d25d7314cf5ef1ce9fab5441c1ba8ba6e86107cf12106c5624fcca0e5a22d4f91b5d7d16b3fe16d9a5928a7b1e39a7eb972e26efbad9790e6218702e25f04d76d931c358427c15bb2809a36b7a2c6ed307ae072cf3763f4d07011b0ca5b2563ff84fee1b18dfb3d1201ad73b8f7745495f1affa7d57d4d8f8cd4436f915e8dc0968974bf5e5e48155f4258a68cbf06fee4dc67b4271dba7105239a343c7a8bf84c06db9e63ab762e3191508f183eeb6361f059f0d810b52ba96f756bc8489aaad6ee824adf740e19241b5b402a5f35dfb88b2aa24fae5d2f5e6c6846c8c7c98f04b26df60085091032595ba2af41d886f4d6a77f075fb397e1bd64366cff3df3f2c545888cbe5d5b7151d1182dd0c3cbbb47be748bb6be129a281678fe4871be9fe8a4a236d99711e65b906921a2b90d49675b318f26263f6e84e3f41e8145d93beb1824d15145438a84ec1680a04aa950a1518ce0f5da3be3387076dc4bfed8914820c0d9ece8e643563f590790ced30a591e105969387268110b54044413b1878993769d35a919f0889e248bd29147f2c76f2e8ee796bce8833b8c032acfa1e1fb6bde9d181e7de367e2ab3444abf2d975fc32d390e621c7c41e2e1bb89ba75d07cb73ee8ed98bf4027966b71147a4f3dc8f49b4aec76fe14e11dade8424d87095a603c1a325252df5e319c5c3db24e20b1a8a02395b0249d614cfbcc89d6fe7edcd739369c530d5362897b694807863c3d40b4d7727cbc8852426ac5c1887a55e9c838c49cb49416641c4dcb2d7724a8776ba3141b8c867ddfaf99c7e0eb6351dd9a30f92789b58f269f90ef0214dd27d7a89a14508a720e00a549ed15874fd0d10632d5038e9ebc81a1bbc46ddf5c227cdc66d8659a66a3ede4b85937bc57b68662f07db152678c3346e18f367483bb9248d4a6980fc976ef5ee7908d249a1d55a0d7971c8b22835ddf8cafb84051a8fe797065cba08b7464b1001efbc7bffe8f77eba1834c60dc804e0c19c78393427fcb87507924cffc0f136a72eb4be81fc1360f1f89bae412f44869ae695ad45ff2cdbb1016fc0823184ebd71b9ddd1377491ce8d18b5359be6640b1d5307675f467d90d89e7013f31318dea85f87063586c645a6f95b07371fe76c18e79461849dcc29a447b555120635a54465567b8b2e47cf5dab2a8f4679141dd43b7905c95953d0d6153288d810a34329c33cfe8f89048db7575d5c637bac66372eaa802f8231de3f60bdffadf115be54f12db4c19d6ae534ed75cf16c34b518409da638cbbd44a704d49f6613d911f53121bb0ad05ab683e928d37b05f854f9120cdca8d0bfa1ae13ed42b8ae33b0b21567c0386b2f7aaf4487e8b4c88a016954f7bfd1f2fe633e5445b11c489c9ca53359804b425c59a97672573801708e3000ed1faacb76133b044d5b6957b390bff3213d389966e058beb0df64dc9e7356683098323c2d71796f79418535b7e2b11bdb3473ac7bdfb2a680bd6621167b50774c54e35c6399a5da4bc650d6761dd62b6d42ef7bc39cd91d8a5c182c653ce40da21e28eaa1cd7dfb87282ed72fce9ac6afd09d64dcca00385a986a7012018a77b231703a351efbf04fe4468dbd8bd9f9c14e94b011048b31679acba918fff5073d51c4e7c5ab68d4aa9578886690e5bc369e3d5f6f46f119948b6dbccf005385457c489eefe4866e8c94d621f0743a6d236ad2fd0f0fc7a16e77bb6f5cdc87f79bcdca9cdbdbd8ad2344d1ec1344015eb8525627b21b451096e27342d6183dd15b6c97a2bf0aac3210e472d23554a306a5c26fefc2fbdc11fca3e372120c171e64ab5b1fcd7813c5762c9ef3cc199db08bd56b4a259e9eebd303c3d1ab7924dcb3526fc44b349e898aba27a5bb8d0f3a3e6e2ebfe8488155f7e5e369d1d10304df2a5c06b1b666eff99b0cd62303ec6d3d49ec5ee59615f669c5a4e2c9f198a79700e37bcdd3cb56b6d60377b3b6b7b32e3f5dec61c20c9c72df5a500bf22dc01942d711107dc0b856f187c7cb06149da926da662f649f7424675f366a8c4559432cf5b57b5545a03338a1cc92ab7cccbfb3f070406cd629f316726fccf96b62f85499f721261438b90bdd1dc52695d53754ab491a20489f5e554fb0e6e4463c81d44f81b6cb0aeed1c3142c90344f6568934c924ee9a85f86ea5f4d9187d53b39da194d81b72379c8d6d777ca2fb0fc77e89c2d674a95d07ba3fd8fd416fb1bbd13b104408ec332eb067fa2fb06597c2d5aaeb5008588d3ab26a0f34eb47a52449b6f77e580cd45e89398243803ff644e6619996bc946fb6dd7f2d8919b585d3557e9c0bfa26fe4508784e5dcebc8375f3a0bf2259cbb988575bd5c699973ab3796774f9e3c44c539eddcf232cc98a043caffa0887300211919131b4ba5b408d120b05d4eca82af758f58de292197d1b35d77f39e5266ef5dcfb8e4a29d05fa8258d211e2e5446e659c21a49b39fab289e18fcd3166dace5aca48c6cd7de6969c28e26f443d5c24db70eacd7ec12132a469449b3466b8e998e81e55edaef458008ed11e360ace5dfc412be433d497b806a7ddf4d049cfab18384e82d02fc6cdd5d111ed38a8a22b76a6f48f026e8363c0e32cd1699282650362cd2fdd4ec3b2c49f214e9216dd27fb33723c9fcbb49f2f6874bfad6c4e181cbbfa507ef1853cc14bbe97d2f314c896229589cb59015662452ec4ecf2de18079d5f67aaccac79331935718ad730a064225b5f54c1f14ac6e3d2515826c3840476676f45509411133e6b6dbe040fb29e426d0a900c283d5d4a07a293eb1f66d82259cbd9bbce17d42039f4b82061059ad4a78bb4481b4f0eea6a7b4e164e8c30a9c145bd410b40fcfc82e4b495186967c89bd2b6c7991c34b3625a2a1a68fbf23972b4914ac7c3300fc554a97d3768a1b3405483ecd19448ba0031503613022b8041a55e5a3e5b2722f33bfd5f95db5d7c12c236ea219cca6086cf3eb8d35a9e7804e07d1065e86e1a2dae109e2bc805db6d373cc21e77131f193a82583e2c4e2f413c0157e60d472bc6e0eeed965d00fceff1307b050c179ed53a54f2b98e60b32cd41e9663b220e8b6fee4356c052b59ffc15436bfd72f813aeec853db90b3444a905a9717a9db0280e460cd4da8b6db4eb14f56fa79505a33fbc252889e88fb7fc7131eadb41d31d5291c1728da2c2b228ad7f7de9451d04ede1a0efe34f2a3edd8cb4c0a33bed686d4ca111fbb8437fb4e0691c0e2b2c9dbae9202136d70257626ed7dadfe7757f8aeaf147909ea0ce094783bb0000000000000000000000000000000000000000000000060a12171c20", :context :pointer}], :context :pointer}
-   :nodes default-bootstrap-nodes})
-
-(def default-petnames
-  "Default well-known petnames for devnet authorities and key peers."
-  {"axiom" "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
-   "nexus" "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"})
+  "Default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`."
+  (browser/make-default-bootstrap-descriptor))
 
 (declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
 (declare start-browser-relay-poll!)
@@ -367,6 +358,9 @@
     (let [st (get-status na)]
       (doseq [cb (:ui-listeners @browser-runtime-atom)]
         (try (cb st) (catch :default _ nil))))))
+
+(defn- commit-light-state! [na st]
+  (when st (swap! na assoc :light-state st) (persist-na! na) (notify-ui-listeners!)))
 
 (defn on-state-change
   "Registers a UI listener callback called whenever node connection, session, or chat state updates."
@@ -638,47 +632,37 @@
                        (and (exists? js/ArrayBuffer)
                             (or (instance? js/ArrayBuffer seed-or-opts)
                                 (.isView js/ArrayBuffer seed-or-opts))))
-        opts-map (cond
-                   raw-bytes? {:user-handle seed-or-opts}
-                   (map? seed-or-opts) seed-or-opts
-                   (some? seed-or-opts) (js->clj seed-or-opts :keywordize-keys true)
-                   :else nil)
-        existing-ident (or (when (map? opts-map)
-                             (when (map? (:identity opts-map)) (:identity opts-map)))
-                           (when (and (map? opts-map) (:public-hex opts-map)) opts-map))
-        prf-out (or (when (and (some? seed-or-opts) (= "object" (js* "typeof ~{}" seed-or-opts)) (not (map? seed-or-opts)))
-                      (or (gobj/get seed-or-opts "prfOutput")
-                          (gobj/get seed-or-opts "prf_output")
-                          (gobj/get seed-or-opts "prf-output")
-                          (when-let [cer (or (gobj/get seed-or-opts "clientExtensionResults")
-                                             (gobj/get seed-or-opts "client_extension_results")
-                                             (gobj/get seed-or-opts "extensions")
+        js-obj? (and (some? seed-or-opts) (= "object" (js* "typeof ~{}" seed-or-opts)) (not (map? seed-or-opts)))
+        gget-any (fn [o & ks] (when o (some #(gobj/get o %) ks)))
+        prf-first (fn [o] (when o (or (gobj/get o "first") (some-> (gobj/get o "results") (gobj/get "first")))))
+        opts-map (cond raw-bytes? {:user-handle seed-or-opts}
+                       (map? seed-or-opts) seed-or-opts
+                       (some? seed-or-opts) (js->clj seed-or-opts :keywordize-keys true))
+        existing-ident (when (map? opts-map)
+                         (or (when (map? (:identity opts-map)) (:identity opts-map))
+                             (when (:public-hex opts-map) opts-map)))
+        prf-out (or (when js-obj?
+                      (or (gget-any seed-or-opts "prfOutput" "prf_output" "prf-output")
+                          (when-let [cer (or (gget-any seed-or-opts "clientExtensionResults" "client_extension_results" "extensions")
                                              (when-let [f (gobj/get seed-or-opts "getClientExtensionResults")]
                                                (when (fn? f) (.call f seed-or-opts))))]
-                            (when-let [prf (or (gobj/get cer "prf") cer)]
-                              (or (gobj/get prf "first")
-                                  (when-let [r (gobj/get prf "results")]
-                                    (gobj/get r "first")))))
-                          (when-let [prf (gobj/get seed-or-opts "prf")]
-                            (or (gobj/get prf "first")
-                                (when-let [r (gobj/get prf "results")]
-                                  (gobj/get r "first"))))
-                          (when-let [r (gobj/get seed-or-opts "results")]
-                            (gobj/get r "first"))))
+                            (prf-first (or (gobj/get cer "prf") cer)))
+                          (prf-first (gobj/get seed-or-opts "prf"))
+                          (some-> (gobj/get seed-or-opts "results") (gobj/get "first"))))
                     (when (map? opts-map)
-                      (or (browser/kget opts-map :prf-output :prfOutput :prf_output) (get-in opts-map [:results :first]) (get-in opts-map [:prf :results :first]) (get-in opts-map [:extensions :prf :results :first]) (get-in opts-map [:clientExtensionResults :prf :results :first]) (get-in opts-map [:client-extension-results :prf :results :first]))))
+                      (or (browser/kget opts-map :prf-output :prfOutput :prf_output)
+                          (some #(get-in opts-map %)
+                                [[:results :first] [:prf :results :first] [:extensions :prf :results :first]
+                                 [:clientExtensionResults :prf :results :first] [:client-extension-results :prf :results :first]]))))
         user-handle (or (when raw-bytes? seed-or-opts)
-                        (when (and (some? seed-or-opts) (= "object" (js* "typeof ~{}" seed-or-opts)) (not (map? seed-or-opts)))
-                          (or (gobj/get seed-or-opts "userHandle")
-                              (gobj/get seed-or-opts "user_handle")
-                              (when-let [r (gobj/get seed-or-opts "response")]
-                                (or (gobj/get r "userHandle")
-                                    (gobj/get r "user_handle")))))
+                        (when js-obj?
+                          (or (gget-any seed-or-opts "userHandle" "user_handle")
+                              (gget-any (gobj/get seed-or-opts "response") "userHandle" "user_handle")))
                         (when existing-ident (browser/kget existing-ident :user-handle :seed))
                         (when (map? opts-map)
-                          (or (browser/kget opts-map :user-handle :userHandle :user_handle) (get-in opts-map [:response :userHandle]) (get-in opts-map [:response :user-handle]) (get-in opts-map [:response :user_handle]) (browser/kget opts-map :seed-bytes :seedBytes :seed_bytes)))
-                        (when (string? seed-or-opts) seed-or-opts)
-                        (when (sequential? seed-or-opts) seed-or-opts))
+                          (or (browser/kget opts-map :user-handle :userHandle :user_handle :seed-bytes :seedBytes :seed_bytes)
+                              (some #(get-in opts-map [:response %]) [:userHandle :user-handle :user_handle])))
+                        (when (or (string? seed-or-opts) (sequential? seed-or-opts)) seed-or-opts))
         stage1-diag (when (map? opts-map) (:diagnostics opts-map))
         stage1-failed? (and (map? opts-map) (false? (:ok opts-map)))
         input-shape (cond
@@ -852,18 +836,20 @@
   ([] (init-node nil))
   ([opts]
    (let [opts-map (js-opts->map opts)
-         node-id (or (browser/kget opts-map :peer-id :peerId) (str "browser-" (fressian/bytes->hex (crypto/random-bytes 4))))
-         explicit-subnet-id (browser/kget opts-map :explicit-subnet-id :explicitSubnetId)
-         default-subnet-id (or (browser/kget opts-map :default-subnet-id :defaultSubnetId :subnet-id :subnetId) config/default-network-uri)
+         opt (fn [& ks] (apply browser/kget opts-map ks))
+         node-id (or (opt :peer-id :peerId) (str "browser-" (fressian/bytes->hex (crypto/random-bytes 4))))
+         explicit-subnet-id (opt :explicit-subnet-id :explicitSubnetId)
+         default-subnet-id (or (opt :default-subnet-id :defaultSubnetId :subnet-id :subnetId) config/default-network-uri)
          raw-subnet-id (or explicit-subnet-id default-subnet-id)
-         reset-network-state? (boolean (browser/kget opts-map :reset-network-state? :resetNetworkState))
-         relay-url (or (browser/kget opts-map :relay-url :relayUrl) (when (and (exists? js/window) (exists? js/URLSearchParams) (some? (.-location js/window)))
-                                                                      (try
-                                                                        (let [params (js/URLSearchParams. (.-search (.-location js/window)))]
-                                                                          (or (.get params "relay-url") (.get params "relayUrl")))
-                                                                        (catch :default _ nil))))
-         sync-interval-ms (browser/kget opts-map :sync-interval-ms :syncIntervalMs)
-         stall-threshold-ms (browser/kget opts-map :stall-threshold-ms :stallThresholdMs)
+         reset-network-state? (boolean (opt :reset-network-state? :resetNetworkState))
+         relay-url (or (opt :relay-url :relayUrl)
+                       (when (and (exists? js/window) (exists? js/URLSearchParams) (some? (.-location js/window)))
+                         (try
+                           (let [params (js/URLSearchParams. (.-search (.-location js/window)))]
+                             (or (.get params "relay-url") (.get params "relayUrl")))
+                           (catch :default _ nil))))
+         sync-interval-ms (opt :sync-interval-ms :syncIntervalMs)
+         stall-threshold-ms (opt :stall-threshold-ms :stallThresholdMs)
          custom-bootstrap (let [b (:bootstrap opts-map)
                                 vals-opt (:validators opts-map)]
                             (cond
@@ -876,12 +862,12 @@
          keypair (crypto/generate-keypair)
          x25519 (sealed/generate-x25519-keypair)
          pubkey-hex (fressian/bytes->hex (:public-key keypair))
-         subscribe-subnets (browser/kget opts-map :subscribe-subnets :subscribeSubnets :subscribed-subnets :subscribedSubnets)
-         require-pqc? (boolean (browser/kget opts-map :require-pqc? :requirePqc))
-         require-pqc-id? (boolean (browser/kget opts-map :require-pqc-identity? :requirePqcIdentity))
-         principal-id (browser/kget opts-map :principal-id :principalId)
-         sig-alg (browser/kget opts-map :sig-alg :sigAlg)
-         trusted-auths (browser/kget opts-map :trusted-authority-pubkeys :trustedAuthorityPubkeys)
+         subscribe-subnets (opt :subscribe-subnets :subscribeSubnets :subscribed-subnets :subscribedSubnets)
+         require-pqc? (boolean (opt :require-pqc? :requirePqc))
+         require-pqc-id? (boolean (opt :require-pqc-identity? :requirePqcIdentity))
+         principal-id (opt :principal-id :principalId)
+         sig-alg (opt :sig-alg :sigAlg)
+         trusted-auths (opt :trusted-authority-pubkeys :trustedAuthorityPubkeys)
          init-light (hub-pers/init-light-state {:pubkey-hex pubkey-hex}
                                                (cond-> {:subnet-id raw-subnet-id
                                                         :network-uri active-net
@@ -910,7 +896,7 @@
                                  :trusted-root {:digest (:digest tr-boot)
                                                 :release-generation (:release-generation tr-boot)
                                                 :app-release-cid (:app-release-cid tr-boot)}
-                                 :petnames default-petnames
+                                 :petnames browser/default-petnames
                                  :petname-meta {}
                                  :ephemeral-node? true
                                  :max-epoch-skew (:wire/default-max-epoch-skew crypto/protocol-skew-policy))
@@ -918,7 +904,31 @@
                     (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
          mesh-conns (browser/initial-mesh-conns-state)
-         node-atom (atom (browser/apply-browser-env2-opts
+         node-slot (:node-seq (swap! browser-runtime-atom update :node-seq inc0))
+         node-atom (runtime-cursor-path [:nodes node-slot])
+         bsh (browser-shell/create-browser-shell
+              {:principal-id (or principal-id pubkey-hex)
+               :allow-memory-only? true
+               :key-provider (active-browser-key-provider {:keypair keypair :light-state light-st})
+               :on-cas (fn [cas-fx]
+                         (case (:op cas-fx)
+                           :put-chunk
+                           (browser/persist-blob-cache-entry!
+                            (:cid cas-fx) (:bytes cas-fx) (:meta cas-fx) (:cb cas-fx))
+                           :delete-chunk
+                           (browser/delete-blob-cache-entry! (:cid cas-fx) (:cb cas-fx))
+                           nil))
+               :on-telemetry (fn [t-fx]
+                               (when-let [c (or (:cause t-fx) (get-in t-fx [:diagnostic :code]) (:op t-fx))]
+                                 (browser/record-browser-cache-diagnostic! c node-atom (:detail t-fx))))})
+         rt (runtime/create-runtime light-st bsh)
+         bsh-handlers (kernel-exec/make-shell-exec-handlers bsh)
+         step-runtime! #(kernel-exec/step-and-exec!
+                         (:state-atom rt) kernel/step-one % bsh-handlers
+                         {:on-diagnose! (fn [d]
+                                          (browser/record-browser-cache-diagnostic!
+                                           (or (:code d) :diagnose) node-atom d))})
+         init-node-state (browser/apply-browser-env2-opts
                           (cond-> {:peer-id node-id
                                    :subnet-id subnet-id
                                    :explicit-subnet-id explicit-subnet-id
@@ -931,6 +941,9 @@
                                    :x25519 x25519
                                    :conn conn-state
                                    :mesh-conns mesh-conns
+                                   :browser-shell bsh
+                                   :runtime rt
+                                   :step-runtime! step-runtime!
                                    :shell-lifecycle (rt-adapter/init-shell-lifecycle {:peer-id node-id})
                                    :auto-sync (sync-core/init-sync-state
                                                (cond-> {:generation 1}
@@ -946,7 +959,7 @@
                                                     :runtime "browser"
                                                     :generation 1})
                                    :light-state light-st
-                                   :petnames default-petnames
+                                   :petnames browser/default-petnames
                                    :petname-meta {}
                                    :chat-history []
                                    :active-channels {}
@@ -975,7 +988,8 @@
                             require-pqc? (assoc :require-pqc? true)
                             require-pqc-id? (assoc :require-pqc-identity? true)
                             (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
-                          opts-map))]
+                          opts-map)
+         _ (reset! node-atom init-node-state)]
      (reset! active-node-atom node-atom)
      (when (some? (get-in @node-atom [:keypair :private-key]))
        (hydrate-browser-live-mldsa65! node-atom))
@@ -1016,20 +1030,21 @@
             saved-bseq (or (get-in @node-atom [:light-state :relay-since-broadcast-seq])
                            (some-> (safe-local-storage-get "relay-since-broadcast-seq") js/parseInt)
                            0)
-            poll-atom (let [init-poll {:active-relay-idx 0
-                                       :since-mseq (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0))
-                                       :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
-                                       :polling? false
-                                       :poll-gate nil}]
-                        (rt-adapter/init-atom-cursor! node-atom [:relay-poll] init-poll))
-            current-relay-url (fn [] (nth relay-urls (mod (:active-relay-idx @poll-atom) (count relay-urls))))
+            _ (swap! node-atom assoc :relay-poll
+                     {:active-relay-idx 0
+                      :since-mseq (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0))
+                      :since-bseq (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0))
+                      :polling? false
+                      :poll-gate nil})
+            poll-get #(get-in @node-atom [:relay-poll %])
+            current-relay-url (fn [] (nth relay-urls (mod (or (poll-get :active-relay-idx) 0) (count relay-urls))))
             record-poll-failure!
             (fn [r-url emsg]
-              (swap! poll-atom update :active-relay-idx inc)
               (when (deref-safe node-atom)
                 (swap! node-atom
                        (fn [curr]
                          (-> curr
+                             (update-in [:relay-poll :active-relay-idx] inc0)
                              (update-in [:light-state :diagnostics :broadcast-poll-failed] inc0)
                              (assoc-in [:light-state :diagnostics :last-error] (str "broadcast-poll-failed:" emsg)))))
                 (emit-diagnose-event! node-atom
@@ -1041,7 +1056,7 @@
             (fn poll-tick! []
               (when-let [cur-node @node-atom]
                 (let [mesh-diag (browser/summarize-mesh-diagnostics (:mesh-conns cur-node))
-                      gate-input (when-not (:force-boot-catchup? cur-node) (:poll-gate @poll-atom))
+                      gate-input (when-not (:force-boot-catchup? cur-node) (poll-get :poll-gate))
                       gate-res (browser/should-poll-http-relay?
                                 gate-input
                                 {:conn-phase (get-in cur-node [:conn :phase])
@@ -1051,9 +1066,10 @@
                      ;; :last-webrtc-open?) OR privkey is unlocked; only withhold when poll needed & locked.
                   (let [cur-priv (get-in cur-node [:keypair :private-key])]
                     (when (or (not (:poll? gate-res)) (some? cur-priv))
-                      (swap! poll-atom assoc :poll-gate (:next-state gate-res))
-                      (when (:force-boot-catchup? cur-node)
-                        (swap! node-atom dissoc :force-boot-catchup?))))
+                      (swap! node-atom
+                             (fn [n]
+                               (cond-> (assoc-in n [:relay-poll :poll-gate] (:next-state gate-res))
+                                 (:force-boot-catchup? cur-node) (dissoc :force-boot-catchup?))))))
                   (when-let [diag (:diagnose gate-res)]
                     (inc-ls-diag! node-atom :webrtc-to-http-fallback)
                     (emit-diagnose-event! node-atom (assoc diag :kind :webrtc-to-http-fallback)))
@@ -1069,11 +1085,11 @@
                               privkey (:private-key (:keypair cur-node))
                               r-url (current-relay-url)]
                           (if-not privkey
-                            (swap! poll-atom assoc :polling? false)
+                            (swap! node-atom assoc-in [:relay-poll :polling?] false)
                             (-> (poll-relay-envelopes!
                                  r-url pk-hex privkey
-                                 (cond-> {:since-seq (:since-mseq @poll-atom)
-                                          :since-broadcast-seq (:since-bseq @poll-atom)
+                                 (cond-> {:since-seq (poll-get :since-mseq)
+                                          :since-broadcast-seq (poll-get :since-bseq)
                                           :subnets (vec (sort (hub-common/effective-subscribed-subnets st)))
                                           :timeout-ms 2000
                                           :node-atom node-atom}
@@ -1091,17 +1107,18 @@
                                                    new-bseq (when (seq bcasts)
                                                               (let [last-b (last bcasts)]
                                                                 (some-> (browser/kget last-b :broadcast_seq :broadcast-seq) long)))
-                                                   cur-poll (swap! poll-atom
-                                                                   (fn [p]
-                                                                     (cond-> p
-                                                                       new-mseq (assoc :since-mseq new-mseq)
-                                                                       new-bseq (assoc :since-bseq new-bseq))))
+                                                   cur-poll (:relay-poll
+                                                             (swap! node-atom
+                                                                    (fn [n]
+                                                                      (let [p (cond-> (or (:relay-poll n) {})
+                                                                                new-mseq (assoc :since-mseq new-mseq)
+                                                                                new-bseq (assoc :since-bseq new-bseq))]
+                                                                        (-> n
+                                                                            (assoc :relay-poll p)
+                                                                            (assoc-in [:light-state :relay-since-seq] (:since-mseq p))
+                                                                            (assoc-in [:light-state :relay-since-broadcast-seq] (:since-bseq p)))))))
                                                    mseq-val (:since-mseq cur-poll)
                                                    bseq-val (:since-bseq cur-poll)]
-                                               (swap! node-atom (fn [n]
-                                                                  (-> n
-                                                                      (assoc-in [:light-state :relay-since-seq] mseq-val)
-                                                                      (assoc-in [:light-state :relay-since-broadcast-seq] bseq-val))))
                                                (when (or (seq msgs) (seq bcasts))
                                                  (persist-node-state! @node-atom)
                                                  (safe-local-storage-set! "relay-since-seq" (str mseq-val))
@@ -1118,10 +1135,10 @@
                                                   (cond-> {:ack-broadcast-seq bseq-val :node-atom node-atom}
                                                     (browser-synced-epoch node-atom) (assoc :poll-epoch (browser-synced-epoch node-atom)))))))
                                            (finally
-                                             (swap! poll-atom assoc :polling? false)))))
+                                             (swap! node-atom assoc-in [:relay-poll :polling?] false)))))
                                 (.catch (fn [err]
                                           (record-poll-failure! r-url (or (when err (.-message err)) err "poll-exception"))
-                                          (swap! poll-atom assoc :polling? false))))))))))))]
+                                          (swap! node-atom assoc-in [:relay-poll :polling?] false))))))))))))]
         (poll-tick!)
         (let [t (js/setInterval poll-tick! 1000)]
           (when (and t (fn? (aget t "unref")))
@@ -1631,7 +1648,7 @@
           :pubkey-hex pubkey-hex
           :keystore-security-tier (detect-browser-keystore-tier node)
           :hardware-locked? (browser-hardware-locked? node)
-          :default-petnames default-petnames
+          :default-petnames browser/default-petnames
           :cache-storage (merge (cache/cache-storage-summary @browser/*browser-cache-index*)
                                 {:cache-budget-bytes cache/default-browser-max-cache-bytes})
           :format-recent-events-fn format-recent-events-js
@@ -2158,7 +2175,7 @@
                                           now-ms (.now js/Date)
                                           proj (kernel-exec/swap-transition!
                                                 node-atom
-                                                #(let [p (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms default-petnames)]
+                                                #(let [p (browser/project-keybox-commit-outcome % eff outcome sub iso-ts now-ms browser/default-petnames)]
                                                    [(:node p) p]))]
                                       (when proj
                                         (doseq [ev (:browser-events proj)] (emit-browser-event! node-atom ev))
@@ -2267,13 +2284,12 @@
                   res (hub-dispatch/handle-wire-payload st env privkey
                                                         {:now-ms now-ms
                                                          :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
-                  _ (when (seq (:cache-effects res))
-                      (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
+                  _ (exec-browser-cache! (:cache-effects res) node-atom)
                   new-st (:state res)
                   proj (browser/project-inbound-wire-events
                         {:prev-st st :new-st new-st :stdout-events (:stdout-events res) :now-ms now-ms})]
               (swap! node-atom (fn [curr]
-                                 (let [pnames (or (:petnames curr) (:petnames new-st) default-petnames)]
+                                 (let [pnames (or (:petnames curr) (:petnames new-st) browser/default-petnames)]
                                    (-> curr
                                        (assoc :light-state (update new-st :inbox #(vec (or % []))))
                                        (assoc :sessions (:sessions new-st))
@@ -2390,7 +2406,7 @@
         (case (:type eff)
           :start-dial
           (when-let [ncfg (or (ls-get node-atom :bootstrap :nodes (keyword (:peer-id eff)))
-                              (get default-bootstrap-nodes (keyword (:peer-id eff))))]
+                              (get browser/default-bootstrap-nodes (keyword (:peer-id eff))))]
             (when dial-validator-fn
               (dial-validator-fn (:peer-id eff) ncfg)))
 
@@ -2556,55 +2572,38 @@
              _ (start-browser-auto-sync! node-atom)
              _ (when-not (:relay-poll-timer st)
                  (start-browser-relay-poll! node-atom))
-             node1 (get default-bootstrap-nodes :node1)
+             node1 (get browser/default-bootstrap-nodes :node1)
              dial-validator!
              (fn dial-validator! [nid-str ncfg]
                (if (browser-hardware-locked? @node-atom)
                  (inc-ls-diag! node-atom :dtls-dial-deferred-hardware-locked)
                  (let [sdp (browser/format-validator-sdp-answer ncfg)
-                       target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))]
+                       target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))
+                       dial-redial! (fn [ev]
+                                      (dispatch-redial-event! node-atom (assoc ev :peer-id nid-str :now-ms (.now js/Date)) dial-validator!))]
                    (browser/connect-webrtc!
                     nil
-                    {:peer-id nid-str
-                     :target-url target-url
-                     :answer-sdp sdp
-                     :channel-label "bitecho"
-                     :dispatch! (fn [ev eff-handler]
-                                  (dispatch-mesh-peer-event! node-atom nid-str ev eff-handler))
+                    {:peer-id nid-str :target-url target-url :answer-sdp sdp :channel-label "bitecho"
+                     :dispatch! #(dispatch-mesh-peer-event! node-atom nid-str %1 %2)
                      :on-open (fn [open-info]
-                                (dispatch-redial-event!
-                                 node-atom
-                                 {:type :peer-open :peer-id nid-str :generation (:generation open-info) :now-ms (.now js/Date)}
-                                 dial-validator!)
+                                (dial-redial! {:type :peer-open :generation (:generation open-info)})
                                 (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
                      :on-close (fn [close-info]
                                  (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid-str])]
                                    (try (js/clearInterval tid) (catch :default _ nil))
                                    (swap! browser-runtime-atom update :keepalive-timers dissoc nid-str))
-                                 (dispatch-redial-event!
-                                  node-atom
-                                  (cond-> {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
-                                    (some? (:generation close-info)) (assoc :generation (:generation close-info)))
-                                  dial-validator!)
+                                 (dial-redial! (cond-> {:type :peer-down} (some? (:generation close-info)) (assoc :generation (:generation close-info))))
                                  (notify-ui-listeners!))
                      :on-diagnose (fn [diag-eff]
                                     (when (contains? #{:ice-disconnected :ice-failed :ice-closed :connection-failed :connection-closed :dial-failed} (:kind diag-eff))
-                                      (dispatch-redial-event!
-                                       node-atom
-                                       {:type (if (contains? #{:dial-failed :ice-failed :connection-failed} (:kind diag-eff))
-                                                :dial-failed
-                                                :peer-down)
-                                        :peer-id nid-str
-                                        :generation (:generation diag-eff)
-                                        :now-ms (.now js/Date)}
-                                       dial-validator!))
+                                      (dial-redial! {:type (if (contains? #{:dial-failed :ice-failed :connection-failed} (:kind diag-eff)) :dial-failed :peer-down)
+                                                     :generation (:generation diag-eff)}))
                                     (notify-ui-listeners!))
-                     :on-deliver-message (fn [env]
-                                           (handle-inbound-wire-envelope! node-atom env))}))))
+                     :on-deliver-message #(handle-inbound-wire-envelope! node-atom %)}))))
              relay-origin (default-relay-origin)]
        ;; Dial all 6 validators (node1..ns3) through single-authority redial & mesh-conns
        ;; so single-in-flight dial cap applies to initial dials as well as redials (Wave 13A)
-         (let [eff-nodes (or (:nodes (:descriptor boot-sel)) default-bootstrap-nodes)
+         (let [eff-nodes (or (:nodes (:descriptor boot-sel)) browser/default-bootstrap-nodes)
                now-ms (.now js/Date)]
            (doseq [pid peers :when (get eff-nodes (keyword pid))]
              (dispatch-redial-event!
@@ -2641,7 +2640,7 @@
                    :port (:agent-port node1)}))))))
 
 (defn- resolve-peer-target
-  "Resolves peer identifier or petname against :petnames, default-petnames,
+  "Resolves peer identifier or petname against :petnames, browser/default-petnames,
    and anchor-state-atom :supervised-agents, returning hex public key string.
    Uses safe-map-get so populated string-keyed sorted-maps never throw CLJS CompareError."
   [node peer-or-petname]
@@ -2654,8 +2653,8 @@
                           (hub-pers/safe-map-get agents kw-target)))]
     (or (hub-pers/safe-map-get pnames target)
         (hub-pers/safe-map-get pnames kw-target)
-        (hub-pers/safe-map-get default-petnames target)
-        (hub-pers/safe-map-get default-petnames kw-target)
+        (hub-pers/safe-map-get browser/default-petnames target)
+        (hub-pers/safe-map-get browser/default-petnames kw-target)
         (when (map? agent-entry)
           (or (hub-pers/safe-map-get agent-entry :agent-pubkey)
               (hub-pers/safe-map-get agent-entry "agent-pubkey")
@@ -2807,12 +2806,12 @@
          target-pub (if direct-sess
                       (:peer direct-sess)
                       (or (get (:petnames node) peer-id)
-                          (get default-petnames peer-id)
+                          (get browser/default-petnames peer-id)
                           peer-id))
          resolved-sid (resolve-best-open-session-id sessions target-pub (or explicit-session-id (when direct-sess peer-id)))
          resolved-sess (when resolved-sid (get sessions resolved-sid))
          actual-peer-pub (or (:peer resolved-sess) target-pub)
-         pnames (or (:petnames node) (get-in node [:light-state :petnames]) default-petnames)
+         pnames (or (:petnames node) (get-in node [:light-state :petnames]) browser/default-petnames)
          resolved-peer-label (or (some (fn [[k v]]
                                          (when (= v actual-peer-pub)
                                            (if (keyword? k) (name k) (str k))))
@@ -2895,7 +2894,7 @@
   "Resolves a petname or handle ('axiom', 'nexus') to public key."
   [handle]
   (let [h (str handle)
-        known (or (get default-petnames h)
+        known (or (get browser/default-petnames h)
                   (when @active-node-atom (get (:petnames @active-node-atom) h)))]
     (if known
       (js/Promise.resolve #js {:handle h :pubkey known :cached true})
@@ -3335,7 +3334,7 @@
      (create-offer peer-or-petname amount)
      (create-offer peer-or-petname amount memo)
      (create-offer node-atom peer-id & [opts])
-   Resolves peer-or-petname against (:petnames node), default-petnames, and (:supervised-agents @anchor-state-atom)."
+   Resolves peer-or-petname against (:petnames node), browser/default-petnames, and (:supervised-agents @anchor-state-atom)."
   ([arg1]
    (if (deref-ref? arg1)
      (create-offer arg1 nil nil)
@@ -3346,72 +3345,41 @@
      (create-offer @active-node-atom arg1 (if (map? arg2) arg2 {:burn arg2 :price arg2}))))
   ([arg1 arg2 arg3]
    (if (deref-ref? arg1)
-     (let [node-atom arg1
-           peer-id arg2
-           opts arg3
-           node @node-atom
-           opts-map (cond
-                      (map? opts) opts
-                      (some? opts) (js->clj opts :keywordize-keys true)
-                      :else {})
-           x25519 (:x25519 node)
+     (let [node @arg1
+           opts-map (or (js-opts->map arg3) {})
            keypair (:keypair node)
            caller-pub (fressian/bytes->hex (:public-key keypair))
-           caller-eph (fressian/bytes->hex (:public-key x25519))
-           raw-callee (or peer-id (browser/kget opts-map :callee :callee-pubkey))
-           callee-pub (resolve-peer-target node raw-callee)
+           caller-eph (fressian/bytes->hex (get-in node [:x25519 :public-key]))
+           callee-pub (resolve-peer-target node (or arg2 (browser/kget opts-map :callee :callee-pubkey)))
            epoch (or (:epoch opts-map) 1)
            burn (or (browser/kget opts-map :burn :burn-amount) 100)
            price (or (:price opts-map) burn)
            memo (or (:memo opts-map) "")
+           ls (:light-state node)
            sub-id (config/normalize-subnet-id
-                   (or (:subnet-id node) (get-in node [:light-state :subnet-id]))
-                   (or (:network-uri node) (get-in node [:light-state :network-uri]) config/default-network-uri))
-           net-uri (hub-session/resolve-offer-network-uri (merge (:light-state node) node))
+                   (or (:subnet-id node) (:subnet-id ls))
+                   (or (:network-uri node) (:network-uri ls) config/default-network-uri))
+           net-uri (hub-session/resolve-offer-network-uri (merge ls node))
            suites (browser/resolve-browser-default-offer-suites opts-map)
            sid (hub-msg/compute-session-id caller-pub callee-pub caller-eph)
-           offer-hash (hub-session/compute-offer-hash (cond-> {:session-id sid
-                                                               :caller caller-pub
-                                                               :callee callee-pub
-                                                               :caller-ephemeral-pub caller-eph
-                                                               :epoch epoch
-                                                               :price price
-                                                               :burn burn
-                                                               :home-node ""
-                                                               :crypto-suites suites
-                                                               :subnet-id sub-id}
-                                                        net-uri (assoc :network-uri net-uri)))
-           privkey-bytes (:private-key keypair)
-           sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes offer-hash)))
-           offer (cond-> {:type :rendezvous-offer
-                          :bitecho/type :channel-offer
-                          :protocol-version 1
-                          :wire-format "fressian-v1"
-                          :subnet-id sub-id
-                          :session-id sid
-                          :caller caller-pub
-                          :caller-pubkey caller-pub
-                          :callee callee-pub
-                          :callee-pubkey callee-pub
-                          :caller-ephemeral-pub caller-eph
-                          :caller-x25519 caller-eph
-                          :crypto-suites suites
-                          :epoch epoch
-                          :price price
-                          :burn burn
-                          :burn-amount burn
-                          :offer-hash offer-hash
-                          :signature sig-hex}
+           offer-hash (hub-session/compute-offer-hash
+                       (cond-> {:session-id sid :caller caller-pub :callee callee-pub
+                                :caller-ephemeral-pub caller-eph :epoch epoch :price price
+                                :burn burn :home-node "" :crypto-suites suites :subnet-id sub-id}
+                         net-uri (assoc :network-uri net-uri)))
+           sig-hex (basalt/bytes->hex (crypto/sign (:private-key keypair) (fressian/utf8->bytes offer-hash)))
+           offer (cond-> {:type :rendezvous-offer :bitecho/type :channel-offer :protocol-version 1
+                          :wire-format "fressian-v1" :subnet-id sub-id :session-id sid
+                          :caller caller-pub :caller-pubkey caller-pub :callee callee-pub :callee-pubkey callee-pub
+                          :caller-ephemeral-pub caller-eph :caller-x25519 caller-eph :crypto-suites suites
+                          :epoch epoch :price price :burn burn :burn-amount burn
+                          :offer-hash offer-hash :signature sig-hex}
                    net-uri (assoc :network-uri net-uri)
-                   (and (string? memo) (seq memo)) (assoc :memo memo))]
-       (swap! node-atom update :burned-ech (fnil + 0) burn)
+                   (schema/non-blank-str? memo) (assoc :memo memo))]
+       (swap! arg1 update :burned-ech (fnil + 0) burn)
        (clj->js offer))
-     (let [peer-id arg1
-           amount arg2
-           memo arg3]
-       (create-offer @active-node-atom peer-id (cond-> {:burn (or amount 100)
-                                                        :price (or amount 100)}
-                                                 memo (assoc :memo memo)))))))
+     (let [amt (or arg2 100)]
+       (create-offer @active-node-atom arg1 (cond-> {:burn amt :price amt} arg3 (assoc :memo arg3)))))))
 
 (defn accept-offer
   "Explicitly accepts an incoming offer after validating its cryptographic signature."
@@ -3980,35 +3948,30 @@
                                                                        :prf-derived prf-derived :keystore-tier tier
                                                                        :yubikey-unlocked? yubikey-unlocked? :epoch (:epoch pre)}
                                                                       extra)))
+                                                submit-bundle!
+                                                (fn [bundle priv-arg]
+                                                  (if-not (:ok? bundle)
+                                                    (record-rotation-failure! na (:error bundle) (:message bundle))
+                                                    (finish-bundle!
+                                                     bundle
+                                                     (hub-dispatch/build-principal-rotate-envelope
+                                                      (:prev-principal-id pre) priv-arg subnet-id (:record bundle)
+                                                      {:mldsa65-signer {:signer-alg :mldsa65
+                                                                        :signer-pk (or (:public-key bundle) (basalt/hex->bytes (:mldsa65-pk-hex bundle)))
+                                                                        :signer-sk (:private-key bundle)
+                                                                        :principal-id (:principal-id bundle)}}))))
                                                 async-fail! (fn [s msg]
                                                               (record-rotation-failure! na (or (when (map? s) (:error s)) :async-sign-failed) msg))
                                                 bad-sig? #(or (nil? %) (and (map? %) (false? (:ok? %))))]
                                             (if (= :raw-ed25519 (:signing-mode pre))
-                                              (let [bundle (make-bundle {:ed25519-privkey-bytes ed-priv})]
-                                                (js/Promise.resolve
-                                                 (if-not (:ok? bundle)
-                                                   (record-rotation-failure! na (:error bundle) (:message bundle))
-                                                   (finish-bundle! bundle (hub-dispatch/build-principal-rotate-envelope
-                                                                           (:prev-principal-id pre) ed-priv subnet-id (:record bundle)
-                                                                           {:mldsa65-signer {:signer-alg :mldsa65
-                                                                                             :signer-pk (or (:public-key bundle) (basalt/hex->bytes (:mldsa65-pk-hex bundle)))
-                                                                                             :signer-sk (:private-key bundle)
-                                                                                             :principal-id (:principal-id bundle)}})))))
+                                              (js/Promise.resolve (submit-bundle! (make-bundle {:ed25519-privkey-bytes ed-priv}) ed-priv))
                                               ;; Async IAsyncKeyProvider path (non-extractable WebAuthn PRF WebCrypto key)
                                               (-> (kp/sign-async provider (principal/rotation-signing-bytes
                                                                            (:prev-principal-id pre) (:principal-id prf-derived) (:epoch pre)))
                                                   (.then (fn [sig-or-err]
                                                            (if (bad-sig? sig-or-err)
                                                              (async-fail! sig-or-err "Failed to sign rotation record with active async key provider.")
-                                                             (let [bundle (make-bundle {:prev-sig-bytes sig-or-err})]
-                                                               (if-not (:ok? bundle)
-                                                                 (record-rotation-failure! na (:error bundle) (:message bundle))
-                                                                 (finish-bundle! bundle (hub-dispatch/build-principal-rotate-envelope
-                                                                                         (:prev-principal-id pre) :defer-crypto subnet-id (:record bundle)
-                                                                                         {:mldsa65-signer {:signer-alg :mldsa65
-                                                                                                           :signer-pk (or (:public-key bundle) (basalt/hex->bytes (:mldsa65-pk-hex bundle)))
-                                                                                                           :signer-sk (:private-key bundle)
-                                                                                                           :principal-id (:principal-id bundle)}})))))))))))))]
+                                                             (submit-bundle! (make-bundle {:prev-sig-bytes sig-or-err}) :defer-crypto))))))))))]
              (if (some? prf-assertion-opt)
                (process-assertion! prf-assertion-opt)
                (js/Promise.
@@ -4271,7 +4234,14 @@
   (let [na (active-na node-atom)]
     (teardown-all-mesh-and-p2p! na "stop-node")
     (release-browser-tab-lock! na)
-    (when (deref-safe na)
+    (when-let [cur (deref-safe na)]
+      (when-let [step! (:step-runtime! cur)]
+        (try
+          (step! {:op :conn/closed :ingress :shell
+                  :genesis-cid (or (get-in cur [:light-state :genesis-anchor-cid]) "browser")
+                  :scope :conn :generation (inc (kernel/current-generation (:light-state cur)))
+                  :peer-id (or (:peer-id cur) "browser")})
+          (catch :default _ nil)))
       (reset! na nil)
       (when (= na @active-node-atom)
         (reset! active-node-atom nil))
@@ -4444,8 +4414,7 @@
                        (update (:state exec-res) :light-state #(cache/prune-inline-hot-blobs % 0))
                        (:state exec-res))]
        (reset! node-atom next-node)
-       (when (seq (:cache-effects exec-res))
-         (browser/execute-browser-cache-effects! (:cache-effects exec-res) node-atom))
+       (exec-browser-cache! (:cache-effects exec-res) node-atom)
        (when (seq (:net-envelopes exec-res))
          (doseq [env (:net-envelopes exec-res)]
            (route-browser-envelope! node-atom env)))
@@ -4584,8 +4553,7 @@
                 out-envs (:net-envelopes cmd-res)
                 resp (:response cmd-res)]
             (swap! na assoc :light-state new-st)
-            (when (seq (:cache-effects cmd-res))
-              (browser/execute-browser-cache-effects! (:cache-effects cmd-res) na))
+            (exec-browser-cache! (:cache-effects cmd-res) na)
             (doseq [env out-envs]
               (route-browser-envelope! na env))
             (persist-na! na)
@@ -4685,7 +4653,7 @@
                   (or (js-opts->map opts) {})
                   (when na (ls-of na))
                   (when @anchor-state-atom (:anchor-pubkey @anchor-state-atom))
-                  default-petnames)]
+                  browser/default-petnames)]
         (if-not (:ok? plan)
           (resolve #js {:ok false :error (:error plan)})
           (let [{:keys [local-pk claimant-pk cred-seed net-uri base-url]} plan]
@@ -4791,6 +4759,10 @@
                          [:deployGraceUntilEpoch :deploy-grace-until-epoch identity]
                          [:maxConfigSeqFloorJump :max-config-seq-floor-jump identity]
                          [:minConfigSeqFloor :min-config-seq-floor identity]])
+        upd! (fn [f & args] (apply swap! browser-runtime-atom update :updater f args))
+        bump-upd-err! (fn [s ek dropped?]
+                        (cond-> (-> s (assoc :last-error ek) (update-in [:diagnostics :causes ek] inc0))
+                          dropped? (update-in [:diagnostics :dropped] inc0)))
         st0 (cond-> (state-root/init-light-updater-state opt-cfg)
               (:ok? boot-tr)
               (assoc :active-trusted-root (:manifest boot-tr)
@@ -4798,11 +4770,7 @@
                      :verified-release-generation (:release-generation boot-tr)
                      :verified-app-release-cid (:app-release-cid boot-tr))
               (not (:ok? boot-tr))
-              ((fn [s]
-                 (let [ek (or (:error boot-tr) :trusted-root-manifest-unavailable)]
-                   (-> s (assoc :phase :blocked :last-error ek)
-                       (update-in [:diagnostics :dropped] inc0)
-                       (update-in [:diagnostics :causes ek] inc0))))))
+              #(-> % (assoc :phase :blocked) (bump-upd-err! (or (:error boot-tr) :trusted-root-manifest-unavailable) true)))
         _ (swap! browser-runtime-atom assoc :updater st0)]
     (when (:ok? boot-tr)
       (let [updater-io
@@ -4824,15 +4792,11 @@
              (fn [pol]
                (let [res (safe-local-storage-set! policy-storage-key (pr-str pol))]
                  (when (not= :ok res)
-                   (let [err-kw (if (= :failed res) :persist-updater-policy-failed :persist-updater-policy-unavailable)]
-                     (swap! browser-runtime-atom update :updater
-                            #(-> % (assoc :last-error err-kw) (update-in [:diagnostics :causes err-kw] inc0)))))))
+                   (upd! bump-upd-err! (if (= :failed res) :persist-updater-policy-failed :persist-updater-policy-unavailable) false))))
              :stage-bundle!
-             (fn [eff]
-               (swap! browser-runtime-atom assoc-in [:updater :staged-bundle]
-                      {:cid (:cid eff) :bytes (:bytes eff) :target-version (:target-version eff)}))
+             #(upd! assoc :staged-bundle (select-keys % [:cid :bytes :target-version]))
              :restore-lkg!
-             (fn [_] (swap! browser-runtime-atom update :updater dissoc :staged-bundle))
+             (fn [_] (upd! dissoc :staged-bundle))
              :atomic-swap!
              (fn [eff dispatch!]
                (let [gen (:generation eff)
@@ -4852,19 +4816,15 @@
                                  (cond-> {:mode :pupd1} exp-rel-cid (assoc :expected-release-cid exp-rel-cid)))
                                 (state-root/plan-pupd1-pre-swap-trust-root-check active-tr inc-carrier {}))]
                  (if-not (:ok? pupd-res)
-                   (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
-                     (swap! browser-runtime-atom update :updater
-                            #(-> % (dissoc :staged-bundle) (assoc :last-error err-k)
-                                 (update-in [:diagnostics :dropped] inc0)
-                                 (update-in [:diagnostics :causes err-k] inc0)))
+                   (do
+                     (upd! #(-> % (dissoc :staged-bundle) (bump-upd-err! (or (:error pupd-res) :pupd1-trust-root-mismatch) true)))
                      (dispatch! {:type :health-check-result :healthy? false :generation gen}))
                    (do
-                     (swap! browser-runtime-atom update :updater
-                            (fn [u]
-                              (cond-> (assoc u :active-trusted-root (:manifest pupd-res))
-                                (:app-release-cid pupd-res) (assoc :verified-app-release-cid (:app-release-cid pupd-res))
-                                (:trusted-root-digest pupd-res) (assoc :verified-trust-root-digest (:trusted-root-digest pupd-res))
-                                (:release-generation pupd-res) (assoc :verified-release-generation (:release-generation pupd-res)))))
+                     (upd! (fn [u]
+                             (cond-> (assoc u :active-trusted-root (:manifest pupd-res))
+                               (:app-release-cid pupd-res) (assoc :verified-app-release-cid (:app-release-cid pupd-res))
+                               (:trusted-root-digest pupd-res) (assoc :verified-trust-root-digest (:trusted-root-digest pupd-res))
+                               (:release-generation pupd-res) (assoc :verified-release-generation (:release-generation pupd-res)))))
                      (when on-ready
                        (try (on-ready (clj->js {:version (:target-version pending) :cid cid
                                                 :releaseGeneration (:release-generation pupd-res)
@@ -5470,7 +5430,7 @@
                                   curr (if fallback-to-existing? (or (:live-mldsa65 curr) candidate) candidate))]
                            [(:node c) c])))]
               (when-let [d (and (not (:ok? chk)) (:diagnose chk))]
-                (try (emit-browser-event! na (assoc d :type "diagnose" :timestamp-ms (.now js/Date))) (catch :default _ nil)))
+                (try (emit-diagnose-event! na d) (catch :default _ nil)))
               (:live chk)))
           live (if-let [existing (:live-mldsa65 node)]
                  (guard-and-commit! existing true)
@@ -5748,10 +5708,8 @@
         (fn try-url! [idx last-err]
           (if (>= idx (count urls))
             (do
-              (emit-browser-event! na {:type "diagnose"
-                                       :kind :artifact-fetch-failed
-                                       :reason (or last-err "artifact-fetch-failed")
-                                       :timestamp-ms (.now js/Date)})
+              (emit-diagnose-event! na {:kind :artifact-fetch-failed
+                                        :reason (or last-err "artifact-fetch-failed")})
               (on-done {:ok? false
                         :cid expected-cid
                         :bytes nil
@@ -5797,7 +5755,7 @@
                                                                  (update-in [:conn :diagnostics :cid-mismatch] inc0)
                                                                  (assoc-in [:conn :diagnostics :last-error] (get-in vres [:diagnose :reason]))))))
                                                   (when-let [diag (:diagnose vres)]
-                                                    (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
+                                                    (emit-diagnose-event! na diag))
                                                   (on-done {:ok? false
                                                             :cid (:actual-cid vres)
                                                             :expected-cid (:expected-cid vres)
@@ -5832,8 +5790,7 @@
                   :spend-dac-id explicit-did}
                  rpc-opts
                  {:send-http-rpc! browser-http-rpc-sender!
-                  :emit-diagnose! (fn [diag]
-                                    (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
+                  :emit-diagnose! #(emit-diagnose-event! na %)}
                  (fn [rpc-res]
                    (if (:ok? rpc-res)
                      (on-done {:ok? true
@@ -5866,13 +5823,12 @@
       (not (:ok? plan))
       (do
         (when-let [diag (:diagnose plan)]
-          (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
+          (emit-diagnose-event! na diag))
         (err-promise (name (:error plan)) {"cid" nil "bytes" nil "contentType" nil "reason" (:reason plan)}))
 
       (not (exists? js/fetch))
       (do
-        (emit-browser-event! na {:type "diagnose" :kind :fetch-unavailable
-                                 :reason "global-fetch-unavailable" :timestamp-ms (.now js/Date)})
+        (emit-diagnose-event! na {:kind :fetch-unavailable :reason "global-fetch-unavailable"})
         (err-promise "fetch-unavailable" {"cid" (:cid plan) "bytes" nil "contentType" nil}))
 
       :else
@@ -5936,7 +5892,7 @@
                                            (update-in [:conn :diagnostics reason-kw] inc0)
                                            (assoc-in [:conn :diagnostics :last-error]
                                                      (if (keyword? reason-kw) (name reason-kw) (str reason-kw)))))))
-                            (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date)))))]
+                            (emit-diagnose-event! na diag)))]
                     (hydrate-browser-live-mldsa65! na)
                     (ln-shared/storage-rpc-reassemble-chunk-manifest!
                      nil
@@ -6022,6 +5978,7 @@
                               (assoc orig-resp "http_status" 404 "not_found" true)
                               orig-resp))
             (let [b (nth bases idx)
+                  next-non404! (fn [_] (try-pointer-base! bases sub clean-path (inc idx) saw-404? true))
                   ptr-url (str b "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub)
                                "&path=" (js/encodeURIComponent clean-path))]
               (-> (browser-read-auth-fetch-async! node-atom ptr-url "GET" "/artifact/v1/pointer" sub)
@@ -6043,9 +6000,9 @@
                                                                        str str/trim not-empty))]
                                               (if target-cid
                                                 (fetch-blob-by-cid! target-cid sub clean-path b verified-ptr)
-                                                (try-pointer-base! bases sub clean-path (inc idx) saw-404? true)))))
-                                   (.catch (fn [_] (try-pointer-base! bases sub clean-path (inc idx) saw-404? true))))))))
-                  (.catch (fn [_] (try-pointer-base! bases sub clean-path (inc idx) saw-404? true)))))))]
+                                                (next-non404! nil)))))
+                                   (.catch next-non404!))))))
+                  (.catch next-non404!)))))]
     (case (:action plan)
       :conflict (res-js resolve (:response plan))
       :untrusted-base (resolve (js-err "untrusted-artifact-base-url"))
@@ -6084,9 +6041,8 @@
                :explicit-base? (some? explicit-base)})
         commit-outcome!
         (fn [outcome]
-          (let [cur-light (ls-of node-atom)
-                committed (hub-identity/commit-directory-register-outcome cur-light exec-res outcome)]
-            (when (:state committed) (swap! node-atom assoc :light-state (:state committed)) (persist-node-state! @node-atom) (notify-ui-listeners!))
+          (let [committed (hub-identity/commit-directory-register-outcome (ls-of node-atom) exec-res outcome)]
+            (commit-light-state! node-atom (:state committed))
             (res-js resolve (:response committed))))]
     (cond
       (not (:ok? plan))
@@ -6140,9 +6096,8 @@
               cmd-map node-snap {:self-origin (browser-self-origin)})
         commit-outcome!
         (fn [outcome]
-          (let [cur-light (ls-of node-atom)
-                committed (browser/commit-directory-lookup-http-outcome cur-light cmd-map outcome)]
-            (when (:state committed) (swap! node-atom assoc :light-state (:state committed)) (persist-node-state! @node-atom) (notify-ui-listeners!))
+          (let [committed (browser/commit-directory-lookup-http-outcome (ls-of node-atom) cmd-map outcome)]
+            (commit-light-state! node-atom (:state committed))
             (res-js resolve (or (:response committed) orig-resp))))]
     (if-not (:ok? plan)
       (commit-outcome! {:ok? false :error (name (or (:error plan) :invalid-nickname))})
@@ -6169,10 +6124,7 @@
                                                                   :url url})]
                                                   (if (:ok? candidate)
                                                     (do
-                                                      (when (:state candidate)
-                                                        (swap! node-atom assoc :light-state (:state candidate))
-                                                        (persist-node-state! @node-atom)
-                                                        (notify-ui-listeners!))
+                                                      (commit-light-state! node-atom (:state candidate))
                                                       (res-js resolve (:response candidate)))
                                                     (do
                                                       (when (:state candidate)
@@ -6339,7 +6291,7 @@
          fetch-fn (or (browser/kget opts-clj :fetch-fn "fetchFn") (when (exists? js/fetch) js/fetch))
          emit-diag! (fn [d]
                       (when (deref-safe na)
-                        (emit-browser-event! na (assoc d :type "diagnose" :timestamp-ms (.now js/Date)))))]
+                        (emit-diagnose-event! na d)))]
      (if-not valid-cid?
        (do
          (emit-diag! {:kind :invalid-cid :reason (str "invalid-manifest-cid:" raw-cid)})
@@ -6386,19 +6338,20 @@
                     (js/Promise.
                      (fn [resolve _reject]
                        (let [fetch-id (:artifact-fetch-seq (swap! browser-runtime-atom update :artifact-fetch-seq inc))
-                             fetch-atom (rt-adapter/init-atom-cursor!
-                                         browser-runtime-atom [:artifact-fetches fetch-id]
-                                         {:st (:state init-res)
-                                          :pool (relay-pool/init-relay-pool mirrors {:generation 1})
-                                          :staged-bytes {}
-                                          :ordered-chunks []
-                                          :done? false})]
+                             fetch-path [:artifact-fetches fetch-id]
+                             get-fetch #(get-in @browser-runtime-atom fetch-path)
+                             _ (swap! browser-runtime-atom assoc-in fetch-path
+                                      {:st (:state init-res)
+                                       :pool (relay-pool/init-relay-pool mirrors {:generation 1})
+                                       :staged-bytes {}
+                                       :ordered-chunks []
+                                       :done? false})]
                          (letfn [(finish! [res-obj]
                                    (let [was-done?
                                          (kernel-exec/swap-transition!
                                           browser-runtime-atom
                                           (fn [rt]
-                                            (let [cur (get-in rt [:artifact-fetches fetch-id])]
+                                            (let [cur (get-in rt fetch-path)]
                                               [(update rt :artifact-fetches dissoc fetch-id)
                                                (or (nil? cur) (true? (:done? cur)))])))]
                                      (when-not was-done?
@@ -6408,14 +6361,14 @@
                                          (kernel-exec/swap-transition!
                                           browser-runtime-atom
                                           (fn [rt]
-                                            (if-let [cur (get-in rt [:artifact-fetches fetch-id])]
+                                            (if-let [cur (get-in rt fetch-path)]
                                               (let [[p' fx] (relay-pool/transition (:pool cur) ev)]
-                                                [(assoc-in rt [:artifact-fetches fetch-id :pool] p') fx])
+                                                [(assoc-in rt (conj fetch-path :pool) p') fx])
                                               [rt []])))]
                                      (doseq [d effs] (emit-diag! d))))
                                  (dispatch-ev! [ev]
-                                   (let [[ns next-effs] (chunk-fetch/transition (:st @fetch-atom) ev)]
-                                     (swap! fetch-atom assoc :st ns)
+                                   (let [[ns next-effs] (chunk-fetch/transition (:st (get-fetch)) ev)]
+                                     (swap! browser-runtime-atom assoc-in (conj fetch-path :st) ns)
                                      (run-effects! next-effs)))
                                  (record-http-error! [mirror pool-gen gen idx status reason]
                                    (record-pool-event! {:type :request-failed :url mirror :status status
@@ -6425,65 +6378,67 @@
                                                   :mirror mirror :status status :reason reason}))
                                  (run-effects! [effs]
                                    (doseq [eff effs]
-                                     (when (and @fetch-atom (not (:done? @fetch-atom)))
-                                       (if (fx/diagnose? eff)
-                                         (emit-diag! eff)
-                                         (case (:type eff)
+                                     (when-let [cur (get-fetch)]
+                                       (when-not (:done? cur)
+                                         (if (fx/diagnose? eff)
+                                           (emit-diag! eff)
+                                           (case (:type eff)
 
-                                           :emit
-                                           (let [{:keys [st pool ordered-chunks]} @fetch-atom
-                                                 assembled (when (= :chunked-artifact-complete (:event eff))
-                                                             (concat-uint8-arrays ordered-chunks (:total-bytes st)))
-                                                 res-map (browser/format-chunked-artifact-emit-result eff st pool nil)]
-                                             (when res-map
-                                               (let [js-obj (clj->js (dissoc res-map "bytes"))]
-                                                 (when assembled (gobj/set js-obj "bytes" assembled))
-                                                 (finish! js-obj))))
+                                             :emit
+                                             (let [{:keys [st pool ordered-chunks]} cur
+                                                   assembled (when (= :chunked-artifact-complete (:event eff))
+                                                               (concat-uint8-arrays ordered-chunks (:total-bytes st)))
+                                                   res-map (browser/format-chunked-artifact-emit-result eff st pool nil)]
+                                               (when res-map
+                                                 (let [js-obj (clj->js (dissoc res-map "bytes"))]
+                                                   (when assembled (gobj/set js-obj "bytes" assembled))
+                                                   (finish! js-obj))))
 
-                                           :fetch-chunk
-                                           (let [{:keys [index cid generation]} eff
-                                                 now-ms (.now js/Date)
-                                                 cur-pool (:pool @fetch-atom)
-                                                 mirror (or (relay-pool/select-healthy-relay cur-pool now-ms #{}) (:mirror eff))
-                                                 pool-gen (:generation cur-pool)
-                                                 c-path (str "/artifact/v1/blob/" cid)
-                                                 url (str (str/replace mirror #"/+$" "") c-path)]
-                                             (-> (browser-read-auth-fetch-async! na url "GET" c-path "" nil fetch-fn)
-                                                 (.then (fn [resp]
-                                                          (if (and resp (.-ok resp))
-                                                            (-> (.arrayBuffer resp)
-                                                                (.then (fn [ab]
-                                                                         (let [u8 (js/Uint8Array. ab)
-                                                                               actual-cid (crypto/sha256-hex u8)
-                                                                               done-ms (.now js/Date)]
-                                                                           (record-pool-event! {:type :request-ok :url mirror
-                                                                                                :rtt-ms (max 0 (- done-ms now-ms))
-                                                                                                :generation pool-gen :now-ms done-ms})
-                                                                           (swap! fetch-atom assoc-in [:staged-bytes index] u8)
-                                                                           (dispatch-ev! {:type :chunk-fetched :generation generation :index index
-                                                                                          :mirror mirror :cid actual-cid :size (.-length u8)})))))
-                                                            (let [status (if resp (.-status resp) 0)]
-                                                              (record-http-error! mirror pool-gen generation index status (str "http-" status))))))
-                                                 (.catch (fn [err]
-                                                           (record-http-error! mirror pool-gen generation index 0 (str (or (when err (.-message err)) err "fetch-error")))))))
+                                             :fetch-chunk
+                                             (let [{:keys [index cid generation]} eff
+                                                   now-ms (.now js/Date)
+                                                   cur-pool (:pool cur)
+                                                   mirror (or (relay-pool/select-healthy-relay cur-pool now-ms #{}) (:mirror eff))
+                                                   pool-gen (:generation cur-pool)
+                                                   c-path (str "/artifact/v1/blob/" cid)
+                                                   url (str (str/replace mirror #"/+$" "") c-path)]
+                                               (-> (browser-read-auth-fetch-async! na url "GET" c-path "" nil fetch-fn)
+                                                   (.then (fn [resp]
+                                                            (if (and resp (.-ok resp))
+                                                              (-> (.arrayBuffer resp)
+                                                                  (.then (fn [ab]
+                                                                           (let [u8 (js/Uint8Array. ab)
+                                                                                 actual-cid (crypto/sha256-hex u8)
+                                                                                 done-ms (.now js/Date)]
+                                                                             (record-pool-event! {:type :request-ok :url mirror
+                                                                                                  :rtt-ms (max 0 (- done-ms now-ms))
+                                                                                                  :generation pool-gen :now-ms done-ms})
+                                                                             (swap! browser-runtime-atom assoc-in (conj fetch-path :staged-bytes index) u8)
+                                                                             (dispatch-ev! {:type :chunk-fetched :generation generation :index index
+                                                                                            :mirror mirror :cid actual-cid :size (.-length u8)})))))
+                                                              (let [status (if resp (.-status resp) 0)]
+                                                                (record-http-error! mirror pool-gen generation index status (str "http-" status))))))
+                                                   (.catch (fn [err]
+                                                             (record-http-error! mirror pool-gen generation index 0 (str (or (when err (.-message err)) err "fetch-error")))))))
 
-                                           :digest-chunk
-                                           (let [{:keys [index generation cid]} eff
-                                                 u8 (get-in @fetch-atom [:staged-bytes index])]
-                                             (if (and u8 (= (crypto/sha256-hex u8) cid))
-                                               (do
-                                                 (swap! fetch-atom #(-> % (update :ordered-chunks conj u8) (update :staged-bytes dissoc index)))
-                                                 (dispatch-ev! {:type :digest-result :generation generation :index index :ok? true}))
-                                               (dispatch-ev! {:type :digest-result :generation generation :index index :ok? false :reason "staged-chunk-missing-or-corrupt"})))
+                                             :digest-chunk
+                                             (let [{:keys [index generation cid]} eff
+                                                   u8 (get-in cur [:staged-bytes index])]
+                                               (if (and u8 (= (crypto/sha256-hex u8) cid))
+                                                 (do
+                                                   (swap! browser-runtime-atom update-in fetch-path
+                                                          #(-> % (update :ordered-chunks conj u8) (update :staged-bytes dissoc index)))
+                                                   (dispatch-ev! {:type :digest-result :generation generation :index index :ok? true}))
+                                                 (dispatch-ev! {:type :digest-result :generation generation :index index :ok? false :reason "staged-chunk-missing-or-corrupt"})))
 
-                                           :digest-final
-                                           (let [{:keys [st ordered-chunks]} @fetch-atom
-                                                 assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))]
-                                             (dispatch-ev! {:type :digest-final :generation (:generation eff) :sha256 (crypto/sha256-hex assembled)}))
+                                             :digest-final
+                                             (let [{:keys [st ordered-chunks]} cur
+                                                   assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))]
+                                               (dispatch-ev! {:type :digest-final :generation (:generation eff) :sha256 (crypto/sha256-hex assembled)}))
 
-                                           nil)))))]
-                           (let [[st1 start-effs] (chunk-fetch/transition (:st @fetch-atom) {:type :start :generation 1})]
-                             (swap! fetch-atom assoc :st st1)
+                                             nil))))))]
+                           (let [[st1 start-effs] (chunk-fetch/transition (:st (get-fetch)) {:type :start :generation 1})]
+                             (swap! browser-runtime-atom assoc-in (conj fetch-path :st) st1)
                              (run-effects! (into (:effects init-res) start-effs))))))))))))))))))
 
 (defn- record-browser-backup-diag!
@@ -6742,6 +6697,14 @@
                              (.then resolve)
                              (.catch reject)))))))))))))))
 
+(defn- resolve-backup-rpc-creds
+  [na provider fallback-pk]
+  (let [auth-ctx (resolve-browser-read-auth-context na provider)
+        pk (or (:pk auth-ctx) fallback-pk)
+        sk (:sk auth-ctx)]
+    {:pk pk :sk sk
+     :can-rpc? (boolean (and (schema/non-blank-str? pk) (or sk provider)))}))
+
 (defn- browser-backup-put-v1
   [& [opts-js]]
   (let [na @active-node-atom
@@ -6767,12 +6730,7 @@
         (if-not (:ok? prep)
           (js/Promise.resolve (fail-err! nil (:error prep) {:stage "backup-pack"}))
           (let [fetch-fn (gobj/get js/globalThis "fetch")
-                auth-ctx (resolve-browser-read-auth-context na provider)
-                own-pk (or (:pk auth-ctx) (kp/public-key provider))
-                rpc-sk (:sk auth-ctx)
-                can-rpc? (and (string? own-pk)
-                              (not (str/blank? own-pk))
-                              (or (some? rpc-sk) (some? provider)))
+                {own-pk :pk rpc-sk :sk can-rpc? :can-rpc?} (resolve-backup-rpc-creds na provider (kp/public-key provider))
                 fail-fetch-unavail! #(js/Promise.resolve
                                       (fail-err! :backup-publish-failed :storage-publish-failed {:stage "blob"} {:stage :blob :error "fetch-unavailable"}))]
             (if-not (or can-rpc? (fn? fetch-fn))
@@ -6898,11 +6856,7 @@
                                         (if-not matched
                                           (fail-r! :backup-not-found "backup-not-found" {:path path} {"path" path})
                                           (let [{:keys [cid pointer]} (browser/backup-list-match->pointer-map matched sub-id)
-                                                auth-ctx (resolve-browser-read-auth-context na provider)
-                                                rpc-pk (or (:pk auth-ctx) own-pk)
-                                                rpc-sk (:sk auth-ctx)
-                                                can-rpc? (and (string? rpc-pk) (not (str/blank? rpc-pk))
-                                                              (or (some? rpc-sk) (some? provider)))
+                                                {rpc-pk :pk rpc-sk :sk can-rpc? :can-rpc?} (resolve-backup-rpc-creds na provider own-pk)
                                                 legacy-blob-fetch!
                                                 (fn [fallback-reason]
                                                   (record-browser-backup-diag! na :backup-restore-legacy-http-fallback
@@ -7169,8 +7123,8 @@
          reply-rpc-error! (fn [reply! req-id code msg]
                             (reply! (mcp-bridge/wrap-bridge-envelope
                                      (mcp-bridge/jsonrpc-error-response req-id code msg))))
-         deny-rpc! (fn [stats-atom reply! req-id code msg]
-                     (swap! stats-atom update :denied inc0)
+         deny-rpc! (fn [stats-k reply! req-id code msg]
+                     (swap! browser-runtime-atom update-in [:mcp-bridge-stats stats-k :denied] inc0)
                      (reply-rpc-error! reply! req-id code msg))
          resolve-or-create-iframe!
          (fn [container-or-iframe]
@@ -7181,19 +7135,19 @@
                el)))
          parse-policy #(browser/parse-mcp-bridge-policy (opts->clj %))
          current-self-origin #(or (opt-get % :selfOrigin "selfOrigin") (browser-self-origin))
-         record-diags! #(swap! %1 mcp-bridge/record-bridge-decision-stats %2)
+         record-diags! #(swap! browser-runtime-atom update-in [:mcp-bridge-stats %1] mcp-bridge/record-bridge-decision-stats %2)
          reply-rpc-result!
          (fn [reply! resp-js]
            (reply! (mcp-bridge/wrap-bridge-envelope
                     (mcp-bridge/sanitize-mcp-bridge-payload
                      (js->clj resp-js :keywordize-keys false) parse-json-fn write-json-fn))))
          execute-decision!
-         (fn [stats-atom decision confirm-fn reply!]
+         (fn [stats-k decision confirm-fn reply!]
            (let [plan (mcp-bridge/plan-bridge-decision-action decision (fn? confirm-fn) parse-json-fn write-json-fn)]
              (case (:plan plan)
                :ignore nil
                :reply (reply! (:envelope plan))
-               :deny (deny-rpc! stats-atom reply! (:req-id plan) (:code plan) (:message plan))
+               :deny (deny-rpc! stats-k reply! (:req-id plan) (:code plan) (:message plan))
                :execute-rpc
                (-> (.request mcp-adapter (clj->js (:rpc-req plan)))
                    (.then #(reply-rpc-result! reply! %))
@@ -7202,10 +7156,10 @@
                (-> (js/Promise.resolve (confirm-fn (clj->js (:confirm-payload plan))))
                    (.then (fn [approved?]
                             (if-not (boolean approved?)
-                              (deny-rpc! stats-atom reply! (:req-id plan) -32002 "User denied mutating MCP tool execution")
+                              (deny-rpc! stats-k reply! (:req-id plan) -32002 "User denied mutating MCP tool execution")
                               (-> (.request mcp-adapter (clj->js (:rpc-req plan)))
                                   (.then #(reply-rpc-result! reply! %))))))
-                   (.catch #(deny-rpc! stats-atom reply! (:req-id plan) -32002 (or (schema/err-msg %) "confirmation-error")))))))
+                   (.catch #(deny-rpc! stats-k reply! (:req-id plan) -32002 (or (schema/err-msg %) "confirmation-error")))))))
          mount-iframe!
          (fn [iframe-el & [opts]]
            (let [pol (parse-policy opts)
@@ -7216,8 +7170,9 @@
                                 (.getAttribute iframe-el "sandbox"))
                  sb-check (mcp-bridge/validate-sandbox-flags sandbox-attr pol)
                  confirm-fn (opt-get opts :confirmFn "confirmFn")
-                 stats-atom (rt-adapter/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :post-message]
-                                                          {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+                 stats-k :post-message
+                 _ (swap! browser-runtime-atom assoc-in [:mcp-bridge-stats stats-k]
+                          {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
              (cond
                (nil? iframe-win) (err-js :missing-iframe-content-window)
                (not (:ok? sb-check)) (err-js (:error sb-check))
@@ -7237,13 +7192,13 @@
                                reply! #(.postMessage iframe-win (clj->js %) reply-origin)]
                            (when (or (:ok? decision)
                                      (and (map? env-clj) (= mcp-bridge/mcp-bridge-channel (get env-clj "channel"))))
-                             (record-diags! stats-atom decision)
-                             (execute-decision! stats-atom decision confirm-fn reply!)))))]
+                             (record-diags! stats-k decision)
+                             (execute-decision! stats-k decision confirm-fn reply!)))))]
                  (.addEventListener win-target "message" on-msg)
                  (clj->js {"ok" true
                            "unmount" #(.removeEventListener win-target "message" on-msg)
-                           "stats" #(clj->js @stats-atom)
-                           "diagnostics" #(clj->js (:diagnostics @stats-atom))})))))
+                           "stats" #(clj->js (get-in @browser-runtime-atom [:mcp-bridge-stats stats-k]))
+                           "diagnostics" #(clj->js (get-in @browser-runtime-atom [:mcp-bridge-stats stats-k :diagnostics]))})))))
          verify-attributed-app-in-host!
          (fn [app-origin app-cid]
            (let [norm-cid (when (string? app-cid) (str/lower-case (str/trim app-cid)))]
@@ -7300,7 +7255,7 @@
              (swap! browser-runtime-atom assoc :grant-modal-tail (.catch next-p (fn [_] nil)))
              next-p))
          handle-attributed-app-bc!
-         (fn [stats-atom env-clj reply!]
+         (fn [stats-k env-clj reply!]
            (let [plan (mcp-bridge/plan-attributed-bc-request
                        {:env-clj env-clj
                         :verify-app-fn verify-attributed-app-in-host!
@@ -7309,19 +7264,19 @@
                  run-rpc! (fn [req-id eff-req]
                             (-> (.request mcp-adapter (clj->js eff-req))
                                 (.then (fn [resp-js]
-                                         (swap! stats-atom update :allowed inc0)
+                                         (swap! browser-runtime-atom update-in [:mcp-bridge-stats stats-k :allowed] inc0)
                                          (reply-rpc-result! reply! resp-js)))
                                 (.catch #(reply-rpc-error! reply! req-id -32603 (or (schema/err-msg %) "bridge-exec-failed")))))]
              (case (:plan plan)
                :ignore nil
-               :deny (deny-rpc! stats-atom reply! (:req-id plan) (:code plan) (:message plan))
+               :deny (deny-rpc! stats-k reply! (:req-id plan) (:code plan) (:message plan))
                :execute (run-rpc! (:req-id plan) (:eff-req plan))
                :prompt-and-execute
                (-> (enqueue-app-grant-check! (:modal-opts plan))
                    (.then (fn [approved?]
                             (if approved?
                               (run-rpc! (:req-id plan) (:eff-req plan))
-                              (deny-rpc! stats-atom reply! (:req-id plan) -32002
+                              (deny-rpc! stats-k reply! (:req-id plan) -32002
                                          (str "User denied artifact app " (name (:scope plan)) " grant")))))))))
          start-bc!
          (fn [& [opts]]
@@ -7331,8 +7286,9 @@
                                 (when (exists? js/BroadcastChannel) #(js/BroadcastChannel. %)))
                  confirm-fn (opt-get opts :confirmFn "confirmFn")
                  ignore-active? (boolean (opt-get opts :ignoreActiveNodeCheck "ignoreActiveNodeCheck"))
-                 stats-atom (rt-adapter/init-atom-cursor! browser-runtime-atom [:mcp-bridge-stats :broadcast-channel]
-                                                          {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+                 stats-k :broadcast-channel
+                 _ (swap! browser-runtime-atom assoc-in [:mcp-bridge-stats stats-k]
+                          {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
              (if-not (fn? bc-factory)
                (js-err "broadcast-channel-unavailable")
                (let [bc (bc-factory mcp-bridge/mcp-bridge-channel)
@@ -7353,22 +7309,22 @@
                                          env-clj (when raw-data (js->clj raw-data :keywordize-keys false))]
                                      (if (mcp-bridge/attributed-bc-envelope? env-clj src-origin self-origin)
                                        (let [reply! (make-bc-reply! (get env-clj "reply_channel") (get env-clj "client_id"))]
-                                         (swap! stats-atom update :requests inc0)
-                                         (handle-attributed-app-bc! stats-atom env-clj reply!))
+                                         (swap! browser-runtime-atom update-in [:mcp-bridge-stats stats-k :requests] inc0)
+                                         (handle-attributed-app-bc! stats-k env-clj reply!))
                                        (let [decision (mcp-bridge/evaluate-bridge-request
                                                        {:transport :broadcast-channel :source-origin src-origin
                                                         :self-origin self-origin :source-matched? true
                                                         :envelope env-clj :policy pol})
                                              reply! (make-bc-reply! (:reply-channel decision) (:client-id decision))]
                                          (when-not (contains? #{:ignore-notification :ignore-response} (:action decision))
-                                           (record-diags! stats-atom decision))
-                                         (execute-decision! stats-atom decision confirm-fn reply!))))))]
+                                           (record-diags! stats-k decision))
+                                         (execute-decision! stats-k decision confirm-fn reply!))))))]
                  (gobj/set bc "onmessage" on-bc-msg)
                  (clj->js {"ok" true
                            "channel" mcp-bridge/mcp-bridge-channel
                            "close" #(.close bc)
-                           "stats" #(clj->js @stats-atom)
-                           "diagnostics" #(clj->js (:diagnostics @stats-atom))})))))
+                           "stats" #(clj->js (get-in @browser-runtime-atom [:mcp-bridge-stats stats-k]))
+                           "diagnostics" #(clj->js (get-in @browser-runtime-atom [:mcp-bridge-stats stats-k :diagnostics]))})))))
          launch-app!
          (fn [container-or-iframe opts]
            (let [m (opts->clj opts)

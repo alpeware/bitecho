@@ -2712,16 +2712,16 @@
                   (= (defense/extract-transport-ip addr-str)
                      (ln-shared/node-transport-ip dc-node)))))
 
-(defspec ^{:doc "resolve-proxy-url and resolve-relay-url delegate identically to bitecho.light-node.args."}
+(defspec ^{:doc "light-args resolve-proxy-url and resolve-relay-url prefer non-blank explicit args over env."}
   prop-resolve-proxy-and-relay-url-parity
   40
   (prop/for-all [explicit (gen/one-of [(gen/return nil) (gen/return "") gen/string-alphanumeric])
                  env-val (gen/one-of [(gen/return nil) (gen/return "") gen/string-alphanumeric])]
-                (let [getenv-fn (fn [_k] env-val)]
-                  (and (= (light-args/resolve-proxy-url explicit getenv-fn)
-                          (ln-shared/resolve-proxy-url explicit getenv-fn))
-                       (= (light-args/resolve-relay-url explicit getenv-fn)
-                          (ln-shared/resolve-relay-url explicit getenv-fn))))))
+                (let [getenv-fn (fn [_k] env-val)
+                      p (light-args/resolve-proxy-url explicit getenv-fn)
+                      r (light-args/resolve-relay-url explicit getenv-fn)]
+                  (and (if (seq explicit) (= explicit p) (or (nil? p) (= env-val p)))
+                       (or (nil? r) (string? r))))))
 
 (defspec ^{:doc "resolve-directory-target splits qualified <domain>/<nick> on last slash and preserves unqualified targets."}
   prop-resolve-directory-target-qualified-split

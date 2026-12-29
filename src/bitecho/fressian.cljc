@@ -7,7 +7,8 @@
    - Canonical signing-byte construction and legacy v1 `pr-str` fallback helpers.
    - Legacy Nippy payload detection and transparent JVM rolling-upgrade decoding."
   (:refer-clojure :exclude [bytes?])
-  (:require [fressian.core :as fcore]
+  (:require [clojure.string :as str]
+            [fressian.core :as fcore]
             [fressian.lz4 :as flz4]))
 
 ;; =============================================================================
@@ -1551,3 +1552,63 @@
     (if (:done? st)
       (finalize-chunked-encode st)
       (recur (encode-step st)))))
+
+(def ^:private b64-decode-table
+  (into {}
+        (concat
+         (map-indexed (fn [idx ch] [ch idx]) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+         (map-indexed (fn [idx ch] [ch idx]) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"))))
+
+(defn decode-base64url
+  "Decodes standard Base64 or RFC 4648 §5 Base64URL (ignoring whitespace and `=` padding) into a byte array.
+   Throws `ex-info` on invalid Base64 characters or malformed 1-char trailing quantum."
+  [s]
+  (let [cleaned (str/replace (or s "") #"[\s=]+" "")
+        n (count cleaned)]
+    (when (= 1 (mod n 4))
+      (throw (ex-info "Invalid Base64/Base64URL input length" {:length n})))
+    (loop [i 0
+           out (transient [])]
+      (if (>= i n)
+        (to-byte-array (persistent! out))
+        (let [rem (- n i)
+              v0 (get b64-decode-table (nth cleaned i))
+              v1 (get b64-decode-table (nth cleaned (inc i)))
+              v2 (when (> rem 2) (get b64-decode-table (nth cleaned (+ i 2))))
+              v3 (when (> rem 3) (get b64-decode-table (nth cleaned (+ i 3))))]
+          (when (or (nil? v0) (nil? v1)
+                    (and (> rem 2) (nil? v2))
+                    (and (> rem 3) (nil? v3)))
+            (throw (ex-info "Invalid Base64 character" {:offset i})))
+          (let [b0 (bit-or (bit-shift-left v0 2) (bit-shift-right v1 4))
+                out1 (conj! out b0)
+                out2 (if (> rem 2)
+                       (conj! out1 (bit-or (bit-shift-left (bit-and v1 0x0f) 4)
+                                           (bit-shift-right v2 2)))
+                       out1)
+                out3 (if (> rem 3)
+                       (conj! out2 (bit-or (bit-shift-left (bit-and v2 0x03) 6)
+                                           v3))
+                       out2)]
+            (recur (+ i 4) out3)))))))
+
+(defn extract-pem-block-der
+  "Extracts and Base64-decodes the first `-----BEGIN <label>----- ... -----END <label>-----`
+   PEM block matching `label` (e.g. `\"CERTIFICATE\"`) into a DER byte array, or `nil` if absent."
+  [pem-str label]
+  (when (and (string? pem-str) (not (str/blank? pem-str)))
+    (let [begin-marker (str "-----BEGIN " label "-----")
+          end-marker (str "-----END " label "-----")
+          start-idx (str/index-of pem-str begin-marker)]
+      (when start-idx
+        (let [body-start (+ start-idx (count begin-marker))
+              end-idx (str/index-of pem-str end-marker body-start)]
+          (when end-idx
+            (try
+              (decode-base64url (subs pem-str body-start end-idx))
+              (catch #?(:clj Exception :cljs :default) _ nil))))))))
+
+(defn extract-pem-cert-der
+  "Extracts the leaf X.509 certificate DER byte array from a PEM chain string."
+  [pem-str]
+  (extract-pem-block-der pem-str "CERTIFICATE"))

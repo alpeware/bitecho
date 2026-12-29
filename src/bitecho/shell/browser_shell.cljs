@@ -139,16 +139,23 @@
       (swap! browser-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
-    (case (:op fx)
-      :put-chunk
-      (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
-      :delete-chunk
-      (swap! browser-atom
-             (fn [st]
-               (-> st
-                   (update :cas dissoc (:cid fx))
-                   (update :cas-order (fn [ord] (vec (remove #(= % (:cid fx)) (or ord []))))))))
-      (swap! browser-atom update :cas-ops schema/conj-bounded fx))
+    (let [res (when-let [f (:on-cas @browser-atom)]
+                (try
+                  (f fx)
+                  (catch :default ex
+                    (record-diagnose! browser-atom :on-cas-hook-failed (ex-message ex))
+                    nil)))]
+      (case (:op fx)
+        :put-chunk
+        (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
+        :delete-chunk
+        (swap! browser-atom
+               (fn [st]
+                 (-> st
+                     (update :cas dissoc (:cid fx))
+                     (update :cas-order (fn [ord] (vec (remove #(= % (:cid fx)) (or ord []))))))))
+        (swap! browser-atom update :cas-ops schema/conj-bounded fx))
+      res)
 
     :fx/persist
     (let [st @browser-atom
@@ -202,6 +209,11 @@
                                    :seq (:seq fx)
                                    :error :async-adapter-unsupported}]))
               (do
+                (when-let [f (:on-persist @browser-atom)]
+                  (try
+                    (f fx)
+                    (catch :default ex
+                      (record-diagnose! browser-atom :on-persist-hook-failed (ex-message ex)))))
                 (swap! browser-atom assoc
                        :voted-epochs-floor merged-floor
                        :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (.-length encoded)})
@@ -225,9 +237,15 @@
           (enqueue-events! [ev]))))
 
     :fx/timer
-    (swap! browser-atom update :timers schema/conj-bounded fx)
+    (do
+      (when-let [f (:on-timer @browser-atom)]
+        (try
+          (f fx)
+          (catch :default ex
+            (record-diagnose! browser-atom :on-timer-hook-failed (ex-message ex)))))
+      (swap! browser-atom update :timers schema/conj-bounded fx))
 
-    :fx/telemetry
+    (:fx/telemetry :fx/emit)
     (do
       (swap! browser-atom update :telemetry schema/conj-bounded fx)
       (when-let [f (:on-telemetry @browser-atom)]
@@ -257,6 +275,10 @@
    - `:initial-voted-epochs` — optional initial integer set to seed monotonic `:voted-epochs-floor`
    - `:persist-adapter` — optional synchronous `{:save! (fn [k u8]) :load (fn [k])}` adapter (defaults to `localStorage`)
    - `:allow-memory-only?` — explicit opt-in for in-memory test runs without `:storage-key`
+   - `:key-provider` — `IKeyProvider` / `IHybridKeyProvider` for `:fx/crypto` (never raw `:signer-sk`)
+   - `:on-cas` — optional `(fn [fx])` hook for `:fx/cas` IDB/cache integration
+   - `:on-persist` — optional `(fn [fx])` hook for `:fx/persist` integration
+   - `:on-timer` — optional `(fn [fx])` hook for `:fx/timer` scheduling integration
    - `:on-stream-send` — optional `(fn [fx])` hook for live WebRTC/fetch transport integration
    - `:on-telemetry` — optional `(fn [fx])` hook for `onEvent`/`BroadcastChannel` telemetry"
   ([]
@@ -275,6 +297,9 @@
              :key-provider (:key-provider opts)
              :dsa-provider (:dsa-provider opts)
              :voted-epochs-floor init-floor
+             :on-cas (:on-cas opts)
+             :on-persist (:on-persist opts)
+             :on-timer (:on-timer opts)
              :on-stream-send (:on-stream-send opts)
              :on-telemetry (:on-telemetry opts)
              :last-persist-meta nil
@@ -285,6 +310,12 @@
              :crypto-requests []
              :timers []
              :telemetry []})))))
+
+(defn exec-browser-cas!
+  "BIP-061 Wave 4C: Executes a single `:fx/cas` effect through `browser-shell`
+   and returns the `:on-cas` result directly (no shared-atom read race)."
+  [browser-shell cas-fx]
+  (execute-browser-effect! (:state-atom browser-shell) (assoc cas-fx :fx/type :fx/cas) (fn [_] nil)))
 
 (defn sent-stream-frames
   "Returns the bounded vector of outbound `:fx/stream` effects emitted through `BrowserShell`."

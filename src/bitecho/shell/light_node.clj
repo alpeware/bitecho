@@ -286,12 +286,12 @@
       :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))})))
 
 (def resolve-proxy-url
-  "Canonical alias for `bitecho.shell.light-node-shared/resolve-proxy-url`."
-  ln-shared/resolve-proxy-url)
+  "Canonical alias for `bitecho.light-node.args/resolve-proxy-url`."
+  light-args/resolve-proxy-url)
 
 (def resolve-relay-url
-  "Canonical alias for `bitecho.shell.light-node-shared/resolve-relay-url`."
-  ln-shared/resolve-relay-url)
+  "Canonical alias for `bitecho.light-node.args/resolve-relay-url`."
+  light-args/resolve-relay-url)
 
 (def extract-subverb-and-args
   "Canonical alias for `bitecho.light-node.cli/extract-subverb-and-args` (`BIP-037` Wave 2 #2)."

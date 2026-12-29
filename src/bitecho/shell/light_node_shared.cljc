@@ -33,7 +33,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.runtime :as light-rt]
@@ -4776,21 +4775,6 @@
                        raw)
                 :cljs raw)]
     (defense/extract-transport-ip addr)))
-
-(defn- default-env-getter
-  [k]
-  #?(:clj (System/getenv (str k))
-     :cljs (when (and (exists? js/process) (.-env js/process)) (aget (.-env js/process) k))))
-
-(defn resolve-proxy-url
-  "Cross-platform proxy URL resolver delegating to `bitecho.light-node.args/resolve-proxy-url`."
-  ([explicit-proxy] (light-args/resolve-proxy-url explicit-proxy default-env-getter))
-  ([explicit-proxy getenv-fn] (light-args/resolve-proxy-url explicit-proxy getenv-fn)))
-
-(defn resolve-relay-url
-  "Cross-platform relay URL resolver delegating to `bitecho.light-node.args/resolve-relay-url`."
-  ([explicit-relay] (light-args/resolve-relay-url explicit-relay default-env-getter))
-  ([explicit-relay getenv-fn] (light-args/resolve-relay-url explicit-relay getenv-fn)))
 
 (defn check-daemon-status!
   "CPS-capable cross-platform daemon status probe via `<state-dir>/control.json`."

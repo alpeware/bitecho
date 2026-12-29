@@ -182,79 +182,60 @@
 (deftest wave8c-direct-kernel-routing-zero-fallback-test
   (testing "All 27 session, messaging (broadcast), and airgap verbs route directly in kernel with pure closure-free events"
     (let [{:keys [state privkey]} (fresh-light-state)
-          peer (fresh-light-state)
+          pk (:pubkey (fresh-light-state))
+          sid "missing-sid"
+          child "devnet.bitecho.org/child"
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
-          cmd-cases [{"cmd" "register-home-set" "relays" ["https://ns1.bitecho.org"]}
-                     {"cmd" "offer" "to" (:pubkey peer) "burn" 0}
-                     {"cmd" "offer" "action" "create" "to" (:pubkey peer) "burn" 0}
-                     {"cmd" "offer" "action" "accept" "session_id" "missing-sid"}
-                     {"cmd" "offer" "action" "bogus-act" "to" (:pubkey peer)}
-                     {"cmd" "accept" "session_id" "missing-sid"}
-                     {"cmd" "p2p-offer" "session_id" "missing-sid"}
-                     {"cmd" "p2p-answer" "session_id" "missing-sid"}
-                     {"cmd" "broadcast" "text" "wave8c-direct-kernel-test" "burn" 0}
-                     {"cmd" "rendezvous-policy" "mode" "direct"}
-                     {"cmd" "rendezvous-offer" "to" (:pubkey peer) "burn" 0}
-                     {"cmd" "rendezvous-accept" "session_id" "missing-sid"}
-                     {"cmd" "send" "session_id" "missing-sid" "text" "hi"}
-                     {"cmd" "inbox"}
-                     {"cmd" "close" "session_id" "missing-sid"}
-                     {"cmd" "retransmit-outbox" "session_id" "missing-sid"}
-                     {"cmd" "export-poll"}
-                     {"cmd" "import-poll" "payload" ""}
-                     {"cmd" "import" "payload" ""}
-                     {"cmd" "import-envelope" "payload" ""}
-                     {"cmd" "export-offer" "to" (:pubkey peer) "burn" 0}
-                     {"cmd" "export-reveal" "session_id" "missing-sid"}
-                     {"cmd" "export-p2p-offer" "session_id" "missing-sid"}
-                     {"cmd" "export-p2p-answer" "session_id" "missing-sid"}
-                     {"cmd" "export-send" "session_id" "missing-sid" "text" "hi"}
-                     {"cmd" "ack" "session_id" "missing-sid"}
-                     {"cmd" "export-ack" "session_id" "missing-sid"}
-                     {"cmd" "anchor-subnet" "subnet_id" "devnet.bitecho.org/child"}
-                     {"cmd" "epoch-tick" "subnet_id" "devnet.bitecho.org/child"}
-                     {"cmd" "verify-subnet-anchor" "subnet_id" "devnet.bitecho.org/child"}]]
+          cmd-cases (into [{"cmd" "register-home-set" "relays" ["https://ns1.bitecho.org"]}
+                           {"cmd" "offer" "to" pk "burn" 0}
+                           {"cmd" "offer" "action" "create" "to" pk "burn" 0}
+                           {"cmd" "offer" "action" "accept" "session_id" sid}
+                           {"cmd" "offer" "action" "bogus-act" "to" pk}
+                           {"cmd" "broadcast" "text" "wave8c-direct-kernel-test" "burn" 0}
+                           {"cmd" "rendezvous-policy" "mode" "direct"}
+                           {"cmd" "rendezvous-offer" "to" pk "burn" 0}
+                           {"cmd" "send" "session_id" sid "text" "hi"}
+                           {"cmd" "export-send" "session_id" sid "text" "hi"}
+                           {"cmd" "inbox"} {"cmd" "export-poll"}
+                           {"cmd" "export-offer" "to" pk "burn" 0}]
+                          (concat (map #(hash-map "cmd" % "session_id" sid)
+                                       ["accept" "p2p-offer" "p2p-answer" "rendezvous-accept" "close"
+                                        "retransmit-outbox" "export-reveal" "export-p2p-offer" "export-p2p-answer"
+                                        "ack" "export-ack"])
+                                  (map #(hash-map "cmd" % "payload" "") ["import-poll" "import" "import-envelope"])
+                                  (map #(hash-map "cmd" % "subnet_id" child) ["anchor-subnet" "epoch-tick" "verify-subnet-anchor"])))]
       (doseq [cmd cmd-cases]
         (let [[_ fx] (kernel-light-cmd k0 state cmd privkey {})
               reply (first (filter #(and (= :fx/emit (:fx/type %))
                                          (= :light/command-result (:op %)))
                                    fx))]
-          (is (some? reply)
-              (str "Expected :light/command-result emit for " (pr-str cmd)))
+          (is (some? reply) (str "Expected :light/command-result emit for " (pr-str cmd)))
           (is (not= "unknown-command" (get-in reply [:payload :response "error"]))
               (str "Verb MUST be natively routed, not unknown-command: " (pr-str cmd))))))))
 
 (deftest wave8c-offer-action-and-now-ms-parity-test
   (testing "offer action validation (:invalid-offer-action) matches handle-command verbatim"
     (let [{:keys [state privkey]} (fresh-light-state)
-          k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
           cmd {"cmd" "offer" "action" "invalid-xyz"}
           direct (hub-dispatch/handle-command state cmd privkey)
-          [k1 fx] (kernel-light-cmd k0 state cmd privkey {} nil)
-          reply (first (filter #(= :light/command-result (:op %)) fx))]
-      (is (= (:response direct) (get-in reply [:payload :response])))
-      (is (= false (get-in reply [:payload :response "ok"])))
-      (is (= "invalid-offer-action" (get-in reply [:payload :response "error"])))
+          [k1 fx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid test-genesis-cid}) state cmd privkey {})
+          resp (get-in (first (filter #(= :light/command-result (:op %)) fx)) [:payload :response])]
+      (is (= (:response direct) resp))
+      (is (= false (get resp "ok")))
+      (is (= "invalid-offer-action" (get resp "error")))
       (is (= 1 (get-in (kernel/light-state k1) [:diagnostics :invalid-offer-action])))))
 
   (testing "broadcast routed via kernel preserves exact 0-ts-ms semantics when cmd omits now_ms"
     (let [{:keys [state privkey]} (fresh-light-state)
-          k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
-          cmd {"cmd" "broadcast" "text" "deterministic-ts-check" "burn" 100}
           [_ fx] (kernel/step-one
-                  k0
-                  {:op :light/command
-                   :genesis-cid test-genesis-cid
-                   :light-state state
-                   :cmd-map cmd
-                   :privkey-bytes privkey
-                   :subnet-id "devnet.bitecho.org"
-                   :now-ms 1797999999999})
-          reply (first (filter #(= :light/command-result (:op %)) fx))
-          intent (hub-common/fx-fanout-intent fx)]
-      (is (true? (get-in reply [:payload :response "ok"])))
-      (is (true? (get-in reply [:payload :response "pending_delivery"])))
-      (is (= 0 (:ts-ms intent))
+                  (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
+                  {:op :light/command :genesis-cid test-genesis-cid :light-state state
+                   :cmd-map {"cmd" "broadcast" "text" "deterministic-ts-check" "burn" 100}
+                   :privkey-bytes privkey :subnet-id "devnet.bitecho.org" :now-ms 1797999999999})
+          resp (get-in (first (filter #(= :light/command-result (:op %)) fx)) [:payload :response])]
+      (is (true? (get resp "ok")))
+      (is (true? (get resp "pending_delivery")))
+      (is (= 0 (:ts-ms (hub-common/fx-fanout-intent fx)))
           "broadcast MUST NOT inject wall-clock event :now-ms when cmd-map omits now_ms"))))
 
 (deftest wave8c-non-routed-verbs-still-use-dispatch-fn-and-unknown-fails-closed-test
@@ -263,31 +244,18 @@
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
           calls (volatile! 0)
           [k-imp fx-imp] (kernel/step-one
-                          k0
-                          {:op :light/command
-                           :genesis-cid test-genesis-cid
-                           :light-state state
-                           :cmd-map {"cmd" "custom-non-routed-verb-8c"}
-                           :privkey-bytes privkey
-                           :dispatch-fn (fn [st _ _ _]
-                                          (vswap! calls inc)
-                                          {:state st :response {"ok" true}})})]
+                          k0 {:op :light/command :genesis-cid test-genesis-cid :light-state state
+                              :cmd-map {"cmd" "custom-non-routed-verb-8c"} :privkey-bytes privkey
+                              :dispatch-fn (fn [st _ _ _] (vswap! calls inc) {:state st :response {"ok" true}})})
+          [k1 fx-unk] (kernel-light-cmd k0 state {"cmd" "no-such-verb-8c"} privkey {})
+          resp-unk (get-in (first (filter #(= :light/command-result (:op %)) fx-unk)) [:payload :response])]
       (is (= 0 @calls) "Impure :dispatch-fn MUST NEVER be invoked")
       (is (= (:durable k0) (:durable k-imp)))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :impure-event-fn-rejected (:code %)))
-                fx-imp)))
-    (let [{:keys [state privkey]} (fresh-light-state)
-          k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
-          [k1 fx-unk] (kernel-light-cmd k0 state {"cmd" "no-such-verb-8c"} privkey {} nil)
-          reply-unk (first (filter #(= :light/command-result (:op %)) fx-unk))]
-      (is (= false (get-in reply-unk [:payload :response "ok"])))
-      (is (= "unknown-command" (get-in reply-unk [:payload :response "error"])))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :protocol-mismatch (:code %)))
-                fx-unk))
-      (is (= (get-in k1 [:diagnostics :dropped])
-             (reduce + 0 (vals (get-in k1 [:diagnostics :causes]))))))))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :impure-event-fn-rejected (:code %))) fx-imp))
+      (is (= false (get resp-unk "ok")))
+      (is (= "unknown-command" (get resp-unk "error")))
+      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx-unk))
+      (is (= (get-in k1 [:diagnostics :dropped]) (reduce + 0 (vals (get-in k1 [:diagnostics :causes]))))))))
 
 ;; =============================================================================
 ;; 2. Axiom 2912 M1 Generative Property: Untrusted Ingress & Generation Fence
@@ -384,21 +352,14 @@
                                                                :nested [{vec-sec-k "VEC-SECRET" :ok true}]}}}
                       sanitized (hub-fed/sanitize-anchor-state-for-persistence raw-state)]
                   (and
-       ;; Zero under-strip: NO secret key survives at any nesting depth
                    (not (tree-contains-any-key? sanitized forbidden-anchor-secret-keys))
-       ;; Intentional :backup-key :public-key removal preserved (Axiom 2912 L2)
                    (not (contains? (:backup-key sanitized) :public-key))
-       ;; Zero over-strip: benign keys (including :backup-key/:backup-id and :public-key outside :backup-key) preserved!
-                   (= backup-id (get-in sanitized [:backup-key :backup-id]))
-                   (= anchor-pub (:anchor-pubkey sanitized))
-                   (= "hot-pub-keep" (:hot-pubkey sanitized))
-                   (= keep-pub (:public-key sanitized))
-                   (= keep-pub (get-in sanitized [:identity :public-key]))
-                   (= "keep-me" (get-in sanitized [:identity :deep :inner :safe-tag]))
-                   (= keep-pub (get-in sanitized [:supervised-agents agent-id :public-key]))
-                   (= [{:ok true}] (get-in sanitized [:supervised-agents agent-id :nested]))
-       ;; CLJS string-keyed sorted-map safety preserved
-                   (= petnames (:petnames sanitized))
+                   (= [backup-id anchor-pub "hot-pub-keep" keep-pub keep-pub "keep-me" keep-pub [{:ok true}] petnames]
+                      [(get-in sanitized [:backup-key :backup-id]) (:anchor-pubkey sanitized) (:hot-pubkey sanitized)
+                       (:public-key sanitized) (get-in sanitized [:identity :public-key])
+                       (get-in sanitized [:identity :deep :inner :safe-tag])
+                       (get-in sanitized [:supervised-agents agent-id :public-key])
+                       (get-in sanitized [:supervised-agents agent-id :nested]) (:petnames sanitized)])
                    (sorted? (:petnames sanitized))))))
 
 (deftest wave8c-anchor-sanitize-edge-cases-test
@@ -420,32 +381,24 @@
            :epoch 50
            :balance 100000)))
 
-(defspec ^{:doc "Generative parity: evaluate-auto-sync-stall via legacy shim, hub/sync, and mounted kernel/step agree bit-for-bit."}
+(defspec ^{:doc "Generative parity: evaluate-auto-sync-stall via hub/sync and mounted kernel/step agree bit-for-bit."}
   prop-sync-hub-stall-evaluator-parity 25
   (prop/for-all [fin (gen/choose 10 500)
                  dt (gen/choose 0 600000)
                  thresh (gen/choose 1000 300000)]
                 (let [st0 (assoc (make-sync-light-state "s6-3-stall")
-                                 :auto-sync-stall-tracker {:last-finalized-epoch fin
-                                                           :last-advanced-ms 1000})
+                                 :auto-sync-stall-tracker {:last-finalized-epoch fin :last-advanced-ms 1000})
                       now-ms (+ 1000 dt)
                       opts {:stall-threshold-ms thresh}
-                      legacy-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts)
                       hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts)
-                      k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
-                      k-res (kernel/step k0 [{:op :hub.sync/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :evaluate-auto-sync-stall
-                                              :now-ms now-ms
-                                              :opts (assoc opts :finalized-epoch fin)}])
+                      k-res (kernel/step (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
+                                         [{:op :hub.sync/exec :genesis-cid test-genesis-cid
+                                           :action :evaluate-auto-sync-stall :now-ms now-ms
+                                           :opts (assoc opts :finalized-epoch fin)}])
                       k-diag (get-in k-res [:state :diagnostics])
                       k-stalled (get-in k-res [:state :durable :hub/sync :diagnostics :finalized-epoch-stalled] 0)]
-                  (and (= (:stalled? legacy-res) (:stalled? hub-res))
-                       (= (:stall-duration-ms legacy-res) (:stall-duration-ms hub-res))
-                       (= (get-in legacy-res [:state :diagnostics])
-                          (get-in hub-res [:state :diagnostics]))
-                       (= (long (or (get-in hub-res [:state :diagnostics :finalized-epoch-stalled]) 0))
-                          (long k-stalled))
+                  (and (= hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts))
+                       (= (long (or (get-in hub-res [:state :diagnostics :finalized-epoch-stalled]) 0)) (long k-stalled))
                        (= (:dropped k-diag) (reduce + 0 (vals (:causes k-diag))))))))
 
 (deftest sync-hub-faucet-and-diag-conservation-test
@@ -9115,6 +9068,13 @@
                        (not (contains? vote-net :fx/type))
                        (not (contains? vote-net :op))))))
 
+(defn- native-state-fx?
+  [r]
+  (and (vector? r) (= 2 (count r)) (map? (first r)) (vector? (second r))
+       (every? #(and (contains? fx/effect-families (:fx/type %))
+                     (not= :unknown-effect-kind (:code %)))
+               (second r))))
+
 (defspec ^{:doc "BIP-061 Wave 3B (Strict TDD): All 11 previously bypassed hub verbs route through kernel/step-one with canonical :fx/* effects (:fx/cas, :fx/stream, :fx/send), zero :extra keys on :light/command-result, zero :unknown-effect-kind, and the 5 migrated hubs (economy, identity, ops, airgap, sync) return native [state fx]."}
   prop-wave3b-all-11-verbs-canonical-fx-and-5-hubs-native 30
   (prop/for-all [text (gen/not-empty gen/string-alphanumeric)
@@ -9122,30 +9082,19 @@
                                      "faucet-claim" "statusz" "offer" "offer-accept" "offer-invalid"
                                      "send" "p2p-answer" "import-poll" "import"])]
                 (let [{:keys [state privkey]} (fresh-light-state)
-                      peer (fresh-light-state)
+                      pk (:pubkey (fresh-light-state))
                       sid "sid-wave3b-1"
+                      sha #(crypto/sha256 (fressian/utf8->bytes %))
                       st-with-sess (-> state
                                        (assoc-in [:sessions sid]
-                                                 {:session-id sid
-                                                  :peer (:pubkey peer)
-                                                  :state "open"
-                                                  :phase :open
-                                                  :send-seq 0
-                                                  :recv-seq 0
-                                                  :shared-key (crypto/sha256 (fressian/utf8->bytes "k3b"))
-                                                  :tx-key (crypto/sha256 (fressian/utf8->bytes "tx3b"))
-                                                  :rx-key (crypto/sha256 (fressian/utf8->bytes "rx3b"))
-                                                  :p2p {:phase :open
-                                                        :connected? true
-                                                        :generation 1
-                                                        :transport "tcp"
+                                                 {:session-id sid :peer pk :state "open" :phase :open
+                                                  :send-seq 0 :recv-seq 0 :shared-key (sha "k3b")
+                                                  :tx-key (sha "tx3b") :rx-key (sha "rx3b")
+                                                  :p2p {:phase :open :connected? true :generation 1 :transport "tcp"
                                                         :local-candidates ["tcp://127.0.0.1:9001"]
                                                         :remote-candidates ["tcp://127.0.0.1:9002"]}})
                                        (assoc-in [:pending-offers sid]
-                                                 {:session-id sid
-                                                  :peer (:pubkey peer)
-                                                  :subnet-id "devnet.bitecho.org"}))
-                      k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
+                                                 {:session-id sid :peer pk :subnet-id "devnet.bitecho.org"}))
                       cmd (case verb
                             "storage-put" {"cmd" "storage-put" "path" (str "notes/" text) "text" text "local_only" true "burn" 0}
                             "artifact-put" {"cmd" "artifact-put" "path" (str "art/" text) "text" text "burn" 0}
@@ -9153,96 +9102,47 @@
                             "broadcast" {"cmd" "broadcast" "text" text "burn" 100}
                             "faucet-claim" {"cmd" "faucet-claim" "bootstrap" "https://ns1.bitecho.org"}
                             "statusz" {"cmd" "statusz" "bootstrap" "https://ns1.bitecho.org"}
-                            "offer" {"cmd" "offer" "to" (:pubkey peer) "burn" 0}
+                            "offer" {"cmd" "offer" "to" pk "burn" 0}
                             "offer-accept" {"cmd" "offer" "action" "accept" "session_id" "missing-sid"}
-                            "offer-invalid" {"cmd" "offer" "action" "bogus-3b" "to" (:pubkey peer)}
+                            "offer-invalid" {"cmd" "offer" "action" "bogus-3b" "to" pk}
                             "send" {"cmd" "send" "session_id" sid "text" text "burn" 0}
                             "p2p-answer" {"cmd" "p2p-answer" "session_id" sid "transport" "tcp"
-                                          "candidates" ["tcp://127.0.0.1:9001"]
-                                          "force_dial" true "burn" 0}
+                                          "candidates" ["tcp://127.0.0.1:9001"] "force_dial" true "burn" 0}
                             "import-poll" {"cmd" "import-poll" "data" "[]"}
                             "import" {"cmd" "import" "hex" ""})
-                      [_k1 kfx] (kernel-light-cmd k0 st-with-sess cmd privkey {})
-                      reply-fx (first (filter #(and (= :fx/emit (:fx/type %))
-                                                    (= :light/command-result (:op %)))
-                                              kfx))
-                      payload (:payload reply-fx)
+                      [_k1 kfx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
+                                                  st-with-sess cmd privkey {})
+                      reply-fx (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) kfx))
                       expected-fx?
                       (case verb
-                        ("storage-put" "artifact-put")
-                        (boolean (some #(= :fx/cas (:fx/type %)) kfx))
-                        "p2p-channel-state"
-                        (boolean (some #(and (= :fx/stream (:fx/type %))
-                                             (= :close (:op %))
-                                             (= sid (:session-id %)))
-                                       kfx))
-                        ("broadcast" "send")
-                        (boolean (some #(and (= :fx/send (:fx/type %))
-                                             (= :fanout-intent (:op %))
-                                             (map? (:intent %)))
-                                       kfx))
-                        "p2p-answer"
-                        (boolean (some #(and (= :fx/stream (:fx/type %))
-                                             (= :p2p-dial (:op %))
-                                             (map? (:dial %)))
-                                       kfx))
-                        true)
-                      native-checks?
-                      (every? (fn [r]
-                                (and (vector? r)
-                                     (= 2 (count r))
-                                     (map? (first r))
-                                     (vector? (second r))
-                                     (every? #(contains? fx/effect-families (:fx/type %)) (second r))))
-                              [(hub-econ/exec-vault-status state {})
-                               (hub-identity/exec-identity state)
-                               (hub-ops/exec-discover state)
-                               (hub-airgap/exec-export-poll state {} privkey nil)
-                               (hub-sync/exec-sync-account state {})])]
+                        ("storage-put" "artifact-put") (boolean (some #(= :fx/cas (:fx/type %)) kfx))
+                        "p2p-channel-state" (boolean (some #(and (= :fx/stream (:fx/type %)) (= :close (:op %)) (= sid (:session-id %))) kfx))
+                        ("broadcast" "send") (boolean (some #(and (= :fx/send (:fx/type %)) (= :fanout-intent (:op %)) (map? (:intent %))) kfx))
+                        "p2p-answer" (boolean (some #(and (= :fx/stream (:fx/type %)) (= :p2p-dial (:op %)) (map? (:dial %))) kfx))
+                        true)]
                   (and (some? reply-fx)
-                       (not (contains? payload :extra))
-                       (every? #(contains? fx/effect-families (:fx/type %)) kfx)
-                       (not-any? #(and (= :fx/diagnose (:fx/type %))
-                                       (= :unknown-effect-kind (:code %)))
-                                 kfx)
+                       (not (contains? (:payload reply-fx) :extra))
+                       (every? #(and (contains? fx/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
                        expected-fx?
-                       native-checks?))))
+                       (every? native-state-fx?
+                               [(hub-econ/exec-vault-status state {}) (hub-identity/exec-identity state)
+                                (hub-ops/exec-discover state) (hub-airgap/exec-export-poll state {} privkey nil)
+                                (hub-sync/exec-sync-account state {})])))))
 
 (defspec ^{:doc "BIP-061 Wave 3C (Strict TDD): All 8 hubs (economy, airgap, identity, ops, sync, session, storage, messaging) return native [state fx] with canonical :fx/* effects and zero lift-hub-result functions remaining."}
   prop-wave3c-all-8-hubs-native-state-fx 30
   (prop/for-all [text (gen/not-empty gen/string-alphanumeric)]
-                (let [{:keys [state privkey]} (fresh-light-state)
-                      results [(hub-econ/exec-vault-status state {})
-                               (hub-airgap/exec-export-poll state {} privkey nil)
-                               (hub-identity/exec-identity state)
-                               (hub-ops/exec-discover state)
-                               (hub-sync/exec-sync-account state {})
-                               (hub-sess/exec-inbox state {})
-                               (hub-storage/exec-storage-list state {})
-                               (hub-msg/exec-p2p-channel-state state {"session_id" (str "missing-" text) "connected" false})]
-                      native-ok?
-                      (every? (fn [r]
-                                (and (vector? r)
-                                     (= 2 (count r))
-                                     (map? (first r))
-                                     (vector? (second r))
-                                     (every? #(contains? fx/effect-families (:fx/type %)) (second r))
-                                     (not-any? #(and (= :fx/diagnose (:fx/type %))
-                                                     (= :unknown-effect-kind (:code %)))
-                                               (second r))))
-                              results)
-                      no-lift-hub-result?
-                      #?(:clj (not-any? resolve
-                                        ['bitecho.hub.economy/lift-hub-result
-                                         'bitecho.hub.airgap/lift-hub-result
-                                         'bitecho.hub.identity/lift-hub-result
-                                         'bitecho.hub.ops/lift-hub-result
-                                         'bitecho.hub.sync/lift-hub-result
-                                         'bitecho.hub.session/lift-hub-result
-                                         'bitecho.hub.storage/lift-hub-result
-                                         'bitecho.hub.messaging/lift-hub-result])
-                         :cljs true)]
-                  (and native-ok? no-lift-hub-result?))))
+                (let [{:keys [state privkey]} (fresh-light-state)]
+                  (and (every? native-state-fx?
+                               [(hub-econ/exec-vault-status state {}) (hub-airgap/exec-export-poll state {} privkey nil)
+                                (hub-identity/exec-identity state) (hub-ops/exec-discover state)
+                                (hub-sync/exec-sync-account state {}) (hub-sess/exec-inbox state {})
+                                (hub-storage/exec-storage-list state {})
+                                (hub-msg/exec-p2p-channel-state state {"session_id" (str "missing-" text) "connected" false})])
+                       #?(:clj (not-any? resolve
+                                         (map #(symbol (str "bitecho.hub." %) "lift-hub-result")
+                                              ["economy" "airgap" "identity" "ops" "sync" "session" "storage" "messaging"]))
+                          :cljs true)))))
 
 (defspec ^{:doc "BIP-061 Wave 3D (Strict TDD): All 3-way lift/unlift adapters are deleted (lift-roundtrips == 0) and :light/command across all 8 hubs produces canonical :fx/* directly with zero unlift/relift."}
   prop-wave3d-zero-lift-roundtrip-adapters 30
@@ -9271,164 +9171,135 @@
   (prop/for-all [extra (gen/choose 1 8)
                  gen-hi (gen/choose 2 50)]
                 (let [cap kernel/max-crypto-pending
-                      k0 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid})
-                      ;; Fill [:ephemeral :crypto-pending] via :crypto/sign up to cap + extra
+                      ov-diag? #(and (= :fx/diagnose (:fx/type %)) (= :crypto-pending-overflow (:code %)) (= cap (:limit %)))
+                      diag-ok? #(= (long (:dropped % 0)) (reduce + 0 (vals (:causes %))))
+                      bs #?(:clj (byte-array [1 2 3]) :cljs (js/Uint8Array. #js [1 2 3]))
                       [k-after over-fx]
                       (reduce
                        (fn [[st ov] i]
                          (let [[st' fx] (kernel/step-one
-                                         st {:op :crypto/sign
-                                             :ingress :internal
-                                             :genesis-cid p1a-genesis-cid
-                                             :scope :crypto
-                                             :generation 1
-                                             :req-id (str "r-" i)
-                                             :crypto-op :sign-ed25519
-                                             :payload #?(:clj (byte-array [1 2 3])
-                                                         :cljs (js/Uint8Array. #js [1 2 3]))})]
+                                         st {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
+                                             :scope :crypto :generation 1 :req-id (str "r-" i)
+                                             :crypto-op :sign-ed25519 :payload bs})]
                            [st' (if (>= i cap) (into ov fx) ov)]))
-                       [k0 []]
+                       [(kernel/init-kernel-state {:genesis-cid p1a-genesis-cid}) []]
                        (range (+ cap extra)))
                       d1 (:diagnostics k-after)
-                      ;; Now test deferred :light/command signing when already at cap
                       light-st0 (assoc (:state (p1a-fresh-light-state)) :genesis-anchor-cid p1a-genesis-cid)
                       [k-cmd cmd-fx]
                       (kernel/dispatch-light-command-deferred
                        (kernel/with-light-state k-after light-st0)
                        {"cmd" "register-home-set" "relays" ["https://ns1.bitecho.org"]}
                        {:genesis-cid p1a-genesis-cid :generation 1 :now-ms 1700000000000})
-                      d2 (:diagnostics k-cmd)
-                      cmd-over-diags (filterv #(and (= :fx/diagnose (:fx/type %))
-                                                    (= :crypto-pending-overflow (:code %))
-                                                    (= cap (:limit %)))
-                                              cmd-fx)
-                      cur-gen-new (kernel/current-generation {:ephemeral {:kernel/generations {["g" :a] gen-hi}}})
-                      cur-gen-leg (kernel/current-generation {:kernel {:ephemeral {:kernel/generations {["g" :a] gen-hi}}}})]
+                      d2 (:diagnostics k-cmd)]
                   (and (= 256 cap)
                        (= cap (count (get-in k-after [:ephemeral :crypto-pending])))
-                       (= extra (count (filter #(and (= :fx/diagnose (:fx/type %))
-                                                     (= :crypto-pending-overflow (:code %))
-                                                     (= cap (:limit %)))
-                                               over-fx)))
+                       (= extra (count (filter ov-diag? over-fx)))
                        (= extra (long (get-in d1 [:causes :crypto-pending-overflow] 0)))
-                       (= (long (:dropped d1 0)) (reduce + 0 (vals (:causes d1))))
+                       (diag-ok? d1)
                        (= cap (count (get-in k-cmd [:ephemeral :crypto-pending])))
-                       (pos? (count cmd-over-diags))
+                       (some ov-diag? cmd-fx)
                        (> (long (get-in d2 [:causes :crypto-pending-overflow] 0)) extra)
-                       (= (long (:dropped d2 0)) (reduce + 0 (vals (:causes d2))))
-                       (= gen-hi cur-gen-new)
-                       (= gen-hi cur-gen-leg)
+                       (diag-ok? d2)
+                       (= gen-hi (kernel/current-generation {:ephemeral {:kernel/generations {["g" :a] gen-hi}}}))
+                       (= gen-hi (kernel/current-generation {:kernel {:ephemeral {:kernel/generations {["g" :a] gen-hi}}}}))
                        (= 1 (kernel/current-generation {}))))))
+
+(defn- verify-shell-live-cutover
+  "Shared Wave 4A/4B/4C helper exercising `create-runtime` + `step-and-exec!` + `IKeyProvider` + all 5 hooks."
+  [make-shell exec-cas-fn req-suffix gen-n extra-fx]
+  (let [kp-map (crypto/generate-keypair)
+        kprov (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)
+        hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
+        rec (fn [k] #(swap! hooks update k conj %))
+        sh (make-shell {:allow-memory-only? true :key-provider kprov
+                        :on-cas (fn [fx] (swap! hooks update :cas conj fx) :cas-ok)
+                        :on-persist (rec :persist) :on-timer (rec :timer)
+                        :on-stream-send (rec :stream) :on-telemetry (rec :telemetry)})
+        rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} sh)
+        rid (str "cut-" req-suffix)
+        bs #?(:clj (byte-array [7 8 9]) :cljs (js/Uint8Array. #js [7 8 9]))
+        b1 #?(:clj (byte-array [1]) :cljs (js/Uint8Array. #js [1]))
+        res (kernel-exec/step-and-exec!
+             (:state-atom rt) kernel/step-one
+             {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
+              :scope :crypto :generation gen-n :req-id rid :crypto-op :sign-ed25519 :payload bs}
+             (kernel-exec/make-shell-exec-handlers sh))
+        cas-fx {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" req-suffix) :bytes b1}
+        cas-res (if exec-cas-fn (exec-cas-fn sh cas-fx) (do (fx/exec-effects! sh [cas-fx] (fn [_] nil)) :cas-ok))
+        _ (fx/exec-effects!
+           sh
+           (into [{:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
+                  {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
+                  {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
+                 extra-fx)
+           (fn [_] nil))
+        st-end @(:state-atom rt)
+        h @hooks
+        d (:diagnostics st-end)]
+    (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
+         (empty? (get-in st-end [:ephemeral :crypto-pending]))
+         (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
+         (= :cas-ok cas-res)
+         (every? #(= 1 (count (get h %))) [:cas :persist :timer :stream])
+         (>= (count (:telemetry h)) 1)
+         (nil? (:signer-sk @(:state-atom sh)))
+         (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))))
 
 #?(:clj
    (defspec ^{:doc "BIP-061 Wave 4A (Lumen 1023 L2 + JvmShell Live Cutover): runtime/create-runtime + JvmShell (with IKeyProvider and :on-cas/:on-persist/:on-timer/:on-stream-send/:on-telemetry hooks) + kernel-exec/step-and-exec! executes end-to-end with zero raw :signer-sk maps."}
      prop-jvm-shell-create-runtime-step-and-exec-live-cutover 20
      (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
                     gen-n (gen/choose 1 25)]
-                   (let [kp-map (crypto/generate-keypair)
-                         kprov (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)
-                         hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
-                         jsh (jvm-shell/create-jvm-shell
-                              {:allow-memory-only? true
-                               :key-provider kprov
-                               :on-cas #(swap! hooks update :cas conj %)
-                               :on-persist #(swap! hooks update :persist conj %)
-                               :on-timer #(swap! hooks update :timer conj %)
-                               :on-stream-send #(swap! hooks update :stream conj %)
-                               :on-telemetry #(swap! hooks update :telemetry conj %)})
-                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} jsh)
-                         handlers (kernel-exec/make-shell-exec-handlers jsh)
-                         rid (str "cutover-" req-suffix)
-                         res (kernel-exec/step-and-exec!
-                              (:state-atom rt)
-                              kernel/step-one
-                              {:op :crypto/sign
-                               :ingress :internal
-                               :genesis-cid p1a-genesis-cid
-                               :scope :crypto
-                               :generation gen-n
-                               :req-id rid
-                               :crypto-op :sign-ed25519
-                               :payload (byte-array [7 8 9])}
-                              handlers)
-                         ;; Exercise :on-cas, :on-persist, :on-timer, :on-stream-send hooks directly via JvmShell
-                         _ (fx/exec-effects!
-                            jsh
-                            [{:fx/type :fx/cas :op :put-chunk :cid (str "cid-" req-suffix) :bytes (byte-array [1])}
-                             {:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
-                             {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
-                             {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
-                            (fn [_] nil))
-                         st-end @(:state-atom rt)
-                         h @hooks
-                         d (:diagnostics st-end)]
-                     (and (false? (:cap-exceeded? res))
-                          (= 2 (:steps res))
-                          (empty? (get-in st-end [:ephemeral :crypto-pending]))
-                          (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
-                          (= 1 (count (:cas h)))
-                          (= 1 (count (:persist h)))
-                          (= 1 (count (:timer h)))
-                          (= 1 (count (:stream h)))
-                          (>= (count (:telemetry h)) 1)
-                          (nil? (get-in @(:state-atom jsh) [:signer-sk]))
-                          (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))))))
+                   (verify-shell-live-cutover jvm-shell/create-jvm-shell nil req-suffix gen-n nil))))
 
 (defspec ^{:doc "BIP-061 Wave 4B Strict TDD: asserts superseded primitives (`make-platform-shell`, `exec-shell-lifecycle-effects!`, `apply-shell-lifecycle-event!`, `reduce-runtime-event`) are deleted and verifies `NodeShell` (CLJS) / `SimShell` (JVM) + `runtime/create-runtime` + `kernel-exec/step-and-exec!` live cutover with `IKeyProvider` and all 5 hooks."}
   prop-wave4b-superseded-primitives-deleted-and-node-shell-live 20
   (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
                  gen-n (gen/choose 1 25)]
-                (let [kp-map (crypto/generate-keypair)
-                      kprov (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)
-                      rid (str "w4b-" req-suffix)]
-                  #?(:clj
-                     (let [_ (require 'bitecho.light-node.runtime)
-                           deleted? (every? nil?
-                                            [(ns-resolve 'bitecho.shell.runtime-adapter 'make-platform-shell)
-                                             (ns-resolve 'bitecho.shell.runtime-adapter 'exec-shell-lifecycle-effects!)
-                                             (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)
-                                             (ns-resolve 'bitecho.light-node.runtime 'reduce-runtime-event)])
-                           rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} (sim/create-sim-shell {:key-provider kprov}))
-                           noop (fn [_] {:follow-up-events []})
-                           res (kernel-exec/step-and-exec!
-                                (:state-atom rt) kernel/step-one
-                                {:op :conn/dial-started :ingress :shell :genesis-cid p1a-genesis-cid
-                                 :scope :conn :generation gen-n :peer-id rid}
-                                {:fx/stream noop :fx/telemetry noop :fx/emit noop})
-                           d (:diagnostics @(:state-atom rt))]
-                       (and deleted? (false? (:cap-exceeded? res))
-                            (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))
-                     :cljs
-                     (let [hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
-                           rec (fn [k] #(swap! hooks update k conj %))
-                           nsh (node-shell/create-node-shell
-                                {:allow-memory-only? true :key-provider kprov
-                                 :on-cas (fn [fx] (swap! hooks update :cas conj fx) :cas-ok)
-                                 :on-persist (rec :persist) :on-timer (rec :timer)
-                                 :on-stream-send (rec :stream) :on-telemetry (rec :telemetry)})
-                           rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} nsh)
-                           res (kernel-exec/step-and-exec!
-                                (:state-atom rt) kernel/step-one
-                                {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
-                                 :scope :crypto :generation gen-n :req-id rid
-                                 :crypto-op :sign-ed25519 :payload (js/Uint8Array. #js [7 8 9])}
-                                (kernel-exec/make-shell-exec-handlers nsh))
-                           cas-res (node-shell/exec-node-cas!
-                                    nsh {:op :put-chunk :cid (str "cid-" req-suffix) :bytes (js/Uint8Array. #js [1])})
-                           _ (fx/exec-effects!
-                              nsh
-                              [{:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
-                               {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
-                               {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
-                              (fn [_] nil))
-                           st-end @(:state-atom rt)
-                           h @hooks
-                           d (:diagnostics st-end)]
-                       (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
-                            (empty? (get-in st-end [:ephemeral :crypto-pending]))
-                            (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
-                            (= :cas-ok cas-res)
-                            (every? #(= 1 (count (get h %))) [:cas :persist :timer :stream])
-                            (>= (count (:telemetry h)) 1)
-                            (nil? (:signer-sk @(:state-atom nsh)))
-                            (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))))))
+                #?(:clj
+                   (let [_ (require 'bitecho.light-node.runtime)
+                         deleted? (every? nil?
+                                          [(ns-resolve 'bitecho.shell.runtime-adapter 'make-platform-shell)
+                                           (ns-resolve 'bitecho.shell.runtime-adapter 'exec-shell-lifecycle-effects!)
+                                           (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)
+                                           (ns-resolve 'bitecho.light-node.runtime 'reduce-runtime-event)])
+                         kp-map (crypto/generate-keypair)
+                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid}
+                                                      (sim/create-sim-shell {:key-provider (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)}))
+                         noop (fn [_] {:follow-up-events []})
+                         res (kernel-exec/step-and-exec!
+                              (:state-atom rt) kernel/step-one
+                              {:op :conn/dial-started :ingress :shell :genesis-cid p1a-genesis-cid
+                               :scope :conn :generation gen-n :peer-id (str "w4b-" req-suffix)}
+                              {:fx/stream noop :fx/telemetry noop :fx/emit noop})
+                         d (:diagnostics @(:state-atom rt))]
+                     (and deleted? (false? (:cap-exceeded? res))
+                          (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))
+                   :cljs
+                   (verify-shell-live-cutover node-shell/create-node-shell node-shell/exec-node-cas! req-suffix gen-n nil))))
+
+(defspec ^{:doc "BIP-061 Wave 4C Strict TDD: verifies `BrowserShell` (CLJS) / `SimShell` (JVM) + `runtime/create-runtime` + `kernel-exec/step-and-exec!` + `IKeyProvider` + direct-return `exec-browser-cas!` and all 5 hooks (`:on-cas`, `:on-persist`, `:on-timer`, `:on-stream-send`, `:on-telemetry`)."}
+  prop-wave4c-browser-shell-create-runtime-step-and-exec-live 20
+  (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
+                 gen-n (gen/choose 1 25)]
+                #?(:clj
+                   (let [kprov (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)
+                         ssh (sim/create-sim-shell {:key-provider kprov})
+                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} ssh)
+                         rid (str "w4c-" req-suffix)
+                         res (kernel-exec/step-and-exec!
+                              (:state-atom rt) kernel/step-one
+                              {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
+                               :scope :crypto :generation gen-n :req-id rid
+                               :crypto-op :sign-ed25519 :payload (byte-array [7 8 9])}
+                              (kernel-exec/make-shell-exec-handlers ssh))
+                         st-end @(:state-atom rt)
+                         d (:diagnostics st-end)]
+                     (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
+                          (empty? (get-in st-end [:ephemeral :crypto-pending]))
+                          (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
+                          (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))
+                   :cljs
+                   (verify-shell-live-cutover browser-shell/create-browser-shell browser-shell/exec-browser-cas!
+                                              req-suffix gen-n [{:fx/type :fx/emit :op :status :detail req-suffix}]))))

@@ -141,28 +141,35 @@
     (parse-long-safe v default-val)
     default-val))
 
+(defn- default-process-env
+  [k]
+  #?(:clj (System/getenv (str k))
+     :cljs (when (and (exists? js/process) (.-env js/process)) (aget (.-env js/process) k))))
+
 (defn resolve-proxy-url
   "Pure helper resolving proxy URL from explicit flag or environment variables."
-  [explicit-proxy getenv-fn]
-  (or (when (and (string? explicit-proxy) (seq (str/trim explicit-proxy)))
-        (str/trim explicit-proxy))
-      (some (fn [env-var]
-              (when-let [val (when getenv-fn (getenv-fn env-var))]
-                (when (seq (str/trim (str val)))
-                  (str/trim (str val)))))
-            ["HTTPS_PROXY" "https_proxy" "HTTP_PROXY" "http_proxy"])))
+  ([explicit-proxy] (resolve-proxy-url explicit-proxy default-process-env))
+  ([explicit-proxy getenv-fn]
+   (or (when (and (string? explicit-proxy) (seq (str/trim explicit-proxy)))
+         (str/trim explicit-proxy))
+       (some (fn [env-var]
+               (when-let [val (when getenv-fn (getenv-fn env-var))]
+                 (when (seq (str/trim (str val)))
+                   (str/trim (str val)))))
+             ["HTTPS_PROXY" "https_proxy" "HTTP_PROXY" "http_proxy"]))))
 
 (defn resolve-relay-url
   "Pure helper resolving relay URL from explicit flag or `BITECHO_RELAY_URL`
    environment variable, normalized via `relay/normalize-relay-base-url`."
-  [explicit-relay getenv-fn]
-  (let [candidate (or (when (and (string? explicit-relay) (seq (str/trim explicit-relay)))
-                        (str/trim explicit-relay))
-                      (when-let [val (when getenv-fn (getenv-fn "BITECHO_RELAY_URL"))]
-                        (when (seq (str/trim (str val)))
-                          (str/trim (str val)))))]
-    (when candidate
-      (relay/normalize-relay-base-url candidate))))
+  ([explicit-relay] (resolve-relay-url explicit-relay default-process-env))
+  ([explicit-relay getenv-fn]
+   (let [candidate (or (when (and (string? explicit-relay) (seq (str/trim explicit-relay)))
+                         (str/trim explicit-relay))
+                       (when-let [val (when getenv-fn (getenv-fn "BITECHO_RELAY_URL"))]
+                         (when (seq (str/trim (str val)))
+                           (str/trim (str val)))))]
+     (when candidate
+       (relay/normalize-relay-base-url candidate)))))
 
 (defn- parse-csv-pubkey-set-flag
   [clean-args flag-name]

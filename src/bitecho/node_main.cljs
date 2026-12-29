@@ -760,12 +760,12 @@
       :read-hex! #(try (.toString (.readFileSync node-fs %) "hex") (catch :default _ nil))})))
 
 (def resolve-proxy-url
-  "Canonical alias for `bitecho.shell.light-node-shared/resolve-proxy-url`."
-  ln-shared/resolve-proxy-url)
+  "Canonical alias for `bitecho.light-node.args/resolve-proxy-url`."
+  light-args/resolve-proxy-url)
 
 (def resolve-relay-url
-  "Canonical alias for `bitecho.shell.light-node-shared/resolve-relay-url`."
-  ln-shared/resolve-relay-url)
+  "Canonical alias for `bitecho.light-node.args/resolve-relay-url`."
+  light-args/resolve-relay-url)
 
 (def parse-light-node-args
   "Parses light-node command line arguments via shared `bitecho.light-node.args`."
