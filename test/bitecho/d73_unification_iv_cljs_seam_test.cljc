@@ -12,7 +12,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             #?(:cljs [bitecho.node-main :as node-main])
@@ -198,7 +197,7 @@
          (is (true? (:ok? @cb-arg)))
          (is (true? (:storage-rpc? @cb-arg)))
          (is (= :http (:transport @cb-arg)))
-         (let [committed (hub-storage/commit-pointer-replication-outcome @st-atom pub-res @cb-arg)
+         (let [committed (hub-dispatch/commit-pointer-replication-compat @st-atom pub-res @cb-arg)
                resp (:response committed)]
            (is (true? (get resp "ok")))
            (is (true? (get resp "replicated")))
@@ -295,7 +294,7 @@
   (testing "commit-pointer-replication-outcome fails closed with typed :capability-denied on HTTP 403"
     (let [{:keys [state]} (make-test-node "w2-403")
           res {:response {"ok" true "cid" "abc"}}
-          committed (hub-storage/commit-pointer-replication-outcome
+          committed (hub-dispatch/commit-pointer-replication-compat
                      state res {:ok? false :status 403 :stage :put-blob})]
       (is (false? (get-in committed [:response "ok"])))
       (is (= "capability-denied" (get-in committed [:response "error"])))

@@ -312,13 +312,13 @@
                                                  (:priv (:kp sender)))
           bcast-msg (hub-wire/unwrap-wire-message (first (:net-envelopes bcast-res)))
           ;; 1. Malformed envelope
-          r-malformed (hub-msg/handle-wire-broadcast (:state receiver-dac) {:sender "bad" :seq -1})
+          r-malformed (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-dac) {:sender "bad" :seq -1}))
           ;; 2. Invalid signature
-          r-bad-sig (hub-msg/handle-wire-broadcast (:state receiver-dac) (assoc bcast-msg :signature "00"))
+          r-bad-sig (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-dac) (assoc bcast-msg :signature "00")))
           ;; 3. Valid sig + requires-dac? + missing DAC
-          r-dac-missing (hub-msg/handle-wire-broadcast (:state receiver-dac) bcast-msg)
+          r-dac-missing (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-dac) bcast-msg))
           ;; 4. Valid sig + non-map wire-dac (even when requires-dac? is false!)
-          r-dac-nonmap (hub-msg/handle-wire-broadcast (:state receiver-nodac) (assoc bcast-msg :dac "not-a-map"))]
+          r-dac-nonmap (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state receiver-nodac) (assoc bcast-msg :dac "not-a-map")))]
       (is (= 1 (get-in (:state r-malformed) [:diagnostics :broadcast-malformed])))
       (is (= 1 (get-in (:state r-malformed) [:diagnostics :broadcast-rejected])))
       (is (zero? (long (get-in (:state r-malformed) [:diagnostics :broadcast-sig-invalid] 0))))

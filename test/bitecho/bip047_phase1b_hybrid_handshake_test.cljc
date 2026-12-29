@@ -15,10 +15,17 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.shell.browser :as browser]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+(defn- wire-offer [st msg priv]
+  (env2-h/native->compat (hub-session/handle-wire-offer st msg priv)))
+
+(defn- wire-accept [st msg priv]
+  (env2-h/native->compat (hub-session/handle-wire-accept st msg priv)))
 
 ;; =============================================================================
 ;; Deterministic FIPS 203 ML-KEM-768 KAT Constants
@@ -172,12 +179,12 @@
          offer-msg (extract-gossip-payload (:net-envelopes offer-res))
          sid (get-in offer-res [:response "session_id"])
          ;; Bob receives offer
-         bob-recv (hub-session/handle-wire-offer (:state bob) offer-msg (:priv bob))
+         bob-recv (wire-offer (:state bob) offer-msg (:priv bob))
          ;; Bob accepts offer
          bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob))
          accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
          ;; Alice receives accept
-         alice-open (hub-session/handle-wire-accept (:state offer-res) accept-msg (:priv alice))
+         alice-open (wire-accept (:state offer-res) accept-msg (:priv alice))
          alice-sess (get-in alice-open [:state :sessions sid])
          bob-sess (get-in bob-acc [:state :sessions sid])
          ;; Alice sends sealed message to Bob
@@ -215,10 +222,10 @@
           sid (get-in offer-res [:response "session_id"])
           ;; Simulate legacy v1 responder stripping unknown hybrid fields from offer
           legacy-offer (dissoc offer-msg :caller-mlkem-ek :caller-mlkem-sig)
-          bob-recv (hub-session/handle-wire-offer (:state bob-v1) legacy-offer (:priv bob-v1))
+          bob-recv (wire-offer (:state bob-v1) legacy-offer (:priv bob-v1))
           bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob-v1))
           accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
-          alice-open (hub-session/handle-wire-accept (:state offer-res) accept-msg (:priv alice))
+          alice-open (wire-accept (:state offer-res) accept-msg (:priv alice))
           send-res (hub-dispatch/handle-command (:state alice-open)
                                                 {"cmd" "send" "session_id" sid "text" "hello-v1-peer"}
                                                 (:priv alice))
@@ -238,10 +245,10 @@
                                                  (:priv alice-v1))
           offer-msg (extract-gossip-payload (:net-envelopes offer-res))
           sid (get-in offer-res [:response "session_id"])
-          bob-recv (hub-session/handle-wire-offer (:state bob-v2) offer-msg (:priv bob-v2))
+          bob-recv (wire-offer (:state bob-v2) offer-msg (:priv bob-v2))
           bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob-v2))
           accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
-          alice-open (hub-session/handle-wire-accept (:state offer-res) accept-msg (:priv alice-v1))
+          alice-open (wire-accept (:state offer-res) accept-msg (:priv alice-v1))
           send-res (hub-dispatch/handle-command (:state alice-open)
                                                 {"cmd" "send" "session_id" sid "text" "hello-v2-peer"}
                                                 (:priv alice-v1))
@@ -266,11 +273,11 @@
           offer-msg (extract-gossip-payload (:net-envelopes offer-res))
           sid (get-in offer-res [:response "session_id"])
           ;; Missing ek on v2-negotiated offer
-          res-missing (hub-session/handle-wire-offer (:state bob) (dissoc offer-msg :caller-mlkem-ek) (:priv bob))
+          res-missing (wire-offer (:state bob) (dissoc offer-msg :caller-mlkem-ek) (:priv bob))
           ;; Tampered ek (flipped first hex char)
           bad-ek (str (if (= \0 (first (:caller-mlkem-ek offer-msg))) "1" "0")
                       (subs (:caller-mlkem-ek offer-msg) 1))
-          res-tampered (hub-session/handle-wire-offer (:state bob) (assoc offer-msg :caller-mlkem-ek bad-ek) (:priv bob))]
+          res-tampered (wire-offer (:state bob) (assoc offer-msg :caller-mlkem-ek bad-ek) (:priv bob))]
       (is (nil? (get-in res-missing [:state :pending-offers sid])))
       (is (pos? (long (get-in res-missing [:state :diagnostics :pqc-offer-kem-invalid] 0))))
       (is (nil? (get-in res-tampered [:state :pending-offers sid])))
@@ -284,13 +291,13 @@
                                                  (:priv alice))
           offer-msg (extract-gossip-payload (:net-envelopes offer-res))
           sid (get-in offer-res [:response "session_id"])
-          bob-recv (hub-session/handle-wire-offer (:state bob) offer-msg (:priv bob))
+          bob-recv (wire-offer (:state bob) offer-msg (:priv bob))
           bob-acc (hub-dispatch/handle-command (:state bob-recv) {"cmd" "accept" "session_id" sid} (:priv bob))
           accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
-          res-missing (hub-session/handle-wire-accept (:state offer-res) (dissoc accept-msg :callee-mlkem-ct) (:priv alice))
+          res-missing (wire-accept (:state offer-res) (dissoc accept-msg :callee-mlkem-ct) (:priv alice))
           bad-ct (str (if (= \0 (first (:callee-mlkem-ct accept-msg))) "1" "0")
                       (subs (:callee-mlkem-ct accept-msg) 1))
-          res-tampered (hub-session/handle-wire-accept (:state offer-res) (assoc accept-msg :callee-mlkem-ct bad-ct) (:priv alice))]
+          res-tampered (wire-accept (:state offer-res) (assoc accept-msg :callee-mlkem-ct bad-ct) (:priv alice))]
       (is (= "offered" (get-in res-missing [:state :sessions sid :state])))
       (is (pos? (long (get-in res-missing [:state :diagnostics :pqc-accept-kem-failed] 0))))
       (is (= "offered" (get-in res-tampered [:state :sessions sid :state])))
@@ -328,7 +335,7 @@
                                                  (:priv alice))
           offer-msg (extract-gossip-payload (:net-envelopes offer-res))
           sid (get-in offer-res [:response "session_id"])
-          bob-recv (hub-session/handle-wire-offer (:state bob) offer-msg (:priv bob))
+          bob-recv (wire-offer (:state bob) offer-msg (:priv bob))
           sanitized-bob (browser/sanitize-state-for-persistence (:state bob-recv))
           sanitized-alice (browser/sanitize-state-for-persistence (:state offer-res))]
       (is (= (:caller-mlkem-ek offer-msg)
@@ -343,7 +350,7 @@
       ;; Accepting after simulated callee+caller page refresh completes suite-v2 cleanly on BOTH sides
       (let [bob-acc (hub-dispatch/handle-command sanitized-bob {"cmd" "accept" "session_id" sid} (:priv bob))
             accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
-            alice-open (hub-session/handle-wire-accept sanitized-alice accept-msg (:priv alice))
+            alice-open (wire-accept sanitized-alice accept-msg (:priv alice))
             send-res (hub-dispatch/handle-command (:state alice-open)
                                                   {"cmd" "send" "session_id" sid "text" "post-reload-pqc-ok"}
                                                   (:priv alice))

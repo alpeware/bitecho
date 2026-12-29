@@ -145,13 +145,13 @@
           (fn [{:keys [state idx ok-acc]} op]
             (let [now-ms (+ base-now (* idx 1000))
                   prep (if (= :broadcast (:kind op))
-                         (hub-msg/prepare-broadcast
+                         (hub-dispatch/prepare-broadcast-compat
                           state
                           {"subnet_id" "bitecho.org/dev"
                            "text" (:text op)
                            "now_ms" now-ms}
                           (:privkey-bytes alice-id))
-                         (hub-session/prepare-send
+                         (hub-dispatch/prepare-send-compat
                           state
                           {"session_id" session-id
                            "text" (:text op)
@@ -199,7 +199,7 @@
     delta-ms (gen/choose 1000 59000)
     disconnect-steps (gen/choose 1 10)]
    (let [{:keys [alice-state alice-id session-id]} (make-open-session-state "bip020-wall-clock")
-         prep (hub-session/prepare-send
+         prep (hub-dispatch/prepare-send-compat
                alice-state
                {"session_id" session-id "text" "hello-wall-clock" "now_ms" base-now}
                (:privkey-bytes alice-id))
@@ -320,7 +320,7 @@
    [text (gen/not-empty gen/string-alphanumeric)
     burn (gen/elements [0 50 100])]
    (let [{:keys [alice-state bob-state alice-id bob-id]} (make-open-session-state "bip020-n1-wire")
-         prep (hub-msg/prepare-broadcast
+         prep (hub-dispatch/prepare-broadcast-compat
                alice-state
                {"subnet_id" "bitecho.org/dev"
                 "text" text
@@ -369,11 +369,11 @@
 (deftest test-relay-poll-filters-inner-subnet-when-burn-positive
   (testing "burn > 0 wraps outer subnet-id as '*', relay poll still filters on inner :subnet-id"
     (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-burn-sub")
-          prep-dev (hub-msg/prepare-broadcast
+          prep-dev (hub-dispatch/prepare-broadcast-compat
                     alice-state
                     {"subnet_id" "bitecho.org/dev" "text" "dev-msg" "burn" 100 "now_ms" 1795000000000}
                     (:privkey-bytes alice-id))
-          prep-cafe (hub-msg/prepare-broadcast
+          prep-cafe (hub-dispatch/prepare-broadcast-compat
                      (:state prep-dev)
                      {"subnet_id" "homebrew-cafe" "text" "cafe-msg" "burn" 100 "now_ms" 1795000001000}
                      (:privkey-bytes alice-id))
@@ -514,7 +514,7 @@
          [_ r-final]
          (reduce
           (fn [[st r] i]
-            (let [prep (hub-msg/prepare-broadcast
+            (let [prep (hub-dispatch/prepare-broadcast-compat
                         st
                         {"subnet_id" "bitecho.org/dev" "text" (str "msg-" i) "now_ms" (+ 1795000000000 i)}
                         (:privkey-bytes alice-id))
@@ -603,7 +603,7 @@
   (testing "BIP-020-STAGE4-F1: subnet broadcasts replicate ns1 -> ns3 without loops and carol receives 100%"
     (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-f1-xrelay")
           carol (make-test-identity "bip020-f1-carol")
-          prep (hub-msg/prepare-broadcast
+          prep (hub-dispatch/prepare-broadcast-compat
                 alice-state
                 {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
                 (:privkey-bytes alice-id))

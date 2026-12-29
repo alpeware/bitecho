@@ -12,7 +12,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -195,7 +194,7 @@
                                             :status status
                                             :detail (str "http-" status)
                                             :confirmed-replicas []}
-                                   out (hub-storage/commit-artifact-put-outcome st0 (:publish-intent prep) receipt)
+                                   out (hub-dispatch/commit-artifact-put-compat st0 (:publish-intent prep) receipt)
                                    resp (:response out)
                                    auth-rejected? (contains? #{401 403} status)]
                                (and (false? (:ok? out))
@@ -222,11 +221,11 @@
                 {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "reports/m.json" "text" "multi"}
                 (:privkey-bytes id)
                 "bitecho.org/dev")
-          all-403 (hub-storage/commit-artifact-put-outcome
+          all-403 (hub-dispatch/commit-artifact-put-compat
                    st0 (:publish-intent prep)
                    {:ok? false :status 403 :confirmed-replicas []
                     :replica-errors [{:status 403} {:status 403}]})
-          mixed (hub-storage/commit-artifact-put-outcome
+          mixed (hub-dispatch/commit-artifact-put-compat
                  st0 (:publish-intent prep)
                  {:ok? false :status 403 :confirmed-replicas []
                   :replica-errors [{:status 403} {:status 503}]})]

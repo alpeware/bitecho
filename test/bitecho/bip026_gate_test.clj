@@ -1083,7 +1083,7 @@
               l0-with-hist (assoc l0 :validator-set-history (:validator-set-history v1-sample))
               ;; Test handle-wire-chain-state-snapshot across 4 V1 snapshots
               l0-synced (reduce (fn [st snap]
-                                  (:state (hub-wire/handle-wire-chain-state-snapshot st snap)))
+                                  (first (hub-wire/handle-wire-chain-state-snapshot st snap)))
                                 l0-with-hist
                                 v1-snaps)
               ;; Also test exec-sync-account via handle-command
@@ -1255,7 +1255,7 @@
                                         (get after-rot pk) nil (:spki agent-kp) "n-vopr"))
                                      (take 4 v1-pubs))
                       l0-synced (reduce (fn [st snap]
-                                          (:state (hub-wire/handle-wire-chain-state-snapshot st snap)))
+                                          (first (hub-wire/handle-wire-chain-state-snapshot st snap)))
                                         l0
                                         v1-snaps)]
                   (and (>= v1-fin-ep (+ ep-eff 12))

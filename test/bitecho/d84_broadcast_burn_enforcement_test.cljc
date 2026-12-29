@@ -15,7 +15,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.test-env2-helpers :as env2-h]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -44,11 +43,11 @@
                                             :epoch 10
                                             :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (hub-msg/prepare-broadcast st0
-                                       {"subnet_id" subnet-id
-                                        "text" text
-                                        "burn" burn-amt}
-                                       (:privkey-bytes sender-id))]
+        res (hub-dispatch/prepare-broadcast-compat st0
+                                                   {"subnet_id" subnet-id
+                                                    "text" text
+                                                    "burn" burn-amt}
+                                                   (:privkey-bytes sender-id))]
     (env2-h/upgrade-env (first (:net-envelopes res)) (:privkey-bytes sender-id))))
 
 (deftest test-config-zero-burn-subnet-predicates

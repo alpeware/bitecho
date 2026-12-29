@@ -25,12 +25,16 @@
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.status.core :as status-core]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
+
+(defn- wire-storage [st m]
+  (env2-h/native->compat (wire-ingress/handle-wire-storage-replicate st m)))
 
 (defn- det-bytes
   [seed n]
@@ -187,7 +191,7 @@
             b1 (make-blob :delta-1)
             b2 (make-blob :delta-2)
             p0 (make-signed-ptr kp-a subnet path 1 0 (:blob/cid b0))
-            r0 (wire-ingress/handle-wire-storage-replicate {} {:subnet-id subnet :path path :pointer p0 :blob b0})
+            r0 (wire-storage {} {:subnet-id subnet :path path :pointer p0 :blob b0})
             st0 (:state r0)
             ;; Valid depth-1 delta
             p1 (make-signed-ptr kp-a subnet path 2 0 (:blob/cid b1)
@@ -195,7 +199,7 @@
                                  :pointer/prev-cid (:blob/cid b0)
                                  :pointer/anchor-cid (:blob/cid b0)
                                  :pointer/chain-depth 1})
-            r1 (wire-ingress/handle-wire-storage-replicate st0 {:subnet-id subnet :path path :pointer p1 :blob b1})
+            r1 (wire-storage st0 {:subnet-id subnet :path path :pointer p1 :blob b1})
             st1 (:state r1)
             ;; 1. Forged :prev-cid -> :delta-prev-mismatch
             p-bad-prev (make-signed-ptr kp-a subnet path 3 0 (:blob/cid b2)
@@ -203,28 +207,28 @@
                                          :pointer/prev-cid (:blob/cid b0)
                                          :pointer/anchor-cid (:blob/cid b0)
                                          :pointer/chain-depth 2})
-            r-bad-prev (wire-ingress/handle-wire-storage-replicate st1 {:subnet-id subnet :path path :pointer p-bad-prev :blob b2})
+            r-bad-prev (wire-storage st1 {:subnet-id subnet :path path :pointer p-bad-prev :blob b2})
             ;; 2. Authority mismatch -> :delta-authority-mismatch
             p-bad-auth (make-signed-ptr kp-b subnet path 3 0 (:blob/cid b2)
                                         {:pointer/mode :delta
                                          :pointer/prev-cid (:blob/cid b1)
                                          :pointer/anchor-cid (:blob/cid b0)
                                          :pointer/chain-depth 2})
-            r-bad-auth (wire-ingress/handle-wire-storage-replicate st1 {:subnet-id subnet :path path :pointer p-bad-auth :blob b2})
+            r-bad-auth (wire-storage st1 {:subnet-id subnet :path path :pointer p-bad-auth :blob b2})
             ;; 3. Cycle (:target == anchor CID already in prev-chain) -> :delta-cycle-detected
             p-cycle (make-signed-ptr kp-a subnet path 3 0 (:blob/cid b0)
                                      {:pointer/mode :delta
                                       :pointer/prev-cid (:blob/cid b1)
                                       :pointer/anchor-cid (:blob/cid b0)
                                       :pointer/chain-depth 2})
-            r-cycle (wire-ingress/handle-wire-storage-replicate st1 {:subnet-id subnet :path path :pointer p-cycle :blob b0})
+            r-cycle (wire-storage st1 {:subnet-id subnet :path path :pointer p-cycle :blob b0})
             ;; 4. Depth exceeded (depth 17 > 16) -> :delta-depth-exceeded
             p-deep (make-signed-ptr kp-a subnet path 3 0 (:blob/cid b2)
                                     {:pointer/mode :delta
                                      :pointer/prev-cid (:blob/cid b1)
                                      :pointer/anchor-cid (:blob/cid b0)
                                      :pointer/chain-depth 17})
-            r-deep (wire-ingress/handle-wire-storage-replicate st1 {:subnet-id subnet :path path :pointer p-deep :blob b2})]
+            r-deep (wire-storage st1 {:subnet-id subnet :path path :pointer p-deep :blob b2})]
         (is (= (:blob/cid b0) (get-in st0 [:storage-pointers [subnet path] :pointer/target])))
         (is (= (:blob/cid b1) (get-in st1 [:storage-pointers [subnet path] :pointer/target])))
         (is (= [(:blob/cid b0) (:blob/cid b1)] (get-in st1 [:storage-chains [subnet path] :chain-cids])))
@@ -255,7 +259,7 @@
                        existing (get-in st [:storage-pointers [subnet path]])
                        cur-seq (long (or (get-in st [:storage-min-seqs [subnet path]]) 0))
                        expected (record/compare-record-order existing ptr {:min-floor cur-seq})
-                       res (wire-ingress/handle-wire-storage-replicate st {:subnet-id subnet :path path :pointer ptr :blob b})
+                       res (wire-storage st {:subnet-id subnet :path path :pointer ptr :blob b})
                        cause (diag-cause res)
                        ok? (case expected
                              :advance (= (:blob/cid b) (get-in (:state res) [:storage-pointers [subnet path] :pointer/target]))

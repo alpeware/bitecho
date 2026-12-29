@@ -186,7 +186,7 @@
               :min-finalized-epoch min-fin-ep}
         v-res (hub-sync/verify-chain-state-snapshot msg opts)]
     (if-not (:ok? v-res)
-      {:state state :net-envelopes [] :stdout-events []}
+      [state []]
       (let [snap (:snapshot v-res)
             val-pk (:validator-pubkey snap)
             snap-gen (long (or (:network-generation snap) curr-gen))
@@ -222,13 +222,9 @@
                            "finalized_epoch" (:finalized-epoch agreed-snap)
                            "balance" (:balance agreed-snap)
                            "seq" (:seq agreed-snap)})]
-            {:state st-applied
-             :net-envelopes []
-             :stdout-events (cond-> [stdout-evt]
-                              gen-evt (conj gen-evt))})
-          {:state buffered-state
-           :net-envelopes []
-           :stdout-events []})))))
+            [st-applied (cond-> [(hub-common/stdout-fx stdout-evt)]
+                          gen-evt (conj (hub-common/stdout-fx gen-evt)))])
+          [buffered-state []])))))
 
 ;; -----------------------------------------------------------------------------
 ;; Pointer / Blob / Governance Replication Handlers
@@ -390,12 +386,11 @@
                 stale? "stale-sequence"
                 (keyword? rec-err) (name rec-err)
                 :else "invalid-replicate")]
-    {:state (cond-> (hub-common/bump-diag state :replication-rejected)
-              pin-err? (hub-common/bump-diag :replication-pin-rejected)
-              equiv? (hub-common/bump-diag :replication-equivocation)
-              (keyword? rec-err) (hub-common/bump-diag rec-err))
-     :net-envelopes []
-     :stdout-events [{"event" "diagnostic" "reason" reason-key "cause" cause "subnet_id" subnet "path" path}]}))
+    [(cond-> (hub-common/bump-diag state :replication-rejected)
+       pin-err? (hub-common/bump-diag :replication-pin-rejected)
+       equiv? (hub-common/bump-diag :replication-equivocation)
+       (keyword? rec-err) (hub-common/bump-diag rec-err))
+     [(hub-common/stdout-fx {"event" "diagnostic" "reason" reason-key "cause" cause "subnet_id" subnet "path" path})]]))
 
 (defn handle-wire-storage-replicate
   "Pure handler for incoming `:storage-replicate` messages with PQC-pin, subnet-mismatch,
@@ -427,7 +422,7 @@
                                             :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
-      {:state state :net-envelopes [] :stdout-events []}
+      [state []]
 
       (not (:applied? rec-res))
       (reject-replication state "storage-replication-rejected" subnet path
@@ -453,22 +448,20 @@
                  "cid" cid
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        {:state (-> state
-                    (assoc :blobs (assoc (reduce dissoc (or (:blobs state) {}) obsolete-cids) cid blob))
-                    (assoc :storage-blobs (assoc (reduce dissoc (or (:storage-blobs state) {}) obsolete-cids) cid blob))
-                    (assoc-in [:pointers [subnet path]] ptr)
-                    (assoc-in [:storage-pointers [subnet path]] ptr)
-                    (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr))
-                    (assoc-in [:storage-chains [subnet path]] next-chain)
-                    (hub-common/sync-read-index-pointer state subnet path :storage ptr))
-         :effects [{:fx/type :fx/cas :op :cache-put
-                    :cid cid
-                    :blob blob
-                    :size-bytes sz
-                    :media-type (:blob/media-type blob)
-                    :tier :active-pointer}]
-         :net-envelopes []
-         :stdout-events [evt]}))))
+        [(-> state
+             (assoc :blobs (assoc (reduce dissoc (or (:blobs state) {}) obsolete-cids) cid blob))
+             (assoc :storage-blobs (assoc (reduce dissoc (or (:storage-blobs state) {}) obsolete-cids) cid blob))
+             (assoc-in [:pointers [subnet path]] ptr)
+             (assoc-in [:storage-pointers [subnet path]] ptr)
+             (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr))
+             (assoc-in [:storage-chains [subnet path]] next-chain)
+             (hub-common/sync-read-index-pointer state subnet path :storage ptr))
+         [(hub-common/cas-fx {:cid cid
+                              :blob blob
+                              :size-bytes sz
+                              :media-type (:blob/media-type blob)
+                              :tier :active-pointer})
+          (hub-common/stdout-fx evt)]]))))
 
 (defn handle-wire-artifact-replicate
   "Pure handler for incoming `:artifact-replicate` / `:replicate-pointer` messages (`R4` / Slice P5-A)."
@@ -504,18 +497,15 @@
                                             :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
-      {:state (cond-> state
-                valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
-       :effects (if valid-blob?
-                  [{:fx/type :fx/cas :op :cache-put
-                    :cid (:blob/cid blob)
-                    :blob blob
-                    :size-bytes (fressian/count-bytes (:blob/bytes blob))
-                    :media-type (:blob/media-type blob)
-                    :tier :active-pointer}]
-                  [])
-       :net-envelopes []
-       :stdout-events []}
+      [(cond-> state
+         valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
+       (if valid-blob?
+         [(hub-common/cas-fx {:cid (:blob/cid blob)
+                              :blob blob
+                              :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                              :media-type (:blob/media-type blob)
+                              :tier :active-pointer})]
+         [])]
 
       (not (:applied? rec-res))
       (reject-replication state "artifact-replication-rejected" subnet path
@@ -529,14 +519,13 @@
                  "tombstoned" true
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        {:state (-> state
-                    (assoc-in [:pointers [subnet path]] ptr)
-                    (assoc :artifact-pointers (dissoc (or (:artifact-pointers state) {}) [subnet path]))
-                    (assoc :artifact-tombstones (assoc (or (:artifact-tombstones state) {}) [subnet path] ptr))
-                    (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
-                    (hub-common/sync-read-index-tombstone state subnet path :artifact ptr))
-         :net-envelopes []
-         :stdout-events [evt]})
+        [(-> state
+             (assoc-in [:pointers [subnet path]] ptr)
+             (assoc :artifact-pointers (dissoc (or (:artifact-pointers state) {}) [subnet path]))
+             (assoc :artifact-tombstones (assoc (or (:artifact-tombstones state) {}) [subnet path] ptr))
+             (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
+             (hub-common/sync-read-index-tombstone state subnet path :artifact ptr))
+         [(hub-common/stdout-fx evt)]])
 
       :else
       (let [evt {"event" "artifact-replicated"
@@ -545,23 +534,19 @@
                  "cid" (:pointer/target ptr)
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        {:state (-> state
-                    (cond-> valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
-                    (assoc-in [:pointers [subnet path]] ptr)
-                    (assoc :artifact-pointers (assoc (or (:artifact-pointers state) {}) [subnet path] ptr))
-                    (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [subnet path]))
-                    (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
-                    (hub-common/sync-read-index-pointer state subnet path :artifact ptr))
-         :effects (if valid-blob?
-                    [{:fx/type :fx/cas :op :cache-put
-                      :cid (:blob/cid blob)
-                      :blob blob
-                      :size-bytes (fressian/count-bytes (:blob/bytes blob))
-                      :media-type (:blob/media-type blob)
-                      :tier :active-pointer}]
-                    [])
-         :net-envelopes []
-         :stdout-events [evt]}))))
+        [(-> state
+             (cond-> valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
+             (assoc-in [:pointers [subnet path]] ptr)
+             (assoc :artifact-pointers (assoc (or (:artifact-pointers state) {}) [subnet path] ptr))
+             (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [subnet path]))
+             (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
+             (hub-common/sync-read-index-pointer state subnet path :artifact ptr))
+         (cond-> [(hub-common/stdout-fx evt)]
+           valid-blob? (conj (hub-common/cas-fx {:cid (:blob/cid blob)
+                                                 :blob blob
+                                                 :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                                                 :media-type (:blob/media-type blob)
+                                                 :tier :active-pointer})))]))))
 
 (defn handle-wire-capability-replicate
   "Pure handler for incoming `:capability-replicate` messages (`R4` / Slice P5-A)."
@@ -586,7 +571,7 @@
                                             :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
-      {:state state :net-envelopes [] :stdout-events []}
+      [state []]
 
       (not (:applied? rec-res))
       (reject-replication state "capability-replication-rejected" subnet path
@@ -599,14 +584,13 @@
                  "cid" (:blob/cid blob)
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        {:state (-> state
-                    (assoc-in [:blobs (:blob/cid blob)] blob)
-                    (assoc-in [:pointers [subnet path]] ptr)
-                    (assoc-in [:capability-blobs (:blob/cid blob)] blob)
-                    (assoc-in [:capabilities [subnet path]] ptr)
-                    (hub-common/sync-read-index-capability state subnet path ptr blob))
-         :net-envelopes []
-         :stdout-events [evt]}))))
+        [(-> state
+             (assoc-in [:blobs (:blob/cid blob)] blob)
+             (assoc-in [:pointers [subnet path]] ptr)
+             (assoc-in [:capability-blobs (:blob/cid blob)] blob)
+             (assoc-in [:capabilities [subnet path]] ptr)
+             (hub-common/sync-read-index-capability state subnet path ptr blob))
+         [(hub-common/stdout-fx evt)]]))))
 
 (defn handle-wire-governance-replicate
   "Pure handler for incoming `:governance-replicate` messages (`:bip-submit`, `:bip-response`,
@@ -640,9 +624,8 @@
                                      cand-bodies)))
                         (catch #?(:clj Exception :cljs :default) _ false))))
         diag (fn [st' k extra]
-               {:state (hub-common/bump-diag st' :governance-replication-rejected)
-                :net-envelopes []
-                :stdout-events [(merge {"event" "diagnostic" "reason" (name k) "subnet_id" subnet} extra)]})]
+               [(hub-common/bump-diag st' :governance-replication-rejected)
+                [(hub-common/stdout-fx (merge {"event" "diagnostic" "reason" (name k) "subnet_id" subnet} extra))]])]
     (if-not valid-sig?
       (diag state :governance-replication-rejected {"op" (if op (name op) "unknown")})
       (let [gov-st0 (or (:governance state) (gov/init-governance-state))
@@ -674,9 +657,7 @@
                                 (cond-> ptr (assoc-in [:pointers [subnet path]] ptr))
                                 (assoc-in [:bips [subnet bip-id]] bip)
                                 (assoc-in [:bips bip-id] bip))]
-                {:state (assoc state :governance gov-st')
-                 :net-envelopes []
-                 :stdout-events [evt]})))
+                [(assoc state :governance gov-st') [(hub-common/stdout-fx evt)]])))
 
           :bip-response
           (let [bip-id (str (or (:bip-id body) ""))
@@ -690,9 +671,7 @@
                 (if-not (:ok? resp-res)
                   (rej :bip-response-unauthorized-member (assoc state :governance (:state resp-res)))
                   (let [eval-res (gov/evaluate-tri-circle-consent (:state resp-res) subnet bip-id)]
-                    {:state (assoc state :governance (:state eval-res))
-                     :net-envelopes []
-                     :stdout-events [evt]})))))
+                    [(assoc state :governance (:state eval-res)) [(hub-common/stdout-fx evt)]])))))
 
           :bounty-create
           (let [bounty (:bounty body)
@@ -711,12 +690,11 @@
                                 (cond-> cap-ptr (assoc-in [:pointers [subnet cap-path]] cap-ptr))
                                 (assoc-in [:bounties [subnet bounty-id]] bounty)
                                 (assoc-in [:bounties bounty-id] bounty))]
-                {:state (-> state
-                            (assoc :governance gov-st')
-                            (cond-> cap-ptr (assoc-in [:capabilities [subnet cap-path]] cap-ptr))
-                            (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
-                 :net-envelopes []
-                 :stdout-events [evt]})))
+                [(-> state
+                     (assoc :governance gov-st')
+                     (cond-> cap-ptr (assoc-in [:capabilities [subnet cap-path]] cap-ptr))
+                     (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
+                 [(hub-common/stdout-fx evt)]])))
 
           :bounty-settle
           (let [bounty-id (str (or (:bounty-id body) ""))
@@ -725,12 +703,11 @@
                 my-pub (hub-common/normalize-pubkey-hex (str (or (:pubkey state) "")))
                 my-payout (when (:ok? settle-res)
                             (long (or (get (:payouts settle-res) my-pub) 0)))]
-            {:state (cond-> (assoc state :governance (:state settle-res))
-                      (and my-payout (pos? my-payout))
-                      (-> (update-in [:account :balance] (fn [b] (+ (long (or b 0)) my-payout)))
-                          (update-in [:account :spendable] (fn [s] (+ (long (or s 0)) my-payout)))))
-             :net-envelopes []
-             :stdout-events [evt]}))))))
+            [(cond-> (assoc state :governance (:state settle-res))
+               (and my-payout (pos? my-payout))
+               (-> (update-in [:account :balance] (fn [b] (+ (long (or b 0)) my-payout)))
+                   (update-in [:account :spendable] (fn [s] (+ (long (or s 0)) my-payout)))))
+             [(hub-common/stdout-fx evt)]]))))))
 
 (defn handle-wire-sync-pointer
   "Unified `:sync-pointer` wire handler (`BIP-005` / `F-U4`).
@@ -825,9 +802,7 @@
              diag-event {"event" "wire-ingress-dropped"
                          "reason" (name err)
                          "wire_version" (name wv)}]
-         {:state new-state
-          :net-envelopes []
-          :stdout-events [diag-event]})
+         [new-state [(hub-common/stdout-fx diag-event)]])
 
        :else
        (let [v-chk (check-ver-fn msg)]
@@ -843,10 +818,8 @@
                              "version" unsupported-ver
                              "min_supported" hub-common/min-supported-wire-version
                              "max_supported" hub-common/max-supported-wire-version}]
-             {:state new-state
-              :response {"ok" false "error" err-msg "version" unsupported-ver}
-              :net-envelopes []
-              :stdout-events [diag-event]})
+             (hub-common/hub-ok new-state {"ok" false "error" err-msg "version" unsupported-ver}
+                                [(hub-common/stdout-fx diag-event)]))
            (let [f-chk (check-fmt-fn msg)]
              (if-not (:ok? f-chk)
                (let [unsupported-fmt (:wire-format f-chk)
@@ -859,10 +832,8 @@
                                  "error" err-msg
                                  "wire_format" unsupported-fmt
                                  "supported_formats" ["fressian-v1"]}]
-                 {:state new-state
-                  :response {"ok" false "error" err-msg "wire_format" unsupported-fmt}
-                  :net-envelopes []
-                  :stdout-events [diag-event]})
+                 (hub-common/hub-ok new-state {"ok" false "error" err-msg "wire_format" unsupported-fmt}
+                                    [(hub-common/stdout-fx diag-event)]))
                (let [expected-subnet (str (or (:subnet-id state) "global"))
                      active-net-uri (or (:network-uri state)
                                         (config/resolve-network-uri (:bootstrap state))
@@ -935,10 +906,8 @@
                                      "inner_subnet" inner-subnet
                                      "event_subnet" eff-subnet
                                      "node_subnet" expected-subnet}]
-                     {:state new-state
-                      :response {"ok" false "error" "subnet-mismatch" "subnet" eff-subnet}
-                      :net-envelopes []
-                      :stdout-events [diag-event]})
+                     (hub-common/hub-ok new-state {"ok" false "error" "subnet-mismatch" "subnet" eff-subnet}
+                                        [(hub-common/stdout-fx diag-event)]))
                    (let [msg-epoch (when (integer? (:epoch msg)) (long (:epoch msg)))
                          target-sid (or (:session-id msg) (get msg "session_id"))
                          sess-epoch (when target-sid
@@ -999,11 +968,10 @@
                                              msg-epoch ref-epoch
                                              (> (math-abs (- msg-epoch (long ref-epoch))) max-skew))]
                      (if foreign-unicast?
-                       {:state (-> state
-                                   (hub-common/bump-diag :foreign-unicast-dropped)
-                                   (hub-msg/record-suppression :foreign-unicast))
-                        :net-envelopes []
-                        :stdout-events []}
+                       [(-> state
+                            (hub-common/bump-diag :foreign-unicast-dropped)
+                            (hub-msg/record-suppression :foreign-unicast))
+                        []]
                        (if skew-exceeded?
                          (let [p2p-sig? (contains? #{:p2p-offer :p2p-answer} msg-type)
                                sid (or target-sid (:offer-hash msg) (get msg "offer_hash"))
@@ -1024,65 +992,60 @@
                                                      (hub-msg/record-suppression :admission-drop))
                                            p2p-sig? (hub-common/bump-diag :p2p-signaling-rejected))
                                st-enq (enq-fn new-state evts)]
-                           {:state st-enq
-                            :net-envelopes []
-                            :stdout-events evts})
-                         (let [res (case msg-type
-                                     :channel-offer (hub-session/handle-wire-offer state msg privkey-bytes)
-                                     :channel-accept (hub-session/handle-wire-accept state msg privkey-bytes)
-                                     :sealed-message (hub-session/handle-wire-sealed-msg
-                                                      state msg privkey-bytes
-                                                      (cond-> (or eff-transport-opts {})
-                                                        peer-rpc-fn (assoc :handle-peer-rpc-frame-fn peer-rpc-fn)))
-                                     :session-ack (hub-session/handle-wire-session-ack state msg privkey-bytes)
-                                     :channel-close (hub-session/handle-wire-close
-                                                     state msg
-                                                     (cond-> {}
-                                                       bump-gen-fn (assoc :bump-peer-rpc-generation-fn bump-gen-fn)))
-                                     :rendezvous-offer-header (hub-session/handle-wire-rendezvous-header state msg privkey-bytes)
-                                     :rendezvous-ack-voucher (hub-session/handle-wire-rendezvous-ack state msg privkey-bytes)
-                                     :rendezvous-reveal (hub-session/handle-wire-rendezvous-reveal
-                                                         state msg privkey-bytes
-                                                         (cond-> {}
-                                                           peer-rpc-fn (assoc :handle-peer-rpc-frame-fn peer-rpc-fn)))
-                                     :chain-state-snapshot (handle-wire-chain-state-snapshot state msg)
-                                     :p2p-offer (hub-msg/handle-wire-p2p-offer state msg privkey-bytes)
-                                     :p2p-answer (hub-msg/handle-wire-p2p-answer state msg)
-                                     :p2p-link-bind (hub-msg/handle-wire-p2p-link-bind
-                                                     state msg privkey-bytes
-                                                     (cond-> (or eff-transport-opts {})
-                                                       retransmit-fn (assoc :retransmit-fn retransmit-fn)))
-                                     :p2p-hub-relay (hub-msg/handle-wire-p2p-hub-relay-guarded
-                                                     state msg privkey-bytes
-                                                     (assoc (or eff-transport-opts {})
-                                                            :dispatch-wire-payload-fn dispatch-fn))
-                                     :p2p-broadcast (hub-msg/handle-wire-broadcast state msg privkey-bytes)
-                                     :p2p-encrypted-broadcast (hub-msg/handle-wire-encrypted-broadcast state msg privkey-bytes eff-transport-opts)
-                                     :sync-pointer (handle-wire-sync-pointer state msg)
-                                     :storage-replicate (handle-wire-storage-replicate state msg)
-                                     :artifact-replicate (handle-wire-artifact-replicate state msg)
-                                     :replicate-pointer (handle-wire-artifact-replicate state msg)
-                                     :capability-replicate (handle-wire-capability-replicate state msg)
-                                     :governance-replicate (handle-wire-governance-replicate state msg)
-                                     :transfer (let [[st1 fx1] (hub-econ/handle-wire-transfer state msg)]
-                                                 {:state st1
-                                                  :net-envelopes []
-                                                  :stdout-events (into [] (keep #(when (= :stdout (:channel %)) (:event %))) fx1)})
-                                     {:state state :net-envelopes [] :stdout-events []})
-                               res' (if (and (not= msg-type :chain-state-snapshot)
-                                             msg-epoch
-                                             (not (:epoch-initialized? (:state res))))
-                                      (update res :state assoc :epoch msg-epoch :epoch-initialized? true)
-                                      res)
-                               res'' (if (and open-session? (get-in (:state res') [:sessions target-sid]))
-                                       (update-in res' [:state :sessions target-sid :epoch]
-                                                  (fn [curr-ep]
-                                                    (max (long (or curr-ep 0))
-                                                         (long (or msg-epoch 0))
-                                                         (long (or (:epoch (:state res')) 0)))))
-                                       res')
-                               st-enq (enq-fn (:state res'') (:stdout-events res''))]
-                           (assoc res'' :state st-enq)))))))))))))))
+                           [st-enq (mapv hub-common/stdout-fx evts)])
+                         (let [[st0 fx0] (case msg-type
+                                           :channel-offer (hub-session/handle-wire-offer state msg privkey-bytes)
+                                           :channel-accept (hub-session/handle-wire-accept state msg privkey-bytes)
+                                           :sealed-message (hub-session/handle-wire-sealed-msg
+                                                            state msg privkey-bytes
+                                                            (cond-> (or eff-transport-opts {})
+                                                              peer-rpc-fn (assoc :handle-peer-rpc-frame-fn peer-rpc-fn)))
+                                           :session-ack (hub-session/handle-wire-session-ack state msg privkey-bytes)
+                                           :channel-close (hub-session/handle-wire-close
+                                                           state msg
+                                                           (cond-> {}
+                                                             bump-gen-fn (assoc :bump-peer-rpc-generation-fn bump-gen-fn)))
+                                           :rendezvous-offer-header (hub-session/handle-wire-rendezvous-header state msg privkey-bytes)
+                                           :rendezvous-ack-voucher (hub-session/handle-wire-rendezvous-ack state msg privkey-bytes)
+                                           :rendezvous-reveal (hub-session/handle-wire-rendezvous-reveal
+                                                               state msg privkey-bytes
+                                                               (cond-> {}
+                                                                 peer-rpc-fn (assoc :handle-peer-rpc-frame-fn peer-rpc-fn)))
+                                           :chain-state-snapshot (handle-wire-chain-state-snapshot state msg)
+                                           :p2p-offer (hub-msg/handle-wire-p2p-offer state msg privkey-bytes)
+                                           :p2p-answer (hub-msg/handle-wire-p2p-answer state msg)
+                                           :p2p-link-bind (hub-msg/handle-wire-p2p-link-bind
+                                                           state msg privkey-bytes
+                                                           (cond-> (or eff-transport-opts {})
+                                                             retransmit-fn (assoc :retransmit-fn retransmit-fn)))
+                                           :p2p-hub-relay (hub-msg/handle-wire-p2p-hub-relay-guarded
+                                                           state msg privkey-bytes
+                                                           (assoc (or eff-transport-opts {})
+                                                                  :dispatch-wire-payload-fn dispatch-fn))
+                                           :p2p-broadcast (hub-msg/handle-wire-broadcast state msg privkey-bytes)
+                                           :p2p-encrypted-broadcast (hub-msg/handle-wire-encrypted-broadcast state msg privkey-bytes eff-transport-opts)
+                                           :sync-pointer (handle-wire-sync-pointer state msg)
+                                           :storage-replicate (handle-wire-storage-replicate state msg)
+                                           :artifact-replicate (handle-wire-artifact-replicate state msg)
+                                           :replicate-pointer (handle-wire-artifact-replicate state msg)
+                                           :capability-replicate (handle-wire-capability-replicate state msg)
+                                           :governance-replicate (handle-wire-governance-replicate state msg)
+                                           :transfer (hub-econ/handle-wire-transfer state msg)
+                                           [state []])
+                               st1 (if (and (not= msg-type :chain-state-snapshot)
+                                            msg-epoch
+                                            (not (:epoch-initialized? st0)))
+                                     (assoc st0 :epoch msg-epoch :epoch-initialized? true)
+                                     st0)
+                               st2 (if (and open-session? (get-in st1 [:sessions target-sid]))
+                                     (update-in st1 [:sessions target-sid :epoch]
+                                                (fn [curr-ep]
+                                                  (max (long (or curr-ep 0))
+                                                       (long (or msg-epoch 0))
+                                                       (long (or (:epoch st1) 0)))))
+                                     st1)
+                               st-enq (enq-fn st2 (hub-common/fx-stdout-events fx0))]
+                           [st-enq (vec (or fx0 []))]))))))))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; JSONL Line Processor
@@ -1090,18 +1053,25 @@
 
 (defn process-jsonl-line
   "Parses a single JSONL line, executes the command via `(:handle-command-fn opts)`,
-   and returns the updated state and response."
+   and returns native `[state fx]`."
   ([state line-str privkey-bytes]
    (process-jsonl-line state line-str privkey-bytes nil))
   ([state line-str privkey-bytes opts]
    (let [trimmed (when (string? line-str) (str/trim line-str))
          cmd-fn (:handle-command-fn opts)]
      (if (or (nil? trimmed) (str/blank? trimmed))
-       {:state state :response {"ok" false "error" "empty-line"} :net-envelopes [] :stdout-events []}
+       (hub-common/hub-ok state {"ok" false "error" "empty-line"})
        (try
          (let [cmd-map (hub-common/parse-json-str trimmed)]
            (if (and (map? cmd-map) (contains? cmd-map "cmd") (fn? cmd-fn))
-             (cmd-fn state cmd-map privkey-bytes)
-             {:state state :response {"ok" false "error" "malformed-request"} :net-envelopes [] :stdout-events []}))
+             (let [r (cmd-fn state cmd-map privkey-bytes)]
+               (if (and (vector? r) (= 2 (count r)))
+                 r
+                 (hub-common/hub-fx (:state r)
+                                    {:reply (:response r)
+                                     :envelopes (:net-envelopes r)
+                                     :stdout (:stdout-events r)
+                                     :extra (:effects r)})))
+             (hub-common/hub-ok state {"ok" false "error" "malformed-request"})))
          (catch #?(:clj Exception :cljs :default) _
-           {:state state :response {"ok" false "error" "malformed-request"} :net-envelopes [] :stdout-events []}))))))
+           (hub-common/hub-ok state {"ok" false "error" "malformed-request"})))))))

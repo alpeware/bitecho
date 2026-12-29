@@ -731,7 +731,7 @@
                art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map)
                (fn [net-receipt]
                  (on-done (finalize-publish-commit
-                           (prune (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt))
+                           (prune (hub-dispatch/commit-storage-put-compat @state-atom (:publish-intent prep) net-receipt))
                            net-receipt prep)))))))]
     (if hyd?
       ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map (if (str/blank? art-relay) [] [art-relay]) run-prep!)
@@ -757,7 +757,7 @@
             (if-not (:ok? prep)
               (on-done (dissoc prep :ok?))
               (let [finish-art! (fn [net-receipt]
-                                  (let [committed (hub-storage/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
+                                  (let [committed (hub-dispatch/commit-artifact-put-compat @state-atom (:publish-intent prep) net-receipt)]
                                     (on-done (finalize-publish-commit committed net-receipt prep))))]
                 (if art-relay
                   ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom eff-cmd) finish-art!)
@@ -7072,7 +7072,7 @@
        state-atom eff-domain-verb res relay-url
        #(if (:skipped? %)
           (on-done res)
-          (finish-committed! (hub-storage/commit-pointer-replication-outcome @state-atom res %))))
+          (finish-committed! (hub-dispatch/commit-pointer-replication-compat @state-atom res %))))
       :post-dir
       (post-directory!
        eff relay-url

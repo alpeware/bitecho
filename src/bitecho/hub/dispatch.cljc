@@ -387,36 +387,81 @@
 (defn detect-relay-broadcast-gap
   "Delegated to `bitecho.hub.messaging/detect-relay-broadcast-gap`."
   [state relay-info]
-  (hub-msg/detect-relay-broadcast-gap
-   state relay-info
-   (fn [st evts] (hub-common/enqueue-actionable-events st evts (:now-ms relay-info)))))
+  (let [c (hub-common/native->compat
+           (hub-msg/detect-relay-broadcast-gap
+            state relay-info
+            (fn [st evts] (hub-common/enqueue-actionable-events st evts (:now-ms relay-info)))))]
+    (assoc c
+           :gap-detected? (boolean (get-in c [:response "gap_detected"]))
+           :missed-slots (long (or (get-in c [:response "missed_slots"]) 0)))))
 
 (defn retransmit-unacked-outbox
   "Delegated to `bitecho.hub.session/retransmit-unacked-outbox`."
   ([state sid] (retransmit-unacked-outbox state sid 0 0 nil))
   ([state sid now-ms rto-ms] (retransmit-unacked-outbox state sid now-ms rto-ms nil))
   ([state sid now-ms rto-ms privkey-bytes]
-   (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes)))
+   (let [c (hub-common/native->compat
+            (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes))]
+     (cond-> (assoc c :count (long (or (get-in c [:response "count"]) 0)))
+       (true? (get-in c [:response "paused"])) (assoc :paused? true)))))
 
 (defn commit-delivery-outcome
   "Delegated to `bitecho.hub.session/commit-delivery-outcome`."
   [state intent outcome]
-  (hub-session/commit-delivery-outcome state intent outcome))
+  (let [c (hub-common/native->compat
+           (hub-session/commit-delivery-outcome state intent outcome))]
+    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+
+(defn prepare-send-compat
+  "Compat delegator to `bitecho.hub.session/prepare-send`."
+  [state cmd-map privkey-bytes]
+  (let [c (hub-common/native->compat (hub-session/prepare-send state cmd-map privkey-bytes))]
+    (assoc c :ok? (or (true? (:ok? c)) (true? (get-in c [:response "pending"]))))))
+
+(defn prepare-broadcast-compat
+  "Compat delegator to `bitecho.hub.messaging/prepare-broadcast`."
+  ([state cmd-map privkey-bytes] (prepare-broadcast-compat state cmd-map privkey-bytes nil))
+  ([state cmd-map privkey-bytes opts]
+   (let [c (hub-common/native->compat (hub-msg/prepare-broadcast state cmd-map privkey-bytes opts))]
+     (assoc c :ok? (or (true? (:ok? c)) (true? (get-in c [:response "pending"])))))))
+
+(defn commit-storage-put-compat
+  "Compat delegator to `bitecho.hub.storage/commit-storage-put-outcome`."
+  [state intent outcome]
+  (let [c (hub-common/native->compat (hub-storage/commit-storage-put-outcome state intent outcome))]
+    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+
+(defn commit-artifact-put-compat
+  "Compat delegator to `bitecho.hub.storage/commit-artifact-put-outcome`."
+  [state intent outcome]
+  (let [c (hub-common/native->compat (hub-storage/commit-artifact-put-outcome state intent outcome))]
+    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+
+(defn commit-pointer-replication-compat
+  "Compat delegator to `bitecho.hub.storage/commit-pointer-replication-outcome`."
+  [state res outcome]
+  (hub-common/native->compat (hub-storage/commit-pointer-replication-outcome state res outcome)))
 
 (defn prepare-storage-put
   "Delegates to `bitecho.hub.storage/prepare-storage-put` (injecting logical `:now-ms` when omitted)."
   [state cmd-map privkey-bytes default-subnet]
-  (hub-storage/prepare-storage-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))
+  (let [c (hub-common/native->compat
+           (hub-storage/prepare-storage-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))]
+    (if (contains? c :ok?) c (assoc c :ok? (boolean (get-in c [:response "ok"]))))))
 
 (defn prepare-artifact-put
   "Delegates to `bitecho.hub.storage/prepare-artifact-put` (injecting logical `:now-ms` when omitted)."
   [state cmd-map privkey-bytes default-subnet]
-  (hub-storage/prepare-artifact-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))
+  (let [c (hub-common/native->compat
+           (hub-storage/prepare-artifact-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))]
+    (if (contains? c :ok?) c (assoc c :ok? (boolean (get-in c [:response "ok"]))))))
 
 (defn exec-artifact-revoke
   "Delegates to `bitecho.hub.storage/exec-artifact-revoke` (injecting logical `:now-ms` when omitted)."
   [state effective-map privkey-bytes sub-id]
-  (hub-storage/exec-artifact-revoke state (with-default-now-ms state effective-map) privkey-bytes sub-id))
+  (let [c (hub-common/native->compat
+           (hub-storage/exec-artifact-revoke state (with-default-now-ms state effective-map) privkey-bytes sub-id))]
+    (if (contains? c :ok?) c (assoc c :ok? (boolean (get-in c [:response "ok"]))))))
 
 (defn prepare-vcs-write
   "Delegates to `bitecho.hub.ops/prepare-vcs-write`, using `(hub-common/state-default-now-ms state)` when `:now-ms` is omitted."
@@ -583,47 +628,61 @@
   "Delegated to `bitecho.hub.messaging/handle-wire-p2p-hub-relay-guarded`."
   ([state msg privkey-bytes] (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes nil))
   ([state msg privkey-bytes opts]
-   (hub-msg/handle-wire-p2p-hub-relay-guarded state msg privkey-bytes (assoc (or opts {}) :dispatch-wire-payload-fn handle-wire-payload))))
+   (hub-common/native->compat
+    (hub-msg/handle-wire-p2p-hub-relay-guarded state msg privkey-bytes (assoc (or opts {}) :dispatch-wire-payload-fn handle-wire-payload)))))
 
 (defn handle-wire-p2p-link-bind
   "Delegated to `bitecho.hub.messaging/handle-wire-p2p-link-bind`."
   ([state msg] (handle-wire-p2p-link-bind state msg nil nil))
   ([state msg privkey-bytes] (handle-wire-p2p-link-bind state msg privkey-bytes nil))
   ([state msg privkey-bytes opts]
-   (hub-msg/handle-wire-p2p-link-bind state msg privkey-bytes (assoc (or opts {}) :retransmit-fn retransmit-unacked-outbox))))
+   (hub-common/native->compat
+    (hub-msg/handle-wire-p2p-link-bind state msg privkey-bytes (assoc (or opts {}) :retransmit-fn retransmit-unacked-outbox)))))
 
 (defn commit-keybox-bundle-fetch-outcome
   "Delegated to `bitecho.hub.messaging/commit-keybox-bundle-fetch-outcome`."
   [state eff outcome]
-  (hub-msg/commit-keybox-bundle-fetch-outcome
-   state eff outcome
-   {:enqueue-events-fn
-    (fn [st evts] (enqueue-actionable-events st evts (or (:now-ms outcome) (:now-ms eff))))}))
+  (let [c (hub-common/native->compat
+           (hub-msg/commit-keybox-bundle-fetch-outcome
+            state eff outcome
+            {:enqueue-events-fn
+             (fn [st evts] (enqueue-actionable-events st evts (or (:now-ms outcome) (:now-ms eff))))}))
+        resp (:response c)]
+    (cond-> (assoc c
+                   :ok? (boolean (get resp "ok"))
+                   :delivered-count (long (or (get resp "delivered_count") 0)))
+      (contains? resp "error") (assoc :error (get resp "error"))
+      (contains? resp "diagnose") (assoc :diagnose (get resp "diagnose")))))
 
 (defn handle-wire-payload
   "Delegated to `bitecho.hub.wire-ingress/handle-wire-payload`."
   ([state raw-payload-or-event privkey-bytes]
    (handle-wire-payload state raw-payload-or-event privkey-bytes nil))
   ([state raw-payload-or-event privkey-bytes transport-opts]
-   (let [res (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts)]
-     (hub-common/project-canonical-fx-extras res (:effects res)))))
+   (hub-common/native->compat
+    (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts))))
 
 (defn process-jsonl-line
   "Delegated to `bitecho.hub.wire-ingress/process-jsonl-line`."
   [state line-str privkey-bytes]
-  (hub-wire/process-jsonl-line state line-str privkey-bytes {:handle-command-fn handle-command}))
+  (hub-common/native->compat
+   (hub-wire/process-jsonl-line state line-str privkey-bytes {:handle-command-fn handle-command})))
 
 (defn route-multiplexed-envelope
   "Delegates to `hub-fed/route-multiplexed-envelope` with non-circular wire callback."
   ([mux envelope privkey-bytes] (route-multiplexed-envelope mux envelope privkey-bytes nil))
   ([mux envelope privkey-bytes opts]
-   (hub-fed/route-multiplexed-envelope mux envelope privkey-bytes (merge {:handle-wire-payload handle-wire-payload} opts))))
+   (let [c (hub-common/native->compat
+            (hub-fed/route-multiplexed-envelope mux envelope privkey-bytes (merge {:handle-wire-payload handle-wire-payload} opts)))]
+     (-> c (assoc :mux (:state c)) (dissoc :state)))))
 
 (defn dispatch-multiplexed-command
   "Delegates to `hub-fed/dispatch-multiplexed-command` with non-circular command callback."
   ([mux subnet-id cmd-map privkey-bytes] (dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes nil))
   ([mux subnet-id cmd-map privkey-bytes opts]
-   (hub-fed/dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes (merge {:handle-command handle-command} opts))))
+   (let [c (hub-common/native->compat
+            (hub-fed/dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes (merge {:handle-command handle-command} opts)))]
+     (-> c (assoc :mux (:state c)) (dissoc :state)))))
 
 (defn- demo-handle-command-v2
   [st cmd priv]

@@ -4775,10 +4775,10 @@
                                                      (:aliases (:rot-reg seat-b)))}}]
     (testing "Gate G-A: signed :v 2 increments :env2-rx-count; all :v 1 agent frames increment :env2-rejected-count & :env2-v1-wire-retired"
       (let [v1-a (make-v1-wire seat-a 1)
-            st1 (:state (hub-wire/handle-wire-payload base-st (:bytes v1-a) 1798196001000))
-            st2 (:state (hub-wire/handle-wire-payload st1 (make-v2-wire seat-b 2) 1798196003000))
+            st1 (first (hub-wire/handle-wire-payload base-st (:bytes v1-a) 1798196001000))
+            st2 (first (hub-wire/handle-wire-payload st1 (make-v2-wire seat-b 2) 1798196003000))
             v1-b (make-v1-wire seat-b 3)
-            st3 (:state (hub-wire/handle-wire-payload st2 (:bytes v1-b) 1798196004000))
+            st3 (first (hub-wire/handle-wire-payload st2 (:bytes v1-b) 1798196004000))
             e2-status (get (:payload (first (second (hub-ops/exec-status st3 1798196005000)))) "envelope_v2")]
         (is (= 1 (long (get-in st1 [:diagnostics :env2-rejected-count] 0))))
         (is (= 1 (long (get-in st1 [:diagnostics :env2-v1-wire-retired] 0))))
@@ -4804,11 +4804,11 @@
                         (reduce
                          (fn [{:keys [st exp-ret exp-rx ts]} op]
                            (case op
-                             :v1-a {:st (:state (hub-wire/handle-wire-payload st v1-a ts))
+                             :v1-a {:st (first (hub-wire/handle-wire-payload st v1-a ts))
                                     :exp-ret (inc exp-ret) :exp-rx exp-rx :ts (+ ts 100)}
-                             :v2-b {:st (:state (hub-wire/handle-wire-payload st v2-b ts))
+                             :v2-b {:st (first (hub-wire/handle-wire-payload st v2-b ts))
                                     :exp-ret exp-ret :exp-rx (inc exp-rx) :ts (+ ts 100)}
-                             :v1-b {:st (:state (hub-wire/handle-wire-payload st v1-b ts))
+                             :v1-b {:st (first (hub-wire/handle-wire-payload st v1-b ts))
                                     :exp-ret (inc exp-ret) :exp-rx exp-rx :ts (+ ts 100)}))
                          {:st init-st :exp-ret 0 :exp-rx 0 :ts 1798196100000}
                          ops)
@@ -4986,9 +4986,9 @@
                :bump-peer-rpc-generation-fn (fn [s _] s)
                :retransmit-fn (fn [s _] {:state s :net-envelopes [] :stdout-events []})
                :dispatch-wire-payload-fn nil}
-          res-pinned (hub-wire/handle-wire-payload base-st v1-pinned-env nil {:transport :relay} cbs)
-          res-unp (hub-wire/handle-wire-payload base-st v1-unp-env nil {:transport :relay} cbs)
-          res-gossip (hub-wire/handle-wire-payload base-st v1-gossip-env nil {:transport :relay} cbs)]
+          res-pinned (env2-h/native->compat (hub-wire/handle-wire-payload base-st v1-pinned-env nil {:transport :relay} cbs))
+          res-unp (env2-h/native->compat (hub-wire/handle-wire-payload base-st v1-unp-env nil {:transport :relay} cbs))
+          res-gossip (env2-h/native->compat (hub-wire/handle-wire-payload base-st v1-gossip-env nil {:transport :relay} cbs))]
       (is (= 1 (get-in res-pinned [:state :diagnostics :env2-rejected-count])))
       (is (= "env2-v1-wire-retired" (get (first (:stdout-events res-pinned)) "reason")))
       (is (= 1 (long (or (get-in res-unp [:state :diagnostics :env2-rejected-count]) 0))))
@@ -5269,7 +5269,7 @@
               :epoch 366200
               :finalized-epoch 366200
               :diagnostics {}}
-          res (hub-wire/handle-wire-payload st (fressian/encode-canonical v1-env) 1798263000000 {:transport :wire})]
+          res (env2-h/native->compat (hub-wire/handle-wire-payload st (fressian/encode-canonical v1-env) 1798263000000 {:transport :wire}))]
       (is (empty? (:net-envelopes res)))
       (is (= "env2-v1-wire-retired" (get-in res [:stdout-events 0 "reason"])))
       (is (= 1 (long (get-in res [:state :diagnostics :env2-rejected-count] 0)))))))
@@ -5432,18 +5432,21 @@
                                              :state "open"
                                              :peer peer-pk
                                              :p2p {:phase :open :connected? true :generation 5}}))
-          r-huge (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
+          r-huge (env2-h/native->compat
+                  (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
+                                                       "session_id" sid
+                                                       "connected" false
+                                                       "generation" 9007199254740990} nil))
+          r-neg (env2-h/native->compat
+                 (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
                                                       "session_id" sid
-                                                      "connected" false
-                                                      "generation" 9007199254740990} nil)
-          r-neg (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
+                                                      "connected" true
+                                                      "generation" -4} nil))
+          r-ok (env2-h/native->compat
+                (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
                                                      "session_id" sid
                                                      "connected" true
-                                                     "generation" -4} nil)
-          r-ok (hub-msg/exec-p2p-channel-state st0 {"cmd" "p2p-channel-state"
-                                                    "session_id" sid
-                                                    "connected" true
-                                                    "generation" 10} nil)]
+                                                     "generation" 10} nil))]
       (is (= false (get-in r-huge [:response "ok"])))
       (is (= "p2p-generation-out-of-bounds" (get-in r-huge [:response "error"])))
       (is (= 1 (get-in r-huge [:state :diagnostics :p2p-generation-out-of-bounds])))
@@ -7896,9 +7899,10 @@
                       mesh-res (core-mesh/unwrap-authenticated-agent-event v1-bytes)
                       ;; 3. hub/wire_ingress
                       wi-det (hub-wire/unwrap-wire-message-detailed v1-bytes)
-                      wi-res (hub-wire/handle-wire-payload
-                              {:pubkey pk :epoch 370000 :finalized-epoch 370000 :diagnostics {}}
-                              v1-bytes nil {:transport :wire})
+                      wi-res (env2-h/native->compat
+                              (hub-wire/handle-wire-payload
+                               {:pubkey pk :epoch 370000 :finalized-epoch 370000 :diagnostics {}}
+                               v1-bytes nil {:transport :wire}))
                       ;; 4. shell/server_shared
                       srv-u (server-shared/unwrap-server-agent-event-and-track v1-bytes {})
                       srv-m (server-shared/record-server-env2-metric-detailed
@@ -9996,7 +10000,7 @@
                                 fetch-eff
                                 {:ok? true :bundle bundle :verify-opts verify-opts})
                       ;; Phase 1b guarantee: cleartext :p2p-broadcast remains accepted on default policy
-                      clear-prep (hub-msg/prepare-broadcast
+                      clear-prep (hub-dispatch/prepare-broadcast-compat
                                   (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex sender)}
                                                                  {:subnet-id sub :epoch 200 :economy-enabled? false})
                                       (assoc :account {:balance 1000 :spendable 1000 :seq 0}))

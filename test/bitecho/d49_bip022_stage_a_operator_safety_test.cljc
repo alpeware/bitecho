@@ -11,7 +11,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
             [bitecho.status.core :as status-core]
             #?(:clj [bitecho.core.data :as data])
@@ -269,7 +268,7 @@
                       outcome (if net-ok?
                                 {:ok? true :endpoints ["https://ns1.bitecho.org"]}
                                 {:ok? false :status 503 :error "relay-unavailable"})
-                      committed (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep) outcome)
+                      committed (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep) outcome)
                       st1 (:state committed)
                       resp (:response committed)]
                   (and no-premature-commit?

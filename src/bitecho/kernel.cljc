@@ -688,19 +688,8 @@
         sub (or sub-id (:subnet-id light-st))
         [slice-k mount-fn] (get hub-ns->mount hub-ns)
         hub-action (if (#{"hub.economy" "hub.session"} hub-ns) (keyword (name action)) action)
-        hub-opts (case hub-ns
-                   "hub.airgap"
-                   (merge {:exec-offer hub-session/exec-offer
-                           :exec-rendezvous-accept hub-session/exec-rendezvous-accept
-                           :exec-p2p-offer hub-session/exec-p2p-offer
-                           :exec-p2p-answer hub-session/exec-p2p-answer
-                           :exec-send hub-session/exec-send
-                           :resolve-session-id hub-msg/resolve-session-id
-                           :build-session-ack-envelope hub-msg/build-session-ack-envelope}
-                          eff-opts)
-                   "hub.msg"
-                   (merge {:retransmit-fn hub-session/retransmit-unacked-outbox}
-                          eff-opts)
+        hub-opts (if (= "hub.msg" hub-ns)
+                   (merge {:retransmit-fn hub-session/retransmit-unacked-outbox} eff-opts)
                    eff-opts)
         hub-sub (if (= "hub.airgap" hub-ns) (or sub "global") sub)
         hub-ev (cond-> {:action hub-action

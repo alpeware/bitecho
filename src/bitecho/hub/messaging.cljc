@@ -588,14 +588,10 @@
              st2 (-> st1
                      (common/bump-diag :broadcast-gap-detected)
                      ((or enqueue-events-fn (fn [s _] s)) [diag-evt]))]
-         {:state st2
-          :gap-detected? true
-          :missed-slots missed
-          :stdout-events [diag-evt]})
-       {:state st1
-        :gap-detected? false
-        :missed-slots 0
-        :stdout-events []}))))
+         (common/hub-ok st2
+                        {"gap_detected" true "missed_slots" missed}
+                        [(common/stdout-fx diag-evt)]))
+       (common/hub-ok st1 {"gap_detected" false "missed_slots" 0})))))
 
 (defn exec-p2p-channel-state
   "Pure P2P channel-state transition handler (connected/disconnected + optional outbox retransmit)."
@@ -611,16 +607,16 @@
                         (resolve-session-id state cmd-map :active))]
      (cond
        (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-       {:state state :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
        (nil? resolved-sid)
-       {:state state :response {"ok" false "error" "session-not-found"} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "session-not-found"})
 
        :else
        (let [session-id resolved-sid
              session (get-in state [:sessions session-id])]
          (if-not session
-           {:state state :response {"ok" false "error" "session-not-found"} :net-envelopes [] :stdout-events []}
+           (common/hub-ok state {"ok" false "error" "session-not-found"})
            (let [connected? (let [c (or (get cmd-map "connected") (:connected cmd-map)
                                         (get cmd-map "connected?") (:connected? cmd-map))]
                               (if (nil? c) false (boolean c)))
@@ -637,27 +633,23 @@
              (cond
                gen-out-of-bounds?
                (let [cur-p2p (get session :p2p {})]
-                 {:state (common/bump-diag state :p2p-generation-out-of-bounds)
-                  :response {"ok" false
-                             "error" "p2p-generation-out-of-bounds"
-                             "session_id" session-id
-                             "generation" ev-gen
-                             "current_generation" cur-gen
-                             "connected" (boolean (:connected? cur-p2p))
-                             "phase" (name (or (:phase cur-p2p) :closed))}
-                  :net-envelopes []
-                  :stdout-events []})
+                 (common/hub-ok (common/bump-diag state :p2p-generation-out-of-bounds)
+                                {"ok" false
+                                 "error" "p2p-generation-out-of-bounds"
+                                 "session_id" session-id
+                                 "generation" ev-gen
+                                 "current_generation" cur-gen
+                                 "connected" (boolean (:connected? cur-p2p))
+                                 "phase" (name (or (:phase cur-p2p) :closed))}))
 
                stale?
                (let [cur-p2p (get session :p2p {})]
-                 {:state (common/bump-diag state :ignored-stale)
-                  :response {"ok" true
-                             "session_id" session-id
-                             "ignored_stale" true
-                             "connected" (boolean (:connected? cur-p2p))
-                             "phase" (name (or (:phase cur-p2p) :closed))}
-                  :net-envelopes []
-                  :stdout-events []})
+                 (common/hub-ok (common/bump-diag state :ignored-stale)
+                                {"ok" true
+                                 "session_id" session-id
+                                 "ignored_stale" true
+                                 "connected" (boolean (:connected? cur-p2p))
+                                 "phase" (name (or (:phase cur-p2p) :closed))}))
 
                connected?
                (let [eff-gen (if (some? ev-gen) (max (long ev-gen) cur-gen) cur-gen)
@@ -682,24 +674,29 @@
                                     (assoc-in [:sessions session-id :p2p] p2p-entry)
                                     (assoc-in [:sessions session-id :p2p-meta] p2p-meta))
                      now-ms (long (or (:now-ms cmd-map) (get cmd-map "now_ms") (:epoch state 0)))
-                     retrans (if retransmit-fn
-                               (retransmit-fn base-state session-id now-ms 0 privkey-bytes)
-                               {:state base-state :net-envelopes []})
-                     new-state (:state retrans)
+                     retrans (when retransmit-fn
+                               (retransmit-fn base-state session-id now-ms 0 privkey-bytes))
+                     [new-state retrans-envs]
+                     (cond
+                       (and (vector? retrans) (= 2 (count retrans)))
+                       [(first retrans) (common/fx-envelopes (second retrans))]
+                       (map? retrans)
+                       [(:state retrans) (or (:net-envelopes retrans) [])]
+                       :else [base-state []])
                      evt (cond-> {"event" "p2p-connected"
                                   "session_id" session-id
                                   "peer" (:peer session)
                                   "transport" eff-transport
                                   "zero_burn" true}
                            pname (assoc "peer_petname" pname))]
-                 {:state new-state
-                  :response {"ok" true
-                             "session_id" session-id
-                             "connected" true
-                             "transport" eff-transport
-                             "phase" "open"}
-                  :net-envelopes (:net-envelopes retrans)
-                  :stdout-events [evt]})
+                 (common/hub-fx new-state
+                                {:reply {"ok" true
+                                         "session_id" session-id
+                                         "connected" true
+                                         "transport" eff-transport
+                                         "phase" "open"}
+                                 :envelopes retrans-envs
+                                 :stdout [evt]}))
 
                :else
                (let [eff-gen (if (some? ev-gen) (max (long ev-gen) cur-gen) cur-gen)
@@ -730,14 +727,13 @@
                                          :session-id session-id
                                          :reason (or error "closed")}
                                   (pos? eff-gen) (assoc :generation eff-gen))]
-                 {:state new-state
-                  :response {"ok" true
-                             "session_id" session-id
-                             "connected" false
-                             "phase" "closed"}
-                  :effects [(common/stream-close-fx close-peer)]
-                  :net-envelopes []
-                  :stdout-events [evt]})))))))))
+                 (common/hub-fx new-state
+                                {:reply {"ok" true
+                                         "session_id" session-id
+                                         "connected" false
+                                         "phase" "closed"}
+                                 :stdout [evt]
+                                 :extra [(common/stream-close-fx close-peer)]}))))))))))
 
 (defn handle-p2p-connection-failure
   "Pure state transition when a direct P2P connection or dial fails for a session.
@@ -919,11 +915,7 @@
    (let [raw-text (or (get cmd-map "text") (get cmd-map "message") (:text cmd-map) (:message cmd-map))
          text (when (some? raw-text) (str raw-text))]
      (if (or (nil? text) (str/blank? text))
-       {:ok? false
-        :state state
-        :response {"ok" false "error" "empty-payload" "mesh_submitted" false "p2p" false "peers_targeted" 0}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "empty-payload" "mesh_submitted" false "p2p" false "peers_targeted" 0})
        (let [sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) "global"))
              epoch (long (or (:epoch state) 0))
              explicit-dac (or (get cmd-map "dac") (:dac cmd-map))
@@ -957,12 +949,9 @@
                        :reason :invalid-burn
                        :subnet-id sub-id
                        :provided raw-burn}]
-             {:ok? false
-              :state (common/bump-diag state :invalid-burn)
-              :response {"ok" false "error" "invalid-burn" "mesh_submitted" false "p2p" false "peers_targeted" 0}
-              :effects [diag]
-              :net-envelopes []
-              :stdout-events []})
+             (common/hub-ok (common/bump-diag state :invalid-burn)
+                            {"ok" false "error" "invalid-burn" "mesh_submitted" false "p2p" false "peers_targeted" 0}
+                            [diag]))
 
            (and (number? parsed-burn) (pos? floor) (< (long parsed-burn) floor))
            (let [provided (long parsed-burn)
@@ -971,35 +960,29 @@
                        :subnet-id sub-id
                        :required floor
                        :provided provided}]
-             {:ok? false
-              :state (common/bump-diag state :burn-below-floor)
-              :response {"ok" false
-                         "error" "burn-below-floor"
-                         "required_floor" floor
-                         "provided" provided
-                         "subnet_id" sub-id
-                         "mesh_submitted" false
-                         "p2p" false
-                         "peers_targeted" 0}
-              :effects [diag]
-              :net-envelopes []
-              :stdout-events []})
+             (common/hub-ok (common/bump-diag state :burn-below-floor)
+                            {"ok" false
+                             "error" "burn-below-floor"
+                             "required_floor" floor
+                             "provided" provided
+                             "subnet_id" sub-id
+                             "mesh_submitted" false
+                             "p2p" false
+                             "peers_targeted" 0}
+                            [diag]))
 
            missing-rot-pqc?
-           {:ok? false
-            :state (common/bump-diag state :broadcast-missing-mldsa65-keypair)
-            :response {"ok" false
-                       "error" "missing-mldsa65-keypair"
-                       "subnet_id" sub-id
-                       "mesh_submitted" false
-                       "p2p" false
-                       "peers_targeted" 0}
-            :effects [{:fx/type :fx/diagnose
-                       :reason :broadcast-missing-mldsa65-keypair
-                       :subnet-id sub-id
-                       :principal-id principal-id}]
-            :net-envelopes []
-            :stdout-events []}
+           (common/hub-ok (common/bump-diag state :broadcast-missing-mldsa65-keypair)
+                          {"ok" false
+                           "error" "missing-mldsa65-keypair"
+                           "subnet_id" sub-id
+                           "mesh_submitted" false
+                           "p2p" false
+                           "peers_targeted" 0}
+                          [{:fx/type :fx/diagnose
+                            :reason :broadcast-missing-mldsa65-keypair
+                            :subnet-id sub-id
+                            :principal-id principal-id}])
 
            :else
            (let [burn-amt (long (or parsed-burn floor))
@@ -1007,12 +990,9 @@
              (if-not (:ok? burn-chk)
                (let [err (errors/canonical-error (:error burn-chk) {:burn burn-amt})
                      st-err (errors/record-error-diagnostic state err)]
-                 {:ok? false
-                  :state st-err
-                  :response (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
-                  :effects [(errors/diagnose-effect err)]
-                  :net-envelopes []
-                  :stdout-events []})
+                 (common/hub-ok st-err
+                                (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
+                                [(errors/diagnose-effect err)]))
                (let [st-after-burn (:state burn-chk)
                      sender (normalize-pubkey-hex (:pubkey state))
                      next-seq (inc (long (or (:broadcast-seq state) 0)))
@@ -1029,17 +1009,14 @@
                    (let [diag {:fx/type :fx/diagnose
                                :reason :cleartext-rejected-on-encrypted-subnet
                                :subnet-id sub-id}]
-                     {:ok? false
-                      :state (common/bump-diag state :cleartext-rejected-on-encrypted-subnet)
-                      :response {"ok" false
-                                 "error" "cleartext-rejected-on-encrypted-subnet"
-                                 "subnet_id" sub-id
-                                 "mesh_submitted" false
-                                 "p2p" false
-                                 "peers_targeted" 0}
-                      :effects [diag]
-                      :net-envelopes []
-                      :stdout-events []})
+                     (common/hub-ok (common/bump-diag state :cleartext-rejected-on-encrypted-subnet)
+                                    {"ok" false
+                                     "error" "cleartext-rejected-on-encrypted-subnet"
+                                     "subnet_id" sub-id
+                                     "mesh_submitted" false
+                                     "p2p" false
+                                     "peers_targeted" 0}
+                                    [diag]))
 
                    (or (= :missing-key (:status active-key))
                        (and reject-clear? (nil? active-key)))
@@ -1075,18 +1052,15 @@
                                  (common/bump-diag :encrypted-broadcast-missing-key)
                                  (cond-> (pos? rl-delta)
                                    (common/bump-diag :keybox-fetch-rate-limited rl-delta)))]
-                     {:ok? false
-                      :state st'
-                      :response {"ok" false
-                                 "error" "encrypted-broadcast-missing-key"
-                                 "subnet_id" sub-id
-                                 "key_epoch" known-ep
-                                 "mesh_submitted" false
-                                 "p2p" false
-                                 "peers_targeted" 0}
-                      :effects (if fetch-eff [diag fetch-eff] [diag])
-                      :net-envelopes []
-                      :stdout-events []})
+                     (common/hub-ok st'
+                                    {"ok" false
+                                     "error" "encrypted-broadcast-missing-key"
+                                     "subnet_id" sub-id
+                                     "key_epoch" known-ep
+                                     "mesh_submitted" false
+                                     "p2p" false
+                                     "peers_targeted" 0}
+                                    (if fetch-eff [diag fetch-eff] [diag])))
 
                    (= :ready (:status active-key))
                    ;; BIP B Phase 2a: auto-seal outbound broadcast when active epoch key is cached.
@@ -1124,18 +1098,15 @@
                                        :reason err-k
                                        :subnet-id sub-id
                                        :key-epoch (:key-epoch active-key)})]
-                         {:ok? false
-                          :state (common/bump-diag state err-k)
-                          :response {"ok" false
-                                     "error" (if (keyword? err-k) (name err-k) (str err-k))
-                                     "subnet_id" sub-id
-                                     "key_epoch" (:key-epoch active-key)
-                                     "mesh_submitted" false
-                                     "p2p" false
-                                     "peers_targeted" 0}
-                          :effects [diag]
-                          :net-envelopes []
-                          :stdout-events []})
+                         (common/hub-ok (common/bump-diag state err-k)
+                                        {"ok" false
+                                         "error" (if (keyword? err-k) (name err-k) (str err-k))
+                                         "subnet_id" sub-id
+                                         "key_epoch" (:key-epoch active-key)
+                                         "mesh_submitted" false
+                                         "p2p" false
+                                         "peers_targeted" 0}
+                                        [diag]))
                        (let [enc-env (assoc (:envelope sealed)
                                             :protocol-version current-wire-version
                                             :wire-format current-wire-format)
@@ -1197,30 +1168,27 @@
                                                                         :subnet-id sub-id
                                                                         :seq next-seq
                                                                         :ts-ms now-ms}))]
-                         {:ok? true
-                          :state new-state
-                          :effects [(common/fanout-intent-fx intent)]
-                          :response (cond-> {"ok" false
-                                             "pending" true
-                                             "status" "prepared"
-                                             "subnet_id" sub-id
-                                             "seq" next-seq
-                                             "msg_id" msg-id
-                                             "burn" burn-amt
-                                             "zero_burn" (zero? burn-amt)
-                                             "encrypted" true
-                                             "key_epoch" ep-k
-                                             "p2p" false
-                                             "p2p_direct" false
-                                             "mesh_submitted" false
-                                             "peers_targeted" 0
-                                             "fanout" {"route" "pending"
-                                                       "mesh_submitted" false
-                                                       "p2p_direct" false
-                                                       "peers_targeted" 0}}
-                                      suite-id (assoc "suite_id" suite-id))
-                          :net-envelopes [env]
-                          :stdout-events []})))
+                         (common/hub-ok new-state
+                                        (cond-> {"ok" false
+                                                 "pending" true
+                                                 "status" "prepared"
+                                                 "subnet_id" sub-id
+                                                 "seq" next-seq
+                                                 "msg_id" msg-id
+                                                 "burn" burn-amt
+                                                 "zero_burn" (zero? burn-amt)
+                                                 "encrypted" true
+                                                 "key_epoch" ep-k
+                                                 "p2p" false
+                                                 "p2p_direct" false
+                                                 "mesh_submitted" false
+                                                 "peers_targeted" 0
+                                                 "fanout" {"route" "pending"
+                                                           "mesh_submitted" false
+                                                           "p2p_direct" false
+                                                           "peers_targeted" 0}}
+                                          suite-id (assoc "suite_id" suite-id))
+                                        [(common/send-fx env) (common/fanout-intent-fx intent)]))))
 
                    :else
                    ;; Cleartext path when no active epoch keybox is cached (or explicit :cleartext? true)
@@ -1284,27 +1252,24 @@
                                                                     :subnet-id sub-id
                                                                     :seq next-seq
                                                                     :ts-ms now-ms}))]
-                     {:ok? true
-                      :state new-state
-                      :effects [(common/fanout-intent-fx intent)]
-                      :response {"ok" false
-                                 "pending" true
-                                 "status" "prepared"
-                                 "subnet_id" sub-id
-                                 "seq" next-seq
-                                 "msg_id" msg-id
-                                 "burn" burn-amt
-                                 "zero_burn" (zero? burn-amt)
-                                 "p2p" false
-                                 "p2p_direct" false
-                                 "mesh_submitted" false
-                                 "peers_targeted" 0
-                                 "fanout" {"route" "pending"
-                                           "mesh_submitted" false
-                                           "p2p_direct" false
-                                           "peers_targeted" 0}}
-                      :net-envelopes [env]
-                      :stdout-events []})))))))))))
+                     (common/hub-ok new-state
+                                    {"ok" false
+                                     "pending" true
+                                     "status" "prepared"
+                                     "subnet_id" sub-id
+                                     "seq" next-seq
+                                     "msg_id" msg-id
+                                     "burn" burn-amt
+                                     "zero_burn" (zero? burn-amt)
+                                     "p2p" false
+                                     "p2p_direct" false
+                                     "mesh_submitted" false
+                                     "peers_targeted" 0
+                                     "fanout" {"route" "pending"
+                                               "mesh_submitted" false
+                                               "p2p_direct" false
+                                               "peers_targeted" 0}}
+                                    [(common/send-fx env) (common/fanout-intent-fx intent)]))))))))))))
 
 (defn ack-has-rollback-fields?
   "Returns true iff an ACK map carries legacy rollback fields." [m]
@@ -1374,16 +1339,14 @@
      (let [recip (when-let [r (:recipient msg)] (normalize-pubkey-hex r))
            my-pk (normalize-pubkey-hex (:pubkey state))]
        (if (and recip (not= recip my-pk))
-         {:state state :net-envelopes [] :stdout-events []}
+         [state []]
          (let [sid (:session-id msg)
                session (get-in state [:sessions sid])
                signal-seq (long (or (:signal-seq msg) 0))
                last-seq (max (long (or (get-in session [:p2p :remote-offer-seq]) 0))
                              (long (or (get-in session [:p2p-meta :remote-offer-seq]) 0)))]
            (if (and (pos? signal-seq) (<= signal-seq last-seq))
-             {:state (common/bump-diag state :p2p-signal-deduped)
-              :net-envelopes []
-              :stdout-events []}
+             [(common/bump-diag state :p2p-signal-deduped) []]
              (let [valid-seq? (and (pos? signal-seq) (> signal-seq last-seq))
                    valid-session? (and session (= "open" (:state session)))
                    valid-endpoints? (and (string? (:sender msg))
@@ -1395,9 +1358,7 @@
                  (let [diag-evt {"event" "p2p-signaling-rejected"
                                  "type" (name (or (:type msg) :unknown))
                                  "session_id" (str (or sid ""))}]
-                   {:state (common/bump-diag state :p2p-signaling-rejected)
-                    :net-envelopes []
-                    :stdout-events [diag-evt]})
+                   [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])
                  (let [transport (str (or (:transport msg) "udp"))
                        candidates (vec (map str (or (:candidates msg) [])))
                        ice-ufrag (str (or (:ice-ufrag msg) ""))
@@ -1413,9 +1374,7 @@
                      (let [diag-evt {"event" "p2p-signaling-rejected"
                                      "type" (name (or (:type msg) :unknown))
                                      "session_id" (str (or sid ""))}]
-                       {:state (common/bump-diag state :p2p-signaling-rejected)
-                        :net-envelopes []
-                        :stdout-events [diag-evt]})
+                       [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])
                      (let [already-connected? (or (true? (get-in session [:p2p :connected?]))
                                                   (= :open (get-in session [:p2p :phase])))
                            effective-sk (or privkey-bytes
@@ -1547,10 +1506,10 @@
                                               :remote-ice-ufrag ice-ufrag
                                               :remote-ice-pwd ice-pwd
                                               :remote-fingerprint fp})]
-                           (cond-> {:state new-state
-                                    :net-envelopes (if env [env] [])
-                                    :stdout-events (if already-connected? [ans-evt] [evt ans-evt])}
-                             dial-effect (assoc :effects [(common/stream-dial-fx dial-effect)])))
+                           (common/hub-fx new-state
+                                          {:envelopes (when env [env])
+                                           :stdout (if already-connected? [ans-evt] [evt ans-evt])
+                                           :extra (when dial-effect [(common/stream-dial-fx dial-effect)])}))
                          (let [p2p-entry (merge p2p-base
                                                 {:phase :offer-received
                                                  :connected? false
@@ -1570,16 +1529,12 @@
                                new-state (-> state
                                              (assoc-in [:sessions sid :p2p] p2p-entry)
                                              (assoc-in [:sessions sid :p2p-meta] p2p-meta))]
-                           {:state new-state
-                            :net-envelopes []
-                            :stdout-events [evt]})))))))))))
+                           [new-state [(common/stdout-fx evt)]])))))))))))
      (catch #?(:clj Exception :cljs :default) _
        (let [diag-evt {"event" "p2p-signaling-rejected"
                        "type" (name (or (:type msg) :unknown))
                        "session_id" (str (or (:session-id msg) ""))}]
-         {:state (common/bump-diag state :p2p-signaling-rejected)
-          :net-envelopes []
-          :stdout-events [diag-evt]})))))
+         [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])))))
 
 (defn handle-wire-p2p-answer
   "Handles an incoming `:p2p-answer` wire signaling envelope."
@@ -1588,16 +1543,14 @@
     (let [recip (when-let [r (:recipient msg)] (normalize-pubkey-hex r))
           my-pk (normalize-pubkey-hex (:pubkey state))]
       (if (and recip (not= recip my-pk))
-        {:state state :net-envelopes [] :stdout-events []}
+        [state []]
         (let [sid (:session-id msg)
               session (get-in state [:sessions sid])
               signal-seq (long (or (:signal-seq msg) 0))
               last-seq (max (long (or (get-in session [:p2p :remote-answer-seq]) 0))
                             (long (or (get-in session [:p2p-meta :remote-answer-seq]) 0)))]
           (if (and (pos? signal-seq) (<= signal-seq last-seq))
-            {:state (common/bump-diag state :p2p-signal-deduped)
-             :net-envelopes []
-             :stdout-events []}
+            [(common/bump-diag state :p2p-signal-deduped) []]
             (let [valid-seq? (and (pos? signal-seq) (> signal-seq last-seq))
                   valid-session? (and session (= "open" (:state session)))
                   valid-endpoints? (and (string? (:sender msg))
@@ -1609,9 +1562,7 @@
                 (let [diag-evt {"event" "p2p-signaling-rejected"
                                 "type" (name (or (:type msg) :unknown))
                                 "session_id" (str (or sid ""))}]
-                  {:state (common/bump-diag state :p2p-signaling-rejected)
-                   :net-envelopes []
-                   :stdout-events [diag-evt]})
+                  [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])
                 (let [transport (str (or (:transport msg) "udp"))
                       candidates (vec (map str (or (:candidates msg) [])))
                       ice-ufrag (str (or (:ice-ufrag msg) ""))
@@ -1627,9 +1578,7 @@
                     (let [diag-evt {"event" "p2p-signaling-rejected"
                                     "type" (name (or (:type msg) :unknown))
                                     "session_id" (str (or sid ""))}]
-                      {:state (common/bump-diag state :p2p-signaling-rejected)
-                       :net-envelopes []
-                       :stdout-events [diag-evt]})
+                      [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])
                     (let [norm-sender (normalize-pubkey-hex (:sender msg))
                           force-redial? (true? (get-in session [:p2p :force-redial?]))
                           already-open? (or (true? (get-in session [:p2p :connected?]))
@@ -1668,9 +1617,7 @@
                                             (assoc-in [:sessions sid :p2p] p2p-entry)
                                             (assoc-in [:sessions sid :p2p-meta :remote-answer-seq] signal-seq)
                                             (common/bump-diag :p2p-signal-deduped))]
-                          {:state new-state
-                           :net-envelopes []
-                           :stdout-events []})
+                          [new-state []])
 
                         has-candidates?
                         (let [p2p-entry (merge p2p-base
@@ -1698,10 +1645,7 @@
                                                 :remote-ice-pwd ice-pwd
                                                 :remote-fingerprint fp}
                                          force-redial? (assoc :force-redial? true))]
-                          {:state new-state
-                           :net-envelopes []
-                           :stdout-events [evt]
-                           :effects [(common/stream-dial-fx p2p-dial)]})
+                          [new-state [(common/stdout-fx evt) (common/stream-dial-fx p2p-dial)]])
 
                         already-open?
                         (let [p2p-entry (assoc p2p-base
@@ -1721,9 +1665,7 @@
                                             (assoc-in [:sessions sid :p2p-meta :remote-answer-seq] signal-seq)
                                             (common/bump-diag :p2p-answer-preserved-open)
                                             (common/bump-diag :p2p-signal-deduped))]
-                          {:state new-state
-                           :net-envelopes []
-                           :stdout-events []})
+                          [new-state []])
 
                         has-local-candidates?
                         (let [p2p-entry (merge p2p-base
@@ -1740,9 +1682,7 @@
                                             (assoc-in [:sessions sid :p2p] p2p-entry)
                                             (assoc-in [:sessions sid :p2p-meta :remote-answer-seq] signal-seq)
                                             (common/bump-diag :p2p-answer-empty-candidates))]
-                          {:state new-state
-                           :net-envelopes []
-                           :stdout-events [evt]})
+                          [new-state [(common/stdout-fx evt)]])
 
                         :else
                         (let [p2p-entry (merge p2p-base
@@ -1764,16 +1704,12 @@
                                            "session_id" sid
                                            "peer" norm-sender
                                            "reason" "p2p-dial-failed"}]
-                          {:state new-state
-                           :net-envelopes []
-                           :stdout-events [evt disconn-evt]})))))))))))
+                          [new-state [(common/stdout-fx evt) (common/stdout-fx disconn-evt)]])))))))))))
     (catch #?(:clj Exception :cljs :default) _
       (let [diag-evt {"event" "p2p-signaling-rejected"
                       "type" (name (or (:type msg) :unknown))
                       "session_id" (str (or (:session-id msg) ""))}]
-        {:state (common/bump-diag state :p2p-signaling-rejected)
-         :net-envelopes []
-         :stdout-events [diag-evt]}))))
+        [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]]))))
 
 (defn sender-has-open-session?
   "Returns true iff `norm-sender` matches the `:peer` of an open session in `state`."
@@ -1861,20 +1797,24 @@
                                  "session_id" (str (or (:session-id msg) ""))
                                  "defense_action" (name (:action decision))}
                           reason-kw (assoc "defense_reason" (name reason-kw)))]
-           {:state (-> state'
-                       (common/bump-diag :p2p-signaling-rejected)
-                       (common/bump-diag :p2p-relay-defense-rejected))
-            :net-envelopes []
-            :stdout-events [diag-evt]
-            :defense-decision decision
-            :defense-effects effs})
+           [(-> state'
+                (common/bump-diag :p2p-signaling-rejected)
+                (common/bump-diag :p2p-relay-defense-rejected))
+            [(common/stdout-fx diag-evt)
+             (common/defense-fx decision effs)]])
          (let [norm-target (normalize-pubkey-hex (:target-pubkey msg))]
            (if (= norm-target (normalize-pubkey-hex (:pubkey state')))
-             (assoc (if-let [df (:dispatch-wire-payload-fn opts-map)]
-                      (df state' (:sealed-envelope msg) privkey-bytes)
-                      {:state state' :net-envelopes [] :stdout-events []})
-                    :defense-decision decision
-                    :defense-effects effs)
+             (let [raw-sub (if-let [df (:dispatch-wire-payload-fn opts-map)]
+                             (df state' (:sealed-envelope msg) privkey-bytes)
+                             [state' []])
+                   [sub-st sub-fx] (if (and (vector? raw-sub) (= 2 (count raw-sub)))
+                                     raw-sub
+                                     (common/hub-fx (:state raw-sub)
+                                                    {:reply (:response raw-sub)
+                                                     :envelopes (:net-envelopes raw-sub)
+                                                     :stdout (:stdout-events raw-sub)
+                                                     :extra (:effects raw-sub)}))]
+               [sub-st (conj (vec sub-fx) (common/defense-fx decision effs))])
              (let [cur-hop (long (or (:hop-count msg) 0))
                    max-hops (defense/effective-max-relay-hops (:policy st-def))]
                (if (>= cur-hop max-hops)
@@ -1896,35 +1836,30 @@
                                  "type" (name (or (:type msg) :p2p-hub-relay))
                                  "session_id" (str (or (:session-id msg) ""))
                                  "defense_action" (name (if (= :allow (:action dec-hop)) :drop (:action dec-hop)))
-                                 "defense_reason" "relay-loop-or-ttl"}]
-                   {:state (-> state'
-                               (assoc :defense st-hop)
-                               (common/bump-diag :p2p-signaling-rejected)
-                               (common/bump-diag :p2p-relay-defense-rejected))
-                    :net-envelopes []
-                    :stdout-events [diag-evt]
-                    :defense-decision (assoc dec-hop
-                                             :action (if (= :allow (:action dec-hop)) :drop (:action dec-hop))
-                                             :violation :relay-loop-or-ttl
-                                             :reason :relay-loop-or-ttl)
-                    :defense-effects (conj (into (vec effs) effs-hop) hop-diag)})
+                                 "defense_reason" "relay-loop-or-ttl"}
+                       hop-dec (assoc dec-hop
+                                      :action (if (= :allow (:action dec-hop)) :drop (:action dec-hop))
+                                      :violation :relay-loop-or-ttl
+                                      :reason :relay-loop-or-ttl)]
+                   [(-> state'
+                        (assoc :defense st-hop)
+                        (common/bump-diag :p2p-signaling-rejected)
+                        (common/bump-diag :p2p-relay-defense-rejected))
+                    [(common/stdout-fx diag-evt)
+                     (common/defense-fx hop-dec (conj (into (vec effs) effs-hop) hop-diag))]])
                  (let [next-hop (inc cur-hop)
                        relay-env (assoc (:sealed-envelope msg)
                                         :p2p-direct? true
                                         :p2p-peer norm-target
                                         :hop-count next-hop)]
-                   {:state (common/bump-diag state' :p2p-relayed)
-                    :net-envelopes [relay-env]
-                    :stdout-events []
-                    :defense-decision decision
-                    :defense-effects effs})))))))
+                   [(common/bump-diag state' :p2p-relayed)
+                    [(common/send-fx relay-env)
+                     (common/defense-fx decision effs)]])))))))
      (catch #?(:clj Exception :cljs :default) _
        (let [diag-evt {"event" "p2p-signaling-rejected"
                        "type" (name (or (:type msg) :p2p-hub-relay))
                        "session_id" (str (or (:session-id msg) ""))}]
-         {:state (common/bump-diag state :p2p-signaling-rejected)
-          :net-envelopes []
-          :stdout-events [diag-evt]})))))
+         [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])))))
 
 (defn build-p2p-link-bind-envelope
   "Canonical `:p2p-link-bind` envelope builder (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
@@ -2010,27 +1945,25 @@
        (let [tr (str (or (:transport msg)
                          (get-in sess [:p2p :remote-transport])
                          (get-in sess [:p2p :local-transport])
-                         "https"))]
-         (assoc (exec-p2p-channel-state state'
-                                        {"cmd" "p2p-channel-state"
-                                         "session_id" sid
-                                         "connected" true
-                                         "transport" tr}
-                                        privkey-bytes)
-                :defense-decision dec-def
-                :defense-effects effs-def))
+                         "https"))
+             [st-p2p fx-p2p] (exec-p2p-channel-state state'
+                                                     {"cmd" "p2p-channel-state"
+                                                      "session_id" sid
+                                                      "connected" true
+                                                      "transport" tr}
+                                                     privkey-bytes
+                                                     (:retransmit-fn opts-map))]
+         [st-p2p (conj (vec fx-p2p) (common/defense-fx dec-def effs-def))])
        (let [diag-evt {"event" "diagnostic"
                        "reason" "p2p-link-bind-rejected"
                        "session_id" (str (or sid ""))
                        "defense_action" (name (:action dec-def))}]
-         {:state (-> state'
-                     (common/bump-diag :p2p-link-bind-rejected)
-                     (common/bump-diag :p2p-signaling-rejected)
-                     (common/bump-diag :p2p-relay-defense-rejected))
-          :net-envelopes []
-          :stdout-events [diag-evt]
-          :defense-decision dec-def
-          :defense-effects effs-def})))))
+         [(-> state'
+              (common/bump-diag :p2p-link-bind-rejected)
+              (common/bump-diag :p2p-signaling-rejected)
+              (common/bump-diag :p2p-relay-defense-rejected))
+          [(common/stdout-fx diag-evt)
+           (common/defense-fx dec-def effs-def)]])))))
 
 (defn handle-wire-broadcast
   "Processes an incoming broadcast gossip message across both map and wire-unpacked formats."
@@ -2054,12 +1987,11 @@
          (let [evt {"event" "broadcast-rejected"
                     "reason" "broadcast-malformed"
                     "local_epoch" (long (or (:epoch state) 0))}]
-           {:state (-> state
-                       (common/bump-diag :broadcast-malformed)
-                       (common/bump-diag :broadcast-rejected)
-                       (record-suppression :broadcast-malformed))
-            :net-envelopes []
-            :stdout-events [evt]})
+           [(-> state
+                (common/bump-diag :broadcast-malformed)
+                (common/bump-diag :broadcast-rejected)
+                (record-suppression :broadcast-malformed))
+            [(common/stdout-fx evt)]])
          (let [norm-sender (normalize-pubkey-hex raw-sender)
                seq-num (long parsed-seq)
                msg-id raw-msg-id
@@ -2102,12 +2034,11 @@
                         "seq" seq-num
                         "msg_id" msg-id
                         "local_epoch" (long (or (:epoch state) 0))}]
-               {:state (-> state
-                           (common/bump-diag :broadcast-sig-invalid)
-                           (common/bump-diag :broadcast-rejected)
-                           (record-suppression :broadcast-sig-invalid))
-                :net-envelopes []
-                :stdout-events [evt]})
+               [(-> state
+                    (common/bump-diag :broadcast-sig-invalid)
+                    (common/bump-diag :broadcast-rejected)
+                    (record-suppression :broadcast-sig-invalid))
+                [(common/stdout-fx evt)]])
 
              (and requires-dac? (nil? wire-dac))
              (let [evt {"event" "broadcast-rejected"
@@ -2117,12 +2048,11 @@
                         "seq" seq-num
                         "msg_id" msg-id
                         "local_epoch" (long (or (:epoch state) 0))}]
-               {:state (-> state
-                           (common/bump-diag :broadcast-dac-missing)
-                           (common/bump-diag :broadcast-rejected)
-                           (record-suppression :dac-required-missing))
-                :net-envelopes []
-                :stdout-events [evt]})
+               [(-> state
+                    (common/bump-diag :broadcast-dac-missing)
+                    (common/bump-diag :broadcast-rejected)
+                    (record-suppression :dac-required-missing))
+                [(common/stdout-fx evt)]])
 
              (and (some? wire-dac) (or (not (map? wire-dac)) (not dac-valid?)))
              (let [dac-err (cond
@@ -2139,22 +2069,20 @@
                                 "dac_error" dac-err}
                          dac-id (assoc "dac_id" (str dac-id))
                          dac-anchor (assoc "anchor_pubkey" (str dac-anchor)))]
-               {:state (-> state
-                           (common/bump-diag :broadcast-dac-invalid)
-                           (common/bump-diag :broadcast-rejected)
-                           (record-suppression :broadcast-dac-invalid))
-                :net-envelopes []
-                :stdout-events [evt]})
+               [(-> state
+                    (common/bump-diag :broadcast-dac-invalid)
+                    (common/bump-diag :broadcast-rejected)
+                    (record-suppression :broadcast-dac-invalid))
+                [(common/stdout-fx evt)]])
 
              :else
              (let [dedup-key [norm-sender seq-num msg-id]
                    seen (:broadcast-seen state #{})]
                (if (contains? seen dedup-key)
-                 {:state (-> state
-                             (common/bump-diag :broadcast-duplicates-dropped)
-                             (record-suppression :duplicate-replay))
-                  :net-envelopes []
-                  :stdout-events []}
+                 [(-> state
+                      (common/bump-diag :broadcast-duplicates-dropped)
+                      (record-suppression :duplicate-replay))
+                  []]
                  (let [pname (pubkey->petname state norm-sender)
                        b-entry (cond-> {:type :broadcast
                                         :from norm-sender
@@ -2200,13 +2128,9 @@
                                      (record-broadcast-seen dedup-key)
                                      (update :broadcast-inbox append-bounded-inbox b-entry)
                                      (common/bump-diag :p2p-relayed (count relay-envs)))]
-                   {:state new-state
-                    :net-envelopes relay-envs
-                    :stdout-events [evt]})))))))
+                   (common/hub-fx new-state {:envelopes relay-envs :stdout [evt]}))))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state (common/bump-diag state :broadcast-rejected)
-        :net-envelopes []
-        :stdout-events []}))))
+       [(common/bump-diag state :broadcast-rejected) []]))))
 
 (def ^:private max-pending-encrypted-broadcasts-per-subnet 64)
 
@@ -2296,13 +2220,12 @@
                         "seq" seq-num
                         "msg_id" msg-id
                         "local_epoch" (long (or (:epoch state) 0))}]
-               {:state (-> state
-                           (common/bump-diag :broadcast-dac-missing)
-                           (common/bump-diag :broadcast-rejected)
-                           (record-suppression :dac-required-missing))
-                :response {"ok" false "error" "dac-required-missing"}
-                :net-envelopes []
-                :stdout-events [evt]})
+               (common/hub-ok (-> state
+                                  (common/bump-diag :broadcast-dac-missing)
+                                  (common/bump-diag :broadcast-rejected)
+                                  (record-suppression :dac-required-missing))
+                              {"ok" false "error" "dac-required-missing"}
+                              [(common/stdout-fx evt)]))
 
              (and (some? wire-dac) (or (not (map? wire-dac)) (not dac-valid?)))
              (let [dac-err (cond
@@ -2319,24 +2242,21 @@
                                 "dac_error" dac-err}
                          dac-id (assoc "dac_id" (str dac-id))
                          dac-anchor (assoc "anchor_pubkey" (str dac-anchor)))]
-               {:state (-> state
-                           (common/bump-diag :broadcast-dac-invalid)
-                           (common/bump-diag :broadcast-rejected)
-                           (record-suppression :broadcast-dac-invalid))
-                :response {"ok" false "error" "broadcast-dac-invalid"}
-                :net-envelopes []
-                :stdout-events [evt]})
+               (common/hub-ok (-> state
+                                  (common/bump-diag :broadcast-dac-invalid)
+                                  (common/bump-diag :broadcast-rejected)
+                                  (record-suppression :broadcast-dac-invalid))
+                              {"ok" false "error" "broadcast-dac-invalid"}
+                              [(common/stdout-fx evt)]))
 
              :else
              (let [dres (sb/dedup-encrypted-broadcast (or (:encrypted-broadcast-dedup state) {}) msg)]
                (if (:duplicate? dres)
-                 {:state (-> state
-                             (assoc :encrypted-broadcast-dedup (:state dres))
-                             (common/bump-diag :broadcast-duplicates-dropped)
-                             (record-suppression :duplicate-replay))
-                  :response {"ok" true "duplicate" true}
-                  :net-envelopes []
-                  :stdout-events []}
+                 (common/hub-ok (-> state
+                                    (assoc :encrypted-broadcast-dedup (:state dres))
+                                    (common/bump-diag :broadcast-duplicates-dropped)
+                                    (record-suppression :duplicate-replay))
+                                {"ok" true "duplicate" true})
                  (let [pname (pubkey->petname state norm-sender)
                        b-entry (cond-> {:type :broadcast
                                         :from norm-sender
@@ -2369,10 +2289,9 @@
                        new-state (-> state
                                      (assoc :encrypted-broadcast-dedup (:state dres))
                                      (update :broadcast-inbox append-bounded-inbox b-entry))]
-                   {:state new-state
-                    :response {"ok" true "encrypted" true "subnet_id" eff-sub "seq" seq-num "msg_id" msg-id}
-                    :net-envelopes []
-                    :stdout-events [evt]})))))
+                   (common/hub-ok new-state
+                                  {"ok" true "encrypted" true "subnet_id" eff-sub "seq" seq-num "msg_id" msg-id}
+                                  [(common/stdout-fx evt)]))))))
          (let [raw-key-ep (parse-long-safe (or (:key-epoch msg) (get msg "key-epoch") (get msg "key_epoch")) nil)
                resolved (when (and (integer? raw-key-ep) (pos? (long raw-key-ep)))
                           (sb/resolve-decrypt-epoch-key kr eff-sub (long raw-key-ep)))
@@ -2412,11 +2331,9 @@
                                   (cond-> (pos? rl-delta)
                                     (common/bump-diag :keybox-fetch-rate-limited rl-delta))
                                   (append-bounded-pending-encrypted sub-key msg))]
-               {:state next-state
-                :response {"ok" false "error" "missing-epoch-key" "pending" true}
-                :net-envelopes []
-                :stdout-events [diag-evt]
-                :effects fetch-effs})
+               (common/hub-ok next-state
+                              {"ok" false "error" "missing-epoch-key" "pending" true}
+                              (into [(common/stdout-fx diag-evt)] fetch-effs)))
              (let [err-kw (or (when (map? resolved) (:error resolved))
                               (:error open-res)
                               :encrypted-broadcast-decrypt-failed)
@@ -2435,19 +2352,14 @@
                                     (common/bump-diag err-kw))
                                   (common/bump-diag :broadcast-rejected)
                                   (record-suppression err-kw))]
-               {:state next-state
-                :response {"ok" false "error" (name err-kw)}
-                :net-envelopes []
-                :stdout-events [evt]
-                :effects []})))))
+               (common/hub-ok next-state
+                              {"ok" false "error" (name err-kw)}
+                              [(common/stdout-fx evt)]))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state (-> state
-                   (common/bump-diag :encrypted-broadcast-decrypt-failed)
-                   (common/bump-diag :broadcast-rejected))
-        :response {"ok" false "error" "encrypted-broadcast-decrypt-failed"}
-        :net-envelopes []
-        :stdout-events []
-        :effects []}))))
+       (common/hub-ok (-> state
+                          (common/bump-diag :encrypted-broadcast-decrypt-failed)
+                          (common/bump-diag :broadcast-rejected))
+                      {"ok" false "error" "encrypted-broadcast-decrypt-failed"})))))
 
 (defn resolve-keybox-trusted-stewards
   "FIX-KEYBOX-TRUSTED-STEWARDS-BOOTSTRAP-FALLBACK (Pure Sans-IO):
@@ -2500,14 +2412,10 @@
   ([state eff outcome opts]
    (if-not (true? (:ok? outcome))
      (let [err-kw (or (:error outcome) :keybox-bundle-fetch-failed)]
-       {:ok? false
-        :error err-kw
-        :state (-> state
-                   (common/bump-diag :keybox-bundle-fetch-failed)
-                   (record-suppression :keybox-bundle-fetch-failed))
-        :stdout-events []
-        :net-envelopes []
-        :effects []})
+       (common/hub-ok (-> state
+                          (common/bump-diag :keybox-bundle-fetch-failed)
+                          (record-suppression :keybox-bundle-fetch-failed))
+                      {"ok" false "error" err-kw}))
      (let [eff-sub (str (or (:subnet-id eff) (:subnet-id outcome) (:subnet-id state) ""))
            sub-key (str/lower-case (str/trim eff-sub))
            eff-key-ep (parse-long-safe (or (:key-epoch eff) (:key-epoch outcome)) nil)
@@ -2545,16 +2453,12 @@
                         caller-vopts)
            apply-res (sb/apply-verified-keybox-bundle kr0 raw-bundle mkeys vopts)]
        (if-not (:ok? apply-res)
-         {:ok? false
-          :error (or (:error apply-res) :keybox-bundle-verify-failed)
-          :diagnose (:diagnose apply-res)
-          :state (-> state
-                     (assoc :keybox-keyring (or (:state apply-res) kr0))
-                     (common/bump-diag :keybox-bundle-verify-failed)
-                     (record-suppression :keybox-bundle-verify-failed))
-          :stdout-events []
-          :net-envelopes []
-          :effects []}
+         (common/hub-ok (-> state
+                            (assoc :keybox-keyring (or (:state apply-res) kr0))
+                            (common/bump-diag :keybox-bundle-verify-failed)
+                            (record-suppression :keybox-bundle-verify-failed))
+                        (cond-> {"ok" false "error" (or (:error apply-res) :keybox-bundle-verify-failed)}
+                          (:diagnose apply-res) (assoc "diagnose" (:diagnose apply-res))))
          (let [purged (long (or (:purged-count apply-res) 0))
                next-kr (:state apply-res)
                sub-kr (get-in next-kr [:subnets sub-key])
@@ -2575,33 +2479,34 @@
                replay-now (long (or (:now-ms outcome) (:now-ms vopts) (:now-ms state) 0))
                reduced (reduce
                         (fn [{:keys [st evts effs delivered]} p-msg]
-                          (let [res (handle-wire-encrypted-broadcast
-                                     st p-msg nil {:now-ms replay-now :skip-keybox-fetch? true})
-                                ok-del? (true? (get-in res [:response "ok"]))
-                                still-miss? (= "missing-epoch-key" (get-in res [:response "error"]))
+                          (let [[res-st res-fx] (handle-wire-encrypted-broadcast
+                                                 st p-msg nil {:now-ms replay-now :skip-keybox-fetch? true})
+                                res-resp (common/fx-reply res-fx)
+                                res-evts (common/fx-stdout-events res-fx)
+                                res-extra (filterv #(not (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))) res-fx)
+                                ok-del? (true? (get res-resp "ok"))
+                                still-miss? (= "missing-epoch-key" (get res-resp "error"))
                                 p-ep (parse-long-safe (or (:key-epoch p-msg) (get p-msg "key-epoch") (get p-msg "key_epoch")) nil)
                                 next-st (if (and still-miss? (some? eff-key-ep) (= p-ep eff-key-ep))
-                                          (update-in (:state res) [:pending-encrypted-broadcasts sub-key]
+                                          (update-in res-st [:pending-encrypted-broadcasts sub-key]
                                                      (fn [v]
                                                        (let [pk (encrypted-broadcast-pending-key p-msg)]
                                                          (vec (remove #(= pk (encrypted-broadcast-pending-key %)) (or v []))))))
-                                          (:state res))]
+                                          res-st)]
                             {:st next-st
-                             :evts (if ok-del? (into evts (:stdout-events res)) evts)
-                             :effs (into effs (or (:effects res) []))
-                             :delivered (if (and ok-del? (not (get-in res [:response "duplicate"])))
+                             :evts (if ok-del? (into evts res-evts) evts)
+                             :effs (into effs res-extra)
+                             :delivered (if (and ok-del? (not (get res-resp "duplicate")))
                                           (inc delivered)
                                           delivered)}))
                         {:st st2 :evts [] :effs [] :delivered 0}
                         pending)
                enqueue-fn (or (:enqueue-events-fn opts) (fn [s _] s))
                st-final (enqueue-fn (:st reduced) (:evts reduced))]
-           {:ok? true
-            :state st-final
-            :delivered-count (:delivered reduced)
-            :stdout-events (:evts reduced)
-            :net-envelopes []
-            :effects (:effs reduced)}))))))
+           (common/hub-fx st-final
+                          {:reply {"ok" true "delivered_count" (:delivered reduced)}
+                           :stdout (:evts reduced)
+                           :extra (:effs reduced)})))))))
 
 ;; =============================================================================
 ;; BIP-059-S6-2: Canonical Hub Step Reducer & `fx/mount`
@@ -2609,9 +2514,8 @@
 
 (defn step-messaging-hub
   "Pure canonical hub step reducer `(step-messaging-hub slice event) -> [slice' canonical-fx]`.
-   Routes `:hub.msg/*` ops (or `:action` keywords via `:hub.msg/exec`) onto the extracted
-   messaging/E2EE-broadcast/P2P-signaling functions and lifts outcomes into the 10-family
-   `:fx/*` algebra (`bitecho.fx/lift-result`) with exact diagnostic conservation."
+   Routes `:hub.msg/*` ops (or `:action` keywords via `:hub.msg/exec`) directly onto native
+   `[state fx]` messaging/E2EE-broadcast/P2P-signaling reducers with exact diagnostic conservation."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -2622,21 +2526,20 @@
         msg (or (:msg event) {})
         priv (:privkey-bytes event)
         opts (or (:opts event) {})
-        raw-res
+        step-res
         (case op
           :hub.msg/prepare-broadcast
-          (let [r (prepare-broadcast st0 cmd priv opts)
-                clean (dissoc r :privkey-bytes)]
-            (cond-> (assoc clean :state (or (:state clean) st0))
-              (not (contains? clean :response))
-              (assoc :response (dissoc clean :state :effects :net-envelopes :stdout-events))))
+          (prepare-broadcast st0 cmd priv opts)
 
           :hub.msg/exec-broadcast
-          (let [prep (prepare-broadcast st0 cmd priv opts)]
-            (if-not (:ok? prep)
-              (dissoc prep :ok?)
-              (assoc (dissoc prep :ok?)
-                     :response (assoc (:response prep) "ok" true "pending_delivery" true))))
+          (let [[st1 fx1] (prepare-broadcast st0 cmd priv opts)
+                resp (common/fx-reply fx1)]
+            (if (true? (get resp "pending"))
+              [st1 (mapv #(if (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))
+                            (assoc % :payload (assoc resp "ok" true "pending_delivery" true))
+                            %)
+                         fx1)]
+              [st1 fx1]))
 
           :hub.msg/handle-wire-broadcast
           (handle-wire-broadcast st0 msg)
@@ -2663,21 +2566,18 @@
           (exec-p2p-channel-state st0 cmd priv (:retransmit-fn opts))
 
           :hub.msg/handle-p2p-connection-failure
-          {:state (handle-p2p-connection-failure st0 (:session-id event) (:error event))}
+          [(handle-p2p-connection-failure st0 (:session-id event) (:error event)) []]
 
           :hub.msg/invalidate-stale-p2p-sessions
-          {:state (invalidate-stale-p2p-sessions st0)}
+          [(invalidate-stale-p2p-sessions st0) []]
 
           :hub.msg/detect-relay-broadcast-gap
           (detect-relay-broadcast-gap st0 (:relay-info event) (:enqueue-events-fn opts))
 
-          {:state st0
-           :effects [{:fx/type :fx/diagnose
-                      :code :unknown-messaging-hub-op
-                      :op op}]})
-        [st1 lifted-fx] (fx/lift-result st0 raw-res)
-        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (into lifted-fx diag-fx)]))
+          [st0 [{:fx/type :fx/diagnose
+                 :code :unknown-messaging-hub-op
+                 :op op}]])]
+    (common/finalize-native-hub-step st0 step-res priv op)))
 
 (def mount-messaging-hub
   "Mounted messaging hub reducer at `[:durable :hub/messaging]` via `bitecho.fx/mount`."

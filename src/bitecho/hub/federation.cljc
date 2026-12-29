@@ -76,10 +76,22 @@
           {:mux mux :effs []}
           effects))
 
+(defn- coerce-step-res
+  "Normalizes either a native `[state fx]` tuple or a legacy compat map into `[state fx]`."
+  [res]
+  (if (and (vector? res) (= 2 (count res)))
+    res
+    (let [st (:state res)
+          resp (:response res)
+          envs (or (:net-envelopes res) [])
+          evts (or (:stdout-events res) [])
+          effs (or (:effects res) [])]
+      (common/hub-fx st {:reply resp :envelopes envs :stdout evts :extra effs}))))
+
 (defn route-multiplexed-envelope
   "Routes an incoming wire envelope to the matching registered subnet state machine by :subnet-id.
-   If envelope targets an unregistered subnet, drops fail-closed, increments :unroutable-dropped,
-   and surfaces a counted :diagnose effect (Rule 5)."
+   Returns native `[new-mux fx]`. If envelope targets an unregistered subnet, drops fail-closed,
+   increments :unroutable-dropped, and surfaces a counted :fx/diagnose effect (Rule 5)."
   ([mux envelope privkey-bytes]
    (route-multiplexed-envelope mux envelope privkey-bytes nil))
   ([mux envelope privkey-bytes opts]
@@ -95,9 +107,8 @@
                          "effect" :diagnose
                          "reason" :unroutable-subnet-dropped
                          "subnet" sub-id}]
-         {:mux new-mux
-          :net-envelopes []
-          :stdout-events [diag-event]})
+         [new-mux [(common/stdout-fx diag-event)
+                   {:fx/type :fx/diagnose :code :unroutable-subnet-dropped :reason :unroutable-subnet-dropped :subnet sub-id}]])
        (if (:bitecho.subnet/unified? instance)
          (let [sub-event (or (:event envelope) envelope)
                res (core-subnet/reduce-subnet instance sub-event)
@@ -105,37 +116,31 @@
                handled (handle-multiplexed-anchor-effects (assoc-in mux [:subnets sub-id] (:state res))
                                                           (or (:effects res) [])
                                                           now-ms)]
-           {:mux (:mux handled)
-            :effects (:effs handled)
-            :net-envelopes []
-            :stdout-events []})
+           [(:mux handled) (vec (or (:effs handled) []))])
          (let [wire-fn (:handle-wire-payload opts)
-               res (if (fn? wire-fn)
-                     (wire-fn instance envelope privkey-bytes)
-                     {:state instance
-                      :net-envelopes []
-                      :stdout-events [{"event" "missing-handle-wire-payload-fn"
-                                       "effect" :diagnose
-                                       "reason" :missing-handle-wire-payload-fn
-                                       "subnet" sub-id}]})
+               [inst' fx'] (if (fn? wire-fn)
+                             (coerce-step-res (wire-fn instance envelope privkey-bytes))
+                             [instance [(common/stdout-fx {"event" "missing-handle-wire-payload-fn"
+                                                           "effect" :diagnose
+                                                           "reason" :missing-handle-wire-payload-fn
+                                                           "subnet" sub-id})
+                                        {:fx/type :fx/diagnose :code :missing-handle-wire-payload-fn :reason :missing-handle-wire-payload-fn :subnet sub-id}]])
                old-mismatch (or (get-in instance [:diagnostics :subnet-mismatch-dropped])
                                 (:subnet-mismatch-dropped instance)
                                 0)
-               new-mismatch (or (get-in (:state res) [:diagnostics :subnet-mismatch-dropped])
-                                (:subnet-mismatch-dropped (:state res))
+               new-mismatch (or (get-in inst' [:diagnostics :subnet-mismatch-dropped])
+                                (:subnet-mismatch-dropped inst')
                                 0)
                delta (max 0 (- (long new-mismatch) (long old-mismatch)))
                new-mux (-> mux
-                           (assoc-in [:subnets sub-id] (:state res))
+                           (assoc-in [:subnets sub-id] inst')
                            (cond-> (pos? delta)
                              (common/bump-diag :subnet-mismatch-dropped delta)))]
-           {:mux new-mux
-            :net-envelopes (or (:net-envelopes res) [])
-            :stdout-events (or (:stdout-events res) [])}))))))
+           [new-mux (vec (or fx' []))]))))))
 
 (defn dispatch-multiplexed-command
   "Dispatches a command map to a specific subnet instance in the multiplexer.
-   Tags outgoing network envelopes with the instance's :subnet-id."
+   Returns native `[new-mux fx]` and tags outgoing network envelopes with the instance's :subnet-id."
   ([mux subnet-id cmd-map privkey-bytes]
    (dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes nil))
   ([mux subnet-id cmd-map privkey-bytes opts]
@@ -146,43 +151,35 @@
                          "global"))
          instance (get-in mux [:subnets sub-id])]
      (if-not instance
-       {:mux mux
-        :response {"ok" false "error" "subnet-not-found" "subnet" sub-id}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok mux {"ok" false "error" "subnet-not-found" "subnet" sub-id})
        (if (:bitecho.subnet/unified? instance)
          (let [now-ms (long (or (:now-ms cmd-map) 0))
                res (core-subnet/reduce-subnet instance cmd-map)
                handled (handle-multiplexed-anchor-effects (assoc-in mux [:subnets sub-id] (:state res))
                                                           (or (:effects res) [])
-                                                          now-ms)]
-           {:mux (:mux handled)
-            :response (if (:applied? res)
-                        (cond-> {"ok" true "subnet" sub-id}
-                          (:anchor res) (assoc "anchor" (:anchor res)))
-                        (if (= :epoch-tick (:type cmd-map))
-                          {"ok" true "subnet" sub-id "unchanged" true}
-                          {"ok" false "error" (str (:error res)) "subnet" sub-id}))
-            :effects (:effs handled)
-            :net-envelopes []
-            :stdout-events []})
+                                                          now-ms)
+               resp (if (:applied? res)
+                      (cond-> {"ok" true "subnet" sub-id}
+                        (:anchor res) (assoc "anchor" (:anchor res)))
+                      (if (= :epoch-tick (:type cmd-map))
+                        {"ok" true "subnet" sub-id "unchanged" true}
+                        {"ok" false "error" (str (:error res)) "subnet" sub-id}))]
+           (common/hub-ok (:mux handled) resp (:effs handled)))
          (let [cmd-fn (:handle-command opts)
-               res (if (fn? cmd-fn)
-                     (cmd-fn instance cmd-map privkey-bytes)
-                     {:state instance
-                      :response {"ok" false "error" "missing-handle-command-fn" "subnet" sub-id}
-                      :net-envelopes []
-                      :stdout-events []})
-               tagged-envs (mapv (fn [e]
-                                   (cond-> e
-                                     (or (nil? (:subnet-id e)) (= (:subnet-id e) "global"))
-                                     (assoc :subnet-id sub-id)))
-                                 (or (:net-envelopes res) []))
-               new-mux (assoc-in mux [:subnets sub-id] (:state res))]
-           {:mux new-mux
-            :response (:response res)
-            :net-envelopes tagged-envs
-            :stdout-events (or (:stdout-events res) [])}))))))
+               [inst' fx'] (if (fn? cmd-fn)
+                             (coerce-step-res (cmd-fn instance cmd-map privkey-bytes))
+                             (common/hub-ok instance {"ok" false "error" "missing-handle-command-fn" "subnet" sub-id}))
+               tagged-fx (mapv (fn [f]
+                                 (if (and (= :fx/send (:fx/type f))
+                                          (= :net-envelope (:op f))
+                                          (map? (:envelope f))
+                                          (or (nil? (:subnet-id (:envelope f)))
+                                              (= "global" (:subnet-id (:envelope f)))))
+                                   (assoc-in f [:envelope :subnet-id] sub-id)
+                                   f))
+                               fx')
+               new-mux (assoc-in mux [:subnets sub-id] inst')]
+           [new-mux tagged-fx]))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Authority-Signed Bootstrap & Domain Discovery (Milestone 12 - Step 12B)
@@ -482,24 +479,24 @@
                       :subnet-id "beta-subnet"
                       :agent-pubkey pub-a
                       :event {:type :tick :epoch current-epoch}}
-           routed-res (route-multiplexed-envelope mux env-for-b (:private-key kp-b) {:handle-wire-payload handle-wire-payload})
+           [routed-mux _] (route-multiplexed-envelope mux env-for-b (:private-key kp-b) {:handle-wire-payload handle-wire-payload})
         ;; Attempt to route envelope targeting unknown-subnet (fail-closed, Rule 5)
            env-unroutable {:protocol-version common/current-wire-version
                            :wire-format common/current-wire-format
                            :subnet-id "unknown-subnet"
                            :event {:type :tick}}
-           unroutable-res (route-multiplexed-envelope (:mux routed-res) env-unroutable (:private-key kp-a) {:handle-wire-payload handle-wire-payload})]
+           [unroutable-mux _] (route-multiplexed-envelope routed-mux env-unroutable (:private-key kp-a) {:handle-wire-payload handle-wire-payload})]
        {:ok? (and (:ok? v-a) (:ok? v-b)
                   (:ok? fed-a) (:ok? fed-b)
                   (:ok? parsed-ad)
-                  (= 1 (get-in unroutable-res [:mux :diagnostics :unroutable-dropped])))
+                  (= 1 (get-in unroutable-mux [:diagnostics :unroutable-dropped])))
         :domain-a domain-a
         :domain-b domain-b
         :domain-a-verified? (:ok? v-a)
         :domain-b-verified? (:ok? v-b)
         :advertisement-verified? (:ok? parsed-ad)
         :inter-subnet-routed? true
-        :unroutable-dropped (get-in unroutable-res [:mux :diagnostics :unroutable-dropped])
+        :unroutable-dropped (get-in unroutable-mux [:diagnostics :unroutable-dropped])
         :verified? true}))))
 
 ;; -----------------------------------------------------------------------------

@@ -3471,7 +3471,7 @@
                      :epoch 10
                      :signal-seq 9
                      :signature sig}
-          res (hub-msg/handle-wire-p2p-offer st-alice offer-msg (:privkey-bytes alice))]
+          res (env2-h/native->compat (hub-msg/handle-wire-p2p-offer st-alice offer-msg (:privkey-bytes alice)))]
       ;; Connected state preserved
       (is (= :open (get-in (:state res) [:sessions sid :p2p :phase])))
       (is (true? (get-in (:state res) [:sessions sid :p2p :connected?])))

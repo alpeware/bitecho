@@ -18,7 +18,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.cli :as cli]
             [bitecho.state.root :as root]
@@ -358,7 +357,7 @@
           big-doc {:cfg (apply str (repeat 250 "config-")) :count 1 :tags #{"init"}}
           prep0 (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep0)))
-          com0 (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep0) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+          com0 (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep0) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
           _ (is (true? (:ok? com0)))
           st1 (:state com0)
           ;; Swap! move on the same slot without needing explicit :seq
@@ -366,7 +365,7 @@
           prep1 (hub-dispatch/prepare-storage-put st1 {"cmd" "storage-put" "slot" "cfg" "mode" "swap" "data" doc2 "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep1)))
           _ (is (= :delta (get-in prep1 [:publish-intent :mode])))
-          com1 (hub-storage/commit-storage-put-outcome st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+          com1 (hub-dispatch/commit-storage-put-compat st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
           _ (is (true? (:ok? com1)))
           st2 (:state com1)
           ;; Simulate cold cache hydration after strip-sensitive-keys drops inline blobs & read-cache
@@ -392,7 +391,7 @@
       ;; Live BIP-034 clj-datalog read-index tracks delta scalars on swap! and retracts on reset!
       (let [idx-delta (first (read-index/query-pointers (:read-index st2) {:kind :storage :subnet "devnet"}))
             prep-rst (hub-dispatch/prepare-storage-put st2 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" (assoc doc2 :count 3) "burn" 0} priv "devnet")
-            com-rst (hub-storage/commit-storage-put-outcome st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+            com-rst (hub-dispatch/commit-storage-put-compat st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
             st3 (:state com-rst)
             idx-full (first (read-index/query-pointers (:read-index st3) {:kind :storage :subnet "devnet"}))]
         (is (= :delta (:pointer/mode idx-delta)))
@@ -413,7 +412,7 @@
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           ;; C1: failed commit-storage-put-outcome returns integer seq, never fn object
           prep-fail (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "err" "mode" "reset" "data" {:x 1} "burn" 0} priv "devnet")
-          com-fail (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"})]
+          com-fail (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"})]
       (is (false? (:ok? com-fail)))
       (is (integer? (get-in com-fail [:response "seq"])))
       (is (= 1 (get-in com-fail [:response "seq"]))))
@@ -488,7 +487,7 @@
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           big-doc {:cfg (apply str (repeat 200 "z-")) :v 1}
           p0 (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cold" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
-          st1 (:state (hub-storage/commit-storage-put-outcome st0 (:publish-intent p0) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
+          st1 (:state (hub-dispatch/commit-storage-put-compat st0 (:publish-intent p0) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
           st-cold (hub-pers/strip-sensitive-keys st1)]
       (is (= [(:cid (:publish-intent p0))]
              (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "swap" "subnet_id" "devnet"})))

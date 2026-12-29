@@ -317,7 +317,7 @@
     (let [kp (test-keypair) pk (env2-h/kp->pk-hex kp)
           state {:pubkey pk :network-uri "devnet.bitecho.org" :sessions {"sid-1" {:session-id "sid-1" :phase :offered}}}
           mismatched-accept {:type :channel-accept :session-id "sid-1" :network-uri "other.network.org" :callee pk}
-          res (hub-session/handle-wire-accept state mismatched-accept (env2-h/kp->sk kp))]
+          res (env2-h/native->compat (hub-session/handle-wire-accept state mismatched-accept (env2-h/kp->sk kp)))]
       (is (pos? (long (get-in (:state res) [:diagnostics :cross-network-accept-rejected] 0))))))
 
   (testing "handle-wire-offer rejects unscoped global offer on devnet.bitecho.org by default"
@@ -340,10 +340,10 @@
                          (assoc base :offer-hash oh :signature sig :bitecho/type :channel-offer))
           state (-> (hub-pers/init-light-state callee-id {:epoch 1})
                     (assoc :network-uri "devnet.bitecho.org"))
-          res (hub-session/handle-wire-offer state global-offer (env2-h/kp->sk kp))]
+          res (env2-h/native->compat (hub-session/handle-wire-offer state global-offer (env2-h/kp->sk kp)))]
       (is (empty? (get-in res [:state :pending-offers])) "Unscoped global offer rejected by default on devnet")
       (let [state-allow (assoc state :allow-legacy-global-offers? true)
-            res-allow (hub-session/handle-wire-offer state-allow global-offer (env2-h/kp->sk kp))]
+            res-allow (env2-h/native->compat (hub-session/handle-wire-offer state-allow global-offer (env2-h/kp->sk kp)))]
         (is (= 1 (count (get-in res-allow [:state :pending-offers]))) "Accepted when allow-legacy-global-offers? is true"))))
 
   (testing "parse-p2p-candidate parses HTTPS relay candidate as zero-burn transport and dial-p2p-peer! connects over HTTPS relay leg (F-D29-3)"

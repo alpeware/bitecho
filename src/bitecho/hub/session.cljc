@@ -75,23 +75,19 @@
          known-nodes (keys (get-in state [:bootstrap :nodes]))
          nodes (if explicit-nodes (mapv keyword explicit-nodes) (vec known-nodes))]
      (if (and explicit-nodes (or (empty? known-nodes) (not-every? (set known-nodes) nodes)))
-       {:state state
-        :response {"ok" false "error" "unknown-home-node"}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "unknown-home-node"})
        (let [candidate-maps (mapv (fn [cid] {:node-id cid :responsive? true :latency-ms 10 :price p-b}) nodes)
              hs (rendezvous/register-home-set candidate-maps p-b p-b-max)
              my-pub (:pubkey state)
              ice-ufrag (get-in state [:ice-creds :ufrag])
              ice-pwd (get-in state [:ice-creds :pwd])]
-         {:state (assoc state :home-set (:home-nodes hs))
-          :response {"ok" true
-                     "status" (name (:status hs :ok))
-                     "price" (:price hs p-b)
-                     "home_nodes" (mapv #(name (or (:node-id %) %)) (:home-nodes hs))}
-          :net-envelopes [(build-home-set-envelope my-pub privkey-bytes nodes p-b (:epoch state) ice-ufrag ice-pwd opts)
-                          (build-home-set-envelope my-pub privkey-bytes nodes p-b nil ice-ufrag ice-pwd opts)]
-          :stdout-events []})))))
+         (common/hub-fx (assoc state :home-set (:home-nodes hs))
+                        {:reply {"ok" true
+                                 "status" (name (:status hs :ok))
+                                 "price" (:price hs p-b)
+                                 "home_nodes" (mapv #(name (or (:node-id %) %)) (:home-nodes hs))}
+                         :envelopes [(build-home-set-envelope my-pub privkey-bytes nodes p-b (:epoch state) ice-ufrag ice-pwd opts)
+                                     (build-home-set-envelope my-pub privkey-bytes nodes p-b nil ice-ufrag ice-pwd opts)]}))))))
 
 (defn resolve-offer-network-uri
   "Pure BIP-040 Wave B2 (`F-D26-2`) helper ensuring newly constructed offers NEVER omit `:network-uri`."
@@ -221,10 +217,7 @@
         price-val (when (some? raw-price) (common/parse-long-safe raw-price :invalid))]
     (if (or (and (some? raw-min-burn) (or (= min-burn-val :invalid) (< min-burn-val 0)))
             (and (some? raw-price) (or (= price-val :invalid) (< price-val 0))))
-      {:state state
-       :response {"ok" false "error" "invalid-policy-numeric"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "invalid-policy-numeric"})
       (let [allowlist-raw (or (get cmd-map "allowlist") (:allowlist cmd-map))
             allowlist-resolved (when (some? allowlist-raw)
                                  (let [items (cond (sequential? allowlist-raw) allowlist-raw
@@ -256,15 +249,13 @@
                           (some? home-node-val) (assoc :home-node home-node-val)
                           (some? auto-accept-val) (assoc :auto-accept? auto-accept-val))
             new-state (assoc state :rendezvous-policy updated-pol)]
-        {:state new-state
-         :response {"ok" true
-                    "rendezvous_policy" {"min_burn" (:min-burn updated-pol)
-                                         "price" (:price updated-pol)
-                                         "allowlist" (vec (sort (:allowlist updated-pol #{})))
-                                         "home_node" (:home-node updated-pol)
-                                         "auto_accept" (:auto-accept? updated-pol)}}
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok new-state
+                       {"ok" true
+                        "rendezvous_policy" {"min_burn" (:min-burn updated-pol)
+                                             "price" (:price updated-pol)
+                                             "allowlist" (vec (sort (:allowlist updated-pol #{})))
+                                             "home_node" (:home-node updated-pol)
+                                             "auto_accept" (:auto-accept? updated-pol)}})))))
 
 (defn- rendezvous-classical-suites
   "Filters advertised crypto suites to classical v1 suites for the 2-phase rendezvous
@@ -284,10 +275,7 @@
                           (:callee cmd-map) (:to cmd-map))
         resolved (common/resolve-counterparty state callee-target)]
     (if-not (:ok? resolved)
-      {:state state
-       :response {"ok" false "error" (:error resolved)}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error resolved)})
       (let [econ? (get state :economy-enabled? true)
             floor (common/effective-signaling-burn-floor state)
             default-burn (if econ? (max floor 500) 0)
@@ -295,16 +283,10 @@
             parsed-burn (if (some? raw-burn) (common/parse-long-safe raw-burn :invalid) default-burn)]
         (cond
           (or (= parsed-burn :invalid) (neg? parsed-burn))
-          {:state state
-           :response {"ok" false "error" "invalid-burn"}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state {"ok" false "error" "invalid-burn"})
 
           (and (pos? floor) (< parsed-burn floor))
-          {:state state
-           :response {"ok" false "error" "burn-below-floor"}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state {"ok" false "error" "burn-below-floor"})
 
           :else
           (let [callee (:pubkey resolved)
@@ -380,16 +362,15 @@
                 new-state (-> state
                               (assoc-in [:outbound-rendezvous offer-hash] outbound-entry)
                               (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))]
-            {:state new-state
-             :response (cond-> {"ok" true
-                                "offer_hash" offer-hash
-                                "session_id" session-id
-                                "caller" caller
-                                "callee" callee
-                                "burn" burn-amt}
-                         pname (assoc "callee_petname" pname "peer_petname" pname))
-             :net-envelopes [gossip-env]
-             :stdout-events []}))))))
+            (common/hub-fx new-state
+                           {:reply (cond-> {"ok" true
+                                            "offer_hash" offer-hash
+                                            "session_id" session-id
+                                            "caller" caller
+                                            "callee" callee
+                                            "burn" burn-amt}
+                                     pname (assoc "callee_petname" pname "peer_petname" pname))
+                            :envelopes [gossip-env]})))))))
 
 (defn- callee-issue-rendezvous-ack
   "Pure helper for Callee accepting an offer header, signing a DeliveryAck voucher,
@@ -455,7 +436,7 @@
      :callee-x25519 callee-x25519-pub
      :next-seq next-seq
      :cumulative-debit cumulative-debit
-     :net-envelopes [gossip-env]}))
+     :envelopes [gossip-env]}))
 
 (defn exec-rendezvous-accept
   "Explicit Callee accept command for a pending rendezvous offer header."
@@ -477,23 +458,19 @@
                                    (:pending-rendezvous state))))
                          :else nil)]
     (if-not pending-header
-      {:state state
-       :response {"ok" false "error" "rendezvous-offer-not-found"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "rendezvous-offer-not-found"})
       (let [ack-res (callee-issue-rendezvous-ack state pending-header privkey-bytes)
             caller (:caller pending-header)
             caller-pname (common/pubkey->petname state caller)]
-        {:state (:state ack-res)
-         :response (cond-> {"ok" true
-                            "offer_hash" (:offer-hash pending-header)
-                            "caller" caller
-                            "callee" (:callee pending-header)
-                            "seq" (:next-seq ack-res)
-                            "cumulative_debit" (:cumulative-debit ack-res)}
-                     caller-pname (assoc "caller_petname" caller-pname "peer_petname" caller-pname))
-         :net-envelopes (:net-envelopes ack-res)
-         :stdout-events []}))))
+        (common/hub-fx (:state ack-res)
+                       {:reply (cond-> {"ok" true
+                                        "offer_hash" (:offer-hash pending-header)
+                                        "caller" caller
+                                        "callee" (:callee pending-header)
+                                        "seq" (:next-seq ack-res)
+                                        "cumulative_debit" (:cumulative-debit ack-res)}
+                                 caller-pname (assoc "caller_petname" caller-pname "peer_petname" caller-pname))
+                        :envelopes (:envelopes ack-res)})))))
 
 (defn exec-offer
   "Creates a signed sealed-channel offer (classical X25519 or PQC hybrid ML-KEM-768)."
@@ -503,10 +480,7 @@
    (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :active)]
      (cond
        (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-       {:state state
-        :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
        :else
        (let [callee-target (or (when (and (string? resolved-sid) (get-in state [:sessions resolved-sid]))
@@ -515,10 +489,7 @@
                                (:callee cmd-map) (:peer cmd-map) (:to cmd-map))
              resolved (common/resolve-counterparty state callee-target)]
          (if-not (:ok? resolved)
-           {:state state
-            :response {"ok" false "error" (:error resolved)}
-            :net-envelopes []
-            :stdout-events []}
+           (common/hub-ok state {"ok" false "error" (:error resolved)})
            (let [raw-price (or (get cmd-map "price") (:price cmd-map))
                  raw-burn (or (get cmd-map "burn") (:burn cmd-map))
                  burn-floor (common/effective-signaling-burn-floor state)
@@ -527,16 +498,10 @@
              (cond
                (or (= parsed-price :invalid) (< parsed-price 0)
                    (= parsed-burn :invalid) (< parsed-burn 0))
-               {:state state
-                :response {"ok" false "error" "invalid-numeric-parameter"}
-                :net-envelopes []
-                :stdout-events []}
+               (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
 
                (and (pos? burn-floor) (< (long parsed-burn) burn-floor))
-               {:state state
-                :response {"ok" false "error" "burn-below-floor" "required_floor" burn-floor}
-                :net-envelopes []
-                :stdout-events []}
+               (common/hub-ok state {"ok" false "error" "burn-below-floor" "required_floor" burn-floor})
 
                :else
                (let [callee (:pubkey resolved)
@@ -575,19 +540,18 @@
                                :shortfall shortfall
                                :gross-amount gross-amt
                                :estimated-net-credit net-credit}]
-                     {:state (common/bump-diag (:state draw) :faucet-draw-submitted-retry-after-sync)
-                      :response {"ok" false
-                                 "error" "faucet-draw-submitted-retry-after-sync"
-                                 "faucet_draw_submitted" true
-                                 "retry_after_sync" true
-                                 "faucet_dac_id" (:dac-id faucet-rec)
-                                 "faucet_vault_id" (:vault-id faucet-rec)
-                                 "shortfall" shortfall
-                                 "gross_amount" gross-amt
-                                 "estimated_net_credit" net-credit}
-                      :effects [diag]
-                      :net-envelopes [(:envelope draw)]
-                      :stdout-events []})
+                     (common/hub-fx (common/bump-diag (:state draw) :faucet-draw-submitted-retry-after-sync)
+                                    {:reply {"ok" false
+                                             "error" "faucet-draw-submitted-retry-after-sync"
+                                             "faucet_draw_submitted" true
+                                             "retry_after_sync" true
+                                             "faucet_dac_id" (:dac-id faucet-rec)
+                                             "faucet_vault_id" (:vault-id faucet-rec)
+                                             "shortfall" shortfall
+                                             "gross_amount" gross-amt
+                                             "estimated_net_credit" net-credit}
+                                     :envelopes [(:envelope draw)]
+                                     :extra [diag]}))
 
                    needs-faucet?
                    (let [diag {:fx/type :fx/diagnose
@@ -596,16 +560,14 @@
                                :spendable spendable
                                :shortfall shortfall
                                :required-gross-draw gross-amt}]
-                     {:state (common/bump-diag state :insufficient-funds)
-                      :response {"ok" false
-                                 "error" "insufficient-funds"
-                                 "required_burn" burn-amt
-                                 "spendable" spendable
-                                 "shortfall" shortfall
-                                 "required_gross_draw" gross-amt}
-                      :effects [diag]
-                      :net-envelopes []
-                      :stdout-events []})
+                     (common/hub-ok (common/bump-diag state :insufficient-funds)
+                                    {"ok" false
+                                     "error" "insufficient-funds"
+                                     "required_burn" burn-amt
+                                     "spendable" spendable
+                                     "shortfall" shortfall
+                                     "required_gross_draw" gross-amt}
+                                    [diag]))
 
                    :else
                    (let [epoch (:epoch state)
@@ -663,10 +625,8 @@
                                             (basalt/bytes->hex (crypto/sign privkey-bytes
                                                                             (fressian/utf8->bytes (str offer-hash "|" caller-mlkem-ek)))))]
                      (if (and hybrid-offered? (not (:ok? kem-kp)))
-                       {:state (common/bump-diag state :pqc-offer-kem-invalid)
-                        :response {"ok" false "error" "pqc-kem-keygen-failed"}
-                        :net-envelopes []
-                        :stdout-events []}
+                       (common/hub-ok (common/bump-diag state :pqc-offer-kem-invalid)
+                                      {"ok" false "error" "pqc-kem-keygen-failed"})
                        (let [offer-payload (cond-> {:protocol-version common/current-wire-version
                                                     :wire-format common/current-wire-format
                                                     :subnet-id sub-id
@@ -720,16 +680,15 @@
                                                    (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
                                          (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
                                          (update-in [:account :spendable] - burn-amt))]
-                         {:state new-state
-                          :response (cond-> {"ok" true
-                                             "session_id" session-id
-                                             "state" "offered"
-                                             "callee" callee
-                                             "price" price
-                                             "burn" burn-amt}
-                                      pname (assoc "callee_petname" pname "peer_petname" pname))
-                          :net-envelopes [header-env gossip-env]
-                          :stdout-events []})))))))))))))
+                         (common/hub-fx new-state
+                                        {:reply (cond-> {"ok" true
+                                                         "session_id" session-id
+                                                         "state" "offered"
+                                                         "callee" callee
+                                                         "price" price
+                                                         "burn" burn-amt}
+                                                  pname (assoc "callee_petname" pname "peer_petname" pname))
+                                         :envelopes [header-env gossip-env]}))))))))))))))
 
 (defn exec-accept
   "Accepts a pending sealed-channel offer and derives session keys."
@@ -737,13 +696,11 @@
   (let [session-id (resolve-accept-session-id state cmd-map)]
     (cond
       (contains? (:sessions state) session-id)
-      {:state (update state :pending-offers dissoc session-id)
-       :response {"ok" false "error" "session-already-exists"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok (update state :pending-offers dissoc session-id)
+                     {"ok" false "error" "session-already-exists"})
 
       (not (get-in state [:pending-offers session-id]))
-      {:state state :response {"ok" false "error" "offer-not-found"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "offer-not-found"})
 
       :else
       (let [offer (get-in state [:pending-offers session-id])
@@ -764,12 +721,9 @@
                              (when-not require-pqc? sealed/suite-v1-chacha20poly1305))
             hybrid-selected? (and (some? selected-suite) (sealed/hybrid-suite? selected-suite))]
         (if (and require-pqc? (not hybrid-selected?))
-          {:ok? false
-           :state (common/bump-diag state :pqc-suite-required-rejected)
-           :response {"ok" false "error" "pqc-suite-required" "session_id" session-id}
-           :effects [{:fx/type :fx/diagnose :reason :pqc-suite-required :session-id session-id}]
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :pqc-suite-required-rejected)
+                         {"ok" false "error" "pqc-suite-required" "session_id" session-id}
+                         [{:fx/type :fx/diagnose :reason :pqc-suite-required :session-id session-id}])
           (let [kp-resp (sealed/generate-x25519-keypair)
                 caller-eph (basalt/hex->bytes (:caller-ephemeral-pub offer))
                 kem-enc (when hybrid-selected?
@@ -786,10 +740,8 @@
                            (let [shared-sec (sealed/x25519-shared-secret (:private kp-resp) caller-eph)]
                              (assoc (sealed/derive-channel-keys shared-sec session-id :responder) :ok? true)))]
             (if-not (:ok? keys-res)
-              {:state (common/bump-diag state :pqc-accept-kem-failed)
-               :response {"ok" false "error" "pqc-accept-kem-failed"}
-               :net-envelopes []
-               :stdout-events []}
+              (common/hub-ok (common/bump-diag state :pqc-accept-kem-failed)
+                             {"ok" false "error" "pqc-accept-kem-failed"})
               (let [keys keys-res
                     callee-mlkem-ct (when hybrid-selected?
                                       (basalt/bytes->hex (:ciphertext kem-enc)))
@@ -862,12 +814,12 @@
                                   (assoc-in [:sessions session-id] session-entry))
                     event (cond-> {"event" "channel-opened" "session_id" session-id "peer" caller}
                             caller-pname (assoc "peer_petname" caller-pname))]
-                {:state new-state
-                 :response (cond-> {"ok" true "session_id" session-id "state" "open" "peer" caller
-                                    "selected_suite" selected-suite}
-                             caller-pname (assoc "peer_petname" caller-pname))
-                 :net-envelopes [gossip-env]
-                 :stdout-events [event]}))))))))
+                (common/hub-fx new-state
+                               {:reply (cond-> {"ok" true "session_id" session-id "state" "open" "peer" caller
+                                                "selected_suite" selected-suite}
+                                         caller-pname (assoc "peer_petname" caller-pname))
+                                :envelopes [gossip-env]
+                                :stdout [event]})))))))))
 
 (defn- effective-session-wire-epoch [state session] (or (:epoch session) (:epoch state) 0))
 
@@ -877,16 +829,16 @@
   (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :open)]
     (cond
       (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-      {:state state :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
       (nil? resolved-sid)
-      {:state state :response {"ok" false "error" "session-not-open"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "session-not-open"})
 
       :else
       (let [session-id resolved-sid
             session (get-in state [:sessions session-id])]
         (if-not (and session (= "open" (:state session)))
-          {:state state :response {"ok" false "error" "session-not-open"} :net-envelopes [] :stdout-events []}
+          (common/hub-ok state {"ok" false "error" "session-not-open"})
           (let [sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id session) (:subnet-id state) "global"))
                 transport (str (or (get cmd-map "transport") (:transport cmd-map) "udp"))
                 explicit-cands-val (or (get cmd-map "candidates") (:candidates cmd-map)
@@ -923,13 +875,13 @@
                 parsed-burn (if (some? raw-burn) (common/parse-long-safe raw-burn :invalid) nil)]
             (cond
               (= parsed-burn :invalid)
-              {:state state :response {"ok" false "error" "invalid-numeric-parameter"} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
 
               (and (number? parsed-burn) (neg? (long parsed-burn)))
-              {:state state :response {"ok" false "error" "invalid-numeric-parameter"} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
 
               (and (not p2p-open?) (number? parsed-burn) (pos? burn-floor) (< (long parsed-burn) burn-floor))
-              {:state state :response {"ok" false "error" "burn-below-floor" "required_floor" burn-floor} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "burn-below-floor" "required_floor" burn-floor})
 
               :else
               (let [burn-amt (cond
@@ -977,17 +929,16 @@
                     new-state (-> state
                                   (assoc-in [:sessions session-id :p2p] p2p-entry)
                                   (assoc-in [:sessions session-id :p2p-meta] p2p-meta))]
-                {:state new-state
-                 :response {"ok" true
-                            "session_id" session-id
-                            "peer" (:peer session)
-                            "transport" transport
-                            "candidates" candidates
-                            "phase" "offered"
-                            "connected" false
-                            "burn" (long burn-amt)}
-                 :net-envelopes [env]
-                 :stdout-events []}))))))))
+                (common/hub-fx new-state
+                               {:reply {"ok" true
+                                        "session_id" session-id
+                                        "peer" (:peer session)
+                                        "transport" transport
+                                        "candidates" candidates
+                                        "phase" "offered"
+                                        "connected" false
+                                        "burn" (long burn-amt)}
+                                :envelopes [env]})))))))))
 
 (defn exec-p2p-answer
   "Answers a peer P2P signaling offer and computes filtered remote dial candidates."
@@ -995,16 +946,16 @@
   (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :open)]
     (cond
       (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-      {:state state :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
       (nil? resolved-sid)
-      {:state state :response {"ok" false "error" "session-not-open"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "session-not-open"})
 
       :else
       (let [session-id resolved-sid
             session (get-in state [:sessions session-id])]
         (if-not (and session (= "open" (:state session)))
-          {:state state :response {"ok" false "error" "session-not-open"} :net-envelopes [] :stdout-events []}
+          (common/hub-ok state {"ok" false "error" "session-not-open"})
           (let [sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id session) (:subnet-id state) "global"))
                 transport (str (or (get cmd-map "transport") (:transport cmd-map) (get-in session [:p2p :remote-transport]) "udp"))
                 explicit-cands-val (or (get cmd-map "candidates") (:candidates cmd-map)
@@ -1052,13 +1003,13 @@
                 parsed-burn (if (some? raw-burn) (common/parse-long-safe raw-burn :invalid) nil)]
             (cond
               (= parsed-burn :invalid)
-              {:state state :response {"ok" false "error" "invalid-numeric-parameter"} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
 
               (and (number? parsed-burn) (neg? (long parsed-burn)))
-              {:state state :response {"ok" false "error" "invalid-numeric-parameter"} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "invalid-numeric-parameter"})
 
               (and (not p2p-open?) (number? parsed-burn) (pos? burn-floor) (< (long parsed-burn) burn-floor))
-              {:state state :response {"ok" false "error" "burn-below-floor" "required_floor" burn-floor} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "burn-below-floor" "required_floor" burn-floor})
 
               :else
               (let [burn-amt (cond
@@ -1153,18 +1104,17 @@
                                 :remote-ice-ufrag remote-ufrag
                                 :remote-ice-pwd remote-pwd
                                 :remote-fingerprint remote-fp})]
-                {:state new-state
-                 :response {"ok" true
-                            "session_id" session-id
-                            "peer" (:peer session)
-                            "transport" transport
-                            "candidates" candidates
-                            "phase" (if p2p-open? "open" "connecting")
-                            "connected" (if p2p-open? true false)
-                            "burn" (long burn-amt)}
-                 :net-envelopes [env]
-                 :stdout-events []
-                 :effects (if p2p-dial [(common/stream-dial-fx p2p-dial)] [])}))))))))
+                (common/hub-fx new-state
+                               {:reply {"ok" true
+                                        "session_id" session-id
+                                        "peer" (:peer session)
+                                        "transport" transport
+                                        "candidates" candidates
+                                        "phase" (if p2p-open? "open" "connecting")
+                                        "connected" (if p2p-open? true false)
+                                        "burn" (long burn-amt)}
+                                :envelopes [env]
+                                :extra (when p2p-dial [(common/stream-dial-fx p2p-dial)])})))))))))
 
 (def eviction-reasons
   "Closed enum of Pillar 2 outbox eviction reasons."
@@ -1206,10 +1156,10 @@
          all-disconnected? (and (false? (:connected? state)) (not p2p-open?))]
      (cond
        (not sess)
-       {:state state :net-envelopes [] :stdout-events [] :count 0}
+       (common/hub-ok state {"count" 0})
 
        all-disconnected?
-       {:state state :net-envelopes [] :stdout-events [] :count 0 :paused? true}
+       (common/hub-ok state {"count" 0 "paused" true})
 
        :else
        (let [outbox-raw (get sess :outbox {})
@@ -1331,10 +1281,10 @@
                            st'' all-events
                            (when (and (number? now-ms) (pos? (long now-ms))) (long now-ms))))
                         st'')]
-         {:state st-final
-          :net-envelopes (vec (remove nil? (:retransmit-envs res)))
-          :stdout-events all-events
-          :count (count (:retransmit-envs res))})))))
+         (common/hub-fx st-final
+                        {:reply {"count" (count (:retransmit-envs res))}
+                         :envelopes (vec (remove nil? (:retransmit-envs res)))
+                         :stdout all-events}))))))
 
 (defn exec-retransmit-outbox
   "Retransmits unacknowledged outbox envelopes for a target session."
@@ -1348,18 +1298,17 @@
          rto-ms (long (or (:rto-ms cmd-map) (get cmd-map "rto_ms") 0))]
      (cond
        (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-       {:state state :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
        (nil? resolved-sid)
-       {:state state :response {"ok" false "error" "session-not-found"} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "session-not-found"})
 
        :else
        (let [sid resolved-sid
-             res (retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes opts)]
-         {:state (:state res)
-          :response {"ok" true "session_id" sid "retransmitted_count" (:count res)}
-          :net-envelopes (:net-envelopes res)
-          :stdout-events (:stdout-events res)})))))
+             [st1 fx1] (retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes opts)
+             cnt (long (or (get (common/fx-reply fx1) "count") 0))
+             non-reply (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) fx1)]
+         (common/hub-ok st1 {"ok" true "session_id" sid "retransmitted_count" cnt} non-reply))))))
 
 (defn prepare-send
   "Pure two-phase sealed send preparation (BIP-020 Catch 1).
@@ -1370,24 +1319,17 @@
   (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :open)]
     (cond
       (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-      {:ok? false
-       :state state
-       :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)
-                  "mesh_submitted" false "p2p" false "peers_targeted" 0}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)
+                            "mesh_submitted" false "p2p" false "peers_targeted" 0})
 
       (nil? resolved-sid)
       (let [err (errors/canonical-error :session-not-open {:reason "no-open-session"})
             st-err (-> state
                        (record-eviction :session-not-open {:ts-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))})
                        (errors/record-error-diagnostic err))]
-        {:ok? false
-         :state st-err
-         :response (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
-         :effects [(errors/diagnose-effect err)]
-         :net-envelopes []
-         :stdout-events []})
+        (common/hub-ok st-err
+                       (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
+                       [(errors/diagnose-effect err)]))
 
       :else
       (let [session-id resolved-sid
@@ -1399,12 +1341,9 @@
                            (record-eviction :session-not-open {:session-id session-id
                                                                :ts-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))})
                            (errors/record-error-diagnostic err))]
-            {:ok? false
-             :state st-err
-             :response (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
-             :effects [(errors/diagnose-effect err)]
-             :net-envelopes []
-             :stdout-events []})
+            (common/hub-ok st-err
+                           (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
+                           [(errors/diagnose-effect err)]))
 
           (true? (:quarantined? session))
           (let [err (errors/canonical-error :session-quarantined
@@ -1414,41 +1353,32 @@
                                              :quarantine_reason (name (or (:quarantine-reason session)
                                                                           :stale-backup-tx-seq-rollback))})
                 st-err (errors/record-error-diagnostic state err)]
-            {:ok? false
-             :state st-err
-             :response (errors/canonical-error->wire err {"session_id" session-id
-                                                          "rekey_required" true
-                                                          "reoffer_recommended" true
-                                                          "mesh_submitted" false
-                                                          "p2p" false
-                                                          "peers_targeted" 0})
-             :effects [(errors/diagnose-effect err)]
-             :net-envelopes []
-             :stdout-events []})
+            (common/hub-ok st-err
+                           (errors/canonical-error->wire err {"session_id" session-id
+                                                              "rekey_required" true
+                                                              "reoffer_recommended" true
+                                                              "mesh_submitted" false
+                                                              "p2p" false
+                                                              "peers_targeted" 0})
+                           [(errors/diagnose-effect err)]))
 
           (or (true? (:tx-tainted? session)) (true? (:rekey-required? session)))
-          {:ok? false
-           :state state
-           :response {"ok" false "error" "session-key-tainted-rollback"
-                      "session_id" session-id
-                      "rekey_required" true
-                      "reoffer_recommended" true
-                      "mesh_submitted" false "p2p" false "peers_targeted" 0}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state
+                         {"ok" false "error" "session-key-tainted-rollback"
+                          "session_id" session-id
+                          "rekey_required" true
+                          "reoffer_recommended" true
+                          "mesh_submitted" false "p2p" false "peers_targeted" 0})
 
           (and (true? (:require-pqc? state))
                (not (sealed/hybrid-suite? (or (:suite session) sealed/suite-v1-chacha20poly1305))))
-          {:ok? false
-           :state (common/bump-diag state :pqc-suite-required-rejected)
-           :response {"ok" false "error" "pqc-suite-required"
-                      "session_id" session-id
-                      "suite" (or (:suite session) sealed/suite-v1-chacha20poly1305)
-                      "mesh_submitted" false "p2p" false "peers_targeted" 0}
-           :effects [{:fx/type :fx/diagnose :reason :pqc-suite-required
-                      :session-id session-id :suite (or (:suite session) sealed/suite-v1-chacha20poly1305)}]
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :pqc-suite-required-rejected)
+                         {"ok" false "error" "pqc-suite-required"
+                          "session_id" session-id
+                          "suite" (or (:suite session) sealed/suite-v1-chacha20poly1305)
+                          "mesh_submitted" false "p2p" false "peers_targeted" 0}
+                         [{:fx/type :fx/diagnose :reason :pqc-suite-required
+                           :session-id session-id :suite (or (:suite session) sealed/suite-v1-chacha20poly1305)}])
 
           :else
           (let [pname (common/pubkey->petname state (:peer session))
@@ -1460,12 +1390,8 @@
                                     (some? payload-hex) (basalt/hex->bytes payload-hex)
                                     :else empty-bytes)]
             (if (zero? (fressian/count-bytes payload-bytes))
-              {:ok? false
-               :state state
-               :response {"ok" false "error" "empty-payload"
-                          "mesh_submitted" false "p2p" false "peers_targeted" 0}
-               :net-envelopes []
-               :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "empty-payload"
+                                    "mesh_submitted" false "p2p" false "peers_targeted" 0})
               (let [raw-live-peers (or (get cmd-map "live_p2p_peers") (:live-p2p-peers cmd-map) (:live_p2p_peers cmd-map))
                     norm-peer (common/normalize-pubkey-hex (:peer session))
                     live-peer-entry (when (map? raw-live-peers)
@@ -1577,25 +1503,24 @@
                                     :p2p-open? p2p-open?
                                     :ts-ms sent-at}
                              pname (assoc :peer-petname pname))]
-                {:ok? true
-                 :state new-state
-                 :effects [(common/fanout-intent-fx intent)]
-                 :response (cond-> {"ok" false
-                                    "pending" true
-                                    "status" "prepared"
-                                    "session_id" session-id
-                                    "seq" seq-num
-                                    "msg_id" msg-id
-                                    "bytes_sent" bytes-sent
-                                    "burn" burn-amt
-                                    "transport" tr-label
-                                    "p2p" false
-                                    "p2p_direct" false
-                                    "mesh_submitted" false
-                                    "peers_targeted" 0}
-                             pname (assoc "peer_petname" pname))
-                 :net-envelopes [gossip-env]
-                 :stdout-events diag-events}))))))))
+                (common/hub-fx new-state
+                               {:reply (cond-> {"ok" false
+                                                "pending" true
+                                                "status" "prepared"
+                                                "session_id" session-id
+                                                "seq" seq-num
+                                                "msg_id" msg-id
+                                                "bytes_sent" bytes-sent
+                                                "burn" burn-amt
+                                                "transport" tr-label
+                                                "p2p" false
+                                                "p2p_direct" false
+                                                "mesh_submitted" false
+                                                "peers_targeted" 0}
+                                         pname (assoc "peer_petname" pname))
+                                :envelopes [gossip-env]
+                                :stdout diag-events
+                                :extra [(common/fanout-intent-fx intent)]})))))))))
 
 (defn commit-delivery-outcome
   "Pure shell-confirmation reducer (BIP-020 Catch 1, Pillar 1 & 2).
@@ -1688,22 +1613,21 @@
                      (some? (:key-epoch intent)) (assoc "key_epoch" (:key-epoch intent))
                      (:suite-id intent) (assoc "suite_id" (:suite-id intent))
                      (not delivered?) (assoc "error" (str err-str)))]
-     {:ok? delivered?
-      :state st1
-      :response base-resp
-      :stdout-events (if diag-evt [diag-evt] [])})))
+     (common/hub-ok st1 base-resp (when diag-evt [(common/stdout-fx diag-evt)])))))
 
 (defn exec-send
   "Prepares an encrypted sealed session message for synchronous command callers."
   [state cmd-map privkey-bytes]
-  (let [prep (prepare-send state cmd-map privkey-bytes)]
-    (if-not (:ok? prep)
-      (dissoc prep :ok?)
-      (assoc (dissoc prep :ok?)
-             :response (assoc (:response prep)
-                              "ok" true
-                              "pending_delivery" true
-                              "p2p" (boolean (:p2p-open? (common/fx-fanout-intent (:effects prep)))))))))
+  (let [[st1 fx1] (prepare-send state cmd-map privkey-bytes)
+        resp (common/fx-reply fx1)]
+    (if-not (true? (get resp "pending"))
+      [st1 fx1]
+      (let [p2p-open? (boolean (:p2p-open? (common/fx-fanout-intent fx1)))
+            new-resp (assoc resp "ok" true "pending_delivery" true "p2p" p2p-open?)]
+        [st1 (mapv #(if (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))
+                      (assoc % :payload new-resp)
+                      %)
+                   fx1)]))))
 
 (defn- parse-optional-nonneg-seq
   "Pure parser for optional `since_seq` inbox filter. Returns `{:ok? true :value nil}` when absent,
@@ -1751,13 +1675,9 @@
          since-res (parse-optional-nonneg-seq cmd-map)]
      (if-not (:ok? since-res)
        (let [st' (common/bump-diag state :inbox-invalid-since-seq)]
-         {:state st'
-          :response {"ok" false
-                     "error" "invalid-since-seq"}
-          :effects [{:fx/type :fx/diagnose
-                     :reason :inbox-invalid-since-seq}]
-          :net-envelopes []
-          :stdout-events []})
+         (common/hub-ok st'
+                        {"ok" false "error" "invalid-since-seq"}
+                        [{:fx/type :fx/diagnose :reason :inbox-invalid-since-seq}]))
        (let [since-seq (:value since-res)
              peek? (boolean (or (get cmd-map "peek") (:peek cmd-map) (true? (get cmd-map :peek))))
              matches-subnet? (fn [entry]
@@ -1819,16 +1739,14 @@
              new-state (if peek?
                          state
                          (assoc state :inbox rem-inbox :broadcast-inbox rem-bcasts))]
-         {:state new-state
-          :response (cond-> {"ok" true
-                             "messages" enriched-msgs
-                             "broadcasts" enriched-bcasts
-                             "pending_offers" enriched-offers
-                             "pending_rendezvous" enriched-rendezvous}
-                      peek? (assoc "peek" true)
-                      (some? since-seq) (assoc "since_seq" since-seq))
-          :net-envelopes []
-          :stdout-events []})))))
+         (common/hub-ok new-state
+                        (cond-> {"ok" true
+                                 "messages" enriched-msgs
+                                 "broadcasts" enriched-bcasts
+                                 "pending_offers" enriched-offers
+                                 "pending_rendezvous" enriched-rendezvous}
+                          peek? (assoc "peek" true)
+                          (some? since-seq) (assoc "since_seq" since-seq))))))))
 
 (defn exec-close
   "Closes a sealed session, scrubs ephemeral keys, and emits a signed `:channel-close` envelope."
@@ -1838,16 +1756,16 @@
    (let [resolved-sid (hub-msg/resolve-session-id state cmd-map :active)]
      (cond
        (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-       {:state state :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
        (nil? resolved-sid)
-       {:state state :response {"ok" false "error" "session-not-found"} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "session-not-found"})
 
        :else
        (let [session-id resolved-sid
              session (get-in state [:sessions session-id])]
          (if-not session
-           {:state state :response {"ok" false "error" "session-not-found"} :net-envelopes [] :stdout-events []}
+           (common/hub-ok state {"ok" false "error" "session-not-found"})
            (let [pname (common/pubkey->petname state (:peer session))
                  sub-id (str (or (:subnet-id state) "global"))
                  burn-amt (if (get state :economy-enabled? true) 500 0)
@@ -1868,11 +1786,10 @@
                  new-state (-> state
                                (assoc-in [:sessions session-id] closed-sess)
                                ((or (:bump-peer-rpc-generation-fn opts) common/bump-peer-rpc-generation) session-id))]
-             {:state new-state
-              :response (cond-> {"ok" true "session_id" session-id "state" "closed"}
-                          pname (assoc "peer_petname" pname))
-              :net-envelopes [gossip-env]
-              :stdout-events []})))))))
+             (common/hub-fx new-state
+                            {:reply (cond-> {"ok" true "session_id" session-id "state" "closed"}
+                                      pname (assoc "peer_petname" pname))
+                             :envelopes [gossip-env]}))))))))
 
 (defn handle-wire-offer
   "Handles incoming wire channel-offer message, validating signatures, hashes, and network-uri."
@@ -1886,9 +1803,7 @@
                                       (not (and (= (str/trim msg-net) "global") (true? (:allow-legacy-global-offers? state)))))
                                  (and (= st-net "mainnet.bitecho.org") (str/blank? (str msg-net))))]
        (if network-mismatch?
-         {:state (common/bump-diag state :network-replay-rejected)
-          :net-envelopes []
-          :stdout-events []}
+         [(common/bump-diag state :network-replay-rejected) []]
          (if-not (and (map? msg)
                       (string? (:caller msg))
                       (string? (:callee msg))
@@ -1898,7 +1813,7 @@
                       (integer? (:epoch msg))
                       (common/valid-pubkey-hex? (:caller msg))
                       (common/valid-pubkey-hex? (:callee msg)))
-           {:state state :net-envelopes [] :stdout-events []}
+           [state []]
            (let [caller-pub (try (basalt/hex->bytes (:caller msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                  sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                  expected-sid (hub-msg/compute-session-id (:caller msg) (:callee msg) (:caller-ephemeral-pub msg))
@@ -1957,21 +1872,17 @@
                  actual-burn (long (or (:burn msg) 0))]
              (cond
                (and (true? (:require-pqc? state)) (not valid-suite?))
-               {:state (common/bump-diag state :pqc-suite-required-rejected)
-                :effects [{:fx/type :fx/diagnose :reason :pqc-suite-required :session-id (:session-id msg)}]
-                :net-envelopes []
-                :stdout-events []}
+               [(common/bump-diag state :pqc-suite-required-rejected)
+                [{:fx/type :fx/diagnose :reason :pqc-suite-required :session-id (:session-id msg)}]]
 
                (and hybrid-selected? (not valid-hybrid-kem?))
-               {:state (common/bump-diag state :pqc-offer-kem-invalid)
-                :net-envelopes []
-                :stdout-events []}
+               [(common/bump-diag state :pqc-offer-kem-invalid) []]
 
                (or (not valid-sig?)
                    (not valid-suite?)
                    (and economy-enabled? (< actual-burn burn-floor))
                    (and wire-dac (not (:ok? dac-check))))
-               {:state state :net-envelopes [] :stdout-events []}
+               [state []]
 
                :else
                (let [sid (:session-id msg)
@@ -1980,19 +1891,16 @@
                                    (and wire-dac (:ok? dac-check)) (assoc :dac (:dac dac-check)))]
                  (cond
                    (contains? (:sessions state) sid)
-                   (let [new-state (update-in state [:sessions sid :replays-deduped] (fnil inc 0))]
-                     {:state new-state :net-envelopes [] :stdout-events []})
+                   [(update-in state [:sessions sid :replays-deduped] (fnil inc 0)) []]
 
                    (contains? (:pending-offers state) sid)
-                   {:state state :net-envelopes [] :stdout-events []}
+                   [state []]
 
                    (:autonomous? state)
-                   (let [accept-res (exec-accept (assoc-in state [:pending-offers sid] clean-offer)
-                                                 {"session_id" sid}
-                                                 privkey-bytes)]
-                     {:state (:state accept-res)
-                      :net-envelopes (:net-envelopes accept-res)
-                      :stdout-events (:stdout-events accept-res)})
+                   (let [[st-a fx-a] (exec-accept (assoc-in state [:pending-offers sid] clean-offer)
+                                                  {"session_id" sid}
+                                                  privkey-bytes)]
+                     [st-a (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) fx-a)])
 
                    :else
                    (let [caller-pname (common/pubkey->petname state (:caller clean-offer))
@@ -2006,11 +1914,10 @@
                                  caller-pname (assoc "caller_petname" caller-pname)
                                  dac-anchor (assoc "anchor_pubkey" dac-anchor)
                                  dac-id (assoc "dac_id" dac-id))]
-                     {:state (assoc-in state [:pending-offers sid] clean-offer)
-                      :net-envelopes []
-                      :stdout-events [event]}))))))))
+                     [(assoc-in state [:pending-offers sid] clean-offer)
+                      [(common/stdout-fx event)]]))))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state state :net-envelopes [] :stdout-events []}))))
+       [state []]))))
 
 (defn handle-wire-accept
   "Handles incoming wire channel-accept message, validating delivery ack and network-uri."
@@ -2022,23 +1929,19 @@
            network-mismatch? (and (string? msg-net) (string? st-net)
                                   (not= (str/trim msg-net) (str/trim st-net)))]
        (if network-mismatch?
-         {:state (common/bump-diag state :cross-network-accept-rejected)
-          :net-envelopes []
-          :stdout-events []}
+         [(common/bump-diag state :cross-network-accept-rejected) []]
          (if-not (and (map? msg)
                       (string? (:session-id msg))
                       (or (nil? (:caller msg)) (= (common/normalize-pubkey-hex (:caller msg)) (common/normalize-pubkey-hex (:pubkey state)))))
-           {:state state :net-envelopes [] :stdout-events []}
+           [state []]
            (let [session-id (:session-id msg)
                  session (get-in state [:sessions session-id])]
              (cond
                (and session (or (= "open" (:state session)) (= :open (:phase session))))
-               {:state (update-in state [:sessions session-id :replays-deduped] (fnil inc 0))
-                :net-envelopes []
-                :stdout-events []}
+               [(update-in state [:sessions session-id :replays-deduped] (fnil inc 0)) []]
 
                (not (and session (or (= "offered" (:state session)) (= :offered (:phase session)))))
-               {:state state :net-envelopes [] :stdout-events []}
+               [state []]
 
                :else
                (let [callee-pub (try (basalt/hex->bytes (:callee msg)) (catch #?(:clj Exception :cljs :default) _ nil))
@@ -2076,12 +1979,10 @@
                                                     sig-bytes))]
                  (cond
                    (and hybrid-effective? (not (and valid-ct-shape? valid-sig?)))
-                   {:state (common/bump-diag state :pqc-accept-kem-failed)
-                    :net-envelopes []
-                    :stdout-events []}
+                   [(common/bump-diag state :pqc-accept-kem-failed) []]
 
                    (not (and valid-ack? valid-sig?))
-                   {:state state :net-envelopes [] :stdout-events []}
+                   [state []]
 
                    :else
                    (let [callee-eph (try (basalt/hex->bytes (:callee-ephemeral-pub msg)) (catch #?(:clj Exception :cljs :default) _ nil))
@@ -2106,11 +2007,10 @@
                                         (assoc (sealed/derive-channel-keys shared-sec session-id :initiator) :ok? true)
                                         {:ok? false :error :x25519-failed})))]
                      (if-not (:ok? keys-res)
-                       {:state (if hybrid-effective?
-                                 (common/bump-diag state :pqc-accept-kem-failed)
-                                 state)
-                        :net-envelopes []
-                        :stdout-events []}
+                       [(if hybrid-effective?
+                          (common/bump-diag state :pqc-accept-kem-failed)
+                          state)
+                        []]
                        (let [keys keys-res
                              updated-sess (-> session
                                               (assoc :state "open"
@@ -2133,11 +2033,9 @@
                              callee-pname (common/pubkey->petname state (:callee msg))
                              event (cond-> {"event" "channel-opened" "session_id" session-id "peer" (:callee msg)}
                                      callee-pname (assoc "peer_petname" callee-pname))]
-                         {:state new-state
-                          :net-envelopes []
-                          :stdout-events [event]}))))))))))
+                         [new-state [(common/stdout-fx event)]]))))))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state state :net-envelopes [] :stdout-events []}))))
+       [state []]))))
 
 (defn- advance-contiguous-rx-seq
   "Advances the contiguous received sequence number starting from contiguous-seq
@@ -2175,7 +2073,7 @@
                   (integer? (:seq msg))
                   (string? (:nonce msg))
                   (string? (:ciphertext msg)))
-       {:state state :net-envelopes [] :stdout-events []}
+       [state []]
        (let [session-id (:session-id msg)
              session (get-in state [:sessions session-id])]
          (if-not (and session (= "open" (:state session)))
@@ -2191,7 +2089,7 @@
                                  (assoc-in [:early-sealed-messages session-id] (conj cur-buf msg))
                                  (common/bump-diag :early-sealed-message-buffered))
                              (common/bump-diag state :early-sealed-message-dropped))]
-             {:state new-state :net-envelopes [] :stdout-events []})
+             [new-state []])
            (let [msg-seq (long (:seq msg))
                  incoming-ct-sha256 (crypto/sha256-hex (:ciphertext msg))
                  prev-rx-high (long (:rx-high-seq session 0))
@@ -2203,11 +2101,11 @@
                      decrypted (when ct (sealed/open-message (:rx-key session) msg-seq ct (fressian/utf8->bytes session-id)
                                                              (:suite session) (:suite msg) {:require-pqc? pqc-req?}))]
                  (if-not decrypted
-                   {:state (if (and pqc-req?
-                                    (not (sealed/hybrid-suite? (or (:suite msg) (:suite session)))))
-                             (common/bump-diag state :pqc-suite-required-rejected)
-                             state)
-                    :net-envelopes [] :stdout-events []}
+                   [(if (and pqc-req?
+                             (not (sealed/hybrid-suite? (or (:suite msg) (:suite session)))))
+                      (common/bump-diag state :pqc-suite-required-rejected)
+                      state)
+                    []]
                    (let [rx-gap? (> msg-seq (inc prev-rx-high))
                          new-rx-high-seq (max prev-rx-high msg-seq)
                          new-contiguous (advance-contiguous-rx-seq (:contiguous-rx-seq session 0)
@@ -2237,10 +2135,11 @@
                      (cond
                        rpc-frame
                        (if-let [rpc-fn (:handle-peer-rpc-frame-fn transport-opts)]
-                         (rpc-fn base-state session-id (:sender msg) msg-seq rpc-frame ack-env privkey-bytes (dissoc transport-opts :handle-peer-rpc-frame-fn))
-                         {:state base-state
-                          :net-envelopes (if ack-env [ack-env] [])
-                          :stdout-events []})
+                         (let [r (rpc-fn base-state session-id (:sender msg) msg-seq rpc-frame ack-env privkey-bytes (dissoc transport-opts :handle-peer-rpc-frame-fn))]
+                           (if (and (vector? r) (= 2 (count r)))
+                             r
+                             (common/hub-fx (:state r) {:reply (:response r) :envelopes (:net-envelopes r) :stdout (:stdout-events r) :extra (:effects r)})))
+                         [base-state (if ack-env [(common/send-fx ack-env)] [])])
 
                        rpc-like?
                        (let [diag-fx {:fx/type :fx/diagnose
@@ -2250,10 +2149,9 @@
                                       :session-id session-id
                                       :sender (:sender msg)
                                       :seq msg-seq}]
-                         {:state (common/bump-diag base-state :session-rpc-decode-failed)
-                          :net-envelopes (if ack-env [ack-env] [])
-                          :stdout-events []
-                          :effects [diag-fx]})
+                         (common/hub-fx (common/bump-diag base-state :session-rpc-decode-failed)
+                                        {:envelopes (when ack-env [ack-env])
+                                         :extra [diag-fx]}))
 
                        :else
                        (let [inbox-item {:type :direct
@@ -2271,9 +2169,9 @@
                                             "seq" msg-seq}
                                      text (assoc "text" text)
                                      sender-pname (assoc "from_petname" sender-pname))]
-                         {:state new-state
-                          :net-envelopes (if ack-env [ack-env] [])
-                          :stdout-events [event]})))))
+                         (common/hub-fx new-state
+                                        {:envelopes (when ack-env [ack-env])
+                                         :stdout [event]}))))))
 
                (contains? #{:replayed-seq :stale-seq} (:error chk))
                (let [err-kind (:error chk)
@@ -2289,9 +2187,7 @@
                          new-state (-> state
                                        (update-in [:sessions session-id :replays-deduped] (fnil inc 0))
                                        (hub-msg/record-suppression :duplicate-replay))]
-                     {:state new-state
-                      :net-envelopes (if ack-env [ack-env] [])
-                      :stdout-events []})
+                     [new-state (if ack-env [(common/send-fx ack-env)] [])])
                   ;; BIP-021 §2.4: Rollback / conflicting replay or >= 64 :stale-seq!
                   ;; Never decrement :rx-high-seq or deliver to :inbox; emit signed rollback ACK.
                    (let [rollback-opts (cond-> {:replay-rejected? true
@@ -2311,14 +2207,14 @@
                                                (hub-msg/record-suppression :duplicate-replay))
                                      (= err-kind :stale-seq)
                                      (common/bump-diag :session-stale-seq-detected))]
-                     {:state new-state
-                      :net-envelopes (if ack-env [ack-env] [])
-                      :stdout-events [replay-evt]})))
+                     (common/hub-fx new-state
+                                    {:envelopes (when ack-env [ack-env])
+                                     :stdout [replay-evt]}))))
 
                :else
-               {:state state :net-envelopes [] :stdout-events []})))))
+               [state []])))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state state :net-envelopes [] :stdout-events []}))))
+       [state []]))))
 
 (defn handle-wire-session-ack
   "Handles an incoming signed `:session-ack` frame, pruning acknowledged outbox entries and detecting rollback."
@@ -2333,13 +2229,13 @@
                   (integer? (:ack-seq msg))
                   (integer? (:acked-seq msg))
                   (coll? (:seen-seqs msg)))
-       {:state state :net-envelopes [] :stdout-events []}
+       [state []]
        (let [session-id (:session-id msg)
              session (get-in state [:sessions session-id])]
          (if-not (and session
                       (= "open" (:state session))
                       (= (:sender msg) (:peer session)))
-           {:state state :net-envelopes [] :stdout-events []}
+           [state []]
            (let [peer-pub (try (basalt/hex->bytes (:peer session)) (catch #?(:clj Exception :cljs :default) _ nil))
                  sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                  ack-seq (long (or (:ack-seq msg) 0))
@@ -2358,11 +2254,10 @@
                                  peer-pub sig-bytes
                                  (crypto/verify peer-pub canonical-bytes sig-bytes))]
              (if-not valid-sig?
-               {:state (if overflow?
-                         (common/bump-diag state :session-ack-invalid)
-                         state)
-                :net-envelopes []
-                :stdout-events []}
+               [(if overflow?
+                  (common/bump-diag state :session-ack-invalid)
+                  state)
+                []]
                (let [local-tx-seq (long (:tx-seq session 0))
                      curr-outbox (or (:outbox session) {})
                      curr-order (or (:outbox-order session) [])
@@ -2423,10 +2318,12 @@
                                                   "burn" (if (get st1 :economy-enabled? true)
                                                            (common/effective-signaling-burn-floor st1)
                                                            0)}
-                                                 privkey-bytes))]
-                     {:state (if rekey-res (:state rekey-res) st1)
-                      :net-envelopes (if rekey-res (:net-envelopes rekey-res) [])
-                      :stdout-events (into [mismatch-evt] (when rekey-res (:stdout-events rekey-res)))})
+                                                 privkey-bytes))
+                         [st-out rekey-fx] (if rekey-res
+                                             [(first rekey-res)
+                                              (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) (second rekey-res))]
+                                             [st1 []])]
+                     [st-out (into [(common/stdout-fx mismatch-evt)] rekey-fx)])
                    (let [new-acked-seq (max (long (:acked-seq session 0)) ack-seq)
                          seen-set (set (map long seen-vec))
                          acked? (fn [s] (or (<= (long s) ack-seq) (= (long s) acked-seq) (contains? seen-set (long s))))
@@ -2445,11 +2342,9 @@
                          new-state (cond-> (assoc-in state [:sessions session-id] updated-sess)
                                      (pos? newly-acked)
                                      (update-in [:delivery-telemetry :acked] (fnil + 0) newly-acked))]
-                     {:state new-state
-                      :net-envelopes []
-                      :stdout-events []}))))))))
+                     [new-state []]))))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state state :net-envelopes [] :stdout-events []}))))
+       [state []]))))
 
 (defn build-unacked-replay-envelopes
   "Extracts unacknowledged session outbox messages and returns signed gossip envelopes
@@ -2490,17 +2385,17 @@
                   (string? (:session-id msg)) (not (str/blank? (:session-id msg)))
                   (string? (:sender msg)) (common/valid-pubkey-hex? (:sender msg))
                   (string? (:signature msg)) (not (str/blank? (:signature msg))))
-       {:state state :net-envelopes [] :stdout-events []}
+       [state []]
        (let [session-id (:session-id msg)
              session (get-in state [:sessions session-id])]
          (if-not (and session (not= "closed" (:state session)))
-           {:state state :net-envelopes [] :stdout-events []}
+           [state []]
            (let [sender-pub (try (basalt/hex->bytes (:sender msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                  sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                  valid-sig? (and sender-pub sig-bytes
                                  (crypto/verify sender-pub (fressian/utf8->bytes (str "close-" session-id)) sig-bytes))]
              (if-not valid-sig?
-               {:state state :net-envelopes [] :stdout-events []}
+               [state []]
                (let [closed-sess (-> session
                                      (assoc :state "closed")
                                      (dissoc :tx-key :rx-key :ephemeral-priv))
@@ -2510,11 +2405,9 @@
                      peer-pname (common/pubkey->petname state (:sender msg))
                      event (cond-> {"event" "channel-closed" "session_id" session-id "peer" (:sender msg)}
                              peer-pname (assoc "peer_petname" peer-pname))]
-                 {:state new-state
-                  :net-envelopes []
-                  :stdout-events [event]}))))))
+                 [new-state [(common/stdout-fx event)]]))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state state :net-envelopes [] :stdout-events []}))))
+       [state []]))))
 
 (defn handle-wire-rendezvous-header
   "Callee receives Phase 1 :rendezvous-offer-header wire payload.
@@ -2532,16 +2425,14 @@
                  (>= (long (:burn msg)) 0)
                  (or (nil? (:topic msg)) (string? (:topic msg)))
                  (= (common/normalize-pubkey-hex (:callee msg)) (common/normalize-pubkey-hex (:pubkey state))))
-      {:state state :net-envelopes [] :stdout-events []}
+      [state []]
       (let [msg-net (or (:network-uri msg) (get msg "network_uri") (get msg "network-uri"))
             st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
             network-mismatch? (or (and (string? msg-net) (string? st-net)
                                        (not= (str/trim msg-net) (str/trim st-net)))
                                   (and (= st-net "mainnet.bitecho.org") (str/blank? (str msg-net))))]
         (if network-mismatch?
-          {:state (common/bump-diag state :network-replay-rejected)
-           :net-envelopes []
-           :stdout-events []}
+          [(common/bump-diag state :network-replay-rejected) []]
           (let [caller (:caller msg)
                 callee (:callee msg)
                 offer-hash (:offer-hash msg)
@@ -2555,7 +2446,7 @@
                                                            :current-epoch (:epoch state)
                                                            :revoked-dac-ids (:revoked-dacs state)}))]
             (if (and wire-dac (not (:ok? dac-check)))
-              {:state state :net-envelopes [] :stdout-events []}
+              [state []]
               (let [dac-id (when (and wire-dac (:ok? dac-check))
                              (or (:dac-id (:dac dac-check)) (get (:dac dac-check) "dac_id")))
                     suites (or (:crypto-suites msg) (get msg "crypto_suites") (get msg "crypto-suites"))
@@ -2568,7 +2459,7 @@
                                     caller-pub sig-bytes
                                     (crypto/verify caller-pub (fressian/utf8->bytes header-str) sig-bytes))]
                 (if-not valid-sig?
-                  {:state state :net-envelopes [] :stdout-events []}
+                  [state []]
                   (let [pol (or (:rendezvous-policy state)
                                 {:auto-accept? false :min-burn 0 :price 10 :allowlist #{} :home-node "default-home"})
                         min-burn (long (or (:min-burn pol) 0))
@@ -2576,7 +2467,7 @@
                         rejected-allowlist? (and (seq allowlist) (not (contains? (set allowlist) caller)))
                         rejected-burn? (< burn min-burn)]
                     (if (or rejected-allowlist? rejected-burn?)
-                      {:state state :net-envelopes [] :stdout-events []}
+                      [state []]
                       (let [clean-header (cond-> (select-keys msg [:bitecho/type :type :caller :callee :offer-hash :epoch :burn :topic :home-node :signature :crypto-suites :subnet-id])
                                            (:selected-suite suite-neg) (assoc :selected-suite (:selected-suite suite-neg))
                                            (and wire-dac (:ok? dac-check)) (assoc :dac (:dac dac-check)))
@@ -2589,14 +2480,13 @@
                                          caller-pname (assoc "from_petname" caller-pname))]
                         (if (or (:auto-accept? pol) (:autonomous? state))
                           (let [ack-res (callee-issue-rendezvous-ack state clean-header privkey-bytes)]
-                            {:state (:state ack-res)
-                             :net-envelopes (:net-envelopes ack-res)
-                             :stdout-events [header-evt]})
-                          {:state (assoc-in state [:pending-rendezvous offer-hash] clean-header)
-                           :net-envelopes []
-                           :stdout-events [header-evt]})))))))))))
+                            (common/hub-fx (:state ack-res)
+                                           {:envelopes (:envelopes ack-res)
+                                            :stdout [header-evt]}))
+                          [(assoc-in state [:pending-rendezvous offer-hash] clean-header)
+                           [(common/stdout-fx header-evt)]])))))))))))
     (catch #?(:clj Exception :cljs :default) _
-      {:state state :net-envelopes [] :stdout-events []})))
+      [state []])))
 
 (defn handle-wire-rendezvous-ack
   "Caller receives Phase 1b :rendezvous-ack-voucher wire payload.
@@ -2612,21 +2502,19 @@
                  (string? (:signature msg)) (not (str/blank? (:signature msg)))
                  (integer? (:epoch msg))
                  (map? (:delivery-ack msg)))
-      {:state state :net-envelopes [] :stdout-events []}
+      [state []]
       (let [msg-net (or (:network-uri msg) (get msg "network_uri") (get msg "network-uri"))
             st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
             network-mismatch? (or (and (string? msg-net) (string? st-net)
                                        (not= (str/trim msg-net) (str/trim st-net)))
                                   (and (= st-net "mainnet.bitecho.org") (str/blank? (str msg-net))))]
         (if network-mismatch?
-          {:state (common/bump-diag state :network-replay-rejected)
-           :net-envelopes []
-           :stdout-events []}
+          [(common/bump-diag state :network-replay-rejected) []]
           (let [offer-hash (:offer-hash msg)
                 outbound (get-in state [:outbound-rendezvous offer-hash])]
             (if-not (and outbound
                          (= (common/normalize-pubkey-hex (:callee msg)) (common/normalize-pubkey-hex (:callee outbound))))
-              {:state state :net-envelopes [] :stdout-events []}
+              [state []]
               (let [ack (:delivery-ack msg)
                     ack-valid? (and (map? ack)
                                     (= (:offer-hash ack) offer-hash)
@@ -2652,7 +2540,7 @@
                                     callee-pub sig-bytes
                                     (crypto/verify callee-pub (fressian/utf8->bytes ack-str) sig-bytes))]
                 (if-not (and ack-valid? sig-valid?)
-                  {:state state :net-envelopes [] :stdout-events []}
+                  [state []]
                   (let [session-id (:session-id outbound)
                         callee-eph (try (basalt/hex->bytes callee-x25519) (catch #?(:clj Exception :cljs :default) _ nil))
                         keys (when callee-eph
@@ -2660,7 +2548,7 @@
                                                            (:caller outbound) (:callee outbound)
                                                            offer-hash :initiator))]
                     (if-not keys
-                      {:state state :net-envelopes [] :stdout-events []}
+                      [state []]
                       (let [sub-id (str (or (:subnet-id outbound) (:subnet-id state) "global"))
                             reveal-str (canonical-rendezvous-reveal-str session-id (:pubkey state) (:callee outbound)
                                                                         offer-hash (:caller-x25519-pub outbound) (:epoch state))
@@ -2744,11 +2632,9 @@
                                              "peer" (:callee outbound)
                                              "offer_hash" offer-hash}
                                       callee-pname (assoc "peer_petname" callee-pname))]
-                        {:state new-state
-                         :net-envelopes net-envs
-                         :stdout-events [est-evt]}))))))))))
+                        (common/hub-fx new-state {:envelopes net-envs :stdout [est-evt]})))))))))))
     (catch #?(:clj Exception :cljs :default) _
-      {:state state :net-envelopes [] :stdout-events []})))
+      [state []])))
 
 (defn handle-wire-rendezvous-reveal
   "Callee receives Phase 2 :rendezvous-reveal wire payload.
@@ -2766,21 +2652,19 @@
                   (string? (:caller-x25519 msg)) (not (str/blank? (:caller-x25519 msg)))
                   (string? (:signature msg)) (not (str/blank? (:signature msg)))
                   (integer? (:epoch msg)))
-       {:state state :net-envelopes [] :stdout-events []}
+       [state []]
        (let [msg-net (or (:network-uri msg) (get msg "network_uri") (get msg "network-uri"))
              st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
              network-mismatch? (or (and (string? msg-net) (string? st-net)
                                         (not= (str/trim msg-net) (str/trim st-net)))
                                    (and (= st-net "mainnet.bitecho.org") (str/blank? (str msg-net))))]
          (if network-mismatch?
-           {:state (common/bump-diag state :network-replay-rejected)
-            :net-envelopes []
-            :stdout-events []}
+           [(common/bump-diag state :network-replay-rejected) []]
            (let [offer-hash (:offer-hash msg)
                  pending (get-in state [:pending-rendezvous-accepts offer-hash])]
              (if-not (and pending
                           (= (common/normalize-pubkey-hex (:caller msg)) (common/normalize-pubkey-hex (:caller pending))))
-               {:state state :net-envelopes [] :stdout-events []}
+               [state []]
                (let [caller (:caller msg)
                      callee (:callee msg)
                      caller-x25519 (:caller-x25519 msg)
@@ -2801,20 +2685,20 @@
                      commitment-valid? (and (= sid expected-sid)
                                             (matching-offer-hash? offer-base state offer-hash))]
                  (if-not commitment-valid?
-                   {:state state :net-envelopes [] :stdout-events []}
+                   [state []]
                    (let [reveal-str (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 (long (:epoch msg)))
                          caller-pub (try (basalt/hex->bytes caller) (catch #?(:clj Exception :cljs :default) _ nil))
                          sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                          sig-valid? (and caller-pub sig-bytes
                                          (crypto/verify caller-pub (fressian/utf8->bytes reveal-str) sig-bytes))]
                      (if-not sig-valid?
-                       {:state state :net-envelopes [] :stdout-events []}
+                       [state []]
                        (let [caller-eph (try (basalt/hex->bytes caller-x25519) (catch #?(:clj Exception :cljs :default) _ nil))
                              keys (when caller-eph
                                     (sealed/derive-session-keys (:callee-x25519-priv pending) caller-eph
                                                                 caller callee offer-hash :responder))]
                          (if-not keys
-                           {:state state :net-envelopes [] :stdout-events []}
+                           [state []]
                            (let [session-entry {:session-id sid
                                                 :peer caller
                                                 :role :responder
@@ -2843,31 +2727,19 @@
                                            caller-pname (assoc "peer_petname" caller-pname))
                                  early-msgs (get-in state [:early-sealed-messages sid] [])
                                  state-after-clear (update new-state :early-sealed-messages dissoc sid)
-                                 [final-state replayed-envs replayed-events]
-                                 (reduce (fn [[cur-st acc-envs acc-evts] early-msg]
-                                           (let [res (handle-wire-sealed-msg cur-st early-msg privkey-bytes opts)]
-                                             [(:state res)
-                                              (into acc-envs (:net-envelopes res))
-                                              (into acc-evts (:stdout-events res))]))
-                                         [state-after-clear [] [est-evt]]
+                                 [final-state replayed-fx]
+                                 (reduce (fn [[cur-st acc-fx] early-msg]
+                                           (let [[st1 fx1] (handle-wire-sealed-msg cur-st early-msg privkey-bytes opts)]
+                                             [st1 (into acc-fx fx1)]))
+                                         [state-after-clear [(common/stdout-fx est-evt)]]
                                          early-msgs)]
-                             {:state final-state
-                              :net-envelopes replayed-envs
-                              :stdout-events replayed-events}))))))))))))
+                             [final-state replayed-fx]))))))))))))
      (catch #?(:clj Exception :cljs :default) _
-       {:state state :net-envelopes [] :stdout-events []}))))
+       [state []]))))
 
 ;; =============================================================================
 ;; Mounted Kernel Adapter (`[:durable :hub/session]`)
 ;; =============================================================================
-
-(defn- lift-hub-result
-  [prev-slice res privkey-bytes]
-  (let [next-slice (or (:state res) prev-slice)
-        [_ lifted-fx] (fx/lift-light-result (common/sanitize-hub-result res privkey-bytes))
-        extra-diag (common/diag-delta-effects prev-slice next-slice lifted-fx {:source :hub/session :exclude-keys #{:dropped}})
-        final-fx (common/strip-secret-keys (into (vec lifted-fx) extra-diag) privkey-bytes)]
-    [next-slice final-fx]))
 
 (defn- dispatch-session-hub
   [slice event]
@@ -2876,102 +2748,98 @@
         cmd (or (:cmd event) {})
         msg (or (:msg event) {})
         opts (or (:opts event) {})
-        sk (:privkey-bytes event)]
-    (case action
-      :exec-register-home-set
-      (lift-hub-result st (exec-register-home-set st cmd sk opts) sk)
+        sk (:privkey-bytes event)
+        step-res
+        (case action
+          :exec-register-home-set
+          (exec-register-home-set st cmd sk opts)
 
-      :exec-rendezvous-policy
-      (lift-hub-result st (exec-rendezvous-policy st cmd) sk)
+          :exec-rendezvous-policy
+          (exec-rendezvous-policy st cmd)
 
-      :exec-rendezvous-offer
-      (lift-hub-result st (exec-rendezvous-offer st cmd sk) sk)
+          :exec-rendezvous-offer
+          (exec-rendezvous-offer st cmd sk)
 
-      :exec-rendezvous-accept
-      (lift-hub-result st (exec-rendezvous-accept st cmd sk) sk)
+          :exec-rendezvous-accept
+          (exec-rendezvous-accept st cmd sk)
 
-      :exec-offer
-      (let [raw-act (or (get cmd "action") (:action cmd))
-            offer-action (when (some? raw-act) (str/lower-case (str/trim (str raw-act))))]
-        (cond
-          (or (nil? offer-action) (#{"" "offer" "create"} offer-action))
-          (lift-hub-result st (exec-offer st cmd sk opts) sk)
+          :exec-offer
+          (let [raw-act (or (get cmd "action") (:action cmd))
+                offer-action (when (some? raw-act) (str/lower-case (str/trim (str raw-act))))]
+            (cond
+              (or (nil? offer-action) (#{"" "offer" "create"} offer-action))
+              (exec-offer st cmd sk opts)
 
-          (= "accept" offer-action)
-          (lift-hub-result st (exec-accept st cmd sk) sk)
+              (= "accept" offer-action)
+              (exec-accept st cmd sk)
 
-          :else
-          (lift-hub-result st
-                           {:state (common/bump-diag st :invalid-offer-action)
-                            :response {"ok" false "error" "invalid-offer-action" "action" offer-action}
-                            :net-envelopes []
-                            :stdout-events []}
-                           sk)))
+              :else
+              (common/hub-ok (common/bump-diag st :invalid-offer-action)
+                             {"ok" false "error" "invalid-offer-action" "action" offer-action})))
 
-      :exec-accept
-      (lift-hub-result st (exec-accept st cmd sk) sk)
+          :exec-accept
+          (exec-accept st cmd sk)
 
-      :exec-p2p-offer
-      (lift-hub-result st (exec-p2p-offer st cmd sk) sk)
+          :exec-p2p-offer
+          (exec-p2p-offer st cmd sk)
 
-      :exec-p2p-answer
-      (lift-hub-result st (exec-p2p-answer st cmd sk) sk)
+          :exec-p2p-answer
+          (exec-p2p-answer st cmd sk)
 
-      :retransmit-unacked-outbox
-      (lift-hub-result st
-                       (retransmit-unacked-outbox st
-                                                  (:session-id event)
-                                                  (long (or (:now-ms event) 0))
-                                                  (long (or (:rto-ms event) 0))
-                                                  sk
-                                                  opts)
-                       sk)
+          :retransmit-unacked-outbox
+          (retransmit-unacked-outbox st
+                                     (:session-id event)
+                                     (long (or (:now-ms event) 0))
+                                     (long (or (:rto-ms event) 0))
+                                     sk
+                                     opts)
 
-      :exec-retransmit-outbox
-      (lift-hub-result st (exec-retransmit-outbox st cmd sk opts) sk)
+          :exec-retransmit-outbox
+          (exec-retransmit-outbox st cmd sk opts)
 
-      :prepare-send
-      (lift-hub-result st (prepare-send st cmd sk) sk)
+          :prepare-send
+          (prepare-send st cmd sk)
 
-      :commit-delivery-outcome
-      (lift-hub-result st (commit-delivery-outcome st (or (:intent event) {}) (or (:outcome event) {}) opts) sk)
+          :commit-delivery-outcome
+          (commit-delivery-outcome st (or (:intent event) {}) (or (:outcome event) {}) opts)
 
-      :exec-send
-      (lift-hub-result st (exec-send st cmd sk) sk)
+          :exec-send
+          (exec-send st cmd sk)
 
-      :exec-inbox
-      (lift-hub-result st (exec-inbox st cmd) sk)
+          :exec-inbox
+          (exec-inbox st cmd)
 
-      :exec-close
-      (lift-hub-result st (exec-close st cmd sk opts) sk)
+          :exec-close
+          (exec-close st cmd sk opts)
 
-      :handle-wire-offer
-      (lift-hub-result st (handle-wire-offer st msg sk) sk)
+          :handle-wire-offer
+          (handle-wire-offer st msg sk)
 
-      :handle-wire-accept
-      (lift-hub-result st (handle-wire-accept st msg sk) sk)
+          :handle-wire-accept
+          (handle-wire-accept st msg sk)
 
-      :handle-wire-sealed-msg
-      (lift-hub-result st (handle-wire-sealed-msg st msg sk opts) sk)
+          :handle-wire-sealed-msg
+          (handle-wire-sealed-msg st msg sk opts)
 
-      :handle-wire-session-ack
-      (lift-hub-result st (handle-wire-session-ack st msg sk) sk)
+          :handle-wire-session-ack
+          (handle-wire-session-ack st msg sk)
 
-      :handle-wire-close
-      (lift-hub-result st (handle-wire-close st msg opts) sk)
+          :handle-wire-close
+          (handle-wire-close st msg opts)
 
-      :handle-wire-rendezvous-header
-      (lift-hub-result st (handle-wire-rendezvous-header st msg sk) sk)
+          :handle-wire-rendezvous-header
+          (handle-wire-rendezvous-header st msg sk)
 
-      :handle-wire-rendezvous-ack
-      (lift-hub-result st (handle-wire-rendezvous-ack st msg sk) sk)
+          :handle-wire-rendezvous-ack
+          (handle-wire-rendezvous-ack st msg sk)
 
-      :handle-wire-rendezvous-reveal
-      (lift-hub-result st (handle-wire-rendezvous-reveal st msg sk opts) sk)
+          :handle-wire-rendezvous-reveal
+          (handle-wire-rendezvous-reveal st msg sk opts)
 
-      [st [{:fx/type :fx/diagnose
-            :code :unknown-session-hub-op
-            :action action}]])))
+          [st [{:fx/type :fx/diagnose
+                :code :unknown-session-hub-op
+                :action action}]])]
+    (common/finalize-native-hub-step st step-res sk {:source :hub/session :exclude-keys #{:dropped}})))
 
 (def mount-session-hub
   "Kernel-mounted pure Session, Rendezvous, P2P Offer/Answer, Outbox & Wire Session Hub lens

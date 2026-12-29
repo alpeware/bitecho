@@ -16,6 +16,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -60,7 +61,8 @@
   "Normalizes volatile timestamps in `:event-queue` and `:event-history` when comparing
    `hub-dispatch/handle-wire-payload` (wall-clock `now-utc-ms`) against pure `hub-wire/handle-wire-payload`."
   [res]
-  (let [strip-q (fn [q]
+  (let [res (env2-h/native->compat res)
+        strip-q (fn [q]
                   (if (sequential? q)
                     (mapv #(dissoc % :ts-ms :timestamp-ms "timestamp_ms") q)
                     q))]
@@ -125,7 +127,7 @@
          mismatch? (not= (.toLowerCase (.trim ^String outer-sub))
                          (.toLowerCase (.trim ^String inner-sub)))
          should-reject? (or mismatch? req-pqc? pin-present?)]
-     (and (= r-hub (dissoc r-core :cache-effects))
+     (and (= r-hub r-core)
           (if should-reject?
             (and (= 1 (get-in r-hub [:state :diagnostics :replication-rejected]))
                  (= 1 (get-in r-hub [:state :diagnostics :replication-pin-rejected])))
@@ -195,8 +197,8 @@
                       :network-generation 2
                       :validator-pubkey pub-hex}
                      (:private kp)))
-          r1 (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex))
-          r2 (hub-wire/handle-wire-chain-state-snapshot (:state r1) (mk-snap val2-kp val2-pub-hex))]
+          r1 (env2-h/native->compat (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex)))
+          r2 (env2-h/native->compat (hub-wire/handle-wire-chain-state-snapshot (:state r1) (mk-snap val2-kp val2-pub-hex)))]
       (is (empty? (:stdout-events r1)))
       (is (= 42000 (get-in r2 [:state :account :balance])))
       (is (= ["chain-state-synced" "network-generation-resynced"]

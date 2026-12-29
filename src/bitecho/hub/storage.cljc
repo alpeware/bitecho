@@ -79,12 +79,7 @@
     (if-not (:ok? burn-chk)
       (let [err (errors/canonical-error (:error burn-chk) {:burn burn-amt})
             st-err (errors/record-error-diagnostic state err)]
-        {:ok? false
-         :state st-err
-         :response (errors/canonical-error->wire err)
-         :effects [(errors/diagnose-effect err)]
-         :net-envelopes []
-         :stdout-events []})
+        (common/hub-ok st-err (errors/canonical-error->wire err) [(errors/diagnose-effect err)]))
       (let [st-after-burn (:state burn-chk)
             raw-data (common/kget effective-map "data" "payload" "text" :data :payload :text)
             raw-hex (common/kget effective-map "data_hex" "data-hex" :data_hex :data-hex)
@@ -97,14 +92,11 @@
                 st-err (-> state
                            (common/bump-diag :storage-put-missing-payload)
                            (errors/record-error-diagnostic err))]
-            {:ok? false
-             :state st-err
-             :response (assoc (errors/canonical-error->wire err)
-                              "error" "missing-storage-data"
-                              "failure_type" "missing-payload")
-             :effects [(errors/diagnose-effect err)]
-             :net-envelopes []
-             :stdout-events []})
+            (common/hub-ok st-err
+                           (assoc (errors/canonical-error->wire err)
+                                  "error" "missing-storage-data"
+                                  "failure_type" "missing-payload")
+                           [(errors/diagnose-effect err)]))
           (let [slot (str (or (common/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
                 subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
                 path (str "storage/" (:pubkey state) "/" slot)
@@ -154,12 +146,9 @@
                           :reason reason
                           :path path
                           :subnet-id subnet}]
-                {:ok? false
-                 :state (common/bump-diag state :storage-put-failed)
-                 :response {"ok" false "error" (name reason)}
-                 :effects [diag]
-                 :net-envelopes []
-                 :stdout-events []})
+                (common/hub-ok (common/bump-diag state :storage-put-failed)
+                               {"ok" false "error" (name reason)}
+                               [diag]))
               (let [cid (:cid pack-res)
                     blob (:blob pack-res)
                     ptr (:pointer pack-res)
@@ -227,69 +216,62 @@
                                      (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data data})
                                      (common/bump-diag :storage-put-local-only)
                                      (common/sync-read-index-pointer st-after-burn subnet path :storage ptr))]
-                    {:ok? true
-                     :local-only? true
-                     :pending-publish? false
-                     :state st-local
-                     :response {"ok" true
-                                "cid" cid
-                                "path" path
-                                "seq" seq-num
-                                "slot" slot
-                                "slot_id" slot
-                                "subnet_id" subnet
-                                "mode" (name eff-mode)
-                                "size_bytes" size-bytes
-                                "burn" burn-amt
-                                "replicated" false
-                                "local_only" true
-                                "blob" blob
-                                "pointer" ptr}
-                     :effects (cond-> [diag] cache-eff (conj cache-eff))
-                     :net-envelopes (if rep-envelope [rep-envelope] [])
-                     :stdout-events []})
-                  {:ok? true
-                   :local-only? false
-                   :pending-publish? true
-                   :state state
-                   :publish-intent {:cid cid
-                                    :path path
-                                    :subnet subnet
-                                    :slot slot
-                                    :seq seq-num
-                                    :mode eff-mode
-                                    :chain-info next-chain
-                                    :obsolete-cids obsolete-cids
-                                    :plain-data data
-                                    :size-bytes size-bytes
-                                    :burn burn-amt
-                                    :blob blob
-                                    :pointer ptr
-                                    :state-after-burn st-after-burn}
-                   :response {"ok" false
-                              "pending" true
-                              "cid" cid
-                              "path" path
-                              "seq" seq-num
-                              "slot" slot
-                              "slot_id" slot
-                              "subnet_id" subnet
-                              "mode" (name eff-mode)
-                              "size_bytes" size-bytes
-                              "burn" burn-amt
-                              "replicated" false
-                              "blob" blob
-                              "pointer" ptr}
-                   :effects []
-                   :net-envelopes (if rep-envelope [rep-envelope] [])
-                   :stdout-events []})))))))))
+                    (common/hub-fx st-local
+                                   {:reply {"ok" true
+                                            "cid" cid
+                                            "path" path
+                                            "seq" seq-num
+                                            "slot" slot
+                                            "slot_id" slot
+                                            "subnet_id" subnet
+                                            "mode" (name eff-mode)
+                                            "size_bytes" size-bytes
+                                            "burn" burn-amt
+                                            "replicated" false
+                                            "local_only" true
+                                            "blob" blob
+                                            "pointer" ptr}
+                                    :envelopes (when rep-envelope [rep-envelope])
+                                    :extra (cond-> [diag (common/publish-intent-fx nil {:ok? true :local-only? true :pending-publish? false})]
+                                             cache-eff (conj cache-eff))}))
+                  (let [intent {:cid cid
+                                :path path
+                                :subnet subnet
+                                :slot slot
+                                :seq seq-num
+                                :mode eff-mode
+                                :chain-info next-chain
+                                :obsolete-cids obsolete-cids
+                                :plain-data data
+                                :size-bytes size-bytes
+                                :burn burn-amt
+                                :blob blob
+                                :pointer ptr
+                                :state-after-burn st-after-burn}]
+                    (common/hub-fx state
+                                   {:reply {"ok" false
+                                            "pending" true
+                                            "cid" cid
+                                            "path" path
+                                            "seq" seq-num
+                                            "slot" slot
+                                            "slot_id" slot
+                                            "subnet_id" subnet
+                                            "mode" (name eff-mode)
+                                            "size_bytes" size-bytes
+                                            "burn" burn-amt
+                                            "replicated" false
+                                            "blob" blob
+                                            "pointer" ptr}
+                                    :envelopes (when rep-envelope [rep-envelope])
+                                    :extra [(common/publish-intent-fx intent {:ok? true :local-only? false :pending-publish? true})]})))))))))))
 
 (defn commit-storage-put-outcome
   "Pure shell-confirmation reducer for `storage-put` (BIP-022 Stage A, Row 7; Rules 2 & 5).
-   - Commits local blob/pointer/min-seq and returns `{\"ok\" true \"replicated\" true \"endpoints\" [...]}`
+   - Commits local blob/pointer/min-seq and returns native `[state fx]` with `{\"ok\" true \"replicated\" true \"endpoints\" [...]}`
      ONLY when `(:ok? outcome)` is true AND `(seq (:endpoints outcome))` is non-empty.
    - Otherwise fails closed with zero partial pointer advance, canonical `:storage-publish-failed`
-     error envelope, and counted Rule 5 `:diagnose`."
+     error envelope, and counted Rule 5 `:fx/diagnose`."
   [state publish-intent outcome]
   (let [endpoints (->> (or (:endpoints outcome) (get outcome "endpoints") [])
                        (filter #(and (string? %) (not (str/blank? %))))
@@ -324,25 +306,22 @@
                          :size-bytes (or size-bytes (fressian/count-bytes (:blob/bytes blob)))
                          :media-type (:blob/media-type blob)
                          :tier :active-pointer})]
-        {:ok? true
-         :state st-committed
-         :response {"ok" true
-                    "cid" cid
-                    "path" path
-                    "seq" seq-num
-                    "slot" slot
-                    "slot_id" slot
-                    "subnet_id" subnet
-                    "mode" (name eff-mode)
-                    "size_bytes" size-bytes
-                    "burn" burn
-                    "replicated" true
-                    "endpoints" endpoints
-                    "blob" blob
-                    "pointer" pointer}
-         :effects (if cache-eff [cache-eff] [])
-         :net-envelopes []
-         :stdout-events []})
+        (common/hub-ok st-committed
+                       {"ok" true
+                        "cid" cid
+                        "path" path
+                        "seq" seq-num
+                        "slot" slot
+                        "slot_id" slot
+                        "subnet_id" subnet
+                        "mode" (name eff-mode)
+                        "size_bytes" size-bytes
+                        "burn" burn
+                        "replicated" true
+                        "endpoints" endpoints
+                        "blob" blob
+                        "pointer" pointer}
+                       (when cache-eff [cache-eff])))
       (let [detail (cond-> {:cid cid
                             :path path
                             :subnet-id subnet
@@ -353,35 +332,33 @@
                      (empty? endpoints) (assoc :reason "network-replication-unconfirmed"))
             err (errors/canonical-error :storage-publish-failed detail)
             st-err (errors/record-error-diagnostic state err)]
-        {:ok? false
-         :state st-err
-         :response (errors/canonical-error->wire err {"cid" cid
-                                                      "path" path
-                                                      "seq" seq-num
-                                                      "replicated" false})
-         :effects [(errors/diagnose-effect err)]
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok st-err
+                       (errors/canonical-error->wire err {"cid" cid
+                                                          "path" path
+                                                          "seq" seq-num
+                                                          "replicated" false})
+                       [(errors/diagnose-effect err)])))))
 
 (defn exec-storage-put
   "Executes `storage-put` command (pack + commit) purely within the storage hub."
   [state effective-map privkey-bytes _sub-id]
-  (let [prep (prepare-storage-put state effective-map privkey-bytes _sub-id)]
+  (let [[prep-st prep-fx] (prepare-storage-put state effective-map privkey-bytes _sub-id)
+        pub-meta (some #(when (and (= :fx/emit (:fx/type %)) (= :publish-intent (:channel %))) %) prep-fx)
+        clean-prep-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :publish-intent (:channel %)))) prep-fx)]
     (cond
-      (not (:ok? prep))
-      (dissoc prep :ok?)
+      (not (:ok? pub-meta))
+      [prep-st clean-prep-fx]
 
-      (:local-only? prep)
-      (dissoc prep :ok? :local-only? :pending-publish?)
+      (:local-only? pub-meta)
+      [prep-st clean-prep-fx]
 
       :else
       (let [receipt (or (get effective-map "network_receipt")
                         (:network-receipt effective-map)
                         {:ok? false :detail "network-replication-unconfirmed"})
-            committed (commit-storage-put-outcome state (:publish-intent prep) receipt)]
-        (-> committed
-            (dissoc :ok?)
-            (assoc :net-envelopes (:net-envelopes prep)))))))
+            [c-st c-fx] (commit-storage-put-outcome state (:publish-intent pub-meta) receipt)
+            prep-sends (filterv #(and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) clean-prep-fx)]
+        [c-st (into c-fx prep-sends)]))))
 
 (defn exec-storage-get
   "Executes `storage-get` command purely within the storage hub."
@@ -406,10 +383,7 @@
                                (get-in state [:storage-min-seqs [subnet path]] 0)))
         context (common/kget effective-map "context" :context)]
     (if (or (nil? ptr) (and (nil? blob) (not warm-hit?)))
-      {:state state
-       :response {"ok" false "error" "missing-storage-entry"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "missing-storage-entry"})
       (let [res (storage/unpack-delta-chain {:privkey privkey-bytes
                                              :pubkey (:pubkey state)
                                              :blob blob
@@ -419,25 +393,20 @@
                                              :min-expected-seq min-expected
                                              :context context})]
         (if (:ok? res)
-          {:state (-> state
-                      (assoc-in [:storage-min-seqs [subnet path]] (:seq res))
-                      (assoc-in [:storage-read-cache [subnet path]] {:cid (:cid res) :data (:data res)}))
-           :response {"ok" true
-                      "data" (:data res)
-                      "seq" (:seq res)
-                      "cid" (:cid res)
-                      "path" (:path res)
-                      "slot" slot
-                      "slot_id" slot
-                      "subnet_id" subnet
-                      "mode" (name (or (:mode res) :full))
-                      "hops" (long (or (:hops res) 0))}
-           :net-envelopes []
-           :stdout-events []}
-          {:state state
-           :response {"ok" false "error" (name (:error res))}
-           :net-envelopes []
-           :stdout-events []})))))
+          (common/hub-ok (-> state
+                             (assoc-in [:storage-min-seqs [subnet path]] (:seq res))
+                             (assoc-in [:storage-read-cache [subnet path]] {:cid (:cid res) :data (:data res)}))
+                         {"ok" true
+                          "data" (:data res)
+                          "seq" (:seq res)
+                          "cid" (:cid res)
+                          "path" (:path res)
+                          "slot" slot
+                          "slot_id" slot
+                          "subnet_id" subnet
+                          "mode" (name (or (:mode res) :full))
+                          "hops" (long (or (:hops res) 0))})
+          (common/hub-ok state {"ok" false "error" (name (:error res))}))))))
 
 (defn exec-storage-list
   "Executes `storage-list` command purely within the storage hub."
@@ -468,12 +437,10 @@
                              "size_bytes" sz})))
                    (sort-by #(get % "path"))
                    vec)]
-    {:state (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
-     :response {"ok" true
-                "count" (count slots)
-                "slots" slots}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+                   {"ok" true
+                    "count" (count slots)
+                    "slots" slots})))
 
 (defn- extract-artifact-bytes
   [effective-map]
@@ -540,24 +507,18 @@
         burn-amt (max 0 (long (or (when (some? raw-burn) (common/parse-long-safe raw-burn 0)) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
-      {:ok? false :state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id (:subnet-id state) "global"))
             path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")
             bs (extract-artifact-bytes effective-map)]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
-          {:ok? false
-           :state (common/bump-diag state :artifact-put-rejected)
-           :response {"ok" false "error" "invalid-artifact-path" "path" path}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-put-rejected)
+                         {"ok" false "error" "invalid-artifact-path" "path" path})
 
           (nil? bs)
-          {:ok? false
-           :state (common/bump-diag state :artifact-put-rejected)
-           :response {"ok" false "error" "missing-artifact-payload" "path" path}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-put-rejected)
+                         {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
           (let [explicit-mt (common/kget effective-map "media_type" "media-type" :media-type)
@@ -574,11 +535,8 @@
                 explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
-              {:ok? false
-               :state (common/bump-diag state :stale-pointer-seq)
-               :response {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path}
-               :net-envelopes []
-               :stdout-events []}
+              (common/hub-ok (common/bump-diag state :stale-pointer-seq)
+                             {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
               (let [my-pub (common/normalize-pubkey-hex (:pubkey state))
                     fallback-kp (when-not privkey-bytes
                                   (crypto/generate-keypair (str "artifact-authority-" my-pub)))
@@ -598,11 +556,8 @@
                                    (seq replicas) (assoc :pointer/replicas replicas))
                     ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                 (if-not (:ok? ptr-res)
-                  {:ok? false
-                   :state (common/bump-diag state :artifact-pointer-upload-rejected)
-                   :response {"ok" false "error" (name (:error ptr-res)) "path" path}
-                   :net-envelopes []
-                   :stdout-events []}
+                  (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
+                                 {"ok" false "error" (name (:error ptr-res)) "path" path})
                   (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
                               (seq replicas) (assoc :pointer/replicas replicas))
                         rep-payload {:protocol-version common/current-wire-version
@@ -614,21 +569,20 @@
                                                            (get effective-map "local-only")
                                                            (:local-only effective-map))))
                                      (common/build-gossip-envelope eff-pub eff-priv (common/freeze-payload rep-payload) burn-amt subnet))
-                        committed-burn (if gossip-env burn-amt 0)]
-                    {:ok? true
-                     :state state
-                     :publish-intent {:subnet subnet
-                                      :path path
-                                      :cid cid
-                                      :seq seq-num
-                                      :burn committed-burn
-                                      :blob blob
-                                      :pointer ptr
-                                      "cid" cid
-                                      "blob" blob
-                                      "pointer" ptr}
-                     :net-envelopes (if gossip-env [gossip-env] [])
-                     :stdout-events []}))))))))))
+                        committed-burn (if gossip-env burn-amt 0)
+                        intent {:subnet subnet
+                                :path path
+                                :cid cid
+                                :seq seq-num
+                                :burn committed-burn
+                                :blob blob
+                                :pointer ptr
+                                "cid" cid
+                                "blob" blob
+                                "pointer" ptr}]
+                    (common/hub-fx state
+                                   {:envelopes (when gossip-env [gossip-env])
+                                    :extra [(common/publish-intent-fx intent {:ok? true})]})))))))))))
 
 (defn- auth-rejected-artifact-upload?
   "Pure predicate: returns true when all failed replica attempts in `net-receipt`
@@ -691,35 +645,29 @@
                             "status" status-code
                             "hint" hint}
                      (:detail net-receipt) (assoc "detail" (:detail net-receipt)))]
-          {:ok? false
-           :state (common/bump-diag state :artifact-pointer-upload-rejected)
-           :response (cond-> {"ok" false
-                              "error" "artifact-pointer-upload-rejected"
-                              "status" status-code
-                              "subnet_id" subnet
-                              "path" path
-                              "cid" cid
-                              "confirmed_replicas" confirmed
-                              "diagnose" diag}
-                       self-storage-path? (assoc "hint" hint))
-           :net-envelopes []
-           :stdout-events []})
+          (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
+                         (cond-> {"ok" false
+                                  "error" "artifact-pointer-upload-rejected"
+                                  "status" status-code
+                                  "subnet_id" subnet
+                                  "path" path
+                                  "cid" cid
+                                  "confirmed_replicas" confirmed
+                                  "diagnose" diag}
+                           self-storage-path? (assoc "hint" hint))))
         (let [diag (cond-> {"reason" "artifact-replica-quorum-unmet"
                             "confirmed_replicas" confirmed
                             "upload_error" (or (:error net-receipt) "upload-failed")
                             "status" (:status net-receipt)}
                      (:detail net-receipt) (assoc "detail" (:detail net-receipt)))]
-          {:ok? false
-           :state (common/bump-diag state :artifact-replica-quorum-unmet)
-           :response {"ok" false
-                      "error" "artifact-replica-quorum-unmet"
-                      "subnet_id" subnet
-                      "path" path
-                      "cid" cid
-                      "confirmed_replicas" confirmed
-                      "diagnose" diag}
-           :net-envelopes []
-           :stdout-events []}))
+          (common/hub-ok (common/bump-diag state :artifact-replica-quorum-unmet)
+                         {"ok" false
+                          "error" "artifact-replica-quorum-unmet"
+                          "subnet_id" subnet
+                          "path" path
+                          "cid" cid
+                          "confirmed_replicas" confirmed
+                          "diagnose" diag})))
       (let [chunked? (boolean (and (true? (:chunked? net-receipt))
                                    (map? (:manifest-blob net-receipt))
                                    (map? (:pointer net-receipt))))
@@ -740,25 +688,22 @@
             cache-effs (cond-> [{:fx/type :fx/cas :op :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
                          (and chunked? manifest-blob-cid manifest-blob)
                          (conj {:fx/type :fx/cas :op :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
-        {:ok? true
-         :state next-state
-         :response (cond-> {"ok" true
-                            "subnet_id" subnet
-                            "path" path
-                            "cid" eff-cid
-                            "seq" seq
-                            "size_bytes" (fressian/count-bytes (:blob/bytes blob))
-                            "confirmed_replicas" confirmed
-                            "burn" burn-amt
-                            "blob" blob
-                            "pointer" eff-pointer}
-                     chunked? (assoc "chunked" true
-                                     "total_sha256" cid
-                                     "manifest_cid" (:manifest-cid net-receipt)
-                                     "chunks_count" (:chunks-count net-receipt)))
-         :effects (vec (or cache-effs []))
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok next-state
+                       (cond-> {"ok" true
+                                "subnet_id" subnet
+                                "path" path
+                                "cid" eff-cid
+                                "seq" seq
+                                "size_bytes" (fressian/count-bytes (:blob/bytes blob))
+                                "confirmed_replicas" confirmed
+                                "burn" burn-amt
+                                "blob" blob
+                                "pointer" eff-pointer}
+                         chunked? (assoc "chunked" true
+                                         "total_sha256" cid
+                                         "manifest_cid" (:manifest-cid net-receipt)
+                                         "chunks_count" (:chunks-count net-receipt)))
+                       cache-effs)))))
 
 (defn exec-artifact-put
   "Executes `artifact-put` command purely within the storage hub."
@@ -774,7 +719,7 @@
                                 default-burn)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
-      {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (get effective-map "subnet_id")
                             (get effective-map "subnet-id")
@@ -787,16 +732,12 @@
             bs (extract-artifact-bytes effective-map)]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
-          {:state (common/bump-diag state :artifact-put-rejected)
-           :response {"ok" false "error" "invalid-artifact-path" "path" path}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-put-rejected)
+                         {"ok" false "error" "invalid-artifact-path" "path" path})
 
           (nil? bs)
-          {:state (common/bump-diag state :artifact-put-rejected)
-           :response {"ok" false "error" "missing-artifact-payload" "path" path}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-put-rejected)
+                         {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
           (let [explicit-mt (or (get effective-map "media_type")
@@ -816,10 +757,8 @@
                 explicit-seq (common/parse-long-safe (or (get effective-map "seq") (:seq effective-map)) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
-              {:state (common/bump-diag state :stale-pointer-seq)
-               :response {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path}
-               :net-envelopes []
-               :stdout-events []}
+              (common/hub-ok (common/bump-diag state :stale-pointer-seq)
+                             {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
               (let [my-pub (common/normalize-pubkey-hex (:pubkey st-after-burn))
                     fallback-kp (when-not privkey-bytes
                                   (crypto/generate-keypair (str "artifact-authority-" my-pub)))
@@ -840,18 +779,16 @@
                               "required_quorum" (long req-quorum)
                               "confirmed_replicas" confirmed-replicas
                               "missing_replicas" missing-reps}]
-                    {:state (common/bump-diag state :artifact-replica-quorum-unmet)
-                     :response {"ok" false
-                                "error" "artifact-replica-quorum-unmet"
-                                "subnet_id" subnet
-                                "path" path
-                                "cid" cid
-                                "required_quorum" (long req-quorum)
-                                "confirmed_replicas" confirmed-replicas
-                                "missing_replicas" missing-reps
-                                "diagnose" diag}
-                     :net-envelopes []
-                     :stdout-events []})
+                    (common/hub-ok (common/bump-diag state :artifact-replica-quorum-unmet)
+                                   {"ok" false
+                                    "error" "artifact-replica-quorum-unmet"
+                                    "subnet_id" subnet
+                                    "path" path
+                                    "cid" cid
+                                    "required_quorum" (long req-quorum)
+                                    "confirmed_replicas" confirmed-replicas
+                                    "missing_replicas" missing-reps
+                                    "diagnose" diag}))
                   (let [unsigned-ptr (cond-> {:pointer/subnet subnet
                                               :pointer/path path
                                               :pointer/authority eff-pub
@@ -863,10 +800,8 @@
                                        (seq replicas) (assoc :pointer/replicas replicas))
                         ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                     (if-not (:ok? ptr-res)
-                      {:state (common/bump-diag state :artifact-pointer-upload-rejected)
-                       :response {"ok" false "error" (name (:error ptr-res)) "path" path}
-                       :net-envelopes []
-                       :stdout-events []}
+                      (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
+                                     {"ok" false "error" (name (:error ptr-res)) "path" path})
                       (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
                                   (seq replicas) (assoc :pointer/replicas replicas))
                             rep-payload {:protocol-version common/current-wire-version
@@ -892,34 +827,32 @@
                                                              burn-amt
                                                              outer-sub)]
                                              (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                        {:state (-> st-after-burn
-                                    (assoc-in [:blobs cid] blob)
-                                    (assoc-in [:pointers [subnet path]] ptr)
-                                    (assoc-in [:artifact-pointers [subnet path]] ptr)
-                                    (update :artifact-tombstones dissoc [subnet path])
-                                    (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
-                                    (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
-                         :effects [{:fx/type :fx/cas :op :cache-put
-                                    :cid cid
-                                    :blob blob
-                                    :size-bytes (fressian/count-bytes bs)
-                                    :media-type (:blob/media-type blob)
-                                    :tier :active-pointer}]
-                         :response (cond-> {"ok" true
-                                            "subnet_id" subnet
-                                            "path" path
-                                            "cid" cid
-                                            "seq" seq-num
-                                            "authority" eff-pub
-                                            "size_bytes" (fressian/count-bytes bs)
-                                            "burn" burn-amt
-                                            "blob" blob
-                                            "pointer" ptr}
-                                     (seq replicas) (assoc "replicas" replicas)
-                                     (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
-                                                               "quorum_confirmed" true))
-                         :net-envelopes (if rep-envelope [rep-envelope] [])
-                         :stdout-events []}))))))))))))
+                        (common/hub-fx (-> st-after-burn
+                                           (assoc-in [:blobs cid] blob)
+                                           (assoc-in [:pointers [subnet path]] ptr)
+                                           (assoc-in [:artifact-pointers [subnet path]] ptr)
+                                           (update :artifact-tombstones dissoc [subnet path])
+                                           (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
+                                           (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
+                                       {:reply (cond-> {"ok" true
+                                                        "subnet_id" subnet
+                                                        "path" path
+                                                        "cid" cid
+                                                        "seq" seq-num
+                                                        "authority" eff-pub
+                                                        "size_bytes" (fressian/count-bytes bs)
+                                                        "burn" burn-amt
+                                                        "blob" blob
+                                                        "pointer" ptr}
+                                                 (seq replicas) (assoc "replicas" replicas)
+                                                 (some? req-quorum) (assoc "replica_quorum" (long req-quorum)
+                                                                           "quorum_confirmed" true))
+                                        :envelopes (when rep-envelope [rep-envelope])
+                                        :extra [(common/cas-fx {:cid cid
+                                                                :blob blob
+                                                                :size-bytes (fressian/count-bytes bs)
+                                                                :media-type (:blob/media-type blob)
+                                                                :tier :active-pointer})]})))))))))))))
 
 (defn exec-artifact-revoke
   "Executes `artifact-revoke` tombstone command purely within the storage hub."
@@ -935,7 +868,7 @@
                                 default-burn)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
-      {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (get effective-map "subnet_id")
                             (get effective-map "subnet-id")
@@ -946,10 +879,8 @@
             raw-path (str (or (get effective-map "path") (:path effective-map) ""))
             path (str/replace (str/trim raw-path) #"^/+" "")]
         (if (or (str/blank? path) (str/includes? path ".."))
-          {:state (common/bump-diag state :artifact-revoke-rejected)
-           :response {"ok" false "error" "invalid-artifact-path" "path" path}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-revoke-rejected)
+                         {"ok" false "error" "invalid-artifact-path" "path" path})
           (let [local-prev-seq (long (or (get-in st-after-burn [:artifact-min-seqs [subnet path]])
                                          (when-let [p (get-in st-after-burn [:artifact-pointers [subnet path]])]
                                            (:pointer/seq p))
@@ -961,10 +892,8 @@
                 explicit-seq (common/parse-long-safe (or (get effective-map "seq") (:seq effective-map)) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
-              {:state (common/bump-diag state :stale-pointer-seq)
-               :response {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path}
-               :net-envelopes []
-               :stdout-events []}
+              (common/hub-ok (common/bump-diag state :stale-pointer-seq)
+                             {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
               (let [my-pub (common/normalize-pubkey-hex (:pubkey st-after-burn))
                     fallback-kp (when-not privkey-bytes
                                   (crypto/generate-keypair (str "artifact-authority-" my-pub)))
@@ -981,10 +910,8 @@
                                   :pointer/timestamp ts}
                     ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
                 (if-not (:ok? ptr-res)
-                  {:state (common/bump-diag state :artifact-pointer-upload-rejected)
-                   :response {"ok" false "error" (name (:error ptr-res)) "path" path}
-                   :net-envelopes []
-                   :stdout-events []}
+                  (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
+                                 {"ok" false "error" (name (:error ptr-res)) "path" path})
                   (let [ptr (assoc (:pointer ptr-res) :pointer/timestamp ts)
                         rep-payload {:protocol-version common/current-wire-version
                                      :wire-format common/current-wire-format
@@ -1009,23 +936,22 @@
                                                          burn-amt
                                                          outer-sub)]
                                          (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                    {:state (-> st-after-burn
-                                (assoc-in [:pointers [subnet path]] ptr)
-                                (update :artifact-pointers dissoc [subnet path])
-                                (assoc-in [:artifact-tombstones [subnet path]] ptr)
-                                (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
-                                (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
-                     :response {"ok" true
-                                "subnet_id" subnet
-                                "path" path
-                                "cid" nil
-                                "tombstoned" true
-                                "seq" seq-num
-                                "authority" eff-pub
-                                "burn" burn-amt
-                                "pointer" ptr}
-                     :net-envelopes (if rep-envelope [rep-envelope] [])
-                     :stdout-events []}))))))))))
+                    (common/hub-fx (-> st-after-burn
+                                       (assoc-in [:pointers [subnet path]] ptr)
+                                       (update :artifact-pointers dissoc [subnet path])
+                                       (assoc-in [:artifact-tombstones [subnet path]] ptr)
+                                       (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
+                                       (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
+                                   {:reply {"ok" true
+                                            "subnet_id" subnet
+                                            "path" path
+                                            "cid" nil
+                                            "tombstoned" true
+                                            "seq" seq-num
+                                            "authority" eff-pub
+                                            "burn" burn-amt
+                                            "pointer" ptr}
+                                    :envelopes (when rep-envelope [rep-envelope])})))))))))))
 
 (defn- resolve-artifact-get-blob-payload
   "If `blob` is a canonical BIP-017a v1 chunk manifest and its verified reassembled payload
@@ -1069,20 +995,18 @@
                        (str/lower-case (str/trim (str raw-cid))))]
     (cond
       (and (not (str/blank? path)) explicit-cid)
-      {:state (common/bump-diag state :artifact-get-conflicting-targets)
-       :response {"ok" false
-                  "error" "conflicting-artifact-targets"
-                  "subnet_id" subnet
-                  "path" path
-                  "cid" explicit-cid
-                  "hint" "Pass either --cid <cid> or --path <path>, not both."}
-       :effects [{:fx/type :fx/diagnose
-                  :reason :artifact-get-conflicting-targets
-                  :subnet subnet
-                  :path path
-                  :cid explicit-cid}]
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok (common/bump-diag state :artifact-get-conflicting-targets)
+                     {"ok" false
+                      "error" "conflicting-artifact-targets"
+                      "subnet_id" subnet
+                      "path" path
+                      "cid" explicit-cid
+                      "hint" "Pass either --cid <cid> or --path <path>, not both."}
+                     [{:fx/type :fx/diagnose
+                       :reason :artifact-get-conflicting-targets
+                       :subnet subnet
+                       :path path
+                       :cid explicit-cid}])
 
       (and (str/blank? path) explicit-cid)
       (let [blob (or (get-in state [:artifact-blobs explicit-cid])
@@ -1090,41 +1014,37 @@
             ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p))
                       (or (:artifact-pointers state) (:pointers state)))]
         (if-not (and blob (data/verify-blob blob))
-          {:state (common/bump-diag state :artifact-get-missing)
-           :response {"ok" false
-                      "error" "missing-artifact"
-                      "subnet_id" subnet
-                      "cid" explicit-cid}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-get-missing)
+                         {"ok" false
+                          "error" "missing-artifact"
+                          "subnet_id" subnet
+                          "cid" explicit-cid})
           (let [resolved (resolve-artifact-get-blob-payload state blob explicit-cid (when ptr (:pointer/path ptr)))
                 bs (:bs resolved)
                 hex (basalt/bytes->hex bs)
                 text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
                 ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
                 mt (:media-type resolved)]
-            {:state state
-             :response (cond-> {"ok" true
-                                "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
-                                "path" (or (when ptr (:pointer/path ptr)) "")
-                                "cid" (:cid resolved)
-                                "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
-                                "authority" (or (when ptr (:pointer/authority ptr)) "")
-                                "signature_verified" ptr-ok?
-                                "media_type" mt
-                                "size_bytes" (fressian/count-bytes bs)
-                                "hex" hex
-                                "data_hex" hex
-                                "text" text
-                                "data" text
-                                "pointer" ptr}
-                         (:chunked? resolved)
-                         (assoc "chunked" true
-                                "total_sha256" (:total-sha256 resolved)
-                                "manifest_blob_cid" (:manifest-blob-cid resolved)
-                                "manifest_cid" (:manifest-cid resolved)))
-             :net-envelopes []
-             :stdout-events []})))
+            (common/hub-ok state
+                           (cond-> {"ok" true
+                                    "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
+                                    "path" (or (when ptr (:pointer/path ptr)) "")
+                                    "cid" (:cid resolved)
+                                    "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
+                                    "authority" (or (when ptr (:pointer/authority ptr)) "")
+                                    "signature_verified" ptr-ok?
+                                    "media_type" mt
+                                    "size_bytes" (fressian/count-bytes bs)
+                                    "hex" hex
+                                    "data_hex" hex
+                                    "text" text
+                                    "data" text
+                                    "pointer" ptr}
+                             (:chunked? resolved)
+                             (assoc "chunked" true
+                                    "total_sha256" (:total-sha256 resolved)
+                                    "manifest_blob_cid" (:manifest-blob-cid resolved)
+                                    "manifest_cid" (:manifest-cid resolved)))))))
 
       :else
       (let [tomb (or (get-in state [:artifact-tombstones [subnet path]])
@@ -1149,15 +1069,13 @@
             served-by (:replica replica-hit)]
         (cond
           (and tomb (nil? ptr))
-          {:state (common/bump-diag state :artifact-get-tombstoned)
-           :response {"ok" false
-                      "error" "artifact-tombstoned"
-                      "subnet_id" subnet
-                      "path" path
-                      "tombstoned" true
-                      "seq" (:pointer/seq tomb)}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (common/bump-diag state :artifact-get-tombstoned)
+                         {"ok" false
+                          "error" "artifact-tombstoned"
+                          "subnet_id" subnet
+                          "path" path
+                          "tombstoned" true
+                          "seq" (:pointer/seq tomb)})
 
           (let [ptr-v (when ptr (data/verify-pointer ptr))]
             (and ptr (not (:ok? ptr-v))))
@@ -1168,23 +1086,21 @@
                       "subnet_id" subnet
                       "path" path
                       "cid" cid}]
-            {:state (-> state
-                        (common/bump-diag :rejected-pointers)
-                        (common/bump-diag :artifact-get-pointer-invalid))
-             :response (cond-> {"ok" false
-                                "error" "invalid-pointer"
-                                "verify_error" v-err
-                                "subnet_id" subnet
-                                "path" path
-                                "diagnose" diag}
-                         cid (assoc "cid" cid))
-             :effects [{:fx/type :fx/diagnose
-                        :reason :pointer-verify-failed
-                        :verify-error (:error ptr-v)
-                        :subnet subnet
-                        :path path}]
-             :net-envelopes []
-             :stdout-events []})
+            (common/hub-ok (-> state
+                               (common/bump-diag :rejected-pointers)
+                               (common/bump-diag :artifact-get-pointer-invalid))
+                           (cond-> {"ok" false
+                                    "error" "invalid-pointer"
+                                    "verify_error" v-err
+                                    "subnet_id" subnet
+                                    "path" path
+                                    "diagnose" diag}
+                             cid (assoc "cid" cid))
+                           [{:fx/type :fx/diagnose
+                             :reason :pointer-verify-failed
+                             :verify-error (:error ptr-v)
+                             :subnet subnet
+                             :path path}]))
 
           (not (and ptr blob (data/verify-blob blob) (:ok? (data/verify-pointer ptr))))
           (let [missing-reps (vec (or replicas []))
@@ -1193,18 +1109,16 @@
                       "path" path
                       "cid" cid
                       "missing_replicas" missing-reps}]
-            {:state (-> state
-                        (common/bump-diag :artifact-get-missing)
-                        (common/bump-diag :artifact-missing-on-replicas))
-             :response (cond-> {"ok" false
-                                "error" "missing-artifact"
-                                "subnet_id" subnet
-                                "path" path
-                                "missing_replicas" missing-reps
-                                "diagnose" diag}
-                         cid (assoc "cid" cid))
-             :net-envelopes []
-             :stdout-events []})
+            (common/hub-ok (-> state
+                               (common/bump-diag :artifact-get-missing)
+                               (common/bump-diag :artifact-missing-on-replicas))
+                           (cond-> {"ok" false
+                                    "error" "missing-artifact"
+                                    "subnet_id" subnet
+                                    "path" path
+                                    "missing_replicas" missing-reps
+                                    "diagnose" diag}
+                             cid (assoc "cid" cid))))
 
           :else
           (let [resolved (resolve-artifact-get-blob-payload state blob cid path)
@@ -1213,29 +1127,27 @@
                 text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
                 ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
                 mt (:media-type resolved)]
-            {:state state
-             :response (cond-> {"ok" true
-                                "subnet_id" (:pointer/subnet ptr subnet)
-                                "path" path
-                                "cid" (:cid resolved)
-                                "seq" (:pointer/seq ptr)
-                                "authority" (:pointer/authority ptr)
-                                "signature_verified" ptr-ok?
-                                "media_type" mt
-                                "size_bytes" (fressian/count-bytes bs)
-                                "hex" hex
-                                "data_hex" hex
-                                "text" text
-                                "data" text
-                                "pointer" ptr}
-                         served-by (assoc "served_by_replica" served-by)
-                         (:chunked? resolved)
-                         (assoc "chunked" true
-                                "total_sha256" (:total-sha256 resolved)
-                                "manifest_blob_cid" (:manifest-blob-cid resolved)
-                                "manifest_cid" (:manifest-cid resolved)))
-             :net-envelopes []
-             :stdout-events []}))))))
+            (common/hub-ok state
+                           (cond-> {"ok" true
+                                    "subnet_id" (:pointer/subnet ptr subnet)
+                                    "path" path
+                                    "cid" (:cid resolved)
+                                    "seq" (:pointer/seq ptr)
+                                    "authority" (:pointer/authority ptr)
+                                    "signature_verified" ptr-ok?
+                                    "media_type" mt
+                                    "size_bytes" (fressian/count-bytes bs)
+                                    "hex" hex
+                                    "data_hex" hex
+                                    "text" text
+                                    "data" text
+                                    "pointer" ptr}
+                             served-by (assoc "served_by_replica" served-by)
+                             (:chunked? resolved)
+                             (assoc "chunked" true
+                                    "total_sha256" (:total-sha256 resolved)
+                                    "manifest_blob_cid" (:manifest-blob-cid resolved)
+                                    "manifest_cid" (:manifest-cid resolved))))))))))
 
 (defn exec-artifact-list
   "Executes `artifact-list` command purely within the storage hub."
@@ -1275,14 +1187,12 @@
                            "tombstoned" true}))
                    (sort-by #(get % "path"))
                    vec)]
-    {:state (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
-     :response {"ok" true
-                "count" (count items)
-                "artifacts" items
-                "pointers" items
-                "tombstones" tombs}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+                   {"ok" true
+                    "count" (count items)
+                    "artifacts" items
+                    "pointers" items
+                    "tombstones" tombs})))
 
 (defn exec-capability-publish
   "Executes `capability-publish` command purely within the storage hub."
@@ -1293,10 +1203,9 @@
                    (string? raw-type) (keyword (str/replace raw-type #"^:+" ""))
                    :else :storage/blob-pinning)]
     (if-not (contains? storage/supported-capability-types cap-type)
-      {:state (common/bump-diag state :unsupported-capability-type)
-       :response {"ok" false "error" "unsupported-capability-type"}
-       :net-envelopes []
-       :stdout-events [{:event "diagnose" :reason "unsupported-capability-type" :capability_type (str cap-type)}]}
+      (common/hub-ok (common/bump-diag state :unsupported-capability-type)
+                     {"ok" false "error" "unsupported-capability-type"}
+                     [(common/stdout-fx {:event "diagnose" :reason "unsupported-capability-type" :capability_type (str cap-type)})])
       (let [raw-scope (common/kget-some effective-map "scope" :scope)
             norm-scope (when (some? raw-scope) (common/normalize-capability-scope raw-scope))
             raw-exp-ep (common/kget-some effective-map "expires_epoch" "expires-epoch" :expires-epoch)
@@ -1305,10 +1214,9 @@
             exp-ms (when (some? raw-exp) (common/parse-long-safe raw-exp nil))
             raw-revoked (common/kget-some effective-map "revoked" "revoked?" :revoked? :revoked)
             bad-cap (fn [err-k detail-k v]
-                      {:state (common/bump-diag state err-k)
-                       :response {"ok" false "error" (name err-k)}
-                       :net-envelopes []
-                       :stdout-events [{:event "diagnose" :reason (name err-k) detail-k (str v)}]})]
+                      (common/hub-ok (common/bump-diag state err-k)
+                                     {"ok" false "error" (name err-k)}
+                                     [(common/stdout-fx {:event "diagnose" :reason (name err-k) detail-k (str v)})]))]
         (cond
           (and (some? raw-scope) (nil? norm-scope)) (bad-cap :invalid-capability-scope :scope raw-scope)
           (and (some? raw-exp-ep) (nil? exp-ep)) (bad-cap :invalid-expires-epoch :expires_epoch raw-exp-ep)
@@ -1318,7 +1226,7 @@
           (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
                 burn-chk (common/check-and-deduct-burn state burn-amt)]
             (if-not (:ok? burn-chk)
-              {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+              (common/hub-ok state {"ok" false "error" (:error burn-chk)})
               (let [st-after-burn (:state burn-chk)
                     subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
                     cap-id (str (or (common/kget effective-map "capability_id" "capability-id" :capability-id) "default"))
@@ -1349,10 +1257,8 @@
                                                                   :seq seq-num
                                                                   :target-cid target})]
                 (if-not (:ok? pack-res)
-                  {:state (common/bump-diag state (or (:error pack-res) :capability-pack-failed))
-                   :response {"ok" false "error" (name (or (:error pack-res) :capability-pack-failed))}
-                   :net-envelopes []
-                   :stdout-events []}
+                  (common/hub-ok (common/bump-diag state (or (:error pack-res) :capability-pack-failed))
+                                 {"ok" false "error" (name (or (:error pack-res) :capability-pack-failed))})
                   (let [cid (:cid pack-res)
                         path (:path pack-res)
                         blob (:blob pack-res)
@@ -1376,37 +1282,36 @@
                                                          burn-amt
                                                          outer-sub)]
                                          (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                    {:state (-> st-after-burn
-                                (assoc-in [:pointers [subnet path]] ptr)
-                                (assoc-in [:blobs cid] blob)
-                                (assoc-in [:capabilities [subnet path]] ptr)
-                                (assoc-in [:capability-blobs cid] blob)
-                                (common/sync-read-index-capability st-after-burn subnet path ptr blob))
-                     :response (cond-> {"ok" true
-                                        "capability_id" cap-id
-                                        "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
-                                        "price_echo" price
-                                        "burn_floor" burn
-                                        "burn" burn-amt
-                                        "subnet_id" subnet
-                                        "scope" (name eff-scope)
-                                        "path" path
-                                        "cid" cid
-                                        "seq" seq-num
-                                        "blob" blob
-                                        "pointer" ptr}
-                                 (some? exp-ep) (assoc "expires_epoch" exp-ep)
-                                 (some? exp-ms) (assoc "expires_at_ms" exp-ms)
-                                 revoked? (assoc "revoked" true))
-                     :effects (cond-> [{:fx/type :fx/send :op :http/replicate-pointer
-                                        :verb "capability-publish"
-                                        :subnet-id subnet
-                                        :path path
-                                        :cid cid}]
-                                rep-envelope (conj {:fx/type :fx/send :op :net/send-envelopes
-                                                    :envelopes [rep-envelope]}))
-                     :net-envelopes (if rep-envelope [rep-envelope] [])
-                     :stdout-events []}))))))))))
+                    (common/hub-fx (-> st-after-burn
+                                       (assoc-in [:pointers [subnet path]] ptr)
+                                       (assoc-in [:blobs cid] blob)
+                                       (assoc-in [:capabilities [subnet path]] ptr)
+                                       (assoc-in [:capability-blobs cid] blob)
+                                       (common/sync-read-index-capability st-after-burn subnet path ptr blob))
+                                   {:reply (cond-> {"ok" true
+                                                    "capability_id" cap-id
+                                                    "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
+                                                    "price_echo" price
+                                                    "burn_floor" burn
+                                                    "burn" burn-amt
+                                                    "subnet_id" subnet
+                                                    "scope" (name eff-scope)
+                                                    "path" path
+                                                    "cid" cid
+                                                    "seq" seq-num
+                                                    "blob" blob
+                                                    "pointer" ptr}
+                                             (some? exp-ep) (assoc "expires_epoch" exp-ep)
+                                             (some? exp-ms) (assoc "expires_at_ms" exp-ms)
+                                             revoked? (assoc "revoked" true))
+                                    :envelopes (when rep-envelope [rep-envelope])
+                                    :extra (cond-> [{:fx/type :fx/send :op :http/replicate-pointer
+                                                     :verb "capability-publish"
+                                                     :subnet-id subnet
+                                                     :path path
+                                                     :cid cid}]
+                                             rep-envelope (conj {:fx/type :fx/send :op :net/send-envelopes
+                                                                 :envelopes [rep-envelope]}))})))))))))))
 
 (defn exec-capability-resolve
   "Executes `capability-resolve` command purely within the storage hub."
@@ -1440,10 +1345,7 @@
     ;; caller-supplied blob/pointer override is provided.
     (if-let [indexed (:row resolved-idx)]
       (if (< (long (:capability/seq indexed)) min-expected)
-        {:state state'
-         :response {"ok" false "error" "stale-pointer-rollback"}
-         :net-envelopes []
-         :stdout-events []}
+        (common/hub-ok state' {"ok" false "error" "stale-pointer-rollback"})
         (let [desc (or (:capability/raw indexed)
                        {:capability/id (:capability/id indexed)
                         :capability/type (:capability/type indexed)
@@ -1461,15 +1363,13 @@
                         "burn_floor" (:capability/burn-floor indexed)
                         "target_cid" (:capability/target-cid indexed)
                         "metadata" (:capability/metadata indexed)}]
-          {:state state'
-           :response {"ok" true
-                      "descriptor" desc-map
-                      "capability" desc
-                      "cid" (:cid indexed)
-                      "seq" (:capability/seq indexed)
-                      "path" (:capability/path indexed)}
-           :net-envelopes []
-           :stdout-events []}))
+          (common/hub-ok state'
+                         {"ok" true
+                          "descriptor" desc-map
+                          "capability" desc
+                          "cid" (:cid indexed)
+                          "seq" (:capability/seq indexed)
+                          "path" (:capability/path indexed)})))
       (let [ptr (or explicit-ptr
                     (get-in state [:capabilities [subnet path]])
                     (when (and resolved-auth cap-id)
@@ -1486,10 +1386,7 @@
                      (when target-cid (or (get-in state [:capability-blobs target-cid])
                                           (get-in state [:blobs target-cid]))))]
         (if-not (and blob ptr)
-          {:state state'
-           :response {"ok" false "error" "missing-capability"}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state' {"ok" false "error" "missing-capability"})
           (let [res (storage/unpack-capability-descriptor {:blob blob
                                                            :pointer ptr
                                                            :min-expected-seq min-expected
@@ -1507,19 +1404,14 @@
                               "burn_floor" (:capability/burn-floor desc)
                               "target_cid" (:capability/target-cid desc)
                               "metadata" (:capability/metadata desc)}]
-                {:state state'
-                 :response {"ok" true
-                            "descriptor" desc-map
-                            "capability" desc
-                            "cid" (:cid res)
-                            "seq" (:seq res)
-                            "path" (or (:pointer/path ptr) path)}
-                 :net-envelopes []
-                 :stdout-events []})
-              {:state state'
-               :response {"ok" false "error" (name (:error res))}
-               :net-envelopes []
-               :stdout-events []})))))))
+                (common/hub-ok state'
+                               {"ok" true
+                                "descriptor" desc-map
+                                "capability" desc
+                                "cid" (:cid res)
+                                "seq" (:seq res)
+                                "path" (or (:pointer/path ptr) path)}))
+              (common/hub-ok state' {"ok" false "error" (name (:error res))}))))))))
 
 (defn exec-capability-list
   "Executes `capability-list` command purely within the storage hub."
@@ -1584,16 +1476,14 @@
                               (some? (:cap/expires-epoch row)) (assoc "expires_epoch" (:cap/expires-epoch row))
                               (some? (:cap/expires-at-ms row)) (assoc "expires_at_ms" (:cap/expires-at-ms row))))
                           (:matches res))]
-        {:state st1
-         :response (cond-> {"ok" (boolean (:ok? res))
-                            "mode" "cross-subnet-datalog"
-                            "count" (count matches)
-                            "capabilities" matches
-                            "denied_diagnostics" (vec (or (:denied-diagnostics res) []))
-                            "denied_counts" (or (:denied-counts res) {})}
-                     (not (:ok? res)) (assoc "error" (name (or (:error res) :cross-subnet-query-failed))))
-         :net-envelopes []
-         :stdout-events []})
+        (common/hub-ok st1
+                       (cond-> {"ok" (boolean (:ok? res))
+                                "mode" "cross-subnet-datalog"
+                                "count" (count matches)
+                                "capabilities" matches
+                                "denied_diagnostics" (vec (or (:denied-diagnostics res) []))
+                                "denied_counts" (or (:denied-counts res) {})}
+                         (not (:ok? res)) (assoc "error" (name (or (:error res) :cross-subnet-query-failed))))))
       (let [target-subnet (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
             raw-type (common/kget effective-map "capability_type" "capability-type" :capability-type)
             raw-auth (common/kget effective-map "authority" "provider" "pubkey" :authority :provider :pubkey)
@@ -1624,12 +1514,10 @@
                               "seq" (:capability/seq row)}))
                       (sort-by #(get % "path"))
                       vec)]
-        {:state (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
-         :response {"ok" true
-                    "count" (count caps)
-                    "capabilities" caps}
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
+                       {"ok" true
+                        "count" (count caps)
+                        "capabilities" caps})))))
 
 (defn- sync-requested?
   [m]
@@ -2669,10 +2557,9 @@
         status (:status outcome)
         stage (:stage outcome)]
     (if ok?
-      {:state state
-       :response (cond-> (assoc resp "replicated" true)
-                   status (assoc "http_status" status))
-       :effects []}
+      (common/hub-ok state
+                     (cond-> (assoc resp "replicated" true)
+                       status (assoc "http_status" status)))
       (let [failure-type (if (= 403 status) :capability-denied :remote-pointer-publish-failed)
             err-str (if (= 403 status) "capability-denied" "remote-pointer-publish-failed")
             diag {:fx/type :fx/diagnose
@@ -2683,15 +2570,15 @@
                     (common/bump-diag :remote-pointer-publish-failed)
                     (cond-> (= 403 status)
                       (common/bump-diag :capability-denied)))]
-        {:state st'
-         :response (cond-> (assoc resp
-                                  "ok" false
-                                  "replicated" false
-                                  "error" err-str
-                                  "failure_type" (name failure-type))
-                     status (assoc "http_status" status)
-                     stage (assoc "stage" (name stage)))
-         :effects [diag]}))))
+        (common/hub-ok st'
+                       (cond-> (assoc resp
+                                      "ok" false
+                                      "replicated" false
+                                      "error" err-str
+                                      "failure_type" (name failure-type))
+                         status (assoc "http_status" status)
+                         stage (assoc "stage" (name stage)))
+                       [diag])))))
 
 ;; =============================================================================
 ;; BIP-059-S6-1: Canonical Hub Step Reducer, `fx/mount` & Kernel Policy Seeding
@@ -2709,9 +2596,8 @@
 
 (defn step-storage-hub
   "Pure canonical hub step reducer `(step-storage-hub slice event) -> [slice' canonical-fx]`.
-   Routes `:hub.storage/*` ops (or `:action` keywords via `:hub.storage/exec`) onto the
-   extracted storage/artifact hub functions and lifts outcomes into the 10-family `:fx/*`
-   algebra (`bitecho.fx/lift-result`)."
+   Routes `:hub.storage/*` ops (or `:action` keywords via `:hub.storage/exec`) directly onto
+   native `[state fx]` storage/artifact hub reducers."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -2725,24 +2611,16 @@
                       cmd)
         priv (:privkey-bytes event)
         sub-id (or (:subnet-uri event) (:subnet-id event) (:subnet-id st0) "devnet.bitecho.org")
-        raw-res
+        step-res
         (case op
           :hub.storage/prepare-storage-put
-          (let [r (prepare-storage-put st0 cmd-with-ts priv sub-id)
-                clean (dissoc r :privkey-bytes)]
-            (cond-> (assoc clean :state (or (:state clean) st0))
-              (not (contains? clean :response))
-              (assoc :response (dissoc clean :state :effects :net-envelopes :stdout-events))))
+          (prepare-storage-put st0 cmd-with-ts priv sub-id)
 
           :hub.storage/commit-storage-put
           (commit-storage-put-outcome st0 (:prep event) (:outcome event))
 
           :hub.storage/prepare-artifact-put
-          (let [r (prepare-artifact-put st0 cmd-with-ts priv sub-id)
-                clean (dissoc r :privkey-bytes)]
-            (cond-> (assoc clean :state (or (:state clean) st0))
-              (not (contains? clean :response))
-              (assoc :response (dissoc clean :state :effects :net-envelopes :stdout-events))))
+          (prepare-artifact-put st0 cmd-with-ts priv sub-id)
 
           :hub.storage/commit-artifact-put
           (commit-artifact-put-outcome st0 (:prep event) (:outcome event))
@@ -2778,22 +2656,17 @@
           (exec-capability-list st0 cmd-with-ts)
 
           :hub.storage/plan-readthrough
-          (let [plan (plan-pointer-readthrough st0 cmd-with-ts sub-id)]
-            {:state st0 :response plan})
+          (common/hub-ok st0 (plan-pointer-readthrough st0 cmd-with-ts sub-id))
 
           :hub.storage/hydrate-pointer
           (let [{:keys [kind subnet path pointer blob-bytes]} (:fetched event)
                 res (hydrate-fetched-pointer-and-blob st0 kind subnet path pointer blob-bytes)]
-            {:state (or (:state res) st0)
-             :response (dissoc res :state)})
+            (common/hub-ok (or (:state res) st0) (dissoc res :state)))
 
-          {:state st0
-           :effects [{:fx/type :fx/diagnose
-                      :code :unknown-storage-hub-op
-                      :op op}]})
-        [st1 lifted-fx] (fx/lift-result st0 raw-res)
-        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (into lifted-fx diag-fx)]))
+          [st0 [{:fx/type :fx/diagnose
+                 :code :unknown-storage-hub-op
+                 :op op}]])]
+    (common/finalize-native-hub-step st0 step-res priv op)))
 
 (def mount-storage-hub
   "Mounted storage hub reducer at `[:durable :hub/storage]` via `bitecho.fx/mount`."

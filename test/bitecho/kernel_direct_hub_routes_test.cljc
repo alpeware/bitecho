@@ -1192,13 +1192,13 @@
   (testing "direct hub/federation calls fail closed without core callbacks"
     (let [mux (-> (hub-fed/init-multi-subnet-multiplexer {})
                   (hub-fed/register-subnet-instance "sub-a" {:subnet-id "sub-a"}))
-          wire-res (hub-fed/route-multiplexed-envelope mux {:subnet-id "sub-a"} nil)
-          cmd-res (hub-fed/dispatch-multiplexed-command mux "sub-a" {"cmd" "status"} nil)
-          unroutable (hub-fed/route-multiplexed-envelope mux {:subnet-id "missing"} nil)]
+          wire-res (env2-h/native->compat (hub-fed/route-multiplexed-envelope mux {:subnet-id "sub-a"} nil))
+          cmd-res (env2-h/native->compat (hub-fed/dispatch-multiplexed-command mux "sub-a" {"cmd" "status"} nil))
+          unroutable (env2-h/native->compat (hub-fed/route-multiplexed-envelope mux {:subnet-id "missing"} nil))]
       (is (= :missing-handle-wire-payload-fn (-> wire-res :stdout-events first (get "reason"))))
       (is (false? (get-in cmd-res [:response "ok"])))
       (is (= "missing-handle-command-fn" (get-in cmd-res [:response "error"])))
-      (is (= 1 (get-in unroutable [:mux :diagnostics :unroutable-dropped])))
+      (is (= 1 (get-in unroutable [:state :diagnostics :unroutable-dropped])))
       (is (= {:ok? false :error :missing-demo-callbacks}
              (hub-fed/run-zero-burn-team-subnet-demo)))
       (is (= {:ok? false :error :missing-init-light-state-fn}
@@ -1214,9 +1214,10 @@
                       {:state (assoc-in st [:diagnostics :subnet-mismatch-dropped] 4)
                        :net-envelopes []
                        :stdout-events []})
-          routed (hub-fed/route-multiplexed-envelope mux {:subnet-id "sub-a"} nil
-                                                     {:handle-wire-payload fake-wire})]
-      (is (= 3 (get-in routed [:mux :diagnostics :subnet-mismatch-dropped])))
+          routed (env2-h/native->compat
+                  (hub-fed/route-multiplexed-envelope mux {:subnet-id "sub-a"} nil
+                                                      {:handle-wire-payload fake-wire}))]
+      (is (= 3 (get-in routed [:state :diagnostics :subnet-mismatch-dropped])))
       (is (identical? hub-fed/init-multi-subnet-multiplexer hub-fed/init-multi-subnet-multiplexer))
       (is (identical? hub-fed/parse-bootstrap-descriptor-pure hub-fed/parse-bootstrap-descriptor-pure))
       (is (identical? hub-fed/anchor-dashboard-view hub-fed/anchor-dashboard-view)))))
@@ -1262,7 +1263,7 @@
                            "local_only" true
                            "now_ms" ts}
                       legacy-res (hub-dispatch/handle-command st0 cmd (:privkey ident))
-                      hub-direct (hub-storage/exec-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
+                      hub-direct (env2-h/native->compat (hub-storage/exec-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev"))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
                       k-put (kernel/step k0 [{:op :hub.storage/exec
                                               :genesis-cid test-genesis-cid
@@ -1300,8 +1301,8 @@
                "data" "hello-s6-1"
                "now_ms" 1797915000000}
           prep-legacy (hub-dispatch/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
-          prep-hub (hub-storage/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
-          fail-legacy (hub-storage/commit-artifact-put-outcome st0 prep-legacy {:confirmed-replicas []})
+          prep-hub (env2-h/native->compat (hub-storage/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev"))
+          fail-legacy (env2-h/native->compat (hub-storage/commit-artifact-put-outcome st0 prep-legacy {:confirmed-replicas []}))
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
           k-fail (kernel/step k0 [{:op :hub.storage/exec
                                    :genesis-cid test-genesis-cid
@@ -1412,7 +1413,7 @@
                "slot_id" "slot-1"
                "data" "secret-val"
                "now_ms" 1797916000000}
-          prep (hub-storage/prepare-storage-put st0 cmd (:privkey ident) "bitecho.org/dev")
+          prep (env2-h/native->compat (hub-storage/prepare-storage-put st0 cmd (:privkey ident) "bitecho.org/dev"))
           _ (is (:ok? prep))
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
           r (kernel/step k0 [{:op :hub.storage/exec
@@ -1458,8 +1459,8 @@
                            "subnet_id" sub
                            "text" text
                            "burn" 0}
-                      leg-prep (hub-msg/prepare-broadcast a-st cmd (:privkey alice))
-                      hub-prep (hub-msg/prepare-broadcast a-st cmd (:privkey alice))
+                      leg-prep (env2-h/native->compat (hub-msg/prepare-broadcast a-st cmd (:privkey alice)))
+                      hub-prep (env2-h/native->compat (hub-msg/prepare-broadcast a-st cmd (:privkey alice)))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
                       k-prep (kernel/step k0 [{:op :hub.msg/exec
                                                :genesis-cid test-genesis-cid
@@ -1470,8 +1471,8 @@
                       wire-msg (let [env (first (:net-envelopes leg-prep))
                                      pbytes (get-in env [:event :message :payload])]
                                  (assoc (fressian/decode-wire pbytes) :sender (:pubkey-hex alice)))
-                      leg-rx1 (hub-msg/handle-wire-broadcast b-st wire-msg)
-                      leg-rx2 (hub-msg/handle-wire-broadcast (:state leg-rx1) wire-msg)
+                      leg-rx1 (env2-h/native->compat (hub-msg/handle-wire-broadcast b-st wire-msg))
+                      leg-rx2 (env2-h/native->compat (hub-msg/handle-wire-broadcast (:state leg-rx1) wire-msg))
                       kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] b-st)
                       k-rx (kernel/step kb0 [{:op :hub.msg/exec
                                               :genesis-cid test-genesis-cid
@@ -1819,17 +1820,17 @@
                       a0 (make-sess-light-state alice {:epoch 100})
                       b0 (make-sess-light-state bob {:epoch 100})
                       off-cmd {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500}
-                      off-res (hub-sess/exec-offer a0 off-cmd (:privkey alice))
+                      off-res (env2-h/native->compat (hub-sess/exec-offer a0 off-cmd (:privkey alice)))
                       sid (get-in off-res [:response "session_id"])
                       off-msg (extract-gossip-msg (:net-envelopes off-res))
-                      b1-res (hub-sess/handle-wire-offer b0 off-msg)
-                      acc-res (hub-sess/exec-accept (:state b1-res) {"cmd" "accept" "session_id" sid} (:privkey bob))
+                      b1-res (env2-h/native->compat (hub-sess/handle-wire-offer b0 off-msg))
+                      acc-res (env2-h/native->compat (hub-sess/exec-accept (:state b1-res) {"cmd" "accept" "session_id" sid} (:privkey bob)))
                       acc-msg (extract-gossip-msg (:net-envelopes acc-res))
-                      a2-res (hub-sess/handle-wire-accept (:state off-res) acc-msg)
-                      send-res (hub-sess/exec-send (:state a2-res) {"cmd" "send" "session_id" sid "text" (str "hi-" slug) "now_ms" 1700000000000} (:privkey alice))
+                      a2-res (env2-h/native->compat (hub-sess/handle-wire-accept (:state off-res) acc-msg))
+                      send-res (env2-h/native->compat (hub-sess/exec-send (:state a2-res) {"cmd" "send" "session_id" sid "text" (str "hi-" slug) "now_ms" 1700000000000} (:privkey alice)))
                       send-msg (extract-gossip-msg (:net-envelopes send-res))
-                      b2-res (hub-sess/handle-wire-sealed-msg (:state acc-res) send-msg (:privkey bob))
-                      ib-res (hub-sess/exec-inbox (:state b2-res) {"cmd" "inbox" "session_id" sid})
+                      b2-res (env2-h/native->compat (hub-sess/handle-wire-sealed-msg (:state acc-res) send-msg (:privkey bob)))
+                      ib-res (env2-h/native->compat (hub-sess/exec-inbox (:state b2-res) {"cmd" "inbox" "session_id" sid}))
                       ka0 (assoc-in (kernel/init-kernel-state) [:durable :hub/session] (:state send-res))
                       ka-close (kernel/step ka0 [{:op :hub.session/exec
                                                   :genesis-cid test-genesis-cid
@@ -1853,7 +1854,7 @@
           bob (env2-h/make-spki-identity "s6-5e-rep-b")
           a0 (make-sess-light-state alice {:network-uri "mainnet.bitecho.org"})
           b0 (make-sess-light-state bob {:network-uri "devnet.bitecho.org"})
-          off-res (hub-sess/exec-offer a0 {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500} (:privkey alice))
+          off-res (env2-h/native->compat (hub-sess/exec-offer a0 {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500} (:privkey alice)))
           off-msg (extract-gossip-msg (:net-envelopes off-res))
           kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/session] b0)
           k-res (kernel/step kb0 [{:op :hub.session/exec
@@ -1868,9 +1869,9 @@
     (let [alice (env2-h/make-spki-identity "s6-5e-pol-a")
           st0 (make-sess-light-state alice)
           pol-leg (hub-dispatch/handle-command st0 {"cmd" "rendezvous-policy"} (:privkey alice))
-          pol-hub (hub-sess/exec-rendezvous-policy st0 {"cmd" "rendezvous-policy"})
+          pol-hub (env2-h/native->compat (hub-sess/exec-rendezvous-policy st0 {"cmd" "rendezvous-policy"}))
           ib-leg (hub-dispatch/handle-command st0 {"cmd" "inbox"} (:privkey alice))
-          ib-hub (hub-sess/exec-inbox st0 {"cmd" "inbox"})]
+          ib-hub (env2-h/native->compat (hub-sess/exec-inbox st0 {"cmd" "inbox"}))]
       (is (= (:response pol-leg) (:response pol-hub)))
       (is (= (:response ib-leg) (:response ib-hub))))))
 
@@ -8538,11 +8539,12 @@
                                            :suite sealed/suite-v1-chacha20poly1305 :replay-window {:highest-seq 0 :seen #{}}
                                            :rx-high-seq 0 :contiguous-rx-seq 0}}}
                       s-res (sealed/seal-message rx-key seq-n (fressian/utf8->bytes "BPR1:bad") (fressian/utf8->bytes sid) sealed/suite-v1-chacha20poly1305)
-                      sess-res (hub-sess/handle-wire-sealed-msg
-                                st0 {:type :session-msg :session-id sid :sender pk-a :recipient pk-b :seq seq-n :nonce "n1"
-                                     :ciphertext (basalt/bytes->hex (if (map? s-res) (:ciphertext s-res) s-res))
-                                     :suite sealed/suite-v1-chacha20poly1305}
-                                (:private kp-b) {})
+                      sess-res (env2-h/native->compat
+                                (hub-sess/handle-wire-sealed-msg
+                                 st0 {:type :session-msg :session-id sid :sender pk-a :recipient pk-b :seq seq-n :nonce "n1"
+                                      :ciphertext (basalt/bytes->hex (if (map? s-res) (:ciphertext s-res) s-res))
+                                      :suite sealed/suite-v1-chacha20poly1305}
+                                 (:private kp-b) {}))
                       ;; H3.3: N-1 DTLS & :rpc-res fallbacks emit counted :diagnose
                       att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term 1})
                       dtls-res (server-shared/decode-peer-mesh-frame (fressian/encode-wire {:type :keepalive :epoch 1}) {:dtls-attestation att})
@@ -9214,3 +9216,39 @@
                                  kfx)
                        expected-fx?
                        native-checks?))))
+
+(defspec ^{:doc "BIP-061 Wave 3C (Strict TDD): All 8 hubs (economy, airgap, identity, ops, sync, session, storage, messaging) return native [state fx] with canonical :fx/* effects and zero lift-hub-result functions remaining."}
+  prop-wave3c-all-8-hubs-native-state-fx 30
+  (prop/for-all [text (gen/not-empty gen/string-alphanumeric)]
+                (let [{:keys [state privkey]} (fresh-light-state)
+                      results [(hub-econ/exec-vault-status state {})
+                               (hub-airgap/exec-export-poll state {} privkey nil)
+                               (hub-identity/exec-identity state)
+                               (hub-ops/exec-discover state)
+                               (hub-sync/exec-sync-account state {})
+                               (hub-sess/exec-inbox state {})
+                               (hub-storage/exec-storage-list state {})
+                               (hub-msg/exec-p2p-channel-state state {"session_id" (str "missing-" text) "connected" false})]
+                      native-ok?
+                      (every? (fn [r]
+                                (and (vector? r)
+                                     (= 2 (count r))
+                                     (map? (first r))
+                                     (vector? (second r))
+                                     (every? #(contains? fx/effect-families (:fx/type %)) (second r))
+                                     (not-any? #(and (= :fx/diagnose (:fx/type %))
+                                                     (= :unknown-effect-kind (:code %)))
+                                               (second r))))
+                              results)
+                      no-lift-hub-result?
+                      #?(:clj (not-any? resolve
+                                        ['bitecho.hub.economy/lift-hub-result
+                                         'bitecho.hub.airgap/lift-hub-result
+                                         'bitecho.hub.identity/lift-hub-result
+                                         'bitecho.hub.ops/lift-hub-result
+                                         'bitecho.hub.sync/lift-hub-result
+                                         'bitecho.hub.session/lift-hub-result
+                                         'bitecho.hub.storage/lift-hub-result
+                                         'bitecho.hub.messaging/lift-hub-result])
+                         :cljs true)]
+                  (and native-ok? no-lift-hub-result?))))

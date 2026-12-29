@@ -5403,7 +5403,7 @@
                                   "message" text
                                   "now_ms" now-ms}
                            resolved-sid (assoc "session_id" resolved-sid))
-                 prep-res (hub-session/prepare-send (:light-state node) cmd-map privkey)
+                 prep-res (hub-dispatch/prepare-send-compat (:light-state node) cmd-map privkey)
                  out-envs (:net-envelopes prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
@@ -5520,13 +5520,13 @@
 
            :else
            (let [now-ms (.now js/Date)
-                 prep-res (hub-msg/prepare-broadcast (ls-of na)
-                                                     {"subnet_id" sub-id
-                                                      "text" text
-                                                      "message" text
-                                                      "now_ms" now-ms}
-                                                     privkey
-                                                     pqc-opts)
+                 prep-res (hub-dispatch/prepare-broadcast-compat (ls-of na)
+                                                                 {"subnet_id" sub-id
+                                                                  "text" text
+                                                                  "message" text
+                                                                  "now_ms" now-ms}
+                                                                 privkey
+                                                                 pqc-opts)
                  out-envs (:net-envelopes prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do

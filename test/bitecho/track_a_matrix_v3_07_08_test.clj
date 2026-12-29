@@ -61,7 +61,7 @@
                                                               (:privkey n)
                                                               "devnet.bitecho.org")
                       commit (when (:ok? prep)
-                               (hub-storage/commit-artifact-put-outcome (:state n)
+                               (hub-dispatch/commit-artifact-put-compat (:state n)
                                                                         (:publish-intent prep)
                                                                         {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]}))
                       reported-burn (long (get-in commit [:response "burn"] -1))
@@ -82,11 +82,11 @@
           prep-omit (hub-dispatch/prepare-artifact-put (:state n)
                                                        {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "plans/omit.txt" "hex" hex "seq" 1}
                                                        (:privkey n) "bitecho.org/dev")
-          commit-omit (hub-storage/commit-artifact-put-outcome (:state n) (:publish-intent prep-omit) {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
+          commit-omit (hub-dispatch/commit-artifact-put-compat (:state n) (:publish-intent prep-omit) {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
           prep-100 (hub-dispatch/prepare-artifact-put (:state n)
                                                       {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org" "path" "plans/b100.txt" "hex" hex "burn" 100 "seq" 1}
                                                       (:privkey n) "devnet.bitecho.org")
-          fail-100 (hub-storage/commit-artifact-put-outcome (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []})]
+          fail-100 (hub-dispatch/commit-artifact-put-compat (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []})]
       (is (= 0 (get-in commit-omit [:response "burn"])))
       (is (= 5000 (get-in (:state commit-omit) [:account :spendable])))
       (is (false? (:ok? fail-100)))

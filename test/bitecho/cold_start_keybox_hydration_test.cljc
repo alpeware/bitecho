@@ -10,6 +10,7 @@
      `:http/fetch-keybox-bundle` effect to immediately hydrate the missing epoch key."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [clojure.string :as str]
@@ -37,7 +38,7 @@
                               suffix (gen/fmap #(str "chat/team-" %) (gen/choose 1 999))]
                              (let [st (make-cold-state suffix ep)
                                    resolved (hub-msg/resolve-outbound-broadcast-epoch-key st suffix)
-                                   prep (hub-msg/prepare-broadcast
+                                   prep (hub-dispatch/prepare-broadcast-compat
                                          st
                                          {"subnet_id" suffix
                                           "message" "hello after restart"

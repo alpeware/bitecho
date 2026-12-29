@@ -25,6 +25,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.index.datalog :as datalog]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -277,32 +278,35 @@
                :capability-blobs {}
                :diagnostics {}
                :read-index (datalog/init-read-index)}
-          pub-res (hub-storage/exec-capability-publish
-                   st0
-                   {"capability_type" "compute/uop-kernel"
-                    "subnet_id" "bitecho.org/dev"
-                    "scope" "public"
-                    "expires_epoch" 4500
-                    "expires_at_ms" 1
-                    "seq" 1}
-                   shared-priv
-                   "bitecho.org/dev")
-          q-ok (hub-storage/exec-capability-list
-                (:state pub-res)
-                {"mode" "cross-subnet"
-                 "subnet_id" "bitecho.org/dev"
-                 "capability_type" "compute/uop-kernel"
-                 "require_trace_consent" false
-                 "current_epoch" 4100
-                 "now_ms" 9999999999999})
-          q-exp (hub-storage/exec-capability-list
+          pub-res (env2-h/native->compat
+                   (hub-storage/exec-capability-publish
+                    st0
+                    {"capability_type" "compute/uop-kernel"
+                     "subnet_id" "bitecho.org/dev"
+                     "scope" "public"
+                     "expires_epoch" 4500
+                     "expires_at_ms" 1
+                     "seq" 1}
+                    shared-priv
+                    "bitecho.org/dev"))
+          q-ok (env2-h/native->compat
+                (hub-storage/exec-capability-list
                  (:state pub-res)
                  {"mode" "cross-subnet"
                   "subnet_id" "bitecho.org/dev"
                   "capability_type" "compute/uop-kernel"
                   "require_trace_consent" false
-                  "current_epoch" 4500
-                  "now_ms" 1})]
+                  "current_epoch" 4100
+                  "now_ms" 9999999999999}))
+          q-exp (env2-h/native->compat
+                 (hub-storage/exec-capability-list
+                  (:state pub-res)
+                  {"mode" "cross-subnet"
+                   "subnet_id" "bitecho.org/dev"
+                   "capability_type" "compute/uop-kernel"
+                   "require_trace_consent" false
+                   "current_epoch" 4500
+                   "now_ms" 1}))]
       (is (true? (get-in pub-res [:response "ok"])))
       (is (= 4500 (get-in pub-res [:response "expires_epoch"])))
       (is (= 1 (get-in q-ok [:response "count"])))

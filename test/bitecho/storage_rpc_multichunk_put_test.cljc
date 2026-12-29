@@ -7,7 +7,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as shared]
             #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
@@ -361,7 +360,7 @@
        {:send-http-rpc! (:send-http-rpc! store)}
        #(reset! rpc-out %))
       (is (true? (:ok? @rpc-out)))
-      (let [committed (hub-storage/commit-artifact-put-outcome
+      (let [committed (hub-dispatch/commit-artifact-put-compat
                        st0
                        (:publish-intent prep)
                        (merge {:ok? true :endpoints ["https://ns1.bitecho.org"] :transport (:transport @rpc-out)}

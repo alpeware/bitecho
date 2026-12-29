@@ -22,6 +22,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -353,7 +354,7 @@
           offer-res (hub-dispatch/handle-command st-cls {"cmd" "offer" "to" pub-b} (:private kp-a))
           gossip-env (second (:net-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
-          recv-res (hub-session/handle-wire-offer st-strict inner-msg (:private kp-b))]
+          recv-res (env2-h/native->compat (hub-session/handle-wire-offer st-strict inner-msg (:private kp-b)))]
       (is (empty? (get-in recv-res [:state :pending-offers])))
       (is (= 1 (get-in recv-res [:state :diagnostics :pqc-suite-required-rejected])))
       (is (some #(= :pqc-suite-required (:reason %)) (:effects recv-res))))))

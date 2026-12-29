@@ -13,9 +13,12 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.schema :as schema]))
+
+(declare native->compat)
 
 (defonce ^:private signer-cache (atom {}))
 
@@ -265,11 +268,12 @@
                                             :epoch 10
                                             :economy-enabled? false})
                 (assoc :account {:balance 10000 :spendable 10000 :seq 0}))
-        res (hub-msg/prepare-broadcast st0
-                                       {"subnet_id" subnet-id
-                                        "text" text
-                                        "burn" burn-amt}
-                                       (:privkey-bytes sender-id))
+        res (native->compat
+             (hub-msg/prepare-broadcast st0
+                                        {"subnet_id" subnet-id
+                                         "text" text
+                                         "burn" burn-amt}
+                                        (:privkey-bytes sender-id)))
         env0 (first (:net-envelopes res))
         inner (assoc (fressian/decode-wire (get-in env0 [:event :message :payload]))
                      :sender (:principal-id sender-id)
@@ -337,16 +341,20 @@
      :pub-hex (fressian/bytes->hex (:public kp))}))
 
 (defn native->compat
-  "Projects a native `[state fx]` hub result onto `{:state :response :net-envelopes :stdout-events :effects}`."
+  "Projects a native `[state fx]` hub result onto `{:state :response :net-envelopes :stdout-events :effects}`
+   (plus canonical extra projections via `hub-common/native->compat`)."
   [res]
-  (if (and (vector? res) (= 2 (count res)))
-    (let [[st fx] res
-          resp (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) fx)
-          envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) fx)
-          evts (into [] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %))) (:event %))) fx)
-          effs (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))
-                                  (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))))
-                        fx)]
-      (cond-> {:state st :response resp :net-envelopes envs :stdout-events evts}
-        (seq effs) (assoc :effects effs)))
-    res))
+  (let [c (hub-common/native->compat res)
+        resp (:response c)]
+    (cond-> c
+      (and (map? resp) (not (contains? c :ok?)) (or (contains? resp "ok") (contains? resp "pending")))
+      (assoc :ok? (or (true? (get resp "ok")) (true? (get resp "pending"))))
+      (and (map? resp) (contains? resp "count") (not (contains? c :count)))
+      (assoc :count (long (get resp "count")))
+      (and (map? resp) (contains? resp "paused") (not (contains? c :paused?)))
+      (assoc :paused? (boolean (get resp "paused")))
+      (and (map? resp) (contains? resp "gap_detected") (not (contains? c :gap-detected?)))
+      (assoc :gap-detected? (boolean (get resp "gap_detected"))
+             :missed-slots (long (or (get resp "missed_slots") 0)))
+      (and (map? resp) (contains? resp "delivered_count") (not (contains? c :delivered-count)))
+      (assoc :delivered-count (long (get resp "delivered_count"))))))

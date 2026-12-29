@@ -752,7 +752,7 @@
         d1 (or (:diagnostics next-state) {})
         excl (:exclude-keys m-opts)
         extra-kv (select-keys m-opts [:op :source])
-        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) lifted-fx))]
+        lifted-counts (frequencies (keep #(when (= :fx/diagnose (:fx/type %)) (or (:code %) (:reason %))) lifted-fx))]
     (reduce-kv
      (fn [acc k v1]
        (if (and (number? v1) (not (and excl (contains? excl k))))
@@ -827,6 +827,31 @@
   ([state payload extra-fx]
    [state (into [(reply-fx payload)] (remove nil?) extra-fx)]))
 
+(defn hub-fx
+  "Builds a native `[state fx]` tuple from optional `:reply`, `:envelopes`, `:stdout`, and `:extra`."
+  ([state] [state []])
+  ([state {:keys [reply envelopes stdout extra]}]
+   [state (cond-> []
+            (some? reply) (conj (reply-fx reply))
+            (seq envelopes) (into (map send-fx envelopes))
+            (seq stdout) (into (map stdout-fx stdout))
+            (seq extra) (into (remove nil? extra)))]))
+
+(defn fx-reply
+  "Extracts the reply payload from canonical `:fx/emit` (`:channel :reply`) effects."
+  [fx]
+  (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) (or fx [])))
+
+(defn fx-envelopes
+  "Extracts outbound net-envelopes from canonical `:fx/send` (`:op :net-envelope`) effects."
+  [fx]
+  (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) (or fx [])))
+
+(defn fx-stdout-events
+  "Extracts stdout event maps from canonical `:fx/emit` (`:channel :stdout`, `:op :stdout-event`) effects."
+  [fx]
+  (into [] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %))) (:event %))) (or fx [])))
+
 (defn fx-cas-effects
   "Extracts canonical `:fx/cas` effects from `fx`."
   [fx]
@@ -861,14 +886,35 @@
            (:intent %))
         (or fx [])))
 
+(defn defense-fx
+  "Builds a canonical `:fx/emit` defense-decision metadata effect."
+  [decision defense-effects]
+  {:fx/type :fx/emit
+   :channel :defense
+   :op :response
+   :decision decision
+   :defense-effects (vec (or defense-effects []))})
+
+(defn publish-intent-fx
+  "Builds a canonical `:fx/emit` publish-intent metadata effect for two-phase prepare reducers."
+  [publish-intent extra]
+  (merge {:fx/type :fx/emit
+          :channel :publish-intent
+          :op :response
+          :publish-intent publish-intent}
+         extra))
+
 (defn project-canonical-fx-extras
-  "Projects canonical `:fx/cas`, `:fx/stream` (`:p2p-dial`/`:close`), and `:fx/send`
-   (`:fanout-intent`) effects onto legacy shell compat keys for pre-Wave-4 shells."
+  "Projects canonical `:fx/cas`, `:fx/stream` (`:p2p-dial`/`:close`), `:fx/send`
+   (`:fanout-intent`), and `:fx/emit` (`:channel :defense`/`:publish-intent`) effects onto
+   legacy shell compat keys for pre-Wave-4 shells."
   [res fx]
   (let [cas (fx-cas-effects fx)
         dials (fx-p2p-dials fx)
         close-peer (fx-p2p-close-peer fx)
-        intent (fx-fanout-intent fx)]
+        intent (fx-fanout-intent fx)
+        def-meta (some #(when (and (= :fx/emit (:fx/type %)) (= :defense (:channel %))) %) (or fx []))
+        pub-meta (some #(when (and (= :fx/emit (:fx/type %)) (= :publish-intent (:channel %))) %) (or fx []))]
     (cond-> res
       (and (seq cas) (not (seq (:cache-effects res))))
       (assoc :cache-effects cas)
@@ -881,13 +927,45 @@
       (assoc :p2p-close-peer close-peer)
 
       (and intent (nil? (:fanout-intent res)))
-      (assoc :fanout-intent intent))))
+      (assoc :fanout-intent intent)
+
+      (and def-meta (nil? (:defense-decision res)))
+      (assoc :defense-decision (:decision def-meta)
+             :defense-effects (:defense-effects def-meta))
+
+      (and pub-meta (nil? (:publish-intent res)))
+      (merge (dissoc pub-meta :fx/type :channel :op)))))
+
+(defn native->compat
+  "Projects a native `[state fx]` hub result onto a legacy compat map
+   `{:state :response :net-envelopes :stdout-events}` (plus optional `:effects` and canonical
+   extra projections) for pre-Wave-4 light-shell boundaries."
+  [res]
+  (if (and (vector? res) (= 2 (count res)))
+    (let [[st fx] res
+          fx-vec (vec (or fx []))
+          resp (fx-reply fx-vec)
+          envs (fx-envelopes fx-vec)
+          evts (fx-stdout-events fx-vec)
+          effs (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))
+                                  (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))))
+                        fx-vec)]
+      (project-canonical-fx-extras
+       (cond-> {:state st :net-envelopes envs :stdout-events evts}
+         (some? resp) (assoc :response resp)
+         (seq effs) (assoc :effects effs))
+       fx-vec))
+    res))
 
 (defn finalize-native-hub-step
-  "Finalizes a native `[st1 fx]` hub step: appends diagnostic delta effects and recursively
-   scrubs secret keys from all emitted effects."
+  "Finalizes a native `[st1 fx]` hub step: normalizes `:fx/diagnose` `:code`, appends
+   diagnostic delta effects, and recursively scrubs secret keys from all emitted effects."
   [st0 [st1 raw-fx] priv op-or-opts]
-  (let [fx-vec (vec (or raw-fx []))
+  (let [fx-vec (mapv (fn [e]
+                       (if (and (map? e) (= :fx/diagnose (:fx/type e)) (nil? (:code e)) (:reason e))
+                         (assoc e :code (:reason e))
+                         e))
+                     (or raw-fx []))
         delta-fx (diag-delta-effects st0 st1 fx-vec op-or-opts)]
     [st1 (mapv #(strip-secret-keys % priv) (into fx-vec delta-fx))]))
 

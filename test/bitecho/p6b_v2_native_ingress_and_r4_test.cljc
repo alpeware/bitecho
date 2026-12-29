@@ -12,6 +12,7 @@
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.server-shared :as server-shared]
+            [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -116,7 +117,7 @@
                         expected-ord (record/compare-record-order existing ptr
                                                                   {:principal-type (:principal-type ptr-ver)
                                                                    :min-floor cur-seq})
-                        w-res (handler w-st {:subnet-id subnet :path path :pointer ptr :blob blob})
+                        w-res (env2-h/native->compat (handler w-st {:subnet-id subnet :path path :pointer ptr :blob blob}))
                         actual-ord (classify-wire-res w-res existing)
                         d-st0 (if blob (assoc-in d-st [:blobs (:blob/cid blob)] blob) d-st)
                         d-res (data/apply-pointer d-st0 ptr nil)
@@ -152,17 +153,17 @@
                [:artifact wire-ingress/handle-wire-artifact-replicate (str "artifacts/" pub-hex "/nl")]
                [:capability wire-ingress/handle-wire-capability-replicate (str "capabilities/" pub-hex "/nl")]]]
         (let [p1 (make-signed-ptr-and-blob ed-kp subnet path 5 0 :v1)
-              r1 (handler {} {:subnet-id subnet :path path :pointer (:ptr p1) :blob (:blob p1)})
+              r1 (env2-h/native->compat (handler {} {:subnet-id subnet :path path :pointer (:ptr p1) :blob (:blob p1)}))
               st1 (:state r1)
               ;; Higher term=9, LOWER seq=4 -> MUST be stale-sequence
               p-low (make-signed-ptr-and-blob ed-kp subnet path 4 9 :v2)
-              r-low (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-low) :blob (:blob p-low)})
+              r-low (env2-h/native->compat (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-low) :blob (:blob p-low)}))
               ;; Higher term=9, EQUAL seq=5, DIFFERENT target -> MUST be remote-pointer-equivocation
               p-eq-diff (make-signed-ptr-and-blob ed-kp subnet path 5 9 :v2)
-              r-eq-diff (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-eq-diff) :blob (:blob p-eq-diff)})
+              r-eq-diff (env2-h/native->compat (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-eq-diff) :blob (:blob p-eq-diff)}))
               ;; Higher term=9, EQUAL seq=5, SAME target -> MUST be idempotent
               p-eq-same (make-signed-ptr-and-blob ed-kp subnet path 5 9 :v1)
-              r-eq-same (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-eq-same) :blob (:blob p-eq-same)})]
+              r-eq-same (env2-h/native->compat (handler st1 {:subnet-id subnet :path path :pointer (:ptr p-eq-same) :blob (:blob p-eq-same)}))]
           (is (= "stale-sequence" (diag-cause r-low)) (str label " lower seq + higher term"))
           (is (= "remote-pointer-equivocation" (diag-cause r-eq-diff)) (str label " equal seq + diff target"))
           (is (= 1 (get-in (:state r-eq-diff) [:diagnostics :replication-equivocation])) (str label " equiv diag"))
@@ -172,11 +173,13 @@
     (testing "Equal (term, seq) live CID vs nil tombstone on artifact-replicate is remote-pointer-equivocation"
       (let [path (str "artifacts/" pub-hex "/tomb")
             p-live (make-signed-ptr-and-blob ed-kp subnet path 2 0 :live)
-            st1 (:state (wire-ingress/handle-wire-artifact-replicate
-                         {} {:subnet-id subnet :path path :pointer (:ptr p-live) :blob (:blob p-live)}))
+            st1 (:state (env2-h/native->compat
+                         (wire-ingress/handle-wire-artifact-replicate
+                          {} {:subnet-id subnet :path path :pointer (:ptr p-live) :blob (:blob p-live)})))
             p-tomb (make-signed-ptr-and-blob ed-kp subnet path 2 0 nil)
-            r-tomb (wire-ingress/handle-wire-artifact-replicate
-                    st1 {:subnet-id subnet :path path :pointer (:ptr p-tomb)})]
+            r-tomb (env2-h/native->compat
+                    (wire-ingress/handle-wire-artifact-replicate
+                     st1 {:subnet-id subnet :path path :pointer (:ptr p-tomb)}))]
         (is (= "remote-pointer-equivocation" (diag-cause r-tomb)))
         (is (= 1 (get-in (:state r-tomb) [:diagnostics :replication-equivocation])))
         (is (= 1 (get-in (:state r-tomb) [:diagnostics :replication-rejected])))))))

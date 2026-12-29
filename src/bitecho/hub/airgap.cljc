@@ -13,6 +13,8 @@
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.session :as hub-session]
             [bitecho.hub.wire-ingress :as hub-wire]
             [clojure.string :as str]))
 
@@ -180,7 +182,8 @@
                                      bs (try (basalt/hex->bytes h) (catch #?(:clj Exception :cljs :default) _ nil))]
                                  (if-not bs
                                    acc
-                                   (let [w-res (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) {:state (:state acc)})
+                                   (let [w-res (common/native->compat
+                                                (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) [(:state acc) []]))
                                          w-dials (extract-wire-dials w-res)]
                                      (cond-> (-> acc
                                                  (assoc :state (:state w-res))
@@ -242,7 +245,8 @@
              bs (try (basalt/hex->bytes clean-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
          (if (or (nil? bs) (zero? (fressian/count-bytes bs)))
            (common/hub-ok state {"ok" false "error" "invalid-hex-envelope"})
-           (let [w-res (if (fn? wire-fn) (wire-fn state bs privkey-bytes) {:state state})
+           (let [w-res (common/native->compat
+                        (if (fn? wire-fn) (wire-fn state bs privkey-bytes) [state []]))
                  events (vec (or (:stdout-events w-res) []))
                  w-dials (extract-wire-dials w-res)
                  extra-fx (cond-> (into (mapv common/send-fx (or (:net-envelopes w-res) []))
@@ -292,8 +296,8 @@
   ([state cmd-map privkey-bytes]
    (exec-ack state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [resolve-fn (:resolve-session-id opts)
-         ack-env-fn (:build-session-ack-envelope opts)
+   (let [resolve-fn (or (:resolve-session-id opts) hub-msg/resolve-session-id)
+         ack-env-fn (or (:build-session-ack-envelope opts) hub-msg/build-session-ack-envelope)
          target (or (get cmd-map "session_id") (get cmd-map "session-id") (get cmd-map "session")
                     (:session_id cmd-map) (:session-id cmd-map) (:session cmd-map)
                     (get cmd-map "to") (:to cmd-map)
@@ -351,10 +355,11 @@
                   fx)]))))
 
 (defn- delegate-export
-  [state cmd-map privkey-bytes opts fn-key missing-err pick-fn include-all?]
-  (let [f (get opts fn-key)
+  [state cmd-map privkey-bytes opts fn-key default-fn missing-err pick-fn include-all?]
+  (let [f (or (get opts fn-key) default-fn)
         res (if (fn? f)
-              (fx/lift-result state (f state cmd-map privkey-bytes))
+              (let [r (f state cmd-map privkey-bytes)]
+                (if (and (vector? r) (= 2 (count r))) r (fx/lift-result state r)))
               (common/hub-ok state {"ok" false "error" missing-err}))]
     (attach-env-hex res pick-fn include-all?)))
 
@@ -374,31 +379,31 @@
   ([state cmd-map privkey-bytes opts]
    (let [callee (some #(get cmd-map %) ["to" "callee" "peer" "session_id" "session-id"
                                         :to :callee :peer :session_id :session-id])]
-     (delegate-export state (assoc cmd-map "callee" callee) privkey-bytes opts :exec-offer "missing-offer-fn" last false))))
+     (delegate-export state (assoc cmd-map "callee" callee) privkey-bytes opts :exec-offer hub-session/exec-offer "missing-offer-fn" last false))))
 
 (defn exec-export-send
   "Pure helper for export-send. Emits a sealed message and returns its envelope hex."
   ([state cmd-map privkey-bytes] (exec-export-send state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-send "missing-send-fn" first false)))
+   (delegate-export state cmd-map privkey-bytes opts :exec-send hub-session/exec-send "missing-send-fn" first false)))
 
 (defn exec-export-reveal
   "Pure helper for export-reveal. Emits rendezvous reveal / ack vouchers and returns envelope_hex."
   ([state cmd-map privkey-bytes] (exec-export-reveal state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-rendezvous-accept "missing-rendezvous-accept-fn" first true)))
+   (delegate-export state cmd-map privkey-bytes opts :exec-rendezvous-accept hub-session/exec-rendezvous-accept "missing-rendezvous-accept-fn" first true)))
 
 (defn exec-export-p2p-offer
   "Pure helper for export-p2p-offer. Emits a p2p-offer envelope and returns envelope_hex."
   ([state cmd-map privkey-bytes] (exec-export-p2p-offer state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-offer "missing-p2p-offer-fn" last false)))
+   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-offer hub-session/exec-p2p-offer "missing-p2p-offer-fn" last false)))
 
 (defn exec-export-p2p-answer
   "Pure helper for export-p2p-answer. Emits a p2p-answer envelope and returns envelope_hex."
   ([state cmd-map privkey-bytes] (exec-export-p2p-answer state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-answer "missing-p2p-answer-fn" last false)))
+   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-answer hub-session/exec-p2p-answer "missing-p2p-answer-fn" last false)))
 
 (defn derive-parent-subnet-id
   "BIP-026 S4.1: Derives parent subnet ID from:
@@ -512,15 +517,22 @@
        (contains? (:subnets state) sub-id)
        (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
                        (:dac state) (assoc :dac (:dac state)))
-             res (when (fn? mux-fn) (mux-fn state sub-id anc-cmd privkey-bytes))
-             anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))
-             next-mux (if res
-                        (store-anchor-in-parent-subnet (:mux res) (:effects res) (get-in res [:response "anchor"]))
+             raw-res (when (fn? mux-fn) (mux-fn state sub-id anc-cmd privkey-bytes))
+             [res-mux res-fx] (cond
+                                (and (vector? raw-res) (= 2 (count raw-res))) raw-res
+                                (map? raw-res) (common/hub-fx (:mux raw-res)
+                                                              {:reply (:response raw-res)
+                                                               :envelopes (:net-envelopes raw-res)
+                                                               :stdout (:stdout-events raw-res)
+                                                               :extra (fx/normalize-effects (:effects raw-res))})
+                                :else [state []])
+             anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
+             resp (or (common/fx-reply res-fx) {"ok" false "error" "missing-multiplex-fn"})
+             next-mux (if raw-res
+                        (store-anchor-in-parent-subnet res-mux res-fx (get resp "anchor"))
                         state)
-             resp (if res (:response res) {"ok" false "error" "missing-multiplex-fn"})
-             extra-fx (into (into (mapv common/send-fx (concat (:net-envelopes res) anchor-envs))
-                                  (map common/stdout-fx (or (:stdout-events res) [])))
-                            (fx/normalize-effects (:effects res)))]
+             non-reply-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) res-fx)
+             extra-fx (into (mapv common/send-fx anchor-envs) (fx/normalize-effects non-reply-fx))]
          (common/hub-ok next-mux resp extra-fx))
 
        (:bitecho.subnet/unified? state)
@@ -555,13 +567,20 @@
                    (ensure-light-node-subnet-mux sub-id privkey-bytes))]
      (cond
        (contains? (:subnets state) sub-id)
-       (let [res (when (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) privkey-bytes))
-             anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))
-             mux-st (assoc (if res (:mux res) state) :governance gov-st)
-             resp (if res (:response res) {"ok" true "epoch" target-ep "unchanged" true})
-             extra-fx (into (into (mapv common/send-fx (concat (:net-envelopes res) anchor-envs))
-                                  (map common/stdout-fx (or (:stdout-events res) [])))
-                            (fx/normalize-effects (:effects res)))]
+       (let [raw-res (when (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) privkey-bytes))
+             [res-mux res-fx] (cond
+                                (and (vector? raw-res) (= 2 (count raw-res))) raw-res
+                                (map? raw-res) (common/hub-fx (:mux raw-res)
+                                                              {:reply (:response raw-res)
+                                                               :envelopes (:net-envelopes raw-res)
+                                                               :stdout (:stdout-events raw-res)
+                                                               :extra (fx/normalize-effects (:effects raw-res))})
+                                :else [state []])
+             anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
+             mux-st (assoc (if raw-res res-mux state) :governance gov-st)
+             resp (or (common/fx-reply res-fx) {"ok" true "epoch" target-ep "unchanged" true})
+             non-reply-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) res-fx)
+             extra-fx (into (mapv common/send-fx anchor-envs) (fx/normalize-effects non-reply-fx))]
          (common/hub-ok (if explicit-ep (assoc mux-st :epoch target-ep) mux-st) resp extra-fx))
 
        (:bitecho.subnet/unified? state)

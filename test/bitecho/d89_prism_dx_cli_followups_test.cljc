@@ -169,7 +169,7 @@
                                           "text" "plaintext-payload"}
                                          (:privkey-bytes id)
                                          "devnet.bitecho.org")
-                                   out (hub-storage/commit-artifact-put-outcome
+                                   out (hub-dispatch/commit-artifact-put-compat
                                         st0
                                         (:publish-intent prep)
                                         {:ok? false

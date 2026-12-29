@@ -35,6 +35,7 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sync.core :as sync-core]
+            [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.java.io :as io])
             [clojure.test :refer [deftest is testing]]
@@ -168,8 +169,8 @@
       (let [st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
                  :epoch 600
                  :rotation-registry rot-reg}
-            r1 (wire-ingress/handle-wire-payload st0 (fressian/encode-canonical v1-gossip) 1798213001000 {:transport :wire})
-            r2 (wire-ingress/handle-wire-payload (:state r1) (fressian/encode-canonical v1-unicast) 1798213002000 {:transport :wire})
+            r1 (env2-h/native->compat (wire-ingress/handle-wire-payload st0 (fressian/encode-canonical v1-gossip) 1798213001000 {:transport :wire}))
+            r2 (env2-h/native->compat (wire-ingress/handle-wire-payload (:state r1) (fressian/encode-canonical v1-unicast) 1798213002000 {:transport :wire}))
             st2-resp (get (:payload (first (second (hub-ops/exec-status (:state r2) 1798213000000)))) "envelope_v2")
             node0 {:light-state {:epoch 600 :rotation-registry rot-reg}}
             b-gossip {:type :p2p-broadcast :p2p-broadcast? true :from ed-spki :subnet-id "bitecho.org/welcome-01"}
@@ -650,9 +651,9 @@
                                    envs))
         off (hub-dispatch/handle-command a0 {"cmd" "offer" "callee" bob-pub "price" 0 "burn" 0} alice-sk)
         sid (get-in off [:response "session_id"])
-        b1 (:state (hub-session/handle-wire-offer b0 (extract-gossip-msg (:net-envelopes off)) bob-sk))
+        b1 (first (hub-session/handle-wire-offer b0 (extract-gossip-msg (:net-envelopes off)) bob-sk))
         acc (hub-dispatch/handle-command b1 {"cmd" "accept" "session_id" sid} bob-sk)
-        a1 (:state (hub-session/handle-wire-accept (:state off) (extract-gossip-msg (:net-envelopes acc)) alice-sk))
+        a1 (first (hub-session/handle-wire-accept (:state off) (extract-gossip-msg (:net-envelopes acc)) alice-sk))
         a2-send (hub-dispatch/handle-command a1 {"cmd" "send" "session_id" sid "text" (str "rto-" seed-str)} alice-sk)
         alice-st (-> (:state a2-send)
                      (update-in [:sessions sid :outbox]
