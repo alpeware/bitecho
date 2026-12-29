@@ -9273,3 +9273,111 @@
                           (core-mesh/classify-validator-fx {:fx/type :fx/exec :op :submit-transcript :tx 1}))
                        (= :unhandled
                           (first (core-mesh/classify-validator-fx {:fx/type :fx/timer :op :set})))))))
+
+(defspec ^{:doc "BIP-061 Wave 4A (Lumen 1023 L1 / Vector 2295 L1 + Lumen 1020 L2): Submitting > kernel/max-crypto-pending requests fails closed with counted :crypto-pending-overflow and diagnostic conservation across both :crypto/sign and deferred :light/command signing, never growing :crypto-pending past max-crypto-pending."}
+  prop-crypto-pending-bounded-overflow-fail-closed 20
+  (prop/for-all [extra (gen/choose 1 8)
+                 gen-hi (gen/choose 2 50)]
+                (let [cap kernel/max-crypto-pending
+                      k0 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid})
+                      ;; Fill [:ephemeral :crypto-pending] via :crypto/sign up to cap + extra
+                      [k-after over-fx]
+                      (reduce
+                       (fn [[st ov] i]
+                         (let [[st' fx] (kernel/step-one
+                                         st {:op :crypto/sign
+                                             :ingress :internal
+                                             :genesis-cid p1a-genesis-cid
+                                             :scope :crypto
+                                             :generation 1
+                                             :req-id (str "r-" i)
+                                             :crypto-op :sign-ed25519
+                                             :payload #?(:clj (byte-array [1 2 3])
+                                                         :cljs (js/Uint8Array. #js [1 2 3]))})]
+                           [st' (if (>= i cap) (into ov fx) ov)]))
+                       [k0 []]
+                       (range (+ cap extra)))
+                      d1 (:diagnostics k-after)
+                      ;; Now test deferred :light/command signing when already at cap
+                      light-st0 (assoc (:state (p1a-fresh-light-state)) :genesis-anchor-cid p1a-genesis-cid)
+                      [k-cmd cmd-fx]
+                      (kernel/dispatch-light-command-deferred
+                       (kernel/with-light-state k-after light-st0)
+                       {"cmd" "register-home-set" "relays" ["https://ns1.bitecho.org"]}
+                       {:genesis-cid p1a-genesis-cid :generation 1 :now-ms 1700000000000})
+                      d2 (:diagnostics k-cmd)
+                      cmd-over-diags (filterv #(and (= :fx/diagnose (:fx/type %))
+                                                    (= :crypto-pending-overflow (:code %))
+                                                    (= cap (:limit %)))
+                                              cmd-fx)
+                      cur-gen-new (kernel/current-generation {:ephemeral {:kernel/generations {["g" :a] gen-hi}}})
+                      cur-gen-leg (kernel/current-generation {:kernel {:ephemeral {:kernel/generations {["g" :a] gen-hi}}}})]
+                  (and (= 256 cap)
+                       (= cap (count (get-in k-after [:ephemeral :crypto-pending])))
+                       (= extra (count (filter #(and (= :fx/diagnose (:fx/type %))
+                                                     (= :crypto-pending-overflow (:code %))
+                                                     (= cap (:limit %)))
+                                               over-fx)))
+                       (= extra (long (get-in d1 [:causes :crypto-pending-overflow] 0)))
+                       (= (long (:dropped d1 0)) (reduce + 0 (vals (:causes d1))))
+                       (= cap (count (get-in k-cmd [:ephemeral :crypto-pending])))
+                       (pos? (count cmd-over-diags))
+                       (> (long (get-in d2 [:causes :crypto-pending-overflow] 0)) extra)
+                       (= (long (:dropped d2 0)) (reduce + 0 (vals (:causes d2))))
+                       (= gen-hi cur-gen-new)
+                       (= gen-hi cur-gen-leg)
+                       (= 1 (kernel/current-generation {}))))))
+
+#?(:clj
+   (defspec ^{:doc "BIP-061 Wave 4A (Lumen 1023 L2 + JvmShell Live Cutover): runtime/create-runtime + JvmShell (with IKeyProvider and :on-cas/:on-persist/:on-timer/:on-stream-send/:on-telemetry hooks) + kernel-exec/step-and-exec! executes end-to-end with zero raw :signer-sk maps."}
+     prop-jvm-shell-create-runtime-step-and-exec-live-cutover 20
+     (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
+                    gen-n (gen/choose 1 25)]
+                   (let [kp-map (crypto/generate-keypair)
+                         kprov (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)
+                         hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
+                         jsh (jvm-shell/create-jvm-shell
+                              {:allow-memory-only? true
+                               :key-provider kprov
+                               :on-cas #(swap! hooks update :cas conj %)
+                               :on-persist #(swap! hooks update :persist conj %)
+                               :on-timer #(swap! hooks update :timer conj %)
+                               :on-stream-send #(swap! hooks update :stream conj %)
+                               :on-telemetry #(swap! hooks update :telemetry conj %)})
+                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} jsh)
+                         handlers (jvm-shell/make-kernel-exec-handlers jsh)
+                         rid (str "cutover-" req-suffix)
+                         res (kernel-exec/step-and-exec!
+                              (:state-atom rt)
+                              kernel/step-one
+                              {:op :crypto/sign
+                               :ingress :internal
+                               :genesis-cid p1a-genesis-cid
+                               :scope :crypto
+                               :generation gen-n
+                               :req-id rid
+                               :crypto-op :sign-ed25519
+                               :payload (byte-array [7 8 9])}
+                              handlers)
+                         ;; Exercise :on-cas, :on-persist, :on-timer, :on-stream-send hooks directly via JvmShell
+                         _ (fx/exec-effects!
+                            jsh
+                            [{:fx/type :fx/cas :op :put-chunk :cid (str "cid-" req-suffix) :bytes (byte-array [1])}
+                             {:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
+                             {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
+                             {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
+                            (fn [_] nil))
+                         st-end @(:state-atom rt)
+                         h @hooks
+                         d (:diagnostics st-end)]
+                     (and (false? (:cap-exceeded? res))
+                          (= 2 (:steps res))
+                          (empty? (get-in st-end [:ephemeral :crypto-pending]))
+                          (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
+                          (= 1 (count (:cas h)))
+                          (= 1 (count (:persist h)))
+                          (= 1 (count (:timer h)))
+                          (= 1 (count (:stream h)))
+                          (>= (count (:telemetry h)) 1)
+                          (nil? (get-in @(:state-atom jsh) [:signer-sk]))
+                          (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))))))

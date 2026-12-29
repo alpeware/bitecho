@@ -50,26 +50,28 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-061 Wave 3D re-baseline:
-   deleted all 3-way lift/unlift adapters (fx/lift-result, fx/lift-light-result,
-   fx/lift-commands-result, fx/lift-effects-result, kernel/mounted-fx->raw-res,
-   kernel/unwrap-mounted-effect) for lift-roundtrips: 3 -> 0, simplified fx/mount &
-   kernel_exec/step-and-exec! via fx/normalize-step-result, closed Lumen 1025 L1 in
-   full_node_main via core.mesh/classify-validator-fx, added Rule-1 Wave 3D defspec;
-   tightened :max-total-sexprs -81, :max-sexprs-per-cap -2.0, :max-legacy-effect-shapes -10,
-   and :min-defspec-share). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-061 Wave 4A re-baseline:
+   closed carry-over lows Lumen 1023 L1 / Vector 2295 L1 (bounded max-crypto-pending 256
+   cap in kernel.cljc), Lumen 1020 L2 (all 7 stale [:kernel :ephemeral :kernel/generations]
+   lookups via kernel/current-generation), Lumen 1023 L2 (IKeyProvider wired into JvmShell),
+   wired runtime/create-runtime + JvmShell + kernel-exec/step-and-exec! into shell/light_node.clj
+   (zero-caller-primitives 9 -> 7, P1 subset = 0), collapsed 15 redundant atom-cursors
+   (mutable-cells 308 -> 293), routed execute-cache-effects! through JvmShell :fx/cas,
+   deduplicated JVM HTTP/atomic-write/ThreadFactory boilerplate; tightened :max-total-sexprs,
+   :max-sexprs-per-cap, :min-cljc-share, :max-shell-total-sexprs, :max-shell-browser-sexprs,
+   :max-shell-node-light-sexprs, :max-shell-jvm-light-sexprs, and :min-defspec-share). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 332298
-   :max-sexprs-per-cap 8105.0
-   :min-cljc-share 0.78779
+   :max-total-sexprs 332282
+   :max-sexprs-per-cap 8104.5
+   :min-cljc-share 0.78790
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-061 Wave 3B; zero slack)
-   :max-shell-total-sexprs 103745
-   :max-shell-browser-sexprs 23482
-   :max-shell-node-light-sexprs 26483
-   :max-shell-jvm-light-sexprs 8040
+   ;; P4: Per-target shell s-exprs (BIP-061 Wave 4A; zero slack)
+   :max-shell-total-sexprs 103690
+   :max-shell-browser-sexprs 23475
+   :max-shell-node-light-sexprs 26472
+   :max-shell-jvm-light-sexprs 7934
    :max-shell-node-full-sexprs 21504
    :max-shell-jvm-full-sexprs 11502
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
@@ -96,14 +98,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-061 Wave 3D)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-061 Wave 4A)
    :max-test-files 280
-   :max-test-sexprs 343410
-   :max-test-prod-sexpr-ratio 1.0335
+   :max-test-sexprs 343686
+   :max-test-prod-sexpr-ratio 1.0344
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 51
-   :min-defspec-share 0.3264})
+   :min-defspec-share 0.3269})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

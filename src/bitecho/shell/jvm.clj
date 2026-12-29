@@ -99,12 +99,14 @@
       (swap! jvm-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
-    (case (:op fx)
-      :put-chunk
-      (swap! jvm-atom assoc-in [:cas (:cid fx)] (:bytes fx))
-      :delete-chunk
-      (swap! jvm-atom update :cas dissoc (:cid fx))
-      (swap! jvm-atom update :cas-ops conj fx))
+    (let [res (when-let [f (:on-cas @jvm-atom)] (f fx))]
+      (swap! jvm-atom
+             (fn [st]
+               (let [st1 (assoc st :last-cas-result res)]
+                 (case (:op fx)
+                   :put-chunk (assoc-in st1 [:cas (:cid fx)] (:bytes fx))
+                   :delete-chunk (update st1 :cas dissoc (:cid fx))
+                   (update st1 :cas-ops schema/conj-bounded fx))))))
 
     :fx/persist
     (let [state-file (:state-file @jvm-atom)
@@ -148,6 +150,8 @@
                                  :seq (:seq fx)
                                  :error :parent-dir-fsync-failed}])
               (do
+                (when-let [f (:on-persist @jvm-atom)]
+                  (f fx))
                 (swap! jvm-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (alength encoded)})
                 (enqueue-events! [{:op :persist/saved
                                    :ingress :shell
@@ -169,9 +173,12 @@
           (enqueue-events! [ev]))))
 
     :fx/timer
-    (swap! jvm-atom update :timers schema/conj-bounded fx)
+    (do
+      (when-let [f (:on-timer @jvm-atom)]
+        (f fx))
+      (swap! jvm-atom update :timers schema/conj-bounded fx))
 
-    :fx/telemetry
+    (:fx/telemetry :fx/emit)
     (do
       (when-let [f (:on-telemetry @jvm-atom)]
         (f fx))
@@ -191,6 +198,10 @@
    Options:
    - `:state-file` — path to atomic `state.fressian` file on disk (required for `:fx/persist` unless `:allow-memory-only? true`)
    - `:allow-memory-only?` — explicit opt-in for in-memory test runs without `:state-file`
+   - `:key-provider` — `IKeyProvider` / `IHybridKeyProvider` for `:fx/crypto` (never raw `:signer-sk`)
+   - `:on-cas` — optional `(fn [fx])` hook for `:fx/cas` disk/cache integration
+   - `:on-persist` — optional `(fn [fx])` hook for `:fx/persist` integration
+   - `:on-timer` — optional `(fn [fx])` hook for `:fx/timer` scheduling integration
    - `:on-stream-send` — optional `(fn [fx])` hook for live transport integration
    - `:on-telemetry` — optional `(fn [fx])` hook for telemetry sink integration"
   ([]
@@ -202,6 +213,9 @@
            :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))
            :key-provider (:key-provider opts)
            :dsa-provider (:dsa-provider opts)
+           :on-cas (:on-cas opts)
+           :on-persist (:on-persist opts)
+           :on-timer (:on-timer opts)
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
            :last-persist-meta nil
@@ -216,3 +230,28 @@
   "Returns the vector of outbound `:fx/stream` effects emitted through `JvmShell`."
   [jvm-shell]
   (:sent-stream-frames @(:state-atom jvm-shell)))
+
+(defn make-kernel-exec-handlers
+  "BIP-061 Wave 4A: Builds a canonical `kernel-exec/step-and-exec!` handler map
+   delegating `:fx/cas`, `:fx/persist`, `:fx/crypto`, `:fx/timer`, `:fx/stream`,
+   and `:fx/telemetry` to `jvm-shell`."
+  [jvm-shell]
+  (let [st-atom (:state-atom jvm-shell)
+        delegate! (fn [eff]
+                    (let [fevs (java.util.ArrayList.)]
+                      (execute-jvm-effect! st-atom eff #(doseq [ev %] (.add fevs ev)))
+                      {:follow-up-events (vec fevs)}))]
+    {:fx/cas delegate!
+     :fx/persist delegate!
+     :fx/crypto delegate!
+     :fx/timer delegate!
+     :fx/stream delegate!
+     :fx/telemetry delegate!
+     :fx/emit delegate!}))
+
+(defn exec-cas-op!
+  "BIP-061 Wave 4A: Executes a single `:fx/cas` effect through `jvm-shell` and returns the `:on-cas` result."
+  [jvm-shell cas-fx]
+  (let [st-atom (:state-atom jvm-shell)]
+    (execute-jvm-effect! st-atom (assoc cas-fx :fx/type :fx/cas) (fn [_] nil))
+    (:last-cas-result @st-atom)))

@@ -359,11 +359,26 @@
 (def ^:private supported-crypto-sign-ops
   #{:sign-envelope-v2 :sign-ed25519 :sign-mldsa65})
 
+(def ^:const max-crypto-pending
+  "BIP-061 Wave 4A (`Lumen 1023` L1 / `Vector 2295` L1): Hard upper bound on
+   in-flight `[:ephemeral :crypto-pending]` entries to prevent unbounded memory growth."
+  256)
+
+(defn current-generation
+  "BIP-061 Wave 4A (`Lumen 1020` L2): Returns the maximum generation recorded in
+   `[:ephemeral :kernel/generations]` (falling back to legacy
+   `[:kernel :ephemeral :kernel/generations]` if present), or `1` when empty."
+  [st]
+  (let [gens (or (not-empty (get-in st [:ephemeral :kernel/generations]))
+                 (get-in st [:kernel :ephemeral :kernel/generations]))]
+    (reduce max 1 (vals gens))))
+
 (defmethod apply-verb :crypto/sign
   [state event]
   (let [req-id (:req-id event)
         crypto-op (:crypto-op event)
         scope (or (:scope event) :crypto)
+        pending (get-in state [:ephemeral :crypto-pending])
         cur-gen (long (or (get-in state [:ephemeral :kernel/generations [(:genesis-cid event) scope]]) 0))
         eff-gen (if (integer? (:generation event)) (long (:generation event)) (max 1 cur-gen))]
     (cond
@@ -379,10 +394,16 @@
                :req-id req-id
                :crypto-op crypto-op}]]
 
-      (contains? (get-in state [:ephemeral :crypto-pending]) req-id)
+      (contains? pending req-id)
       [state [{:fx/type :fx/diagnose
                :code :crypto-duplicate-req-id
                :req-id req-id}]]
+
+      (>= (count pending) max-crypto-pending)
+      [state [{:fx/type :fx/diagnose
+               :code :crypto-pending-overflow
+               :req-id req-id
+               :limit max-crypto-pending}]]
 
       :else
       (let [entry (cond-> {:req-id req-id
@@ -726,22 +747,29 @@
                (fn [[st acc-fx] idx env]
                  (if (and (map? env) (map? (:event env)) (or (map? (:crypto-effect env)) (not= 2 (:v env))))
                    (let [rid (str "crypto-" eff-gen "-" idx "-" (name (or (:type (:event env)) :env)))
-                         entry {:req-id rid
-                                :generation eff-gen
-                                :scope :crypto
-                                :crypto-op :sign-envelope-v2
-                                :event (:event env)
-                                :on-done {:action :send}}
-                         cfx {:fx/type :fx/crypto
-                              :op :sign-envelope-v2
-                              :req-id rid
-                              :genesis-cid (:genesis-cid event)
-                              :scope :crypto
-                              :generation eff-gen
-                              :event (:event env)
-                              :opts (select-keys eff-opts [:net :network-uri :subnet-id :allow-v0?])}]
-                     [(assoc-in st [:ephemeral :crypto-pending rid] entry)
-                      (conj acc-fx cfx)])
+                         pending (get-in st [:ephemeral :crypto-pending])]
+                     (if (and (not (contains? pending rid))
+                              (>= (count pending) max-crypto-pending))
+                       [st (conj acc-fx {:fx/type :fx/diagnose
+                                         :code :crypto-pending-overflow
+                                         :req-id rid
+                                         :limit max-crypto-pending})]
+                       (let [entry {:req-id rid
+                                    :generation eff-gen
+                                    :scope :crypto
+                                    :crypto-op :sign-envelope-v2
+                                    :event (:event env)
+                                    :on-done {:action :send}}
+                             cfx {:fx/type :fx/crypto
+                                  :op :sign-envelope-v2
+                                  :req-id rid
+                                  :genesis-cid (:genesis-cid event)
+                                  :scope :crypto
+                                  :generation eff-gen
+                                  :event (:event env)
+                                  :opts (select-keys eff-opts [:net :network-uri :subnet-id :allow-v0?])}]
+                         [(assoc-in st [:ephemeral :crypto-pending rid] entry)
+                          (conj acc-fx cfx)])))
                    [st acc-fx]))
                [state []]
                safe-envs))

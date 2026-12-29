@@ -35,6 +35,7 @@
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.statusz-dashboard :as statusz-dashboard]
             [bitecho.index.tracker :as tracker]
+            [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp :as mcp]
@@ -96,7 +97,7 @@
             :now-ms (.now js/Date)
             :ingress (or (:ingress o) :cli)
             :generation (or (:generation o) (:shell-generation st)
-                            (reduce max 1 (vals (get-in st [:kernel :ephemeral :kernel/generations]))))))))
+                            (kernel/current-generation st))))))
 
 (defn- persist-node-state!
   "Sanitizes `state` and persists it to browser storage."

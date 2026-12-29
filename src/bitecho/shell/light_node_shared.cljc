@@ -32,6 +32,7 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
@@ -382,7 +383,7 @@
 
 (defn- handle-cmd-now [st cmd priv]
   (hub-dispatch/handle-command st cmd priv {:now-ms (now-ms) :ingress :internal
-                                            :generation (or (:shell-generation st) (reduce max 1 (vals (get-in st [:kernel :ephemeral :kernel/generations]))))}))
+                                            :generation (or (:shell-generation st) (kernel/current-generation st))}))
 
 (defn- with-storage-nonce [m]
   (cond-> (with-now-ms m) (not-any? m ["nonce" :nonce]) (assoc :nonce (crypto/random-bytes 24))))
@@ -392,7 +393,7 @@
   ([st identity cli-opts] (build-cmd-opts st identity cli-opts nil))
   ([st identity cli-opts peer-id]
    (merge {:now-ms (now-ms) :ingress (or (:ingress cli-opts) :cli)
-           :generation (or (:generation cli-opts) (:shell-generation st) (reduce max 1 (vals (get-in st [:kernel :ephemeral :kernel/generations]))))
+           :generation (or (:generation cli-opts) (:shell-generation st) (kernel/current-generation st))
            :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
           (light-rt/identity->pqc-cmd-opts identity)
           (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id})))))
@@ -660,7 +661,7 @@
                                   @state-atom {"cmd" "register-home-set" "price" price} privkey
                                   (merge {:now-ms (now-fn) :ingress :internal
                                           :generation (or (:shell-generation @state-atom)
-                                                          (reduce max 1 (vals (get-in @state-atom [:kernel :ephemeral :kernel/generations]))))}
+                                                          (kernel/current-generation @state-atom))}
                                          (light-rt/identity->pqc-cmd-opts identity) env2-opts))
                           raw-replays (hub-session/build-unacked-replay-envelopes @state-atom privkey nil env2-opts)
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
@@ -1572,7 +1573,7 @@
                                                      :now-ms (now-ms)
                                                      :ingress (or (:ingress opts) :cli)
                                                      :generation (or (:generation opts) (:shell-generation @state-atom)
-                                                                     (reduce max 1 (vals (get-in @state-atom [:kernel :ephemeral :kernel/generations]))))))))
+                                                                     (kernel/current-generation @state-atom))))))
 
                                 (:storage-put-net? cls)
                                 (if (:post-artifact! io)

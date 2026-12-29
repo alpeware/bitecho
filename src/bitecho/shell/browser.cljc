@@ -33,6 +33,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
+            [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -3007,7 +3008,7 @@
                liveness-target cmd-in privkey-bytes
                {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)) :ingress :cli
                 :generation (or (:shell-generation liveness-target) (:shell-generation state)
-                                (reduce max 1 (vals (get-in liveness-target [:kernel :ephemeral :kernel/generations]))))
+                                (kernel/current-generation liveness-target))
                 :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))})
               legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
               next-light (if (= "status" verb)
@@ -3908,7 +3909,7 @@
                 v-res (hub-dispatch/handle-command light-state verify-cmd nil
                                                    {:ingress :internal
                                                     :generation (or (:shell-generation light-state)
-                                                                    (reduce max 1 (vals (get-in light-state [:kernel :ephemeral :kernel/generations]))))})]
+                                                                    (kernel/current-generation light-state))})]
             (if (true? (get-in v-res [:response "ok"]))
               {:ok? true
                :state (:state v-res)

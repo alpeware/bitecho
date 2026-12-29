@@ -43,8 +43,8 @@
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
    (zero slack, monotonic — tighten as each structural wave lands)."
-  {:max-zero-caller-primitives 9
-   :max-mutable-cells 308
+  {:max-zero-caller-primitives 7
+   :max-mutable-cells 293
    :max-effect-executors-broad 76
    :max-legacy-effect-shapes 446
    :max-fx-op-pairs 141
