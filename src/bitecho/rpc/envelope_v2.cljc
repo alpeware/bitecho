@@ -1605,7 +1605,6 @@
                 :error reason
                 :reason reason
                 :diagnose {:fx/type :fx/diagnose
-                           :type :diagnose
                            :reason reason
                            :detail reason}})
         conv (v1-event->envelope-v2 event opts)]
@@ -2429,7 +2428,7 @@
                   (let [d0 (when-not extra (first (filter #(or (fx/diagnose? %) (= :diagnose (:type %))) in-effs)))
                         d (if d0
                             (cond-> d0 (nil? (:reason d0)) (assoc :reason (or (:code d0) err)))
-                            (merge {:fx/type :fx/diagnose :type :diagnose :reason err} extra))]
+                            (merge {:fx/type :fx/diagnose :reason err} extra))]
                     {:ok? false :error err :wire-version ver :diagnose d
                      :effects (if (and (seq in-effs) (not extra)) in-effs (conj (vec in-effs) d))}))]
      (try

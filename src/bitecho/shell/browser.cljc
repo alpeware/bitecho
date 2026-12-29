@@ -185,7 +185,7 @@
       ;; Wave 13A: if a stale :attach-transport / :open carries handles, close them immediately!
       (let [stale-close (when (contains? #{:attach-transport :open} (:type event))
                           (close-transport-effect (:transport event) (:channel event) "stale-generation-handle"))
-            diag-effect (cond-> {:type :diagnose
+            diag-effect (cond-> {:fx/type :fx/diagnose
                                  :kind :ignored-stale
                                  :peer-id peer-id
                                  :event event
@@ -242,7 +242,7 @@
               tp (:transport event)]
           (if (contains? #{:closed :idle} (:phase conn))
             (let [reject-close (close-transport-effect tp ch "attach-while-closed")
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind :ignored-stale
                                        :peer-id peer-id
                                        :current-gen curr-gen
@@ -281,7 +281,7 @@
                                      :phase :closed
                                      :reason err}
                               ts-ms (assoc :timestamp-ms ts-ms))))
-              diag-effect (cond-> {:type :diagnose
+              diag-effect (cond-> {:fx/type :fx/diagnose
                                    :kind :dial-failed
                                    :peer-id peer-id
                                    :error err
@@ -343,7 +343,7 @@
                                 :transport (:transport conn)
                                 :cause cause}
                          (some? (:channel conn)) (assoc :channel (:channel conn)))
-                       (cond-> {:type :diagnose
+                       (cond-> {:fx/type :fx/diagnose
                                 :kind :closed
                                 :peer-id peer-id
                                 :cause cause
@@ -365,7 +365,7 @@
                                          :phase (:phase conn)
                                          :reason "connection-not-open"}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind :dropped
                                        :peer-id peer-id
                                        :reason "connection-not-open"
@@ -397,7 +397,7 @@
                                          :phase (:phase conn)
                                          :reason "message-received-when-not-open"}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind :dropped
                                        :peer-id peer-id
                                        :reason "message-received-when-not-open"
@@ -417,7 +417,7 @@
                                          :phase (:phase conn)
                                          :reason "unsupported-wire-format"}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind :unsupported-format
                                        :peer-id peer-id
                                        :wire-format wire-fmt
@@ -471,7 +471,7 @@
                                          :prev-ice-state prev-ice
                                          :reason (name kind)}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind kind
                                        :peer-id peer-id
                                        :ice-state norm-state
@@ -502,7 +502,7 @@
                                          :prev-ice-state prev-ice
                                          :reason "ice-reconnected"}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind :ice-reconnected
                                        :peer-id peer-id
                                        :ice-state norm-state
@@ -545,7 +545,7 @@
                                          :prev-connection-state prev-cs
                                          :reason (name kind)}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind kind
                                        :peer-id peer-id
                                        :connection-state norm-state
@@ -573,7 +573,7 @@
                                          :prev-connection-state prev-cs
                                          :reason "connection-reconnected"}
                                   ts-ms (assoc :timestamp-ms ts-ms))))
-                  diag-effect (cond-> {:type :diagnose
+                  diag-effect (cond-> {:fx/type :fx/diagnose
                                        :kind :connection-reconnected
                                        :peer-id peer-id
                                        :connection-state norm-state
@@ -597,7 +597,7 @@
                                      :phase (:phase conn)
                                      :reason "unknown-event"}
                               ts-ms (assoc :timestamp-ms ts-ms))))
-              diag-effect (cond-> {:type :diagnose
+              diag-effect (cond-> {:fx/type :fx/diagnose
                                    :kind :unknown-event
                                    :peer-id peer-id
                                    :event event
@@ -636,7 +636,7 @@
         ev (assoc event :peer-id pid)
         [next-conn raw-effects] (transition-conn prev-conn ev)
         tagged-effects (mapv #(assoc % :peer-id pid) raw-effects)
-        diag-effects (filter #(= :diagnose (:type %)) tagged-effects)
+        diag-effects (filter #(or (= :fx/diagnose (:fx/type %)) (= :diagnose (:type %))) tagged-effects)
         max-ev (or (:max-events mesh0) max-diagnostic-events)
         mesh1 (assoc-in mesh0 [:peers pid] next-conn)
         mesh2 (reduce
@@ -1015,7 +1015,7 @@
         dial-to-ms (when (some? (:dial-timeout-ms st0)) (safe-clamped-long (:dial-timeout-ms st0) default-redial-dial-timeout-ms 1000 max-safe-redial-long))
         cur-tgen (safe-clamped-long (:timer-generation st0) 1 1 max-safe-redial-long)
         bump-rd-diag (fn [s k] (update s :diagnostics #(update (or % {}) k inc0)))
-        diag-eff (fn [m] (sanitize-redial-diag-map (assoc m :type :diagnose)))
+        diag-eff (fn [m] (sanitize-redial-diag-map (assoc m :fx/type :fx/diagnose)))
         default-peer (fn [p-id init-status]
                        {:peer-id p-id
                         :status init-status
@@ -2175,7 +2175,7 @@
                         (let [[old-pk old-conn] (first (sort-by (fn [[_ c]] (schema/long0 (:generation c))) conns))
                               close-eff (close-transport-effect (:transport old-conn) (:channel old-conn) "p2p-dial-conn-cap-evicted")]
                           [(dissoc conns old-pk)
-                           (cond-> [{:type :diagnose :kind :p2p-dial-conn-cap-evicted :peer-id old-pk}]
+                           (cond-> [{:fx/type :fx/diagnose :kind :p2p-dial-conn-cap-evicted :peer-id old-pk}]
                              close-eff (conj close-eff))])
                         [conns []])]
                   [(-> st
@@ -2186,7 +2186,7 @@
                 (nil? cur)
                 (let [stale-close (when (contains? #{:attach-transport :open} ev-type)
                                     (close-transport-effect (:transport event) (:channel event) "stale-closed-dial-handle"))
-                      diag {:type :diagnose
+                      diag {:fx/type :fx/diagnose
                             :kind :ignored-stale
                             :counted? true
                             :peer-id peer-pk
@@ -2361,9 +2361,9 @@
         now-ms (fn [] #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)))
         on-diagnose (:on-diagnose opts)
         exec-eff! (fn [eff]
-                    (case (:type eff)
+                    (case (or (:fx/type eff) (:type eff))
                       :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
-                      :diagnose (when on-diagnose (on-diagnose eff))
+                      (:fx/diagnose :diagnose) (when on-diagnose (on-diagnose eff))
                       nil))
         dial-effects (dispatch-ev!
                       {:type :dial
@@ -2456,10 +2456,10 @@
                                  :envelope (:value dec-res)
                                  :timestamp-ms (now-ms)}
                                 (fn [eff]
-                                  (case (:type eff)
+                                  (case (or (:fx/type eff) (:type eff))
                                     :deliver-message (when on-deliver-message (on-deliver-message (:envelope eff)))
                                     :close-transport (close-webrtc-handles! (:channel eff) (:transport eff))
-                                    :diagnose (when on-diagnose (on-diagnose eff))
+                                    (:fx/diagnose :diagnose) (when on-diagnose (on-diagnose eff))
                                     nil)))))))
                    (set! (.-onerror dc)
                          (fn [err]
@@ -2794,7 +2794,6 @@
            (update :ignored-stale inc0)
            (update-in [:diagnostics :stale-auto-sync-callback] inc0))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :stale-auto-sync-callback
          :event-generation (long ev-gen)
          :current-generation cur-gen}]]
@@ -2804,7 +2803,7 @@
               active? (boolean (:mesh-or-relay-active? event))]
           (cond
             (:auto-sync-in-flight? st)
-            [st [{:fx/type :fx/diagnose :type :diagnose :reason :auto-sync-tick-skipped-in-flight}]]
+            [st [{:fx/type :fx/diagnose :reason :auto-sync-tick-skipped-in-flight}]]
 
             (not active?)
             [(assoc st :visibility vis) []]
@@ -2840,7 +2839,6 @@
              (assoc :auto-sync-in-flight? false :last-error "auto-sync-timeout")
              (update-in [:diagnostics :auto-sync-timeout] inc0))
          [{:fx/type :fx/diagnose
-           :type :diagnose
            :reason :auto-sync-timeout
            :generation cur-gen}]]
 
@@ -3063,7 +3061,6 @@
         :state st
         :effects []}
        (let [diag (cond-> {:fx/type :fx/diagnose
-                           :type :diagnose
                            :reason :stale-browser-bundle
                            :local-version (str local-version)
                            :remote-version (str remote-ver)}
@@ -3225,7 +3222,6 @@
        :next-state (assoc st :boot-catchup-done? true :last-webrtc-open? false)
        :diagnose (when (:last-webrtc-open? st)
                    {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :webrtc-to-http-fallback
                     :from-phase :open
                     :to-phase conn-phase})})))
@@ -3294,7 +3290,6 @@
        :peer-id nil
        :fallback? true
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :chain-state-http-fallback
                   :cause (or cause (if wire-failed? :wire-rpc-failed :no-open-wire-peers))}})))
 
@@ -3337,7 +3332,6 @@
        :peer-id nil
        :fallback? true
        :diagnose (cond-> {:fx/type :fx/diagnose
-                          :type :diagnose
                           :reason :statusz-http-fallback
                           :cause (or cause (if wire-failed? :wire-rpc-failed :target-peer-not-open))}
                    (some? target) (assoc :target-peer-id target))})))
@@ -4356,7 +4350,7 @@
                 :envelope nil
                 :counter-k :env2-sign-failed
                 :error (or err :env2-sign-failed)
-                :diagnose (or diag {:fx/type :fx/diagnose :type :diagnose :reason (or err :env2-sign-failed)})})]
+                :diagnose (or diag {:fx/type :fx/diagnose :reason (or err :env2-sign-failed)})})]
     (cond
       (and (map? env) (= 2 (kget env :v :wire-version)))
       {:ok? true :envelope env :counter-k :env2-tx-count}

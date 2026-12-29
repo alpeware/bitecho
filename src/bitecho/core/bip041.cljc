@@ -34,7 +34,6 @@
      :sni-routes sni-routes
      :diagnose (when used-legacy?
                  {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :legacy-domain-fallback
                   :domain legacy-domain
                   :zone zone
@@ -92,7 +91,6 @@
                          {:acls (conj acls (assoc-in rule [:principal :signers] cleaned))
                           :purged (+ purged n)
                           :effects (conj effects {:fx/type :fx/diagnose
-                                                  :type :diagnose
                                                   :reason :stale-snapshot-signer-purged
                                                   :pattern pat
                                                   :purged-count n
@@ -143,7 +141,6 @@
       {:ok? false
        :mismatches mismatches
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :dns-delegation-parity-mismatch
                   :mismatch-count (count mismatches)
                   :mismatches mismatches}]})))
@@ -168,7 +165,6 @@
       {:ok? false
        :error :missing-or-stale-revert-pointer
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :missing-or-stale-revert-pointer
                   :path cur-path
                   :expected-seq expected-seq
@@ -211,7 +207,6 @@
            (update :stale-ignored (fnil inc 0))
            (assoc :last-error :stale-generation-callback))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :stale-generation-callback
          :current-generation cur-gen
          :event-generation (long ev-gen)
@@ -226,7 +221,6 @@
            (assoc :phase :degraded :last-error (or (:error event) :dial-failed))
            (update :dropped (fnil inc 0)))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :dial-failed
          :generation cur-gen
          :error (or (:error event) :dial-failed)}]]
@@ -236,7 +230,6 @@
            (update :dropped (fnil inc 0))
            (assoc :last-error (or (:reason event) :dropped)))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason (or (:reason event) :dropped)
          :generation cur-gen}]]
 
@@ -247,7 +240,6 @@
       :else
       [(update state :dropped (fnil inc 0))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :unknown-shell-event
          :generation cur-gen
          :event-type ev-type}]])))

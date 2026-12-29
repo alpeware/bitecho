@@ -98,7 +98,7 @@
                      (not (every? schema/normalize-cid64 cids)))))
           (conj :invalid-evidence-cids))
         diags (mapv (fn [err]
-                      {:type :diagnose
+                      {:fx/type :fx/diagnose
                        :reason :postmortem-validation-failed
                        :error err
                        :incident-id (when (map? rec) (:incident-id rec))})
@@ -150,7 +150,7 @@
         prev-ts (get-in st [:buckets norm-ip] [])
         active-ts (filterv #(> (long %) cutoff) prev-ts)]
     (if (>= (count active-ts) limit)
-      (let [diag {:type :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason :status-rate-limited
                   :ip norm-ip
                   :limit limit

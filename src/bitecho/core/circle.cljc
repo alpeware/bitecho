@@ -501,7 +501,7 @@
           (let [fail (fn [code r vid]
                        {:ok? false :error (or (:error r) code) :state state
                         :effects (conj (vec (:effects r))
-                                       {:fx/type :fx/diagnose :type :diagnose
+                                       {:fx/type :fx/diagnose
                                         :code code :reason code :severity :error :vault-id vid})})
                 r1 (cell-shadow/direct-consume-cell st2 {:origin-kind :vault :origin-id c-vault-id :spend-kind :release :epoch ep})]
             (if-not (:ok? r1)

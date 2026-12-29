@@ -350,7 +350,7 @@
                                               (get-in conn' [:diagnostics :ice-disconnects]))
                                            (= (get-in conn [:diagnostics :ice-reconnects])
                                               (get-in conn' [:diagnostics :ice-reconnects]))
-                                           (some #(and (= :diagnose (:type %))
+                                           (some #(and (= :fx/diagnose (:fx/type %))
                                                        (= :ignored-stale (:kind %)))
                                                  effs))
                                       true)
@@ -363,12 +363,12 @@
                                              (:ice-disconnected :ice-failed)
                                              (and (= (inc (get-in conn [:diagnostics :ice-disconnects]))
                                                      (get-in conn' [:diagnostics :ice-disconnects]))
-                                                  (some #(and (= :diagnose (:type %)) (= kind (:kind %))) effs))
+                                                  (some #(and (= :fx/diagnose (:fx/type %)) (= kind (:kind %))) effs))
 
                                              :ice-reconnected
                                              (and (= (inc (get-in conn [:diagnostics :ice-reconnects]))
                                                      (get-in conn' [:diagnostics :ice-reconnects]))
-                                                  (some #(and (= :diagnose (:type %)) (= :ice-reconnected (:kind %))) effs))
+                                                  (some #(and (= :fx/diagnose (:fx/type %)) (= :ice-reconnected (:kind %))) effs))
 
                                              true)))
                                     true)]

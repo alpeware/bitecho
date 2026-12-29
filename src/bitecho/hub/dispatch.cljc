@@ -180,7 +180,7 @@
          blocked-res (fn [err reason extra]
                        {:ok? false :reconciled? false :blocked? true :error err
                         :state (hub-common/bump-diag state reason)
-                        :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason reason} extra)]
+                        :effects [(merge {:fx/type :fx/diagnose :reason reason} extra)]
                         :stdout-events []})]
      (if (or persisted-global? explicit-global?)
        (blocked-res :legacy-global-subnet-retired :legacy-global-subnet-rejected
@@ -195,7 +195,7 @@
                              (remove str/blank?)
                              set)
              invalid-sub-flag? (and (some? explicit-subscribe-subnets) (empty? extra-subs))
-             sub-diag (when invalid-sub-flag? {:fx/type :fx/diagnose :type :diagnose :reason :subscribe-subnets-invalid :raw (str explicit-subscribe-subnets)})
+             sub-diag (when invalid-sub-flag? {:fx/type :fx/diagnose :reason :subscribe-subnets-invalid :raw (str explicit-subscribe-subnets)})
              sub-ev (when invalid-sub-flag? {"event" "subscribe-subnets-invalid" "raw" (str explicit-subscribe-subnets)})
              merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
          (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
@@ -216,7 +216,7 @@
                             {:from old-net :to new-net :from-subnet persisted-sub :to-subnet trimmed-explicit})
                (let [evt (cond-> {"event" "subnet-id-reconciled" "from" persisted-sub "to" trimmed-explicit}
                            reset? (assoc "reset_network_state" true))
-                     diag {:fx/type :fx/diagnose :type :diagnose :reason :subnet-id-reconciled
+                     diag {:fx/type :fx/diagnose :reason :subnet-id-reconciled
                            :from persisted-sub :to trimmed-explicit}
                      st0 (-> base-state
                              (assoc :subnet-id trimmed-explicit :subnet-id-overridden? true
@@ -476,7 +476,7 @@
                                          (not (contains? cli/canonical-cli-verbs-set raw-cmd)))
                                 raw-cmd))
               legacy-diag (when legacy-verb
-                            {:fx/type :fx/diagnose :type :diagnose :reason :legacy-verb-used
+                            {:fx/type :fx/diagnose :reason :legacy-verb-used
                              :legacy-verb legacy-verb
                              :canonical-verb (or (get effective-map "canonical_cmd")
                                                  (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})

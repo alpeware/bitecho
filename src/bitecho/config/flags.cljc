@@ -195,7 +195,6 @@
 
        :clear
        (let [diag {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :cleared-trusted-dac-anchors
                    :previous-count (count inherited)
                    :previous (vec (sort inherited))}
@@ -219,7 +218,6 @@
        (if (seq inherited)
          (let [sorted-anchors (vec (sort inherited))
                diag {:fx/type :fx/diagnose
-                     :type :diagnose
                      :reason :inherited-trusted-dac-anchors
                      :anchors sorted-anchors
                      :provenance :config

@@ -413,17 +413,19 @@
 ;; =============================================================================
 
 (defn command->network-event
-  "Translates an outgoing :net-out command to a peer's incoming network event."
+  "Translates an outgoing :net-out command or canonical `:fx/send` effect to a peer's incoming network event."
   [cmd sender-pubkey-hex]
-  (let [t (:type cmd)
+  (let [fx-send? (= :fx/send (:fx/type cmd))
+        t (if fx-send? (:op cmd) (:type cmd))
         name-str (name t)
         receive-type (if (str/starts-with? name-str "send-")
                        (keyword (str "receive-" (subs name-str 5)))
                        t)]
-    (-> cmd
-        (assoc :type receive-type
-               :sender sender-pubkey-hex)
-        (dissoc :targets :target))))
+    (cond-> (-> cmd
+                (assoc :type receive-type
+                       :sender sender-pubkey-hex)
+                (dissoc :targets :target))
+      fx-send? (dissoc :fx/type :op))))
 
 (defn extract-command-target-hexes
   "Extracts a vector of distinct target peer pubkey hex strings from a network command."
@@ -1642,11 +1644,19 @@
           :envelope-id env-id :targets (if eligible? [recip] [])})))))
 
 (defn is-network-command?
-  "Determines if a given command map is meant for external network peers."
+  "Determines if a given command or canonical `:fx/send` effect is meant for external network peers."
   [cmd]
-  (let [t (:type cmd)]
-    (or (= :network-out t)
+  (let [t (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))]
+    (or (= :fx/send (:fx/type cmd))
+        (= :network-out t)
         (and (keyword? t) (str/starts-with? (name t) "send-")))))
+
+(defn app-event-command?
+  "Returns true iff `eff` is an application event effect (`:fx/emit` `:app-event` or legacy `:type :app-event`)."
+  [eff]
+  (boolean (and (map? eff)
+                (or (and (= :fx/emit (:fx/type eff)) (= :app-event (:op eff)))
+                    (= :app-event (:type eff))))))
 
 (def allowed-network-events
   "Set of event types permitted on the peer-to-peer validator network channel."

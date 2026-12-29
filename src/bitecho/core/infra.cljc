@@ -135,9 +135,9 @@
                     (record-shell-diagnostic diag))]
         [st' [diag]])
 
-      (= etype :diagnose)
+      (or (= etype :diagnose) (= :fx/diagnose (:fx/type event)))
       (let [reason (or (:reason event) :diagnostic)
-            diag (assoc event :effect :diagnose :shell (:shell-id st) :reason reason)
+            diag (assoc event :fx/type :fx/diagnose :shell (:shell-id st) :reason reason)
             st' (record-shell-diagnostic st diag)]
         [st' [diag]])
 
@@ -708,7 +708,6 @@
        {:allowed? false
         :reason :invalid-public-web-path
         :diagnose {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :invalid-public-web-path
                    :raw-path (str raw-path)}}
 
@@ -726,7 +725,6 @@
            {:allowed? false
             :reason :invalid-public-web-path
             :diagnose {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :invalid-public-web-path
                        :clean-path clean}}
 
@@ -745,7 +743,6 @@
             :reason :blob-not-in-public-allowlist
             :cid cid
             :diagnose {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :blob-not-in-public-allowlist
                        :cid cid}}))
 
@@ -753,7 +750,6 @@
        {:allowed? false
         :reason :not-in-public-web-allowlist
         :diagnose {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :not-in-public-web-allowlist
                    :clean-path clean}}))))
 
@@ -788,7 +784,6 @@
        :status 402
        :error :storage-rpc-enforcement-required
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :storage-rpc-enforcement-required
                   :method m-str
                   :path (str path)}}
@@ -808,7 +803,6 @@
            :error (or (:reason res) :blob-not-in-public-allowlist)
            :diagnose (or (:diagnose res)
                          {:fx/type :fx/diagnose
-                          :type :diagnose
                           :reason :blob-not-in-public-allowlist
                           :method m-str
                           :path (str path)})}))
@@ -1106,14 +1100,14 @@
     (cond
       (some? error)
       {:ok? false
-       :diagnose {:type :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason diag-reason
                   :peer peer
                   :detail (str error)}}
 
       (not (and (integer? status) (<= 200 status 299)))
       {:ok? false
-       :diagnose {:type :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :reason diag-reason
                   :peer peer
                   :status status
@@ -1319,7 +1313,6 @@
          {:draining-order kept
           :evicted-pair-id evicted
           :effects [{:fx/type :fx/diagnose
-                     :type :diagnose
                      :reason :passthrough-drain-cap-evicted
                      :evicted-pair-id evicted
                      :pair-id pair-id
@@ -1659,7 +1652,6 @@
       {:accepted? false
        :queue q
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :peer-artifact-replicate-queue-full
                   :peer peer
                   :queued (count (:pending ps))
@@ -1704,7 +1696,6 @@
                   (assoc :backoff-until-ms 0)))
         perm-effs (if perm-4xx?
                     [{:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :peer-artifact-replicate-perm-rejected
                       :peer peer
                       :status status
@@ -1768,7 +1759,6 @@
      :effects (if probe?
                 []
                 [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :peer-heartbeat-probe-backed-off
                   :pressure-state tier
                   :consecutive-failures fails
@@ -1876,7 +1866,6 @@
        :dropped? true
        :queue q0
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :cold-blob-write-queue-full
                   :cid cid
                   :in-flight (count in-flight)
@@ -1981,7 +1970,6 @@
          :retry-after-ms b-ms
          :retry-after-sec retry-sec
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :artifact-http-shed-peer-replication-paced
                     :pressure-state tier
                     :method method
@@ -1991,7 +1979,6 @@
         {:admitted? true
          :tier-exempt :authenticated-peer-replication
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :artifact-http-shed-peer-replication-admitted
                     :pressure-state tier
                     :method method}}
@@ -2000,7 +1987,6 @@
         {:admitted? true
          :tier-exempt :public-read-get
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :artifact-http-shed-read-tier-admitted
                     :pressure-state tier
                     :method method}}
@@ -2012,7 +1998,6 @@
          :retry-after-ms b-ms
          :retry-after-sec retry-sec
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :artifact-http-shed-pressure
                     :pressure-state tier
                     :method method}})
@@ -2024,7 +2009,6 @@
        :retry-after-ms b-ms
        :retry-after-sec retry-sec
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :artifact-http-backpressure
                   :pressure-state tier
                   :method method}}
@@ -2176,7 +2160,6 @@
                 (merge {:ok? false
                         :error err
                         :diagnose (merge {:fx/type :fx/diagnose
-                                          :type :diagnose
                                           :reason :http-blob-auth-failed
                                           :error err
                                           :cid norm-cid}
@@ -2539,7 +2522,6 @@
                 (merge {:ok? false
                         :error err
                         :diagnose (merge {:fx/type :fx/diagnose
-                                          :type :diagnose
                                           :reason :http-read-auth-failed
                                           :error err
                                           :path (str (or path ""))
@@ -2610,7 +2592,6 @@
        :error :http-read-nonce-replayed
        :nonces table
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :http-read-nonce-replayed
                   :reader reader}}
       (let [base (if (and (nil? existing) (>= (count table) cap))
@@ -2627,7 +2608,6 @@
            :error :http-read-nonce-rate-limited
            :nonces base
            :diagnose {:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :http-read-nonce-rate-limited
                       :cap cap}}
           {:ok? true
@@ -2716,7 +2696,6 @@
 
               :else
               (let [diag {:fx/type :fx/diagnose
-                          :type :diagnose
                           :reason :subnet-read-denied
                           :subnet (str (or subnet-id ""))
                           :path (str (or artifact-path ""))
@@ -2819,7 +2798,6 @@
 
           :else
           (let [diag {:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :subnet-read-denied
                       :cid norm-cid
                       :requested-subnet norm-req-sub

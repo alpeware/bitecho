@@ -197,7 +197,6 @@
                (let [sz (long (:size victim 0))
                      was-app-pinned? (boolean (:app-pinned? victim))
                      diag {:fx/type :fx/diagnose
-                           :type :diagnose
                            :reason :blob-hot-evicted
                            :cid victim-cid
                            :size sz}]
@@ -324,7 +323,6 @@
                                   :app-pinned? app-pinned?
                                   :last-access next-seq}
                            diag {:fx/type :fx/diagnose
-                                 :type :diagnose
                                  :reason :blob-stored-cold
                                  :cid norm-cid
                                  :size sz}
@@ -376,7 +374,6 @@
 
         (> (+ curr-app sz) max-app)
         (let [diag {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :pinned-app-cap-exceeded
                     :cid norm-cid
                     :size sz
@@ -1606,7 +1603,7 @@
                 delta? (= :delta (:pointer/mode valid-ptr))
                 wc-fb? (true? (:wallclock-fallback? v-res))
                 fb-fx (if wc-fb?
-                        [{:fx/type :fx/diagnose :type :diagnose :reason :pointer-wallclock-fallback
+                        [{:fx/type :fx/diagnose :reason :pointer-wallclock-fallback
                           :subnet (:pointer/subnet valid-ptr) :path (:pointer/path valid-ptr)}]
                         [])
                 blobs1 (if new-target (pin-blob (:blobs state) new-target) (:blobs state))

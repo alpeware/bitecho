@@ -1435,7 +1435,6 @@
           :cpu-throttle-suspected? suspected?
           :effects (if suspected?
                      [{:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :host-cpu-throttle-detected
                        :cpu-ms (long c)
                        :wall-ms (long w)

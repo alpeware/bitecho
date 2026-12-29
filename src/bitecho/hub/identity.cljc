@@ -1036,7 +1036,6 @@
                                   "failure_type" (if (= 403 status) "capability-denied" "directory-register-failed"))
                      status (assoc "http_status" status))
          :effects [{:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :directory-register-failed
                     :status status}]})
       (if (some? raw-desc)
@@ -1059,7 +1058,6 @@
                               "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
                               "failure_type" "protocol-mismatch")
              :effects [{:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :protocol-mismatch
                         :detail :directory-register-verify-failed}]}))
         {:state state

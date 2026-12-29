@@ -216,7 +216,7 @@
                        (catch SocketException _ (.set running? false))
                        (catch Exception e
                          (when (.get running?)
-                           (infra/apply-shell-event! shell-atom {:type :diagnose :reason :smtp-accept-error :detail (.getMessage e)})))))))
+                           (infra/apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :smtp-accept-error :detail (.getMessage e)})))))))
         (infra/apply-shell-event! shell-atom {:type :started :generation gen :resources {:sock server-socket :exec vthread-executor}})
         {:shell-atom shell-atom
          :server-socket server-socket

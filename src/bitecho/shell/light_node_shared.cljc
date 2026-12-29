@@ -2294,7 +2294,6 @@
                                       "out" out-path
                                       "message" (str (:error w-res))
                                       "diagnose" {:fx/type :fx/diagnose
-                                                  :type :diagnose
                                                   :reason :export-state-write-failed
                                                   :out out-path}}]
                              (emit! err)
@@ -2474,7 +2473,6 @@
                      (if (:stale-quorum? r)
                        (record-diag! (:diagnose r))
                        (record-diag! {:fx/type :fx/diagnose
-                                      :type :diagnose
                                       :reason :chain-state-http-to-wire-fallback
                                       :error (:error r)}))
                      (run-wire! false))
@@ -2801,7 +2799,6 @@
       {:ok? false
        :error :missing-signing-credentials
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :missing-signing-credentials
                   :op (:op rpc-req)}}
 
@@ -2817,7 +2814,6 @@
            :error (or (schema/kget wrapped :error :reason) :env2-sign-failed)
            :diagnose (or (:diagnose wrapped)
                          {:fx/type :fx/diagnose
-                          :type :diagnose
                           :reason (or (schema/kget wrapped :error :reason) :env2-sign-failed)
                           :op (:op rpc-req)})})))))
 
@@ -3122,7 +3118,7 @@
            (fn [cause]
              (on-res {:ok? false
                       :error :storage-rpc-async-sign-failed
-                      :effects [{:fx/type :fx/diagnose :type :diagnose :reason :storage-rpc-async-sign-failed
+                      :effects [{:fx/type :fx/diagnose :reason :storage-rpc-async-sign-failed
                                  :stage :pointer-resign :cause cause}]})))))
 
       :else
@@ -3173,7 +3169,7 @@
                                           :blob-res blob-res}
                                          extra-res))))
         fail-diag! (fn [reason diag-extra base-res res-extra]
-                     (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason reason :op :blob-put-chunk} diag-extra)]
+                     (let [diag (merge {:fx/type :fx/diagnose :reason reason :op :blob-put-chunk} diag-extra)]
                        (record-diag! diag)
                        (on-done (merge base-res res-extra {:diagnose diag}))))]
     (cond
@@ -3331,7 +3327,6 @@
       (letfn [(fetch-next! [offset chunks slices-seen last-transport last-mt]
                 (if (>= slices-seen slice-limit)
                   (let [diag {:fx/type :fx/diagnose
-                              :type :diagnose
                               :reason :blob-slice-limit-exceeded
                               :cid expected-cid
                               :slices slices-seen}]
@@ -3366,7 +3361,6 @@
                            (cond
                              (> chunk-len rpc/max-blob-chunk-bytes)
                              (let [diag {:fx/type :fx/diagnose
-                                         :type :diagnose
                                          :reason :blob-slice-exceeds-mtu
                                          :cid expected-cid
                                          :offset offset
@@ -3378,7 +3372,6 @@
                              (and max-b (or (> total-bytes max-b) (> next-offset max-b)))
                              (let [obs-bytes (long (max total-bytes next-offset))
                                    diag {:fx/type :fx/diagnose
-                                         :type :diagnose
                                          :reason :blob-exceeds-max-bytes
                                          :cid expected-cid
                                          :bytes obs-bytes
@@ -3392,7 +3385,6 @@
 
                              (and (< next-offset total-bytes) (zero? chunk-len))
                              (let [diag {:fx/type :fx/diagnose
-                                         :type :diagnose
                                          :reason :blob-slice-stalled
                                          :cid expected-cid
                                          :offset offset
@@ -3416,7 +3408,6 @@
                                            :size-bytes (byte-len assembled)
                                            :transport transport})
                                  (let [diag {:fx/type :fx/diagnose
-                                             :type :diagnose
                                              :reason :blob-cid-mismatch
                                              :expected-cid expected-cid
                                              :actual-cid actual-cid}]
@@ -3462,7 +3453,6 @@
                     (cond
                       (not= actual-len total-bytes)
                       (let [diag {:fx/type :fx/diagnose
-                                  :type :diagnose
                                   :reason :manifest-total-bytes-mismatch
                                   :expected-bytes total-bytes
                                   :actual-bytes actual-len}]
@@ -3475,7 +3465,6 @@
 
                       (not= actual-sha expected-sha)
                       (let [diag {:fx/type :fx/diagnose
-                                  :type :diagnose
                                   :reason :manifest-total-sha256-mismatch
                                   :expected-sha256 expected-sha
                                   :actual-sha256 actual-sha}]
@@ -3502,7 +3491,6 @@
                      (fn [res]
                        (if-not (:ok? res)
                          (let [diag {:fx/type :fx/diagnose
-                                     :type :diagnose
                                      :reason :chunk-fetch-failed
                                      :chunk-index idx
                                      :chunk-cid ch-cid
@@ -3520,7 +3508,6 @@
                            (cond
                              (not= got-len ch-size)
                              (let [diag {:fx/type :fx/diagnose
-                                         :type :diagnose
                                          :reason :chunk-size-mismatch
                                          :chunk-index idx
                                          :chunk-cid ch-cid
@@ -3535,7 +3522,6 @@
 
                              (not= got-sha ch-cid)
                              (let [diag {:fx/type :fx/diagnose
-                                         :type :diagnose
                                          :reason :blob-cid-mismatch
                                          :chunk-index idx
                                          :expected-cid ch-cid

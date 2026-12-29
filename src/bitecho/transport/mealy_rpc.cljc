@@ -296,7 +296,7 @@
                 (update-in [:diagnostics :denied] (fnil inc 0))
                 (cond-> diag-key (update-in [:diagnostics diag-key] (fnil inc 0)))
                 (assoc-in [:diagnostics :last-error] reason))]
-    [st2 [(cond-> {:fx/type :fx/diagnose :type :diagnose :reason reason :req-id req-id :op op}
+    [st2 [(cond-> {:fx/type :fx/diagnose :reason reason :req-id req-id :op op}
             detail (assoc :detail detail))
           (reply-effect req-id op false reason)]]))
 
@@ -479,7 +479,7 @@
       [(-> st
            (update-in [:diagnostics :ignored-stale] (fnil inc 0))
            (assoc-in [:diagnostics :last-error] :mealy-stale-turn-callback))
-       [{:fx/type :fx/diagnose :type :diagnose :reason :mealy-stale-turn-callback
+       [{:fx/type :fx/diagnose :reason :mealy-stale-turn-callback
          :session-id session-id :generation generation :turn-id turn-id}]]
       (let [req-id (:in-flight-req-id sess)
             max-rb (:max-reply-bytes st default-max-reply-bytes)
@@ -571,4 +571,4 @@
       :mealy-reap-expired
       (handle-reap-expired st event)
 
-      [st [{:fx/type :fx/diagnose :type :diagnose :reason :unknown-mealy-rpc-event :event-type etype}]])))
+      [st [{:fx/type :fx/diagnose :reason :unknown-mealy-rpc-event :event-type etype}]])))

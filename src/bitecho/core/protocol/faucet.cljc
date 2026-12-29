@@ -486,7 +486,6 @@
       {:bucket (quot (max 0 (long (or now-ms 0))) bip058-faucet-daily-window-ms)
        :wallclock-fallback? true
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :faucet-day-bucket-wallclock-fallback}]})))
 
 (defn compute-faucet-day-bucket
@@ -521,7 +520,6 @@
                  :error :faucet-bip058-policy-out-of-bounds
                  :reason detail
                  :effects [{:fx/type :fx/diagnose
-                            :type :diagnose
                             :reason :faucet-bip058-policy-out-of-bounds
                             :detail detail}]})]
     (if-not (map? policy)
@@ -670,7 +668,6 @@
                (update-in [:diagnostics :faucet-challenge-table-evicted] (fnil + 0) evicted-total))
          effects (if (pos? evicted-total)
                    [{:fx/type :fx/diagnose
-                     :type :diagnose
                      :reason :faucet-challenge-table-evicted
                      :expired-purged expired-cnt
                      :oldest-evicted (if evicted-key 1 0)
@@ -1024,7 +1021,7 @@
                   :error err
                   :reason reason
                   :state (update-in st [:diagnostics err] (fnil inc 0))
-                  :effects [{:fx/type :fx/diagnose :type :diagnose :reason err :detail reason}]})]
+                  :effects [{:fx/type :fx/diagnose :reason err :detail reason}]})]
      (cond
        (or (nil? challenge)
            (and claim-net-uri
@@ -1514,7 +1511,6 @@
                  :error err
                  :reason detail
                  :effects [{:fx/type :fx/diagnose
-                            :type :diagnose
                             :reason err
                             :detail detail}]})
         net-uri (if (and (string? network-uri) (not (str/blank? network-uri)))
@@ -1566,7 +1562,7 @@
                   :error err
                   :reason reason
                   :state (update-in st [:diagnostics err] (fnil inc 0))
-                  :effects [{:fx/type :fx/diagnose :type :diagnose :reason err :detail reason}]})
+                  :effects [{:fx/type :fx/diagnose :reason err :detail reason}]})
          nonce (:nonce req)
          challenge (get-in state [:challenges nonce])
          net-uri (or (:network-uri req) (:network-uri state) "devnet.bitecho.org")
@@ -1869,7 +1865,6 @@
       {:ok? false
        :finalized-epoch cur
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :faucet-upstream-epoch-sync-failed
                   :current-epoch cur}}
       (let [median-ep (nth valid-eps (quot (count valid-eps) 2))
@@ -1906,14 +1901,12 @@
        {:ok? false
         :requests []
         :diagnose {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :faucet-validator-forward-missing-payload}}
 
        (empty? urls)
        {:ok? false
         :requests []
         :diagnose {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :faucet-validator-forward-unconfigured
                    :dac-id (:dac-id sd-res)}}
 
@@ -1921,7 +1914,6 @@
        {:ok? false
         :requests []
         :diagnose {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :faucet-validator-forward-missing-signer
                    :dac-id (:dac-id sd-res)}}
 
@@ -1942,7 +1934,6 @@
            {:ok? false
             :requests []
             :diagnose {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :faucet-validator-forward-sign-failed
                        :detail (:reason wres)
                        :dac-id (:dac-id sd-res)}}

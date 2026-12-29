@@ -994,8 +994,7 @@
                        "mesh_submitted" false
                        "p2p" false
                        "peers_targeted" 0}
-            :effects [{:type :diagnose
-                       :fx/type :fx/diagnose
+            :effects [{:fx/type :fx/diagnose
                        :reason :broadcast-missing-mldsa65-keypair
                        :subnet-id sub-id
                        :principal-id principal-id}]
@@ -1894,7 +1893,6 @@
                          :route "/p2p/hub-relay"
                          :now-ms now-ms})
                        hop-diag {:fx/type :fx/diagnose
-                                 :type :diagnose
                                  :reason :relay-loop-or-ttl
                                  :hop-count cur-hop
                                  :max-relay-hops max-hops}

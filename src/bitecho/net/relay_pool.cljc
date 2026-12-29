@@ -115,7 +115,7 @@
         ev-gen (:generation event)
         now-ms (long (or (:now-ms event) 0))]
     (if (and (some? ev-gen) (< (long ev-gen) curr-gen))
-      (let [diag {:type :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason :ignored-stale
                   :generation (long ev-gen)
                   :current-generation curr-gen
@@ -161,7 +161,7 @@
                                            :failures next-fails
                                            :cooldown-until-ms (+ now-ms cd-ms)
                                            :last-error :relay-stale-epoch)
-                      diag {:type :diagnose
+                      diag {:fx/type :fx/diagnose
                             :reason :relay-stale-epoch
                             :url url
                             :finalized-epoch fin-ep
@@ -174,7 +174,7 @@
                                     (update-in [:diagnostics :relay-stale-epoch] (fnil inc 0)))]
                   [next-pool [diag]])
                 (if was-degraded?
-                  (let [diag {:type :diagnose
+                  (let [diag {:fx/type :fx/diagnose
                               :reason :relay-recovered
                               :url url
                               :ewma-rtt-ms new-ewma
@@ -203,7 +203,7 @@
                             (assoc-in [:relays url] degraded-relay)
                             (update-in [:diagnostics :relay-failover] (fnil inc 0)))
                   next-url (select-healthy-relay pool1 now-ms #{url})
-                  diag {:type :diagnose
+                  diag {:fx/type :fx/diagnose
                         :reason :relay-failover
                         :from url
                         :to next-url

@@ -505,7 +505,6 @@
             all-repaired-hashes (vec (distinct (concat root-hashes sorted-block-hashes)))
             repaired-count (count all-repaired-hashes)
             diag-ev {:fx/type :fx/diagnose
-                     :type :diagnose
                      :reason :corrupt-block-depth-repaired
                      :count repaired-count
                      :hashes all-repaired-hashes}
@@ -1643,8 +1642,7 @@
     (let [curr-ep (long (or (:epoch state) 0))
           elapsed (- (long (:now-ms event)) (long (:epoch-started-at-ms state)))
           min-dwell (resolve-min-epoch-dwell-ms state)
-          diag {:type :diagnose
-                :fx/type :fx/diagnose
+          diag {:fx/type :fx/diagnose
                 :reason :tick-suppressed-epoch-already-advanced
                 :epoch curr-ep
                 :elapsed-ms elapsed
@@ -1794,8 +1792,7 @@
 
                        :else nil)]
     (if quorum-epoch
-      (let [diag {:type :diagnose
-                  :fx/type :fx/diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason :quorum-epoch-catchup
                   :from-epoch (long curr-epoch)
                   :to-epoch (long quorum-epoch)
@@ -1809,8 +1806,7 @@
         {:jump-to-epoch (long quorum-epoch)
          :state st'
          :diagnose diag})
-      (let [diag {:type :diagnose
-                  :fx/type :fx/diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :reason reason-on-drop
                   :from-epoch (long curr-epoch)
                   :observed-epoch (long observed-epoch)

@@ -511,7 +511,6 @@
                                   :rx-high-seq fenced-rx))
                  diag (when quarantine?
                         {:fx/type :fx/diagnose
-                         :type :diagnose
                          :reason :session-rollback-quarantined
                          :session-id sid
                          :restored-tx-seq r-tx

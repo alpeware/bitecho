@@ -82,7 +82,7 @@
 
 (defn- diag
   [reason extra]
-  (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} extra))
+  (merge {:fx/type :fx/diagnose :reason reason} extra))
 
 (defn- bump-gw-diag
   [state reason]

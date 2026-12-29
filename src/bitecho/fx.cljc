@@ -46,9 +46,9 @@
           detail)))
 
 (defn typed-diag-fx
-  "Builds a `{:fx/type :fx/diagnose :type :diagnose :reason reason ...}` effect map."
-  ([reason] {:fx/type :fx/diagnose :type :diagnose :reason reason})
-  ([reason extra] (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} extra)))
+  "Builds a canonical `{:fx/type :fx/diagnose :reason reason ...}` effect map."
+  ([reason] {:fx/type :fx/diagnose :reason reason})
+  ([reason extra] (merge {:fx/type :fx/diagnose :reason reason} extra)))
 
 (defn fail-diag
   "Builds a fail-closed `{:ok? false :error reason :diagnose {:fx/type :fx/diagnose :reason reason ...}}` result map."

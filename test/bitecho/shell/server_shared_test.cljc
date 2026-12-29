@@ -8332,12 +8332,12 @@
                        (= 15000 cd2)
                        (= 60000 cd3)
                        (= 3 (get-in p3 [:diagnostics :relay-failover]))
-                       (every? #(some (fn [e] (and (= :diagnose (:type e)) (= :relay-failover (:reason e)))) %) [e1 e2 e3])
+                       (every? #(some (fn [e] (and (= :fx/diagnose (:fx/type e)) (= :relay-failover (:reason e)))) %) [e1 e2 e3])
                        (not= u0 next-healthy)
                        (contains? #{u1 u2} next-healthy)
                        (= :stale-epoch (get-in p5 [:relays u2 :status]))
                        (= 1 (get-in p5 [:diagnostics :relay-stale-epoch]))
-                       (some #(and (= :diagnose (:type %)) (= :relay-stale-epoch (:reason %))) e5)))))
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :relay-stale-epoch (:reason %))) e5)))))
 
 (defspec ^{:doc "BIP-018 Track 2: Blob store enforces max-hot-bytes strictly, emits counted :blob-hot-evicted diagnostics, and keeps pinned app blobs isolated under <= max-pinned-app-bytes."}
   prop-blob-store-32mb-hot-cap-and-pinned-app-isolation 40
@@ -8526,7 +8526,7 @@
                   (if ok-2xx?
                     (and (true? (:ok? res)) (nil? (:diagnose res)))
                     (and (false? (:ok? res))
-                         (= :diagnose (get-in res [:diagnose :type]))
+                         (= :fx/diagnose (get-in res [:diagnose :fx/type]))
                          (= :peer-artifact-replicate-failed (get-in res [:diagnose :reason]))
                          (= peer-id (get-in res [:diagnose :peer])))))))
 

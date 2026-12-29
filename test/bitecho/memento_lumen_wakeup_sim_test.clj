@@ -201,7 +201,7 @@
                                 ;; Simulate crash right after Pointer CAS succeeded with :head-cid nil
                                 [s2 effs2] (rolodex/transition s1 {:type :crash-and-restart
                                                                    :remote-head claimed-head})
-                                diag-burn? (some #(and (= :diagnose (:type %))
+                                diag-burn? (some #(and (= :fx/diagnose (:fx/type %))
                                                        (= :claimed-seq-burned (:code %)))
                                                  effs2)
                                 burned? (contains? (:burned-seqs s2) claimed-seq)
@@ -238,7 +238,7 @@
                                                                       :seq 1
                                                                       :ok? true
                                                                       :signature "deadbeef"})
-                                diag-stale? (some #(and (= :diagnose (:type %))
+                                diag-stale? (some #(and (= :fx/diagnose (:fx/type %))
                                                         (= :stale-generation-callback (:code %)))
                                                   effs1)]
                             (recur (rest cmds)
@@ -260,7 +260,7 @@
                                                                    :ok? false
                                                                    :reason :cas-mismatch})
                                 halted? (= :halted (:phase s2))
-                                diag-lost? (some #(and (= :diagnose (:type %))
+                                diag-lost? (some #(and (= :fx/diagnose (:fx/type %))
                                                        (= :cas-head-lost (:code %)))
                                                  effs2)
                                 no-retry? (not (some #(#{:cas-head :sign :encrypt :cas-put :emit} (:type %)) effs2))]
@@ -288,7 +288,7 @@
                                    signed-seqs
                                    (and all-ok?
                                         (= :halted (:phase s3))
-                                        (some #(= :diagnose (:type %)) effs3))))
+                                        (some #(= :fx/diagnose (:fx/type %)) effs3))))
 
                           (= cmd :inject-put-failure)
                           (let [[s1 effs1] (rolodex/transition state {:type :propose-entry
@@ -312,7 +312,7 @@
                                    (conj signed-seqs claimed-seq)
                                    (and all-ok?
                                         (= :halted (:phase s4))
-                                        (some #(= :diagnose (:type %)) effs4)))))))))))
+                                        (some #(= :fx/diagnose (:fx/type %)) effs4)))))))))))
 
 (defspec ^{:doc "BIP-A Invariant: Replayed seq <= head, forks (same seq, different content),
                  bad signatures, missing prev-cid/snapshot, and pre-decode ceiling breaches
@@ -385,19 +385,19 @@
                   (and (empty? effs1)
                        (= :idle (:phase s1))
                        (= :halted (:phase s-replay))
-                       (some #(and (= :diagnose (:type %)) (= :seq-replay-or-stale (:code %))) effs-replay)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :seq-replay-or-stale (:code %))) effs-replay)
                        (= :halted (:phase s-fork))
-                       (some #(and (= :diagnose (:type %)) (= :fork-detected (:code %))) effs-fork)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :fork-detected (:code %))) effs-fork)
                        (= :halted (:phase s-badsig))
-                       (some #(and (= :diagnose (:type %)) (= :bad-signature (:code %))) effs-badsig)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :bad-signature (:code %))) effs-badsig)
                        (= :halted (:phase s-prev))
-                       (some #(and (= :diagnose (:type %)) (= :missing-prev-cid (:code %))) effs-prev)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :missing-prev-cid (:code %))) effs-prev)
                        (= :halted (:phase s-nosnap))
-                       (some #(and (= :diagnose (:type %)) (= :missing-snapshot (:code %))) effs-nosnap)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :missing-snapshot (:code %))) effs-nosnap)
                        (= :halted (:phase s-blob))
-                       (some #(and (= :diagnose (:type %)) (= :blob-ceiling-exceeded (:code %))) effs-blob)
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :blob-ceiling-exceeded (:code %))) effs-blob)
                        (= :halted (:phase s-snap))
-                       (some #(and (= :diagnose (:type %)) (= :snapshot-ceiling-exceeded (:code %))) effs-snap)))))
+                       (some #(and (= :fx/diagnose (:fx/type %)) (= :snapshot-ceiling-exceeded (:code %))) effs-snap)))))
 
 (defspec ^{:doc "BIP-A Invariant: Snapshot equals fold of log deltas up to :seq;
                  forward .lkg :restore appends at head :seq+1, bumps :gen, and
@@ -486,7 +486,7 @@
                        (circles/valid-circle? neutral-circle)
                        (false? (:allowed? res-parent))
                        (= :advisory-twin-real-consent-blocked (:reason res-parent))
-                       (some #(and (= :diagnose (:type %))
+                       (some #(and (= :fx/diagnose (:fx/type %))
                                    (= :advisory-twin-real-consent-blocked (:code %)))
                              (:effects res-parent))
                        (false? (:allowed? res-sub))

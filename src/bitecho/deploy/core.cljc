@@ -344,7 +344,6 @@
          v (verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
      (if-not (:ok? v)
        (let [diag {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :config-pointer-rejected
                    :error (:error v)}
              st' (inc-deploy-diag state :config-pointer-rejected)]
@@ -380,7 +379,6 @@
 
            (<= ptr-seq max-known-seq)
            (let [diag {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :config-pointer-rejected
                        :error :stale-config-pointer-seq
                        :seq ptr-seq
@@ -393,7 +391,6 @@
 
            (<= act-ep effective-ep)
            (let [diag {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :config-pointer-past-epoch
                        :activate-at-epoch act-ep
                        :current-epoch effective-ep}
@@ -491,7 +488,7 @@
          [st-after-missed missed-effects]
          (reduce (fn [[st effs] missed-ep]
                    (let [m-ptr (get staged-map missed-ep)
-                         diag {:fx/type :fx/diagnose :type :diagnose :reason :config-activation-missed
+                         diag {:fx/type :fx/diagnose :reason :config-activation-missed
                                :activate-at-epoch missed-ep :current-epoch ep :config-hash (:config-hash m-ptr)}
                          audit-res (append-audit-record
                                     st {:epoch ep :event-type :config-activation-missed
@@ -626,7 +623,6 @@
                             :else :verification-failed)
             cur-ep (long0 (:epoch state))
             diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :code-verification-failed
                   :cause failure-cause
                   :target-cid norm-target
@@ -856,7 +852,6 @@
         ep (long (or (:epoch event) (:epoch rollout-state) 0))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (let [diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :stale-generation-callback
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
@@ -951,7 +946,6 @@
                                    :ratified-bip-cid bip-cid
                                    :seed seed}})
                   diag {:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :rollout-gate-failed-auto-rollback
                         :stage cur-stage
                         :cause (:reason verdict)}
@@ -1364,7 +1358,6 @@
                     (not gen-ok?) :invalid-network-generation
                     :else :invalid-network-genesis-cid)
             diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :genesis-reset-rejected
                   :cause cause}
             st' (update-in state [:diagnostics :genesis-reset-rejected] (fnil inc 0))]
@@ -1658,7 +1651,7 @@
   {:ok? false
    :error err
    :detail detail
-   :effects [(merge {:fx/type :fx/diagnose :type :diagnose :code err :reason err :severity :error}
+   :effects [(merge {:fx/type :fx/diagnose :code err :reason err :severity :error}
                     detail)]})
 
 (defn- lift-carried-legacy-to-cells
@@ -1833,7 +1826,6 @@
         env-gen (:network-generation envelope)]
     (if (and (integer? env-gen) (< (long env-gen) st-gen))
       (let [diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :stale-network-generation
                   :envelope-generation (long env-gen)
                   :current-generation st-gen}
@@ -1913,7 +1905,6 @@
         preflight (verify-runtime-binary-preflight target-rt available-runtimes)]
     (if-not (:ok? preflight)
       (let [diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :runtime-binary-missing-or-incompatible
                   :node-id nid
                   :target-runtime target-rt
@@ -1943,7 +1934,6 @@
                          (and (some? target-cid) (= target-cid actual-cid)))]
         (if-not hash-ok?
           (let [diag {:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :code-verification-failed
                       :cause :artifact-hash-mismatch
                       :node-id nid

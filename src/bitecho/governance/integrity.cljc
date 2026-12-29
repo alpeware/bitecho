@@ -34,7 +34,6 @@
 (defn- diag
   [kind detail]
   {:fx/type :fx/diagnose
-   :type :diagnose
    :kind kind
    :detail detail})
 

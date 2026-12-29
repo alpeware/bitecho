@@ -124,7 +124,7 @@
                   "error" "invalid-verb"
                   "verb" norm-verb
                   "supported_verbs" cli/supported-cli-verbs}
-       :diagnose {:type :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :kind :invalid-verb
                   :verb norm-verb
                   :reason "empty-verb"}}
@@ -139,7 +139,7 @@
                     "error" "unsupported-in-browser"
                     "verb" norm-verb
                     "reason" reason}
-         :diagnose {:type :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :kind :unsupported-in-browser
                     :verb norm-verb
                     :reason reason}})
@@ -152,7 +152,7 @@
                   "error" "invalid-verb"
                   "verb" norm-verb
                   "supported_verbs" cli/supported-cli-verbs}
-       :diagnose {:type :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :kind :invalid-verb
                   :verb norm-verb
                   :reason (str "unknown-verb:" norm-verb)}}
@@ -416,7 +416,7 @@
       {:ok? false
        :error :invalid-pubkey
        :state state
-       :diagnose {:type :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :kind :invalid-pubkey
                   :reason "invalid-or-empty-pubkey"}}
       (let [opts-map (cond
@@ -435,7 +435,7 @@
           {:ok? false
            :error :invalid-petname
            :state state
-           :diagnose {:type :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :kind :invalid-petname
                       :reason (str "invalid-petname:" raw-pname)}}
           (let [existing-pnames (merged-petnames-map state)
@@ -868,7 +868,7 @@
           {:ok? false
            :error :invalid-cid
            :reason (str "invalid-cid:" cid-str)
-           :diagnose {:type :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :kind :invalid-cid
                       :reason (str "invalid-cid:" cid-str)}}))
 
@@ -882,7 +882,7 @@
           {:ok? false
            :error :invalid-artifact-path
            :reason "path-traversal-rejected"
-           :diagnose {:type :diagnose
+           :diagnose {:fx/type :fx/diagnose
                       :kind :invalid-artifact-path
                       :reason "path-traversal-rejected"}}
           (let [rel-path (if (and clean-sub
@@ -900,7 +900,7 @@
       {:ok? false
        :error :invalid-artifact-request
        :reason "missing-cid-or-path"
-       :diagnose {:type :diagnose
+       :diagnose {:fx/type :fx/diagnose
                   :kind :invalid-artifact-request
                   :reason "missing-cid-or-path"}})))
 
@@ -911,7 +911,7 @@
   (if (nil? data-bytes)
     {:ok? false
      :error "empty-artifact-bytes"
-     :diagnose {:type :diagnose
+     :diagnose {:fx/type :fx/diagnose
                 :kind :empty-artifact-bytes
                 :reason "empty-artifact-bytes"}}
     (let [actual-cid (str/lower-case (fressian/bytes->hex (crypto/sha256 data-bytes)))
@@ -922,7 +922,7 @@
          :error "cid-mismatch"
          :expected-cid norm-expected
          :actual-cid actual-cid
-         :diagnose {:type :diagnose
+         :diagnose {:fx/type :fx/diagnose
                     :kind :cid-mismatch
                     :expected-cid norm-expected
                     :actual-cid actual-cid
@@ -992,7 +992,7 @@
          :error err-str
          :reason (or (:reason reassembly-res) err-str)
          :diagnose (or (:diagnose reassembly-res)
-                       {:type :diagnose
+                       {:fx/type :fx/diagnose
                         :kind :chunk-reassembly-failed
                         :reason (keyword err-str)
                         :manifest-cid manifest-cid})}))))

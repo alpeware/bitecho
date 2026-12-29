@@ -735,7 +735,6 @@
        :auth-version :v2
        :error :poll-epoch-unsynced
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :poll-epoch-unsynced}})))
 
 (defn sign-poll-request
@@ -975,7 +974,6 @@
         :auth-version :v1
         :reason :legacy-wallclock-auth-retired
         :diagnose {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :legacy-wallclock-auth-retired
                    :pubkey norm-pk}}))))
 
@@ -2201,7 +2199,6 @@
     (true? upstream-forwarded?)
     {:mode :skip-loop
      :diagnose {:fx/type :fx/diagnose
-                :type :diagnose
                 :reason :relay-validator-forward-loop-skipped
                 :envelope-id (:envelope-id eff)}}
 
@@ -2245,7 +2242,6 @@
          :envelope-id (:envelope-id eff)}
         {:mode :unconfigured
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :relay-validator-forward-unconfigured
                     :envelope-id (:envelope-id eff)}}))))
 

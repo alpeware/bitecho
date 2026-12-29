@@ -2591,7 +2591,7 @@
                                                            :scope :chain
                                                            :generation (- gen1 delta)})]
                   (and (= (:state direct) (:state step1))
-                       (= (count (:commands direct)) (count (:commands step1)))
+                       (= (count (:commands direct)) (count (:effects step1)))
                        (= gen1 (get-in (:kernel step1) [:ephemeral :kernel/generations [p1c-genesis-cid :chain]]))
                        (= (:state step1) (:state step-stale))
                        (some #(= :stale-generation-ignored (:code %)) (:effects step-stale))
@@ -2636,7 +2636,7 @@
                       res (kernel-exec/exec-effects!
                            lifted-fx
                            {:fx/send (fn [eff]
-                                       (when (bip048-rt/vote-shaped-command? (kernel/chain-fx->command eff))
+                                       (when (bip048-rt/vote-shaped-command? eff)
                                          (swap! sent-votes inc)))}
                            {:persist-barrier-fn (fn []
                                                   (case fail-mode
@@ -8433,44 +8433,45 @@
 ;; Gap Analysis #3 P0 Batch 3 (C2, C5, H2, H3) Strict-TDD Tests
 ;; =============================================================================
 
+(defn- step-chain-test-fixture
+  [ep ev-kind]
+  (let [kp1 (crypto/generate-keypair "c2-val-1")
+        kp2 (crypto/generate-keypair "c2-val-2")
+        pk1 (basalt/bytes->hex (:public kp1))
+        pk2 (basalt/bytes->hex (:public kp2))
+        p2 (basalt/make-peer "127.0.0.1" 8002 (:public kp2))
+        gcid (basalt/bytes->hex (env2-h/det-bytes-32 "c2-gcid"))
+        st0 (-> (sm/init-state [p2] pk1 (merge config/devnet-config
+                                               {:network-genesis-cid gcid
+                                                :validators [pk1 pk2]
+                                                :mesh-nodes {pk1 1.0 pk2 1.0}}))
+                (assoc :epoch ep :node-private-key (:private kp1)
+                       :keypair kp1 :validators [pk1 pk2]
+                       :peers-map {pk1 (:public kp1) pk2 (:public kp2)}))
+        k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
+        sm-ev (case ev-kind
+                :tick {:type :tick :rng (crypto/make-random ep)}
+                :broadcast {:type :broadcast :subnet-id "global" :body (str "hello-" ep)
+                            :msg-id (str "m-" ep) :seq ep}
+                :request-checkpoint {:type :request-checkpoint :target pk2}
+                :receive-gossip {:type :receive-gossip :subnet-id "global" :sender pk2
+                                 :message {:id (str "g-" ep) :payload "p" :sender pk2}})]
+    {:k0 k0 :sm-ev sm-ev :gcid gcid :pk1 pk1 :pk2 pk2}))
+
 (defspec ^{:doc "Gap3 C2: step-chain-event over generated chain events produces 0 :unknown-effect-kind diagnostics and 0 false :dropped."}
   prop-step-chain-event-zero-unknown-effect-kind 30
   (prop/for-all [ep (gen/choose 1 50)
                  ev-kind (gen/elements [:tick :broadcast :request-checkpoint :receive-gossip])]
-                (let [kp1 (crypto/generate-keypair "c2-val-1")
-                      kp2 (crypto/generate-keypair "c2-val-2")
-                      pk1 (basalt/bytes->hex (:public kp1))
-                      pk2 (basalt/bytes->hex (:public kp2))
-                      p2 (basalt/make-peer "127.0.0.1" 8002 (:public kp2))
-                      gcid (basalt/bytes->hex (env2-h/det-bytes-32 "c2-gcid"))
-                      st0 (-> (sm/init-state [p2] pk1 (merge config/devnet-config
-                                                             {:network-genesis-cid gcid
-                                                              :validators [pk1 pk2]
-                                                              :mesh-nodes {pk1 1.0 pk2 1.0}}))
-                              (assoc :epoch ep :node-private-key (:private kp1)
-                                     :keypair kp1 :validators [pk1 pk2]
-                                     :peers-map {pk1 (:public kp1) pk2 (:public kp2)}))
-                      k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
-                      sm-ev (case ev-kind
-                              :tick {:type :tick :rng (crypto/make-random ep)}
-                              :broadcast {:type :broadcast :subnet-id "global" :body (str "hello-" ep)
-                                          :msg-id (str "m-" ep) :seq ep}
-                              :request-checkpoint {:type :request-checkpoint :target pk2}
-                              :receive-gossip {:type :receive-gossip :subnet-id "global" :sender pk2
-                                               :message {:id (str "g-" ep) :payload "p" :sender pk2}})
+                (let [{:keys [k0 sm-ev gcid]} (step-chain-test-fixture ep ev-kind)
                       res (kernel/step-chain-event k0 sm-ev {:genesis-cid gcid :ingress :internal
                                                              :scope :chain :generation 1})
                       unk-fx (filterv #(and (= :fx/diagnose (:fx/type %))
                                             (= :unknown-effect-kind (:code %)))
                                       (:effects res))
-                      unk-cnt (long (get-in res [:kernel :diagnostics :causes :unknown-effect-kind] 0))
-                      ;; Also verify chain-fx->command does NOT unwrap :unknown-effect-kind :raw
-                      raw-unk {:fx/type :fx/diagnose :code :unknown-effect-kind :raw {:type :send-vote :x 1}}
-                      conv (kernel/chain-fx->command raw-unk)]
+                      unk-cnt (long (get-in res [:kernel :diagnostics :causes :unknown-effect-kind] 0))]
                   (and (empty? unk-fx)
                        (zero? unk-cnt)
-                       (= :diagnose (:type conv))
-                       (= :unknown-effect-kind (:reason conv))))))
+                       (not (contains? res :commands))))))
 
 (defspec ^{:doc "Gap3 H2: step-chain-event rejects stale generations (gen < cur-gen) with counted :stale-generation-ignored diagnostic and leaves chain state unchanged."}
   prop-step-chain-event-stale-generation-rejected 40
@@ -9090,3 +9091,32 @@
                        (= :secret-event-rejected (:code diag))
                        (= 1 (get-in k1 [:diagnostics :dropped]))
                        (= 1 (get-in k1 [:diagnostics :causes :secret-event-rejected]))))))
+
+(defspec ^{:doc "BIP-061 Wave 3A: kernel/step-chain-event emits canonical :fx/* effects directly with zero :commands roundtrip, zero :unknown-effect-kind, zero :type :diagnose, and native canonical :fx/send support in runtime/core-mesh."}
+  prop-step-chain-event-native-canonical-fx-no-roundtrip 40
+  (prop/for-all [ep (gen/choose 1 50)
+                 gen1 (gen/choose 1 20)
+                 ev-kind (gen/elements [:tick :broadcast :request-checkpoint :receive-gossip])]
+                (let [{:keys [k0 sm-ev gcid pk1 pk2]} (step-chain-test-fixture ep ev-kind)
+                      res (kernel/step-chain-event k0 sm-ev {:genesis-cid gcid :ingress :internal
+                                                             :scope :chain :generation gen1})
+                      effs (:effects res)
+                      vote-fx {:fx/type :fx/send :op :send-vote :vote {:epoch ep :block-hash "bh"} :targets [pk2]}
+                      prop-fx {:fx/type :fx/send :op :send-propose :block {:epoch ep :hash "bh"} :targets [pk2]}
+                      vote-net (core-mesh/command->network-event vote-fx pk1)]
+                  (and (not (contains? res :commands))
+                       #?(:clj (nil? (resolve 'bitecho.kernel/chain-fx->command))
+                          :cljs true)
+                       (every? #(contains? fx/effect-families (:fx/type %)) effs)
+                       (not-any? #(and (= :fx/diagnose (:fx/type %)) (= :unknown-effect-kind (:code %))) effs)
+                       (not-any? #(= :diagnose (:type %)) effs)
+                       (zero? (long (get-in res [:kernel :diagnostics :causes :unknown-effect-kind] 0)))
+                       (true? (bip048-rt/vote-shaped-command? vote-fx))
+                       (true? (bip048-rt/vote-shaped-command? prop-fx))
+                       (= ep (bip048-rt/vote-command-epoch vote-fx))
+                       (= ep (bip048-rt/vote-command-epoch prop-fx))
+                       (true? (core-mesh/is-network-command? vote-fx))
+                       (= :receive-vote (:type vote-net))
+                       (= pk1 (:sender vote-net))
+                       (not (contains? vote-net :fx/type))
+                       (not (contains? vote-net :op))))))

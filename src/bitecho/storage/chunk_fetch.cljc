@@ -14,7 +14,7 @@
 (defn- record-diagnose
   "Records a counted `:diagnose` event in `state` and returns `[new-state effect]`."
   [state kind reason & [extra]]
-  (let [eff (merge {:type :diagnose
+  (let [eff (merge {:fx/type :fx/diagnose
                     :kind kind
                     :reason reason
                     :generation (:generation state)}

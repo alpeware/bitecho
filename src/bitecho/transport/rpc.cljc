@@ -104,7 +104,7 @@
 
 (defn- fail-diagnose
   [error extra]
-  (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason error} extra)]
+  (let [diag (merge {:fx/type :fx/diagnose :reason error} extra)]
     {:ok? false :error error :diagnose diag}))
 
 (defn- bump-diag
@@ -637,7 +637,7 @@
                                 (>= (long current-epoch) (long legacy-http-sunset-epoch))))
         deny (fn [st err hint]
                {:allowed? false :status st :error err :hint hint
-                :diagnose {:fx/type :fx/diagnose :type :diagnose :reason err :path p}})]
+                :diagnose {:fx/type :fx/diagnose :reason err :path p}})]
     (cond
       (not is-legacy-proto?) {:allowed? true :exempt? true}
       sunset-active? (deny 410 :legacy-http-sunset "Legacy HTTP protocol routes are sunset; use POST /relay/v1/send (:rpc-req) or UDP wire RPC.")
@@ -664,12 +664,12 @@
      :http-sockets-opened 1 :legacy-sunset-releases legacy-http-sunset-releases}
     :else
     {:route :none :http-sockets-opened 0 :error :no-transport-available
-     :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :no-transport-available}}))
+     :diagnose {:fx/type :fx/diagnose :reason :no-transport-available}}))
 
 (defn make-http-fallback-diagnose
   "Pure Rule 5 counted diagnostic for wire -> HTTP fallback on `:chain-state` / `:statusz`."
   [op cause]
-  {:fx/type :fx/diagnose :type :diagnose
+  {:fx/type :fx/diagnose
    :reason (case op :statusz :statusz-http-fallback :chain-state :chain-state-http-fallback :rpc-http-fallback)
    :op op :cause (or cause :wire-unavailable)})
 
@@ -701,7 +701,7 @@
         cap (max 1 (long (or max-unchanged-ticks default-max-relay-unchanged-ticks)))
         stale (fn [detail next-u extra]
                 {:fresh? false :reason :relay-chain-state-stale-quorum :detail detail :next-unchanged next-u
-                 :diagnose (merge {:fx/type :fx/diagnose :type :diagnose :reason :relay-chain-state-stale-quorum
+                 :diagnose (merge {:fx/type :fx/diagnose :reason :relay-chain-state-stale-quorum
                                    :detail detail :snap-finalized-epoch snap-ep :local-finalized-epoch local-ep}
                                   extra)})]
     (cond
@@ -755,7 +755,6 @@
          :explicit-http? true
          :error :no-transport-available
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :no-transport-available
                     :op op}})
 
@@ -783,7 +782,6 @@
        :explicit-http? false
        :error :no-transport-available
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :no-transport-available
                   :op op}})))
 
@@ -813,7 +811,7 @@
   [state event]
   (let [st (or state (init-rpc-client-state))
         cur-gen (long (or (:generation st) 1))
-        diag (fn [reason m] (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} m))]
+        diag (fn [reason m] (merge {:fx/type :fx/diagnose :reason reason} m))]
     (case (:type event)
       :send-req
       (let [{:keys [req-id op route now-ms timeout-ms]} event
@@ -1027,7 +1025,6 @@
             :voucher nil
             :error :storage-voucher-ineligible
             :diagnose {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :storage-voucher-ineligible
                        :op op-kw
                        :dac-id (:dac-id dac)}}))
@@ -1047,7 +1044,6 @@
               :voucher nil
               :error reason
               :diagnose {:fx/type :fx/diagnose
-                         :type :diagnose
                          :reason reason
                          :op op-kw
                          :requested-dac-id spend-dac-id
@@ -1121,7 +1117,6 @@
            :state base-st
            :error :storage-voucher-auto-provision-skipped
            :diagnose {:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :storage-voucher-auto-provision-skipped
                       :cause :missing-signing-key
                       :op op-kw}}
@@ -1133,7 +1128,6 @@
            :state base-st
            :error :storage-voucher-auto-provision-skipped
            :diagnose {:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :storage-voucher-auto-provision-skipped
                       :cause :epoch-not-synced
                       :op op-kw
@@ -1195,7 +1189,6 @@
        :state (:state prep-res)
        :error :storage-voucher-auto-provision-skipped
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :storage-voucher-auto-provision-skipped
                   :cause :missing-signing-key
                   :op (when op (if (keyword? op) op (keyword (str op))))}}
@@ -1650,7 +1643,7 @@
 
       (= mode :shadow)
       (let [would-charge (if covered-by-voucher? 0 raw-cost)
-            diag {:fx/type :fx/diagnose :type :diagnose :reason :storage-rpc-meter-shadow
+            diag {:fx/type :fx/diagnose :reason :storage-rpc-meter-shadow
                   :op op :sender-prefix (sender-prefix norm-sender) :cid norm-cid
                   :would-charge-ech would-charge :voucher-verified? v-ok? :idempotent-hit? false}
             st' (if commit?
@@ -1725,7 +1718,7 @@
               (let [handler (get-in ctx [:handlers op])]
                 (if-not (fn? handler)
                   (assoc (make-rpc-res req-id false {} :rpc-handler-not-configured)
-                         :diagnose {:fx/type :fx/diagnose :type :diagnose :reason :rpc-handler-not-configured :op op})
+                         :diagnose {:fx/type :fx/diagnose :reason :rpc-handler-not-configured :op op})
                   (let [hres (invoke-rpc-handler handler payload auth-ctx)]
                     (if (:ok? hres)
                       (cond-> (make-rpc-res req-id true (:data hres) nil)

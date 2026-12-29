@@ -237,7 +237,7 @@
                        (some? send-rcpt-cmd)
                        no-regossip?
                        (= 1 (get-in (:state forged-res) [:diagnostics :unverified-gossip-receipt-rejected] 0))
-                       (= :diagnose (:type (first (:commands forged-res))))))))
+                       (= :fx/diagnose (:fx/type (first (:commands forged-res))))))))
 
 ;; =============================================================================
 ;; 4. INV-D15-4: Dynamic Validator Membership & QC Checkpoint Catch-Up

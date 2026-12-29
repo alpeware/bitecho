@@ -888,7 +888,7 @@
                        (let [st' (swap! state-atom update-in [:diagnostics diag-k] inc0)]
                          (on-done {:state st'
                                    :response (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
-                                   :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason diag-k} extra-diag)]
+                                   :effects [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]
                                    :net-envelopes []
                                    :stdout-events []})))]
     (if-not (:ok? parsed)

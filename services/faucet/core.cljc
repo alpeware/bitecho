@@ -320,7 +320,7 @@
                     :reason :pow-or-challenge-failed
                     :claimant-pubkey claimant-pk})
             diag {:effect :diagnose
-                  :type :diagnose
+                  :fx/type :fx/diagnose
                   :reason :pow-or-challenge-failed
                   :claimant-pubkey claimant-pk}
             st' (-> faucet-state
@@ -345,7 +345,7 @@
                         :credential-id (:credential-id att)
                         :details {:cause (:reason att-res)}})
                 diag {:effect :diagnose
-                      :type :diagnose
+                      :fx/type :fx/diagnose
                       :reason :attestation-verification-failed
                       :cause (:reason att-res)
                       :claimant-pubkey claimant-pk}
@@ -371,7 +371,7 @@
                             :aaguid aaguid
                             :credential-id cred-id})
                     diag {:effect :diagnose
-                          :type :diagnose
+                          :fx/type :fx/diagnose
                           :reason :duplicate-hardware-credential
                           :aaguid aaguid
                           :credential-id cred-id
@@ -443,7 +443,7 @@
         liquid-bal (long (or (:liquid-balance-ech faucet-state) 0))
         reject (fn [reason]
                  (let [diag {:effect :diagnose
-                             :type :diagnose
+                             :fx/type :fx/diagnose
                              :reason reason
                              :dac-id dac-id}
                        st' (update-in faucet-state [:diagnostics :spend-intents-rejected] (fnil inc 0))]

@@ -183,7 +183,6 @@
                     (not sig-ok?) :binpkg-invalid-signature
                     :else :binpkg-verification-failed)
             diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :binpkg-verification-failed
                   :cause cause
                   :atom (:atom pkg-meta)
@@ -243,7 +242,6 @@
    (let [schema-res (validate-host-target host-target)]
      (if-not (:ok? schema-res)
        (let [diag {:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :invalid-host-target-schema
                    :errors (:errors schema-res)}
              st' (update-in (or state {:diagnostics {}})
@@ -470,7 +468,6 @@
        :actual-root (:actual-root div)
        :divergent-subtrees (:divergent-subtrees div)
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :non-reproducible-image-build
                   :divergent-subtrees (:divergent-subtrees div)}]})))
 
@@ -518,7 +515,6 @@
         ep (long (or (:epoch event) (:state-epoch host-state) 0))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (let [diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :stale-generation-callback
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
@@ -556,7 +552,6 @@
                                     :state-subvolume-untouched? true
                                     :reason reason}})
               diag {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :host-update-rolled-back
                     :cause reason
                     :restored-snapshot snap-id}
@@ -587,7 +582,6 @@
                                     :state-subvolume-untouched? true
                                     :reason reason}})
               diag {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :stage3-pivot-aborted-rollback
                     :cause reason
                     :restored-snapshot snap-id}
@@ -662,7 +656,6 @@
         (let [fails (inc (long (:kexec-consecutive-failures host-state 0)))
               tripped? (>= fails 2)
               fallback-diag {:fx/type :fx/diagnose
-                             :type :diagnose
                              :reason :kexec-fallback-cold-reboot
                              :kernel-version kernel-version
                              :downtime-ms dt
@@ -670,7 +663,6 @@
                              :consecutive-failures fails}
               gate-diag (when tripped?
                           {:fx/type :fx/diagnose
-                           :type :diagnose
                            :reason :kexec-consecutive-failures-gate-tripped
                            :consecutive-failures fails})
               audit-res (deploy/append-audit-record
@@ -787,7 +779,6 @@
                               :restored-rootfs-snapshot snap-id
                               :state-subvolume-untouched? true}})
         diag {:fx/type :fx/diagnose
-              :type :diagnose
               :reason :unified-rollout-combined-rollback
               :cause cause
               :node-id (:node-id watcher-state)
@@ -828,7 +819,6 @@
         ep (long (or (:epoch event) 0))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (let [diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :stale-generation-callback
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
@@ -846,7 +836,6 @@
                   :expected-manifest (:expected-manifest event)})]
           (if-not (:ok? v)
             (let [diag {:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :unified-pointer-verification-failed
                         :cause (:cause v)
                         :node-id (:node-id watcher-state)}

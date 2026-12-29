@@ -111,7 +111,6 @@
   [reason behavior-cid fuel-budget fuel-used extra]
   (let [safe-budget (if (integer? fuel-budget) (long fuel-budget) 0)
         diag (merge {:fx/type :fx/diagnose
-                     :type :diagnose
                      :reason reason
                      :behavior-cid behavior-cid
                      :fuel-budget safe-budget
@@ -283,7 +282,6 @@
       (let [reason (or (:failure-type outcome) (:error outcome) :executor-failed)
             diags (vec (or (seq (:diagnostics outcome))
                            [{:fx/type :fx/diagnose
-                             :type :diagnose
                              :reason reason
                              :behavior-cid (:behavior-cid outcome)}]))
             st' (update-in state [:diagnostics reason] (fnil inc 0))]
@@ -297,7 +295,6 @@
       (some forbidden-effect? prop-effects)
       (let [bad (first (filter forbidden-effect? prop-effects))
             diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :store-write-denied
                   :behavior-cid (:behavior-cid outcome)
                   :detail (str "forbidden-proposal-effect:" (pr-str (or (:op bad) (:effect bad) (:type bad))))}

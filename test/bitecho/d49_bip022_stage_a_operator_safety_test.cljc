@@ -331,7 +331,7 @@
                        (= (:recoverable? err) (get wire "recoverable"))
                        (map? (get wire "detail"))
                        (= :fx/diagnose (:fx/type diag))
-                       (= :diagnose (:type diag))
+                       (= :fx/diagnose (:fx/type diag))
                        (= code (:reason diag))))))
 
 (defspec ^{:doc "Row 9 Property: Legacy/shell error strings and raw exception text classify cleanly into canonical error codes without leaking raw stack traces."}

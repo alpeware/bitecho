@@ -303,7 +303,7 @@
         (is (true? (:require-pqc-identity? st-pqc)))
         (is (nil? (:active-release st-rej)))
         (is (= 1 (get-in st-rej [:diagnostics :dropped])))
-        (is (= :diagnose (:type (first effs-rej))))
+        (is (= :fx/diagnose (:fx/type (first effs-rej))))
         (is (= :active (:phase st-ok)))
         (is (= 1 (:current-seq st-ok)))))))
 

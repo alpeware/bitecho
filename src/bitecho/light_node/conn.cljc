@@ -210,7 +210,6 @@
         :finalized-epoch-stalled
         (let [diag-eff (or (:diagnose event)
                            {:fx/type :fx/diagnose
-                            :type :diagnose
                             :reason :finalized-epoch-stalled
                             :finalized-epoch (:finalized-epoch event)
                             :stall-duration-ms (:stall-duration-ms event)})

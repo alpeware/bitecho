@@ -296,18 +296,21 @@
       (normalize-diag-fx st' fx))))
 
 (defn vote-shaped-command?
-  "SC-4: Returns true iff `cmd` is a BFT consensus vote/proposal command (`:send-vote` or `:send-propose`)
-   that MUST pass through the durable persist-before-vote barrier before network transmission."
+  "SC-4: Returns true iff `cmd` is a BFT consensus vote/proposal command or canonical `:fx/send`
+   (`:send-vote` or `:send-propose`) that MUST pass through the durable persist-before-vote barrier
+   before network transmission."
   [cmd]
   (boolean (and (map? cmd)
-                (contains? #{:send-vote :send-propose} (:type cmd)))))
+                (let [op (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))]
+                  (contains? #{:send-vote :send-propose} op)))))
 
 (defn vote-command-epoch
-  "SC-4: Extracts the integer epoch from an outbound BFT consensus command
+  "SC-4: Extracts the integer epoch from an outbound BFT consensus command or canonical `:fx/send`
    (`:send-vote` or `:send-propose`), or returns `nil` for non-vote commands."
   [cmd]
   (when (map? cmd)
-    (let [ep (case (:type cmd)
+    (let [op (if (= :fx/send (:fx/type cmd)) (:op cmd) (:type cmd))
+          ep (case op
                :send-vote (get-in cmd [:vote :epoch])
                :send-propose (get-in cmd [:block :epoch])
                nil)]

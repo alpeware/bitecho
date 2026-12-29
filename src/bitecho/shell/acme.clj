@@ -419,7 +419,7 @@
                                     delay-ms (acme-proto/compute-backoff-ms base-backoff-ms f)]
                                 (.set next-attempt (+ now delay-ms))
                                 (infra/apply-shell-event! shell-atom
-                                                          {:type :diagnose
+                                                          {:fx/type :fx/diagnose
                                                            :reason :acme-renewal-failed
                                                            :failures f
                                                            :detail (.getMessage e)}))))))))))]

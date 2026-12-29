@@ -105,7 +105,7 @@
       {:allowed? false
        :advisory-only true
        :reason :advisory-twin-real-consent-blocked
-       :effects [{:type :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :code :advisory-twin-real-consent-blocked
                   :subnet-id (:subnet-id circle)
                   :actor petname
@@ -115,7 +115,7 @@
       (not member?)
       {:allowed? false
        :reason :not-a-circle-member
-       :effects [{:type :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :code :not-a-circle-member
                   :subnet-id (:subnet-id circle)
                   :actor petname
@@ -125,7 +125,7 @@
       (nil? rolodex-entry)
       {:allowed? false
        :reason :missing-rolodex-entry
-       :effects [{:type :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :code :missing-rolodex-entry
                   :subnet-id (:subnet-id circle)
                   :actor petname
@@ -147,7 +147,7 @@
       :else
       {:allowed? false
        :reason :action-not-allowed
-       :effects [{:type :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :code :action-not-allowed
                   :subnet-id (:subnet-id circle)
                   :actor petname

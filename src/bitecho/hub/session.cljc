@@ -570,7 +570,6 @@
                                 :privkey-bytes privkey-bytes
                                 :opts opts})
                          diag {:fx/type :fx/diagnose
-                               :type :diagnose
                                :reason :faucet-draw-submitted-retry-after-sync
                                :dac-id (:dac-id faucet-rec)
                                :shortfall shortfall
@@ -592,7 +591,6 @@
 
                    needs-faucet?
                    (let [diag {:fx/type :fx/diagnose
-                               :type :diagnose
                                :reason :insufficient-funds
                                :required-burn burn-amt
                                :spendable spendable
@@ -769,7 +767,7 @@
           {:ok? false
            :state (common/bump-diag state :pqc-suite-required-rejected)
            :response {"ok" false "error" "pqc-suite-required" "session_id" session-id}
-           :effects [{:type :diagnose :fx/type :fx/diagnose :reason :pqc-suite-required :session-id session-id}]
+           :effects [{:fx/type :fx/diagnose :reason :pqc-suite-required :session-id session-id}]
            :net-envelopes []
            :stdout-events []}
           (let [kp-resp (sealed/generate-x25519-keypair)
@@ -1447,7 +1445,7 @@
                       "session_id" session-id
                       "suite" (or (:suite session) sealed/suite-v1-chacha20poly1305)
                       "mesh_submitted" false "p2p" false "peers_targeted" 0}
-           :effects [{:type :diagnose :fx/type :fx/diagnose :reason :pqc-suite-required
+           :effects [{:fx/type :fx/diagnose :reason :pqc-suite-required
                       :session-id session-id :suite (or (:suite session) sealed/suite-v1-chacha20poly1305)}]
            :net-envelopes []
            :stdout-events []}
@@ -1757,7 +1755,6 @@
           :response {"ok" false
                      "error" "invalid-since-seq"}
           :effects [{:fx/type :fx/diagnose
-                     :type :diagnose
                      :reason :inbox-invalid-since-seq}]
           :net-envelopes []
           :stdout-events []})
@@ -1961,7 +1958,7 @@
              (cond
                (and (true? (:require-pqc? state)) (not valid-suite?))
                {:state (common/bump-diag state :pqc-suite-required-rejected)
-                :effects [{:type :diagnose :fx/type :fx/diagnose :reason :pqc-suite-required :session-id (:session-id msg)}]
+                :effects [{:fx/type :fx/diagnose :reason :pqc-suite-required :session-id (:session-id msg)}]
                 :net-envelopes []
                 :stdout-events []}
 
@@ -2247,7 +2244,6 @@
 
                        rpc-like?
                        (let [diag-fx {:fx/type :fx/diagnose
-                                      :type :diagnose
                                       :code :session-rpc-decode-failed
                                       :reason :session-rpc-decode-failed
                                       :severity :error

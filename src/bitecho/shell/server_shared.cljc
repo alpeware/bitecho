@@ -265,7 +265,6 @@
             plan-or-eff)]
       (when (and on-read-denied! (seq denied-read-targets))
         (on-read-denied! {:fx/type :fx/diagnose
-                          :type :diagnose
                           :reason :subnet-read-denied
                           :subnet subnet-id
                           :denied-count (count denied-read-targets)}))
@@ -454,8 +453,8 @@
         ptr-res (resolve-path-fn rt "web/app/release" now-ms)
         emit-diags! (fn [effs]
                       (doseq [eff effs]
-                        (when (and (= :diagnose (:type eff)) on-diagnose-fn)
-                          (on-diagnose-fn {:type :diagnose
+                        (when (and (or (fx/diagnose? eff) (= :diagnose (:type eff))) on-diagnose-fn)
+                          (on-diagnose-fn {:fx/type :fx/diagnose
                                            :reason (or (:kind eff) :app-release-diagnose)
                                            :detail (:reason eff)}))))]
     (cond
@@ -522,7 +521,6 @@
      :shell-atom (when flush? shell-atom)
      :effects (if flush?
                 [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :pointer-snapshot-shutdown-flushed
                   :had-timer? (some? tid)}]
                 [])}))
@@ -909,7 +907,6 @@
       {:ok? false
        :error :invalid-peer-artifact-auth
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :http-blob-auth-failed
                   :error :invalid-peer-artifact-auth}})
     (core-infra/verify-http-blob-auth
@@ -1735,7 +1732,7 @@
                  snaps {:expected-pubkey pubkey :expected-nonce nonce :trusted-validators t-ep :min-finalized-epoch 0 :max-epoch-skew (:validator-quorum/inband-max-epoch-skew crypto/protocol-skew-policy)}))]
     (if-not (:ok? q-res)
       {:ok? false :error :validator-epoch-quorum-failed :detail (:error q-res)
-       :diagnose {:type :diagnose :reason :validator-epoch-quorum-failed :detail (:error q-res) :responses (count snaps)}}
+       :diagnose {:fx/type :fx/diagnose :reason :validator-epoch-quorum-failed :detail (:error q-res) :responses (count snaps)}}
       (let [q-thresh (max 1 (long (Math/ceil (/ (* 2.0 (count t-ep)) 3.0))))
             agreed-set (set (:validators q-res))
             sorted-eps (->> snaps (filter #(contains? agreed-set (map-get % "validator_pubkey" :validator-pubkey)))
@@ -1744,7 +1741,7 @@
                        (schema/long0 (get-in q-res [:snapshot :finalized-epoch])))]
         (if (and (integer? cur-ep) (< (long agreed) (long cur-ep)))
           {:ok? false :error :validator-epoch-regressive :current cur-ep :proposed agreed
-           :diagnose {:type :diagnose :reason :validator-epoch-regressive :current cur-ep :proposed agreed}}
+           :diagnose {:fx/type :fx/diagnose :reason :validator-epoch-regressive :current cur-ep :proposed agreed}}
           {:ok? true :epoch agreed :quorum-count (:quorum-count q-res) :validators (:validators q-res)})))))
 
 (defn parse-directory-post-payload
@@ -1838,7 +1835,6 @@
          :rx-v1
          (let [ph (env2/hash-peer-prefix (:peer-id evt))
                diag (cond-> {:fx/type :fx/diagnose
-                             :type :diagnose
                              :reason :env2-v1-wire-retired}
                       ph (assoc :peer-hash ph)
                       (keyword? (:event-type evt)) (assoc :event-type (:event-type evt)))
@@ -2120,7 +2116,7 @@
           wire-bytes (assoc :wire-bytes wire-bytes)))
       (let [err (or (:error res) (:reason res) :env2-sign-failed)
             diag (or (:diagnose res)
-                     {:fx/type :fx/diagnose :type :diagnose :reason err :detail err})]
+                     {:fx/type :fx/diagnose :reason err :detail err})]
         {:ok? false
          :envelope nil
          :wire-version nil
@@ -2183,7 +2179,7 @@
             eff-err (cond retired? :env2-v1-wire-retired
                           (env2-rejection-error? err-kw) err-kw
                           :else :wire-malformed)
-            diag (or (:diagnose u-res) {:fx/type :fx/diagnose :type :diagnose :reason eff-err})]
+            diag (or (:diagnose u-res) {:fx/type :fx/diagnose :reason eff-err})]
         {:unwrapped nil
          :wire-version (if retired? :v1 :v2)
          :error eff-err
@@ -3020,7 +3016,7 @@
         (if-not (:ok? conf-res)
           (when (fn? apply-event!)
             (apply-event! agent-conns (or exclude-sender :confidentiality-gate)
-                          {:type :diagnose
+                          {:fx/type :fx/diagnose
                            :reason (or (:error conf-res) :cleartext-rejected-on-encrypted-subnet)
                            :subnet subnet-id}))
           (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)
@@ -3036,7 +3032,7 @@
                 (if-not (:admitted? adm)
                   (when (= :subnet-read-denied (:reason adm))
                     (apply-event! agent-conns pk
-                                  {:type :diagnose
+                                  {:fx/type :fx/diagnose
                                    :reason :subnet-read-denied
                                    :subnet (:subnet adm)}))
                   (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]

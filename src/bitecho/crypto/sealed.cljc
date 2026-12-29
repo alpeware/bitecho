@@ -84,8 +84,7 @@
        (if require-pqc?
          {:ok? false
           :error "pqc-suite-required"
-          :diagnose {:type :diagnose
-                     :fx/type :fx/diagnose
+          :diagnose {:fx/type :fx/diagnose
                      :reason :pqc-suite-required
                      :caller-suites (vec caller-list)
                      :callee-suites (vec callee-set)}

@@ -395,7 +395,7 @@
           (let [locked-pid (:holder-pid cur-st)
                 diag (or (first (filter #(= :duplicate-serve-instance-rejected (:reason %)) next-diags))
                          (when (:include-fallback-diag? opts)
-                           {:fx/type :fx/diagnose :type :diagnose :reason :duplicate-serve-instance-rejected
+                           {:fx/type :fx/diagnose :reason :duplicate-serve-instance-rejected
                             :locked-pid locked-pid :attempted-pid my-pid :state-dir (or (:state-dir-abs opts) dir)}))
                 st' (when (:track-state-diags? opts)
                       (update (or (:state opts) {}) :diagnostics

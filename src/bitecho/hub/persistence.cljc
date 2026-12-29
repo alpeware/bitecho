@@ -688,11 +688,11 @@
                     (update-in [:diagnostics :genesis-cid-cache-cleared] (fnil inc 0)))
             evicted-sd (- (long (get-in st' [:diagnostics :spend-dacs-cleared-on-generation-reset] 0))
                           (long (get-in state [:diagnostics :spend-dacs-cleared-on-generation-reset] 0)))
-            diag {:type :diagnose :fx/type :fx/diagnose :reason :genesis-cid-cache-cleared
+            diag {:fx/type :fx/diagnose :reason :genesis-cid-cache-cleared
                   :prev-genesis-cid stored-cid :new-genesis-cid new-cid
                   :prev-finalized-epoch prev-fin}
             sd-diag (when (pos? evicted-sd)
-                      {:type :diagnose :fx/type :fx/diagnose
+                      {:fx/type :fx/diagnose
                        :reason :spend-dacs-cleared-on-generation-reset
                        :cleared-count evicted-sd})]
         {:state st' :cleared? true :recorded? false

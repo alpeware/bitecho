@@ -83,7 +83,7 @@
     {:value clamped
      :clamped? clamped?
      :effects (if clamped?
-                [{:type :diagnose
+                [{:fx/type :fx/diagnose
                   :kind :cap-ceiling-clamped
                   :cap cap-name
                   :requested req-val
@@ -225,7 +225,7 @@
   {:ok? false
    :error kind
    :reason reason
-   :effects [(merge {:type :diagnose :kind kind :reason reason} extra)]})
+   :effects [(merge {:fx/type :fx/diagnose :kind kind :reason reason} extra)]})
 
 (defn validate-manifest
   "Purely validates a BIP-017a chunk manifest v1 map.
@@ -410,7 +410,7 @@
        :projected-bytes projected
        :quota-bytes effective-quota
        :effects (conj (:effects clamp-res)
-                      {:type :diagnose
+                      {:fx/type :fx/diagnose
                        :kind :chunk-store-quota-exceeded
                        :bytes-at-rest bytes-at-rest
                        :projected-bytes projected
@@ -434,7 +434,7 @@
       {:eligible? false
        :reason :missing-retention-policy
        :grace-remaining min-grace-epochs
-       :effects [{:type :diagnose
+       :effects [{:fx/type :fx/diagnose
                   :kind :missing-retention-policy
                   :grace-epochs ge
                   :min-grace-epochs min-grace-epochs
@@ -521,7 +521,7 @@
      {:ok? false
       :error :invalid-total-bytes
       :reason "total-bytes-must-be-positive-integer"
-      :effects [{:type :diagnose :kind :invalid-total-bytes :reason "total-bytes-must-be-positive-integer"}]}
+      :effects [{:fx/type :fx/diagnose :kind :invalid-total-bytes :reason "total-bytes-must-be-positive-integer"}]}
 
      (and (some? requested-chunk-size)
           (or (not (integer-number? requested-chunk-size))
@@ -529,7 +529,7 @@
      {:ok? false
       :error :chunk-size-too-small
       :reason (str "chunk-size-must-be-at-least-" min-chunk-bytes)
-      :effects [{:type :diagnose :kind :chunk-size-too-small :reason (str "chunk-size-must-be-at-least-" min-chunk-bytes)}]}
+      :effects [{:fx/type :fx/diagnose :kind :chunk-size-too-small :reason (str "chunk-size-must-be-at-least-" min-chunk-bytes)}]}
 
      :else
      (let [tb (long total-bytes)
@@ -542,7 +542,7 @@
           :error :too-many-chunks
           :reason (str "chunk-count-" chunk-count "-exceeds-max-" max-chunks-per-manifest)
           :effects (conj (vec effects)
-                         {:type :diagnose
+                         {:fx/type :fx/diagnose
                           :kind :too-many-chunks
                           :chunk-count chunk-count
                           :ceiling max-chunks-per-manifest
@@ -659,7 +659,7 @@
         :current-seq prev-seq
         :path clean-path
         :reason (str "stale-pointer-seq:" seq-num "<=" prev-seq)
-        :effects [{:type :diagnose
+        :effects [{:fx/type :fx/diagnose
                    :kind :stale-pointer-seq
                    :seq seq-num
                    :current-seq prev-seq

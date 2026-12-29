@@ -520,8 +520,8 @@
                       {:keys [state commands]} (streamlet/handle-streamlet-event st ev)]
                   (swap! nodes assoc idx state)
                   (doseq [cmd commands]
-                    (case (:type cmd)
-                      :diagnose
+                    (case (or (:fx/type cmd) (:type cmd))
+                      (:fx/diagnose :diagnose)
                       (when (= :tick-suppressed-epoch-already-advanced (:reason cmd))
                         (swap! diag-suppressed inc))
                       :send-propose

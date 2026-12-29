@@ -142,7 +142,7 @@
                       (catch SocketException _ (.set running? false))
                       (catch Exception e
                         (when (.get running?)
-                          (infra/apply-shell-event! shell-atom {:type :diagnose :reason :dns-udp-loop-error :detail (.getMessage e)})))))))))
+                          (infra/apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :dns-udp-loop-error :detail (.getMessage e)})))))))))
 
          ;; TCP accept loop on virtual thread
          (-> (Thread/ofVirtual)
@@ -178,7 +178,7 @@
                     (catch SocketException _ (.set running? false))
                     (catch Exception e
                       (when (.get running?)
-                        (infra/apply-shell-event! shell-atom {:type :diagnose :reason :dns-tcp-accept-error :detail (.getMessage e)}))))))))
+                        (infra/apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :dns-tcp-accept-error :detail (.getMessage e)}))))))))
 
          (let [resources {:udp udp-channel :tcp tcp-socket :exec tcp-executor}]
            (infra/apply-shell-event! shell-atom {:type :started :generation gen :resources resources})

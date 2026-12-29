@@ -180,10 +180,10 @@
                        :port (or (:port stun-cfg) (:stun-port cfg) cluster-stun-port)
                        :diagnose-fn (fn [eff]
                                       (infra/apply-shell-event! (:shell-atom runtime)
-                                                                (assoc eff :type :diagnose)))})
+                                                                (assoc eff :fx/type :fx/diagnose)))})
                      (catch Exception e
                        (infra/apply-shell-event! (:shell-atom runtime)
-                                                 {:type :diagnose
+                                                 {:fx/type :fx/diagnose
                                                   :reason :stun-bind-failed
                                                   :message (.getMessage e)})
                        nil)))
@@ -198,14 +198,14 @@
                          m-res (upnp/ensure-ingress-port-mappings! map-opts)]
                      (doseq [eff (:effects m-res)]
                        (infra/apply-shell-event! (:shell-atom runtime)
-                                                 (assoc eff :type :diagnose)))
+                                                 (assoc eff :fx/type :fx/diagnose)))
                      (if (and (:ok? m-res) (get upnp-cfg :verify-reachability? true))
                        (let [gate-res (upnp/verify-external-reachability!
                                        (merge map-opts
                                               {:external-ip (:external-ip m-res)}))]
                          (doseq [eff (:effects gate-res)]
                            (infra/apply-shell-event! (:shell-atom runtime)
-                                                     (assoc eff :type :diagnose)))
+                                                     (assoc eff :fx/type :fx/diagnose)))
                          (assoc m-res :reachability gate-res :ok? (boolean (:ok? gate-res))))
                        m-res)))
         upnp-renewal (when (and (:enabled? upnp-cfg) (:ok? upnp-res))
@@ -218,7 +218,7 @@
                          (upnp/start-upnp-renewal-loop! map-opts
                                                         {:diagnose-fn (fn [eff]
                                                                         (infra/apply-shell-event! (:shell-atom runtime)
-                                                                                                  (assoc eff :type :diagnose)))})))
+                                                                                                  (assoc eff :fx/type :fx/diagnose)))})))
         acme-gate-ok? (or (not (:enabled? upnp-cfg))
                           (boolean (:ok? upnp-res)))
         acme-mgr (when (and (get-in cfg [:acme :enabled?] false) acme-gate-ok?)

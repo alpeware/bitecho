@@ -615,7 +615,6 @@
     {:ok? false
      :error :unsupported-capability-type
      :diagnose {:fx/type :fx/diagnose
-                :type :diagnose
                 :reason :unsupported-capability-type
                 :capability-type capability-type}}
     (let [sub-id (str (or subnet-id "global"))
@@ -642,7 +641,6 @@
         {:ok? false
          :error :capability-descriptor-too-large
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :capability-descriptor-too-large
                     :size-bytes (fressian/count-bytes cap-bytes)
                     :max-bytes max-capability-descriptor-bytes}}
@@ -696,8 +694,8 @@
   [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs now-ms skew-tolerance-ms]
     :or {skew-epochs default-transport-skew-epochs
          skew-tolerance-ms (:transport-disco/skew-tolerance-ms crypto/protocol-skew-policy)}}]
-  (let [fail (fn ([err] {:ok? false :error err :diagnose {:fx/type :fx/diagnose :type :diagnose :reason err}})
-               ([err extra] {:ok? false :error err :diagnose (merge {:fx/type :fx/diagnose :type :diagnose :reason err} extra)}))]
+  (let [fail (fn ([err] {:ok? false :error err :diagnose {:fx/type :fx/diagnose :reason err}})
+               ([err extra] {:ok? false :error err :diagnose (merge {:fx/type :fx/diagnose :reason err} extra)}))]
     (cond
       (and (map? blob) (some? (:blob/bytes blob))
            (> (fressian/count-bytes (:blob/bytes blob)) max-capability-descriptor-bytes))

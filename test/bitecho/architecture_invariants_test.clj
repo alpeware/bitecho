@@ -46,7 +46,7 @@
   {:max-zero-caller-primitives 9
    :max-mutable-cells 308
    :max-effect-executors-broad 76
-   :max-legacy-effect-shapes 2009
+   :max-legacy-effect-shapes 1518
    :max-fx-op-pairs 139
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
@@ -997,7 +997,11 @@
           (str "Legacy effect shapes exceeded ceiling: " (:legacy-effect-shapes m) " "
                (pr-str (:legacy-effect-shapes-breakdown m))))
       (is (zero? (get-in m [:legacy-effect-shapes-breakdown :effect-destructures]))
-          "C1 regression guard: {:keys [effect]} destructures MUST remain permanently locked at 0"))
+          "C1 regression guard: {:keys [effect]} destructures MUST remain permanently locked at 0")
+      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :effect-maps-and-assocs]))
+          "BIP-061 Wave 3A: {:effect ...} / (assoc ... :effect ...) MUST remain permanently locked at 0")
+      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :legacy-type-diagnose]))
+          "BIP-061 Wave 3A: {:type :diagnose ...} MUST remain permanently locked at 0"))
 
     (testing "§6 :fx/* op vocabulary & unregistered families"
       (is (<= (:fx-op-pair-count m) (:max-fx-op-pairs ratchets-v3))

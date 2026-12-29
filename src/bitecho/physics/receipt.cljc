@@ -67,7 +67,7 @@
       (not (map? split-policy))
       {:ok? false
        :error :invalid-split-policy
-       :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-split-policy}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-split-policy}]}
 
       (and (contains? split-policy :validator-bps)
            (not (and (integer? val-bps) (zero? val-bps))))
@@ -75,7 +75,6 @@
        :error :paid-rpc-validator-diversion-forbidden
        :validator-bps val-bps
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :paid-rpc-validator-diversion-forbidden
                   :validator-bps val-bps}]}
 
@@ -83,7 +82,7 @@
                 (>= burn-bps 0) (>= op-bps 0) (>= sub-bps 0)))
       {:ok? false
        :error :invalid-split-bps-type
-       :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-split-bps-type}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-split-bps-type}]}
 
       (< burn-bps min-burn-floor-bps)
       {:ok? false
@@ -91,7 +90,6 @@
        :burn-bps burn-bps
        :min-burn-floor-bps min-burn-floor-bps
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :invalid-burn-floor-bps
                   :burn-bps burn-bps
                   :min-burn-floor-bps min-burn-floor-bps}]}
@@ -101,14 +99,13 @@
        :error :invalid-split-bps-sum
        :sum (+ burn-bps op-bps sub-bps)
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :invalid-split-bps-sum
                   :sum (+ burn-bps op-bps sub-bps)}]}
 
       (and (some? treasury) (not (schema/valid-principal? treasury)))
       {:ok? false
        :error :invalid-treasury-principal
-       :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-treasury-principal}]}
+       :effects [{:fx/type :fx/diagnose :reason :invalid-treasury-principal}]}
 
       :else
       {:ok? true
@@ -128,7 +125,7 @@
   (let [fail! (fn [err extra]
                 (merge {:ok? false
                         :error err
-                        :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason err} extra)]}
+                        :effects [(merge {:fx/type :fx/diagnose :reason err} extra)]}
                        extra))]
     (if-not (map? split-policy)
       (fail! :invalid-split-policy {})
@@ -187,23 +184,23 @@
        {:ok? false
         :error :invalid-asset-id
         :asset-id asset-id
-        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-asset-id :asset-id asset-id}]}
+        :effects [{:fx/type :fx/diagnose :reason :invalid-asset-id :asset-id asset-id}]}
 
        (= :none asset-id)
        {:ok? false
         :error :invalid-paid-asset-id
         :asset-id :none
-        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-paid-asset-id :asset-id :none}]}
+        :effects [{:fx/type :fx/diagnose :reason :invalid-paid-asset-id :asset-id :none}]}
 
        (not (integer? gross-amt))
        {:ok? false
         :error :invalid-rollup-amount
-        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :invalid-rollup-amount}]}
+        :effects [{:fx/type :fx/diagnose :reason :invalid-rollup-amount}]}
 
        (neg? gross-amt)
        {:ok? false
         :error :negative-rollup-amount
-        :effects [{:fx/type :fx/diagnose :type :diagnose :reason :negative-rollup-amount}]}
+        :effects [{:fx/type :fx/diagnose :reason :negative-rollup-amount}]}
 
        (> gross-amt max-safe-integer)
        {:ok? false
@@ -211,7 +208,6 @@
         :gross-amt gross-amt
         :max-safe-integer max-safe-integer
         :effects [{:fx/type :fx/diagnose
-                   :type :diagnose
                    :reason :rollup-amount-exceeds-safe-int
                    :gross-amt gross-amt
                    :max-safe-integer max-safe-integer}]}

@@ -480,7 +480,7 @@
      (if (empty? trusted)
        (do
          (apply-shell-event! (:shell-atom rt)
-                             {:type :diagnose :reason :validator-epoch-quorum-failed :detail "empty-bootstrap-nodes"})
+                             {:fx/type :fx/diagnose :reason :validator-epoch-quorum-failed :detail "empty-bootstrap-nodes"})
          {:ok? false :error :validator-epoch-quorum-failed :detail "empty-bootstrap-nodes"})
        (let [pubkey (or (:pubkey-hex (:peer-identity rt))
                         (:default-sender rt))
@@ -514,7 +514,7 @@
     (if (and (integer? fin-ep) (integer? cur-ep) (< (long fin-ep) (long cur-ep)))
       (do
         (apply-shell-event! (:shell-atom rt)
-                            {:type :diagnose
+                            {:fx/type :fx/diagnose
                              :reason :validator-epoch-regressive
                              :current (long cur-ep)
                              :proposed (long fin-ep)})
@@ -542,12 +542,12 @@
                    (try (f)
                         (catch Exception e
                           (apply-shell-event! (:shell-atom rt)
-                                              {:type :diagnose :reason reason-kw :message (.getMessage e)}))))]
+                                              {:fx/type :fx/diagnose :reason reason-kw :message (.getMessage e)}))))]
     (if-let [^ExecutorService exec (:io-executor rt)]
       (try (.execute exec ^Runnable run-safe)
            (catch Exception e
              (apply-shell-event! (:shell-atom rt)
-                                 {:type :diagnose :reason reason-kw :message (.getMessage e)})))
+                                 {:fx/type :fx/diagnose :reason reason-kw :message (.getMessage e)})))
       (run-safe))))
 
 (defn- schedule-async-pointers-save!
@@ -559,7 +559,7 @@
           sub-snap @(:subnet-atom rt)
           ep (schema/long0 (current-runtime-epoch rt))]
       (if writer-atom
-        (let [diag! #(apply-shell-event! (:shell-atom rt) (assoc % :type :diagnose))
+        (let [diag! #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))
               effs (server-shared/step-atom-pair!
                     writer-atom
                     #(snap/transition-writer % {:type :request-write :epoch ep :payload sub-snap}))]
@@ -605,7 +605,7 @@
   (let [{:keys [state-dir shell-atom subnet-atom on-leader-elected]} rt
         send-fn (active-peer-sender rt)
         fetch-fn (active-blob-fetcher rt)
-        diag! #(apply-shell-event! shell-atom (assoc % :type :diagnose))
+        diag! #(apply-shell-event! shell-atom (assoc % :fx/type :fx/diagnose))
         write-disk-blob! #(write-disk-blob-async! rt % diag!)]
     {:diagnose diag!
 
@@ -709,7 +709,7 @@
              (fn [inst]
                (let [r (subnet/reduce-subnet inst ev)]
                  [(:state r) r])))
-        diag! #(apply-shell-event! (:shell-atom rt) (assoc % :type :diagnose))]
+        diag! #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))]
     (when (and (= :put-blob (:type ev)) (:blob ev))
       (write-disk-blob-async! rt (:blob ev) diag!))
     (kernel-exec/exec-effects! (:effects res) (subnet-effect-handlers rt ev) {:on-diagnose! diag!})
@@ -805,7 +805,7 @@
     (when (and (:shell-atom rt) (seq (:effects q-res)))
       (doseq [eff (:effects q-res)]
         (apply-shell-event! (:shell-atom rt)
-                            {:type :diagnose :reason (:kind eff) :message (:reason eff)})))
+                            {:fx/type :fx/diagnose :reason (:kind eff) :message (:reason eff)})))
     q-res))
 
 (defn put-blob!
@@ -866,7 +866,7 @@
                        (kernel-exec/exec-effects!
                         (:effects res)
                         (subnet-effect-handlers r {:type :get-blob :cid ncid})
-                        {:on-diagnose! #(apply-shell-event! (:shell-atom r) (assoc % :type :diagnose))}))
+                        {:on-diagnose! #(apply-shell-event! (:shell-atom r) (assoc % :fx/type :fx/diagnose))}))
                      res))
      :fetch-cold-fn (fn [r ncid sid t]
                       (let [r2 (data/get-blob (get-in @(:subnet-atom r) [:data :blobs]) ncid {:subnet sid :now-ms t})]
@@ -1239,7 +1239,7 @@
                        (try
                          (send-to-conn! conn msg)
                          (catch Exception e
-                           (apply-shell-event! shell-atom {:type :diagnose :reason :peer-dc-send-failed :peer pid :detail (.getMessage e)})))))
+                           (apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :peer-dc-send-failed :peer pid :detail (.getMessage e)})))))
         connect-peer! (fn [pid]
                         (let [peer-cfg (get nodes-cfg pid)
                               peer-fp (try (identity/normalize-fingerprint (:fingerprint peer-cfg))
@@ -1321,7 +1321,7 @@
                                 (api/set-max-message-size! dc-node)
                                 (swap! peer-conns-atom assoc pid conn-entry))
                               (catch Exception e
-                                (apply-shell-event! shell-atom {:type :diagnose :reason :peer-dial-error :peer pid :detail (.getMessage e)}))))))]
+                                (apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :peer-dial-error :peer pid :detail (.getMessage e)}))))))]
     (reset! (:send-to-peers!-atom rt) broadcast!)
     (reset! (:on-fetch-blob-atom rt)
             (fn [{:keys [cid]}]

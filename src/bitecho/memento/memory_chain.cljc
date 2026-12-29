@@ -149,19 +149,19 @@
   (let [disc (mc/validate-pointer-discipline ptr)]
     (cond
       (not= :memento/head-pointer (:pointer/type ptr))
-      {:ok? false :diagnose {:type :diagnose :code :invalid-memento-pointer-type :count 1}}
+      {:ok? false :diagnose {:fx/type :fx/diagnose :code :invalid-memento-pointer-type :count 1}}
 
       (not (true? (:encrypted? ptr)))
-      {:ok? false :diagnose {:type :diagnose :code :unencrypted-memory-rejected :count 1}}
+      {:ok? false :diagnose {:fx/type :fx/diagnose :code :unencrypted-memory-rejected :count 1}}
 
       (not (mc/valid-cid64? (:head-cid ptr)))
-      {:ok? false :diagnose {:type :diagnose :code :invalid-head-cid :head-cid (:head-cid ptr) :count 1}}
+      {:ok? false :diagnose {:fx/type :fx/diagnose :code :invalid-head-cid :head-cid (:head-cid ptr) :count 1}}
 
       (not (:ok? disc))
-      {:ok? false :diagnose (merge {:type :diagnose :code (:code disc) :count 1} (:detail disc))}
+      {:ok? false :diagnose (merge {:fx/type :fx/diagnose :code (:code disc) :count 1} (:detail disc))}
 
       (not (mc/valid-storage-accounting? (:storage-accounting ptr)))
-      {:ok? false :diagnose {:type :diagnose :code :invalid-storage-accounting :count 1}}
+      {:ok? false :diagnose {:fx/type :fx/diagnose :code :invalid-storage-accounting :count 1}}
 
       :else
       {:ok? true})))
@@ -189,7 +189,7 @@
 (defn- halt-chain
   [chain code detail]
   (let [next-count (inc (:diagnostics-count chain))
-        diag (merge {:type :diagnose
+        diag (merge {:fx/type :fx/diagnose
                      :code code
                      :generation (:generation chain)
                      :count next-count}
@@ -205,7 +205,7 @@
   [chain cb-gen event-type]
   (let [next-dropped (inc (:dropped chain))
         next-count (inc (:diagnostics-count chain))
-        diag {:type :diagnose
+        diag {:fx/type :fx/diagnose
               :code :stale-generation
               :event-type event-type
               :callback-gen cb-gen
@@ -375,7 +375,7 @@
                            :memento-head-pointer newest-head-cid
                            :lkg-pointer (:snapshot-cid lkg-pointer)
                            nil)
-            diag {:type :diagnose
+            diag {:fx/type :fx/diagnose
                   :code :grace-expired
                   :elapsed-epochs elapsed
                   :grace-epochs eff-n
@@ -414,7 +414,7 @@
 (defn- halt-walk
   [ws code detail]
   (let [next-count (inc (:diagnostics-count ws))
-        diag (merge {:type :diagnose
+        diag (merge {:fx/type :fx/diagnose
                      :code code
                      :generation (:generation ws)
                      :walked-count (:walked-count ws)
@@ -440,7 +440,7 @@
       (< cb-gen curr-gen)
       (let [next-dropped (inc (:dropped ws))
             next-count (inc (:diagnostics-count ws))
-            diag {:type :diagnose
+            diag {:fx/type :fx/diagnose
                   :code :stale-generation
                   :callback-gen cb-gen
                   :current-gen curr-gen
@@ -471,7 +471,7 @@
                             :snapshot-cid (:snapshot-cid lkg-ptr)}
 
                            :else nil)
-            diag {:type :diagnose
+            diag {:fx/type :fx/diagnose
                   :code :grace-expired
                   :generation curr-gen
                   :cid (:cid event)

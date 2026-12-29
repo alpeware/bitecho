@@ -222,7 +222,7 @@
                        (= 4 (get-in st' [:diagnostics :env2-rx-count]))
                        ;; Rule 5 counted :diagnose effect + status diagnostics surfacing
                        (= 1 (count (:effects res)))
-                       (= :diagnose (:type diag))
+                       (= :fx/diagnose (:fx/type diag))
                        (= :fx/diagnose (:fx/type diag))
                        (= :genesis-cid-cache-cleared (:reason diag))
                        (= old-cid (:prev-genesis-cid diag))
@@ -456,7 +456,7 @@
                        (false? (:fresh? r-down))
                        (= :relay-chain-state-stale-quorum (:reason r-down))
                        (= :network-generation-regression (:detail r-down))
-                       (= :diagnose (get-in r-down [:diagnose :type]))
+                       (= :fx/diagnose (get-in r-down [:diagnose :fx/type]))
                        (false? (:fresh? r-same-reg))
                        (= :epoch-regression (:detail r-same-reg))))))
 

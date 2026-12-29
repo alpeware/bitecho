@@ -61,7 +61,7 @@
 (defn- diag-err-reply
   [state diag-k err-str resp-extra diag-extra]
   (assoc (ok-reply (common/bump-diag state diag-k) (merge {"ok" false "error" err-str} resp-extra))
-         :effects [(merge {:fx/type :fx/diagnose :type :diagnose :reason diag-k} diag-extra)]))
+         :effects [(merge {:fx/type :fx/diagnose :reason diag-k} diag-extra)]))
 
 (defn- err-reply
   ([state err] (ok-reply state {"ok" false "error" err}))

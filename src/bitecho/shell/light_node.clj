@@ -139,7 +139,7 @@
                   (if-not (:ok? w-res)
                     (let [err (or (:error w-res) :env2-sign-failed)
                           diag (or (:diagnose w-res)
-                                   {:fx/type :fx/diagnose :type :diagnose :reason err})]
+                                   {:fx/type :fx/diagnose :reason err})]
                       (when-let [sa (:state-atom eff)]
                         (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
                       (if-let [od! (:on-diagnose! eff)]

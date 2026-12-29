@@ -151,7 +151,6 @@
             (if-not (:ok? pack-res)
               (let [reason (:error pack-res)
                     diag {:fx/type :fx/diagnose
-                          :type :diagnose
                           :reason reason
                           :path path
                           :subnet-id subnet}]
@@ -209,7 +208,6 @@
                                  :tier :active-pointer})]
                 (if local-only?
                   (let [diag {:fx/type :fx/diagnose
-                              :type :diagnose
                               :reason :storage-put-local-only
                               :cid cid
                               :path path
@@ -2680,7 +2678,6 @@
       (let [failure-type (if (= 403 status) :capability-denied :remote-pointer-publish-failed)
             err-str (if (= 403 status) "capability-denied" "remote-pointer-publish-failed")
             diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason failure-type
                   :status status
                   :stage stage}

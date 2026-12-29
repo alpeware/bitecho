@@ -1153,12 +1153,13 @@
 (def ^:private valid-network-event? "Alias for `core-mesh/valid-network-event?`." core-mesh/valid-network-event?)
 
 (defn- dispatch-commands!
-  "Routes generated commands to appropriate shell output channels via `kernel-exec/exec-effects!`."
-  [commands app-out net-out events-in node-pubkey]
+  "Routes generated canonical `:fx/*` effects to appropriate shell output channels via `kernel-exec/exec-effects!`."
+  [effects app-out net-out events-in node-pubkey]
   (kernel-exec/exec-effects!
-   commands
-   {:app-event #(async/put! app-out (assoc % :node-pubkey node-pubkey))
-    :diagnose default-mesh-conn-diagnose!}
+   effects
+   {:fx/emit #(when (= :app-event (:op %))
+                (async/put! app-out (assoc % :node-pubkey node-pubkey)))
+    :fx/diagnose default-mesh-conn-diagnose!}
    {:default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)}))
 
 (defn- voted-floor-path
@@ -1313,8 +1314,8 @@
                                             #(-> % (update :event-errors-count inc0)
                                                  (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t)))))))
                       voted-floor)
-               (let [{new-state :state commands :commands next-root :kernel} res
-                     v-cmds (when persist? (filterv bip048-rt/vote-shaped-command? commands))
+               (let [{new-state :state effects :effects next-root :kernel} res
+                     v-cmds (when persist? (filterv bip048-rt/vote-shaped-command? effects))
                      v-eps (keep bip048-rt/vote-command-epoch v-cmds)
                      has-vote? (boolean (seq v-cmds))
                      unioned (into voted-floor (concat (or (:voted-epochs new-state) #{}) v-eps))
@@ -1346,7 +1347,7 @@
                  (when-not stopped?
                    (if (:ok? pres)
                      (do (set-root! next-root)
-                         (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
+                         (dispatch-commands! effects app-out net-out events-in (:node-pubkey new-state))
                          (recur next-root next-floor))
                      (let [err (or (:error pres) :persist-failed)]
                        (recur (set-root! (update-in root [:durable :chain]

@@ -2483,7 +2483,7 @@
            env2/wrap-agent-event-detailed req pk priv nil
            (ln-shared/build-outbound-env2-opts sa ident opts opts))]
     (when-not (:ok? r)
-      (let [d (or (:diagnose r) {:fx/type :fx/diagnose :type :diagnose :reason (or (:error r) :env2-sign-failed)})]
+      (let [d (or (:diagnose r) {:fx/type :fx/diagnose :reason (or (:error r) :env2-sign-failed)})]
         (when sa (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
         (if-let [od! (:on-diagnose! opts)]
           (od! d)

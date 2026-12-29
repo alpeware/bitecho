@@ -91,10 +91,10 @@
               extra-diag-k (update-in [:diagnostics extra-diag-k] (fnil inc 0))
               stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
                            (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
-        diag (cond-> {:fx/type :fx/diagnose :type :diagnose :reason reason :generation cur-gen}
+        diag (cond-> {:fx/type :fx/diagnose :reason reason :generation cur-gen}
                (= reason :auto-sync-failed) (assoc :error err))
         stall-diag (when stalled?
-                     {:fx/type :fx/diagnose :type :diagnose :reason :auto-sync-stalled
+                     {:fx/type :fx/diagnose :reason :auto-sync-stalled
                       :alias-reason :finalized-epoch-stalled :finalized-epoch (:last-finalized-epoch st')
                       :stall-duration-ms frozen-ms :threshold-ms threshold-ms :generation cur-gen})
         ev (build-auto-sync-event {:ok? false :synced? false :stalled? stalled?
@@ -118,7 +118,6 @@
                     (update-in [:diagnostics :stale-auto-sync-callback] (fnil inc 0))
                     (update-in [:diagnostics :ignored-stale] (fnil inc 0)))
             diag {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :stale-auto-sync-callback
                   :event-type ev-type
                   :event-generation (long ev-gen)
@@ -148,7 +147,6 @@
             (:in-flight? st-vis)
             (let [st' (update-in st-vis [:diagnostics :auto-sync-tick-skipped-in-flight] (fnil inc 0))
                   diag {:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :auto-sync-tick-skipped-in-flight
                         :generation cur-gen}]
               [st' [diag
@@ -211,7 +209,6 @@
                 (let [stall-start (long (or (:stall-started-ms st) anchor-ms))
                       obs-lag (when (some? head-ep) (max 0 (- head-ep fin)))
                       diag {:fx/type :fx/diagnose
-                            :type :diagnose
                             :reason :auto-sync-stalled
                             :alias-reason :finalized-epoch-stalled
                             :finalized-epoch fin
@@ -352,7 +349,6 @@
         ;; Unknown event -> zero silent failures (Rule 5)
         (let [st' (update-in st [:diagnostics :ignored-stale] (fnil inc 0))
               diag {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :unknown-sync-event
                     :event-type ev-type
                     :generation cur-gen}]

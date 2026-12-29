@@ -165,7 +165,6 @@
                 err-map
                 (canonical-error err-map {}))]
     {:fx/type :fx/diagnose
-     :type :diagnose
      :reason (:error canon)
      :category (:category canon)
      :recoverable? (:recoverable? canon)

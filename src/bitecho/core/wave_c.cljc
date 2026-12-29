@@ -48,7 +48,6 @@
            (update :dropped (fnil inc 0))
            (assoc :last-error :policy-seq-rollback-rejected))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :policy-seq-rollback-rejected
          :floor-seq cur-seq
          :incoming-seq inc-seq}]]
@@ -58,7 +57,6 @@
            (update :dropped (fnil inc 0))
            (assoc :last-error :policy-equivocation))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :policy-equivocation
          :seq inc-seq
          :expected-cid cur-cid
@@ -92,7 +90,6 @@
           {:ok? false
            :error :policy-seq-rollback-rejected
            :diagnose {:fx/type :fx/diagnose
-                      :type :diagnose
                       :reason :policy-seq-rollback-rejected
                       :phase :boot-failed
                       :generation generation
@@ -114,7 +111,6 @@
        :policy-seq-floor (long (:pointer/seq seed-genesis-policy))
        :policy-cid (some-> (:pointer/target seed-genesis-policy) str/trim str/lower-case not-empty)
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :genesis-policy-seeded
                   :phase :boot-seeded
                   :generation generation
@@ -124,7 +120,6 @@
       {:ok? false
        :error :missing-or-invalid-policy-pointer
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :missing-or-invalid-policy-pointer
                   :phase :boot-failed
                   :generation generation
@@ -176,7 +171,6 @@
       {:ok? false
        :error :invalid-operational-params
        :diagnose {:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :invalid-operational-params}})))
 
 ;; =============================================================================
@@ -206,7 +200,6 @@
            (update :dropped (fnil inc 0))
            (assoc :last-error :stale-cutover-generation))
        [{:fx/type :fx/diagnose
-         :type :diagnose
          :reason :stale-cutover-generation
          :current-generation cur-gen
          :event-generation ev-gen}]]
@@ -223,7 +216,6 @@
                (update :dropped (fnil inc 0))
                (assoc :last-error :invalid-provenance-transition))
            [{:fx/type :fx/diagnose
-             :type :diagnose
              :reason :invalid-provenance-transition}]])
 
         :stage-revert-pointer
@@ -237,7 +229,6 @@
                (update :dropped (fnil inc 0))
                (assoc :last-error :invalid-revert-pointer))
            [{:fx/type :fx/diagnose
-             :type :diagnose
              :reason :invalid-revert-pointer}]])
 
         :execute-cutover
@@ -252,7 +243,6 @@
                (update :dropped (fnil inc 0))
                (assoc :last-error :missing-presigned-revert-pointer))
            [{:fx/type :fx/diagnose
-             :type :diagnose
              :reason :missing-presigned-revert-pointer}]])
 
         :execute-rollback
@@ -261,21 +251,18 @@
                   :phase :rolled-back
                   :last-error :cutover-rolled-back)
            [{:fx/type :fx/diagnose
-             :type :diagnose
              :reason :cutover-rolled-back
              :revert-seq (long (or (:revert-seq event) (get-in state [:pre-signed-revert :seq]) 0))}]]
           [(-> state
                (update :dropped (fnil inc 0))
                (assoc :last-error :invalid-rollback-phase))
            [{:fx/type :fx/diagnose
-             :type :diagnose
              :reason :invalid-rollback-phase}]])
 
         [(-> state
              (update :dropped (fnil inc 0))
              (assoc :last-error :unknown-cutover-event))
          [{:fx/type :fx/diagnose
-           :type :diagnose
            :reason :unknown-cutover-event}]]))))
 
 (defn build-quorum-signing-bytes

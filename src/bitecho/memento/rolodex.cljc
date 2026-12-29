@@ -257,7 +257,7 @@
 (defn- halt-with-diagnose
   [rolodex code detail]
   (let [next-count (inc (:diagnostics-count rolodex))
-        diag (merge {:type :diagnose
+        diag (merge {:fx/type :fx/diagnose
                      :code code
                      :generation (:generation rolodex)
                      :count next-count}
@@ -273,7 +273,7 @@
   [rolodex cb-gen event-type]
   (let [next-dropped (inc (:dropped rolodex))
         next-count (inc (:diagnostics-count rolodex))
-        diag {:type :diagnose
+        diag {:fx/type :fx/diagnose
               :code :stale-generation-callback
               :event-type event-type
               :callback-gen cb-gen
@@ -343,7 +343,7 @@
         (let [base-count (long (or (:diagnostics-count rolodex) 0))
               clamp-diags (map-indexed
                            (fn [idx c]
-                             (merge {:type :diagnose
+                             (merge {:fx/type :fx/diagnose
                                      :code :cap-ceiling-clamped
                                      :generation (:generation rolodex)
                                      :count (+ base-count idx 1)}
@@ -351,7 +351,7 @@
                            (:clamped cap-res))
               after-clamp-count (+ base-count (count clamp-diags))
               grace-diags (if (:floored? grace-res)
-                            [{:type :diagnose
+                            [{:fx/type :fx/diagnose
                               :code :grace-window-floored
                               :generation (:generation rolodex)
                               :requested (:requested grace-res)
@@ -659,7 +659,7 @@
       (if unclaimed-published?
         ;; Burn the claimed-but-unpublished :seq so (key, :seq) is NEVER reused!
         (let [next-count (inc (:diagnostics-count rolodex))
-              diag {:type :diagnose
+              diag {:fx/type :fx/diagnose
                     :code :claimed-seq-burned
                     :burned-seq remote-seq
                     :resume-seq (inc remote-seq)

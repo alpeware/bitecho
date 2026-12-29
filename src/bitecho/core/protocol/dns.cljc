@@ -812,7 +812,6 @@
          :subzone subzone
          :zone-fqdn zone-fqdn
          :diagnose {:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :unverifiable-dns-ns-pointer
                     :subzone subzone
                     :path ns-path}}
@@ -829,7 +828,6 @@
              :subzone subzone
              :zone-fqdn zone-fqdn
              :diagnose {:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :unverifiable-dns-ns-pointer
                         :subzone subzone
                         :path ns-path}}
@@ -851,7 +849,6 @@
                  :subzone subzone
                  :zone-fqdn zone-fqdn
                  :diagnose {:fx/type :fx/diagnose
-                            :type :diagnose
                             :reason :missing-signed-dns-glue
                             :subzone subzone
                             :path ns-path}}
@@ -891,7 +888,6 @@
              :ttl ttl
              :source :legacy-config
              :diagnose {:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :legacy-config-dns-fallback
                         :subzone subzone}}))))))
 

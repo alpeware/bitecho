@@ -79,7 +79,7 @@
   {:ok? false
    :error kind
    :reason reason
-   :effects [(merge {:type :diagnose :kind kind :reason reason} extra)]})
+   :effects [(merge {:fx/type :fx/diagnose :kind kind :reason reason} extra)]})
 
 (defn- parse-json-map
   [s]
@@ -630,7 +630,7 @@
         etype (:type event)]
     (cond
       (and (some? ev-gen) (< (long ev-gen) cur-gen))
-      (let [diag {:type :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :kind :ignored-stale-release
                   :event-type etype
                   :event-generation (long ev-gen)
@@ -651,14 +651,14 @@
           (or (not (schema/valid-cid64-lc? pinned-genesis))
               (not (schema/valid-cid64-lc? rel-genesis))
               (not= pinned-genesis rel-genesis))
-          (let [diag {:type :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :kind :release-genesis-missing
                       :reason "genesis-anchor-cid-missing-or-mismatched"}]
             [(-> st (assoc :last-error :release-genesis-missing) (record-diagnose diag)) [diag]])
 
           (or (not (integer-number? rel-seq))
               (<= (long rel-seq) cur-seq))
-          (let [diag {:type :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :kind :release-seq-non-monotonic
                       :current-seq cur-seq
                       :proposed-seq rel-seq
@@ -678,7 +678,7 @@
                           :lkg-release-cid (:lkg-release-cid st)})]
             (if-not (:ok? val-res)
               (let [diag (or (first (:effects val-res))
-                             {:type :diagnose :kind (:error val-res) :reason (:reason val-res)})]
+                             {:fx/type :fx/diagnose :kind (:error val-res) :reason (:reason val-res)})]
                 [(-> st
                      (assoc :last-error (:error val-res))
                      (record-diagnose diag))
@@ -715,7 +715,7 @@
       (= etype :pin-lkg)
       (let [cid (some-> (:release-cid event) str str/trim str/lower-case)]
         (if-not (schema/valid-cid64-lc? cid)
-          (let [diag {:type :diagnose :kind :release-lkg-evicted :reason "invalid-lkg-cid"}]
+          (let [diag {:fx/type :fx/diagnose :kind :release-lkg-evicted :reason "invalid-lkg-cid"}]
             [(-> st (assoc :last-error :release-lkg-evicted) (record-diagnose diag)) [diag]])
           [(-> st
                (assoc :lkg-release-cid cid)
@@ -727,7 +727,7 @@
             active-cid (get-in st [:active-release :release-cid])
             lkg-cid (:lkg-release-cid st)]
         (if (or (= cid lkg-cid) (= cid active-cid))
-          (let [diag {:type :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :kind :release-lkg-evicted
                       :release-cid cid
                       :reason "cannot-evict-pinned-lkg-or-active-release"}]
@@ -738,7 +738,7 @@
       (let [mb (:max-bytes event)
             active-bytes (long (or (get-in st [:active-release :bytes-at-rest]) 0))]
         (if (and (some? mb) (< (long mb) (* 2 active-bytes)))
-          (let [diag {:type :diagnose
+          (let [diag {:fx/type :fx/diagnose
                       :kind :retention-bound-exceeded
                       :max-bytes (long mb)
                       :active-bytes active-bytes
@@ -747,7 +747,7 @@
           [(assoc st :max-bytes mb) []]))
 
       :else
-      (let [diag {:type :diagnose
+      (let [diag {:fx/type :fx/diagnose
                   :kind :unknown-release-event
                   :event-type etype
                   :reason "unknown-release-event"}]
@@ -804,7 +804,7 @@
               {:ok? false
                :status 503
                :error :release-asset-missing
-               :effects [{:type :diagnose
+               :effects [{:fx/type :fx/diagnose
                           :kind :release-asset-missing
                           :asset-key asset-key
                           :cid cid
@@ -814,7 +814,7 @@
               {:ok? false
                :status 503
                :error :release-asset-corrupt
-               :effects [{:type :diagnose
+               :effects [{:fx/type :fx/diagnose
                           :kind :release-asset-corrupt
                           :asset-key asset-key
                           :cid cid

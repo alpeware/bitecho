@@ -361,7 +361,7 @@
               (let [diag-code (or (:diag-code cm) :cell-op-failed)
                     err (or (:error cm) diag-code)
                     fx (conj (vec (or (:effects cm) []))
-                             {:fx/type :fx/diagnose :type :diagnose
+                             {:fx/type :fx/diagnose
                               :code diag-code :reason diag-code :error err :severity :error
                               :htlc-id (:htlc-id params)})]
                 {:ok? false :error err :diag-code diag-code :state state :effects fx})))

@@ -894,7 +894,7 @@
           (is (false? (:ok? res)))
           (is (= :invalid-manifest (:error res)))
           (is (seq (:effects res)))
-          (is (= :diagnose (:type (first (:effects res)))))
+          (is (= :fx/diagnose (:fx/type (first (:effects res)))))
           (is (nil? (chunk-const/tree-v1-cid bad))))))
 
     (testing "Rejects bad chunk CIDs fail-closed"
@@ -902,13 +902,13 @@
         (is (false? (:ok? res)))
         (is (= :invalid-manifest (:error res)))
         (is (= "invalid-chunk-cid" (:reason res)))
-        (is (= :diagnose (:type (first (:effects res)))))))
+        (is (= :fx/diagnose (:fx/type (first (:effects res)))))))
 
     (testing "Rejects mismatched total bytes fail-closed"
       (let [res (chunk-const/validate-tree-v1 (assoc valid-tree :total-bytes 2048))]
         (is (false? (:ok? res)))
         (is (= :storage-accounting-mismatch (:error res)))
-        (is (= :diagnose (:type (first (:effects res)))))))
+        (is (= :fx/diagnose (:fx/type (first (:effects res)))))))
 
     (testing "Rejects negative or non-contiguous leaf indices fail-closed"
       (let [res-neg (chunk-const/validate-tree-v1 (assoc-in valid-tree [:leaves 0 :index] -1))

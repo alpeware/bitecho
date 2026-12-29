@@ -2463,7 +2463,7 @@
                              (catch SocketException _ nil)
                              (catch Throwable t
                                (when-not (.isClosed front-door-sock)
-                                 (infra/apply-shell-event! shell-atom {:type :diagnose :reason :https-accept-error :detail (.getMessage t)})))))))
+                                 (infra/apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :https-accept-error :detail (.getMessage t)})))))))
             http-server (HttpServer/create (InetSocketAddress. ^String bind-ip http-port) 0)
             _ (.setExecutor http-server vthread-executor)
             _ (.createContext http-server "/" (make-port-80-handler effective-config subnet-runtime bound-https-port limiter-atom relay-atom relay-waiters-atom))

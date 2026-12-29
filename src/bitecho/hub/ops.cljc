@@ -716,7 +716,6 @@
              :response {"ok" false
                         "error" (name err-k)}
              :effects [{:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason err-k}]
              :net-envelopes []
              :stdout-events []})
@@ -731,7 +730,6 @@
          :response {"ok" false
                     "error" "missing-datalog-query"}
          :effects [{:fx/type :fx/diagnose
-                    :type :diagnose
                     :reason :missing-datalog-query}]
          :net-envelopes []
          :stdout-events []}
@@ -747,7 +745,6 @@
                         "error" "invalid-datalog-query"
                         "detail" (or (:detail parsed) "edn-parse-failed")}
              :effects [{:fx/type :fx/diagnose
-                        :type :diagnose
                         :reason :invalid-datalog-query
                         :detail (or (:detail parsed) "edn-parse-failed")}]
              :net-envelopes []
@@ -781,7 +778,6 @@
                                (:detail qres) (assoc "detail" (:detail qres))
                                (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
                    :effects [{:fx/type :fx/diagnose
-                              :type :diagnose
                               :reason :datalog-query-failed
                               :error err-str}]
                    :net-envelopes []
@@ -854,7 +850,6 @@
                                        "error" (name err-k)}
                                 (some? detail) (assoc "detail" (if (keyword? detail) (name detail) (str detail))))
                     :effects [(cond-> {:fx/type :fx/diagnose
-                                       :type :diagnose
                                        :reason err-k}
                                 (some? detail) (assoc :detail detail))]
                     :net-envelopes []
@@ -992,7 +987,6 @@
                op-name (assoc "op" op-name)
                detail (assoc "detail" (datalog-val->json detail)))
    :effects [{:fx/type :fx/diagnose
-              :type :diagnose
               :reason err-k
               :detail detail}]
    :net-envelopes []

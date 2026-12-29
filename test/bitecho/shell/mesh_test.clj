@@ -1866,13 +1866,13 @@
                                                      :commands [{:type :send-gossip :targets ["p1"] :payload "hi"}]})
                                   mesh/save-state-to-disk (fn [_ st] (swap! events conj [:persist (:r9-marker st)]) true)
                                   mesh/dispatch-commands! (fn [cmds a n e p]
-                                                            (swap! events conj [:dispatch (mapv :type cmds)])
+                                                            (swap! events conj [:dispatch (mapv #(or (:op %) (:type %)) cmds)])
                                                             (orig-dispatch cmds a n e p))]
                       (let [node (mesh/start-node (sm/init-state [] pk) snap opts)]
                         (try
                           (async/>!! (ch-k node) ev)
                           (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
-                            (is (= :send-gossip (:type cmd)))
+                            (is (= :send-gossip (or (:op cmd) (:type cmd))))
                             (is (= [[:persist marker] [:dispatch [:send-gossip]]] (take 2 @events))))
                           (finally (mesh/stop-node node)))))))]
     (testing "R9: events-in (:tick) persists state BEFORE dispatch-commands! sends outbound commands"
@@ -6022,7 +6022,7 @@
                                (async/>!! (:events-in node) {:type :tick})
                                (let [[c _] (async/alts!! [(:net-out node) (async/timeout 3000)])
                                      f (io/file dir (snap/snapshot-filename nid ep))]
-                                 (and (= :send-vote (:type c))
+                                 (and (= :send-vote (or (:op c) (:type c)))
                                       (.exists f) (pos? (.length f))
                                       (= ep (:last-executed-finalized-epoch (mesh/load-latest-epoch-snapshot sdir nid)))
                                       (every? (:voted-epochs (jvm-shell/load-durable-state vfile)) want-vf))))]

@@ -81,7 +81,6 @@
     (if (empty? raw-transports)
       {:transports []
        :effects [{:fx/type :fx/diagnose
-                  :type :diagnose
                   :reason :no-transports-available
                   :peer-pk pk
                   :runtime runtime}]}
@@ -93,7 +92,6 @@
                       [])
             skip-effs (mapv (fn [t]
                               {:fx/type :fx/diagnose
-                               :type :diagnose
                                :reason :transport-filtered-for-runtime
                                :peer-pk pk
                                :runtime runtime
@@ -149,7 +147,6 @@
           (reduce (fn [[acc effs] c]
                     (if (browser-disallowed-candidate? c)
                       [acc (conj effs {:fx/type :fx/diagnose
-                                       :type :diagnose
                                        :reason :transport-filtered-for-runtime
                                        :peer-pk peer-pk
                                        :runtime runtime
@@ -182,7 +179,7 @@
   [disco event]
   (let [disco (merge (init-disco-state) disco)
         ev-type (:type event)
-        mk-diag (fn [r m] (merge {:fx/type :fx/diagnose :type :diagnose :reason r} m))]
+        mk-diag (fn [r m] (merge {:fx/type :fx/diagnose :reason r} m))]
     (case ev-type
       :floor-loaded
       (let [gen (long (or (:generation event) (:floor-generation disco) 0))

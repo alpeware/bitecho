@@ -287,7 +287,6 @@
              {:ring-runtime ring-runtime
               :actions actions
               :diagnostics (conj diagnostics {:fx/type :fx/diagnose
-                                              :type :diagnose
                                               :reason :p2p-ring-backoff-deferred
                                               :peer-pk pk
                                               :next-retry-at-ms next-retry})}
@@ -302,7 +301,6 @@
                                             :next-retry-at-ms next-at))
                 :actions actions
                 :diagnostics (conj diagnostics {:fx/type :fx/diagnose
-                                                :type :diagnose
                                                 :reason :p2p-ring-burn-floor-deferred
                                                 :peer-pk pk
                                                 :required-burn min-burn
@@ -326,7 +324,6 @@
          {:ring-runtime ring-runtime
           :actions actions
           :diagnostics (conj diagnostics {:fx/type :fx/diagnose
-                                          :type :diagnose
                                           :reason :p2p-ring-peer-unresolved
                                           :peer-spec (strip-raw-ips (str spec))})}))
      {:ring-runtime rt0 :actions [] :diagnostics []}

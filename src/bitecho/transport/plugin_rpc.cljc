@@ -114,7 +114,7 @@
 
 (defn- fail-diag
   [reason detail]
-  (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} detail)]
+  (let [diag (merge {:fx/type :fx/diagnose :reason reason} detail)]
     {:ok? false :error reason :detail detail :diagnose diag}))
 
 (def ^:private plugin-bound-specs
@@ -1148,7 +1148,6 @@
               st)
         diag-fx (mapv (fn [rec]
                         {:fx/type :fx/diagnose
-                         :type :diagnose
                          :reason :plugin-cancelled-by-lifecycle
                          :service-id svc
                          :req-id (:req-id rec)})
@@ -1177,7 +1176,7 @@
         cur-gen (long (or (:generation st) 1))
         ev-gen (:generation event)
         fail (fn [reason detail]
-               (let [diag (merge {:fx/type :fx/diagnose :type :diagnose :reason reason} detail)]
+               (let [diag (merge {:fx/type :fx/diagnose :reason reason} detail)]
                  [(inc-diag st reason) [diag]]))]
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (fail :stale-generation-ignored {:event-gen ev-gen :current-gen cur-gen :event-type (:type event)})
@@ -1506,9 +1505,9 @@
                                 :duration-ms (:duration-ms event)
                                 :now-ms (:now-ms event)})]
                        output-too-big?
-                       (conj {:fx/type :fx/diagnose :type :diagnose :reason :plugin-output-too-large :service-id svc})
+                       (conj {:fx/type :fx/diagnose :reason :plugin-output-too-large :service-id svc})
                        next-st-too-big?
-                       (conj {:fx/type :fx/diagnose :type :diagnose :reason :plugin-state-too-large :service-id svc})
+                       (conj {:fx/type :fx/diagnose :reason :plugin-state-too-large :service-id svc})
                        (seq next-exec-fx)
                        (into next-exec-fx))]
               [st' fx])))

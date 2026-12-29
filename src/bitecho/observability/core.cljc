@@ -187,7 +187,6 @@
            :records []
            :next-seq base-seq
            :obs-error {:fx/type :fx/diagnose
-                       :type :diagnose
                        :reason :obs-instrumentation-error
                        :message (str ex)}})))))
 
@@ -410,7 +409,6 @@
                                                            stamped)})))
                    (let [cause (or (:error outcome) :sink-write-failed)
                          diag {:fx/type :fx/diagnose
-                               :type :diagnose
                                :reason :sink-write-failed
                                :sink sink-kw
                                :cause cause
@@ -1216,7 +1214,7 @@
      :effective-interval-ms eff-ms
      :elapsed-ms elapsed
      :effects (if backed-off?
-                [{:fx/type :fx/diagnose :type :diagnose :reason :snapshot-encode-backoff-shedding
+                [{:fx/type :fx/diagnose :reason :snapshot-encode-backoff-shedding
                   :pressure-state tier :elapsed-ms elapsed :base-interval-ms base-ms :effective-interval-ms eff-ms}]
                 [])}))
 
@@ -1239,7 +1237,7 @@
      :elapsed-ms elapsed
      :effects (if immediate?
                 []
-                [{:fx/type :fx/diagnose :type :diagnose :reason :pointer-snapshot-backoff-shedding
+                [{:fx/type :fx/diagnose :reason :pointer-snapshot-backoff-shedding
                   :pressure-state tier :elapsed-ms elapsed :delay-ms delay-ms :effective-interval-ms eff-ms}])}))
 
 (defn should-persist-validator-snapshot?

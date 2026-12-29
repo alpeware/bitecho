@@ -634,17 +634,6 @@
   "Fallback 64-hex genesis CID when a state map has not yet bound `:genesis-anchor-cid`."
   "0000000000000000000000000000000000000000000000000000000000000000")
 
-(defn chain-fx->command
-  "Reconstructs a `state-machine` command map from a normalized `:chain/event` `:fx/*` effect."
-  [f]
-  (let [ft (:fx/type f)]
-    (cond
-      (= :fx/send ft) (assoc (dissoc f :fx/type :op) :type (:op f))
-      (and (= :fx/emit ft) (= :app-event (:op f))) (assoc (dissoc f :fx/type :op :channel) :type :app-event)
-      (and (= :fx/exec ft) (= :submit-transcript (:op f))) (assoc (dissoc f :fx/type :op) :type :submit-transcript)
-      (= :fx/diagnose ft) (assoc (dissoc f :fx/type) :type :diagnose :reason (or (:reason f) (:code f)))
-      :else f)))
-
 (def ^:private hub-ns->mount
   "Slice P1-A: Direct mapping from hub action namespace to the 8 mounted native `[s fx]` hub reducers."
   {"hub.storage"  [:hub/storage   hub-storage/mount-storage-hub]
@@ -779,7 +768,7 @@
                       {:state (hub-common/bump-diag light-st :protocol-mismatch)
                        :response {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name}
                        :net-envelopes [] :stdout-events []
-                       :effects [{:fx/type :fx/diagnose :type :diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]})
+                       :effects [{:fx/type :fx/diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]})
             new-light-st (dissoc (or (:state raw-res) light-st) :kernel)
             safe-resp (hub-common/strip-secret-keys (:response raw-res) privkey-bytes)
             safe-envs (hub-common/strip-secret-keys (vec (or (:net-envelopes raw-res) [])) privkey-bytes)
@@ -1204,7 +1193,8 @@
         (string? (:subnet-id o)) (assoc :subnet-id (:subnet-id o)))))))
 
 (defn step-chain-event
-  "Slice P1-C: Steps a live validator `state-machine` event through `kernel/step-one` (`:chain/event`)."
+  "Slice P1-C / BIP-061 Wave 3A: Steps a live validator `state-machine` event through `kernel/step-one` (`:chain/event`),
+   returning canonical `:fx/*` effects directly with zero `chain-fx->command` roundtrip."
   [kernel-state sm-event {:keys [genesis-cid ingress scope generation schema-version]}]
   (let [chain-st (get-in kernel-state [:durable :chain])
         [k0 gcid eff-scope eff-gen] (resolve-kernel-root kernel-state (or genesis-cid (get-in chain-st [:config :network-genesis-cid])) (or scope :chain) generation)
@@ -1213,7 +1203,7 @@
                            (cond-> {:op :chain/event :genesis-cid gcid :ingress eff-ingress
                                     :scope eff-scope :generation eff-gen :event sm-event}
                              (= :wire eff-ingress) (assoc :schema-version (long (or schema-version 1)))))]
-    {:kernel k1 :state (get-in k1 [:durable :chain]) :effects kfx :commands (mapv chain-fx->command kfx)}))
+    {:kernel k1 :state (get-in k1 [:durable :chain]) :effects kfx}))
 
 ;; ---------------------------------------------------------------------------
 ;; SC-4b Pure Generation-Tagged Persist Reducer

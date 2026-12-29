@@ -1665,7 +1665,7 @@
         (doseq [eff effs]
           (effect-handler-fn eff)))
       (doseq [eff effs]
-        (when (= :diagnose (:type eff))
+        (when (fx/diagnose? eff)
           (emit-browser-event! node-atom
                                {:type "diagnose"
                                 :kind (:kind eff)
@@ -1683,7 +1683,7 @@
                                 :text (name (:type event))
                                 :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
       (when (or (contains? #{:open :close :dial-failed :ice-state-change :connection-state-change} (:type event))
-                (some #(= :diagnose (:type %)) effs))
+                (some fx/diagnose? effs))
         (notify-ui-listeners!))
       effs)))
 
@@ -2384,34 +2384,33 @@
                       [r1 fx] (browser/transition-redial r0 ev)]
                   [(assoc st :redial-state r1) fx])))]
     (doseq [eff effs]
-      (case (:type eff)
-        :start-dial
-        (when-let [ncfg (or (ls-get node-atom :bootstrap :nodes (keyword (:peer-id eff)))
-                            (get default-bootstrap-nodes (keyword (:peer-id eff))))]
-          (when dial-validator-fn
-            (dial-validator-fn (:peer-id eff) ncfg)))
-
-        :close-peer-transport
-        (let [pid (:peer-id eff)
-              cur-gen (schema/long0 (get-in @node-atom [:mesh-conns :peers pid :generation]))]
-          (dispatch-mesh-peer-event!
-           node-atom
-           pid
-           {:type :close
-            :peer-id pid
-            :generation (inc cur-gen)
-            :cause (or (:cause eff) "redial-dial-timeout")
-            :timestamp-ms (.now js/Date)}
-           (fn [ceff]
-             (case (:type ceff)
-               :close-node (browser/close-webrtc-handles! (:channel ceff) nil)
-               :close-transport (browser/close-webrtc-handles! (:channel ceff) (:transport ceff))
-               nil))))
-
-        :diagnose
+      (if (fx/diagnose? eff)
         (emit-diagnose-event! node-atom eff)
+        (case (:type eff)
+          :start-dial
+          (when-let [ncfg (or (ls-get node-atom :bootstrap :nodes (keyword (:peer-id eff)))
+                              (get default-bootstrap-nodes (keyword (:peer-id eff))))]
+            (when dial-validator-fn
+              (dial-validator-fn (:peer-id eff) ncfg)))
 
-        nil))))
+          :close-peer-transport
+          (let [pid (:peer-id eff)
+                cur-gen (schema/long0 (get-in @node-atom [:mesh-conns :peers pid :generation]))]
+            (dispatch-mesh-peer-event!
+             node-atom
+             pid
+             {:type :close
+              :peer-id pid
+              :generation (inc cur-gen)
+              :cause (or (:cause eff) "redial-dial-timeout")
+              :timestamp-ms (.now js/Date)}
+             (fn [ceff]
+               (case (:type ceff)
+                 :close-node (browser/close-webrtc-handles! (:channel ceff) nil)
+                 :close-transport (browser/close-webrtc-handles! (:channel ceff) (:transport ceff))
+                 nil))))
+
+          nil)))))
 
 (defn- apply-http-relay-cooldown!
   "Wave 15A: When an HTTP relay response returns 429/503 (with optional Retry-After header),
@@ -6429,61 +6428,62 @@
                                  (run-effects! [effs]
                                    (doseq [eff effs]
                                      (when (and @fetch-atom (not (:done? @fetch-atom)))
-                                       (case (:type eff)
-                                         :diagnose (emit-diag! eff)
+                                       (if (fx/diagnose? eff)
+                                         (emit-diag! eff)
+                                         (case (:type eff)
 
-                                         :emit
-                                         (let [{:keys [st pool ordered-chunks]} @fetch-atom
-                                               assembled (when (= :chunked-artifact-complete (:event eff))
-                                                           (concat-uint8-arrays ordered-chunks (:total-bytes st)))
-                                               res-map (browser/format-chunked-artifact-emit-result eff st pool nil)]
-                                           (when res-map
-                                             (let [js-obj (clj->js (dissoc res-map "bytes"))]
-                                               (when assembled (gobj/set js-obj "bytes" assembled))
-                                               (finish! js-obj))))
+                                           :emit
+                                           (let [{:keys [st pool ordered-chunks]} @fetch-atom
+                                                 assembled (when (= :chunked-artifact-complete (:event eff))
+                                                             (concat-uint8-arrays ordered-chunks (:total-bytes st)))
+                                                 res-map (browser/format-chunked-artifact-emit-result eff st pool nil)]
+                                             (when res-map
+                                               (let [js-obj (clj->js (dissoc res-map "bytes"))]
+                                                 (when assembled (gobj/set js-obj "bytes" assembled))
+                                                 (finish! js-obj))))
 
-                                         :fetch-chunk
-                                         (let [{:keys [index cid generation]} eff
-                                               now-ms (.now js/Date)
-                                               cur-pool (:pool @fetch-atom)
-                                               mirror (or (relay-pool/select-healthy-relay cur-pool now-ms #{}) (:mirror eff))
-                                               pool-gen (:generation cur-pool)
-                                               c-path (str "/artifact/v1/blob/" cid)
-                                               url (str (str/replace mirror #"/+$" "") c-path)]
-                                           (-> (browser-read-auth-fetch-async! na url "GET" c-path "" nil fetch-fn)
-                                               (.then (fn [resp]
-                                                        (if (and resp (.-ok resp))
-                                                          (-> (.arrayBuffer resp)
-                                                              (.then (fn [ab]
-                                                                       (let [u8 (js/Uint8Array. ab)
-                                                                             actual-cid (crypto/sha256-hex u8)
-                                                                             done-ms (.now js/Date)]
-                                                                         (record-pool-event! {:type :request-ok :url mirror
-                                                                                              :rtt-ms (max 0 (- done-ms now-ms))
-                                                                                              :generation pool-gen :now-ms done-ms})
-                                                                         (swap! fetch-atom assoc-in [:staged-bytes index] u8)
-                                                                         (dispatch-ev! {:type :chunk-fetched :generation generation :index index
-                                                                                        :mirror mirror :cid actual-cid :size (.-length u8)})))))
-                                                          (let [status (if resp (.-status resp) 0)]
-                                                            (record-http-error! mirror pool-gen generation index status (str "http-" status))))))
-                                               (.catch (fn [err]
-                                                         (record-http-error! mirror pool-gen generation index 0 (str (or (when err (.-message err)) err "fetch-error")))))))
+                                           :fetch-chunk
+                                           (let [{:keys [index cid generation]} eff
+                                                 now-ms (.now js/Date)
+                                                 cur-pool (:pool @fetch-atom)
+                                                 mirror (or (relay-pool/select-healthy-relay cur-pool now-ms #{}) (:mirror eff))
+                                                 pool-gen (:generation cur-pool)
+                                                 c-path (str "/artifact/v1/blob/" cid)
+                                                 url (str (str/replace mirror #"/+$" "") c-path)]
+                                             (-> (browser-read-auth-fetch-async! na url "GET" c-path "" nil fetch-fn)
+                                                 (.then (fn [resp]
+                                                          (if (and resp (.-ok resp))
+                                                            (-> (.arrayBuffer resp)
+                                                                (.then (fn [ab]
+                                                                         (let [u8 (js/Uint8Array. ab)
+                                                                               actual-cid (crypto/sha256-hex u8)
+                                                                               done-ms (.now js/Date)]
+                                                                           (record-pool-event! {:type :request-ok :url mirror
+                                                                                                :rtt-ms (max 0 (- done-ms now-ms))
+                                                                                                :generation pool-gen :now-ms done-ms})
+                                                                           (swap! fetch-atom assoc-in [:staged-bytes index] u8)
+                                                                           (dispatch-ev! {:type :chunk-fetched :generation generation :index index
+                                                                                          :mirror mirror :cid actual-cid :size (.-length u8)})))))
+                                                            (let [status (if resp (.-status resp) 0)]
+                                                              (record-http-error! mirror pool-gen generation index status (str "http-" status))))))
+                                                 (.catch (fn [err]
+                                                           (record-http-error! mirror pool-gen generation index 0 (str (or (when err (.-message err)) err "fetch-error")))))))
 
-                                         :digest-chunk
-                                         (let [{:keys [index generation cid]} eff
-                                               u8 (get-in @fetch-atom [:staged-bytes index])]
-                                           (if (and u8 (= (crypto/sha256-hex u8) cid))
-                                             (do
-                                               (swap! fetch-atom #(-> % (update :ordered-chunks conj u8) (update :staged-bytes dissoc index)))
-                                               (dispatch-ev! {:type :digest-result :generation generation :index index :ok? true}))
-                                             (dispatch-ev! {:type :digest-result :generation generation :index index :ok? false :reason "staged-chunk-missing-or-corrupt"})))
+                                           :digest-chunk
+                                           (let [{:keys [index generation cid]} eff
+                                                 u8 (get-in @fetch-atom [:staged-bytes index])]
+                                             (if (and u8 (= (crypto/sha256-hex u8) cid))
+                                               (do
+                                                 (swap! fetch-atom #(-> % (update :ordered-chunks conj u8) (update :staged-bytes dissoc index)))
+                                                 (dispatch-ev! {:type :digest-result :generation generation :index index :ok? true}))
+                                               (dispatch-ev! {:type :digest-result :generation generation :index index :ok? false :reason "staged-chunk-missing-or-corrupt"})))
 
-                                         :digest-final
-                                         (let [{:keys [st ordered-chunks]} @fetch-atom
-                                               assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))]
-                                           (dispatch-ev! {:type :digest-final :generation (:generation eff) :sha256 (crypto/sha256-hex assembled)}))
+                                           :digest-final
+                                           (let [{:keys [st ordered-chunks]} @fetch-atom
+                                                 assembled (concat-uint8-arrays ordered-chunks (:total-bytes st))]
+                                             (dispatch-ev! {:type :digest-final :generation (:generation eff) :sha256 (crypto/sha256-hex assembled)}))
 
-                                         nil))))]
+                                           nil)))))]
                            (let [[st1 start-effs] (chunk-fetch/transition (:st @fetch-atom) {:type :start :generation 1})]
                              (swap! fetch-atom assoc :st st1)
                              (run-effects! (into (:effects init-res) start-effs))))))))))))))))))
