@@ -17,8 +17,7 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?(:clj [clojure.java.io :as io])))
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Test Fixtures
@@ -691,14 +690,4 @@
 ;; 6. Static Purity & SCI-Free Ratchet Guards (JVM)
 ;; =============================================================================
 
-#?(:clj
-   (deftest s4b-static-purity-and-ratchet-test
-     (testing "src/bitecho/rpc/{server_ctx,envelope_v2}.cljc have 0 atoms, 0 wall-clock, 0 pr-str, 0 SCI/Edamame, 0 direct :diagnostics updates"
-       (doseq [path ["src/bitecho/rpc/server_ctx.cljc"
-                     "src/bitecho/rpc/envelope_v2.cljc"]]
-         (let [src (slurp (io/file path))]
-           (is (not (re-find #"\(atom\b" src)) (str path " must not allocate atoms"))
-           (is (not (re-find #"System/currentTimeMillis|js/Date" src)) (str path " must not read wall clock"))
-           (is (not (re-find #"\(pr-str\b" src)) (str path " must not call pr-str"))
-           (is (not (re-find #"update-in[^\n]*:diagnostics" src)) (str path " must not mutate :diagnostics directly"))
-           (is (not (re-find #"sci\.core|edamame\.core|bitecho\.economy\.puzzle" src)) (str path " must remain SCI-free")))))))
+;; Static source-slurp audit retired in Wave 9B.

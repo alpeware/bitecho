@@ -13,8 +13,6 @@
             [bitecho.schema :as schema]
             [bitecho.util.bucket :as bucket]
             [bitecho.util.window :as window]
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -357,33 +355,4 @@
 ;; 5. Static CI Purity & Diagnostics Ratchet (`d0161f8` Baseline = 843)
 ;; =============================================================================
 
-#?(:clj
-   (deftest bip059-s1-purity-and-diagnostics-ratchet-test
-     (testing "S1 modules have zero atoms, zero wall-clock calls, and zero hand-written :diagnostics updates"
-       (doseq [path ["src/bitecho/fx.cljc"
-                     "src/bitecho/util/window.cljc"
-                     "src/bitecho/util/bucket.cljc"]]
-         (let [src (slurp path)]
-           (is (not (re-find #"\((?:atom|swap!|reset!|volatile!|vreset!)\b" src))
-               (str "Rule 2 violation (stateful atom) in " path))
-           (is (not (re-find #"System/currentTimeMillis|js/Date" src))
-               (str "Rule 2 violation (wall-clock call) in " path))
-           (is (not (re-find #"update-in[^\n]*:diagnostics" src))
-               (str "BIP-059 S1 ratchet violation (hand-written :diagnostics update) in " path)))))
-
-     (testing "BIP-059 S1 diagnostics ratchet: repo-wide hand-written `update-in ... :diagnostics` count never exceeds d0161f8 baseline (843)"
-       (let [src-files (->> (file-seq (io/file "src/bitecho"))
-                            (filter #(and (.isFile ^java.io.File %)
-                                          (or (str/ends-with? (.getName ^java.io.File %) ".clj")
-                                              (str/ends-with? (.getName ^java.io.File %) ".cljc")
-                                              (str/ends-with? (.getName ^java.io.File %) ".cljs")))))
-             diag-sites (reduce
-                         (fn [acc ^java.io.File f]
-                           (+ acc (count (filter #(re-find #"update-in.*:diagnostics" %)
-                                                 (str/split-lines (slurp f))))))
-                         0
-                         src-files)]
-         (is (<= diag-sites 843)
-             (str "BIP-059 S1 diagnostics ratchet regression: found " diag-sites
-                  " `update-in ... :diagnostics` sites (ceiling 843 from d0161f8). "
-                  "Emit :fx/diagnose effects folded by kernel/fold-diagnostics instead."))))))
+;; Static purity/diagnostics ratchet superseded by homoiconic_compression_ratchet_test.clj (Wave 9B).

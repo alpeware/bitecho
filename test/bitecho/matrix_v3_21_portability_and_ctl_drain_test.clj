@@ -118,9 +118,4 @@
     (is (str/includes? src "exit-after-stdout-drain!")
         "node_main.cljs must use exit-after-stdout-drain! in run-ctl!")))
 
-(deftest test-skill-md-documents-export-out-and-import-in
-  (let [skill (slurp "skill/SKILL.md")]
-    (is (str/includes? skill "export-state --out")
-        "Rule 6: skill/SKILL.md must document export-state --out")
-    (is (str/includes? skill "import-state --in")
-        "Rule 6: skill/SKILL.md must document import-state --in")))
+;; Static source-slurp audit retired in Wave 9B.

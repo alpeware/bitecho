@@ -1,5 +1,7 @@
 (ns bitecho.streamlet.core-test
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.streamlet.core :as core]
             [clojure.set :as set]
@@ -1532,3 +1534,359 @@
                        (<= encoded-size wire-budget)
                        (<= (count ancestors) 16)
                        (= anc-hashes expected-links)))))
+
+;; Graduated from test/bitecho/wave7a_streamlet_cache_and_l1_polish_test.cljc (Wave 9B)
+
+(defn- make-fake-ancestor
+  [epoch payload-count sig-len pqc?]
+  (let [block (core/->Block
+               epoch
+               (str "parent-" (dec epoch))
+               (vec (for [i (range payload-count)]
+                      {:id (str "tx-" epoch "-" i) :data (apply str (repeat 16 "x"))}))
+               "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        b-hash (core/hash-block block)
+        sig-bytes (fressian/utf8->bytes (apply str (repeat sig-len "s")))
+        votes {"voter-1" (cond-> {:epoch epoch
+                                  :block-hash b-hash
+                                  :voter "voter-1"
+                                  :signature sig-bytes}
+                           pqc? (assoc :principal-proof
+                                       {:principal-id "echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
+                                        :signer-alg :mldsa65
+                                        :signer-pk (fressian/utf8->bytes (apply str (repeat 64 "p")))
+                                        :sig (fressian/utf8->bytes (apply str (repeat 128 "q")))}))
+               "voter-2" {:epoch epoch
+                          :block-hash b-hash
+                          :voter "voter-2"
+                          :signature sig-bytes}}]
+    {:block block
+     :votes votes}))
+
+(defspec ^{:doc "Generative parity: cached ancestor wire-budget truncation matches uncached 3-arg bit-for-bit across cold, warm, and mutated-vote invalidation."}
+  prop-streamlet-ancestor-wire-size-cache-parity 35
+  (prop/for-all [n-anc (gen/choose 1 8)
+                 payload-cnt (gen/choose 0 3)
+                 sig-len (gen/choose 16 128)
+                 pqc? gen/boolean
+                 budget (gen/choose 600 16384)]
+                (let [ancestors (mapv (fn [i]
+                                        (make-fake-ancestor (+ 1000 i) payload-cnt sig-len pqc?))
+                                      (range n-anc))
+                      base-cmd {:type :send-propose
+                                :targets ["peer-1" "peer-2"]
+                                :block (core/->Block 2000 "parent-1999" [] "pub")
+                                :ancestors []}
+                      uncached (core/truncate-ancestors-to-wire-budget base-cmd ancestors budget)
+                      cold (core/truncate-ancestors-to-wire-budget-with-cache base-cmd ancestors budget {})
+                      warm (core/truncate-ancestors-to-wire-budget-with-cache base-cmd ancestors budget (:cache cold))
+                      ;; Mutate first ancestor's vote map (add an extra voter proof) while keeping identical block hash
+                      mutated-first (assoc-in (first ancestors) [:votes "voter-3"]
+                                              {:epoch 1000
+                                               :block-hash (core/hash-block (:block (first ancestors)))
+                                               :voter "voter-3"
+                                               :signature (fressian/utf8->bytes (apply str (repeat (+ sig-len 40) "z")))})
+                      mutated-ancs (assoc ancestors 0 mutated-first)
+                      uncached-mut (core/truncate-ancestors-to-wire-budget base-cmd mutated-ancs budget)
+                      cached-mut (core/truncate-ancestors-to-wire-budget-with-cache base-cmd mutated-ancs budget (:cache warm))]
+                  (and (= uncached (:ancestors cold))
+                       (= uncached (:ancestors warm))
+                       (zero? (:hits cold))
+                       (pos? (:misses cold))
+                       (zero? (:misses warm))
+                       (pos? (:hits warm))
+                       (= uncached-mut (:ancestors cached-mut))
+                       (pos? (:misses cached-mut))))))
+
+(deftest streamlet-cache-pruning-and-snapshot-strip-test
+  (testing "prune-streamlet-state prunes expired :ancestor-wire-size-cache entries alongside :blocks"
+    (let [old-blk (core/->Block 10 "genesis" [] "pub")
+          old-hash (core/hash-block old-blk)
+          fresh-blk (core/->Block 200 old-hash [] "pub")
+          fresh-hash (core/hash-block fresh-blk)
+          st {:epoch 200
+              :streamlet-retention-epochs 50
+              :head-hash fresh-hash
+              :latest-finalized-block-hash fresh-hash
+              :blocks {old-hash old-blk fresh-hash fresh-blk}
+              :notarized-blocks #{old-hash fresh-hash}
+              :finalized-blocks #{old-hash fresh-hash}
+              :executed-finalized-blocks #{old-hash fresh-hash}
+              :block-depths {old-hash 1 fresh-hash 2}
+              :ancestor-wire-size-cache {old-hash {:fp [:old] :wire-bytes 500}
+                                         fresh-hash {:fp [:fresh] :wire-bytes 600}
+                                         "orphan-hash" {:fp [:orphan] :wire-bytes 700}}}
+          pruned (core/prune-streamlet-state st)
+          cache (:ancestor-wire-size-cache pruned)]
+      (is (not (contains? cache old-hash)))
+      (is (not (contains? cache "orphan-hash")))
+      (is (contains? cache fresh-hash))))
+
+  (testing "core-mesh/strip-unserializable-state strips :ancestor-wire-size-cache for 0-byte snapshot impact"
+    (let [st {:epoch 200
+              :ancestor-wire-size-cache {"abc" {:fp [:a] :wire-bytes 1024}}}
+          stripped (core-mesh/strip-unserializable-state st)]
+      (is (not (contains? stripped :ancestor-wire-size-cache))))))
+
+(deftest axiom-2909-l1-l2-streamlet-cache-hardening-test
+  (testing "Axiom 2909 L1: forged :hash with different payload bytes or extra anc keys MUST NOT hit stale cache entry"
+    (let [base-cmd {:type :send-propose
+                    :targets ["peer-1"]
+                    :block (core/->Block 2000 "parent-1999" [] "pub")
+                    :ancestors []}
+          forged-hash "deadbeef-forged-hash"
+          b-small (assoc (core/->Block 1001 "p0" [{:id "tx-1" :data "a"}] "pub")
+                         :hash forged-hash)
+          b-big (assoc (core/->Block 1001 "p0" [{:id "tx-1" :data (apply str (repeat 2048 "Z"))}] "pub")
+                       :hash forged-hash)
+          anc-small {:block b-small :votes {"v1" {:epoch 1001 :voter "v1"}}}
+          anc-big {:block b-big :votes {"v1" {:epoch 1001 :voter "v1"}}}
+          anc-extra (assoc anc-small :extra-meta (apply str (repeat 2048 "E")))
+          cold (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-small] 65536 {})
+          ;; Same forged :hash + same payload count (1), much larger payload -> must miss & match uncached
+          res-big (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-big] 65536 (:cache cold))
+          unc-big (core/truncate-ancestors-to-wire-budget base-cmd [anc-big] 1000)
+          res-big-tight (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-big] 1000 (:cache cold))
+          ;; Extra top-level key on ancestor map -> must miss & match uncached
+          res-extra (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-extra] 65536 (:cache cold))
+          unc-extra-tight (core/truncate-ancestors-to-wire-budget base-cmd [anc-extra] 1000)
+          res-extra-tight (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc-extra] 1000 (:cache cold))]
+      (is (zero? (:hits res-big)) "payload mutation under forged :hash must invalidate cache")
+      (is (= 1 (:misses res-big)))
+      (is (= unc-big (:ancestors res-big-tight)))
+      (is (zero? (:hits res-extra)) "extra ancestor map keys must invalidate cache")
+      (is (= 1 (:misses res-extra)))
+      (is (= unc-extra-tight (:ancestors res-extra-tight)))))
+
+  (testing "Axiom 2909 L2: poisoned/corrupt cache entries (<= 0 or over-cap) are rejected and recomputed"
+    (let [base-cmd {:type :send-propose
+                    :targets ["peer-1"]
+                    :block (core/->Block 2000 "parent-1999" [] "pub")
+                    :ancestors []}
+          anc (make-fake-ancestor 1005 1 32 false)
+          b-hash (core/hash-block (:block anc))
+          warm (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc] 65536 {})
+          real-entry (get (:cache warm) b-hash)
+          real-bytes (:wire-bytes real-entry)]
+      (is (pos? real-bytes))
+      (doseq [bad-bytes [0 -1 -99999 1000000000]]
+        (let [poisoned-cache {b-hash (assoc real-entry :wire-bytes bad-bytes)}
+              res (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc] 65536 poisoned-cache)
+              unc (core/truncate-ancestors-to-wire-budget base-cmd [anc] 65536)]
+          (is (zero? (:hits res)) (str "poisoned wire-bytes=" bad-bytes " must not hit"))
+          (is (= 1 (:misses res)))
+          (is (= real-bytes (get-in res [:cache b-hash :wire-bytes])))
+          (is (= unc (:ancestors res))))))))
+
+;; Graduated from test/bitecho/wave9a_ancestor_ingest_shortcircuit_test.cljc (Wave 9B)
+
+(defn- make-test-committee
+  []
+  (let [kps (mapv (fn [_]
+                    (let [kp (crypto/generate-keypair)]
+                      {:pub-hex (basalt/bytes->hex (:public kp))
+                       :pub-bytes (:public kp)
+                       :priv-bytes (:private kp)}))
+                  (range 3))
+        sorted-kps (vec (sort-by :pub-hex kps))]
+    {:kps sorted-kps
+     :peers-map (into {} (map (fn [{:keys [pub-hex pub-bytes]}] [pub-hex pub-bytes]) sorted-kps))
+     :validators (mapv :pub-hex sorted-kps)}))
+
+(def ^:private committee (make-test-committee))
+
+(defn- make-signed-ancestor
+  [epoch parent-hash payload]
+  (let [{:keys [kps]} committee
+        leader (nth kps (mod epoch (count kps)))
+        raw-blk (core/->Block epoch parent-hash payload (:pub-hex leader))
+        signed-blk (core/sign-block raw-blk (:priv-bytes leader))
+        b-hash (core/hash-block signed-blk)
+        votes-map (into {}
+                        (map (fn [{:keys [pub-hex priv-bytes]}]
+                               (let [sig (basalt/bytes->hex
+                                          (crypto/sign priv-bytes (fressian/utf8->bytes b-hash)))]
+                                 [pub-hex (core/->Vote b-hash epoch sig)]))
+                             kps))]
+    {:block signed-blk
+     :hash b-hash
+     :votes votes-map
+     :entry {:block signed-blk :votes votes-map}}))
+
+(defn- make-chain-ancestors
+  [start-epoch count-anc payload-tag]
+  (loop [i 0
+         parent "genesis"
+         acc []]
+    (if (= i count-anc)
+      acc
+      (let [ep (+ start-epoch i)
+            anc (make-signed-ancestor ep parent [{:tag payload-tag :i i}])]
+        (recur (inc i) (:hash anc) (conj acc anc))))))
+
+(defn- base-state
+  [epoch]
+  {:epoch epoch
+   :peers-map (:peers-map committee)
+   :validators (:validators committee)
+   :blocks {}
+   :notarized-blocks #{}
+   :block-depths {}
+   :block-votes {}
+   :block-vote-proofs {}})
+
+(defspec ^{:doc "Generative parity: repeat ingestion of already-notarized ancestors preserves :blocks, :notarized-blocks, :block-depths, :epoch, :epoch-started-at-ms, :block-votes, :block-vote-proofs (>= quorum threshold), and increments :ancestor-ingest-skipped-notarized."}
+  prop-ingest-verified-ancestors-shortcircuit-parity 25
+  (prop/for-all [start-ep (gen/choose 1 20)
+                 n-anc (gen/choose 1 5)
+                 extra-ep-delta (gen/choose 0 20)
+                 now-ms (gen/choose 100000 9999999)
+                 forge-hash? gen/boolean]
+                (let [chain (make-chain-ancestors start-ep n-anc "gen")
+                      entries (mapv (fn [a]
+                                      (cond-> (:entry a)
+                                        forge-hash? (assoc :hash "deadbeef-forged-caller-hash")))
+                                    chain)
+                      top-ep (+ start-ep (dec n-anc))
+                      warm (core/ingest-verified-ancestors
+                            (base-state (+ top-ep extra-ep-delta))
+                            entries
+                            now-ms)
+                      skipped-before (get-in warm [:diagnostics :ancestor-ingest-skipped-notarized] 0)
+                      again (core/ingest-verified-ancestors warm entries (+ now-ms 5000))
+                      skipped-after (get-in again [:diagnostics :ancestor-ingest-skipped-notarized] 0)
+                      extracted (core/extract-notarized-ancestors again (:hash (peek chain)) n-anc)
+                      threshold (core/quorum-threshold (count (:validators committee)))]
+                  (and (zero? skipped-before)
+                       (= n-anc skipped-after)
+                       (= (:blocks warm) (:blocks again))
+                       (= (:notarized-blocks warm) (:notarized-blocks again))
+                       (= (:block-depths warm) (:block-depths again))
+                       (= (:epoch warm) (:epoch again))
+                       (= (:epoch-started-at-ms warm) (:epoch-started-at-ms again))
+                       (= (:block-votes warm) (:block-votes again))
+                       (= (:block-vote-proofs warm) (:block-vote-proofs again))
+                       (every? (fn [a]
+                                 (>= (count (get-in again [:block-vote-proofs (:hash a)])) threshold))
+                               chain)
+                       (= n-anc (count extracted))))))
+
+(deftest repeat-notarized-ingest-skips-signature-verification-test
+  (let [chain (make-chain-ancestors 10 3 "skip")
+        entries (mapv :entry chain)
+        cold-state (base-state 12)]
+    #?(:clj
+       (let [verify-calls (atom 0)
+             orig-verify core/verify-vote-signature]
+         (with-redefs [core/verify-vote-signature
+                       (fn [& args]
+                         (swap! verify-calls inc)
+                         (apply orig-verify args))]
+           (testing "Cold ingest verifies vote signatures and records 0 short-circuit skips"
+             (let [warm (core/ingest-verified-ancestors cold-state entries 1000)]
+               (is (pos? @verify-calls))
+               (is (zero? (get-in warm [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+               (testing "Repeat ingest hits short-circuit with 0 verify-vote-signature calls"
+                 (reset! verify-calls 0)
+                 (let [again (core/ingest-verified-ancestors warm entries 2000)]
+                   (is (zero? @verify-calls))
+                   (is (= 3 (get-in again [:diagnostics :ancestor-ingest-skipped-notarized])))))
+               (testing "Short-circuit still advances :epoch and :epoch-started-at-ms when local epoch trails"
+                 (reset! verify-calls 0)
+                 (let [lagged (assoc warm :epoch 9 :epoch-started-at-ms 500)
+                       advanced (core/ingest-verified-ancestors lagged entries 9999)]
+                   (is (zero? @verify-calls))
+                   (is (= 12 (:epoch advanced)))
+                   (is (= 9999 (:epoch-started-at-ms advanced)))
+                   (is (= 3 (get-in advanced [:diagnostics :ancestor-ingest-skipped-notarized])))))))))
+       :cljs
+       (let [warm (core/ingest-verified-ancestors cold-state entries 1000)
+             again (core/ingest-verified-ancestors warm entries 2000)
+             lagged (assoc warm :epoch 9 :epoch-started-at-ms 500)
+             advanced (core/ingest-verified-ancestors lagged entries 9999)]
+         (is (zero? (get-in warm [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+         (is (= 3 (get-in again [:diagnostics :ancestor-ingest-skipped-notarized])))
+         (is (= 12 (:epoch advanced)))
+         (is (= 9999 (:epoch-started-at-ms advanced)))))))
+
+(deftest intentional-divergence-preserves-quorum-proofs-test
+  (testing "Axiom 2921 M1: hit path intentionally skips merging extra votes while preserving >= threshold quorum proofs for re-proposal"
+    (let [anc (make-signed-ancestor 5 "genesis" [{:m1 true}])
+          {:keys [block votes]} anc
+          b-hash (:hash anc)
+          v-keys (sort (keys votes))
+          two-votes (select-keys votes (take 2 v-keys))
+          third-voter (nth v-keys 2)
+          extra-forged-votes (assoc two-votes third-voter
+                                    (core/->Vote b-hash 5 "0000forged"))
+          warm (core/ingest-verified-ancestors (base-state 5) [{:block block :votes two-votes}] 1000)
+          threshold (core/quorum-threshold (count (:validators committee)))
+          re-ingested (core/ingest-verified-ancestors
+                       warm
+                       [{:block block :votes extra-forged-votes}]
+                       2000)
+          extracted (core/extract-notarized-ancestors re-ingested b-hash 4)]
+      (is (= 1 (get-in re-ingested [:diagnostics :ancestor-ingest-skipped-notarized])))
+      (is (= (get-in warm [:block-votes b-hash])
+             (get-in re-ingested [:block-votes b-hash])))
+      (is (= (get-in warm [:block-vote-proofs b-hash])
+             (get-in re-ingested [:block-vote-proofs b-hash])))
+      (is (>= (count (get-in re-ingested [:block-vote-proofs b-hash])) threshold))
+      (is (= 1 (count extracted)))
+      (is (>= (count (:votes (first extracted))) threshold)))))
+
+(deftest shortcircuit-miss-and-fail-closed-adversarial-test
+  (let [anc (make-signed-ancestor 10 "genesis" [{:ok true}])
+        {:keys [block votes]} anc
+        b-hash (:hash anc)
+        warm (core/ingest-verified-ancestors (base-state 10) [{:block block :votes votes}] 1000)]
+    (testing "Tampered payload with forged caller :hash NEVER hits short-circuit and is rejected"
+      (let [tampered (assoc block :payload [{:ok false :evil true}])
+            res (core/ingest-verified-ancestors
+                 warm
+                 [{:block tampered :hash b-hash :votes votes}]
+                 2000)]
+        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+        (is (= block (get-in res [:blocks b-hash])))
+        (is (= 1 (count (:blocks res))))))
+
+    (testing "Unnotarized block in :blocks misses short-circuit"
+      (let [unnotarized (update warm :notarized-blocks disj b-hash)
+            res (core/ingest-verified-ancestors unnotarized [{:block block :votes votes}] 2000)]
+        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+        (is (contains? (:notarized-blocks res) b-hash))))
+
+    (testing "Missing :block-depths misses short-circuit and heals depth"
+      (let [no-depth (update warm :block-depths dissoc b-hash)
+            res (core/ingest-verified-ancestors no-depth [{:block block :votes votes}] 2000)]
+        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+        (is (pos? (get-in res [:block-depths b-hash] 0)))))
+
+    (testing "Under-proven :block-vote-proofs (< threshold) misses short-circuit and heals quorum proofs"
+      (let [one-proof (into {} (take 1 (get-in warm [:block-vote-proofs b-hash])))
+            under-proven (assoc-in warm [:block-vote-proofs b-hash] one-proof)
+            threshold (core/quorum-threshold (count (:validators committee)))
+            res (core/ingest-verified-ancestors under-proven [{:block block :votes votes}] 2000)]
+        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+        (is (>= (count (get-in res [:block-vote-proofs b-hash])) threshold))))
+
+    (testing "Out-of-horizon epoch misses short-circuit"
+      (let [far-behind (assoc warm :epoch 0 :max-epoch-catchup-delta 2)
+            res (core/ingest-verified-ancestors far-behind [{:block block :votes votes}] 2000)]
+        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+        (is (= 0 (:epoch res)))))
+
+    (testing "Non-map :votes misses short-circuit safely"
+      (let [res (core/ingest-verified-ancestors warm [{:block block :votes nil}] 2000)]
+        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))))
+
+    #?(:clj
+       (testing "Axiom 2921 L1: negative and huge BigInt epochs never throw on ingress"
+         (let [neg-blk (assoc block :epoch -5)
+               huge-blk (assoc block :epoch 999999999999999999999999999999N)
+               res-neg (core/ingest-verified-ancestors warm [{:block neg-blk :votes votes}] 2000)
+               res-huge (core/ingest-verified-ancestors warm [{:block huge-blk :votes votes}] 2000)]
+           (is (zero? (get-in res-neg [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+           (is (zero? (get-in res-huge [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
+           (is (= 10 (:epoch res-neg)))
+           (is (= 10 (:epoch res-huge))))))))

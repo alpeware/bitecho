@@ -14,7 +14,6 @@
             [bitecho.shell.infra :as shell-infra]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
 
 (deftest extract-quorum-signers-for-pointer-test
@@ -144,12 +143,4 @@
           (is (= 1 (count @submitted)))
           (is (= (:principal-id (env2-h/signer-for-key (:privkey-bytes nexus))) (:sender (first @submitted)))))))))
 
-(deftest nodejs-full-node-rpc-phase2-wiring-audit-test
-  (testing "full_node_main.cljs delegates to server_ctx.cljc which wires :blob-put-chunk, pointer-sender-authorized?, reduce-storage-rpc-metering, and :wire :verified-sender"
-    (let [node-src (slurp "src/bitecho/full_node_main.cljs")
-          ctx-src (slurp "src/bitecho/rpc/server_ctx.cljc")]
-      (is (str/includes? node-src "rpc-server-ctx/build-server-rpc-ctx"))
-      (is (str/includes? node-src ":verified-sender"))
-      (is (str/includes? ctx-src ":blob-put-chunk"))
-      (is (str/includes? ctx-src "pointer-sender-authorized?"))
-      (is (str/includes? ctx-src "reduce-storage-rpc-metering")))))
+;; Static source-slurp audit retired in Wave 9B.

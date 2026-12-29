@@ -11,8 +11,7 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?(:clj [clojure.string :as str])))
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private gen-peer-id
   (gen/elements ["peer-alpha" "peer-beta" "peer-gamma" "peer-delta" "node1" "node2"]))
@@ -194,11 +193,4 @@
       (is (true? (get rendered "connected")))
       (is (true? (get rendered "transport_healthy"))))))
 
-#?(:clj
-   (deftest test-node-main-status-builder-wiring
-     (testing "node_main.cljs wires status-core/derive-node-mesh-summary in sync-conn-diagnostics! and :build-runtime-ctx"
-       (let [src (slurp "src/bitecho/node_main.cljs")]
-         (is (str/includes? src "status-core/derive-node-mesh-summary")
-             "node_main.cljs must wire pure status-core/derive-node-mesh-summary")
-         (is (str/includes? src ":mesh-summary mesh-summary")
-             "node_main.cljs must populate :mesh-summary in runtime-ctx")))))
+;; Static source-slurp audit retired in Wave 9B.

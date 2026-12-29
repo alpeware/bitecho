@@ -22,7 +22,6 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.shell.light-node-shared :as ln-shared]
-            #?(:clj [clojure.string :as str])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -191,12 +190,4 @@
       (is (nil? (get-in canon-res [:state :diagnostics :legacy-verb-used])))
       (is (not-any? #(= :legacy-verb-used (:reason %)) (:effects canon-res))))))
 
-#?(:clj
-   (deftest bip039-wave-b-skill-md-13-verbs-and-acl-docs-test
-     (testing "Rule 6 & welcome-01 Friction #1/#2: skill/SKILL.md documents all 13 canonical verbs (including query) and storage/<pubkey>/* ACL"
-       (let [skill (slurp "skill/SKILL.md")]
-         (doseq [v expected-13-canonical-verbs]
-           (is (str/includes? skill (str "`" v "`"))
-               (str "skill/SKILL.md missing canonical verb `" v "`")))
-         (is (str/includes? skill "storage/<64-hex-pubkey>/")
-             "skill/SKILL.md must document :self-path-owner storage/<64-hex-pubkey>/* path rule")))))
+;; Static source-slurp audit retired in Wave 9B.

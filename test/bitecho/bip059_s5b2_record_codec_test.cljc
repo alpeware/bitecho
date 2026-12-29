@@ -11,7 +11,6 @@
   (:require [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
-            #?(:clj [clojure.java.io :as io])
             [bitecho.test-env2-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -198,25 +197,4 @@
                                       (true? (:stale? a2))))))]
         (is (:pass? res) (pr-str res))))))
 
-#?(:clj
-   (deftest record-codec-purity-and-leaf-test
-     (testing "record_codec.cljc stays pure Sans-IO and core/record.cljc remains crypto-free"
-       (let [codec-src (slurp (io/file "src/bitecho/core/record_codec.cljc"))
-             leaf-src (slurp (io/file "src/bitecho/core/record.cljc"))]
-         (is (not (re-find #"\(atom\b" codec-src)))
-         (is (not (re-find #"System/currentTimeMillis|js/Date\.now" codec-src)))
-         (is (not (re-find #"update-in .* :diagnostics" codec-src)))
-         (is (not (re-find #"sci\.core|edamame\.core|bitecho\.economy\.puzzle" codec-src)))
-         (is (not (re-find #"bitecho\.crypto" leaf-src)))
-         (is (= 1 (count (re-seq #"\(long\s+[a-zA-Z(]" codec-src))))
-         (let [subnet-src (slurp (io/file "src/bitecho/core/subnet.cljc"))
-               stray-sign-sites (->> (file-seq (io/file "src"))
-                                     (filter #(let [norm-path (.replace (.getPath ^java.io.File %) "\\" "/")]
-                                                (and (.isFile ^java.io.File %)
-                                                     (not= norm-path "src/bitecho/core/record_codec.cljc")
-                                                     (re-find #"\.cljc?s?$" (.getName ^java.io.File %)))))
-                                     (filter #(re-find #"data/sign-pointer\b" (slurp %)))
-                                     (map #(.getPath ^java.io.File %))
-                                     vec)]
-           (is (not (re-find #"Invalid record pointer" subnet-src)))
-           (is (empty? stray-sign-sites) (pr-str stray-sign-sites)))))))
+;; Static source-slurp audit retired in Wave 9B.

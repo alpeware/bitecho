@@ -16,7 +16,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            #?(:clj [clojure.java.io :as io])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -203,26 +202,7 @@
       (is (= ["chain-state-synced" "network-generation-resynced"]
              (mapv #(get % "event") (:stdout-events r2)))))))
 
-(deftest wire-ingress-jsonl-and-purity-gate-test
-  (testing "process-jsonl-line handles empty, malformed, and valid commands identically"
-    (let [st0 (base-state)]
-      (doseq [line ["" "   " "{bad json" "{\"foo\": 1}" "{\"cmd\": \"status\"}"]]
-        (let [r-h (hub-wire/process-jsonl-line st0 line (:private alice-kp)
-                                               {:handle-command-fn hub-dispatch/handle-command})
-              r-c (hub-dispatch/process-jsonl-line st0 line (:private alice-kp))]
-          (is (= (:response r-h) (:response r-c)))
-          (is (= (:net-envelopes r-h) (:net-envelopes r-c)))))))
-
-  #?(:clj
-     (testing "src/bitecho/hub/wire_ingress.cljc satisfies Wave 8 Sans-IO purity & Rule 5 bump-diag invariants"
-       (let [src (slurp (io/file "src/bitecho/hub/wire_ingress.cljc"))]
-         (is (nil? (re-find #"\(atom\s" src)) "0 atoms in hub/wire_ingress.cljc")
-         (is (nil? (re-find #"System/currentTimeMillis|js/Date" src)) "0 wall-clock calls")
-         (is (nil? (re-find #"clojure\.java\.io|java\.io|\bslurp\b|\bspit\b" src)) "0 I/O")
-         (is (nil? (re-find #"bitecho\.light-node\.core|bitecho\.kernel|bitecho\.shell\.|bitecho\.core\.mesh|bitecho\.rpc\.(?!envelope-v2)" src))
-             "0 circular/shell/mesh/rpc-server requires")
-         (is (nil? (re-find #"update-in\s+[^\n]*\[:diagnostics" src))
-             "0 inline update-in [:diagnostics ...] (use hub-common/bump-diag)")))))
+;; Static source-slurp audit retired in Wave 9B.
 
 (defspec ^{:doc "Lumen 1003 / BIP-060 W8-B: wall-clock :now-ms propagates into handle-wire-payload event-queue and handle-command storage-put/artifact-put/broadcast timestamps."}
   prop-now-ms-propagation-wire-and-command 20

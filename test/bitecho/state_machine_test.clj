@@ -2,10 +2,13 @@
   "Tests for the pure state machine integrating Basalt, Murmur, Sieve, and Contagion."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
             [bitecho.economy.burn :as burn]
+            [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.rendezvous.core :as rdv]
@@ -4336,5 +4339,102 @@
         (is (= 95000 (:balance (get-in s-recovered [:ledger pub1]))))
         (is (= 105000 (:balance (get-in s-recovered [:ledger pub2]))))))))
 
+;; Graduated from test/bitecho/wave50_cell_shadow_read_only_test.cljc (Wave 9B)
 
+(def ^:private gen-pos-amt
+  (gen/choose 100 500000))
 
+(defspec ^{:doc "Wave 50 / Gate G-C2a: --cell-shadow-mode defaults to :disabled, accepts all 4 modes (:disabled, :shadow-read-only, :genesis-reserved, :active-cutover), enforces CLI > config-pointer precedence, and fails closed on invalid modes."}
+  prop-wave50-cell-shadow-flag-parser-and-hold-enforcement 50
+  (prop/for-all [cutover-mode (gen/elements ["genesis-reserved" "active-cutover"])
+                 bad-mode (gen/elements ["shadow" "enabled" "true" "cutover" "" "active"])
+                 sep (gen/elements ["=" " "])]
+                (let [mk-argv (fn [v] (if (= sep "=") [(str "--cell-shadow-mode=" v)] ["--cell-shadow-mode" v]))
+                      p-def (flags/parse-cell-shadow-flags [])
+                      p-dis (flags/parse-cell-shadow-flags (mk-argv "disabled"))
+                      p-ro (flags/parse-cell-shadow-flags (mk-argv "shadow-read-only"))
+                      p-cut (flags/parse-cell-shadow-flags (mk-argv cutover-mode))
+                      p-bad (flags/parse-cell-shadow-flags (mk-argv bad-mode))
+                      ;; Policy precedence: CLI > config-pointer > :disabled, invalid modes fail closed
+                      r-ptr (flags/resolve-effective-cell-shadow-policy
+                             {:cell-shadow-mode :disabled}
+                             {:explicit-cli-keys #{}
+                              :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
+                      r-cli-wins (flags/resolve-effective-cell-shadow-policy
+                                  {:cell-shadow-mode :disabled}
+                                  {:explicit-cli-keys #{:cell-shadow-mode}
+                                   :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
+                      r-ptr-cut (flags/resolve-effective-cell-shadow-policy
+                                 {:cell-shadow-mode :disabled}
+                                 {:explicit-cli-keys #{}
+                                  :config-pointer-override {:cell-shadow-mode (keyword cutover-mode)}})
+                      r-ptr-bad (flags/resolve-effective-cell-shadow-policy
+                                 {:cell-shadow-mode :disabled}
+                                 {:explicit-cli-keys #{}
+                                  :config-pointer-override {:cell-shadow-mode :bogus-mode}})]
+                  (and (true? (:ok? p-def)) (= :disabled (:cell-shadow-mode p-def))
+                       (true? (:ok? p-dis)) (= :disabled (:cell-shadow-mode p-dis))
+                       (true? (:ok? p-ro)) (= :shadow-read-only (:cell-shadow-mode p-ro))
+                       (true? (:ok? p-cut)) (= (keyword cutover-mode) (:cell-shadow-mode p-cut))
+                       (false? (:ok? p-bad))
+                       (true? (:ok? r-ptr)) (= :shadow-read-only (:cell-shadow-mode r-ptr))
+                       (true? (:ok? r-cli-wins)) (= :disabled (:cell-shadow-mode r-cli-wins))
+                       (true? (:ok? r-ptr-cut)) (= (keyword cutover-mode) (:cell-shadow-mode r-ptr-cut))
+                       (false? (:ok? r-ptr-bad))))))
+
+(defspec ^{:doc "G-C2b-2: Direct Cell lock/consume/relock & consensus rehydration preserve zero divergence and accurate status summary."}
+  prop-wave50-hydration-and-o1-mirror-zero-divergence 30
+  (prop/for-all [esc-amt gen-pos-amt
+                 bnt-amt gen-pos-amt
+                 vlt-amt gen-pos-amt
+                 vc-cap (gen/choose 1000 200000)
+                 vc-spent (gen/choose 0 500)
+                 custody (gen/elements [nil :bootstrap :team :partners :ecosystem])
+                 ep (gen/choose 1000 400000)]
+                (let [base0 {:epoch ep :network-uri "devnet.bitecho.org" :cells {} :cell-nullifiers {} :rev-by-origin {}}
+                      s1 (:state (cell/direct-lock-cell base0 {:origin-kind :escrow :origin-id "esc-1" :owner "alice" :amount esc-amt :asset-id :ECHO :epoch ep}))
+                      s2 (:state (cell/direct-lock-cell s1 {:origin-kind :bounty-escrow :origin-id "bnt-1" :owner "bob" :amount bnt-amt :asset-id :ECHO :epoch ep}))
+                      s3 (:state (cell/direct-lock-cell s2 {:origin-kind :vault :origin-id "vlt-1" :owner "carol" :amount vlt-amt :asset-id :ECHO :custody-bucket custody :epoch ep}))
+                      s4 (:state (cell/direct-lock-cell s3 {:origin-kind :voucher-channel :origin-id "vc-1" :owner "dave" :amount (- vc-cap vc-spent) :asset-id :ECHO :epoch ep}))
+                      [sh0 fx0] (cell/rehydrate-shadow-from-consensus-cells s4 {:mode :active-cutover :network-uri "devnet.bitecho.org"})
+                      vlt-spend (quot vlt-amt 2)
+                      vlt-rem (- vlt-amt vlt-spend)
+                      vc-delta 100
+                      s5 (:state (cell/direct-consume-cell s4 {:origin-kind :escrow :origin-id "esc-1" :spend-kind :release :epoch (+ ep 2)}))
+                      s6 (:state (cell/direct-lock-cell s5 {:origin-kind :escrow :origin-id "esc-2" :owner "erin" :amount 777 :asset-id :ECHO :epoch (+ ep 2)}))
+                      s7 (:state (cell/direct-relock-cell s6 {:origin-kind :vault :origin-id "vlt-1" :spend-kind :spend :new-amount vlt-rem :epoch (+ ep 2)}))
+                      s8 (:state (cell/direct-relock-cell s7 {:origin-kind :voucher-channel :origin-id "vc-1" :spend-kind :voucher-settle :new-amount (- vc-cap (+ vc-spent vc-delta)) :epoch (+ ep 2)}))
+                      [sh1 fx1] (cell/rehydrate-shadow-from-consensus-cells s8 {:mode :active-cutover :network-uri "devnet.bitecho.org"})
+                      summary (cell/shadow-status-summary sh1 :active-cutover)]
+                  (and (true? (:healthy? sh0))
+                       (empty? fx0)
+                       (nil? (:cells sh0))
+                       (= 4 (count (:by-origin sh0)))
+                       (true? (:healthy? sh1))
+                       (empty? fx1)
+                       (= 777 (get-in sh1 [:totals-by-origin [:escrow :ECHO]]))
+                       (= bnt-amt (get-in sh1 [:totals-by-origin [:bounty-escrow :ECHO]]))
+                       (= vlt-rem (get-in sh1 [:totals-by-origin [:vault :ECHO]]))
+                       (= (- vc-cap (+ vc-spent vc-delta)) (get-in sh1 [:totals-by-origin [:voucher-channel :ECHO]]))
+                       (= "active-cutover" (get summary "mode"))
+                       (true? (get summary "healthy"))
+                       (= 0 (get summary "divergence_count"))))))
+
+(defspec ^{:doc "Wave 50: Checkpoint state digest is bit-identical with or without ephemeral :cell-shadow, and persistence strips :cell-shadow."}
+  prop-wave50-checkpoint-digest-bit-identical-and-ephemeral-strip 30
+  (prop/for-all [esc-amt gen-pos-amt
+                 vlt-amt gen-pos-amt
+                 ep (gen/choose 100 500000)]
+                (let [base-st {:epoch ep
+                               :ledger {"alice" {:balance 100000 :seq 1 :deps []}}
+                               :escrows {"e1" {:status :locked :amount esc-amt :depositor "alice"}}
+                               :vaults {"v1" {:balance vlt-amt :owner "alice"}}
+                               :total-minted 1000000
+                               :validators ["node1" "node2" "node3"]}
+                      sh (cell/init-shadow-state {:mode :shadow-read-only})
+                      st-shadow (assoc base-st :cell-shadow sh)
+                      d-off (sm/compute-checkpoint-state-digest base-st)
+                      d-on (sm/compute-checkpoint-state-digest st-shadow)
+                      stripped (core-mesh/strip-unserializable-state st-shadow)]
+                  (and (= d-off d-on)
+                       (not (contains? stripped :cell-shadow))))))

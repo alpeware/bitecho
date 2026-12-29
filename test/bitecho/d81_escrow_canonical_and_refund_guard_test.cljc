@@ -126,11 +126,11 @@
                                      (assoc :finalized-epoch current-ep
                                             :escrows {eid escrow}))
                       payer-res (hub-dispatch/handle-command payer-state
-                                                           {"cmd" "refund-intent" "escrow_id" eid}
-                                                           (:privkey-bytes payer-id))
+                                                             {"cmd" "refund-intent" "escrow_id" eid}
+                                                             (:privkey-bytes payer-id))
                       recv-res (hub-dispatch/handle-command recv-state
-                                                          {"cmd" "refund-intent" "escrow_id" eid}
-                                                          (:privkey-bytes recv-id))]
+                                                            {"cmd" "refund-intent" "escrow_id" eid}
+                                                            (:privkey-bytes recv-id))]
                   (and
                    ;; Receiver voluntary refund is ALWAYS permitted regardless of expiry
                    (true? (get-in recv-res [:response "ok"]))
@@ -154,8 +154,8 @@
     (let [payer-id (test-id)
           st (hub-pers/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch 10})
           res (hub-dispatch/handle-command st
-                                         {"cmd" "refund-intent" "escrow_id" "esc-unknown-1"}
-                                         (:privkey-bytes payer-id))]
+                                           {"cmd" "refund-intent" "escrow_id" "esc-unknown-1"}
+                                           (:privkey-bytes payer-id))]
       (is (true? (get-in res [:response "ok"])))
       (is (= "refund-submitted" (get-in res [:response "status"])))
       (is (= 1 (count (:net-envelopes res)))))))

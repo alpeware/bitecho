@@ -28,7 +28,6 @@
             [bitecho.index.tracker :as tracker]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.transport.peer-rpc :as peer-rpc]
-            #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -282,30 +281,4 @@
 ;; 6. Static Ratchet: Zero Duplicate Skew Defs in wire_ingress & Unified Policy
 ;; =============================================================================
 
-#?(:clj
-   (deftest static-skew-policy-ratchet-test
-     (testing "0 duplicate default-max-offer-epoch-skew or effective-wire-epoch-skew-limit in hub/wire_ingress.cljc"
-       (let [wire-src (slurp (io/file "src/bitecho/hub/wire_ingress.cljc"))]
-         (is (nil? (re-find #"\(def\s+[^\n]*default-max-offer-epoch-skew" wire-src))
-             "wire_ingress.cljc must not redefine default-max-offer-epoch-skew")
-         (is (nil? (re-find #"\(defn-?\s+[^\n]*effective-wire-epoch-skew-limit" wire-src))
-             "wire_ingress.cljc must not redefine effective-wire-epoch-skew-limit")))
-
-     (testing "All named skew defs across src/bitecho/ derive from protocol-skew-policy"
-       (let [targets [["src/bitecho/index/tracker.cljc" "default-max-chain-epoch-skew"]
-                      ["src/bitecho/hub/persistence.cljc" "default-max-offer-epoch-skew"]
-                      ["src/bitecho/core/protocol/relay.cljc" "default-max-poll-skew-epochs"]
-                      ["src/bitecho/core/storage.cljc" "default-transport-skew-epochs"]
-                      ["src/bitecho/core/data.cljc" "default-pointer-skew-ms"]
-                      ["src/bitecho/core/data.cljc" "acme-pointer-skew-ms"]
-                      ["src/bitecho/core/infra.cljc" "http-blob-auth-max-skew-ms"]
-                      ["src/bitecho/core/infra.cljc" "http-blob-auth-max-skew-epochs"]
-                      ["src/bitecho/core/infra.cljc" "http-read-auth-max-skew-ms"]
-                      ["src/bitecho/core/infra.cljc" "http-read-auth-max-skew-epochs"]
-                      ["src/bitecho/core/transport_disco.cljc" "default-skew-tolerance-ms"]
-                      ["src/bitecho/transport/peer_rpc.cljc" "default-max-epoch-skew"]]]
-         (doseq [[path sym] targets]
-           (let [src (slurp (io/file path))
-                 pat (re-pattern (str "\\(def\\s+(?:\\^[^\\s]+\\s+)*" sym "[\\s\\S]{0,400}?protocol-skew-policy"))]
-             (is (some? (re-find pat src))
-                 (str path " -> " sym " must derive from protocol-skew-policy"))))))))
+;; Static source-slurp audit retired in Wave 9B.

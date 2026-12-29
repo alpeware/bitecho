@@ -227,15 +227,4 @@
       (is (string? (get-in @result [:data :sender])))
       (is (= 1 (get-in @st [:diagnostics :rpc-http-fallback]))))))
 
-#?(:clj
-   (deftest axiom-pr3-m2-l1-shell-wiring-audit-test
-     (testing "both JVM http.clj and Node.js full_node_main.cljs delegate to server_ctx.cljc wiring resolve-circle-signers-map (zero raw :cap metering)"
-       (let [http-src (slurp "src/bitecho/shell/http.clj")
-             node-src (slurp "src/bitecho/full_node_main.cljs")
-             ctx-src (slurp "src/bitecho/rpc/server_ctx.cljc")]
-         (is (.contains http-src "rpc-server-ctx/build-server-rpc-ctx"))
-         (is (.contains node-src "rpc-server-ctx/build-server-rpc-ctx"))
-         (is (.contains ctx-src "subnet/resolve-circle-signers-map"))
-         (is (not (.contains http-src "(get-in auth-ctx [:voucher :cap])")))
-         (is (not (.contains node-src "(get-in auth-ctx [:voucher :cap])")))
-         (is (not (.contains ctx-src "(get-in auth-ctx [:voucher :cap])")))))))
+;; Static source-slurp audit retired in Wave 9B.

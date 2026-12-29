@@ -315,9 +315,9 @@
                  :diagnostics {}}
           hop2-msg (make-signed-hub-relay-msg sender-kp target-hex {:hop-count 2})
           res (hub-dispatch/handle-wire-p2p-hub-relay-guarded ln-st hop2-msg (:private self-kp)
-                                                            {:raw-bytes-len 256
-                                                             :transport-ip "198.51.100.40"
-                                                             :now-ms 9000})]
+                                                              {:raw-bytes-len 256
+                                                               :transport-ip "198.51.100.40"
+                                                               :now-ms 9000})]
       (is (empty? (:net-envelopes res)))
       (is (pos? (long (get-in res [:state :diagnostics :p2p-relay-defense-rejected] 0)))))))
 
@@ -480,7 +480,7 @@
           hop1-self-msg (make-signed-hub-relay-msg legit-kp hub-hex {:hop-count 1})
           ;; Attacker sends oversize frame from 203.0.113.99 (+3 strikes -> throttle threshold)
           r-atk (hub-dispatch/handle-wire-p2p-hub-relay-guarded hub-st atk-msg (:private hub-kp)
-                                                              {:source-ip "203.0.113.99" :raw-bytes-len 32768 :now-ms 1000})
+                                                                {:source-ip "203.0.113.99" :raw-bytes-len 32768 :now-ms 1000})
           ;; Unrelated legit peer via nil-opts wire dispatch MUST NOT share "unknown-transport" bucket!
           r-legit (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-atk) legit-msg (:private hub-kp) nil)
           ;; Axiom N3: hop-count=1 addressed to self MUST be allowed for local delivery (not rejected!)

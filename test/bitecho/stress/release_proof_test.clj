@@ -174,8 +174,8 @@
           alice-priv (:private alice-kp)
           bob-pub (basalt/bytes->hex (:public bob-kp))
           bob-st (hub-pers/init-light-state {:pubkey-hex bob-pub}
-                                              {:network-uri "devnet.bitecho.org"
-                                               :subnet-id "devnet.bitecho.org"})
+                                            {:network-uri "devnet.bitecho.org"
+                                             :subnet-id "devnet.bitecho.org"})
           foreign-tx (account/create-transfer
                       alice-priv
                       {:sender alice-pub

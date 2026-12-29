@@ -135,15 +135,15 @@
                     :pointer/proof {:proof/type :self}}
           hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider alice))
           st0 (hub-pers/init-light-state (:spki-pub alice)
-                                      {:subnet-id "devnet.bitecho.org"
-                                       :subscribed-subnets #{"bitecho.org/dev"}})
+                                         {:subnet-id "devnet.bitecho.org"
+                                          :subscribed-subnets #{"bitecho.org/dev"}})
           res (hub-dispatch/handle-wire-payload st0
-                                         {:type :storage-replicate
-                                          :subnet-id "bitecho.org/dev"
-                                          :path "plans/repl-test.edn"
-                                          :blob {:cid cid :bytes blob-bytes :media-type "text/plain"}
-                                          :pointer hyb-ptr}
-                                         (get-in alice [:ed :private]))
+                                                {:type :storage-replicate
+                                                 :subnet-id "bitecho.org/dev"
+                                                 :path "plans/repl-test.edn"
+                                                 :blob {:cid cid :bytes blob-bytes :media-type "text/plain"}
+                                                 :pointer hyb-ptr}
+                                                (get-in alice [:ed :private]))
           stored-ptr (or (get-in (:state res) [:storage-pointers ["bitecho.org/dev" "plans/repl-test.edn"]])
                          (get-in (:state res) [:pointers ["bitecho.org/dev" "plans/repl-test.edn"]]))]
       (is (some? stored-ptr))

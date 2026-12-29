@@ -277,17 +277,17 @@
           b1 (data/make-blob (fressian/utf8->bytes "simon-state-1") "text/plain")
           p1 (make-signed-pointer kp-child child-sid "head/simon" 1 (:blob/cid b1))
           res-blob (hub-dispatch/route-multiplexed-envelope mux0
-                                                          {:subnet-id child-sid
-                                                           :type :put-blob
-                                                           :blob b1
-                                                           :sender pub-child}
-                                                          nil)
+                                                            {:subnet-id child-sid
+                                                             :type :put-blob
+                                                             :blob b1
+                                                             :sender pub-child}
+                                                            nil)
           res-ptr (hub-dispatch/route-multiplexed-envelope (:mux res-blob)
-                                                         {:subnet-id child-sid
-                                                          :type :publish-pointer
-                                                          :pointer p1
-                                                          :sender pub-child}
-                                                         nil)
+                                                           {:subnet-id child-sid
+                                                            :type :publish-pointer
+                                                            :pointer p1
+                                                            :sender pub-child}
+                                                           nil)
           final-mux (:mux res-ptr)
           final-child (get-in final-mux [:subnets child-sid])
           final-parent (get-in final-mux [:subnets parent-sid])
@@ -517,8 +517,8 @@
                                               :p2p {:phase :offered
                                                     :remote-candidates [gateway-cand]}}})
             ans-res (hub-dispatch/handle-command resp-state
-                                               {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
-                                               (:private kp-remote))]
+                                                 {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
+                                                 (:private kp-remote))]
         (is (some? (:p2p-dial ans-res)) "exec-p2p-answer falls back to raw-remote-cands per D24 when filtered candidates are empty")
         (is (= 1 (get-in (:state ans-res) [:diagnostics :p2p-answer-candidate-self-filter-fallback])) "fallback diagnostic incremented")
         (is (= :connecting (get-in (:state ans-res) [:sessions sid :p2p :phase])) "Responder enters :connecting"))
@@ -529,8 +529,8 @@
                                                     :p2p {:phase :offered
                                                           :remote-candidates []}}})
             ans-res-empty (hub-dispatch/handle-command empty-resp-state
-                                                     {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
-                                                     (:private kp-remote))]
+                                                       {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
+                                                       (:private kp-remote))]
         (is (nil? (:p2p-dial ans-res-empty)) "exec-p2p-answer returns nil p2p-dial when raw remote candidates are empty")))))
 
 ;; -----------------------------------------------------------------------------
@@ -649,9 +649,9 @@
           st0 (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id parent-sid})
                   (assoc :epoch 3))
           anch-res (hub-dispatch/handle-command st0
-                                              {"cmd" "anchor-subnet"
-                                               "subnet_id" child-sid}
-                                              (:private kp))
+                                                {"cmd" "anchor-subnet"
+                                                 "subnet_id" child-sid}
+                                                (:private kp))
           _ (is (true? (get-in anch-res [:response "ok"])) "anchor-subnet baseline succeeds")
           st1 (:state anch-res)
           ptr (or (get-in st1 [:subnets parent-sid :data :pointers [parent-sid (str "anchor/" child-sid)]])
@@ -667,10 +667,10 @@
                             (assoc-in [:subnets parent-sid :data :blobs :entries target-cid] store-only-blob)
                             (assoc-in [:artifact-blobs target-cid] store-only-blob))
           ver-res (hub-dispatch/handle-command st-store-only
-                                             {"cmd" "verify-subnet-anchor"
-                                              "subnet_id" child-sid
-                                              "parent_subnet" parent-sid}
-                                             (:private kp))]
+                                               {"cmd" "verify-subnet-anchor"
+                                                "subnet_id" child-sid
+                                                "parent_subnet" parent-sid}
+                                               (:private kp))]
       (is (true? (get-in ver-res [:response "ok"]))
           (str "verify-subnet-anchor must succeed on {:cid :bytes} local store entry (got: " (:response ver-res) ")"))
       (is (true? (get-in ver-res [:response "verified"]))))))

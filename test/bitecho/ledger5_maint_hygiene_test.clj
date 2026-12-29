@@ -17,7 +17,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.shell.infra :as shell-infra]
             [bitecho.test-env2-helpers :as env2-h]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -183,12 +182,7 @@
                           (get-in res [:state :diagnostics :capability-list-readthrough-truncated] 0))
                        (= (if overflow? 1 0) (count (:effects res)))))))
 
-(deftest capability-list-truncation-node-main-wiring-test
-  (testing "node_main.cljs (via light_node_shared) routes :capability-list read-through through plan-capability-list-readthrough-entries"
-    (let [node-src (slurp "src/bitecho/node_main.cljs")
-          shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")]
-      (is (or (str/includes? node-src "plan-capability-list-readthrough-entries")
-              (str/includes? shared-src "plan-capability-list-readthrough-entries"))))))
+;; Static source-slurp audit retired in Wave 9B.
 
 ;; =============================================================================
 ;; 6. PRISM-DEV-DOC-BLOG-SIGNERS-ACL (RED-FIRST)

@@ -2,6 +2,7 @@
   "Unit, integration, and E2E tests for the Bitecho light-node boundary shell."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -9,6 +10,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
@@ -2834,3 +2836,68 @@
         (finally
           (doseq [f (reverse (file-seq (.toFile temp-dir)))]
             (.delete f)))))))
+
+;; =============================================================================
+;; Graduated from JVM PQC-at-Birth & rotate-principal Parity (Wave 9B)
+;; =============================================================================
+
+(deftest jvm-pqc-at-birth-and-rotate-principal-parity-test
+  (let [stage-c! @#'light-shell/handle-jvm-stage-c-verb!
+        delete-tree! (fn [^java.io.File root]
+                       (when (.exists root)
+                         (doseq [f (reverse (file-seq root))]
+                           (.delete f))))]
+    (testing "Fresh JVM encrypted keystore auto-provisions ML-DSA-65 at birth and persists identically across reload"
+      (let [tmp-dir (.toFile (Files/createTempDirectory "bitecho-pqc-birth-" (into-array FileAttribute [])))
+            pass "pqc-birth-secret-2026"]
+        (try
+          (let [id1 (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
+                id2 (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
+                sa (atom (hub-pers/init-light-state id1 {:subnet-id "devnet.bitecho.org"}))
+                rot-res (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" pass}
+                                  sa id1 nil {:state-dir (.getAbsolutePath tmp-dir)})]
+            (is (true? (:ok? id1)))
+            (is (= :encrypted-keystore-0600 (:keystore-security-tier id1)))
+            (is (str/starts-with? (str (:principal-id id1)) "echp1"))
+            (is (= "mldsa65" (:sig-alg id1)))
+            (is (= (:principal-id id1) (:principal-id id2)))
+            (is (true? (get-in rot-res [:response "ok"])))
+            (is (true? (get-in rot-res [:response "already_rotated"])))
+            (is (false? (get-in rot-res [:response "resubmitted"])))
+            (is (= (:principal-id id1) (get-in rot-res [:response "principal_id"]))))
+          (finally
+            (delete-tree! tmp-dir)))))
+
+    (testing "JVM rotate-principal upgrades legacy Ed25519 encrypted keystore and fails closed on missing/wrong passphrase"
+      (let [tmp-dir (.toFile (Files/createTempDirectory "bitecho-pqc-rot-" (into-array FileAttribute [])))
+            pass "legacy-ks-secret-2026"
+            id-dir (io/file tmp-dir "identity")
+            enc-file (io/file id-dir "keystore.enc.edn")
+            seed (crypto/random-bytes 32)
+            provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+            sealed-legacy (kp/seal-keystore-edn {:pubkey (kp/public-key provider)
+                                                 :seed-bytes seed
+                                                 :passphrase pass
+                                                 :iterations kp/min-kdf-iterations
+                                                 :created-ms 1797434000000
+                                                 :metadata {:fingerprint "aa:bb"}})]
+        (try
+          (.mkdirs id-dir)
+          (spit enc-file (pr-str sealed-legacy))
+          (let [loaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
+                sa (atom (hub-pers/init-light-state loaded {:subnet-id "devnet.bitecho.org"}))
+                missing-pw (stage-c! "rotate-principal" {"cmd" "rotate-principal"} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
+                wrong-pw (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" "wrong-pass"} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
+                rot-res (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" pass} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
+                reloaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
+                live-pqc (light-rt/identity->pqc-cmd-opts loaded)]
+            (is (nil? (:principal-id loaded)))
+            (is (false? (get-in missing-pw [:response "ok"])))
+            (is (false? (get-in wrong-pw [:response "ok"])))
+            (is (true? (get-in rot-res [:response "ok"])))
+            (is (false? (boolean (get-in rot-res [:response "already_rotated"]))))
+            (is (= (get-in rot-res [:response "principal_id"]) (:principal-id reloaded)))
+            (is (= (:principal-id reloaded) (:principal-id live-pqc)))
+            (is (some? (:mldsa65-privkey-bytes live-pqc))))
+          (finally
+            (delete-tree! tmp-dir)))))))

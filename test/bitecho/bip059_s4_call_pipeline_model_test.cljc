@@ -24,8 +24,7 @@
    4. Ported `service_gateway.cljc` H2a / H3 / H5 regressions (stale-gen live lease preservation,
       no `spent` double-subtraction, bounded pinned escrows + guarded channel pruning).
    5. Static purity, `SCI-SPLIT`, and CI diagnostics ratchet (`<= 832`) gates."
-  (:require #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.test :refer [deftest is testing]]
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.core.grant :as grant]
             [bitecho.rpc.correlate :as correlate]
@@ -36,8 +35,7 @@
             [bitecho.util.bucket :as bucket]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?(:clj [clojure.string :as str])))
+            [clojure.test.check.properties :as prop]))
 
 (defn- make-paid-service
   [sid mode price recipient]
@@ -923,35 +921,4 @@
 ;; 6. Static Purity, `SCI-SPLIT` & CI Diagnostics Ratchet Gates
 ;; =============================================================================
 
-#?(:clj
-   (deftest bip059-s4a1-purity-and-ratchet-test
-     (testing "bitecho.rpc.{correlate,registry,pipeline} stay 100% pure (0 atoms, 0 wall-clock, 0 direct :diagnostics, SCI-free)"
-       (doseq [path ["src/bitecho/rpc/correlate.cljc"
-                     "src/bitecho/rpc/registry.cljc"
-                     "src/bitecho/rpc/pipeline.cljc"]]
-         (let [src (slurp (io/file path))
-               ns-form (subs src 0 (min (count src) 2500))]
-           (is (not (re-find #"\((?:atom|swap!|reset!|volatile!|vreset!)\b" src))
-               (str "Rule 2 atom violation in " path))
-           (is (not (re-find #"System/currentTimeMillis|js/Date" src))
-               (str "Rule 2 wall-clock violation in " path))
-           (is (not (re-find #"update-in[^\n]*:diagnostics" src))
-               (str "S1/S4 ratchet violation (:diagnostics mutation) in " path))
-           (is (not (re-find #"\(pr-str\b" src))
-               (str "S4 Fressian-only hash rule violated in " path))
-           (is (not (str/includes? ns-form "[sci.core")))
-           (is (not (str/includes? ns-form "[edamame.core")))
-           (is (not (str/includes? ns-form "[bitecho.economy.puzzle ")))
-           (is (not (str/includes? ns-form "[bitecho.transport.plugin-rpc"))))))
-
-     (testing "BIP-059 S4a-1 metrics ratchet: repo-wide update-in ... :diagnostics <= 832"
-       (let [src-files (->> (file-seq (io/file "src/bitecho"))
-                            (filter #(and (.isFile ^java.io.File %)
-                                          (or (str/ends-with? (.getName ^java.io.File %) ".clj")
-                                              (str/ends-with? (.getName ^java.io.File %) ".cljc")
-                                              (str/ends-with? (.getName ^java.io.File %) ".cljs")))))
-             diag-sites (reduce (fn [acc ^java.io.File f]
-                                  (+ acc (count (filter #(re-find #"update-in.*:diagnostics" %)
-                                                        (str/split-lines (slurp f))))))
-                                0 src-files)]
-         (is (<= diag-sites 832) (str "Expected <= 832 :diagnostics update-in sites, found " diag-sites))))))
+;; Static purity/diagnostics ratchet superseded by homoiconic_compression_ratchet_test.clj (Wave 9B).

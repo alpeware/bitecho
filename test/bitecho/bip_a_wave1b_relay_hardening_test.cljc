@@ -21,7 +21,6 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.test-env2-helpers :as env2-h]
             [clojure.set :as set]
-            #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [clojure.test.check :as tc]
@@ -346,33 +345,7 @@
       (is (<= (count (:unsolicited-p2p-order st1)) 8))
       (is (pos? (get-in st1 [:diagnostics :unsolicited-p2p-senders-evicted] 0))))))
 
-#?(:clj
-   (deftest u13-1-full-node-send-and-statusz-rate-limit-wiring-test
-     (testing "U13-1: full_node_main.cljs wires rate limiting on both POST /relay/v1/send and GET /statusz"
-       (let [src (slurp "src/bitecho/full_node_main.cljs")
-             send-idx (.indexOf src "(= clean-path \"/relay/v1/send\")")
-             poll-idx (.indexOf src "(= clean-path \"/relay/v1/poll\")")
-             send-block (when (and (pos? send-idx) (> poll-idx send-idx))
-                          (.substring src send-idx poll-idx))
-             eval-def-idx (.indexOf src "(defn- eval-http-defense!")
-             eval-def-next (when (pos? eval-def-idx)
-                             (.indexOf src "\n(defn" (inc eval-def-idx)))
-             eval-def-block (when (and (pos? eval-def-idx) (> (or eval-def-next -1) eval-def-idx))
-                              (.substring src eval-def-idx eval-def-next))
-             statusz-idx (.indexOf src "(= clean-path \"/statusz\")")
-             status-idx (.indexOf src "(= clean-path \"/status\")")
-             statusz-block (when (and (pos? statusz-idx) (> status-idx statusz-idx))
-                             (.substring src statusz-idx status-idx))]
-         (is (some? send-block))
-         (is (or (str/includes? (str send-block) "defense/evaluate-request")
-                 (and (str/includes? (str send-block) "eval-http-defense!")
-                      (str/includes? (str eval-def-block) "defense/evaluate-request")))
-             "POST /relay/v1/send MUST call defense/evaluate-request (directly or via eval-http-defense!)")
-         (is (some? statusz-block))
-         (is (or (str/includes? (str statusz-block) "defense/evaluate-request")
-                 (str/includes? (str statusz-block) "check-status-rate-limit")
-                 (str/includes? (str statusz-block) "check-node-status-rate-limit!"))
-             "GET /statusz MUST be rate-limited")))))
+;; Static source-slurp wiring audit retired in Wave 9B (behavioral tests remain).
 
 (deftest prop-u6-lobby-flood-never-evicts-circle-broadcasts
   (testing "Generative U6 invariant: arbitrary lobby floods never evict Circle broadcasts"

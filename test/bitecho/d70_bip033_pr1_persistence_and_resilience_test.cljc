@@ -173,7 +173,7 @@
           urls (hub-pers/bootstrap-relay-urls custom-boot {})]
       (is (= ["https://ns2.bitecho.org" "https://ns3.bitecho.org" "https://ns1.bitecho.org"] urls)))
     (is (empty? (hub-pers/bootstrap-relay-urls {:relay-url "https://ns1.bitecho.org"}
-                                                 {:use-relay-fast-path? false})))))
+                                               {:use-relay-fast-path? false})))))
 
 ;; =============================================================================
 ;; Item 11 (Gate 5a): Anonymous Ephemeral RPC Late-Reply Guard

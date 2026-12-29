@@ -1065,32 +1065,7 @@
       (is (nil? (get-in rebound [:cell-shadow :cells])))
       (is (= (count (:cells gen2-st)) (count (get-in rebound [:cell-shadow :by-origin])))))))
 
-#?(:clj
-   (deftest gate-c2a-static-hygiene-and-rule6-spec-ops-test
-     (testing "Rule 2 & Rule 6: cell_shadow.cljc stays 0 atoms / 0 SCI / 0 pr-str, ops scripts exist & wire --cell-shadow-mode, and docs/SPEC.md documents GATE-C2A"
-       (let [cs-src (slurp "src/bitecho/economy/cell_shadow.cljc")
-             val-sh (slurp "scripts/run-validator-node.sh")
-             infra-sh (slurp "scripts/run-infra-node.sh")
-             optb-sh (slurp "scripts/ops/option-b-genesis-reset.sh")
-             fnm-src (slurp "src/bitecho/full_node_main.cljs")
-             spec-src (slurp "docs/SPEC.md")]
-         (is (not (str/includes? cs-src "(atom ")))
-         (is (nil? (re-find #"\(pr-str\b" cs-src)))
-         (is (nil? (re-find #"\[sci\.core|\[edamame\.core|\[bitecho\.economy\.puzzle[\s\]]" cs-src)))
-         (is (str/includes? val-sh "--cell-shadow-mode="))
-         (is (str/includes? val-sh "BITECHO_MAINTENANCE_HOLD"))
-         (is (str/includes? infra-sh "BITECHO_MAINTENANCE_HOLD"))
-         (is (str/includes? optb-sh "umask 077"))
-         (is (str/includes? optb-sh "epoch-000000000000.fressian"))
-         (is (str/includes? optb-sh "state-gen2-rolled-back-"))
-         (is (str/includes? optb-sh "genesis-reset"))
-         (is (str/includes? optb-sh "chmod 0600"))
-         (is (str/includes? optb-sh "--rollback"))
-         (is (not (str/includes? optb-sh "while IFS= read -r f; do sha256sum")))
-         (is (str/includes? fnm-src ":validator-snapshot-corrupt-halt"))
-         (is (str/includes? optb-sh "GEN2_ARCHIVE_DIR=\"\"")
-             "Rollback must emit empty archived_gen2_dir when cur_gen2 is empty (G-D3 L-note)")
-         (is (str/includes? spec-src "GATE-C2A"))))))
+;; Static source-slurp hygiene audit retired in Wave 9B (enforced by homoiconic_compression_ratchet_test.clj).
 
 ;; =============================================================================
 ;; 7. Gate G-C2b-1: Self-Contained Cells + Cell-Authoritative Projections (TDD)

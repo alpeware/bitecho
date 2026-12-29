@@ -72,9 +72,9 @@
           ok? (drive-dtls-pair c-eng s-eng)
           expected-group (if (dtls13/default-kem-provider) "X25519MLKEM768" "x25519")
           persisted-common (hub-pers/strip-sensitive-keys {:node-pubkey "aa"
-                                                             :connected? true
-                                                             :conn-diagnostics {:dtls_version "1.3"
-                                                                                :dtls_group expected-group}})]
+                                                           :connected? true
+                                                           :conn-diagnostics {:dtls_version "1.3"
+                                                                              :dtls_group expected-group}})]
       (is (true? ok?))
       (is (= "1.3" (dtls/negotiated-version c-eng)))
       (is (= expected-group (dtls/negotiated-group c-eng)))

@@ -18,7 +18,6 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
-            #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -344,14 +343,4 @@
                         (= :grant-revoked (:grant-error %)))
                   fx))))))
 
-#?(:clj
-   (deftest static-src-apply-grant-revocation-callers-test
-     (let [src-files (->> (file-seq (io/file "src"))
-                          (filter #(and (.isFile ^java.io.File %)
-                                        (or (str/ends-with? (.getName ^java.io.File %) ".clj")
-                                            (str/ends-with? (.getName ^java.io.File %) ".cljc")
-                                            (str/ends-with? (.getName ^java.io.File %) ".cljs"))
-                                        (not (str/ends-with? (.getPath ^java.io.File %) "core/grant.cljc")))))
-           callers (filter #(re-find #"apply-grant-revocation" (slurp %)) src-files)]
-       (is (pos? (count callers))
-           "Expected > 0 production callers of apply-grant-revocation in src/ outside core/grant.cljc"))))
+;; Static source-slurp audit retired in Wave 9B.

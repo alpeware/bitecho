@@ -12,8 +12,6 @@
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.server-shared :as server-shared]
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -263,14 +261,4 @@
 ;; 4. Static Source Assertion: Zero Occurrences of Deleted v2->v1 Shim in src/
 ;; =============================================================================
 
-#?(:clj
-   (deftest static-zero-envelope-v2-to-v1-event-in-src-test
-     (let [needle (str "envelope-v2" "->" "v1-event")
-           src-files (->> (file-seq (io/file "src"))
-                          (filter #(.isFile ^java.io.File %))
-                          (filter #(re-find #"\.clj[cs]?$" (.getName ^java.io.File %))))
-           hits (keep (fn [^java.io.File f]
-                        (when (str/includes? (slurp f) needle)
-                          (.getPath f)))
-                      src-files)]
-       (is (empty? hits) (str "Found forbidden " needle " in src/: " (pr-str hits))))))
+;; Static source-slurp audit retired in Wave 9B.

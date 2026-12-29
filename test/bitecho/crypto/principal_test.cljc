@@ -4,21 +4,37 @@
    63-char Bech32m `echp1...`, SPKI stripping, self-certifying proofs, multisig 0x04,
    and rotation-continuity records)."
   (:require [bitecho.backup.core :as backup]
+            [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.cap.witness :as witness]
+            [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
+            [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.federation :as hub-fed]
+            #?(:clj [bitecho.hub.wire-ingress :as hub-wire])
             [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.mesh :as shell-mesh])
+            [bitecho.test-env2-helpers :as env2-h]
+            [bitecho.webauthn :as webauthn]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -637,3 +653,751 @@
       (is (not (contains? default-set "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")))
       (is (not (contains? default-set "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")))
       (is (= default-set (:authority resolved))))))
+
+;; =============================================================================
+;; Graduated from PQC Identity-at-Birth Metadata Roundtrip (Wave 9B)
+;; =============================================================================
+
+(defspec ^{:doc "generate-fresh-mldsa65-metadata produces valid echp1... principal, round-trips through seal/open-keystore-edn, and is idempotent under provision-keystore-mldsa65."}
+  prop-fresh-mldsa65-metadata-roundtrip-and-independence 15
+  (let [gen-seed-32 (gen/fmap bytes-from-seq (gen/vector (gen/choose 0 255) 32))]
+    (prop/for-all [ed-seed gen-seed-32
+                   dsa-seed gen-seed-32]
+                  (let [pass "test-pqc-birth-pass-2026"
+                        ed-kp (crypto/pure-ed25519-keypair ed-seed)
+                        ed-pub-hex (basalt/bytes->hex (:public ed-kp))
+                        fresh (kp/generate-fresh-mldsa65-metadata {:mldsa65-seed-bytes dsa-seed})
+                        sealed (when (:ok? fresh)
+                                 (kp/seal-keystore-edn {:pubkey ed-pub-hex
+                                                        :seed-bytes ed-seed
+                                                        :passphrase pass
+                                                        :iterations kp/min-kdf-iterations
+                                                        :created-ms 1797434000000
+                                                        :metadata (:metadata-patch fresh)}))
+                        opened (when sealed (kp/open-keystore-edn sealed pass))
+                        mldsa (when (:ok? opened) (kp/open-keystore-mldsa65 opened))
+                        idemp (when sealed
+                                (kp/provision-keystore-mldsa65 {:keystore-map sealed
+                                                                :passphrase pass
+                                                                :now-ms 1797434001000}))]
+                    (and (true? (:ok? fresh))
+                         (str/starts-with? (:principal-id fresh) "echp1")
+                         (true? (:ok? (bech32m/bech32m->principal (:principal-id fresh))))
+                         (= "mldsa65" (:sig-alg fresh))
+                         (= (fressian/bytes->hex dsa-seed) (:seed-hex fresh))
+                         (true? (:ok? opened))
+                         (true? (:ok? mldsa))
+                         (true? (:present? mldsa))
+                         (= (:principal-id fresh) (:principal-id mldsa))
+                         (= (:pk-hex fresh) (:pk-hex mldsa))
+                         (true? (:ok? idemp))
+                         (true? (:already-provisioned? idemp))
+                         (false? (:modified? idemp))
+                         (= (:principal-id fresh) (:principal-id idemp)))))))
+
+;; Graduated from test/bitecho/p2b_trust_verifier_cutover_test.cljc (Wave 9B)
+
+(def ^:private net-uri "devnet.bitecho.org")
+
+(def ^:private gen-cid (apply str (repeat 64 "a")))
+
+(defn- seed-bytes
+  [n]
+  #?(:clj (let [bs (byte-array 32)]
+            (dotimes [i 32] (aset bs i (unchecked-byte (mod (+ (* n 31) (* i 17) 7) 256))))
+            bs)
+     :cljs (let [bs (js/Uint8Array. 32)]
+             (dotimes [i 32] (aset bs i (mod (+ (* n 31) (* i 17) 7) 256)))
+             bs)))
+
+(defn- ed-kp
+  [n]
+  (let [kp (crypto/generate-keypair (seed-bytes n))
+        spki-hex (basalt/bytes->hex (:public kp))
+        pid (:principal-id (principal/derive-principal-id :ed25519 spki-hex))]
+    {:public (:public kp)
+     :private (:private kp)
+     :spki-hex spki-hex
+     :raw64-hex (subs spki-hex 24)
+     :pid pid}))
+
+(defn- pqc-kp
+  [n]
+  (let [prov (pqc/default-mldsa65-provider)
+        res (pqc/mldsa65-keygen-deterministic (seed-bytes (+ 100 n)))
+        _ (assert (:ok? res) (str "mldsa65-keygen failed: " res))
+        raw-pk (:public-key res)
+        spki-hex (str principal/mldsa65-spki-prefix-hex (basalt/bytes->hex raw-pk))
+        pid (:principal-id (principal/derive-principal-id :mldsa65 raw-pk))]
+    {:public raw-pk
+     :private (:private-key res)
+     :spki-hex spki-hex
+     :pid pid
+     :provider prov}))
+
+(defn- make-signed-dac-v1
+  [anchor-kp agent-id {:keys [issued-epoch expires-epoch max-spend-per-epoch scopes]
+                       :or {issued-epoch 10 expires-epoch 50 max-spend-per-epoch 0 scopes ["relay" "write"]}}]
+  (let [base {:anchor-pubkey (:spki-hex anchor-kp)
+              :agent-pubkey agent-id
+              :issued-epoch issued-epoch
+              :expires-epoch expires-epoch
+              :max-spend-per-epoch max-spend-per-epoch
+              :scopes scopes}
+        canon-str (data/canonical-dac-string base)
+        dac-id (data/canonical-dac-id base)
+        sig (basalt/bytes->hex (crypto/sign (:private anchor-kp) (fressian/utf8->bytes canon-str)))]
+    (assoc base :dac-id dac-id :signature sig)))
+
+(deftest dac-v1-cutover-differential-parity-test
+  (let [anchor (ed-kp 1)
+        agent (ed-kp 2)
+        other (ed-kp 3)
+        agent-pqc (pqc-kp 4)
+        rot-rec (:record (principal/sign-rotation-record
+                          {:prev-principal-id (:spki-hex agent)
+                           :prev-signer {:signer-pk (:spki-hex agent) :signer-sk (:private agent)}
+                           :new-principal-id (:pid agent-pqc)
+                           :new-signer {:signer-alg :mldsa65 :signer-pk (:public agent-pqc) :signer-sk (:private agent-pqc)}
+                           :epoch 5}))
+        rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))]
+    (testing "exact legacy error strings, :expected_dac_id, never-expires, +2 skew, nil clock, rotation"
+      (let [valid-dac (make-signed-dac-v1 anchor (:spki-hex agent) {:issued-epoch 10 :expires-epoch 50 :scopes ["relay" "anchor"]})
+            never-exp (make-signed-dac-v1 anchor (:spki-hex agent) {:issued-epoch 10 :expires-epoch 0 :scopes ["relay"]})
+            eq-ep (make-signed-dac-v1 anchor (:spki-hex agent) {:issued-epoch 10 :expires-epoch 10 :scopes ["relay"]})
+            bad-order (make-signed-dac-v1 anchor (:spki-hex agent) {:issued-epoch 20 :expires-epoch 10 :scopes ["relay"]})
+            self-dac (make-signed-dac-v1 anchor (:spki-hex anchor) {:issued-epoch 10 :expires-epoch 50 :scopes ["relay"]})
+            opts-base {:expected-agent-pubkey (:spki-hex agent)
+                       :trust-anchors #{(:spki-hex anchor)}
+                       :current-epoch 10}]
+        (doseq [[label dac opts expected-ok expected-err]
+                [[:valid valid-dac opts-base true nil]
+                 [:valid-nil-clock valid-dac (dissoc opts-base :current-epoch) true nil]
+                 [:valid-inclusive-expiry valid-dac (assoc opts-base :current-epoch 50) true nil]
+                 [:expired valid-dac (assoc opts-base :current-epoch 51) false "dac-expired"]
+                 [:valid-plus2-skew valid-dac (assoc opts-base :current-epoch 8) true nil]
+                 [:future-plus3-skew valid-dac (assoc opts-base :current-epoch 7) false "dac-future-epoch"]
+                 [:never-expires-allowed never-exp opts-base true nil]
+                 [:never-expires-disallowed never-exp (assoc opts-base :disallow-never-expires? true) false "dac-expired"]
+                 [:equal-iss-exp eq-ep opts-base true nil]
+                 [:exp-lt-iss bad-order opts-base false "dac-expired"]
+                 [:revoked valid-dac (assoc opts-base :revoked-dac-ids #{(:dac-id valid-dac)}) false "dac-revoked"]
+                 [:untrusted-anchor valid-dac (assoc opts-base :trust-anchors #{(:spki-hex other)}) false "dac-anchor-untrusted"]
+                 [:agent-mismatch valid-dac (assoc opts-base :expected-agent-pubkey (:spki-hex other)) false "dac-agent-mismatch"]
+                 [:rotated-agent valid-dac (assoc opts-base :expected-agent-pubkey (:pid agent-pqc) :rotation-registry rot-reg) true nil]
+                 [:scope-allowed valid-dac (assoc opts-base :required-scope "anchor") true nil]
+                 [:scope-denied valid-dac (assoc opts-base :required-scope "admin") false "dac-scope-not-permitted"]
+                 [:bad-id (assoc valid-dac :dac-id (apply str (repeat 64 "0"))) opts-base false "invalid-dac-id"]
+                 [:bad-sig (assoc valid-dac :signature (apply str (repeat 128 "0"))) opts-base false "invalid-dac-signature"]
+                 [:self-signed self-dac (assoc opts-base :expected-agent-pubkey (:spki-hex anchor)) false "invalid-dac-keys"]
+                 [:malformed "not-a-map" opts-base false "malformed-dac"]]]
+          (let [r-data (data/verify-dac dac opts)
+                r-grant (grant/verify-dac-v1 dac opts)]
+            (is (= expected-ok (:ok? r-data)) (str "data/verify-dac " label " got " r-data))
+            (is (= expected-ok (:valid? r-data)) (str "data/verify-dac :valid? " label))
+            (is (= expected-err (:error r-data)) (str "data/verify-dac error " label " got " r-data))
+            (is (= r-data r-grant) (str "grant/verify-dac-v1 == data/verify-dac for " label))
+            (when (= :bad-id label)
+              (is (= (:dac-id valid-dac) (:expected_dac_id r-data))))))))
+
+    (testing "generative property: DAC-v1 window & skew invariants"
+      (let [res (tc/quick-check
+                 40
+                 (prop/for-all [iss (gen/choose 0 50)
+                                delta (gen/choose 0 40)
+                                cur (gen/choose 0 100)]
+                               (let [exp (+ iss delta)
+                                     dac (make-signed-dac-v1 anchor (:spki-hex agent)
+                                                             {:issued-epoch iss :expires-epoch exp :scopes ["relay"]})
+                                     opts {:expected-agent-pubkey (:spki-hex agent)
+                                           :trust-anchors #{(:spki-hex anchor)}
+                                           :current-epoch cur}
+                                     r (data/verify-dac dac opts)]
+                                 (cond
+                                   (and (pos? exp) (< exp cur))
+                                   (and (false? (:ok? r)) (= "dac-expired" (:error r)))
+
+                                   (> iss (+ cur 2))
+                                   (and (false? (:ok? r)) (= "dac-future-epoch" (:error r)))
+
+                                   :else
+                                   (true? (:ok? r))))))]
+        (is (:pass? res) (pr-str res))))))
+
+(deftest spend-dac-cutover-test
+  (let [issuer (ed-kp 10)
+        holder (ed-kp 11)
+        recip (ed-kp 12)
+        make-state (fn [sdac]
+                     {:epoch 10
+                      :ledger {(:spki-hex issuer) {:balance 100000 :seq 0 :deps []}}
+                      :spend-dacs {(:dac-id sdac) sdac}})]
+    (testing "unconstrained legacy Spend-DAC (:allowed-ops nil) permits all legacy ops"
+      (let [sdac (spend-dac/issue-spend-dac
+                  (:spki-hex issuer) (:private issuer)
+                  {:dac-id "sd-unconstrained" :holder (:spki-hex holder) :cap 1000 :issued-epoch 5 :expiry-epoch 50})]
+        (doseq [op [:relay-burn :artifact-put :transfer :burn-for-credit :blob-put-chunk]]
+          (let [intent (spend-dac/sign-spend-dac-intent
+                        (:private holder)
+                        {:spend-dac-id "sd-unconstrained" :holder (:spki-hex holder) :recipient (:spki-hex recip)
+                         :op op :amount 100 :burn-fee 10 :nonce (str "n-" (name op)) :epoch 10})
+                res (spend-dac/validate-and-apply-spend-dac-debit (make-state sdac) intent)]
+            (is (:ok? res) (str "expected op " op " to pass, got " res))))))
+
+    (testing "exact legacy error codes across revoked, expired, disallowed op, empty ops, invalid amount, cap boundary, bad sig"
+      (let [sdac (spend-dac/issue-spend-dac
+                  (:spki-hex issuer) (:private issuer)
+                  {:dac-id "sd-scoped" :holder (:spki-hex holder) :cap 200 :issued-epoch 5 :expiry-epoch 50
+                   :allowed-ops #{:relay-burn :artifact-put}})
+            mk-intent (fn [m]
+                        (spend-dac/sign-spend-dac-intent
+                         (:private holder)
+                         (merge {:spend-dac-id "sd-scoped" :holder (:spki-hex holder) :recipient (:spki-hex recip)
+                                 :op :relay-burn :amount 100 :burn-fee 50 :nonce "n1" :epoch 10}
+                                m)))]
+        (is (= :allowance-revoked (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                           (make-state (assoc sdac :revoked? true)) (mk-intent {})))))
+        (is (= :allowance-expired (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                           (make-state sdac) (mk-intent {:epoch 50})))))
+        (is (= :spend-dac-op-not-permitted (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                    (make-state sdac) (mk-intent {:op :transfer})))))
+        (is (= :spend-dac-op-not-permitted (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                    (make-state (assoc sdac :allowed-ops #{})) (mk-intent {})))))
+        (is (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                              (make-state sdac) (mk-intent {:amount 0})))))
+        (is (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                              (make-state sdac) (mk-intent {:burn-fee -1})))))
+        (is (= :invalid-holder-signature (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                  (make-state sdac) (assoc (mk-intent {}) :sig (apply str (repeat 128 "0")))))))
+        (is (:ok? (spend-dac/validate-and-apply-spend-dac-debit
+                   (make-state sdac) (mk-intent {:amount 150 :burn-fee 50}))))
+        (is (= :allowance-cap-exceeded (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                (make-state sdac) (mk-intent {:amount 151 :burn-fee 50})))))))))
+
+(deftest vault-dac-cutover-test
+  (let [owner (ed-kp 20)
+        holder (ed-kp 21)
+        recip (ed-kp 22)
+        base-state {:network-uri net-uri
+                    :network-genesis-cid gen-cid
+                    :epoch 10
+                    :vaults {"v1" {:vault-id "v1"
+                                   :entity-uri "bitecho.org/dev"
+                                   :status :active
+                                   :balance 10000
+                                   :payer (:spki-hex owner)
+                                   :owner-multisig {:threshold 1 :pubkeys [(:spki-hex owner)]}}}
+                    :vault-spend-dacs {"vd1" {:dac-id "vd1"
+                                              :vault-id "v1"
+                                              :holder-pubkey (:spki-hex holder)
+                                              :max-per-epoch-bps 1000 ;; 10% = 1000
+                                              :issued-epoch 10
+                                              :expires-epoch 50
+                                              :epoch-spent {}
+                                              :used-nonces {}
+                                              :revoked? false}}}
+        sign-spend (fn [{:keys [amount epoch nonce] :or {amount 500 epoch 10 nonce "n1"}}]
+                     (let [tuple (vault/dac-spend-signing-tuple
+                                  {:network-uri net-uri :network-genesis-cid gen-cid
+                                   :dac-id "vd1" :vault-id "v1" :receiver (:spki-hex recip)
+                                   :amount amount :epoch epoch :nonce nonce})
+                           sig (basalt/bytes->hex (crypto/sign-canonical (:private holder) tuple))]
+                       {:dac-id "vd1" :receiver (:spki-hex recip) :amount amount :epoch epoch :nonce nonce :signature sig}))]
+    (testing "valid spend, exact bps boundary, bps+1, revoked, expired, ep < issued-epoch, precedence"
+      ;; Exact 10% cap (1000 of 10000) passes
+      (is (:ok? (vault/spend-via-vault-dac base-state (sign-spend {:amount 1000 :epoch 10 :nonce "n-cap"}))))
+      ;; Cap + 1 fails :vault-dac-epoch-cap-exceeded
+      (is (= :vault-dac-epoch-cap-exceeded
+             (:error (vault/spend-via-vault-dac base-state (sign-spend {:amount 1001 :epoch 10 :nonce "n-over"})))))
+      ;; Revoked -> :vault-dac-revoked
+      (is (= :vault-dac-revoked
+             (:error (vault/spend-via-vault-dac (assoc-in base-state [:vault-spend-dacs "vd1" :revoked?] true)
+                                                (sign-spend {:amount 100})))))
+      ;; Expired -> :vault-dac-expired
+      (is (= :vault-dac-expired
+             (:error (vault/spend-via-vault-dac base-state (sign-spend {:amount 100 :epoch 50})))))
+      ;; Legacy ep < issued-epoch (e.g. ep=5 < issued-epoch=10) still allowed when < expires-epoch
+      (is (:ok? (vault/spend-via-vault-dac base-state (sign-spend {:amount 100 :epoch 5 :nonce "n-early"}))))
+      ;; Invalid amount -> :invalid-dac-spend-amount
+      (is (= :invalid-dac-spend-amount
+             (:error (vault/spend-via-vault-dac base-state (sign-spend {:amount 0})))))
+      ;; Precedence: vault-not-active fires BEFORE epoch-cap-exceeded
+      (is (= :vault-not-active
+             (:error (vault/spend-via-vault-dac (assoc-in base-state [:vaults "v1" :status] :frozen)
+                                                (sign-spend {:amount 5000})))))
+      ;; Precedence: nonce-replay fires BEFORE epoch-cap-exceeded
+      (is (= :vault-dac-nonce-replay
+             (:error (vault/spend-via-vault-dac (assoc-in base-state [:vault-spend-dacs "vd1" :used-nonces "n-dup"] 10)
+                                                (sign-spend {:amount 5000 :nonce "n-dup"})))))
+      ;; Precedence: unauthorized-dac-spend fires BEFORE epoch-cap-exceeded
+      (is (= :unauthorized-dac-spend
+             (:error (vault/spend-via-vault-dac base-state
+                                                (assoc (sign-spend {:amount 5000}) :signature (apply str (repeat 128 "0"))))))))))
+
+(deftest mixed-alias-quorum-deduplication-test
+  (let [ed1 (ed-kp 30)
+        pqc1 (pqc-kp 31)
+        ed2 (ed-kp 32)
+        rot-rec (:record (principal/sign-rotation-record
+                          {:prev-principal-id (:spki-hex ed1)
+                           :prev-signer {:signer-pk (:spki-hex ed1) :signer-sk (:private ed1)}
+                           :new-principal-id (:pid pqc1)
+                           :new-signer {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)}
+                           :epoch 1}))
+        rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))
+        msg (fressian/utf8->bytes "quorum-payload-v1")
+        sig-ed1-raw (basalt/bytes->hex (crypto/sign (:private ed1) msg))
+        proof-ed1 (:proof (principal/sign-principal-proof {:signer-alg :ed25519 :signer-pk (:spki-hex ed1) :signer-sk (:private ed1)} msg))
+        proof-pqc1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)} msg (:provider pqc1)))
+        sig-ed2-raw (basalt/bytes->hex (crypto/sign (:private ed2) msg))]
+    (testing "pre-rotation Ed25519 + post-rotation ML-DSA-65 for same principal deduplicate to 1 vote"
+      (let [res (principal/verify-threshold
+                 [(:spki-hex ed1) (:pid pqc1) (:spki-hex ed2)]
+                 msg
+                 [{:signer (:spki-hex ed1) :sig-or-proof sig-ed1-raw}
+                  {:signer (:pid pqc1) :sig-or-proof proof-pqc1}
+                  proof-ed1]
+                 2
+                 {:rotation-registry rot-reg :dsa-provider (:provider pqc1)})]
+        (is (false? (:ok? res)))
+        (is (= 1 (:verified-count res))))
+      ;; Adding distinct second principal ed2 reaches threshold 2
+      (let [res2 (principal/verify-threshold
+                  [(:spki-hex ed1) (:pid pqc1) (:spki-hex ed2)]
+                  msg
+                  [{:signer (:spki-hex ed1) :sig-or-proof sig-ed1-raw}
+                   {:signer (:pid pqc1) :sig-or-proof proof-pqc1}
+                   {:signer (:spki-hex ed2) :sig-or-proof sig-ed2-raw}]
+                  2
+                  {:rotation-registry rot-reg :dsa-provider (:provider pqc1)})]
+        (is (true? (:ok? res2)))
+        (is (= 2 (:verified-count res2)))))))
+
+(deftest principal-verify-equivocation-soundness-test
+  (let [ed1 (ed-kp 40)
+        ed2 (ed-kp 41)
+        pqc1 (pqc-kp 42)
+        hyb-pk {:ed25519-pk (:public ed1) :mldsa65-pk (:public pqc1)}
+        hyb-sk {:ed25519-sk (:private ed1) :mldsa65-sk (:private pqc1)}
+        hyb-pid (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65 hyb-pk))
+        rot-rec (:record (principal/sign-rotation-record
+                          {:prev-principal-id (:spki-hex ed1)
+                           :prev-signer {:signer-pk (:spki-hex ed1) :signer-sk (:private ed1)}
+                           :new-principal-id (:pid pqc1)
+                           :new-signer {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)}
+                           :epoch 3}))
+        rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))
+        m1 ["bitecho-subnet-merkle-witness-v1" "bitecho.org/dev" 10 (apply str (repeat 64 "1"))]
+        m2 ["bitecho-subnet-merkle-witness-v1" "bitecho.org/dev" 10 (apply str (repeat 64 "2"))]
+        b1 (crypto/canonical-signing-bytes m1)
+        b2 (crypto/canonical-signing-bytes m2)]
+    (testing "Ed25519 raw & v1, ML-DSA-65 raw SPKI & v1, Hybrid, rotation-registry, require-pqc-identity?"
+      (let [s1-ed (basalt/bytes->hex (crypto/sign (:private ed1) b1))
+            s2-ed (basalt/bytes->hex (crypto/sign (:private ed1) b2))
+            s2-other (basalt/bytes->hex (crypto/sign (:private ed2) b2))
+            s1-pqc-raw (basalt/bytes->hex (:signature (pqc/mldsa65-sign (:provider pqc1) (:private pqc1) b1)))
+            s2-pqc-raw (basalt/bytes->hex (:signature (pqc/mldsa65-sign (:provider pqc1) (:private pqc1) b2)))
+            p1-pqc (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)} b1 (:provider pqc1)))
+            p2-pqc (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)} b2 (:provider pqc1)))
+            p1-hyb (:proof (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk hyb-pk :signer-sk hyb-sk} b1 (:provider pqc1)))
+            p2-hyb (:proof (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65 :signer-pk hyb-pk :signer-sk hyb-sk} b2 (:provider pqc1)))]
+        ;; Ed25519 valid
+        (is (:ok? (principal/verify-equivocation (:spki-hex ed1) m1 s1-ed m2 s2-ed {})))
+        ;; Ed25519 rejected under require-pqc-identity? true
+        (is (false? (:ok? (principal/verify-equivocation (:spki-hex ed1) m1 s1-ed m2 s2-ed {:require-pqc-identity? true}))))
+        ;; Identical messages rejected (even distinct byte arrays!)
+        (is (= :equivocation-identical-messages
+               (:error (principal/verify-equivocation (:spki-hex ed1) m1 s1-ed m1 s1-ed {}))))
+        (is (= :equivocation-identical-messages
+               (:error (principal/verify-equivocation (:spki-hex ed1)
+                                                      (crypto/canonical-signing-bytes m1) s1-ed
+                                                      (crypto/canonical-signing-bytes m1) s1-ed {}))))
+        ;; Mismatched signer rejected
+        (is (false? (:ok? (principal/verify-equivocation (:spki-hex ed1) m1 s1-ed m2 s2-other {}))))
+        ;; ML-DSA-65 raw SPKI & v1 proof accepted (including under require-pqc-identity? true)
+        (is (:ok? (principal/verify-equivocation (:spki-hex pqc1) m1 s1-pqc-raw m2 s2-pqc-raw
+                                                 {:require-pqc-identity? true :dsa-provider (:provider pqc1)})))
+        (is (:ok? (principal/verify-equivocation (:pid pqc1) b1 p1-pqc b2 p2-pqc
+                                                 {:require-pqc-identity? true :dsa-provider (:provider pqc1)})))
+        ;; Hybrid accepted under require-pqc-identity? true
+        (is (:ok? (principal/verify-equivocation hyb-pid b1 p1-hyb b2 p2-hyb
+                                                 {:require-pqc-identity? true :dsa-provider (:provider pqc1)})))
+        ;; Cross-rotation equivocation (pre-rotation Ed25519 on m1 + post-rotation ML-DSA-65 on m2)
+        (is (:ok? (principal/verify-equivocation (:pid pqc1) m1 s1-ed m2 p2-pqc
+                                                 {:rotation-registry rot-reg :dsa-provider (:provider pqc1)})))
+        ;; Witness & Circle equivocation helpers delegate cleanly
+        (is (:ok? (witness/verify-equivocation-proof
+                   {:pubkey (:spki-hex pqc1) :msg1 m1 :sig1 s1-pqc-raw :msg2 m2 :sig2 s2-pqc-raw}
+                   {:require-pqc-identity? true :dsa-provider (:provider pqc1)})))
+        (is (true? (circle/verify-equivocation-proof?
+                    {:validator-pubkey (:spki-hex ed1) :epoch 10 :message-1 m1 :sig-1 s1-ed :message-2 m2 :sig-2 s2-ed})))))))
+
+;; Graduated from test/bitecho/window2_transport_delivery_and_ceremony_test.cljc (Wave 9B)
+
+(defn- make-test-identity
+  [seed-str]
+  (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
+        kp (crypto/generate-keypair seed)
+        pub-hex (basalt/bytes->hex (:public-key kp))
+        signer (env2-h/signer-for-key (:private-key kp))]
+    {:identity {:pubkey pub-hex
+                :pubkey-hex pub-hex
+                :pubkey-bytes (:public-key kp)
+                :privkey-bytes (:private-key kp)}
+     :pubkey-hex pub-hex
+     :principal-id (:principal-id signer)
+     :mldsa65-signer signer
+     :privkey-bytes (:private-key kp)}))
+
+(defn- make-broadcast-env
+  [sender-id subnet-id burn-amt text]
+  (let [inner {:bitecho/type :p2p-broadcast
+               :type :p2p-broadcast
+               :subnet-id subnet-id
+               :sender (:principal-id sender-id)
+               :text text}
+        payload-bytes (fressian/encode-canonical inner)]
+    (env2-h/upgrade-env
+     (hub-common/build-gossip-envelope
+      (:pubkey-hex sender-id)
+      (:privkey-bytes sender-id)
+      payload-bytes
+      burn-amt
+      subnet-id)
+     (:privkey-bytes sender-id))))
+
+(defn- make-dm-env
+  [sender-id recip-pk msg-type sid text]
+  (let [inner {:bitecho/type msg-type
+               :type msg-type
+               :session-id sid
+               :sender (:principal-id sender-id)
+               :recipient recip-pk
+               :text text
+               :seq 1}]
+    (if (contains? #{:channel-offer :channel-accept} msg-type)
+      (env2-h/wrap-v2
+       inner
+       (:pubkey-hex sender-id)
+       (:privkey-bytes sender-id))
+      (env2-h/upgrade-env
+       (hub-common/build-gossip-envelope
+        (:pubkey-hex sender-id)
+        (:privkey-bytes sender-id)
+        (fressian/encode-canonical inner)
+        0
+        "global")
+       (:privkey-bytes sender-id)))))
+
+(defspec ^{:doc "Zero-burn exempt subnet broadcasts and 0-burn 1:1 P2P envelopes emit :forward-to-agents while keeping :forward-to-validators unchanged."}
+  prop-w2-relay-emits-forward-to-agents-for-broadcasts-and-dms 50
+  (prop/for-all
+   [mode (gen/elements [:zero-burn-broadcast :paid-broadcast :channel-offer :channel-accept :sealed-message :session-ack])
+    trial (gen/choose 100 9999)]
+   (let [alice (make-test-identity (str "w2-alice-" trial))
+         bob (make-test-identity (str "w2-bob-" trial))
+         bob-pk (:pubkey-hex bob)
+         st0 (relay/init-relay-state {:min-signaling-burn 100
+                                      :zero-burn-subnets #{"chat/simon-nexus-axiom"}
+                                      :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                  :allowlist #{(:pubkey-hex alice) (:principal-id alice)}}}})
+         env (case mode
+               :zero-burn-broadcast (make-broadcast-env alice "chat/simon-nexus-axiom" 0 (str "msg-" trial))
+               :paid-broadcast (make-broadcast-env alice "global" 100 (str "paid-" trial))
+               (make-dm-env alice bob-pk mode (str "sess-w2-" trial) (str "dm-" trial)))
+         res (relay/reduce-relay st0 {:type :relay-submit
+                                      :envelope env
+                                      :now-ms (+ 1797000000000 trial)})
+         agent-effs (filterv #(= :forward-to-agents (:op %)) (:effects res))
+         val-effs (filterv #(= :forward-to-validators (:op %)) (:effects res))]
+     (and (true? (:ok? res))
+          (= 1 (count agent-effs))
+          (if (#{:paid-broadcast :channel-offer :channel-accept} mode)
+            (= 1 (count val-effs))
+            (empty? val-effs))
+          (if (#{:zero-burn-broadcast :paid-broadcast} mode)
+            (true? (:broadcast? (first agent-effs)))
+            (and (false? (:broadcast? (first agent-effs)))
+                 (= bob-pk (:recipient (first agent-effs)))))))))
+
+(defspec ^{:doc "plan-relay-agent-forward targets only authenticated non-bridge peers, respects exclude-sender/recipient, and deduplicates across origin+replicated."}
+  prop-w2-plan-relay-agent-forward-dedup-and-isolation 50
+  (prop/for-all
+   [bcast? gen/boolean
+    trial (gen/choose 1 5000)]
+   (let [alice (make-test-identity (str "w2-plan-alice-" trial))
+         bob (make-test-identity (str "w2-plan-bob-" trial))
+         carol (make-test-identity (str "w2-plan-carol-" trial))
+         bob-pk (:pubkey-hex bob)
+         carol-pk (:pubkey-hex carol)
+         st0 (relay/init-relay-state {:min-signaling-burn 100
+                                      :zero-burn-subnets #{"chat/simon-nexus-axiom"}
+                                      :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                  :allowlist #{(:pubkey-hex alice) (:principal-id alice)}}}})
+         env (if bcast?
+               (make-broadcast-env alice "chat/simon-nexus-axiom" 0 (str "team-" trial))
+               (make-dm-env alice bob-pk :sealed-message (str "sess-p-" trial) (str "secret-" trial)))
+         res (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms (+ 1797000000000 trial)})
+         eff (first (filter #(= :forward-to-agents (:op %)) (:effects res)))
+         conns {(:principal-id alice) {:channel-id 1 :sent-msg-ids #{}}
+                bob-pk {:channel-id 2 :sent-msg-ids #{}}
+                carol-pk {:channel-id 3 :sent-msg-ids #{}}
+                [:anon 99] {:channel-id 4 :sent-msg-ids #{}}
+                :colocated-bridge-ns1 {:channel-id 0 :sent-msg-ids #{}}}
+         plan-opts {:subnet-policies {"chat/simon-nexus-axiom" {:read-policy :allowlist
+                                                                :allowlist #{(:principal-id alice) bob-pk carol-pk}}}}
+         plan1 (core-mesh/plan-relay-agent-forward conns eff plan-opts)
+         mid (:msg-id plan1)
+         conns-after (reduce (fn [m pk]
+                               (assoc-in m [pk :sent-msg-ids] (cond-> #{mid}
+                                                                (:envelope-id plan1) (conj (:envelope-id plan1)))))
+                             conns
+                             (:targets plan1))
+         plan2 (core-mesh/plan-relay-agent-forward conns-after eff plan-opts)]
+     (and (some? (:wire-bytes plan1))
+          (some? mid)
+          (if bcast?
+            (= #{bob-pk carol-pk} (set (:targets plan1)))
+            (= [bob-pk] (:targets plan1)))
+          (empty? (:targets plan2))))))
+
+(deftest test-from-validator-suppresses-forward-to-agents-loop
+  (testing "Envelopes marked :from-validator? true do not re-emit :forward-to-agents"
+    (let [alice (make-test-identity "w2-loop-alice")
+          st0 (relay/init-relay-state {:min-signaling-burn 100
+                                       :zero-burn-subnets #{"chat/simon-nexus-axiom"}
+                                       :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                   :allowlist #{(:pubkey-hex alice) (:principal-id alice)}}}})
+          env (make-broadcast-env alice "chat/simon-nexus-axiom" 0 "no-loop")
+          res (relay/reduce-relay st0 {:type :relay-submit
+                                       :envelope env
+                                       :from-validator? true
+                                       :now-ms 1797000001000})]
+      (is (true? (:ok? res)))
+      (is (empty? (filter #(= :forward-to-agents (:op %)) (:effects res))))
+      (is (empty? (filter #(= :forward-to-validators (:op %)) (:effects res)))))))
+
+#?(:clj
+   (deftest test-jvm-agent-forward-delivers-same-set-as-http-poll-without-dupes
+     (testing "Origin + replicated HTTP relay submissions push exact zero-burn broadcast and 0-burn DM set to WebRTC agents once"
+       (let [alice (make-test-identity "w2-jvm-alice")
+             simon-pk (:simon config/default-circle-member-pubkeys)
+             st0 (relay/init-relay-state {:min-signaling-burn 100
+                                          :zero-burn-subnets #{"chat/simon-nexus-axiom"}
+                                          :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                      :allowlist #{(:pubkey-hex alice) (:principal-id alice)}}}})
+             bcast-env (make-broadcast-env alice "chat/simon-nexus-axiom" 0 "Hello #chat/simon-nexus-axiom")
+             dm-env (make-dm-env alice simon-pk :sealed-message "sess-simon-w2" "Direct DM to Simon")
+             b-res (relay/reduce-relay st0 {:type :relay-submit :envelope bcast-env :now-ms 1797000002000})
+             d-res (relay/reduce-relay (:state b-res) {:type :relay-submit :envelope dm-env :now-ms 1797000002001})
+             b-eff (first (filter #(= :forward-to-agents (:op %)) (:effects b-res)))
+             d-eff (first (filter #(= :forward-to-agents (:op %)) (:effects d-res)))
+             delivered-to-simon (atom [])
+             bridge-hits (atom 0)
+             agent-conns (atom {simon-pk {:generation 1
+                                          :phase :open
+                                          :channel-id 7
+                                          :sent-msg-ids (atom #{})
+                                          :on-message (fn [bs] (swap! delivered-to-simon conj bs))}
+                                :colocated-bridge-ns2 {:generation 1
+                                                       :phase :open
+                                                       :channel-id 0
+                                                       :sent-msg-ids (atom #{})
+                                                       :on-message (fn [_] (swap! bridge-hits inc))}
+                                [:anon 1] {:generation 1
+                                           :phase :open
+                                           :channel-id 9
+                                           :sent-msg-ids (atom #{})
+                                           :on-message (fn [_] (throw (ex-info "anon must not receive" {})))}})]
+         ;; Simulate origin node push + replicated node duplicate push
+         (shell-mesh/forward-relay-agent-effect! agent-conns b-eff)
+         (shell-mesh/forward-relay-agent-effect! agent-conns b-eff)
+         (shell-mesh/forward-relay-agent-effect! agent-conns d-eff)
+         (shell-mesh/forward-relay-agent-effect! agent-conns d-eff)
+         (is (= 2 (count @delivered-to-simon)))
+         (is (zero? @bridge-hits))
+         (let [unwrapped (mapv #(:msg (hub-wire/unwrap-wire-message-detailed %)) @delivered-to-simon)]
+           (is (= [:p2p-broadcast :sealed-message] (mapv :type unwrapped)))
+           (is (= ["Hello #chat/simon-nexus-axiom" "Direct DM to Simon"] (mapv :text unwrapped))))))))
+
+#?(:clj
+   (deftest test-yubikey-unlock-runs-single-boot-catchup-then-zero-http-polls
+     (testing "With poll-gate withheld while privkey is nil, unlocking runs 1 boot catch-up even with WebRTC open, then 0 HTTP polls"
+       (let [g0 nil
+             locked-res (browser/should-poll-http-relay? g0 {:conn-phase :connected :open-mesh-peers 6 :instance-role :leader})
+             _ (is (true? (:poll? locked-res)))
+             ;; While privkey is nil, browser keeps poll-gate-atom nil.
+             g-unlocked g0
+             unlock-res (browser/should-poll-http-relay? g-unlocked {:conn-phase :connected :open-mesh-peers 6 :instance-role :leader})
+             g1 (:next-state unlock-res)
+             after-res (browser/should-poll-http-relay? g1 {:conn-phase :connected :open-mesh-peers 6 :instance-role :leader})
+             ;; Simulate WebRTC outage -> HTTP fallback -> recovery -> second outage:
+             ;; committing (:next-state recover-res) when (not (:poll? recover-res)) keeps :last-webrtc-open? true.
+             fb1-res (browser/should-poll-http-relay? (:next-state after-res) {:conn-phase :connected :open-mesh-peers 0 :instance-role :leader})
+             recover-res (browser/should-poll-http-relay? (:next-state fb1-res) {:conn-phase :connected :open-mesh-peers 6 :instance-role :leader})
+             fb2-res (browser/should-poll-http-relay? (:next-state recover-res) {:conn-phase :connected :open-mesh-peers 0 :instance-role :leader})]
+         (is (true? (:poll? unlock-res)))
+         (is (false? (:poll? after-res)))
+         (is (some? (:diagnose fb1-res)))
+         (is (false? (:poll? recover-res)))
+         (is (true? (:last-webrtc-open? (:next-state recover-res))))
+         (is (some? (:diagnose fb2-res)))))))
+
+;; Graduated from test/bitecho/window3_prf_mldsa65_seat_test.cljc (Wave 9B)
+
+(defn- vec->bytes
+  [v]
+  #?(:clj (let [arr (byte-array (count v))]
+            (dotimes [i (count v)]
+              (aset arr i (unchecked-byte (nth v i))))
+            arr)
+     :cljs (js/Uint8Array. (clj->js v))))
+
+(def ^:private gen-32-bytes
+  (gen/fmap vec->bytes (gen/vector (gen/choose 0 255) 32)))
+
+(defspec ^{:doc "Deterministic ML-DSA-65 keygen produces reproducible 1952B pk / 4032B sk pairs that sign and verify."}
+  prop-mldsa65-keygen-deterministic-reproducible-and-sign-verify 10
+  (prop/for-all [seed-a gen-32-bytes
+                 seed-b gen-32-bytes
+                 msg (gen/not-empty gen/string-ascii)]
+                (let [r1 (pqc/mldsa65-keygen-deterministic seed-a)
+                      r2 (pqc/mldsa65-keygen-deterministic seed-a)
+                      rb (pqc/mldsa65-keygen-deterministic seed-b)
+                      dsa (pqc/default-mldsa65-provider)
+                      msg-bytes (fressian/utf8->bytes msg)
+                      sig-res (when (:ok? r1) (pqc/mldsa65-sign dsa (:private-key r1) msg-bytes))
+                      ver-res (when (:ok? sig-res) (pqc/mldsa65-verify dsa (:public-key r1) msg-bytes (:signature sig-res)))]
+                  (and (:ok? r1)
+                       (:ok? r2)
+                       (:ok? rb)
+                       (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key r1)))
+                       (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key r1)))
+                       (= (fressian/bytes->hex (:public-key r1))
+                          (fressian/bytes->hex (:public-key r2)))
+                       (= (fressian/bytes->hex (:private-key r1))
+                          (fressian/bytes->hex (:private-key r2)))
+                       (or (= (fressian/bytes->hex seed-a) (fressian/bytes->hex seed-b))
+                           (not= (fressian/bytes->hex (:public-key r1))
+                                 (fressian/bytes->hex (:public-key rb))))
+                       (:ok? sig-res)
+                       (:ok? ver-res)))))
+
+(deftest test-mldsa65-keygen-deterministic-bc-noble-cross-vector-parity
+  (testing "Fixed 32-byte seed produces identical FIPS 204 ML-DSA-65 pk & sk across JVM BC and CLJS Noble"
+    (let [seed (vec->bytes (vec (repeat 32 42)))
+          res (pqc/mldsa65-keygen-deterministic seed)]
+      (is (true? (:ok? res)))
+      (is (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key res))))
+      (is (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key res))))
+      (is (= "b7acce2ddb11f8cc1aa46e2bafac6eacfa2b732ef192bd636ad8d3a56d649c66"
+             (crypto/sha256-hex (:public-key res))))
+      (is (= "3513e0881fb738ae2979779f76c221eca35bd4563e198ba1b1d9f8699cbe5b85"
+             (crypto/sha256-hex (:private-key res))))))
+  (testing "Invalid seeds fail closed with counted :diagnose"
+    (doseq [bad [nil "not-bytes" (vec->bytes []) (vec->bytes (vec (repeat 31 1))) (vec->bytes (vec (repeat 33 1)))]]
+      (let [res (pqc/mldsa65-keygen-deterministic bad)]
+        (is (false? (:ok? res)))
+        (is (= :pqc-dsa-invalid-seed (:error res)))
+        (is (= :pqc-dsa-invalid-seed (get-in res [:diagnose :reason])))))))
+
+(defspec ^{:doc "WebAuthn PRF ML-DSA-65 derivation is deterministic, domain-separated, and signs verifiable 0x03 proofs."}
+  prop-webauthn-derive-mldsa65-from-prf-deterministic-and-multisig-ready 8
+  (prop/for-all [prf-a gen-32-bytes
+                 prf-b gen-32-bytes]
+                (let [opts (webauthn/build-prf-mldsa65-assertion-options {:rp-id "bitecho.org"})
+                      salt (get-in opts [:extensions :prf :eval :first])
+                      r1 (webauthn/derive-mldsa65-from-prf {:clientExtensionResults {:prf {:results {:first prf-a}}}})
+                      r2 (webauthn/derive-mldsa65-from-prf {:prfOutput prf-a})
+                      rb (webauthn/derive-mldsa65-from-prf {:extensions {:prf {:results {:first prf-b}}}})
+                      payload (fressian/utf8->bytes "window3-prf-probe-payload")
+                      proof-res (when (:ok? r1)
+                                  (principal/sign-principal-proof
+                                   {:signer-alg :mldsa65
+                                    :signer-pk (:public-key r1)
+                                    :signer-sk (:private-key r1)
+                                    :context :pointer}
+                                   payload))
+                      ver-res (when (:ok? proof-res)
+                                (principal/verify-principal-proof
+                                 (:principal-id r1)
+                                 payload
+                                 (:proof proof-res)
+                                 (pqc/default-mldsa65-provider)
+                                 {:context :pointer :allow-v0? false}))]
+                  (and (= "required" (:userVerification opts))
+                       (= [] (:allowCredentials opts))
+                       (fressian/bytes? salt)
+                       (= 32 (fressian/count-bytes salt))
+                       (= (fressian/bytes->hex salt) (fressian/bytes->hex (webauthn/mldsa65-prf-salt-bytes)))
+                       (:ok? r1)
+                       (:ok? r2)
+                       (:ok? rb)
+                       (= :mldsa65 (:signer-alg r1))
+                       (= :webauthn-prf (:recovery-source r1))
+                       (str/starts-with? (:principal-id r1) "echp1")
+                       (= (:principal-id r1) (:principal-id r2))
+                       (= (:pk-hex r1) (:pk-hex r2))
+                       (or (= (fressian/bytes->hex prf-a) (fressian/bytes->hex prf-b))
+                           (not= (:principal-id r1) (:principal-id rb)))
+                       (:ok? proof-res)
+                       (:ok? ver-res)))))
+
+(deftest test-webauthn-derive-mldsa65-from-prf-strictly-rejects-user-handle-fallback
+  (testing "Fail-closed: assertion with userHandle ONLY and no PRF output MUST be rejected"
+    (let [fake-uh (vec->bytes (vec (repeat 32 7)))
+          res (webauthn/derive-mldsa65-from-prf {:response {:userHandle fake-uh}})]
+      (is (false? (:ok? res)))
+      (is (= :prf-output-missing (:error res)))
+      (is (= :prf-output-missing (get-in res [:diagnose :reason])))))
+  (testing "Fail-closed: nil, empty, and short (<32B) PRF outputs are rejected"
+    (doseq [bad [nil
+                 {}
+                 {:prfOutput (vec->bytes [])}
+                 {:prfOutput (vec->bytes (vec (repeat 16 9)))}
+                 {:clientExtensionResults {:prf {:results {:first (vec->bytes (vec (repeat 31 3)))}}}}]]
+      (let [res (webauthn/derive-mldsa65-from-prf bad)]
+        (is (false? (:ok? res)))
+        (is (= :prf-output-missing (:error res)))
+        (is (= :prf-output-missing (get-in res [:diagnose :reason])))))))
+
+(deftest test-default-devnet-bootstrap-authorities-includes-w3-and-legacy
+  (testing "Post-grace default-devnet-bootstrap-authorities pins strictly W4_MS and rejects revoked anchors"
+    (is (set? config/default-devnet-bootstrap-authorities))
+    (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+           config/default-devnet-bootstrap-authorities))
+    (doseq [revoked ["302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9"
+                     "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+                     "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
+                     config/devnet-pqc-deploy-authority-principal
+                     config/devnet-w3-pqc-deploy-authority-principal]]
+      (is (not (contains? config/default-devnet-bootstrap-authorities revoked)))
+      (is (not (contains? config/default-trusted-deploy-authorities revoked)))))
+  (testing "W4_MS derivation matches pinned [Vector, Nexus, Simon_PRF] 2-of-3 principal and is sole deploy authority"
+    (let [members (vec (sort ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
+                              "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
+                              "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]))
+          derived (principal/derive-principal-id :multisig-mldsa65
+                                                 {:version 1 :threshold 2 :members members})]
+      (is (:ok? derived))
+      (is (= (:principal-id derived) config/devnet-w4-pqc-deploy-authority-principal))
+      (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+             config/default-trusted-deploy-authorities))))
+  (testing "verify-bootstrap-descriptor rejects revoked W2/W3/Ed25519 and unknown authorities against defaults"
+    (doseq [bad-auth ["302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9"
+                      config/devnet-pqc-deploy-authority-principal
+                      config/devnet-w3-pqc-deploy-authority-principal
+                      "echp1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]]
+      (let [bad-desc {:network :devnet
+                      :domain "bitecho.org"
+                      :authority-pubkey bad-auth
+                      :issued-epoch 264990
+                      :expires-epoch 1000000000
+                      :principal-proof {:signer-alg :mldsa65}
+                      :treasury-pubkey config/devnet-w4-pqc-deploy-authority-principal
+                      :custody-pubkey config/devnet-w4-pqc-deploy-authority-principal
+                      :nodes {}}
+            res (hub-fed/verify-bootstrap-descriptor
+                 config/default-devnet-bootstrap-authorities bad-desc 270000 {:require-pqc-identity? true})]
+        (is (false? (:ok? res)))
+        (is (= :authority-pubkey-mismatch (:error res)))))))

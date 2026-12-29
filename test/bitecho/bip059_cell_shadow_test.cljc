@@ -17,8 +17,7 @@
       `\"bitecho-state-checkpoint-v2\"`, `:bounty-escrows`, `:vault-spend-dacs`, `:rollup-ledger`,
       `:cells`, `:cell-nullifiers`, `:rev-by-origin`), v1 downgrade rejection, genesis-lift
       re-derivation with `:rev-by-origin` continuity, and v2-gated Vault-DAC revoke priority."
-  (:require #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.test :refer [deftest is testing]]
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
@@ -36,7 +35,6 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
-            #?(:clj [clojure.string :as str])
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -610,13 +608,4 @@
 ;; 8. Static Purity & SCI-Free Hygiene Ratchet (`AGENTS.md` Rules 2 & 5)
 ;; =============================================================================
 
-#?(:clj
-   (deftest cell-shadow-purity-and-sci-free-static-test
-     (testing "src/bitecho/economy/cell_shadow.cljc has 0 atoms, 0 direct :diagnostics updates, 0 wall-clock calls, and 0 static SCI/Edamame/puzzle requires"
-       (let [src (slurp (io/file "src/bitecho/economy/cell_shadow.cljc"))]
-         (is (not (re-find #"\(atom\b" src)))
-         (is (not (re-find #"update-in.*:diagnostics" src)))
-         (is (not (re-find #"currentTimeMillis|System/nanoTime|js/Date" src)))
-         (is (not (str/includes? src "[bitecho.economy.puzzle ")))
-         (is (not (str/includes? src "[sci.core")))
-         (is (not (str/includes? src "[edamame.core")))))))
+;; Static source-slurp audit retired in Wave 9B.

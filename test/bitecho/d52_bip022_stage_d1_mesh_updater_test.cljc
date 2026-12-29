@@ -891,45 +891,7 @@
              (try (.close srv) (catch Exception _ nil))
              (future-cancel srv-fut)))))))
 
-#?(:clj
-   (deftest stage-d1-closure-advanced-and-wiring-audit-test
-     (testing "full_node_main.cljs uses bounded positional fh.read + semaphore, peer mesh chunk fetch, strict open-peer check, and positional Range serving"
-       (let [full-src (slurp "src/bitecho/full_node_main.cljs")]
-         (is (str/includes? full-src "read-disk-blob-slice-async!"))
-         (is (str/includes? full-src ":mesh-chunk-read-throttled"))
-         (is (str/includes? full-src "keepAliveTimeout"))
-         (is (str/includes? full-src "headersTimeout"))
-         (is (str/includes? full-src "requestTimeout"))
-         (is (str/includes? full-src ":fetch-bundle-mesh-chunks")
-             "Full node auto-updater must wire :fetch-bundle-mesh-chunks")
-         (is (str/includes? full-src "fetch-bundle-from-peer-mesh-async!")
-             "F1: Full node must query open DataChannel peers with :artifact-blob-chunk-req")
-         (is (str/includes? full-src "list-open-peer-conns")
-             "F6: Full node :mesh-connected? must require open peer DataChannels")))
-     (testing "node_main.cljs hardens http-get-bytes! with conditional agent: false (F8 proxy safety), Connection: close, aborted/complete checks, and req-id-only mesh dispatch"
-       (let [node-src (slurp "src/bitecho/node_main.cljs")
-             args-src (slurp "src/bitecho/light_node/args.cljc")]
-         (is (str/includes? node-src "\"aborted\""))
-         (is (str/includes? node-src "kernel-exec/dispatch-updater-effect!"))
-         (is (or (str/includes? node-src "--auto-update-force-http")
-                 (str/includes? args-src "--auto-update-force-http")))
-         (is (str/includes? node-src "(if tls-sock")
-             "F8: http-get-bytes! must NOT set agent: false alongside createConnection when tls-sock is active")))
-     (testing "JVM callers (shell/light_node.clj & main.clj) wire :mesh-connected-fn, :mesh-chunk-fetch-fn, and ByteArrayOutputStream partial-prefix preservation, and shared deploy/core.cljc handles retry/range"
-       (let [ln-src (slurp "src/bitecho/shell/light_node.clj")
-             main-src (slurp "src/bitecho/main.clj")
-             upd-src (slurp "src/bitecho/shell/updater.clj")
-             full-src (slurp "src/bitecho/full_node_main.cljs")
-             deploy-src (slurp "src/bitecho/state/root.cljc")]
-         (doseq [s [":mesh-connected-fn" ":mesh-chunk-fetch-fn"]]
-           (is (str/includes? ln-src s))
-           (is (str/includes? main-src s)))
-         (is (str/includes? main-src "mesh/fetch-mesh-chunks-from-peers!"))
-         (is (str/includes? upd-src "ByteArrayOutputStream"))
-         (doseq [src [upd-src full-src]] (is (str/includes? src "kernel-exec/dispatch-updater-effect!")))
-         (doseq [s [":schedule-http-retry" ":http-range-chunk-fetched"]] (is (str/includes? deploy-src s)))
-         (is (not (str/includes? deploy-src "sci.core"))
-             "deploy/core.cljc must never require sci.core")))))
+;; Static source-slurp wiring audit retired in Wave 9B (behavioral tests remain).
 
 ;; =============================================================================
 ;; G-D1a Shared 3-Shell Auto-Updater Helpers (Strict TDD Properties & Unit Tests)

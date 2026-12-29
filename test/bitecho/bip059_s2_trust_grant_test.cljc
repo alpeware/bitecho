@@ -30,8 +30,6 @@
             [bitecho.storage.app-release :as app-release]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
-            #?(:clj [clojure.java.io :as io])
-            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -549,45 +547,7 @@
 ;; 6. S2 Static Purity, Duplicate-SPKI Elimination & Metrics Ratchet Gates
 ;; =============================================================================
 
-#?(:clj
-   (deftest bip059-s2-purity-and-ratchet-test
-     (testing "crypto/principal.cljc & core/grant.cljc stay 100% pure (0 atoms, 0 wall-clock, 0 hand-written :diagnostics, SCI-free)"
-       (doseq [path ["src/bitecho/crypto/principal.cljc"
-                     "src/bitecho/core/grant.cljc"]]
-         (let [src (slurp (io/file path))
-               ns-form (subs src 0 (min (count src) 2500))]
-           (is (not (re-find #"\((?:atom|swap!|reset!|volatile!|vreset!)\b" src))
-               (str "Rule 2 atom violation in " path))
-           (is (not (re-find #"System/currentTimeMillis|js/Date" src))
-               (str "Rule 2 wall-clock violation in " path))
-           (is (not (re-find #"update-in[^\n]*:diagnostics" src))
-               (str "S1/S2 ratchet violation (:diagnostics mutation) in " path))
-           (is (not (str/includes? ns-form "[sci.core")))
-           (is (not (str/includes? ns-form "[edamame.core")))
-           (is (not (str/includes? ns-form "[bitecho.economy.puzzle "))))))
-
-     (testing "BIP-059 S2 metrics ratchet: diagnostics <= 843 and duplicate private SPKI helper prefix constants eliminated"
-       (let [src-files (->> (file-seq (io/file "src/bitecho"))
-                            (filter #(and (.isFile ^java.io.File %)
-                                          (or (str/ends-with? (.getName ^java.io.File %) ".clj")
-                                              (str/ends-with? (.getName ^java.io.File %) ".cljc")
-                                              (str/ends-with? (.getName ^java.io.File %) ".cljs")))))
-             diag-sites (reduce (fn [acc ^java.io.File f]
-                                  (+ acc (count (filter #(re-find #"update-in.*:diagnostics" %)
-                                                        (str/split-lines (slurp f))))))
-                                0 src-files)
-             priv-spki-defs (reduce (fn [acc ^java.io.File f]
-                                      (let [p (.getPath f)]
-                                        (if (or (= p "src/bitecho/crypto/pqc.cljc")
-                                                (= p "src/bitecho/crypto/principal.cljc"))
-                                          acc
-                                          (+ acc (count (filter #(re-find #"def\s+\^:private\s+.*spki.*302a300506032b6570032100" %)
-                                                                (str/split-lines (slurp f))))))))
-                                    0 src-files)]
-         (is (<= diag-sites 843)
-             (str "Diagnostics ratchet exceeded 843: " diag-sites))
-         (is (zero? priv-spki-defs)
-             (str "Found remaining duplicate private ed25519-spki-prefix-hex definitions: " priv-spki-defs))))))
+;; Static purity/diagnostics ratchet superseded by homoiconic_compression_ratchet_test.clj (Wave 9B).
 
 (deftest s2-r2-review-fixes-and-live-paths-test
   (testing "Vector P0 H1 & L1: principal/verify target-id binding, live data/sm quorum defense, and raw proof vectors"

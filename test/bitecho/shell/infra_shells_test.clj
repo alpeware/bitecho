@@ -1518,7 +1518,7 @@
                                                   :node-id :ns1
                                                   :default-sender (:pubkey-hex id)
                                                   :node-privkey (:privkey-bytes id)})
-                serve-fn @#'http-shell/serve-subnet-request]
+                serve-fn http-shell/serve-subnet-request]
             (try
               (let [res-root (serve-fn cfg (:shell-atom rt2) rt2
                                        {:request/method :GET

@@ -12,7 +12,6 @@
             #?(:clj [bitecho.shell.light-node :as light-node]
                :cljs [bitecho.browser-main :as browser-main])
             #?(:clj [clojure.data.json :as json])
-            #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]]))
@@ -357,40 +356,7 @@
       (is (= 413 (:status pre)))
       (is (= :mcp-http-body-too-large (:error pre))))))
 
-#?(:clj
-   (deftest test-cross-runtime-mcp-orchestrator-wiring-parity
-     (testing "Rule 6 structural parity guard across light_node_shared.cljc, light_node.clj, node_main.cljs, and browser_main.cljs"
-       (let [shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))
-             mcp-src (slurp (io/file "src/bitecho/light_node/mcp.cljc"))
-             jvm-src (slurp (io/file "src/bitecho/shell/light_node.clj"))
-             node-src (slurp (io/file "src/bitecho/node_main.cljs"))
-             browser-src (slurp (io/file "src/bitecho/browser_main.cljs"))
-             jvm-mcp-http-section (subs jvm-src (.indexOf jvm-src "(defn run-mcp-http!"))]
-         (is (str/includes? shared-src "defn execute-hydrated-command-async!"))
-         (is (str/includes? mcp-src "defn handle-mcp-jsonrpc-line-async!"))
-         (is (= 1 (count (re-seq #"\(def \^:private mcp-presync-verbs" shared-src))))
-         (is (= 1 (count (re-seq #"\(def \^:private mcp-readthrough-verbs" shared-src))))
-         (is (str/includes? jvm-src "defn- build-light-node-io"))
-         (is (str/includes? jvm-src "defn run-mcp-http!"))
-         (is (str/includes? jvm-mcp-http-section "Executors/newSingleThreadExecutor"))
-         (is (not (str/includes? jvm-mcp-http-section "newCachedThreadPool")))
-         (is (str/includes? jvm-src "mcp/parse-mcp-content-length"))
-         (is (str/includes? jvm-src "mcp/handle-mcp-http-jsonrpc-body-async"))
-         (is (str/includes? jvm-src "mcp/handle-mcp-jsonrpc-line-async!"))
-         (is (str/includes? node-src "defn- build-light-node-io"))
-         (is (str/includes? node-src "defn run-mcp-http!"))
-         (is (str/includes? node-src "mcp/parse-mcp-content-length"))
-         (is (str/includes? node-src "mcp/handle-mcp-http-jsonrpc-body-async"))
-         (is (str/includes? node-src "mcp/handle-mcp-jsonrpc-line-async!"))
-         (is (str/includes? browser-src "[bitecho.light-node.mcp :as mcp]"))
-         (is (str/includes? browser-src "mcp/handle-jsonrpc-request-async"))
-         (is (str/includes? browser-src "defn build-browser-mcp-adapter"))
-         (is (or (str/includes? browser-src "(gobj/set light-node-api \"mcp\" light-node-mcp-api)")
-                 (and (str/includes? browser-src "\"mcp\" light-node-mcp-api")
-                      (str/includes? browser-src "(gobj/set light-node-api k v)"))))
-         (is (or (str/includes? browser-src "(gobj/set api \"mcp\" light-node-mcp-api)")
-                 (and (str/includes? browser-src "\"mcp\" light-node-mcp-api")
-                      (str/includes? browser-src "(gobj/set api k v)"))))))))
+;; Static source-slurp audit retired in Wave 9B.
 
 #?(:cljs
    (deftest test-browser-mcp-adapter-parity

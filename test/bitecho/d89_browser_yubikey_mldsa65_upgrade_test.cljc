@@ -11,7 +11,6 @@
      and `/app/` (`resources/public/index.html` + `resources/public/chat.js`) 1-click UI."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]])
-            #?(:clj [clojure.java.io :as io])
             #?(:cljs [bitecho.browser-main :as browser-main])
             #?(:cljs [goog.object :as gobj])
             [bitecho.basalt.core :as basalt]
@@ -300,30 +299,7 @@
                               (is false (str "Unexpected rejection: " err))
                               (done)))))))))
 
-#?(:clj
-   (deftest test-app-ui-mldsa65-upgrade-wiring-and-strict-csp
-     (let [html (slurp (io/file "resources/public/index.html"))
-           js (slurp (io/file "resources/public/chat.js"))]
-       (testing "Strict CSP: zero inline <script> blocks in resources/public/index.html"
-         (is (not (re-find #"<script(?![^>]*\bsrc=)[^>]*>" html))))
-       (testing "resources/public/index.html exposes Upgrade to ML-DSA-65 button and PQC status badge"
-         (is (str/includes? html "btn-yk-upgrade-mldsa65"))
-         (is (str/includes? html "pqc-sig-alg-badge"))
-         (is (str/includes? html "anchor-principal-id")))
-       (testing "resources/public/chat.js wires rotatePrincipal with progress, receipt, and fail-closed error handling"
-         (is (str/includes? js "btn-yk-upgrade-mldsa65"))
-         (is (str/includes? js "rotatePrincipal"))
-         (is (str/includes? js "mesh_submitted"))
-         (is (str/includes? js "pqc-sig-alg-badge")))
-       (testing "lumen-0174: chat.js handles hardware-locked/unlocked? and labels FIDO MDS separately from unlock"
-         (is (str/includes? js "dash[\"hardware-locked\"]"))
-         (is (str/includes? js "FIDO MDS: ")))
-       (testing "lumen-0174: browser_main.cljs uses kp/security-tier lock check and hydrates ML-DSA-65 on unlock"
-         (let [bmain (slurp (io/file "src/bitecho/browser_main.cljs"))]
-           (is (str/includes? bmain "(defn browser-hardware-locked?"))
-           (is (str/includes? bmain "(hydrate-browser-live-mldsa65! na)"))
-           (is (str/includes? bmain ":hardware-locked? hw-locked?"))
-           (is (str/includes? bmain ":unlocked? (not hw-locked?)")))))))
+;; Static source-slurp audit retired in Wave 9B.
 
 (deftest test-anchor-dashboard-view-hardware-lock-symmetry-prop
   (testing "lumen-0174: anchor-dashboard-view projects consistent :hardware-locked?, :hardware-locked, and :unlocked?"

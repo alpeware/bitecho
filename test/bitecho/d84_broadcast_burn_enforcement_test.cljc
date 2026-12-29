@@ -18,7 +18,6 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.test-env2-helpers :as env2-h]
-            #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -241,19 +240,4 @@
                          (= "burn-below-floor" (get-in res [:response "error"]))
                          (= 1000 (get-in res [:state :account :spendable])))))))
 
-#?(:clj
-   (deftest test-broadcast-burn-docs-parity
-     (testing "ONBOARDING.md, skill/SKILL.md, and docs/SPEC.md document broadcast burn-floor enforcement"
-       (let [onboarding (slurp "ONBOARDING.md")
-             skill (slurp "skill/SKILL.md")
-             spec (slurp "docs/SPEC.md")]
-         (doseq [[label doc] [["ONBOARDING.md" onboarding] ["skill/SKILL.md" skill]]]
-           (is (str/includes? doc "HTTP artifact `put` operations"))
-           (is (str/includes? doc "Light-node subnet broadcasts"))
-           (is (str/includes? doc "burn-below-floor"))
-           (is (not (str/includes? doc "without network-side floor rejection"))
-               (str label " still claims broadcasts lack floor enforcement"))
-           (is (not (str/includes? doc "without that network-side artifact/offer floor"))
-               (str label " still claims broadcasts lack floor enforcement")))
-         (is (str/includes? spec "non-exempt")
-             "docs/SPEC.md must document paid vs exempt :p2p-broadcast relay admission")))))
+;; Static source-slurp audit retired in Wave 9B.

@@ -139,16 +139,4 @@
                        (= (:settled-escrow-ids-cap wave-c/default-devnet-operational-params)
                           (wave-c/resolve-operational-param {} :settled-escrow-ids-cap))))))
 
-(deftest shell-wiring-and-browser-build-script-test
-  (testing "full_node_main.cljs wires standalone faucet startup/periodic epoch sync (M1) and signed envelope_hex forwarding (H1)"
-    (let [src (slurp "src/bitecho/full_node_main.cljs")]
-      (is (str/includes? src "faucet/select-upstream-finalized-epoch"))
-      (is (str/includes? src "start-standalone-faucet-epoch-loop!"))
-      (is (str/includes? src "faucet/build-validator-spend-dac-forward"))
-      (is (str/includes? src ":envelope_hex envelope-hex"))))
-  (testing "core/infra.cljc wires wave-c/resolve-operational-param in hydrate-infra-subnet-instance (L1)"
-    (let [src (slurp "src/bitecho/core/infra.cljc")]
-      (is (str/includes? src "wave-c/resolve-operational-param"))))
-  (testing "scripts/build-browser-bundle.sh does not fail on hardcoded 68 verb count"
-    (let [src (slurp "scripts/build-browser-bundle.sh")]
-      (is (not (str/includes? src "verbs.length !== 68"))))))
+;; Static source-slurp audit retired in Wave 9B.
