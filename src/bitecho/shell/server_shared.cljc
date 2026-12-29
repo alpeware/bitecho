@@ -686,10 +686,19 @@
   (when (and pconns-atom #?(:clj (instance? clojure.lang.IDeref pconns-atom) :cljs (satisfies? IDeref pconns-atom)))
     (filterv #(and (= :open (:phase %)) (:node %)) (vals @pconns-atom))))
 
+(defn encode-peer-mesh-frame
+  "Encodes an outbound validator DTLS peer-mesh frame in canonical Envelope v2 (`:chain/consensus`)."
+  ([msg] (env2/encode-dtls-consensus-v2 msg {}))
+  ([msg opts]
+   (let [net (or (:net-uri opts) (get-in opts [:config :network-uri]))]
+     (env2/encode-dtls-consensus-v2 msg (if net {:net-uri net} {})))))
+
 (defn encode-peer-chain-state-query
-  "Encodes a `:peer-chain-state-query` Fressian wire payload."
-  [target-pubkey nonce]
-  (fressian/encode-wire {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))}))
+  "Encodes a `:peer-chain-state-query` canonical Envelope v2 DTLS peer-mesh wire payload."
+  ([target-pubkey nonce]
+   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))}))
+  ([target-pubkey nonce net-uri]
+   (encode-peer-mesh-frame {:type :peer-chain-state-query :target-pubkey target-pubkey :nonce (str (or nonce ""))} {:net-uri net-uri})))
 
 (defn send-peer-chain-state-queries!
   "Broadcasts encoded `:peer-chain-state-query` `payload` across `open-conns`, isolating per-peer send errors."
@@ -3090,10 +3099,10 @@
                         nil))))))))))))
 
 (defn send-peer-keepalives!
-  "Sends a `:keepalive` frame to each connected peer DataChannel."
-  [peer-conns {:keys [apply-event! on-send-error!]}]
+  "Sends a canonical Envelope v2 `:keepalive` frame to each connected peer DataChannel."
+  [peer-conns {:keys [apply-event! on-send-error! net-uri]}]
   (when peer-conns
-    (let [keepalive-bytes (fressian/encode-wire {:type :keepalive})]
+    (let [keepalive-bytes (encode-peer-mesh-frame {:type :keepalive} {:net-uri net-uri})]
       (doseq [[peer-hex conn] @peer-conns
               :let [cid (core-mesh/conn-channel-id conn)]
               :when (some? cid)]
@@ -3253,25 +3262,23 @@
                                 (cond-> {:type :on-message :generation next-gen :node node :peer pid}
                                   (:channel-id evt) (assoc :channel-id (:channel-id evt))))]
                    (when (= node (:node updated))
-                     (let [dtls-att (env2/make-dtls-attestation
+                     (let [net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
+                           dtls-att (env2/make-dtls-attestation
                                      {:peer-fp peer-fp :peer-pubkey peer-hex :generation next-gen
                                       :term (get-in (get-state-map) [:consensus :view] 0)})
                            {:keys [v2? msg dec-res diagnose]}
                            (decode-peer-mesh-frame
                             (:payload evt)
                             {:envelope-v2-read? (get-in ctx [:config :envelope-v2-read?] true)
-                             :net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
+                             :net-uri net-uri
                              :dtls-attestation dtls-att})
                            _ (when (and diagnose on-diagnose!) (on-diagnose! diagnose))
                            stamp-wire #(cond-> %
                                          (map? %) (assoc :generation next-gen :ingress :wire))]
-                       (cond
-                         (not (map? msg))
+                       (if-not (and v2? (map? msg))
                          (apply-event! peer-conns peer-hex
                                        {:type :invalid-frame :generation next-gen :node node :peer pid
                                         :error (name (or (:error dec-res) :malformed-peer-frame))})
-
-                         v2?
                          (let [body (:body msg)]
                            (case (:t msg)
                              :cas/chunk (when on-chunk-res!
@@ -3286,19 +3293,92 @@
                                              (forward-gossip! agent-conns
                                                               (resolve-forwarded-gossip-wire-bytes :gossip/msg (:payload evt) ev)
                                                               nil)))
-                             :chain/consensus (let [ev (if (map? (:payload body))
-                                                         (assoc (:payload body) :envelope-version 2)
-                                                         (assoc body :type (:kind body) :envelope-version 2))]
-                                                (dispatch-peer-event!
-                                                 peer-hex
-                                                 (stamp-wire
-                                                  (cond-> ev
-                                                    (env2/dtls-attestation? (:dtls-attestation msg))
-                                                    (assoc :dtls-attestation (:dtls-attestation msg)))))
-                                                (when (= :receive-gossip (:type ev))
-                                                  (forward-gossip! agent-conns
-                                                                   (resolve-forwarded-gossip-wire-bytes :chain/consensus (:payload evt) ev)
-                                                                   nil)))
+                             :chain/consensus
+                             (let [ev (if (map? (:payload body))
+                                        (assoc (:payload body) :envelope-version 2)
+                                        (assoc body :type (:kind body) :envelope-version 2))]
+                               (case (:type ev)
+                                 :keepalive nil
+
+                                 :peer-chain-state-query
+                                 (try
+                                   (let [st (get-state-map)
+                                         tpk (:target-pubkey ev)
+                                         n (:nonce ev)
+                                         snap (when (and (map? st) (seq st) tpk)
+                                                (core-mesh/build-validator-chain-state-snapshot st identity tpk n))
+                                         cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
+                                     (when (and (map? snap) (string? (:signature snap)))
+                                       (api/send! node
+                                                  (encode-peer-mesh-frame
+                                                   {:type :peer-chain-state-response
+                                                    :target-pubkey tpk
+                                                    :nonce (or n "")
+                                                    :snapshot snap}
+                                                   {:net-uri net-uri})
+                                                  cid)))
+                                   (catch #?(:clj Exception :cljs :default) _ nil))
+
+                                 :peer-chain-state-response
+                                 (try
+                                   (when-let [w-atom (:peer-snapshot-waiters ctx)]
+                                     (let [k [(:target-pubkey ev) (or (:nonce ev) "")]
+                                           snap (:snapshot ev)]
+                                       (when-let [waiter (and (map? snap) (get @w-atom k))]
+                                         (let [snaps (if-let [add-fn (:add-snap! waiter)]
+                                                       (add-fn snap)
+                                                       (swap! (:snapshots-atom waiter) conj snap))]
+                                           (when (>= (count snaps) (long (or (:target-count waiter) 5)))
+                                             (when-let [done-fn (:done-fn waiter)]
+                                               (done-fn))
+                                             #?(:clj (when-let [p (:done-promise waiter)]
+                                                       (deliver p true))))))))
+                                   (catch #?(:clj Exception :cljs :default) _ nil))
+
+                                 :peer-ledger-sync-request
+                                 (try
+                                   (let [st (get-state-map)
+                                         n (or (:nonce ev) "")
+                                         resp (when (and (map? st) (seq st))
+                                                (core-mesh/build-signed-ledger-sync-response st identity n))
+                                         cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
+                                     (when (and (map? resp) (string? (:signature resp)))
+                                       (api/send! node (encode-peer-mesh-frame resp {:net-uri net-uri}) cid)))
+                                   (catch #?(:clj Exception :cljs :default) _ nil))
+
+                                 :peer-ledger-sync-response
+                                 (try
+                                   (when-let [ls-atom (:ledger-sync-atom ctx)]
+                                     (on-ledger-sync-response! ls-atom ev))
+                                   (catch #?(:clj Exception :cljs :default) _ nil))
+
+                                 :artifact-blob-chunk-req
+                                 (let [ch-id (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)
+                                       st (get-state-map)
+                                       hot-bytes (get-in st [:data :blob-store :entries (str (:cid ev)) :bytes])]
+                                   (if (fressian/bytes? hot-bytes)
+                                     (try
+                                       (api/send! node (encode-peer-mesh-frame (deploy/serve-mesh-blob-chunk hot-bytes ev) {:net-uri net-uri}) ch-id)
+                                       (catch #?(:clj Exception :cljs :default) e
+                                         (when on-init-error!
+                                           (on-init-error! :peer-mesh-chunk-send-failed pid e))))
+                                     (handle-chunk-req! node ch-id ev)))
+
+                                 :artifact-blob-chunk-res
+                                 (when on-chunk-res!
+                                   (on-chunk-res! ev))
+
+                                 (do
+                                   (dispatch-peer-event!
+                                    peer-hex
+                                    (stamp-wire
+                                     (cond-> ev
+                                       (env2/dtls-attestation? (:dtls-attestation msg))
+                                       (assoc :dtls-attestation (:dtls-attestation msg)))))
+                                   (when (= :receive-gossip (:type ev))
+                                     (forward-gossip! agent-conns
+                                                      (resolve-forwarded-gossip-wire-bytes :chain/consensus (:payload evt) ev)
+                                                      nil)))))
                              :rpc/call (dispatch-peer-event!
                                         peer-hex
                                         (stamp-wire
@@ -3308,82 +3388,7 @@
                                                    :op (:op body) :payload (:payload body) :envelope-version 2}
                                                   (when (contains? body :idem-key) {:dedup-id (:idem-key body)})
                                                   (select-keys body [:ts-ms :grant :payment :voucher :meta])))))
-                             (dispatch-peer-event! peer-hex (stamp-wire msg))))
-
-                         :else
-                         (case (:type msg)
-                           :keepalive nil
-
-                           :peer-chain-state-query
-                           (try
-                             (let [st (get-state-map)
-                                   tpk (:target-pubkey msg)
-                                   n (:nonce msg)
-                                   snap (when (and (map? st) (seq st) tpk)
-                                          (core-mesh/build-validator-chain-state-snapshot st identity tpk n))
-                                   cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
-                               (when (and (map? snap) (string? (:signature snap)))
-                                 (api/send! node
-                                            (fressian/encode-wire {:type :peer-chain-state-response
-                                                                   :target-pubkey tpk
-                                                                   :nonce (or n "")
-                                                                   :snapshot snap})
-                                            cid)))
-                             (catch #?(:clj Exception :cljs :default) _ nil))
-
-                           :peer-chain-state-response
-                           (try
-                             (when-let [w-atom (:peer-snapshot-waiters ctx)]
-                               (let [k [(:target-pubkey msg) (or (:nonce msg) "")]
-                                     snap (:snapshot msg)]
-                                 (when-let [waiter (and (map? snap) (get @w-atom k))]
-                                   (let [snaps (if-let [add-fn (:add-snap! waiter)]
-                                                 (add-fn snap)
-                                                 (swap! (:snapshots-atom waiter) conj snap))]
-                                     (when (>= (count snaps) (long (or (:target-count waiter) 5)))
-                                       (when-let [done-fn (:done-fn waiter)]
-                                         (done-fn))
-                                       #?(:clj (when-let [p (:done-promise waiter)]
-                                                 (deliver p true))))))))
-                             (catch #?(:clj Exception :cljs :default) _ nil))
-
-                           :peer-ledger-sync-request
-                           (try
-                             (let [st (get-state-map)
-                                   n (or (:nonce msg) "")
-                                   resp (when (and (map? st) (seq st))
-                                          (core-mesh/build-signed-ledger-sync-response st identity n))
-                                   cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
-                               (when (and (map? resp) (string? (:signature resp)))
-                                 (api/send! node (fressian/encode-wire resp) cid)))
-                             (catch #?(:clj Exception :cljs :default) _ nil))
-
-                           :peer-ledger-sync-response
-                           (try
-                             (when-let [ls-atom (:ledger-sync-atom ctx)]
-                               (on-ledger-sync-response! ls-atom msg))
-                             (catch #?(:clj Exception :cljs :default) _ nil))
-
-                           :artifact-blob-chunk-req
-                           (let [ch-id (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)
-                                 st (get-state-map)
-                                 hot-bytes (get-in st [:data :blob-store :entries (str (:cid msg)) :bytes])]
-                             (if (fressian/bytes? hot-bytes)
-                               (try
-                                 (api/send! node (fressian/encode-wire (deploy/serve-mesh-blob-chunk hot-bytes msg)) ch-id)
-                                 (catch #?(:clj Exception :cljs :default) e
-                                   (when on-init-error!
-                                     (on-init-error! :peer-mesh-chunk-send-failed pid e))))
-                               (handle-chunk-req! node ch-id msg)))
-
-                           :artifact-blob-chunk-res
-                           (when on-chunk-res!
-                             (on-chunk-res! msg))
-
-                           (do
-                             (dispatch-peer-event! peer-hex msg)
-                             (when (= :receive-gossip (:type msg))
-                               (forward-gossip! agent-conns (fressian/encode-wire msg) nil)))))))))
+                             (dispatch-peer-event! peer-hex (stamp-wire msg)))))))))
                :on-close
                (fn [_]
                  (apply-event! peer-conns peer-hex

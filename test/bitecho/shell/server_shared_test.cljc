@@ -79,7 +79,8 @@
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+            [clojure.test.check.properties :as prop]
+            [datachannel.api :as api])
   #?(:clj (:import [java.io File PrintWriter StringWriter]
                    [java.nio.file Files StandardCopyOption]
                    [java.nio.file.attribute FileAttribute])))
@@ -1235,8 +1236,11 @@
           payload (server-shared/encode-peer-chain-state-query "pk1" "n1")
           delivered (volatile! [])]
       (is (= 2 (count open)))
-      (is (= {:type :peer-chain-state-query :target-pubkey "pk1" :nonce "n1"}
-             (fressian/decode-wire payload)))
+      (let [decoded (fressian/decode-wire payload)]
+        (is (= 2 (:v decoded)))
+        (is (= :chain/consensus (:t decoded)))
+        (is (= {:type :peer-chain-state-query :target-pubkey "pk1" :nonce "n1"}
+               (get-in decoded [:body :payload]))))
       (server-shared/send-peer-chain-state-queries!
        open payload
        (fn [n _bytes ch]
@@ -10715,5 +10719,152 @@
             (true? (:provisioned? prov))
             (true? (:ok? sel))
             (map? (:voucher sel)))))))
+
+;; =============================================================================
+;; 5. INC-2026-12-29: Peer-Mesh Outbound Envelope v2 Sender & Control Dispatch
+;; =============================================================================
+
+(defspec ^{:doc "INC-2026-12-29 Strict TDD: EVERY validator peer-mesh outbound encoder (keepalive, peer-chain-state-query/response, peer-ledger-sync-request/response, artifact-blob-chunk-req/res, receive-push-view with vector :view, consensus/gossip, and signed rpc/call, rpc/reply, gossip/msg, cas/chunk) round-trips through decode-peer-mesh-frame and env2/admit-wire-frame with zero v1 fallback."}
+  prop-inc-2026-12-29-peer-mesh-env2-roundtrip-invariants 25
+  (let [dtls-att (env2/make-dtls-attestation {:peer-fp "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+                                              :peer-pubkey "peer-pk-hex"
+                                              :dtls-version "DTLSv1.3"
+                                              :dtls-group "X25519MLKEM768"
+                                              :generation 1
+                                              :term 1})
+        dec-opts {:envelope-v2-read? true :net-uri env2/default-net-uri :dtls-attestation dtls-att}
+        pqc-signer (env2-h/signer-for-key (crypto/generate-keypair "inc-2026-12-29-pqc-seed"))
+        signed-bytes (fn [fam ep]
+                       (let [env (-> (env2/sample-envelope-v2 fam {:epoch ep})
+                                     (assoc :net env2/default-net-uri))
+                             sres (env2/sign-envelope-v2 env pqc-signer)]
+                         (env2/canonical-envelope-v2-bytes (:envelope sres))))]
+    (prop/for-all
+     [ep (gen/choose 0 500000)
+      nonce (gen/not-empty gen/string-alphanumeric)
+      pk-suffix (gen/not-empty gen/string-alphanumeric)]
+     (let [target-pk (str "echp1" pk-suffix)
+           ;; 1. encode-peer-chain-state-query -> decode-peer-mesh-frame
+           pcsq-bytes (server-shared/encode-peer-chain-state-query target-pk nonce)
+           pcsq-dec (server-shared/decode-peer-mesh-frame pcsq-bytes dec-opts)
+           ;; 2. send-peer-keepalives! -> decode-peer-mesh-frame
+           ka-sent (atom nil)
+           _ (with-redefs [api/send! (fn [_ bytes _] (reset! ka-sent bytes))]
+               (server-shared/send-peer-keepalives!
+                (atom {"peer-1" {:node :mock-node :channel-id 0}})
+                {:apply-event! (fn [_ _ _] nil)}))
+           ka-dec (when @ka-sent (server-shared/decode-peer-mesh-frame @ka-sent dec-opts))
+           ;; 3. receive-push-view with vector :view (exact INC-2026-12-29 env2-invalid-body trigger!)
+           push-view-msg {:type :receive-push-view
+                          :sender "aa11"
+                          :view [{:pubkey "bb22" :ip "127.0.0.1" :port 5000}]}
+           pv-dec (server-shared/decode-peer-mesh-frame
+                   (env2/encode-dtls-consensus-v2 push-view-msg {:net-uri env2/default-net-uri})
+                   dec-opts)
+           ;; 4. ledger-quorum-sync, chain-state-snapshot, artifact-blob-chunk, consensus
+           ctrl-msgs [{:type :peer-ledger-sync-request :nonce nonce}
+                      {:type :peer-ledger-sync-response :nonce nonce :finalized-epoch ep :signature "sig"}
+                      {:type :peer-chain-state-response :target-pubkey target-pk :nonce nonce
+                       :snapshot {:type :chain-state-snapshot :pubkey target-pk :finalized-epoch ep :balance 10 :nonce nonce :signature "sig"}}
+                      (deploy/build-mesh-chunk-request (apply str (repeat 64 "a")) 0 4096 (str "req-" nonce))
+                      {:type :artifact-blob-chunk-res :ok? true :cid (apply str (repeat 64 "a")) :offset 0 :length 4 :total-bytes 4 :eof? true :bytes (fressian/utf8->bytes "test") :req-id (str "req-" nonce)}
+                      {:type :receive-propose :block {:epoch ep :hash (apply str (repeat 64 "b"))} :ancestors []}
+                      {:type :receive-vote :vote {:epoch ep :block-hash (apply str (repeat 64 "b"))}}]
+           ctrl-decs (mapv #(server-shared/decode-peer-mesh-frame
+                             (env2/encode-dtls-consensus-v2 % {:net-uri env2/default-net-uri})
+                             dec-opts)
+                           ctrl-msgs)
+           ;; 5. Signed Envelope v2 families (:rpc/call, :rpc/reply, :gossip/msg, :cas/chunk)
+           fam-decs (mapv #(server-shared/decode-peer-mesh-frame (signed-bytes % ep) dec-opts)
+                          [:rpc/call :rpc/reply :gossip/msg :cas/chunk])
+           ;; 6. Fail-closed: raw v1 frame MUST still fail with :env2-v1-wire-retired
+           v1-dec (server-shared/decode-peer-mesh-frame (fressian/encode-wire {:type :keepalive}) dec-opts)]
+       (and (true? (:v2? pcsq-dec))
+            (= :peer-chain-state-query (get-in pcsq-dec [:msg :body :payload :type]))
+            (true? (:v2? ka-dec))
+            (= :keepalive (get-in ka-dec [:msg :body :payload :type]))
+            (true? (:v2? pv-dec))
+            (= :receive-push-view (get-in pv-dec [:msg :body :payload :type]))
+            (= [{:pubkey "bb22" :ip "127.0.0.1" :port 5000}]
+               (get-in pv-dec [:msg :body :payload :view]))
+            (every? :v2? ctrl-decs)
+            (every? :v2? fam-decs)
+            (false? (:v2? v1-dec))
+            (nil? (:msg v1-dec))
+            (= :env2-v1-wire-retired (get-in v1-dec [:dec-res :error])))))))
+
+(deftest inc-2026-12-29-init-datachannel-peer-v2-control-dispatch-test
+  (testing "init-datachannel-peer! dispatches v2 control frames (:keepalive, :peer-chain-state-query/response, :peer-ledger-sync-request/response, :artifact-blob-chunk-req/res, :receive-push-view) and replies in Envelope v2"
+    (let [kp (crypto/generate-keypair "inc-2026-12-29-val-seed")
+          val-pub (basalt/bytes->hex (:public kp))
+          peer-pub (apply str (repeat 64 "c"))
+          fp "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+          mock-node {:id :peer-dc}
+          captured-cbs (atom nil)
+          sent-frames (atom [])
+          invalid-frames (atom [])
+          dispatched (atom [])
+          ledger-sync-resps (atom [])
+          chunk-resps (atom [])
+          waiters (atom {["pk-target" "n-1"] {:snapshots-atom (atom []) :target-count 1 :done-fn (fn [])}})
+          ls-atom (atom {:phase :syncing :generation 1 :nonce "ls-1" :responses []})
+          hot-cid (apply str (repeat 64 "d"))
+          st {:node-pubkey val-pub
+              :keypair kp
+              :last-executed-finalized-epoch 42
+              :ledger {"pk-target" {:balance 100 :seq 1 :deps []}}
+              :consensus {:view 42}
+              :data {:blob-store {:entries {hot-cid {:bytes (fressian/utf8->bytes "hello-blob")}}}}}
+          peer-conns (atom {})
+          ctx {:node-id :ns1
+               :identity {:pubkey-hex val-pub :keypair kp :fingerprint fp :ice-creds {:ufrag "u1" :pwd "p1"}}
+               :node-idx {:ns1 0 :ns2 1}
+               :nodes-cfg {:ns1 {:port 5000} :ns2 {:port 5000 :pubkey peer-pub :fingerprint fp :ice-creds {:ufrag "u2" :pwd "p2"}}}
+               :peer-conns peer-conns
+               :agent-conns (atom {})
+               :peer-snapshot-waiters waiters
+               :ledger-sync-atom ls-atom
+               :config {:network-uri env2/default-net-uri :envelope-v2-read? true}}
+          dtls-att (env2/make-dtls-attestation {:peer-fp fp :peer-pubkey peer-pub :generation 1 :term 42})]
+      (with-redefs [api/start! (fn [_ _ cbs] (reset! captured-cbs cbs))
+                    api/set-max-message-size! (fn [_] nil)
+                    api/send! (fn [_ payload _] (swap! sent-frames conj payload))]
+        (server-shared/init-datachannel-peer!
+         ctx :ns2 (get-in ctx [:nodes-cfg :ns2])
+         {:apply-event! (fn [conns k ev]
+                          (when (= :invalid-frame (:type ev))
+                            (swap! invalid-frames conj ev))
+                          (swap! conns assoc k {:node mock-node :generation 1 :channel-id 0 :phase :open})
+                          (get @conns k))
+          :create-peer-node! (fn [& _] mock-node)
+          :get-state-map (fn [] st)
+          :on-ledger-sync-response! (fn [_ msg] (swap! ledger-sync-resps conj msg))
+          :handle-chunk-req! (fn [_ _ _] nil)
+          :on-chunk-res! (fn [msg] (swap! chunk-resps conj msg))
+          :dispatch-peer-event! (fn [_ ev] (swap! dispatched conj ev))
+          :forward-gossip! (fn [& _] nil)})
+        (let [on-msg (:on-message @captured-cbs)
+              send-in! (fn [m] (on-msg {:channel-id 0 :payload (env2/encode-dtls-consensus-v2 m {:net-uri env2/default-net-uri})}))]
+          (send-in! {:type :keepalive})
+          (send-in! {:type :peer-chain-state-query :target-pubkey "pk-target" :nonce "n-1"})
+          (send-in! {:type :peer-chain-state-response :target-pubkey "pk-target" :nonce "n-1"
+                     :snapshot {:type :chain-state-snapshot :pubkey "pk-target" :finalized-epoch 42 :signature "sig"}})
+          (send-in! {:type :peer-ledger-sync-request :nonce "ls-1"})
+          (send-in! {:type :peer-ledger-sync-response :nonce "ls-1" :finalized-epoch 42 :signature "sig"})
+          (send-in! (deploy/build-mesh-chunk-request hot-cid 0 10 "req-chunk-1"))
+          (send-in! {:type :artifact-blob-chunk-res :ok? true :cid hot-cid :req-id "req-chunk-1" :offset 0 :length 10 :bytes (fressian/utf8->bytes "hello-blob")})
+          (send-in! {:type :receive-push-view :sender peer-pub :view [{:pubkey peer-pub :ip "127.0.0.1"}]})
+          (is (empty? @invalid-frames) (str "Unexpected invalid-frame events: " @invalid-frames))
+          (is (= 1 (count @dispatched)) "Only :receive-push-view should reach dispatch-peer-event! (control frames handled in-band)")
+          (is (= :receive-push-view (:type (first @dispatched))))
+          (is (= 1 (count @(:snapshots-atom (get @waiters ["pk-target" "n-1"])))))
+          (is (= 1 (count @ledger-sync-resps)))
+          (is (= 1 (count @chunk-resps)))
+          ;; All 3 outbound replies (peer-chain-state-response, peer-ledger-sync-response, artifact-blob-chunk-res) MUST decode as Envelope v2!
+          (is (= 3 (count @sent-frames)))
+          (let [decoded-replies (mapv #(server-shared/decode-peer-mesh-frame % {:dtls-attestation dtls-att :net-uri env2/default-net-uri}) @sent-frames)]
+            (is (every? :v2? decoded-replies) (str "Outbound replies must be Envelope v2: " decoded-replies))
+            (is (= #{:peer-chain-state-response :peer-ledger-sync-response :artifact-blob-chunk-res}
+                   (set (map #(get-in % [:msg :body :payload :type]) decoded-replies))))))))))
 
 

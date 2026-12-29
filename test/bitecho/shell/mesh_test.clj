@@ -923,7 +923,10 @@
       (is (= 2 (count @sent)))
       (is (= #{1 3} (set (map #(get-in % [:node :id]) @sent))))
       (is (= #{10 20} (set (map :cid @sent))))
-      (is (every? #(= {:type :keepalive} (:data %)) @sent)))
+      (is (every? #(and (= 2 (get-in % [:data :v]))
+                        (= :chain/consensus (get-in % [:data :t]))
+                        (= {:type :keepalive} (get-in % [:data :body :payload])))
+                  @sent)))
 
     (testing "send error is caught and does not throw"
       (with-redefs [api/send! (fn [_ _ _] (throw (RuntimeException. "send failed")))]

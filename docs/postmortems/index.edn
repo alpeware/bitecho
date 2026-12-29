@@ -1,5 +1,5 @@
 {:schema :bitecho/postmortem-index-v1
- :updated-at "2026-12-28"
+ :updated-at "2026-12-29"
  :incidents [{:incident-id "INC-2026-11-22-ns1"
               :severity :sev-2
               :bip-id "BIP-018"
@@ -28,4 +28,11 @@
               :window-utc "2026-12-29T05:25:00Z/2026-12-29T05:29:56Z"
               :title "Full-Node H2 Untrusted Wire Generation Wedge on 0.23.28-1db1dd24 (90s .lkg Rollback)"
               :edn-path "docs/postmortems/INC-2026-12-28-h2-untrusted-wire-generation-wedge.edn"
-              :md-path "docs/postmortems/INC-2026-12-28-h2-untrusted-wire-generation-wedge.md"}]}
+              :md-path "docs/postmortems/INC-2026-12-28-h2-untrusted-wire-generation-wedge.md"}
+             {:incident-id "INC-2026-12-29-bip062-peer-mesh-snapshot-v1-retired"
+              :severity :sev-2
+              :bip-id "BIP-062"
+              :window-utc "2026-12-29T15:00:00Z/2026-12-29T15:25:00Z"
+              :title "BIP-062 Wave 1 Peer-Mesh Outbound v1 Sender & Basalt :view Coercion Regression"
+              :edn-path "docs/postmortems/INC-2026-12-29-bip062-peer-mesh-snapshot-v1-retired.edn"
+              :md-path "docs/postmortems/INC-2026-12-29-bip062-peer-mesh-snapshot-v1-retired.md"}]}

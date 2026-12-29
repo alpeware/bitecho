@@ -1,0 +1,28 @@
+{:schema :bitecho/incident-postmortem-v1
+ :incident-id "INC-2026-12-29-bip062-peer-mesh-snapshot-v1-retired"
+ :severity :sev-2
+ :window-utc "2026-12-29T15:00:00Z/2026-12-29T15:25:00Z"
+ :introduced-commit "3a9e351c"
+ :discovered-by ["Axiom" "Lumen" "Nexus"]
+ :affected-nodes ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "node1" "node2" "node3"]
+ :healthy-nodes []
+ :slo-breakdown {:snapshot-sync {:target-pct 99.9
+                                 :stalled-light-nodes 3
+                                 :total-light-nodes 3
+                                 :met? false}
+                 :live-devnet-fleet {:affected-validators 6
+                                     :total-validators 6
+                                     :runtime "nodejs-full-node"}}
+ :hypotheses [{:claim "Outbound validator DTLS peer-mesh control senders (:keepalive, :peer-chain-state-query/response, :peer-ledger-sync-request/response, :artifact-blob-chunk-req/res) still emitted raw v1 Fressian and were rejected with :env2-v1-wire-retired after BIP-062 Wave 1 retired v1 fallback"
+               :status :verified}
+              {:claim "Inbound peer-mesh control handlers in server-shared/init-datachannel-peer! were stranded in the dead legacy non-v2 :else branch"
+               :status :verified}
+              {:claim "env2/wrap-dtls-consensus-v2 coerced Basalt :receive-push-view vector :view via (long (:view msg)), causing :env2-invalid-body on CLJS and ClassCastException on JVM"
+               :status :verified}
+              {:claim "Rolling all 6 validators back to .lkg (0.23.28-7718cc82) immediately restored light-node snapshot sync with env2_rej: 0"
+               :status :verified}]
+ :action-items [{:bip-id "BIP-062"
+                 :track :hotfix-peer-mesh-env2-senders
+                 :summary "Wrap all remaining outbound validator DTLS peer-mesh frames in canonical Envelope v2 via server-shared/encode-peer-mesh-frame, dispatch v2 control frames in init-datachannel-peer!, and guard non-integer :view/:epoch in env2/wrap-dtls-consensus-v2"
+                 :invariant-test "bitecho.shell.server-shared-test/prop-inc-2026-12-29-peer-mesh-env2-roundtrip-invariants"}]
+ :evidence-cids []}

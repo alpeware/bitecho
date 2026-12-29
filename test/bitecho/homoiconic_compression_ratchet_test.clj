@@ -61,17 +61,17 @@
    Wave 3 interleaved HWM defspec). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329309
-   :max-sexprs-per-cap 8032.0
-   :min-cljc-share 0.78685
+   :max-total-sexprs 329350
+   :max-sexprs-per-cap 8033.0
+   :min-cljc-share 0.786877
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-063 Wave 3; zero slack)
-   :max-shell-total-sexprs 103242
+   ;; P4: Per-target shell s-exprs (INC-2026-12-29 + BIP-063 Wave 3; zero slack)
+   :max-shell-total-sexprs 103274
    :max-shell-browser-sexprs 23252
    :max-shell-node-light-sexprs 26358
    :max-shell-jvm-light-sexprs 7925
-   :max-shell-node-full-sexprs 21429
+   :max-shell-node-full-sexprs 21461
    :max-shell-jvm-full-sexprs 11422
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
@@ -99,12 +99,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-063 Wave 3)
    :max-test-files 280
-   :max-test-sexprs 344173
-   :max-test-prod-sexpr-ratio 1.04515
+   :max-test-sexprs 344659
+   :max-test-prod-sexpr-ratio 1.046483
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.32986})
+   :min-defspec-share 0.32997})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

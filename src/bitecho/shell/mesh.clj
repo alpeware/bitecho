@@ -251,7 +251,7 @@
                             {:ok? false :reason :mesh-total-timeout}
                             (let [req (deploy/build-mesh-chunk-request cid offset length req-id)
                                   sent-ok? (try
-                                             (api/send! peer-node (fressian/encode-wire req) ch-id)
+                                             (api/send! peer-node (server-shared/encode-peer-mesh-frame req) ch-id)
                                              true
                                              (catch Exception _ false))]
                               (if-not sent-ok?
@@ -950,10 +950,11 @@
                                   (server-shared/apply-ledger-sync-response! ls-atom msg nil))
       :handle-chunk-req! (fn [node ch-id msg]
                            (try
-                             (api/send! node (fressian/encode-wire
+                             (api/send! node (server-shared/encode-peer-mesh-frame
                                               (if-let [sdir (or (:state-dir shell-node) (get-in shell-node [:config :state-dir]))]
                                                 (serve-disk-blob-chunk-req sdir msg)
-                                                (deploy/serve-mesh-blob-chunk nil msg)))
+                                                (deploy/serve-mesh-blob-chunk nil msg))
+                                              ctx)
                                         ch-id)
                              (catch Exception e
                                (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e))))

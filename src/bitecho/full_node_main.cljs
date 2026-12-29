@@ -4292,7 +4292,7 @@
                                  req-id (:req-id msg)
                                  send-res! (fn [res-map]
                                              (try
-                                               (api/send! node (fressian/encode-wire res-map) ch-id)
+                                               (api/send! node (server-shared/encode-peer-mesh-frame res-map ctx) ch-id)
                                                (catch :default e
                                                  (log-diag! :peer-mesh-chunk-send-failed :cid req-cid :detail (.-message e)))))
                                  sdirs (vec (remove nil?
@@ -4950,7 +4950,7 @@
                                                 timeout-ms))
                                         (try
                                           (let [req (deploy/build-mesh-chunk-request cid offset length req-id)]
-                                            (api/send! peer-node (fressian/encode-wire req) ch-id))
+                                            (api/send! peer-node (server-shared/encode-peer-mesh-frame req) ch-id))
                                           (catch :default _
                                             (fail-peer! :mesh-send-failed)))))
                         on-res (fn [res]
@@ -5225,8 +5225,8 @@
                        start-eff (first (filter #(= :send-ledger-sync-request (:op %)) effs))]
                    (when start-eff
                      (let [gen (:generation start-eff)
-                           req-bytes (fressian/encode-wire {:type :peer-ledger-sync-request
-                                                            :nonce (:nonce start-eff)})]
+                           req-bytes (server-shared/encode-peer-mesh-frame
+                                      {:type :peer-ledger-sync-request :nonce (:nonce start-eff)} ctx)]
                        (doseq [[_ conn] open-peers]
                          (try
                            (api/send! (:node conn) req-bytes (or (core-mesh/conn-channel-id conn) 0))

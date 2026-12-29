@@ -927,15 +927,20 @@
   ([msg {:keys [net-uri to-id id]}]
    (if (and (map? msg) (= 2 (:v msg)))
      msg
-     (let [kind (or (:type msg) :consensus)
-           ep (long (or (:epoch msg) (get-in msg [:block :epoch]) (get-in msg [:vote :epoch]) 0))
-           bcid (str (or (:block-cid msg) (get-in msg [:block :hash]) (get-in msg [:vote :block-hash]) ""))]
+     (let [kind (if (keyword? (:type msg)) (:type msg) :consensus)
+           raw-ep (or (:epoch msg) (get-in msg [:block :epoch]) (get-in msg [:vote :epoch]))
+           ep (if (schema/nat-int-val? raw-ep) (long raw-ep) 0)
+           raw-view (:view msg)
+           view (if (schema/nat-int-val? raw-view) (long raw-view) ep)
+           bcid (str (or (:block-cid msg) (get-in msg [:block :hash]) (get-in msg [:vote :block-hash]) ""))
+           raw-id (str (or id (str "dtls-" (name kind) "-" ep "-" (subs bcid 0 (min 12 (count bcid))))))
+           safe-id (if (> (count raw-id) 128) (subs raw-id 0 128) raw-id)]
        {:v 2
         :t :chain/consensus
-        :id (str (or id (str "dtls-" (name kind) "-" ep "-" (subs bcid 0 (min 12 (count bcid))))))
+        :id safe-id
         :net (if (canonical-net-uri? net-uri) net-uri default-net-uri)
         :to {:kind :validator :id (if (and (string? to-id) (not (str/blank? to-id))) to-id "peers")}
-        :body {:epoch ep :view (long (or (:view msg) ep)) :kind kind :block-cid bcid :payload msg}}))))
+        :body {:epoch ep :view view :kind kind :block-cid bcid :payload msg}}))))
 
 (defn encode-dtls-consensus-v2
   "Wraps `msg` via `wrap-dtls-consensus-v2` and encodes to canonical Fressian wire bytes."
