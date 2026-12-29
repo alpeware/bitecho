@@ -6,6 +6,7 @@
    - S-BIP052-R3: Signed `2-of-3 W4_MS` rollback, 1-rollback cap, `.lkg` anchor,
                   and revoked-signer reactivation protection"
   (:require [bitecho.core.circle :as circle]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.state.root :as root]
@@ -334,7 +335,7 @@
                                            :seq 1
                                            :target-cid (vcs-patch/blob-cid "u1")})]
         (is (= :unsynced (:phase s2)))
-        (is (empty? (:pointers s2)))
+        (is (empty? (get-in s2 [:record-table :records])))
         (is (= :gate-config-unsynced (:code (first fx1))))
         (is (= :gate-config-unsynced (:code (first fx2))))
         (is (= 2 (:dropped s2)))
@@ -365,7 +366,7 @@
                         {:keys [state log ok?]}
                         (reduce
                          (fn [{:keys [state log ok? step-n last-receipt]} cmd]
-                           (let [cur-seq (long (get-in state [:pointers main-path :seq] 0))
+                           (let [cur-seq (record/state-min-seq state "vcs/gate" main-path)
                                  next-seq (inc cur-seq)
                                  cid (vcs-patch/blob-cid (str "commit-" step-n))
                                  rid (str "rcpt-" step-n)
@@ -512,11 +513,11 @@
                                                (<= (:consecutive-unratified-rollbacks s') 1)
                                                ;; Unsynced phase must never accept any pointer move
                                                (if (not= :synced (:phase state))
-                                                 (empty? (:pointers s'))
+                                                 (empty? (get-in s' [:record-table :records]))
                                                  true)
                                                ;; Stale/future gen must never mutate pointers
                                                (if (#{:stale-gen :future-gen} cmd)
-                                                 (and (= (:pointers state) (:pointers s'))
+                                                 (and (= (:record-table state) (:record-table s'))
                                                       (= :fx/diagnose (:fx/type (first fx))))
                                                  true))]
                              {:state s'
@@ -575,7 +576,7 @@
                                                               {:repo repo :pointer-path main-path :seq 1
                                                                :target-cid c1 :config-cid genesis-cid :receipt-id "r1" :simulation? false})})]
     (is (= :accept-pointer-move (:op (first fx2))))
-    (is (= c1 (get-in s2 [:pointers main-path :target-cid])))
+    (is (= c1 (:target (record/resolve-record (:record-table s2) "vcs/gate" main-path))))
 
     (testing "2-of-3 W4_MS rollback to post-compaction .lkg anchor succeeds, and 2nd consecutive rollback hits 1-rollback cap"
       (let [[s3 fx3] (circle/gate-step s2 {:type :gate/rollback-pointer

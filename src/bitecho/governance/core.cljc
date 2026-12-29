@@ -9,6 +9,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
@@ -34,7 +35,7 @@
     :lab-subnets {}
     :subnet-anchors {}
     :bips {}
-    :pointers {}
+    :record-table (record/init-record-table)
     :bounties {}
     :capabilities {}
     :circles {:builders-stewards {}
@@ -198,7 +199,7 @@
             cid (:cid put-res)
             sub-id (str (or (:subnet-id bip) dev-subnet-id))
             path (str "bip/" bip-id)
-            prev-ptr (get-in state [:pointers [sub-id path]])
+            prev-ptr (record/state-resolve-pointer state sub-id path)
             next-seq (inc (long (:pointer/seq prev-ptr 0)))
             sign-res (rc/sign-record-pointer
                       author-privkey
@@ -216,10 +217,10 @@
                                   :cid cid
                                   :pointer ptr
                                   :status :under-review)
-                st' (-> state
+                ptr-res (record/apply-pointer-record state ptr)
+                st' (-> (:state ptr-res)
                         (assoc :blob-store (:store put-res))
                         (assoc-in [:blobs cid] blob)
-                        (assoc-in [:pointers [sub-id path]] ptr)
                         (assoc-in [:bips [sub-id bip-id]] bip-record)
                         (assoc-in [:bips bip-id] bip-record))]
             {:ok? true
@@ -229,7 +230,7 @@
              :blob blob
              :pointer ptr
              :state st'
-             :effects []}))))))
+             :effects (vec (:effects ptr-res))}))))))
 
 ;; =============================================================================
 ;; 3. Layer 3: Bilateral Builder/Auditor Bounties (`INV-D20-2`, `A-CARB-D20-1..2`, `INV-D22-2`)
@@ -300,10 +301,10 @@
                        :capability-cid cap-cid
                        :capability-pointer cap-ptr
                        :status :locked})
-         st' (-> state
+         cap-res (record/apply-pointer-record state cap-ptr)
+         st' (-> (:state cap-res)
                  (assoc :blob-store (:store put-res))
                  (assoc-in [:blobs cap-cid] cap-blob)
-                 (assoc-in [:pointers [sub-id cap-path]] cap-ptr)
                  (assoc-in [:capabilities [sub-id cap-path]]
                            {:descriptor (:descriptor packed-cap)
                             :cid cap-cid
@@ -318,7 +319,7 @@
       :capability-blob cap-blob
       :capability-pointer cap-ptr
       :state st'
-      :effects []})))
+      :effects (vec (:effects cap-res))})))
 
 (defn canonical-bounty-claim-payload
   "Canonical signing payload for heterogeneous 3-party bounty settlement."

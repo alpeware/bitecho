@@ -1090,19 +1090,20 @@
                                state
                                all-blobs)
             commit-ptr? (and (map? pointer) (string? path) (not (str/blank? path)) (not local-only?))
+            ptr-res (when commit-ptr?
+                      (core-record/apply-pointer-record next-state pointer {:strict-delta? false}))
+            next-state (if ptr-res (:state ptr-res) next-state)
             next-state (cond-> next-state
-                         commit-ptr?
-                         (-> (assoc-in [:artifact-pointers [subnet path]] pointer)
-                             (assoc-in [:artifact-min-seqs [subnet path]] ptr-seq))
                          (and commit-ptr? (pos? (long (or burn 0))))
                          (update-in [:local-accounting :burned-ech] (fnil + 0) (long burn))
                          (and commit-ptr? (pos? (long (or burn 0))) (some? (get-in next-state [:account :spendable])))
                          (update-in [:account :spendable] #(max 0 (- (long %) (long burn)))))
-            cache-effs (mapv (fn [b]
-                               {:fx/type :fx/cas :op :put-cache-blob
-                                :cid (:blob/cid b)
-                                :bytes (:blob/bytes b)})
-                             all-blobs)
+            cache-effs (into (mapv (fn [b]
+                                     {:fx/type :fx/cas :op :put-cache-blob
+                                      :cid (:blob/cid b)
+                                      :bytes (:blob/bytes b)})
+                                   all-blobs)
+                             (:effects ptr-res))
             uploaded-count (long (or (:uploaded-count outcome) (if local-only? 0 (count all-blobs))))
             resp (cond-> {"ok" true
                           "cmd" "vcs"

@@ -8,6 +8,7 @@
    - Item 10: Pure `hub-pers/should-attempt-inband-chain-state-fallback?` + `--relay-only` flag.
    - Item 11 (Gate 5a): Pure `core-mesh/should-serve-agent-rpc?` anonymous ephemeral RPC late-reply guard."
   (:require [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.record :as record]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
@@ -93,9 +94,9 @@
                         :broadcast-seen (set seen-ids)
                         :broadcast-seen-order seen-ids
                         :governance {:proposals gov-proposals}
-                        :pointers {"p/1" {:pointer/path "p/1" :seq 1 :target "cid1"}}
-                        :artifact-pointers {"p/1" {:pointer/path "p/1" :seq 1 :target "cid1"}
-                                            "p/2" {:pointer/path "p/2" :seq 2 :target "cid2"}}}
+                        :pointers {["devnet.bitecho.org" "p/1"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/1" :seq 1 :target (apply str (repeat 64 "1"))}}
+                        :artifact-pointers {["devnet.bitecho.org" "p/1"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/1" :seq 1 :target (apply str (repeat 64 "1"))}
+                                            ["devnet.bitecho.org" "p/2"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/2" :seq 2 :target (apply str (repeat 64 "2"))}}}
           legacy-uncompressed (fressian/encode-wire-uncompressed legacy-state)
           legacy-size (fressian/count-bytes legacy-uncompressed)
           ;; 1. Verify legacy state is > 1.5 MiB (exceeds network 1 MiB cap)
@@ -122,12 +123,12 @@
       (is (= 256 (count (:event-queue roundtripped))))
       (is (= (set seen-ids) (:broadcast-seen roundtripped)))
       (is (= seen-ids (:broadcast-seen-order roundtripped)))
-      (is (= "cid2" (get-in roundtripped [:pointers "p/2" :target])))
-      ;; M1: :artifact-pointers omitted on disk by dedup, but hydrated back on decode so all runtime readers work
+      (is (= (apply str (repeat 64 "1")) (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/1"))))
+      (is (= (apply str (repeat 64 "2")) (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/2"))))
+      ;; BIP-064 Wave 2: legacy :artifact-pointers / :pointers stripped on disk and lifted into canonical :record-table
       (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers)))
-      (is (= "cid1" (get-in roundtripped [:artifact-pointers "p/1" :target])))
-      (is (= "cid2" (get-in roundtripped [:artifact-pointers "p/2" :target])))
-      (is (= (:pointers roundtripped) (:artifact-pointers roundtripped)))
+      (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :pointers)))
+      (is (not (contains? roundtripped :artifact-pointers)))
       ;; 5. Untrusted network decode-wire-strict MUST STILL reject > 1 MiB BTEC frame!
       (let [thrown-reason (try
                             (fressian/decode-wire-strict encoded-new)

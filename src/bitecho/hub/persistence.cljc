@@ -174,47 +174,46 @@
        (let [t (or (:type entry) (get entry "type"))]
          (or (= t "broadcast") (= t :broadcast)))))
 
-(defn- normalize-persisted-inbox-and-ptrs
+(defn- strip-broadcast-inbox
   [state]
-  [(merge (or (:artifact-pointers state) {}) (or (:pointers state) {}))
-   (when (sequential? (:inbox state))
-     (vec (remove broadcast-inbox-entry? (:inbox state))))])
+  (when (sequential? (:inbox state))
+    (vec (remove broadcast-inbox-entry? (:inbox state)))))
 
 (defn dedup-light-state-for-persistence
-  "Pure helper (BIP-033 Item 2). Removes redundant duplicated collections before persisting
-   `state.fressian` so only one canonical copy is stored on disk:
+  "Pure helper (BIP-033 Item 2 + BIP-064 Wave 2). Removes redundant duplicated collections before
+   persisting `state.fressian` so only one canonical copy is stored on disk:
    - Strips broadcast duplicates from `:inbox` (broadcasts live canonically in `:broadcast-inbox`).
-   - Merges `:artifact-pointers` into `:pointers` and drops `:artifact-pointers`.
+   - Lifts any legacy pointer maps into canonical `:record-table` via `record/lift-and-strip-legacy-pointers`
+     and strips legacy `:pointers`, `:artifact-pointers`, and `:storage-pointers` keys.
    - Drops `:event-history` (duplicate of `:event-queue`; `exec-wait` falls back to `:event-queue`).
    - Drops `:broadcast-seen` set (reconstructed from `:broadcast-seen-order` on decode)."
   [state]
   (if-not (map? state)
     state
-    (let [[merged-ptrs direct-inbox] (normalize-persisted-inbox-and-ptrs state)
+    (let [direct-inbox (strip-broadcast-inbox state)
           seen-order (cond
                        (sequential? (:broadcast-seen-order state)) (vec (:broadcast-seen-order state))
                        (set? (:broadcast-seen state)) (vec (:broadcast-seen state))
                        :else nil)]
       (-> state
+          record/lift-and-strip-legacy-pointers
           (cond-> (some? direct-inbox) (assoc :inbox direct-inbox)
-                  (seq merged-ptrs) (assoc :pointers merged-ptrs)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order)
                   (contains? state :grant-revocations)
                   (assoc :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state))))
-          (dissoc :event-history :artifact-pointers :broadcast-seen :read-index :read-index-ops :storage-read-cache :kernel)))))
+          (dissoc :event-history :broadcast-seen :read-index :read-index-ops :storage-read-cache :kernel)))))
 
 (defn hydrate-light-state-after-decode
-  "Pure helper (BIP-033 Item 2 + BIP-034 PR 1). Hydrates canonical persisted state after decode
-   and migrates legacy `v0.23.24` files on first load:
+  "Pure helper (BIP-033 Item 2 + BIP-034 PR 1 + BIP-064 Wave 2). Hydrates canonical persisted state
+   after decode and migrates legacy `v0.23.24` files on first load:
    - Strips legacy broadcast duplicates from `:inbox` (keeping 1:1 DMs only).
-   - Merges legacy `:artifact-pointers` into `:pointers` and restores `:artifact-pointers` as a
-     shared persistent map reference so all runtime readers work immediately after restart.
+   - Lifts any legacy pointer maps into canonical `:record-table` via `record/lift-legacy-pointers-to-record-table`.
    - Reconstructs `:broadcast-seen` set from `:broadcast-seen-order`.
    - Deterministically hydrates the derived in-memory `clj-datalog` `:read-index`."
   [state]
   (if-not (map? state)
     state
-    (let [[merged-ptrs direct-inbox] (normalize-persisted-inbox-and-ptrs state)
+    (let [direct-inbox (strip-broadcast-inbox state)
           seen-set (cond
                      (set? (:broadcast-seen state)) (:broadcast-seen state)
                      (sequential? (:broadcast-seen-order state)) (set (:broadcast-seen-order state))
@@ -224,8 +223,6 @@
           hydrated (cond-> (assoc state
                                   :grant-revocations (grant/hydrate-grant-revocations (:grant-revocations state)))
                      (some? direct-inbox) (assoc :inbox direct-inbox)
-                     (seq merged-ptrs) (assoc :pointers merged-ptrs
-                                              :artifact-pointers merged-ptrs)
                      (some? seen-set) (assoc :broadcast-seen seen-set)
                      (some? sub-set) (assoc :subscribed-subnets sub-set))]
       (-> hydrated
@@ -284,65 +281,32 @@
 
 (defn legacy-v0238-state?
   "Returns true if `state` is a decoded v0.23.8 state map containing legacy split pointer/blob
-   stores without unified `:pointers` / `:blobs` projection (`BIP-005` / `F-U5`)."
+   stores without unified `:record-table` / `:pointers` projection (`BIP-005` / `F-U5`)."
   [state]
   (and (map? state)
+       (nil? (:record-table state))
        (nil? (:pointers state))
        (boolean (or (seq (:artifact-pointers state))
                     (seq (:storage-pointers state))
                     (seq (:capabilities state))
                     (seq (get-in state [:governance :pointers]))))))
 
-(defn- merge-monotonic-pointer-maps
-  "Merges pointer maps strictly by monotonic `(leader-term, seq)` order so stale legacy
-   entries can never resurrect a higher-seq tombstone during `migrate-light-state`."
-  [maps]
-  (reduce
-   (fn [acc m]
-     (reduce-kv
-      (fn [a k ptr]
-        (if-not (map? ptr)
-          a
-          (let [existing (get a k)]
-            ;; Axiom M1: MUST pass `{}` — never trust `:principal-type` from unverified legacy on-disk maps.
-            (if (or (nil? existing)
-                    (= :advance (record/compare-record-order existing ptr {})))
-              (assoc a k ptr)
-              a))))
-      acc
-      (or m {})))
-   {}
-   maps))
-
 (defn migrate-light-state
   "Idempotently migrates a light-node state map so that all legacy domain pointer/blob maps
    (`:artifact-pointers`, `:storage-pointers`, `:capabilities`, `[:governance :pointers]`,
     `:artifact-blobs`, `:storage-blobs`, `:capability-blobs`, `[:governance :blobs]`)
-   are projected monotonically into the unified `:pointers` and `:blobs` maps (`BIP-005` / `S3-internal`)."
+   are projected monotonically into canonical `:record-table` (via `record/fold-records`,
+   Axiom M1 `{}` principal-type) and `:blobs` (`BIP-005` / `BIP-064 Wave 2`)."
   [state]
   (if-not (map? state)
     state
-    (let [cap-ptrs (into {}
-                         (keep (fn [[k v]]
-                                 (let [ptr (if (and (map? v) (:pointer v)) (:pointer v) v)]
-                                   (when (and (map? ptr) (:pointer/path ptr))
-                                     [k ptr]))))
-                         (:capabilities state))
-          merged-ptrs (merge-monotonic-pointer-maps
-                       [(get-in state [:governance :pointers])
-                        cap-ptrs
-                        (:storage-pointers state)
-                        (:artifact-tombstones state)
-                        (:artifact-pointers state)
-                        (:pointers state)])
+    (let [lifted (record/lift-legacy-pointers-to-record-table state)
           merged-blobs (merge (or (get-in state [:governance :blobs]) {})
                               (or (:capability-blobs state) {})
                               (or (:storage-blobs state) {})
                               (or (:artifact-blobs state) {})
                               (or (:blobs state) {}))]
-      (cond-> state
-        (or (seq merged-ptrs) (contains? state :pointers))
-        (assoc :pointers merged-ptrs)
+      (cond-> lifted
         (or (seq merged-blobs) (contains? state :blobs))
         (assoc :blobs merged-blobs)))))
 

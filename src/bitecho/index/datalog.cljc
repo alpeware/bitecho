@@ -459,7 +459,7 @@
                             (upsert-pointer ri sub path (infer-pointer-kind path) ptr))
                           ri))
                       ri0
-                      (or (:pointers state) {}))
+                      (merge (or (get-in state [:data :pointers]) {}) (or (:pointers state) {})))
           ;; 2. Artifact pointers (exclude tombstones, storage, and capability keys that may share
           ;;    the unified `:pointers` map after `hydrate-light-state-after-decode`)
           art-tombs (or (:artifact-tombstones state) {})
@@ -490,17 +490,20 @@
                           ri))
                       ri3
                       stor-ptrs)
-          ;; 4b. Canonical `:record-table` (BIP-064 Wave 1 — authoritative over legacy pointer maps)
+          ;; 4b. Canonical `:record-table` & subnet `[:data :record-table]`
+          ;;     (BIP-064 Wave 1–2 — authoritative over legacy pointer maps)
           ri4b (reduce (fn [ri [[sub path] rec]]
                          (if (map? rec)
                            (let [ptr (core-record/record->pointer rec)
-                                 k (infer-pointer-kind path)]
+                                 ik (infer-pointer-kind path)
+                                 k (if (= :generic ik) :artifact ik)]
                              (if (nil? (:target rec))
                                (tombstone-pointer ri sub path k ptr)
                                (upsert-pointer ri sub path k ptr)))
                            ri))
                        ri4
-                       (or (get-in state [:record-table :records]) {}))
+                       (merge (or (get-in state [:data :record-table :records]) {})
+                              (or (get-in state [:record-table :records]) {})))
           ;; 5. Capabilities (verified-once on hydrate; always index pointer kind as :capability)
           ri5 (reduce (fn [ri [[sub path] ptr]]
                         (if (map? ptr)

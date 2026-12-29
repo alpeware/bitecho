@@ -9,6 +9,7 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.p2p-ring :as p2p-ring]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -1264,21 +1265,24 @@
          (if-not (map? decoded)
            (common/hub-ok (common/bump-diag state :state-import-rejected)
                           {"ok" false "error" "malformed-state-export"})
-           (let [restored (-> state
-                              (assoc :epoch (long (or (:epoch decoded) (:epoch state) 0)))
-                              (update :petnames merge (or (:petnames decoded) {}))
-                              (update :petname-tombstones merge (or (:petname-tombstones decoded) {}))
-                              (update :artifact-pointers merge (or (:artifact-pointers decoded) {}))
-                              (update :artifact-min-seqs merge (or (:artifact-min-seqs decoded) {}))
-                              (update :subscribed-subnets #(into (set (or % #{})) (or (:subscribed-subnets decoded) #{})))
-                              (cond-> (:governance decoded) (assoc :governance (:governance decoded))
-                                      (:dac decoded) (assoc :dac (:dac decoded))
-                                      (:spend-dacs decoded) (update :spend-dacs merge (:spend-dacs decoded))))]
+           (let [imp-recs (concat (vals (get-in decoded [:record-table :records]))
+                                  (record/extract-legacy-state-pointers decoded))
+                 base-st (-> state
+                             (assoc :epoch (long (or (:epoch decoded) (:epoch state) 0)))
+                             (update :petnames merge (or (:petnames decoded) {}))
+                             (update :petname-tombstones merge (or (:petname-tombstones decoded) {}))
+                             (update :subscribed-subnets #(into (set (or % #{})) (or (:subscribed-subnets decoded) #{})))
+                             (cond-> (:governance decoded) (assoc :governance (:governance decoded))
+                                     (:dac decoded) (assoc :dac (:dac decoded))
+                                     (:spend-dacs decoded) (update :spend-dacs merge (:spend-dacs decoded))))
+                 fold-res (record/fold-pointer-records base-st imp-recs {:strict-delta? false})
+                 restored (:state fold-res)]
              (common/hub-ok restored
                             {"ok" true
                              "epoch" (:epoch restored)
                              "petnames" (count (or (:petnames restored) {}))
-                             "sha256" (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))}))))))))
+                             "sha256" (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))}
+                            (:effects fold-res)))))))))
 
 ;; =============================================================================
 ;; BIP-059-S6-5c: Canonical Hub Step Reducer & `fx/mount`

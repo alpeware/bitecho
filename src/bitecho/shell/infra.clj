@@ -17,6 +17,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
@@ -949,15 +950,9 @@
             (apply-shell-event! shell-atom {:type :failed :generation gen :error (:error init-res)})
             (throw (ex-info (str "Invalid subnet policy: " (:error init-res)) {:error (:error init-res)})))
           (let [inst0 (let [base-inst (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
-                                        (reduce (fn [acc [[_ _ :as k] ptr]]
-                                                  (-> acc
-                                                      (assoc-in [:data :pointers k] ptr)
-                                                      (update-in [:data :blobs] #(if (:pointer/target ptr)
-                                                                                   (data/pin-blob % (:pointer/target ptr))
-                                                                                   %))))
-                                                (cond-> (:instance init-res)
-                                                  (:policy snap) (assoc :policy (core-infra/merge-upgraded-policy (:policy opts) (:policy snap))))
-                                                (:pointers snap))
+                                        (-> (cond-> (:instance init-res)
+                                              (:policy snap) (assoc :policy (core-infra/merge-upgraded-policy (:policy opts) (:policy snap))))
+                                            (update :data core-infra/hydrate-snapshot-data (:pointers snap)))
                                         (:instance init-res))]
                         (cond-> (assoc base-inst
                                        :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
@@ -1129,7 +1124,7 @@
   [rt send-one!]
   (let [inst @(:subnet-atom rt)
         sid (:subnet-id inst)
-        ptrs (vals (get-in inst [:data :pointers] {}))]
+        ptrs (vals (record/state-all-pointers (:data inst)))]
     (doseq [ptr ptrs]
       (when-let [cid (:pointer/target ptr)]
         (let [disk-res (when (:state-dir rt) (read-blob! (:state-dir rt) cid))]
@@ -1367,7 +1362,7 @@
   [rt path]
   (let [inst @(:subnet-atom rt)
         sid (:subnet-id inst)
-        existing (get-in inst [:data :pointers [sid path]])]
+        existing (record/state-resolve-pointer (:data inst) sid path)]
     (inc (schema/long0 (:pointer/seq existing)))))
 
 (defn migrate-clj-web-state!
@@ -1512,7 +1507,7 @@
   (let [now-ms (System/currentTimeMillis)
         inst @(:subnet-atom rt)
         sid (:subnet-id inst)
-        ptrs (->> (get-in inst [:data :pointers] {})
+        ptrs (->> (record/state-all-pointers (:data inst))
                   (keep (fn [[[psub ppath] _]]
                           (when (and (= psub sid)
                                      (str/starts-with? ppath "mail/")

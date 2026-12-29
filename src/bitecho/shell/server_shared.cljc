@@ -12,6 +12,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -586,7 +587,7 @@
   [subnet-state]
   (cond-> {:subnet-id (:subnet-id subnet-state)
            :policy (:policy subnet-state)
-           :pointers (get-in subnet-state [:data :pointers] {})}
+           :pointers (record/state-all-pointers (:data subnet-state))}
     (some? (:policy-seq-floor subnet-state)) (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
     (map? (:operational-params subnet-state)) (assoc :operational-params (:operational-params subnet-state))))
 

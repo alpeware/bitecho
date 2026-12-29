@@ -9,7 +9,8 @@
              ever transacted into `clj-datalog`)
    - Gate 4: CLJS comparator & normalization safety across heterogeneous inputs
    - Verified-once capability guarantee & `light_node/core` end-to-end read-path parity."
-  (:require [bitecho.core.storage :as storage]
+  (:require [bitecho.core.record :as record]
+            [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -56,56 +57,49 @@
     (case op
       :publish-artifact
       (let [[_ subnet path seq-n auth cid mode anchor depth] cmd
-            cur-ptr (or (get-in state [:artifact-pointers [subnet path]])
-                        (get-in state [:artifact-tombstones [subnet path]]))
-            cur-seq (long (or (:pointer/seq cur-ptr) 0))]
+            cur-seq (record/state-min-seq state subnet path)]
         (if (<= (long seq-n) cur-seq)
           [state ri]
-          (let [ptr (cond-> {:pointer/path path
+          (let [ptr (cond-> {:pointer/subnet subnet
+                             :pointer/path path
                              :pointer/target cid
                              :pointer/seq (long seq-n)
                              :pointer/authority auth}
                       mode (assoc :pointer/mode mode)
                       anchor (assoc :pointer/anchor-cid anchor)
                       (some? depth) (assoc :pointer/chain-depth (long depth)))
-                st' (-> state
-                        (assoc-in [:pointers [subnet path]] ptr)
-                        (assoc-in [:artifact-pointers [subnet path]] ptr)
+                st' (-> (:state (record/apply-pointer-record state ptr {:strict-delta? false}))
                         (update :artifact-tombstones dissoc [subnet path]))
                 ri' (ridx/upsert-pointer ri subnet path :artifact ptr)]
             [st' ri'])))
 
       :tombstone-artifact
       (let [[_ subnet path seq-n auth] cmd
-            cur-ptr (or (get-in state [:artifact-pointers [subnet path]])
-                        (get-in state [:artifact-tombstones [subnet path]]))
-            cur-seq (long (or (:pointer/seq cur-ptr) 0))]
+            cur-seq (record/state-min-seq state subnet path)]
         (if (<= (long seq-n) cur-seq)
           [state ri]
-          (let [ptr {:pointer/path path
+          (let [ptr {:pointer/subnet subnet
+                     :pointer/path path
+                     :pointer/target nil
                      :pointer/seq (long seq-n)
                      :pointer/authority auth
                      :pointer/tombstone? true}
-                st' (-> state
-                        (assoc-in [:pointers [subnet path]] ptr)
-                        (update :artifact-pointers dissoc [subnet path])
+                st' (-> (:state (record/apply-pointer-record state ptr {:strict-delta? false}))
                         (assoc-in [:artifact-tombstones [subnet path]] ptr))
                 ri' (ridx/tombstone-pointer ri subnet path :artifact ptr)]
             [st' ri'])))
 
       :publish-storage
       (let [[_ subnet path seq-n auth cid] cmd
-            cur-ptr (get-in state [:storage-pointers [subnet path]])
-            cur-seq (long (or (:pointer/seq cur-ptr) 0))]
+            cur-seq (record/state-min-seq state subnet path)]
         (if (<= (long seq-n) cur-seq)
           [state ri]
-          (let [ptr {:pointer/path path
+          (let [ptr {:pointer/subnet subnet
+                     :pointer/path path
                      :pointer/target cid
                      :pointer/seq (long seq-n)
                      :pointer/authority auth}
-                st' (-> state
-                        (assoc-in [:pointers [subnet path]] ptr)
-                        (assoc-in [:storage-pointers [subnet path]] ptr))
+                st' (:state (record/apply-pointer-record state ptr {:strict-delta? false}))
                 ri' (ridx/upsert-pointer ri subnet path :storage ptr)]
             [st' ri'])))
 
@@ -169,7 +163,10 @@
           cap-id-gen (gen/elements ["pin-1" "relay-1" "twin-1"])
           cap-type-gen (gen/elements [:storage/blob-pinning :relay/bandwidth :compute/twin])
           auth-gen (gen/elements ["aabbcc" "DDEEFF" test-pub-hex])
-          cid-gen (gen/elements ["cid-01" "cid-02" "cid-03" "cid-04"])
+          cid-gen (gen/elements [(apply str (repeat 64 "1"))
+                                 (apply str (repeat 64 "2"))
+                                 (apply str (repeat 64 "3"))
+                                 (apply str (repeat 64 "4"))])
           cmd-gen (gen/one-of
                    [(gen/tuple (gen/return :publish-artifact)
                                subnet-gen art-path-gen (gen/choose 1 20) auth-gen cid-gen
@@ -203,17 +200,21 @@
                                    [final-st final-ri] (reduce apply-model-cmd [init-st init-ri] cmds)
                                    ;; Native reference sets (excluding tombstones, storage, and capabilities
                                    ;; from shared `:artifact-pointers` map after decode hydration)
+                                   all-live-ptrs (record/state-all-pointers final-st)
                                    ref-live-artifacts
                                    (into #{}
                                          (keep (fn [[[s p] ptr]]
                                                  (when (and (not (:pointer/tombstone? ptr))
+                                                            (some? (:pointer/target ptr))
+                                                            (not (str/starts-with? (str p) "storage/"))
+                                                            (not (str/starts-with? (str p) "capability/"))
+                                                            (not (str/includes? (str p) "/capability/"))
                                                             (not (contains? (:artifact-tombstones final-st) [s p]))
-                                                            (not (contains? (:storage-pointers final-st) [s p]))
                                                             (not (contains? (:capabilities final-st) [s p])))
                                                    [s p (:pointer/target ptr) (long (:pointer/seq ptr))
                                                     (str/lower-case (str (:pointer/authority ptr)))
                                                     (:pointer/mode ptr) (:pointer/anchor-cid ptr) (:pointer/chain-depth ptr)])))
-                                         (:artifact-pointers final-st))
+                                         all-live-ptrs)
                                    idx-live-artifacts
                                    (into #{}
                                          (map (fn [row]
@@ -234,9 +235,11 @@
                                          (ridx/query-pointers final-ri {:kind :artifact :tombstoned-only? true}))
                                    ref-storage
                                    (into #{}
-                                         (map (fn [[[s p] ptr]]
-                                                [s p (:pointer/target ptr) (long (:pointer/seq ptr))]))
-                                         (:storage-pointers final-st))
+                                         (keep (fn [[[s p] ptr]]
+                                                 (when (and (str/starts-with? (str p) "storage/")
+                                                            (some? (:pointer/target ptr)))
+                                                   [s p (:pointer/target ptr) (long (:pointer/seq ptr))])))
+                                         all-live-ptrs)
                                    idx-storage
                                    (into #{}
                                          (map (fn [row]
@@ -288,7 +291,7 @@
     (let [{cap-path :path cap-ptr :pointer cap-blob :blob cap-cid :cid}
           (make-signed-cap "bitecho.org/dev" "pin-legacy" :storage/blob-pinning 25 5 3)
           art-ptr {:pointer/path "plans/legacy.md"
-                   :pointer/target "cid-legacy-art"
+                   :pointer/target (apply str (repeat 64 "a"))
                    :pointer/seq 7
                    :pointer/authority test-pub-hex}
           tomb-ptr {:pointer/path "plans/deleted.md"
@@ -296,7 +299,7 @@
                     :pointer/authority test-pub-hex
                     :pointer/tombstone? true}
           stor-ptr {:pointer/path "storage/alice/slot-a"
-                    :pointer/target "cid-legacy-stor"
+                    :pointer/target (apply str (repeat 64 "b"))
                     :pointer/seq 2
                     :pointer/authority test-pub-hex}
           ;; Pre-BIP-034 legacy state with 4-map capability duplication & zero :read-index

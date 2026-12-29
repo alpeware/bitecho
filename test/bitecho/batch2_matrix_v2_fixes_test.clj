@@ -9,6 +9,7 @@
      mandatory SHA-256 checksum, and tamper fail-closed."
   (:require [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -260,7 +261,7 @@
       (is (= :bip (:kind plan)))
       (is (= "bip/BIP-039.md" (:path plan)))
       (is (true? (:ok? hyd-res)) (pr-str hyd-res))
-      (is (some? (get-in (:state hyd-res) [:artifact-pointers ["bitecho.org/dev" "bip/BIP-039.md"]])))
+      (is (some? (record/state-resolve-pointer (:state hyd-res) "bitecho.org/dev" "bip/BIP-039.md")))
       (is (true? (get-in hyd-status [:response "ok"])) (pr-str (:response hyd-status)))
       (is (= (:blob/cid blob) (get-in hyd-status [:response "cid"]))))))
 
@@ -379,14 +380,14 @@
                                                    "path" "anchor/bitecho.org/lab-01/probe"
                                                    "text" "{:anchor 1}"}
                                                   (:privkey holder))
-          anchor-ptr (get-in (:state put-anchor) [:pointers ["bitecho.org/infra" "anchor/bitecho.org/lab-01/probe"]])
+          anchor-ptr (record/state-resolve-pointer (:state put-anchor) "bitecho.org/infra" "anchor/bitecho.org/lab-01/probe")
           put-other (hub-dispatch/handle-command (:state put-anchor)
                                                  {"cmd" "artifact-put"
                                                   "subnet_id" "bitecho.org/dev"
                                                   "path" "plans/non-anchor.txt"
                                                   "text" "hello"}
                                                  (:privkey holder))
-          other-ptr (get-in (:state put-other) [:pointers ["bitecho.org/dev" "plans/non-anchor.txt"]])
+          other-ptr (record/state-resolve-pointer (:state put-other) "bitecho.org/dev" "plans/non-anchor.txt")
           ;; Axiom H1: 2-phase networked path (`prepare-artifact-put` -> `commit-artifact-put-outcome`)
           prep-anchor (hub-dispatch/prepare-artifact-put (:state att-res)
                                                          {"cmd" "artifact-put"
@@ -399,7 +400,7 @@
           commit-anchor (hub-dispatch/commit-artifact-put-compat (:state prep-anchor)
                                                                  (:publish-intent prep-anchor)
                                                                  {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
-          committed-ptr (get-in (:state commit-anchor) [:artifact-pointers ["bitecho.org/infra" "anchor/bitecho.org/lab-01/probe-2phase"]])
+          committed-ptr (record/state-resolve-pointer (:state commit-anchor) "bitecho.org/infra" "anchor/bitecho.org/lab-01/probe-2phase")
           prep-other (hub-dispatch/prepare-artifact-put (:state att-res)
                                                         {"cmd" "artifact-put"
                                                          "subnet_id" "bitecho.org/dev"

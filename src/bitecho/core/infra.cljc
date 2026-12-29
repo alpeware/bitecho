@@ -12,6 +12,7 @@
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -306,10 +307,9 @@
     (let [norm-path (str/replace (str/trim path) #"^/+" "")
           eff-sub (if (schema/non-blank-str? subnet)
                     (str/trim subnet)
-                    (str (or (:subnet-id inst) (get-in inst [:policy :subnet/id]) "bitecho.org/infra")))
-          k [eff-sub norm-path]]
-      (or (get-in inst [:data :pointers k])
-          (get-in inst [:pointers k])))))
+                    (str (or (:subnet-id inst) (get-in inst [:policy :subnet/id]) "bitecho.org/infra")))]
+      (or (record/state-resolve-pointer (:data inst) eff-sub norm-path)
+          (record/state-resolve-pointer inst eff-sub norm-path)))))
 
 (declare normalize-artifact-pointer)
 
@@ -2248,14 +2248,25 @@
             (or (contains? public-web-artifact-exact-paths clean)
                 (boolean (some #(str/starts-with? clean %) public-web-artifact-prefixes))))))))
 
+(defn hydrate-snapshot-data
+  "Folds persisted snapshot pointers into `[:record-table]` via `record/fold-pointer-records` and pins target blobs."
+  [data-st snap-ptrs]
+  (let [ptrs (vals (or snap-ptrs {}))
+        res (record/fold-pointer-records (or data-st {}) ptrs {:strict-delta? false})]
+    (assoc (:state res) :blobs
+           (reduce (fn [bs p] (if-let [t (:pointer/target p)] (data/pin-blob bs t) bs))
+                   (:blobs data-st) ptrs))))
+
 (defn authoritative-hosted-pointers
-  "Pure helper (`BIP-059 S3-internal`) returning the single authoritative hosted pointer map
-   (`[:data :pointers]` when present, falling back to legacy `:pointers` only when `[:data :pointers]`
-   is absent) so stale legacy `:pointers` can never resurrect tombstoned/revoked manifests."
+  "Pure helper (`BIP-059 S3-internal` + `BIP-064 Wave 2`) returning the single authoritative hosted
+   pointer map (`[:data :record-table]` / `[:data :pointers]` when present, falling back to legacy
+   `:pointers` only when `:data` has neither) so stale legacy `:pointers` can never resurrect
+   tombstoned/revoked manifests."
   [inst]
-  (if (contains? (:data inst) :pointers)
-    (get-in inst [:data :pointers] {})
-    (:pointers inst {})))
+  (let [d (:data inst)]
+    (if (and (map? d) (or (contains? d :record-table) (contains? d :pointers)))
+      (record/state-all-pointers d)
+      (record/state-all-pointers inst))))
 
 (defn matching-hosted-pointers-for-cid
   "Pure helper extracting all hosted pointers `[{:subnet s :path p} ...]` in `inst`
@@ -2967,23 +2978,17 @@
                            (:operational-params config)
                            wave-c/default-devnet-operational-params))
         inst0 (let [base-inst (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
-                                (reduce (fn [acc [k ptr]]
-                                          (-> acc
-                                              (assoc-in [:data :pointers k] ptr)
-                                              (update-in [:data :blobs] #(if (:pointer/target ptr)
-                                                                           (data/pin-blob % (:pointer/target ptr))
-                                                                           %))))
-                                        (cond-> (:instance init-res)
-                                          (:policy snap)
-                                          (assoc :policy
-                                                 (let [auth-by-pat (into {}
-                                                                         (keep (fn [r]
-                                                                                 (when (set? (get-in r [:principal :signers]))
-                                                                                   [(:pattern r) (get-in r [:principal :signers])])))
-                                                                         (:subnet/path-acl default-pol))
-                                                       purged (bip041/purge-stale-snapshot-signers (:policy snap) auth-by-pat)]
-                                                   (merge-upgraded-policy default-pol (:policy purged)))))
-                                        (:pointers snap))
+                                (-> (cond-> (:instance init-res)
+                                      (:policy snap)
+                                      (assoc :policy
+                                             (let [auth-by-pat (into {}
+                                                                     (keep (fn [r]
+                                                                             (when (set? (get-in r [:principal :signers]))
+                                                                               [(:pattern r) (get-in r [:principal :signers])])))
+                                                                     (:subnet/path-acl default-pol))
+                                                   purged (bip041/purge-stale-snapshot-signers (:policy snap) auth-by-pat)]
+                                               (merge-upgraded-policy default-pol (:policy purged)))))
+                                    (update :data hydrate-snapshot-data (:pointers snap)))
                                 (:instance init-res))
                     inst1 (cond-> (assoc base-inst
                                          :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))

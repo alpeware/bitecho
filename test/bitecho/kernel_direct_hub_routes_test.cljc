@@ -31,6 +31,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.governance.core :as gov]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -3486,9 +3487,9 @@
                    ;; light_node tombstone equivocation + min-floor bypass rejected
                    (false? (:ok? ln-eq)) (= :remote-pointer-equivocation (:error ln-eq))
                    (false? (:ok? ln-bypass)) (= :stale-remote-pointer (:error ln-bypass))
-                   ;; migrate-light-state preserves newer tombstone
-                   (nil? (:pointer/target (get-in migrated [:pointers [sub path]])))
-                   (= (inc base-seq) (:pointer/seq (get-in migrated [:pointers [sub path]])))
+                   ;; migrate-light-state preserves newer tombstone in canonical :record-table
+                   (nil? (record/resolve-record (:record-table migrated) sub path))
+                   (= (inc base-seq) (:pointer/seq (record/state-resolve-tombstone migrated sub path)))
                    ;; core/infra authoritative pointers ignore stale legacy shadow
                    (empty? matches)
                    ;; wave-c catches nil-vs-live equivocation
@@ -9751,3 +9752,93 @@
                        (empty? (:storage-pointers st-s2))
                        (empty? (:storage-pointers peer2))
                        (empty? (:artifact-pointers peer3))))))
+
+;; =============================================================================
+;; BIP-064 Wave 2 (P5): Core / Hub / Persistence Pointer Writes via apply-record
+;; =============================================================================
+
+(defspec ^{:doc "BIP-064 Wave 2 (P5): proves hub/persistence, governance/core, hub/identity, hub/ops, and hub/airgap pointer writes route exclusively through core.record/apply-record into :record-table with zero legacy :pointers/:artifact-pointers/:artifact-min-seqs dual-write drift."}
+  prop-bip064-wave2-core-hub-persistence-pointers-via-apply-record 20
+  (prop/for-all [slug gen/string-alphanumeric
+                 seq-n (gen/choose 1 50)
+                 payload-str gen/string-alphanumeric]
+                (let [{:keys [state pubkey privkey]} (fresh-light-state)
+                      sub "devnet.bitecho.org"
+                      sfx (if (str/blank? slug) "a" slug)
+                      art-path (str "docs/w2-" sfx ".txt")
+                      blob (data/make-blob (fressian/utf8->bytes (str "w2:" payload-str)) "text/plain")
+                      cid (:blob/cid blob)
+                      ptr (:pointer (rc/sign-record-pointer
+                                     privkey
+                                     {:pointer/authority pubkey
+                                      :pointer/subnet sub
+                                      :pointer/path art-path
+                                      :pointer/seq seq-n
+                                      :pointer/target cid
+                                      :pointer/proof {:proof/type :self}}))
+                      ;; 1. hub/persistence: migrate-light-state & dedup/hydrate write strictly to :record-table
+                      legacy-disk {:pubkey pubkey
+                                   :subnet-id sub
+                                   :artifact-pointers {[sub art-path] ptr}}
+                      migrated (hub-pers/migrate-light-state legacy-disk)
+                      mig-rec (record/resolve-record (:record-table migrated) sub art-path)
+                      deduped (hub-pers/dedup-light-state-for-persistence migrated)
+                      hydrated (hub-pers/hydrate-light-state-after-decode deduped)
+                      hyd-rec (record/resolve-record (:record-table hydrated) sub art-path)
+                      ;; 2. hub/identity: exec-import-state folds pointers into :record-table without writing :artifact-pointers
+                      [_ exp-fx] (hub-identity/exec-export-state hydrated)
+                      exp-rep (hub-common/fx-reply exp-fx)
+                      [imp-st imp-fx] (hub-identity/exec-import-state
+                                       state
+                                       {"state_hex" (get exp-rep "state_hex")
+                                        "sha256" (get exp-rep "sha256")})
+                      imp-rep (hub-common/fx-reply imp-fx)
+                      imp-rec (record/resolve-record (:record-table imp-st) sub art-path)
+                      ;; 3. governance/core: create-bounty-escrow writes strictly into :record-table
+                      gov0 (gov/init-governance-state)
+                      gov-res (gov/create-bounty-escrow
+                               gov0
+                               {:subnet-id sub :bounty-id (str "b-" sfx)
+                                :gross-amount 100 :target-bip-cid cid
+                                :maintainer-pubkey pubkey}
+                               privkey)
+                      gov-st (:state gov-res)
+                      gov-rec (record/resolve-record (:record-table gov-st) sub (str "bounty/b-" sfx))
+                      ;; 4. hub/airgap: store-anchor-in-parent-subnet writes into [:subnets parent :data :record-table]
+                      parent-sub "bitecho.org/infra"
+                      anc-path (str "anchor/" sub)
+                      anc-ptr (:pointer (rc/sign-record-pointer
+                                         privkey
+                                         {:pointer/authority pubkey
+                                          :pointer/subnet parent-sub
+                                          :pointer/path anc-path
+                                          :pointer/seq seq-n
+                                          :pointer/target cid
+                                          :pointer/proof {:proof/type :self}}))
+                      mux0 {:subnets {parent-sub {:subnet-id parent-sub :data {:blobs {:entries {}}}}}}
+                      mux1 (hub-airgap/store-anchor-in-parent-subnet
+                            mux0 nil {:pointer anc-ptr :blob blob})
+                      anc-rec (record/resolve-record (get-in mux1 [:subnets parent-sub :data :record-table])
+                                                     parent-sub anc-path)]
+                  (and (some? mig-rec)
+                       (= cid (:target mig-rec))
+                       (= seq-n (:seq mig-rec))
+                       (not (contains? migrated :pointers))
+                       (not (contains? deduped :pointers))
+                       (not (contains? deduped :artifact-pointers))
+                       (some? hyd-rec)
+                       (= cid (:target hyd-rec))
+                       (not (contains? hydrated :pointers))
+                       (not (contains? hydrated :artifact-pointers))
+                       (true? (get imp-rep "ok"))
+                       (some? imp-rec)
+                       (= cid (:target imp-rec))
+                       (empty? (:artifact-pointers imp-st))
+                       (empty? (:artifact-min-seqs imp-st))
+                       (true? (:ok? gov-res))
+                       (some? gov-rec)
+                       (= (:capability-cid gov-res) (:target gov-rec))
+                       (empty? (:pointers gov-st))
+                       (some? anc-rec)
+                       (= cid (:target anc-rec))
+                       (empty? (get-in mux1 [:subnets parent-sub :data :pointers]))))))

@@ -6,6 +6,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -991,7 +992,7 @@
    :genesis-gate-config-cid (when (valid-cid-64? genesis-gate-config-cid)
                               (str/lower-case (str/trim genesis-gate-config-cid)))
    :active-config nil
-   :pointers {}
+   :record-table (record/init-record-table)
    :ratified-targets {}
    :consumed-receipts #{}
    :revoked-signers #{}
@@ -1190,7 +1191,8 @@
             :else
             (let [ptr-seq (long raw-seq)
                   active-cfg (:active-config s)
-                  cur-seq (long (get-in s [:pointers ptr-path :seq] 0))
+                  cur-seq (max (record/state-min-seq s "vcs/gate" ptr-path)
+                               (long (get-in s [:pointers ptr-path :seq] 0)))
                   norm-target (when (valid-cid-64? target-cid) (str/lower-case (str/trim target-cid)))
                   gated? (gated-pointer-path? active-cfg ptr-path)
                   rcpt (:receipt ev)
@@ -1231,13 +1233,14 @@
                 (gate-refuse s :insufficient-stage2-quorum {:path ptr-path :seq ptr-seq})
 
                 :else
-                (let [s' (-> s
-                             (assoc-in [:pointers ptr-path] {:seq ptr-seq :target-cid norm-target})
+                (let [rec-res (record/apply-pointer-record s {:subnet "vcs/gate" :path ptr-path :seq ptr-seq :target norm-target})
+                      s' (-> (:state rec-res)
                              (cond-> gated? (-> (update-in [:ratified-targets ptr-path] (fnil conj #{}) norm-target)
                                                 (update :consumed-receipts conj rid)
                                                 (assoc :consecutive-unratified-rollbacks 0)))
                              (assoc :last-error nil))]
-                  [s' [{:fx/type :fx/emit :op :accept-pointer-move :path ptr-path :seq ptr-seq :target-cid norm-target}]])))))
+                  [s' (into [{:fx/type :fx/emit :op :accept-pointer-move :path ptr-path :seq ptr-seq :target-cid norm-target}]
+                            (:effects rec-res))])))))
 
         :gate/rollback-pointer
         (let [ptr-path (:pointer-path ev)
@@ -1253,7 +1256,8 @@
             :else
             (let [ptr-seq (long raw-seq)
                   active-cfg (:active-config s)
-                  cur-seq (long (get-in s [:pointers ptr-path :seq] 0))
+                  cur-seq (max (record/state-min-seq s "vcs/gate" ptr-path)
+                               (long (get-in s [:pointers ptr-path :seq] 0)))
                   norm-rb (when (valid-cid-64? rb-cid) (str/lower-case (str/trim rb-cid)))
                   rcpt (:receipt ev)
                   rid (:receipt-id rcpt)
@@ -1319,8 +1323,8 @@
                 (gate-refuse s :insufficient-w4ms-quorum {:path ptr-path :seq ptr-seq})
 
                 :else
-                (let [s' (-> s
-                             (assoc-in [:pointers ptr-path] {:seq ptr-seq :target-cid norm-rb})
+                (let [rec-res (record/apply-pointer-record s {:subnet "vcs/gate" :path ptr-path :seq ptr-seq :target norm-rb})
+                      s' (-> (:state rec-res)
                              (update :consumed-receipts conj rid)
                              (update :consecutive-unratified-rollbacks (fnil inc 0))
                              (cond-> (map? target-cfg)
@@ -1330,6 +1334,7 @@
                                                             :w4-ms-signers (dedup-spki-pubkeys (:w4-ms-signers target-cfg))
                                                             :revoked-signers (vec (sort cur-rev)))))
                              (assoc :last-error nil))]
-                  [s' [{:fx/type :fx/emit :op :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]])))))
+                  [s' (into [{:fx/type :fx/emit :op :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]
+                            (:effects rec-res))])))))
 
         (gate-refuse s :unknown-gate-event {:event-type (:type ev)})))))

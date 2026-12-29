@@ -496,9 +496,10 @@
          (if (and parent-sid ptr-path cid
                   (contains? (:subnets st) parent-sid)
                   (not (:bitecho.subnet/unified? (get-in st [:subnets parent-sid]))))
-           (-> st
-               (assoc-in [:subnets parent-sid :data :pointers [parent-sid ptr-path]] ptr)
-               (assoc-in [:subnets parent-sid :data :blobs :entries cid] blob))
+           (let [d0 (or (get-in st [:subnets parent-sid :data]) {})
+                 ptr-res (core-record/apply-pointer-record d0 ptr {:strict-delta? false})
+                 d1 (assoc-in (:state ptr-res) [:blobs :entries cid] blob)]
+             (assoc-in st [:subnets parent-sid :data] d1))
            st)))
      mux-st
      items)))
@@ -617,8 +618,8 @@
         ;; BIP-026 S2.1 (B10): Auto-resolve stored 2-tuple [parent-sid "anchor/<child>"] pointer & blob
         ptr (or explicit-ptr
                 (when (and parent-inst ptr-key)
-                  (or (get-in parent-inst [:data :pointers ptr-key])
-                      (get-in parent-inst [:pointers ptr-key])))
+                  (or (core-record/state-resolve-pointer (:data parent-inst) parent-sid anchor-path)
+                      (core-record/state-resolve-pointer parent-inst parent-sid anchor-path)))
                 (when ptr-key
                   (core-record/state-resolve-pointer state parent-sid anchor-path)))
         target-cid (when (map? ptr) (:pointer/target ptr))

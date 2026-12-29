@@ -13,6 +13,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -601,8 +602,8 @@
               (let [path (or (:path p) (get p "path"))
                     sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) sid-default ""))
                     ptr (when (and (map? subnet-st) path)
-                          (or (get-in subnet-st [:data :pointers [sid path]])
-                              (get-in subnet-st [:pointers [sid path]])
+                          (or (record/state-resolve-pointer (:data subnet-st) sid path)
+                              (record/state-resolve-pointer subnet-st sid path)
                               (get-in subnet-st [:pointers path])))]
                 (if ptr
                   {:ok? true :data {:pointer ptr}}
@@ -614,7 +615,8 @@
               (pointer-list-fn p subnet-st sid-default)
               (let [prefix (str (or (:prefix p) ""))
                     req-sid (or (:subnet-id p) (:subnet_id p))
-                    ptrs (or (get-in subnet-st [:data :pointers]) (:pointers subnet-st) {})
+                    ptrs (let [dp (when (map? (:data subnet-st)) (record/state-all-pointers (:data subnet-st)))]
+                           (if (seq dp) dp (record/state-all-pointers subnet-st)))
                     matched (->> ptrs
                                  (keep (fn [[k v]]
                                          (let [[ksid kpath] (if (vector? k)
@@ -719,13 +721,7 @@
                 :else
                 (let [q (:q parsed)
                       map-q? (map? q)
-                      ri-src (when-not map-q?
-                               (let [base (or subnet-st {})]
-                                 (if (and (empty? (:pointers base))
-                                          (map? (get-in base [:data :pointers])))
-                                   (assoc base :pointers (get-in base [:data :pointers]))
-                                   base)))
-                      ri (when-not map-q? (read-index/ensure-read-index ri-src))
+                      ri (when-not map-q? (read-index/ensure-read-index (or subnet-st {})))
                       datoms (if map-q?
                                (vec (cfg-or-sub config subnet-st :mode-b-datoms []))
                                (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))

@@ -16,6 +16,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cbor :as cbor]
             [bitecho.core.data :as data]
+            [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -608,7 +609,7 @@
     :redeemed-vouchers         (set (or (:redeemed-vouchers opts) #{}))
     :receipts                  (or (:receipts opts) {})
     :blobs                     (or (:blobs opts) {})
-    :pointers                  (or (:pointers opts) {})
+    :record-table              (or (:record-table opts) (record/init-record-table))
     :diagnostics               (or (:diagnostics opts) {})
     ;; BIP-038 §3.5 (Lock 3): Holder-bound Spend-DAC HTTP faucet endpoint (DISABLED by default)
     :spend-dac-endpoint-enabled? (boolean (:spend-dac-endpoint-enabled? opts))
@@ -1106,25 +1107,25 @@
                                        :pointer/proof       {:proof/type :self}}))]
              (if (and nullifier-ptr-res (not (:ok? nullifier-ptr-res)))
                (fail! state (:error nullifier-ptr-res) (name (:error nullifier-ptr-res)))
-               (let [nullifier-ptr (:pointer nullifier-ptr-res)]
+               (let [nullifier-ptr (:pointer nullifier-ptr-res)
+                     apply-claim-base (fn [base-st]
+                                        (-> base-st
+                                            (assoc :claim-seq next-seq)
+                                            (update :challenges dissoc nonce)
+                                            (update :claimed-credentials (fnil conj #{}) cred-hash)
+                                            (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
+                                            (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
+                                            (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
+                                            (update :total-issued-ech (fnil + 0) drip-amount)
+                                            (assoc-in [:blobs nullifier-cid] nullifier-blob)
+                                            (cond-> bucket-fallback?
+                                              (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0)))))]
                  (if blinded?
                    ;; Blinded voucher flow (F10): earmark balance, issue blinded voucher, publish ONLY nullifier
                    (let [v-res (issue-blinded-voucher state voucher-comm drip-amount epoch)]
                      (if-not (:ok? v-res)
                        (fail! (update state :challenges dissoc nonce) (:error v-res) (name (:error v-res)))
-                       (let [st' (-> (:state v-res)
-                                     (assoc :claim-seq next-seq)
-                                     (update :challenges dissoc nonce)
-                                     (update :claimed-credentials (fnil conj #{}) cred-hash)
-                                     (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
-                                     (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
-                                     (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
-                                     (update :total-issued-ech (fnil + 0) drip-amount)
-                                     (assoc-in [:blobs nullifier-cid] nullifier-blob)
-                                     (cond-> nullifier-ptr
-                                       (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))
-                                     (cond-> bucket-fallback?
-                                       (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0))))]
+                       (let [ptr-res (record/fold-pointer-records (apply-claim-base (:state v-res)) [nullifier-ptr])]
                          (cond-> {:ok?                true
                                   :mode               :blinded-voucher
                                   :blinded-voucher    (:voucher v-res)
@@ -1133,8 +1134,8 @@
                                   :nullifier-record   nullifier-record
                                   :nullifier-blob     nullifier-blob
                                   :hardware-nullifier hw-nullifier
-                                  :effects            bucket-effects
-                                  :state              st'}
+                                  :effects            (into (vec bucket-effects) (:effects ptr-res))
+                                  :state              (:state ptr-res)}
                            nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))
                    ;; Direct claim flow: receipt omits :hardware-nullifier; nullifier-blob omits :claimant & :credential-id-hash
                    (let [receipt-path (str "faucet/" net-uri "/claims/" cred-hash)
@@ -1175,7 +1176,11 @@
                                                                :deps        []
                                                                :network-uri net-uri}
                                                      tf (account/create-transfer treasury-sk unsigned)]
-                                                 (into {} tf)))]
+                                                 (into {} tf)))
+                             st0 (-> (apply-claim-base state)
+                                     (assoc-in [:receipts cred-hash] receipt)
+                                     (assoc-in [:blobs receipt-cid] receipt-blob))
+                             fold-res (record/fold-pointer-records st0 [receipt-ptr nullifier-ptr])]
                          (cond-> {:ok?                true
                                   :mode               :direct
                                   :transfer-intent    transfer-intent
@@ -1188,24 +1193,8 @@
                                   :receipt-cid        receipt-cid
                                   :receipt            receipt
                                   :receipt-blob       receipt-blob
-                                  :effects            bucket-effects
-                                  :state              (-> state
-                                                          (assoc :claim-seq next-seq)
-                                                          (update :challenges dissoc nonce)
-                                                          (update :claimed-credentials (fnil conj #{}) cred-hash)
-                                                          (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
-                                                          (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
-                                                          (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
-                                                          (update :total-issued-ech (fnil + 0) drip-amount)
-                                                          (assoc-in [:receipts cred-hash] receipt)
-                                                          (assoc-in [:blobs receipt-cid] receipt-blob)
-                                                          (assoc-in [:blobs nullifier-cid] nullifier-blob)
-                                                          (cond-> receipt-ptr
-                                                            (assoc-in [:pointers [net-uri receipt-path]] receipt-ptr))
-                                                          (cond-> nullifier-ptr
-                                                            (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))
-                                                          (cond-> bucket-fallback?
-                                                            (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0))))}
+                                  :effects            (into (vec bucket-effects) (:effects fold-res))
+                                  :state              (:state fold-res)}
                            receipt-ptr (assoc :receipt-pointer receipt-ptr)
                            nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)
                            signed-transfer (assoc :signed-transfer signed-transfer)))))))))))))))
@@ -1789,7 +1778,7 @@
                                       :expires-epoch exp-ep
                                       :auth-mode (:auth-mode auth-res)
                                       :issued-at (long now-ms)}
-                         st' (cond-> (-> st-consumed
+                         st0 (cond-> (-> st-consumed
                                          (assoc :spend-dac-seq next-seq)
                                          (update-in [:epoch-spend-dac-issued cur-ep] (fnil + 0) cap)
                                          (update :daily-spend-dac-issued record-bounded-bucket day-bucket cap max-hist)
@@ -1807,11 +1796,9 @@
                                nullifier-blob
                                (assoc-in [:blobs nullifier-cid] nullifier-blob)
 
-                               nullifier-ptr
-                               (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)
-
                                bucket-fallback?
-                               (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0)))]
+                               (update :diagnostics update :faucet-day-bucket-wallclock-fallback (fnil inc 0)))
+                         ptr-res (record/fold-pointer-records st0 [nullifier-ptr])]
                      (cond-> {:ok? true
                               :dac-id dac-id
                               :vault-id vault-id
@@ -1826,8 +1813,8 @@
                               :signed-spend-dac signed-dac
                               :effects (into [{:fx/type :fx/exec :op :submit-vault-spend-dac-issue
                                                :payload vault-payload}]
-                                             bucket-effects)
-                              :state st'}
+                                             (concat bucket-effects (:effects ptr-res)))
+                              :state (:state ptr-res)}
                        hw-nullifier (assoc :hardware-nullifier hw-nullifier
                                            :nullifier-path nullifier-path
                                            :nullifier-cid nullifier-cid

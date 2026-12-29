@@ -520,7 +520,8 @@
                    (:capabilities state)
                    (get-in state [:governance :pointers])]
          rt-cids (concat (when-let [rt (:record-table state)] (pinned-cids rt))
-                         (when-let [rt (get-in state [:data :record-table])] (pinned-cids rt)))
+                         (when-let [rt (get-in state [:data :record-table])] (pinned-cids rt))
+                         (when-let [rt (get-in state [:governance :record-table])] (pinned-cids rt)))
          chain-entries (mapcat (fn [c] (if (sequential? c) c []))
                                (concat (vals (or (:pointer-chains state) {}))
                                        (vals (or (get-in state [:data :pointer-chains]) {}))))
@@ -616,19 +617,46 @@
      (merge (:pointers state) (:artifact-pointers state) (:storage-pointers state))
      (or (get-in state [:record-table :records]) {}))))
 
+(defn extract-legacy-state-pointers
+  "Extracts legacy pointer maps from `state` with `:raw-pointer` attached and `[sub path]` keys preserved."
+  [state]
+  (when (map? state)
+    (let [as-rec (fn [k v]
+                   (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
+                     (when (map? p)
+                       (cond-> (assoc p :raw-pointer p)
+                         (and (:pointer/tombstone? p) (not (contains? p :pointer/target))) (assoc :pointer/target nil)
+                         (and (vector? k) (= 2 (count k)))
+                         (assoc :pointer/subnet (or (:pointer/subnet p) (:subnet p) (first k))
+                                :pointer/path (or (:pointer/path p) (:path p) (second k)))))))]
+      (mapcat (fn [m] (keep (fn [[k v]] (as-rec k v)) m))
+              [(get-in state [:governance :pointers]) (:capabilities state)
+               (:storage-pointers state) (:artifact-tombstones state)
+               (:artifact-pointers state) (:pointers state)]))))
+
+(defn fold-pointer-records
+  "Folds `ptrs` into `(:record-table state)` via `fold-records` (`apply-record`)."
+  ([state ptrs] (fold-pointer-records state ptrs {:strict-delta? false}))
+  ([state ptrs opts]
+   (let [res (fold-records (or (:record-table state) (init-record-table))
+                           (keep #(when (map? %) (if (:raw-pointer %) % (assoc % :raw-pointer %))) ptrs)
+                           opts)]
+     (assoc res :state (if (pos? (:applied-count res)) (assoc state :record-table (:table res)) state)))))
+
 (defn lift-legacy-pointers-to-record-table
-  "One-time read-boundary lift (`BIP-064 Wave 1`): lifts legacy pointer maps into `:record-table`."
+  "One-time read-boundary lift (`BIP-064 Wave 1–2`): folds legacy pointer maps into `:record-table`."
   [state]
   (if-not (map? state)
     state
-    (let [rt0 (or (:record-table state) (init-record-table))
-          rt1 (reduce (fn [t ptr]
-                        (if-let [r (when (map? ptr) (apply-record t (assoc ptr :raw-pointer ptr) {:strict-delta? false}))]
-                          (if (:applied? r) (:table r) t)
-                          t))
-                      rt0
-                      (mapcat #(vals (get state %)) [:pointers :storage-pointers :artifact-pointers :artifact-tombstones]))]
-      (if (= rt0 rt1) state (assoc state :record-table rt1)))))
+    (let [r (fold-pointer-records state (extract-legacy-state-pointers state) {:strict-delta? false})]
+      (:state r))))
+
+(defn lift-and-strip-legacy-pointers
+  "Persistence-boundary helper (`BIP-064 Wave 2`): lifts legacy pointers into `:record-table` and drops legacy keys."
+  [state]
+  (if-not (map? state)
+    state
+    (dissoc (lift-legacy-pointers-to-record-table state) :pointers :artifact-pointers :storage-pointers)))
 
 (defn apply-pointer-record
   "Applies a signed `:pointer/*` map into `:record-table` strictly via `apply-record`."

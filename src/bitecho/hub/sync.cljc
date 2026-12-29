@@ -8,6 +8,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -1310,6 +1311,30 @@
                       (nil? (get cmd-map "auditor"))
                       (nil? (get cmd-map "claim_edn")))))))
 
+(defn- build-cap-rep-env
+  [state privkey-bytes subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map]
+  (when privkey-bytes
+    (let [payload {:protocol-version common/current-wire-version
+                   :wire-format common/current-wire-format
+                   :bitecho/type :capability-replicate
+                   :subnet-id subnet :path cap-path :blob cap-blob :pointer cap-ptr
+                   :sender (:pubkey state) :epoch curr-ep
+                   :timestamp (resolve-now-ms effective-map)}]
+      (merge payload
+             (common/build-gossip-envelope
+              (common/normalize-pubkey-hex (:pubkey state)) privkey-bytes
+              (common/freeze-payload payload) burn-amt (if (pos? burn-amt) "*" subnet))
+             {:p2p-broadcast? true}))))
+
+(defn- store-bounty-entry
+  [st subnet bounty-id entry]
+  (-> st
+      (assoc-in [:bounties [subnet bounty-id]] entry)
+      (assoc-in [:bounties bounty-id] entry)
+      (assoc-in [:governance :bounties [subnet bounty-id]] entry)
+      (assoc-in [:governance :bounties bounty-id] entry)
+      (assoc-in [:bounty-escrows bounty-id] entry)))
+
 (defn exec-generalized-bounty-create
   "Creates a predicate-based generalized bounty escrow."
   [state effective-map privkey-bytes sub-id opts]
@@ -1513,36 +1538,14 @@
                                                         :status :locked}
                                                  (some? bounty-cap-type)
                                                  (assoc :capability-type bounty-cap-type))
-                                  cap-rep-payload {:protocol-version common/current-wire-version
-                                                   :wire-format common/current-wire-format
-                                                   :bitecho/type :capability-replicate
-                                                   :subnet-id subnet
-                                                   :path cap-path
-                                                   :blob cap-blob
-                                                   :pointer cap-ptr
-                                                   :sender (:pubkey state)
-                                                   :epoch curr-ep
-                                                   :timestamp (resolve-now-ms effective-map)}
-                                  cap-outer-sub (if (pos? burn-amt) "*" subnet)
-                                  cap-rep-env (when privkey-bytes
-                                                (let [gossip-env (common/build-gossip-envelope
-                                                                  (common/normalize-pubkey-hex (:pubkey state))
-                                                                  privkey-bytes
-                                                                  (common/freeze-payload cap-rep-payload)
-                                                                  burn-amt
-                                                                  cap-outer-sub)]
-                                                  (merge cap-rep-payload gossip-env {:p2p-broadcast? true})))
-                                  next-st (-> st-after-deduct
+                                  cap-rep-env (build-cap-rep-env state privkey-bytes subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map)
+                                  cap-res (record/apply-pointer-record st-after-deduct cap-ptr)
+                                  next-st (-> (:state cap-res)
                                               (assoc-in [:escrows escrow-id] local-escrow)
                                               (assoc-in [:blobs cap-cid] cap-blob)
-                                              (assoc-in [:pointers [subnet cap-path]] cap-ptr)
                                               (assoc-in [:capabilities [subnet cap-path]] cap-ptr)
                                               (assoc-in [:capability-blobs cap-cid] cap-blob)
-                                              (assoc-in [:bounties [subnet bounty-id]] bounty-entry)
-                                              (assoc-in [:bounties bounty-id] bounty-entry)
-                                              (assoc-in [:governance :bounties [subnet bounty-id]] bounty-entry)
-                                              (assoc-in [:governance :bounties bounty-id] bounty-entry)
-                                              (assoc-in [:bounty-escrows bounty-id] bounty-entry)
+                                              (store-bounty-entry subnet bounty-id bounty-entry)
                                               (sync-read-index-bounty state subnet bounty-id bounty-entry cap-path cap-ptr cap-blob))]
                               (common/hub-ok next-st
                                              (cond-> {"ok" true
@@ -1568,13 +1571,14 @@
                                                       (if (namespace bounty-cap-type)
                                                         (str (namespace bounty-cap-type) "/" (name bounty-cap-type))
                                                         (name bounty-cap-type))))
-                                             (cond-> [(common/send-fx lock-env)
-                                                      {:fx/type :fx/send :op :http/replicate-pointer
-                                                       :verb (or (get effective-map "cmd") "bounty-create")
-                                                       :subnet-id subnet
-                                                       :path cap-path
-                                                       :cid cap-cid}]
-                                               cap-rep-env (conj (common/send-fx cap-rep-env)))))))))))))))))))
+                                             (into (cond-> [(common/send-fx lock-env)
+                                                            {:fx/type :fx/send :op :http/replicate-pointer
+                                                             :verb (or (get effective-map "cmd") "bounty-create")
+                                                             :subnet-id subnet
+                                                             :path cap-path
+                                                             :cid cap-cid}]
+                                                     cap-rep-env (conj (common/send-fx cap-rep-env)))
+                                                   (:effects cap-res))))))))))))))))))
 
 (defn exec-generalized-bounty-settle
   "Settles a predicate-based generalized bounty escrow."
@@ -1746,24 +1750,7 @@
                       ref-cap-blob (:blob refreshed-cap)
                       ref-cap-ptr (:pointer refreshed-cap)
                       ref-cap-rep-env (when refreshed-cap
-                                        (let [cap-rep-payload {:protocol-version common/current-wire-version
-                                                               :wire-format common/current-wire-format
-                                                               :bitecho/type :capability-replicate
-                                                               :subnet-id subnet
-                                                               :path cap-path
-                                                               :blob ref-cap-blob
-                                                               :pointer ref-cap-ptr
-                                                               :sender (:pubkey state)
-                                                               :epoch curr-ep
-                                                               :timestamp (resolve-now-ms effective-map)}
-                                              cap-outer-sub (if (pos? burn-amt) "*" subnet)
-                                              gossip-env (common/build-gossip-envelope
-                                                          self-pub
-                                                          privkey-bytes
-                                                          (common/freeze-payload cap-rep-payload)
-                                                          burn-amt
-                                                          cap-outer-sub)]
-                                          (merge cap-rep-payload gossip-env {:p2p-broadcast? true})))
+                                        (build-cap-rep-env state privkey-bytes subnet cap-path ref-cap-blob ref-cap-ptr curr-ep burn-amt effective-map))
                       updated-bounty (when stored
                                        (cond-> (assoc stored
                                                       :status :settled
@@ -1774,20 +1761,18 @@
                                          (assoc :capability-cid ref-cap-cid
                                                 :capability-pointer ref-cap-ptr
                                                 :capability-seq (:pointer/seq ref-cap-ptr))))
-                      next-st (cond-> st-after-burn
-                                (get-in st-after-burn [:escrows escrow-id])
+                      ref-cap-res (when refreshed-cap
+                                    (record/apply-pointer-record st-after-burn ref-cap-ptr))
+                      st-with-cap (if ref-cap-res (:state ref-cap-res) st-after-burn)
+                      next-st (cond-> st-with-cap
+                                (get-in st-with-cap [:escrows escrow-id])
                                 (assoc-in [:escrows escrow-id :status] :release-submitted)
                                 refreshed-cap
                                 (-> (assoc-in [:blobs ref-cap-cid] ref-cap-blob)
-                                    (assoc-in [:pointers [subnet cap-path]] ref-cap-ptr)
                                     (assoc-in [:capabilities [subnet cap-path]] ref-cap-ptr)
                                     (assoc-in [:capability-blobs ref-cap-cid] ref-cap-blob))
                                 updated-bounty
-                                (-> (assoc-in [:bounties [subnet bounty-id]] updated-bounty)
-                                    (assoc-in [:bounties bounty-id] updated-bounty)
-                                    (assoc-in [:governance :bounties [subnet bounty-id]] updated-bounty)
-                                    (assoc-in [:governance :bounties bounty-id] updated-bounty)
-                                    (assoc-in [:bounty-escrows bounty-id] updated-bounty)
+                                (-> (store-bounty-entry subnet bounty-id updated-bounty)
                                     (sync-read-index-bounty state subnet bounty-id updated-bounty
                                                             (when refreshed-cap cap-path)
                                                             ref-cap-ptr
@@ -1811,13 +1796,14 @@
                                    (assoc "capability_cid" ref-cap-cid
                                           "capability_path" cap-path
                                           "capability_seq" (:pointer/seq ref-cap-ptr)))
-                                 (cond-> [(common/send-fx rel-env)]
-                                   ref-cap-rep-env (conj (common/send-fx ref-cap-rep-env))
-                                   refreshed-cap (conj {:fx/type :fx/send :op :http/replicate-pointer
-                                                        :verb "bounty-settle"
-                                                        :subnet-id subnet
-                                                        :path cap-path
-                                                        :cid ref-cap-cid}))))))))))))
+                                 (into (cond-> [(common/send-fx rel-env)]
+                                         ref-cap-rep-env (conj (common/send-fx ref-cap-rep-env))
+                                         refreshed-cap (conj {:fx/type :fx/send :op :http/replicate-pointer
+                                                              :verb "bounty-settle"
+                                                              :subnet-id subnet
+                                                              :path cap-path
+                                                              :cid ref-cap-cid}))
+                                       (:effects ref-cap-res))))))))))))
 
 (defn exec-bounties
   "Returns list of on-chain / replicated bounty escrows.
