@@ -1929,7 +1929,7 @@
                                    :signer-pk (:public-key dkp)
                                    :signer-sk (:private-key dkp)
                                    :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dkp)))}))))
-             wres (env2/maybe-wrap-outbound-envelope-v2 payload pqc-signer {:envelope-v2-emit? true})]
+             wres (env2/wrap-agent-event-detailed payload nil nil nil {:mldsa65-signer pqc-signer})]
          (if-not (and (:ok? wres) (map? (:envelope wres)))
            {:ok? false
             :requests []

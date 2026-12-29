@@ -1647,7 +1647,7 @@
                 (let [{:keys [env-v2 wire-v2]} (make-signed-browser-wire-envelopes req-id n)
                       canon-v2 (env2/canonical-envelope-v2-bytes env-v2)
                       good-v2 (core-mesh/encode-agent-envelope-wire env-v2)
-                      dec-v2 (env2/decode-inbound-wire-v1-or-v2 good-v2 {:net-uri env2/default-net-uri})]
+                      dec-v2 (env2/decode-envelope-v2-wire good-v2 {:net-uri env2/default-net-uri})]
                   (and (= :v2 wire-v2)
                        (= (vec canon-v2) (vec good-v2))
                        (:ok? dec-v2)
@@ -1667,7 +1667,7 @@
              canon-v2 (env2/canonical-envelope-v2-bytes env-v2)
              r2 (browser/send-webrtc-envelope! conn-atom env-v2)
              [b2] @sent
-             d2 (env2/decode-inbound-wire-v1-or-v2 b2 {:net-uri env2/default-net-uri})]
+             d2 (env2/decode-envelope-v2-wire b2 {:net-uri env2/default-net-uri})]
          (is (true? (:ok? r2)))
          (is (= (vec canon-v2) (vec b2)))
          (is (true? (:ok? d2)))
@@ -1968,7 +1968,7 @@
                       ok-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {:mldsa65-signer fixed-mldsa-signer})
                       fail-res (core-mesh/wrap-agent-event-detailed req fixed-pub-hex fixed-priv nil {})
                       wire-bytes (when (:ok? ok-res) (core-mesh/encode-agent-envelope-wire (:envelope ok-res)))
-                      unwrapped (when wire-bytes (core-mesh/unwrap-authenticated-agent-event wire-bytes))]
+                      unwrapped (when wire-bytes (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bytes)))]
                   (and (true? (:ok? ok-res))
                        (= :v2 (:wire-version ok-res))
                        (= 2 (:envelope-version unwrapped))
@@ -2266,11 +2266,10 @@
                                                 :cid cid
                                                 :bytes raw
                                                 :media-type "application/octet-stream"})
-          call-conv (env2/v1-event->envelope-v2 call-req {:epoch 360100})
-          call-signed (env2/sign-envelope-v2 (:envelope call-conv) signer {:dsa-provider prov})
+          call-signed (env2/wrap-agent-event-detailed call-req nil nil nil {:mldsa65-signer signer :dsa-provider prov :epoch 360100})
           call-wire (env2/canonical-envelope-v2-bytes (:envelope call-signed))
-          call-dec (env2/decode-inbound-wire-v1-or-v2 call-wire {:envelope-v2-read? true :dsa-provider prov})
-          call-map-dec (env2/decode-inbound-wire-v1-or-v2 (:envelope call-signed) {:envelope-v2-read? true :dsa-provider prov})
+          call-dec (env2/decode-envelope-v2-wire call-wire {:envelope-v2-read? true :dsa-provider prov})
+          call-map-dec (env2/decode-envelope-v2-wire (:envelope call-signed) {:envelope-v2-read? true :dsa-provider prov})
           v2-verifier (server-shared/make-relay-send-v2-verifier {:envelope-v2-read? true} nil nil)
           relay-auth (relay/extract-authenticated-relay-send-source
                       call-wire "198.51.100.99" {:verify-v2-fn v2-verifier})
@@ -2281,19 +2280,17 @@
                     :op :blob-get-chunk
                     :ok? true
                     :data {:cid cid :bytes raw :media-type "application/octet-stream"}}
-          reply-conv (env2/v1-event->envelope-v2 reply-ev {:epoch 360100})
-          reply-signed (env2/sign-envelope-v2 (:envelope reply-conv) signer {:dsa-provider prov})
+          reply-signed (env2/wrap-agent-event-detailed reply-ev nil nil nil {:mldsa65-signer signer :dsa-provider prov :epoch 360100})
           reply-wire (env2/canonical-envelope-v2-bytes (:envelope reply-signed))
-          reply-dec (env2/decode-inbound-wire-v1-or-v2 reply-wire {:envelope-v2-read? true :dsa-provider prov})
+          reply-dec (env2/decode-envelope-v2-wire reply-wire {:envelope-v2-read? true :dsa-provider prov})
           ;; 3. Non-CAS :rpc/call (:directory-lookup) with ~80 KiB payload MUST remain rejected at :standard 64 KiB cap!
           non-cas-raw (make-incompressible-bytes 80000 80000)
           non-cas-req (transport-rpc/make-rpc-req "w41-v2-dir-80k"
                                                   :directory-lookup
                                                   {:subnet "bitecho.org/dev" :junk non-cas-raw})
-          non-cas-conv (env2/v1-event->envelope-v2 non-cas-req {:epoch 360100})
-          non-cas-signed (env2/sign-envelope-v2 (:envelope non-cas-conv) signer {:dsa-provider prov})
+          non-cas-signed (env2/wrap-agent-event-detailed non-cas-req nil nil nil {:mldsa65-signer signer :dsa-provider prov :epoch 360100})
           non-cas-wire (env2/canonical-envelope-v2-bytes (:envelope non-cas-signed))
-          non-cas-dec (env2/decode-inbound-wire-v1-or-v2 non-cas-wire {:envelope-v2-read? true :dsa-provider prov})]
+          non-cas-dec (env2/decode-envelope-v2-wire non-cas-wire {:envelope-v2-read? true :dsa-provider prov})]
       (is (:ok? call-signed))
       (is (> (fressian/count-bytes call-wire) 180000))
       (is (true? (:ok? call-dec)) (str "v2 180K :blob-put-chunk raw decode failed: " (pr-str call-dec)))
@@ -2415,7 +2412,7 @@
                                   :mldsa65-signer ml-signer})
                       auth (relay/extract-authenticated-relay-send-source
                             (:wire-bytes built) "203.0.113.5"
-                            {:verify-v2-fn (fn [bs] (env2/decode-inbound-wire-v1-or-v2 bs {:envelope-v2-read? true :channel :http}))})]
+                            {:verify-v2-fn (fn [bs] (env2/decode-envelope-v2-wire bs {:envelope-v2-read? true :channel :http}))})]
                   (and (:ok? built)
                        (= :v2 (:wire-version built))
                        (true? (:authenticated? auth))

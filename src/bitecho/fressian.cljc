@@ -363,14 +363,9 @@
   (fcore/normalize-decoded-wire x))
 
 (defn encode-wire-uncompressed
-  "Encodes val into uncompressed Fressian wire bytes.
-   Envelope v2 (`:v 2`) frames always encode canonically (zero Fressian backrefs) on both JVM and CLJS."
+  "Encodes val into canonical zero-backref uncompressed Fressian wire bytes on both JVM and CLJS."
   [val]
-  (let [norm (normalize-for-wire val)]
-    #?(:clj  (if (and (map? norm) (= 2 (:v norm)))
-               (fcore/encode-canonical norm)
-               (fcore/write norm))
-       :cljs (fcore/encode-canonical norm))))
+  (fcore/encode-canonical (normalize-for-wire val)))
 
 (def wire-compression-threshold-bytes
   "Minimum uncompressed Fressian payload byte length (> 1 KiB) before attempting LZ4 compression."
@@ -448,21 +443,26 @@
           sentinel
           (strip-untrusted-crypto-tags (normalize-decoded-wire raw)))))))
 
-(declare prescan-fressian-bounds default-v1-compat-decode-opts)
+(declare prescan-fressian-bounds default-bounded-decode-opts)
 
 (defn decode-wire-strict
-  "Strictly decodes wire bytes, running iterative bounded pre-scanning (`default-v1-compat-decode-opts`)
-   to block StackOverflowError depth bombs (`> 64`), container priority-cache Billion Laughs DAG bombs,
-   and unsafe tags (`tag-regex`, `tag-bigdec`, `tag-structtype`; note `tag-bigint` remains permitted
-   on v1-compat and is banned on strict Envelope v2 `default-bounded-decode-opts`) BEFORE `fcore/read`,
-   throwing ExceptionInfo with :reason on BTEC compression or wire bounds violations, or returning
-   nil if Fressian decode fails."
+  "Strictly decodes wire bytes, running iterative zero-backref bounded pre-scanning
+   BEFORE `fcore/read`, throwing ExceptionInfo with :reason on BTEC compression or wire
+   bounds violations, or returning nil if Fressian decode fails."
   [ba]
   (when (and (bytes? ba) (pos? (count-bytes ba)))
     (let [payload-bytes (if (btec-compressed-frame? ba)
                           (flz4/unwrap-btec-frame ba)
                           ba)
-          scan (prescan-fressian-bounds payload-bytes default-v1-compat-decode-opts)]
+          scan (prescan-fressian-bounds
+                payload-bytes
+                (merge default-bounded-decode-opts
+                       {:max-depth 64
+                        :max-nodes 131072
+                        :max-collection-len 65536
+                        :forbidden-tags #{fcore/tag-regex
+                                          fcore/tag-bigdec
+                                          fcore/tag-structtype}}))]
       (when-not (:ok? scan)
         (throw (ex-info (str "Wire bounds/tag violation: " (:error scan))
                         {:reason (:error scan) :effects (:effects scan)})))
@@ -647,22 +647,6 @@
                      fcore/tag-int-array
                      fcore/tag-float-array
                      fcore/tag-object-array}})
-
-(def default-v1-compat-decode-opts
-  "Compat-gated decode-time bounds for untrusted v1 `decode-wire-strict` ingress (`BIP-059 S5-1b`,
-   Axiom L2/M2): permits scalar-only priority-cache backrefs emitted by JVM `fcore/write` for
-   repeated keywords/strings and v1 `tag-bigint` (`fressian_test` BigInt wire roundtrips) while
-   strictly blocking StackOverflowError depth bombs (`> 64`), Billion Laughs container
-   priority-cache DAG bombs, and unsafe Fressian tags (`tag-regex`, `tag-bigdec`, `tag-structtype`)."
-  {:class :standard
-   :max-depth 64
-   :max-nodes 131072
-   :max-collection-len 65536
-   :allow-backrefs? true
-   :allow-scalar-backrefs-only? true
-   :forbidden-tags #{fcore/tag-regex
-                     fcore/tag-bigdec
-                     fcore/tag-structtype}})
 
 (defn- bounded-diag-fail
   [code detail]

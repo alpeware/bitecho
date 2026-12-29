@@ -768,7 +768,7 @@
                                                           (env2-h/v2-cmd-opts alice-priv))
                       st-a2 (:state tf-res)
                       deliver-env (second (:net-envelopes tf-res))
-                      deliver-ev (mesh/unwrap-authenticated-agent-event deliver-env)
+                      deliver-ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed deliver-env))
                       val-st2 (:state (sm/handle-event val-st1 deliver-ev))
 
                       ;; 3. settle-intent
@@ -776,7 +776,7 @@
                                                               (env2-h/v2-cmd-opts alice-priv))
                       st-a3 (:state intent-res)
                       intent-env (first (:net-envelopes intent-res))
-                      intent-ev (mesh/unwrap-authenticated-agent-event intent-env)
+                      intent-ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed intent-env))
                       val-st3 (:state (sm/handle-event val-st2 intent-ev))
 
                       ;; 4. submit-vouchers
@@ -784,7 +784,7 @@
                       vouchers-res (hub-dispatch/handle-command st-a3 {"cmd" "submit-vouchers" "vouchers" [ack]} alice-priv
                                                                 (env2-h/v2-cmd-opts alice-priv))
                       voucher-env (first (:net-envelopes vouchers-res))
-                      voucher-ev (mesh/unwrap-authenticated-agent-event voucher-env)
+                      voucher-ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed voucher-env))
                       val-st4 (:state (sm/handle-event val-st3 voucher-ev))
 
                       ;; 5. Finalize consensus blocks: b1 executes transfers/intents, b2 settles epoch 1 vouchers
@@ -1509,7 +1509,7 @@
         ;; Mesh agent event envelope with DAC
         (let [event {:type :settle-intent :payer agent-pub :receiver callee-pub :amount 100 :epoch 10 :dac dac}
               wrapped (env2-h/wrap-v2 event agent-pub agent-priv dac)
-              unwrapped (mesh/unwrap-authenticated-agent-event wrapped)]
+              unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wrapped))]
           (is (some? unwrapped))
           (is (= (:principal-id (env2-h/signer-for-key agent-priv)) (:sender unwrapped)))
           (is (= (:dac-id dac) (get-in unwrapped [:dac :dac-id]))))
@@ -1518,7 +1518,7 @@
         (let [bad-dac (assoc dac :signature (apply str (repeat 128 "0")))
               bad-event {:type :settle-intent :payer agent-pub :receiver callee-pub :amount 100 :epoch 10 :dac bad-dac}
               bad-wrapped (env2-h/wrap-v2 bad-event agent-pub agent-priv bad-dac)
-              unwrapped-bad (mesh/unwrap-authenticated-agent-event bad-wrapped)]
+              unwrapped-bad (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad-wrapped))]
           (is (nil? unwrapped-bad)))))))
 
 (defspec ^{:doc "Property: Directory attestation PoP & authority security, key rotation continuity, and DAC delegation invariants"}
@@ -2085,12 +2085,12 @@
           env-with-dac (env2-h/wrap-v2 (assoc raw-event :dac dac) agent-pub agent-priv)]
 
       ;; 1. Event without DAC unwraps in 1-arity cleanly
-      (let [unwrapped (mesh/unwrap-authenticated-agent-event env-no-dac)]
+      (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-dac))]
         (is (some? unwrapped))
         (is (= agent-pid (:sender unwrapped))))
 
       ;; 2. Event with DAC and valid epoch unwraps in 1-arity cleanly
-      (let [unwrapped (mesh/unwrap-authenticated-agent-event env-with-dac)]
+      (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-with-dac))]
         (is (some? unwrapped))
         (is (= agent-pid (:sender unwrapped))))
 
@@ -2102,22 +2102,22 @@
                          :receipt-id "rec-2"
                          :dac dac}
             env-no-ep (env2-h/wrap-v2 event-no-ep agent-pub agent-priv)]
-        (is (nil? (mesh/unwrap-authenticated-agent-event env-no-ep)))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep))))
 
         ;; But succeeds in 2-arity when opts supplies :current-epoch 15
-        (let [unwrapped (mesh/unwrap-authenticated-agent-event env-no-ep {:current-epoch 15
-                                                                          :required-scope "settle-intent"})]
+        (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
+                                                                                                :required-scope "settle-intent"}))]
           (is (some? unwrapped))
           (is (= agent-pid (:sender unwrapped))))
 
         ;; And fails closed in 2-arity when required-scope is not permitted by DAC
-        (let [unwrapped-denied (mesh/unwrap-authenticated-agent-event env-no-ep {:current-epoch 15
-                                                                                 :required-scope "admin"})]
+        (let [unwrapped-denied (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
+                                                                                                       :required-scope "admin"}))]
           (is (nil? unwrapped-denied)))
 
         ;; And fails closed in 2-arity when DAC is revoked
-        (let [unwrapped-revoked (mesh/unwrap-authenticated-agent-event env-no-ep {:current-epoch 15
-                                                                                  :revoked-dacs #{(:dac-id dac)}})]
+        (let [unwrapped-revoked (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-no-ep {:current-epoch 15
+                                                                                                        :revoked-dacs #{(:dac-id dac)}}))]
           (is (nil? unwrapped-revoked)))))))
 
 ;; -----------------------------------------------------------------------------
@@ -2567,7 +2567,7 @@
         (is (= "bob" (get-in res1 [:response "receiver_petname"])))
         (is (= 4000 (get-in s1 [:account :spendable])))
         (is (= 1 (count (:net-envelopes res1))))
-        (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res1)))]
+        (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res1))))]
           (is (= :lock-intent (:type unwrapped)))
           (is (= agent-pub (:payer unwrapped)))
           (is (= peer-pub (:receiver unwrapped))))
@@ -2584,7 +2584,7 @@
                                                    (env2-h/v2-cmd-opts agent-priv))]
           (is (= true (get-in res-rel [:response "ok"])))
           (is (= "release-submitted" (get-in res-rel [:response "status"])))
-          (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-rel)))]
+          (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-rel))))]
             (is (= :release-intent (:type unwrapped)))
             (is (string? (:payer-signature unwrapped)))
             (is (escrow/verify-escrow-release-sig agent-pub eid d-hash (:payer-signature unwrapped)))))
@@ -2607,7 +2607,7 @@
                                                        agent-priv
                                                        (env2-h/v2-cmd-opts agent-priv))]
           (is (= true (get-in res-pre-rel [:response "ok"])))
-          (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-pre-rel)))]
+          (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-pre-rel))))]
             (is (= secret (:preimage unwrapped)))))
 
         ;; 5. refund-intent emits refund envelope (after expires_epoch 20)
@@ -2615,7 +2615,7 @@
                                                    (env2-h/v2-cmd-opts agent-priv))]
           (is (= true (get-in res-ref [:response "ok"])))
           (is (= "refund-submitted" (get-in res-ref [:response "status"])))
-          (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-ref)))]
+          (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes res-ref))))]
             (is (= :refund-intent (:type unwrapped)))
             (is (= eid (:escrow-id unwrapped))))))
 
@@ -3155,7 +3155,7 @@
                       invalid-env? (mesh/valid-agent-envelope-version? unsupported-msg)
                       sample-event {:type :refund-intent :escrow-id "escrow-1" :epoch 1 :seq 1}
                       wrapped (env2-h/wrap-v2 sample-event user-pub user-priv)
-                      unwrapped (mesh/unwrap-authenticated-agent-event wrapped)]
+                      unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wrapped))]
                   (and
        ;; Helper invariants
                    (false? (:ok? unsupported-chk))
@@ -4431,7 +4431,7 @@
           priv (:private-key kp)
           cs-req (browser/build-chain-state-rpc-req "cs-1" pub-hex "nonce-42")
           stz-req (browser/build-statusz-rpc-req "stz-1")
-          rt #(core-mesh/unwrap-authenticated-agent-event (fressian/decode-wire (fressian/encode-wire %)))
+          rt #(:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (fressian/encode-wire %))))
           cs-signed (browser/sign-wire-rpc-envelope cs-req pub-hex priv)
           stz-signed (browser/sign-wire-rpc-envelope stz-req pub-hex priv)
           cs-u (rt cs-signed)

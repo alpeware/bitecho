@@ -202,7 +202,7 @@
       (is (= 7 (:cid @sent)))
       (is (bytes? (:bytes @sent)))
       (let [unwrapped (when (bytes? (:bytes @sent))
-                        (core-mesh/unwrap-authenticated-agent-event (fressian/decode-wire (:bytes @sent))))]
+                        (:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/decode-wire (:bytes @sent)))))]
         (is (map? unwrapped))
         (is (= :rpc-req (:type unwrapped)))
         (is (= :statusz (:op unwrapped)))

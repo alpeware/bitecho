@@ -255,51 +255,6 @@
       (is (:pass? res) (str "Cross-stack spend conservation failed: " (pr-str res))))))
 
 ;; =============================================================================
-;; 2. Rule-1 Generative v1 <-> Internal Call/Reply Lossless Roundtrip
-;; =============================================================================
-
-(def ^:private gen-simple-val
-  (gen/one-of [gen/small-integer gen/string-alphanumeric gen/boolean]))
-
-(def ^:private gen-simple-map
-  (gen/map (gen/elements [:a :b :c :cid :path :offset :length]) gen-simple-val {:max-elements 4}))
-
-(deftest prop-v1-internal-call-reply-lossless-roundtrip-test
-  (testing "100-trial lossless roundtrip for :rpc-req, :peer-rpc-req, :rpc-res, :peer-rpc-res"
-    (let [res
-          (tc/quick-check
-           100
-           (prop/for-all [kind (gen/elements [:rpc-req :peer-rpc-req])
-                          op (gen/elements [:chain-state :blob-get-chunk :blob-put :pointer-get :datalog-query :devops/status :plugin.echo/run])
-                          req-id (gen/not-empty gen/string-alphanumeric)
-                          payload gen-simple-map
-                          ts-ms (gen/choose 1 100000000)
-                          ok? gen/boolean]
-                         (let [v1-req {:bitecho/type kind
-                                       :type kind
-                                       :req-id req-id
-                                       :op op
-                                       :payload payload
-                                       :ts-ms ts-ms}
-                               ic (env2/v1-req->internal-call v1-req)
-                               v1-req' (env2/internal-call->v1-req ic)
-                               v1-res (let [rk (if (= kind :rpc-req) :rpc-res :peer-rpc-res)]
-                                        (cond-> {:bitecho/type rk
-                                                 :type rk
-                                                 :req-id req-id
-                                                 :op op
-                                                 :ok? ok?}
-                                          ok? (assoc :data payload)
-                                          (not ok?) (assoc :error :rpc-test-err)))
-                               ir (env2/v1-res->internal-reply v1-res)
-                               v1-res' (env2/internal-reply->v1-res ir)]
-                           (and (= :rpc/call (:t ic))
-                                (= v1-req v1-req')
-                                (= :rpc/reply (:t ir))
-                                (= v1-res v1-res')))))]
-      (is (:pass? res) (str "v1 <-> internal Call/Reply roundtrip failed: " (pr-str res))))))
-
-;; =============================================================================
 ;; 3. Rule-1 Generative Envelope v2 Closed Type-Table & `:dtls-attestation` Strip
 ;; =============================================================================
 
@@ -339,12 +294,10 @@
 ;; =============================================================================
 
 (deftest envelope-v2-twelve-cross-runtime-golden-vectors-test
-  (testing "All 12 golden vectors validate, roundtrip losslessly, and match pinned cross-runtime SHA-256 on JVM & CLJS"
+  (testing "All canonical Envelope v2 golden vectors validate and match pinned cross-runtime SHA-256 on JVM & CLJS"
     (let [vecs env2/golden-vectors]
-      (is (= 12 (count vecs)))
-      (is (= ["GV-CALL-01" "GV-CALL-02" "GV-CALL-03" "GV-CALL-04"
-              "GV-CALL-05" "GV-CALL-06" "GV-CALL-07" "GV-CALL-08"
-              "GV-ENV2-01" "GV-ENV2-02" "GV-ENV2-03" "GV-ENV2-04"]
+      (is (= 4 (count vecs)))
+      (is (= ["GV-ENV2-01" "GV-ENV2-02" "GV-ENV2-03" "GV-ENV2-04"]
              (mapv :id vecs)))
       (doseq [gv vecs]
         (let [res (env2/verify-golden-vector gv)]

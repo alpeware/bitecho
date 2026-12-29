@@ -42,25 +42,25 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-061 Wave 5B: mutable-cells 256->247,
-   effect-executors-broad 75->74; primitive-prod-callers :create-runtime 4->5,
-   :step-and-exec! 4->5)."
-  {:max-zero-caller-primitives 7
+   (zero slack, monotonic — tightened in BIP-062 Wave 1: v1-fallback-decodes 3->0,
+   v2-projection-sites 3->0, zero-caller-primitives 7->6, legacy-effect-shapes 446->438,
+   re-export-aliases 368->366)."
+  {:max-zero-caller-primitives 6
    :max-mutable-cells 247
    :max-effect-executors-broad 74
-   :max-legacy-effect-shapes 446
+   :max-legacy-effect-shapes 438
    :max-fx-op-pairs 137
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 253
-   :max-re-export-aliases 368
+   :max-re-export-aliases 366
    :max-diag-writes 744
    :max-dropped-effect-calls 16
    :max-underscore-state-keys 7
    :max-pointer-table-writers 69
    :max-cell-legacy-branches 58
-   :max-v2-projection-sites 3
-   :max-v1-fallback-decodes 3
+   :max-v2-projection-sites 0
+   :max-v1-fallback-decodes 0
    :max-unbounded-wire-decodes 50
    :max-raw-signing-calls 238
    :max-pipe-signing-strings 59
@@ -79,7 +79,6 @@
   "Declared target-architecture primitives tracked by `primitive-prod-callers`."
   {:envelope-v2-msg-id {:ns 'bitecho.rpc.envelope-v2 :names #{"envelope-v2-msg-id"}}
    :advance-hop {:ns 'bitecho.rpc.envelope-v2 :names #{"advance-hop"}}
-   :transition-peer-wire-cap {:ns 'bitecho.rpc.envelope-v2 :names #{"transition-peer-wire-cap"}}
    :tree-v1-adapter {:ns 'bitecho.storage.chunk-constants
                      :names #{"chunk-manifest-v1->tree-v1"
                               "tree-v1->chunk-manifest-v1"

@@ -1422,7 +1422,7 @@
           (reject! :payload-too-large :too-large {:size payload-size :max (min max-payload max-total)})
 
           :else
-          (let [inbound (env2/decode-inbound-wire-v1-or-v2
+          (let [inbound (env2/decode-envelope-v2-wire
                          wire-bytes
                          {:envelope-v2-read? (boolean (get state :envelope-v2-read? true))
                           :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)

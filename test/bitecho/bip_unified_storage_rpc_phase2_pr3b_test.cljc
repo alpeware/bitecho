@@ -55,7 +55,7 @@
                                    rpc-res (if ok?
                                              (rpc/make-rpc-res "req-rt" true {:cid cid :bytes raw :total-bytes (byte-len raw)} nil)
                                              (rpc/make-rpc-res "req-rt" false {} :blob-not-found))
-                                   hex-str (basalt/bytes->hex (fressian/encode-wire rpc-res))
+                                   hex-str (basalt/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))
                                    decoded (shared/decode-http-rpc-response {:status 200
                                                                              :body-map {"ok" ok?
                                                                                         "rpc_res_hex" hex-str}})]

@@ -5,6 +5,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.agent-sim :as sim]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
@@ -58,7 +59,7 @@
                       envelope (sim/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn)
                       frozen (fressian/encode-wire envelope)
                       thawed (fressian/decode-wire frozen)
-                      unwrapped (mesh/unwrap-authenticated-agent-event thawed)
+                      unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed thawed))
 
                       state (setup-test-state node-pub-hex sender-pub-hex initial-bal)
                       res (sm/handle-event state unwrapped)
@@ -86,7 +87,7 @@
                             (let [p (.getBytes (str "test-payload-" i) "UTF-8")]
                               (sim/build-gossip-envelope sender-pub-hex sender-priv-bytes p burn)))
                           (range 5))
-          unwrapped-events (mapv #(mesh/unwrap-authenticated-agent-event (fressian/encode-wire %)) envelopes)
+          unwrapped-events (mapv #(:event (env2/unwrap-authenticated-agent-event-detailed (fressian/encode-wire %))) envelopes)
           msg-ids (mapv #(get-in % [:message :message-id]) unwrapped-events)]
       ;; 5 distinct non-blank message-ids
       (is (= 5 (count (distinct msg-ids))))
@@ -127,7 +128,7 @@
       (is (= thash (account/transfer-hash signed-transfer)))
 
       ;; 1. Unpack envelope via mesh
-      (let [unwrapped (mesh/unwrap-authenticated-agent-event (fressian/encode-wire envelope))]
+      (let [unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed (fressian/encode-wire envelope)))]
         (is (some? unwrapped))
         (is (= :receive-gossip (:type unwrapped)))
 
@@ -162,7 +163,7 @@
           price 250
           epoch 5
           envelope (sim/build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch)
-          unwrapped (mesh/unwrap-authenticated-agent-event (fressian/encode-wire envelope))
+          unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed (fressian/encode-wire envelope)))
           st0 (assoc (setup-test-state node-pub-hex agent-pub-hex 10000)
                      :rotation-registry (env2-h/rot-reg-for {:pubkey-hex agent-pub-hex :privkey-bytes agent-priv-bytes}))
           res (sm/handle-event st0 unwrapped)
@@ -186,7 +187,7 @@
           pwd "agent-ice-pwd"
           envelope (sim/build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch ufrag pwd)
           frozen (fressian/encode-wire envelope)
-          unwrapped (mesh/unwrap-authenticated-agent-event frozen)]
+          unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed frozen))]
       (is (some? unwrapped))
       (is (= :register-home-set (:type unwrapped)))
       (is (= ufrag (:ice-ufrag unwrapped)))

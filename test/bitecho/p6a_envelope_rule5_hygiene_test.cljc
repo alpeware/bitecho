@@ -226,7 +226,7 @@
         (is (= :query-chain-state (get-in res [:event :type])))
         (is (vector? (:effects res)))
         (is (= (dissoc (:event res) :rng)
-               (dissoc (core-mesh/unwrap-authenticated-agent-event valid-env) :rng)))))
+               (dissoc (:event (core-mesh/unwrap-authenticated-agent-event-detailed valid-env)) :rng)))))
 
     (testing "unwrap-authenticated-agent-event-detailed rejects retired :v 1 with :diagnose and :effects"
       (let [res (core-mesh/unwrap-authenticated-agent-event-detailed v1-agent-frame)]
@@ -235,7 +235,7 @@
         (is (= :v1 (:wire-version res)))
         (is (map? (:diagnose res)))
         (is (seq (:effects res)))
-        (is (nil? (core-mesh/unwrap-authenticated-agent-event v1-agent-frame)))))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed v1-agent-frame))))))
 
     (testing "Generative R5: malformed / non-map / retired-v1 inputs never throw and always emit :diagnose + :effects"
       (let [res (tc/quick-check
@@ -251,7 +251,7 @@
                                       (map? (:diagnose out))
                                       (vector? (:effects out))
                                       (pos? (count (:effects out)))
-                                      (nil? (core-mesh/unwrap-authenticated-agent-event bad))))))]
+                                      (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad)))))))]
         (is (:pass? res) (pr-str res))))
 
     (testing "Migrated ingress callers surface :diagnose/:effects without double-decode"

@@ -11,6 +11,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node :as light-shell]
@@ -1948,7 +1949,7 @@
       (let [query-env (hub-sync/build-chain-state-query-envelope
                        user-pub user-priv
                        (assoc (env2-h/v2-cmd-opts user-priv) :nonce "nonce-abc"))
-            unwrapped (mesh/unwrap-authenticated-agent-event query-env)]
+            unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed query-env))]
         (is (some? unwrapped))
         (is (= :query-chain-state (:type unwrapped)))
         (is (= user-pub (:pubkey unwrapped)))

@@ -960,7 +960,7 @@
                                              (:privkey-bytes root)
                                              (env2-h/v2-cmd-opts (:privkey-bytes root)))
           iss-env (first (:net-envelopes r-iss))
-          iss-inner (core-mesh/unwrap-authenticated-agent-event iss-env)
+          iss-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed iss-env))
           v-after-iss (vault/issue-vault-spend-dac v-st0 iss-inner)
           ;; 2. Holder spends via vault-spend-dac
           r-spd (hub-dispatch/handle-command st-holder
@@ -972,7 +972,7 @@
                                              (:privkey-bytes holder)
                                              (env2-h/v2-cmd-opts (:privkey-bytes holder)))
           spd-env (first (:net-envelopes r-spd))
-          spd-inner (core-mesh/unwrap-authenticated-agent-event spd-env)
+          spd-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed spd-env))
           v-after-spd (vault/spend-via-vault-dac (:state v-after-iss) spd-inner)
           ;; 3. Root revokes vault-spend-dac
           r-rev (hub-dispatch/handle-command st-root
@@ -982,7 +982,7 @@
                                              (:privkey-bytes root)
                                              (env2-h/v2-cmd-opts (:privkey-bytes root)))
           rev-env (first (:net-envelopes r-rev))
-          rev-inner (core-mesh/unwrap-authenticated-agent-event rev-env)
+          rev-inner (:event (core-mesh/unwrap-authenticated-agent-event-detailed rev-env))
           v-after-rev (vault/revoke-vault-spend-dac (:state v-after-spd) rev-inner)
           ;; 4. Post-revocation spend fails closed in vault.cljc
           v-post-rev-spend (vault/spend-via-vault-dac (:state v-after-rev) (assoc spd-inner :epoch 13))]
@@ -1022,8 +1022,8 @@
                                               (env2-h/v2-cmd-opts (:privkey-bytes holder)))
             r-s2 (hub-dispatch/handle-command (:state r-s1) {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder)
                                               (env2-h/v2-cmd-opts (:privkey-bytes holder)))
-            id1 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s1))))
-            id2 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s2))))]
+            id1 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s1)))))
+            id2 (:receipt-id (:event (core-mesh/unwrap-authenticated-agent-event-detailed (first (:net-envelopes r-s2)))))]
         (is (not= id1 id2))))))
 
 (deftest bip038-gate4-n4-fail-closed-voucher-defaults-prop-test

@@ -349,7 +349,6 @@
 (def reserved-wire-formats "Alias for `core-mesh/reserved-wire-formats`." core-mesh/reserved-wire-formats)
 (def valid-agent-envelope-format? "Alias for `core-mesh/valid-agent-envelope-format?`." core-mesh/valid-agent-envelope-format?)
 (def wrap-agent-event "Alias for `core-mesh/wrap-agent-event`." core-mesh/wrap-agent-event)
-(def unwrap-authenticated-agent-event "Alias for `core-mesh/unwrap-authenticated-agent-event`." core-mesh/unwrap-authenticated-agent-event)
 (def build-initial-node-state "Alias for `core-mesh/build-initial-node-state`." core-mesh/build-initial-node-state)
 (def rebind-restored-state "Alias for `core-mesh/rebind-restored-state`." core-mesh/rebind-restored-state)
 (def validate-contagion-config "Alias for `core-mesh/validate-contagion-config`." core-mesh/validate-contagion-config)

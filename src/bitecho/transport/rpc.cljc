@@ -1766,27 +1766,14 @@
                     (select-keys rpc-res [:data :error :settlement-receipt :diagnose]))}))))
 
 (defn decode-rpc-res-wire
-  "BIP-060 W3-B/D: Decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes (or bounded N-1 `:rpc-res`
-   with a counted `:rpc-res-n1-fressian-fallback` `:diagnose`)."
+  "BIP-062 Wave 1: Strictly decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes fail-closed."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [{:keys [ok? envelope error]} (env2/decode-envelope-v2-wire raw-bytes env2/consensus-wire-decode-opts)
-          res (if (and ok? (= :rpc/reply (:t envelope)))
+    (let [{:keys [ok? envelope]} (env2/decode-envelope-v2-wire raw-bytes env2/consensus-wire-decode-opts)
+          res (when (and ok? (= :rpc/reply (:t envelope)))
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
-                         (select-keys b [:settlement-receipt :diagnose])))
-                (let [dec (fressian/decode-wire-bounded
-                           raw-bytes
-                           (assoc env2/consensus-wire-decode-opts :allow-backrefs? true :allow-scalar-backrefs-only? true))]
-                  (when (and (:ok? dec) (map? (:value dec)))
-                    (let [v (:value dec)]
-                      (assoc v :diagnose (or (:diagnose v)
-                                             {:fx/type :fx/diagnose
-                                              :code :rpc-res-n1-fressian-fallback
-                                              :reason :rpc-res-n1-fressian-fallback
-                                              :severity :info
-                                              :count 1
-                                              :v2-error error}))))))]
+                         (select-keys b [:settlement-receipt :diagnose]))))]
       (when (and (map? res) (:ok? (validate-rpc-res res))) res))))
 
 (defn try-dispatch-relay-rpc-envelope

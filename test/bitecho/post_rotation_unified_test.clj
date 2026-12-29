@@ -244,7 +244,7 @@
                                 :deps []
                                 :network-uri "devnet.bitecho.org"}
                                500))
-        gossip-msg (:message (core-mesh/unwrap-authenticated-agent-event gossip-env))
+        gossip-msg (:message (:event (core-mesh/unwrap-authenticated-agent-event-detailed gossip-env)))
         res (sm/handle-event st0 {:type :receive-gossip
                                   :message gossip-msg
                                   :sender (:ed-pub-hex alice)
@@ -593,16 +593,16 @@
                             :signer-pk (:public-key (:mldsa-kp alice))
                             :signer-sk (:private-key (:mldsa-kp alice))
                             :principal-id (:principal-id alice)}
-              unwrapped (core-mesh/unwrap-authenticated-agent-event
-                         (fressian/encode
-                          (core-mesh/wrap-agent-event
-                           (:event deliver-env)
-                           (:ed-pub-hex alice)
-                           (:private (:ed-kp alice))
-                           nil
-                           {:mldsa65-signer alice-signer
-                            :dsa-provider stub-dsa}))
-                         {:dsa-provider stub-dsa})
+              unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                 (fressian/encode
+                                  (core-mesh/wrap-agent-event
+                                   (:event deliver-env)
+                                   (:ed-pub-hex alice)
+                                   (:private (:ed-kp alice))
+                                   nil
+                                   {:mldsa65-signer alice-signer
+                                    :dsa-provider stub-dsa}))
+                                 {:dsa-provider stub-dsa}))
               tampered-bytes (fressian/encode-canonical
                               {:transfer (assoc (:transfer decoded) :amount 99999)})
               tampered-env (core-mesh/wrap-agent-event
@@ -614,9 +614,9 @@
                             nil
                             {:mldsa65-signer alice-signer
                              :dsa-provider stub-dsa})
-              unwrapped-tampered (core-mesh/unwrap-authenticated-agent-event
-                                  (fressian/encode tampered-env)
-                                  {:dsa-provider stub-dsa})]
+              unwrapped-tampered (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                          (fressian/encode tampered-env)
+                                          {:dsa-provider stub-dsa}))]
           (is (some? unwrapped) "core-mesh/unwrap-authenticated-agent-event must accept valid ML-DSA-65 :on-deliver transfer")
           (is (= :on-deliver (:type unwrapped)))
           (is (nil? unwrapped-tampered) "tampered ML-DSA-65 :on-deliver transfer must be rejected fail-closed"))))))

@@ -129,7 +129,7 @@
           req (rpc/make-rpc-req "wire-rt-1" :directory-lookup {:domain "bitecho.org" :nickname "nexus" :name "bitecho.org/nexus"})
           wrapped (env2-h/wrap-v2 req (:pub agent) (:priv agent))
           wire-req-bytes (fressian/encode-wire wrapped)
-          decoded-req (core-mesh/unwrap-authenticated-agent-event wire-req-bytes)
+          decoded-req (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-req-bytes))
           [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state)
                                          {:type :send-req :req-id "wire-rt-1" :op :directory-lookup :route :wire :now-ms 1000 :timeout-ms 5000})
           ctx {:handlers {:directory-lookup (fn [{:keys [name]}]

@@ -160,10 +160,10 @@
                                      :net-uri net-uri
                                      :dsa-provider dsa-prov}))
                       unwrapped-v2 (when (= :v2 (:wire-version wrapped-v2))
-                                     (core-mesh/unwrap-authenticated-agent-event
-                                      (:envelope wrapped-v2)
-                                      {:net-uri net-uri
-                                       :dsa-provider dsa-prov}))]
+                                     (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                              (:envelope wrapped-v2)
+                                              {:net-uri net-uri
+                                               :dsa-provider dsa-prov})))]
                   (and (true? (:ok? res))
                        (string? (:principal-id pqc-live))
                        (str/starts-with? (:principal-id pqc-live) "echp1")
@@ -211,8 +211,8 @@
                              :mldsa65-signer ln-signer
                              :net-uri net-uri
                              :dsa-provider dsa-prov})
-                   unwrapped (core-mesh/unwrap-authenticated-agent-event
-                              (:envelope wrapped) {:net-uri net-uri :dsa-provider dsa-prov})]
+                   unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                      (:envelope wrapped) {:net-uri net-uri :dsa-provider dsa-prov}))]
                (is (= :v2 (:wire-version wrapped)))
                (is (= 2 (:envelope-version unwrapped)))
                (is (= (:principal-id ln-id) (:sender unwrapped))))
@@ -467,8 +467,8 @@
                                :mldsa65-signer alice-signer
                                :net-uri net-uri
                                :dsa-provider dsa-prov}))
-          lock-unwrapped (core-mesh/unwrap-authenticated-agent-event
-                          lock-v2 {:current-epoch 10 :net-uri net-uri :dsa-provider dsa-prov})
+          lock-unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                  lock-v2 {:current-epoch 10 :net-uri net-uri :dsa-provider dsa-prov}))
           _ (is (= 2 (:envelope-version lock-unwrapped)))
           ;; Consensus state with Streamlet enabled (single-validator quorum for deterministic block finality)
           sm0 (-> (make-shadow-sm-state
@@ -516,8 +516,8 @@
                                   :mldsa65-signer bob-signer
                                   :net-uri net-uri
                                   :dsa-provider dsa-prov}))
-            claim-unwrapped (core-mesh/unwrap-authenticated-agent-event
-                             claim-v2 {:current-epoch 11 :net-uri net-uri :dsa-provider dsa-prov})
+            claim-unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                     claim-v2 {:current-epoch 11 :net-uri net-uri :dsa-provider dsa-prov}))
             sm-direct2 (:state (sm/handle-event (assoc sm-direct1 :epoch 11) claim-unwrapped))
             sz-end (cell/shadow-status-summary (:cell-shadow sm-direct2) :shadow-read-only)]
         (is (= 200 (get-in sz-mid ["totals_by_origin" "htlc"])))
@@ -565,7 +565,7 @@
                                :mldsa65-signer eph-signer
                                :net-uri net-uri
                                :dsa-provider dsa-prov}))
-          lock-u (core-mesh/unwrap-authenticated-agent-event lock-v2 {:net-uri net-uri :dsa-provider dsa-prov})
+          lock-u (:event (core-mesh/unwrap-authenticated-agent-event-detailed lock-v2 {:net-uri net-uri :dsa-provider dsa-prov}))
           ref-res (hub-dispatch/handle-command
                    (assoc ed-ln :epoch 25 :chain-epoch 25)
                    (cli/build-cmd-map "htlc-refund" ["--htlc-id" "htlc-ed-v2-1"])
@@ -579,7 +579,7 @@
                               :mldsa65-signer eph-signer
                               :net-uri net-uri
                               :dsa-provider dsa-prov}))
-          ref-u (core-mesh/unwrap-authenticated-agent-event ref-v2 {:net-uri net-uri :dsa-provider dsa-prov})
+          ref-u (:event (core-mesh/unwrap-authenticated-agent-event-detailed ref-v2 {:net-uri net-uri :dsa-provider dsa-prov}))
           sm0 (make-shadow-sm-state
                {(:pubkey-hex ed-alice) (account/map->AccountState {:balance 1000 :seq 0 :deps []})
                 (:pubkey-hex ed-bob) (account/map->AccountState {:balance 0 :seq 0 :deps []})}

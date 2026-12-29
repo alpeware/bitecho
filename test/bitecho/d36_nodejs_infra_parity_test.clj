@@ -240,7 +240,7 @@
          raw-ev {:type :signaling-burn :sender agent-pk :burn burn-amt}
          wrapped (env2-h/wrap-v2 raw-ev agent-pk agent-sk)
          wire-ev (fressian/encode-wire wrapped)
-         unwrapped (core-mesh/unwrap-authenticated-agent-event wire-ev)
+         unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-ev))
          ;; Test build-validator-chain-state-snapshot -> verify-chain-state-snapshot-signature
          nonce (str "nonce-" seed)
          snap (core-mesh/build-validator-chain-state-snapshot rebound ident agent-pk nonce)]

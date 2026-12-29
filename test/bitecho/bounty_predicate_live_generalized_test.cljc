@@ -373,8 +373,8 @@
                bad-env (update lock-env :event assoc :take-bps -5)
                wire-ok (fressian/encode-wire lock-env)
                wire-bad (fressian/encode-wire bad-env)]
-           (is (some? (mesh/unwrap-authenticated-agent-event wire-ok)))
-           (is (nil? (mesh/unwrap-authenticated-agent-event wire-bad))))))))
+           (is (some? (:event (mesh/unwrap-authenticated-agent-event-detailed wire-ok))))
+           (is (nil? (:event (mesh/unwrap-authenticated-agent-event-detailed wire-bad)))))))))
 
 #?(:clj
    (deftest generalized-bounty-cli-and-mcp-parity-test

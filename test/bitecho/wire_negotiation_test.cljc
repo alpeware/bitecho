@@ -793,7 +793,7 @@
                                        decoded (fressian/decode-wire wire-bytes)]
                                    (is (fressian/bytes? wire-bytes))
                                    (is (map? decoded))
-                                   (let [unwrapped (core-mesh/unwrap-authenticated-agent-event wire-bytes)]
+                                   (let [unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bytes))]
                                      (is (some? unwrapped))
                                      unwrapped)))
                                (:net-envelopes tf-res))

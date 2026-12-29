@@ -686,7 +686,7 @@
        (merge id {:transport :wire})
        {:send-wire-rpc! (fn [wire-bytes _req cb]
                           (let [env (fressian/decode-wire wire-bytes)
-                                unwrapped (core-mesh/unwrap-authenticated-agent-event env)]
+                                unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
                             (cb {:ok? true
                                  :rpc-res (rpc/make-rpc-res (:req-id unwrapped)
                                                             true

@@ -8236,7 +8236,7 @@
                                                {:class :standard :allow-backrefs? true})
             r-poly1 (dw (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}}))
             r-poly2 (dw (fressian/encode-canonical {:type :gossip :v 1 :payload "hi"}))
-            r-v1 (env2/decode-inbound-wire-v1-or-v2
+            r-v1 (env2/decode-envelope-v2-wire
                   (fressian/encode-canonical {:bitecho/type :rpc-req :type :rpc-req :req-id "r1" :op :chain-state :payload {}}) {})
             r-v2 (dw raw)]
         (is (:ok? (vw (assoc base :cap {:min-v 1 :max-v 2 :families #{:rpc/call}}))))
@@ -8246,69 +8246,6 @@
         (is (= [:env2-forbidden-wire-backref :env2-polyglot-rejected :env2-polyglot-rejected :env2-v1-wire-retired]
                (mapv :error [r-br r-poly1 r-poly2 r-v1])))
         (is (:ok? r-v2))))))
-
-(deftest prop-env2-pin-invariants-and-lifecycle-test
-  (let [honest (make-ed-signer "s5-honest-peer")
-        peer-root (:principal-id honest)
-        alias-reg {:aliases {(:spki-hex honest) peer-root
-                             (:raw-hex honest) peer-root
-                             "echp1rotatedprev" peer-root}}
-        inb (fn [st m] (env2/transition-peer-wire-cap st (merge {:type :inbound-frame :peer-id peer-root :generation 1} m)))]
-    (testing "Authenticate-Before-Pin: forged/unverified v2 frames NEVER poison pin table"
-      (let [res
-            (tc/quick-check
-             40
-             (prop/for-all [forged-count (gen/choose 1 20)]
-                           (let [st0 (env2/init-peer-wire-caps {:pin-enforce? true})
-                                 [st1 fx1]
-                                 (reduce (fn [[st acc] idx]
-                                           (let [[st' fx] (inb st {:wire-version :v2 :authenticated? false :epoch (+ 100 idx)})]
-                                             [st' (into acc fx)]))
-                                         [st0 []] (range forged-count))
-                                 [st2 fx2] (inb st1 {:wire-version :v1 :authenticated? true :epoch 200})]
-                             (and (nil? (env2/peer-pin-version st1 peer-root alias-reg))
-                                  (= forged-count (count (filter #(= :env2-unauthenticated-v2-ignored (:code %)) fx1)))
-                                  (not (some #(= :env2-downgrade-rejected (:code %)) fx2))
-                                  (nil? (env2/peer-pin-version st2 peer-root alias-reg))))))]
-        (is (:pass? res) (pr-str res))))
-
-    (testing "Alias-Closure: 1 authenticated v2 frame pins canonical root; v1 under ANY alias fails closed"
-      (let [st0 (env2/init-peer-wire-caps {:pin-enforce? true})
-            [st1 _] (inb st0 {:wire-version :v2 :authenticated? true :generation 2 :epoch 300 :alias-registry alias-reg})]
-        (is (= :v2 (env2/peer-pin-version st1 peer-root alias-reg)))
-        (doseq [alias-id [peer-root (:spki-hex honest) (:raw-hex honest) "echp1rotatedprev"]]
-          (let [[_ fx] (inb st1 {:peer-id alias-id :wire-version :v1 :authenticated? true :generation 2 :epoch 301 :alias-registry alias-reg})]
-            (is (some #(= :env2-downgrade-rejected (:code %)) fx)
-                (str "Alias " alias-id " MUST fail closed on v1 downgrade!"))))))
-
-    (testing "Tier A survives Sybil pin flood AND >256 Tier A fails closed (never silently demotes to Tier B)"
-      (let [st0 (first (env2/set-tier-a-peers (env2/init-peer-wire-caps {:pin-enforce? true :max-tier-b 16}) #{peer-root}))
-            [st1 _] (inb st0 {:wire-version :v2 :authenticated? true :epoch 10})
-            [st2 evict-fx]
-            (reduce (fn [[st acc] i]
-                      (let [[st' fx] (inb st {:peer-id (str "echp1sybil" i) :wire-version :v2 :authenticated? true :epoch (+ 11 i)})]
-                        [st' (into acc fx)]))
-                    [st1 []] (range 40))
-            [_ overflow-fx] (env2/set-tier-a-peers (env2/init-peer-wire-caps {}) (set (map #(str "echp1val" %) (range 260))))]
-        (is (= :v2 (env2/peer-pin-version st2 peer-root)))
-        (is (<= (count (:tier-b-pins st2)) 16))
-        (is (pos? (count (filter #(= :env2-pin-evicted (:code %)) evict-fx))))
-        (is (some #(= :env2-tier-a-capacity-exceeded (:code %)) overflow-fx))))
-
-    (testing "Rule 4 stale-generation guard and Gate G-A unconditional :v2 outbound selection"
-      (let [st0 (env2/init-peer-wire-caps {:pin-enforce? true :emit-v2? true})
-            [st1 _] (env2/transition-peer-wire-cap st0 {:type :peer-generation-advanced :peer-id peer-root :generation 5})
-            ;; Stale gen=4 authenticated v2 frame MUST be ignored and NEVER pin!
-            [st2 stale-fx] (inb st1 {:wire-version :v2 :authenticated? true :generation 4 :epoch 50})
-            ;; Fresh gen=5 pins cleanly
-            [st3 _] (inb st2 {:wire-version :v2 :authenticated? true :generation 5 :epoch 51 :cap {:min-v 1 :max-v 2}})
-            sel #(env2/select-outbound-wire-version st3 (assoc % :peer-id peer-root))]
-        (is (nil? (env2/peer-pin-version st2 peer-root)))
-        (is (some #(= :ignored-stale (:code %)) stale-fx))
-        (is (= [:v2 :v2 :v2]
-               (mapv sel [{:family :gossip/msg :subnet-subscriber-ids [peer-root "echp1stalebrowser"]}
-                          {:family :gossip/msg :subnet-subscriber-ids [peer-root]}
-                          {:family :rpc/call}])))))))
 
 (deftest s5-twelve-golden-vectors-test
   (testing "All 12 S5 Golden Vectors (GV-ENV2-01..12) pass deterministically on JVM & CLJS"
@@ -8329,11 +8266,11 @@
                       att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
                       bs (env2/canonical-envelope-v2-bytes c)
                       opts {:envelope-v2-read? true :net-uri (:net c) :enforce-dtls-attestation? true}
-                      c-ok (env2/decode-inbound-wire-v1-or-v2 bs (assoc opts :dtls-attestation att))]
+                      c-ok (env2/decode-envelope-v2-wire bs (assoc opts :dtls-attestation att))]
                   (and (= [:dtls-attested :content-addressed :session-or-offer]
                           (mapv #(get-in env2/envelope-v2-type-table [% :admission]) [:chain/consensus :cas/chunk :session/msg]))
                        (:ok? c-ok) (= att (get-in c-ok [:envelope :dtls-attestation]))
-                       (not (:ok? (env2/decode-inbound-wire-v1-or-v2 bs opts)))
+                       (not (:ok? (env2/decode-envelope-v2-wire bs opts)))
                        (every? #(:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 % {:epoch ep})) {:class :cas-chunk}))
                                [:cas/chunk :session/msg])))))
 
@@ -8350,8 +8287,9 @@
                       rr-bs (rpc/encode-rpc-res-v2-bytes (rpc/make-rpc-res rid ok? (if ok? {:h n :c big} {}) (when-not ok? :not-found)) {:op :chain-state})
                       [rr-d rr-n1-d] (mapv rpc/decode-rpc-res-wire [rr-bs (fressian/encode-wire (rpc/make-rpc-res rid true {:c big} nil))])]
                   (and (= [:rpc/call :rpc/reply] (mapv #(-> (fressian/decode-wire-bounded % fressian/default-bounded-decode-opts) :value :t) [r-bs s-bs]))
-                       (= [rid op ep "(+ 1 2)" rid ok? rid ok? rid true]
-                          [(:req-id d-r) (:op d-r) (:epoch d-r) (:expr d-r) (:req-id d-s) (:ok? d-s) (:req-id rr-d) (:ok? rr-d) (:req-id rr-n1-d) (:ok? rr-n1-d)])
+                       (= [rid op ep "(+ 1 2)" rid ok? rid ok?]
+                          [(:req-id d-r) (:op d-r) (:epoch d-r) (:expr d-r) (:req-id d-s) (:ok? d-s) (:req-id rr-d) (:ok? rr-d)])
+                       (nil? rr-n1-d)
                        (nil? (peer-rpc/decode-peer-rpc-v2-bytes (fressian/utf8->bytes (str "BPR1:" (pr-str req)))))))))
 
 (defspec ^{:doc "BIP-060 W3-C/D: Outbound DTLS peer-mesh consensus frames wrap in :v 2 :t :chain/consensus (0 PQC CPU, >64KiB & >4096-node consensus budget), dispatch cleanly with DTLS attestation, preserve N-1 raw Fressian peer compatibility (DTLS-only), and keep v1 agent ingress fail-closed."}
@@ -8370,11 +8308,11 @@
                       dec #(server-shared/decode-peer-mesh-frame %1 %2)
                       v2-dec (dec v2-bs {:dtls-attestation att})
                       n1-dec (dec raw-bs {:dtls-attestation att})
-                      agent-v1 (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical {:type :rpc-req :op :ping}))]
+                      agent-v1 (env2/decode-envelope-v2-wire (fressian/encode-canonical {:type :rpc-req :op :ping}))]
                   (and (= [2 :chain/consensus nil cas-env]
                           [(:v wrapped) (:t wrapped) (:proof wrapped) (env2/wrap-dtls-consensus-v2 cas-env)])
                        (:v2? v2-dec) (= att (get-in v2-dec [:msg :dtls-attestation])) (= ev (get-in v2-dec [:msg :body :payload]))
-                       (not (:v2? n1-dec)) (= kind (get-in n1-dec [:msg :type])) (nil? (get-in n1-dec [:msg :dtls-attestation]))
+                       (not (:v2? n1-dec)) (nil? (:msg n1-dec)) (some? (:diagnose n1-dec))
                        (every? #(nil? (:msg %)) [(dec v2-bs {}) (dec raw-bs {}) (dec (fressian/encode-wire [1 2 3]) {:dtls-attestation att})])
                        (not (:ok? agent-v1)) (= :env2-v1-wire-retired (:error agent-v1))))))
 
@@ -8473,7 +8411,7 @@
                       raw-v2 (env2/canonical-envelope-v2-bytes (:envelope signed))
                       fwd (server-shared/resolve-forwarded-gossip-wire-bytes
                            :gossip/msg raw-v2 {:type :receive-gossip :subnet-id "global" :message payload})
-                      dec-fwd (env2/decode-inbound-wire-v1-or-v2 fwd {:envelope-v2-read? true :net-uri env2/default-net-uri})
+                      dec-fwd (env2/decode-envelope-v2-wire fwd {:envelope-v2-read? true :net-uri env2/default-net-uri})
                       ;; H3.1: session RPC-like decode failure emits counted :session-rpc-decode-failed
                       kp-a (crypto/generate-keypair "h3-alice")
                       kp-b (crypto/generate-keypair "h3-bob")
@@ -8509,8 +8447,10 @@
                        (empty? (get-in sess-res [:state :inbox]))
                        (= 1 (long (get-in sess-res [:state :diagnostics :session-rpc-decode-failed] 0)))
                        (some #(= :session-rpc-decode-failed (:code %)) (:effects sess-res))
-                       (= :peer-mesh-n1-fressian-fallback (get-in dtls-res [:diagnose :code]))
-                       (= :rpc-res-n1-fressian-fallback (get-in rpc-res [:diagnose :code]))
+                       (false? (:v2? dtls-res))
+                       (nil? (:msg dtls-res))
+                       (= :env2-v1-wire-retired (get-in dtls-res [:diagnose :code]))
+                       (nil? rpc-res)
                        (>= (long (:diag-callback-errors kex-res 0)) 1)
                        (some #(= :on-diagnose-handler-threw (:code %)) (:diagnostics kex-res))))))
 
@@ -9321,3 +9261,67 @@
                        (empty? @sent) (= 1 (get-in exec-res [:summary :aborted-sends]))
                        (nil? (get-in @ka [:ephemeral :pending-vote-barrier]))
                        (= 1 (long (or (get-in @ka [:ephemeral :kernel/generations [p1a-genesis-cid :chain]]) 1)))))))
+
+(defspec ^{:doc "BIP-062 Wave 1 Strict TDD: Strict Envelope v2 wire decoding rejects raw v1 maps and Fressian priority-cache backref frames fail-closed across decode-peer-mesh-frame and decode-rpc-res-wire with counted diagnostics and NEVER falls back to v1 decoding."}
+  prop-bip062-wave1-strict-v2-wire-rejects-v1-and-backrefs 30
+  (prop/for-all [req-id (gen/not-empty gen/string-alphanumeric)
+                 k-rep (gen/not-empty gen/string-alphanumeric)
+                 n (gen/choose 1 100)]
+                (let [dtls-att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey "aa" :dtls-version "DTLSv1.3" :peer-id "peer-v1-test" :generation 1})
+                      ;; Raw v1 peer message encoded with canonical Fressian and with standard backref Fressian
+                      v1-peer-msg {:type :keepalive :nonce req-id :k1 k-rep :k2 k-rep :seq n}
+                      v1-peer-canon (fressian/encode-canonical v1-peer-msg)
+                      v1-peer-backref (fressian/write-standard-fressian v1-peer-msg)
+                      pm-canon (server-shared/decode-peer-mesh-frame v1-peer-canon {:dtls-attestation dtls-att})
+                      pm-backref (server-shared/decode-peer-mesh-frame v1-peer-backref {:dtls-attestation dtls-att})
+                      ;; Raw v1 :rpc-res encoded with canonical Fressian and with standard backref Fressian
+                      v1-rpc-res (rpc/make-rpc-res req-id true {:a k-rep :b k-rep :n n} nil)
+                      v1-rpc-canon (fressian/encode-canonical v1-rpc-res)
+                      v1-rpc-backref (fressian/write-standard-fressian v1-rpc-res)
+                      rpc-canon (rpc/decode-rpc-res-wire v1-rpc-canon)
+                      rpc-backref (rpc/decode-rpc-res-wire v1-rpc-backref)
+                      ;; Strict v2 :rpc/reply MUST still succeed
+                      v2-rpc-bytes (rpc/encode-rpc-res-v2-bytes v1-rpc-res)
+                      rpc-v2 (rpc/decode-rpc-res-wire v2-rpc-bytes)]
+                  (and (false? (:v2? pm-canon))
+                       (nil? (:msg pm-canon))
+                       (not= :peer-mesh-n1-fressian-fallback (get-in pm-canon [:diagnose :code]))
+                       (some? (get-in pm-canon [:dec-res :diagnose]))
+                       (false? (:v2? pm-backref))
+                       (nil? (:msg pm-backref))
+                       (not= :peer-mesh-n1-fressian-fallback (get-in pm-backref [:diagnose :code]))
+                       (some? (get-in pm-backref [:dec-res :diagnose]))
+                       (nil? rpc-canon)
+                       (nil? rpc-backref)
+                       (map? rpc-v2)
+                       (= req-id (:req-id rpc-v2))
+                       (true? (:ok? rpc-v2))))))
+
+(defspec ^{:doc "BIP-062 Wave 1 Strict TDD: fressian/decode-wire-strict rejects priority-cache backref wire frames fail-closed while roundtripping canonical encode-wire frames."}
+  prop-bip062-wave1-decode-wire-strict-zero-backrefs 30
+  (prop/for-all [s (gen/not-empty gen/string-alphanumeric)
+                 n (gen/choose 1 100)]
+                (let [payload {:type :gossip :items (vec (repeat 4 {:k s :n n}))}
+                      canon-wire (fressian/encode-wire payload)
+                      backref-wire (fressian/write-standard-fressian payload)
+                      backref-rejected? (try
+                                          (fressian/decode-wire-strict backref-wire)
+                                          false
+                                          (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) e
+                                            (= :env2-forbidden-wire-backref (:reason (ex-data e)))))]
+                  (and (= payload (fressian/decode-wire-strict canon-wire))
+                       backref-rejected?))))
+
+(defspec ^{:doc "BIP-062 Wave 1 Strict TDD: env2/decode-envelope-v2-wire rejects arbitrary non-v2 maps and bytes fail-closed with :env2-v1-wire-retired and a counted :fx/diagnose effect."}
+  prop-bip062-wave1-decode-envelope-v2-rejects-non-v2-fail-closed 30
+  (prop/for-all [ev-type (gen/elements [:rpc-req :rpc-res :broadcast :keepalive :vote :checkpoint-response])
+                 id (gen/not-empty gen/string-alphanumeric)]
+                (let [m {:type ev-type :id id}
+                      r-map (env2/decode-envelope-v2-wire m {})
+                      r-bytes (env2/decode-envelope-v2-wire (fressian/encode-canonical m) {})]
+                  (and (false? (:ok? r-map))
+                       (= :env2-v1-wire-retired (:error r-map))
+                       (some #(= :env2-v1-wire-retired (:code %)) (:effects r-map))
+                       (false? (:ok? r-bytes))
+                       (= :env2-v1-wire-retired (:error r-bytes))
+                       (some #(= :env2-v1-wire-retired (:code %)) (:effects r-bytes))))))

@@ -713,7 +713,7 @@
                                              :net-uri env2/default-net-uri
                                              :mldsa65-signer mldsa-signer})
                                    wire-bytes (fressian/encode-wire wrapped)
-                                   v2-opts {:verify-v2-fn #(env2/decode-inbound-wire-v1-or-v2 % {:net-uri env2/default-net-uri})}
+                                   v2-opts {:verify-v2-fn #(env2/decode-envelope-v2-wire % {:net-uri env2/default-net-uri})}
                                    ok-bytes (relay/extract-authenticated-relay-send-source wire-bytes ip v2-opts)
                                    ok-map (relay/extract-authenticated-relay-send-source wrapped ip v2-opts)
                                    forged-map (relay/extract-authenticated-relay-send-source
@@ -2217,7 +2217,7 @@
       (let [att0 (env2/make-dtls-attestation
                   {:peer-fp "00:11:22:33" :peer-pubkey "aa" :dtls-version "DTLSv1.3"
                    :dtls-group "X25519MLKEM768" :generation 1 :term 0})
-            res (env2/decode-inbound-wire-v1-or-v2
+            res (env2/decode-envelope-v2-wire
                  wire-bytes
                  {:envelope-v2-read? true
                   :expected-net env2/default-net-uri
@@ -2231,7 +2231,7 @@
       (let [att1 (env2/make-dtls-attestation
                   {:peer-fp "00:11:22:33" :peer-pubkey "aa" :dtls-version "DTLSv1.3"
                    :dtls-group "X25519MLKEM768" :generation 1 :term 1})
-            res (env2/decode-inbound-wire-v1-or-v2
+            res (env2/decode-envelope-v2-wire
                  wire-bytes
                  {:envelope-v2-read? true
                   :expected-net env2/default-net-uri
@@ -2245,7 +2245,7 @@
         (let [att-bad (env2/make-dtls-attestation
                        {:peer-fp "00:11:22:33" :peer-pubkey "aa" :dtls-version "DTLSv1.3"
                         :dtls-group "X25519MLKEM768" :generation 1 :term bad-term})
-              res (env2/decode-inbound-wire-v1-or-v2
+              res (env2/decode-envelope-v2-wire
                    wire-bytes
                    {:envelope-v2-read? true
                     :expected-net env2/default-net-uri
@@ -4613,17 +4613,10 @@
                                      (ln-shared/record-peer-env2-capability! st-atom url true))
                                    (cb statusz)))
                       fired? (ln-shared/maybe-probe-relay-env2-cap! st-atom cli-opts rurl 1000000 probe-fn)
-                      fired2? (ln-shared/maybe-probe-relay-env2-cap! st-atom cli-opts rurl 1005000 probe-fn)
-                      norm-key (ln-shared/normalize-env2-peer-key rurl)
-                      sel (env2/select-outbound-wire-version
-                           (or (:env2-state @st-atom) {})
-                           {:family :gossip/msg
-                            :peer-id norm-key
-                            :subnet-subscriber-ids [norm-key]})]
+                      fired2? (ln-shared/maybe-probe-relay-env2-cap! st-atom cli-opts rurl 1005000 probe-fn)]
                   (and fired?
                        (not fired2?)
-                       (= 1 @probe-calls)
-                       (= :v2 sel)))))
+                       (= 1 @probe-calls)))))
 
 (deftest ^:fast unwrap-server-agent-event-rejects-v1-retired-test
   (testing "Gate G-A: unwrap-server-agent-event-and-track rejects :v 1 agent wire frames with :env2-v1-wire-retired"
@@ -4659,7 +4652,7 @@
           base-state {:pubkey pub-hex
                       :epoch 358900
                       :envelope-v2-emit? true
-                      :env2-state (env2/init-peer-wire-caps {:emit-v2? true})
+                      :env2-state {}
                       :diagnostics {}}]
       (let [st-atom (atom base-state)
             resp-box (atom nil)
@@ -4834,30 +4827,6 @@
       (is (= 2 (get sz "env2_rx_count")))
       (is (= 1 (get sz "env2_rejected_count")))
       (is (= 1 (get sz "env2_v1_wire_retired_count"))))))
-
-(deftest g2-sim-1-production-scale-tier-ab-saturation-test
-  (testing "Production-scale Tier A (256) + Tier B (4,096) flood (4,500 ephemeral peers): Tier A never evicted, Tier B strictly <= 4,096, order bijection holds"
-    (let [tier-a (mapv #(str "echp1val" (+ 1000 %) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") (range 256))
-          st0 (first (env2/set-tier-a-peers
-                      (env2/init-peer-wire-caps {:pin-enforce? true})
-                      tier-a))
-          st1 (reduce (fn [s p]
-                        (first (env2/transition-peer-wire-cap
-                                s {:type :inbound-frame :peer-id p :wire-version :v2 :authenticated? true
-                                   :epoch 1000})))
-                      st0 tier-a)
-          st2 (reduce (fn [s i]
-                        (first (env2/transition-peer-wire-cap
-                                s {:type :inbound-frame
-                                   :peer-id (str "echp1eph" (+ 10000 i) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-                                   :wire-version :v2 :authenticated? true
-                                   :epoch 1001})))
-                      st1 (range 4500))]
-      (is (= 256 (count (:tier-a-pins st2))))
-      (is (= 4096 (count (:tier-b-pins st2))))
-      (is (= 4096 (count (:tier-b-order st2))))
-      (is (= (set (:tier-b-order st2)) (set (keys (:tier-b-pins st2)))))
-      (is (every? #(= :v2 (env2/peer-pin-version st2 % nil)) tier-a)))))
 
 ;; Graduated from test/bitecho/wave46_gate3_pin_enforce_wiring_test.cljc (Wave 9B)
 
@@ -5175,29 +5144,11 @@
 
 (def ^:private wave49-gen-peer-id (gen/fmap #(str "echp1" %) gen-hex-32))
 
-(defspec ^{:doc "Gate G-A: select-outbound-wire-version unconditionally selects :v2 with zero :v1 fallback."}
-  prop-wave49-unconditional-v2-emission-no-v1-fallback 50
-  (prop/for-all [pid wave49-gen-peer-id
-                 fam (gen/elements [:rpc/call :rpc/reply :gossip/msg :direct/msg :cas/chunk])]
-                (let [st-on (env2/init-peer-wire-caps {:emit-v2? true})
-                      st-def (env2/init-peer-wire-caps {})]
-                  (and
-                   (= :v2 (env2/select-outbound-wire-version st-on {:family fam :peer-id pid}))
-                   (= :v2 (env2/select-outbound-wire-version st-on {:family :gossip/msg :subnet-subscriber-ids []}))
-                   (= :v2 (env2/select-outbound-wire-version st-on {:family :rpc/call :peer-id "https://ns1.bitecho.org"}))
-                   (= :v2 (env2/select-outbound-wire-version st-def {:family fam :peer-id pid}))))))
-
-(defspec ^{:doc "Gate G-A: D5 mixed-subnet :v1 gossip exemption is deleted; :v1 gossip strictly rejects across core & server."}
+(defspec ^{:doc "Gate G-A: D5 mixed-subnet :v1 gossip exemption is deleted; :v1 gossip strictly rejects across server."}
   prop-wave49-d5-mixed-subnet-gossip-deleted-and-strictly-rejected 40
   (prop/for-all [pid wave49-gen-peer-id
                  ep (gen/choose 100 500000)]
-                (let [st0 (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true})
-                      [st1 _] (env2/transition-peer-wire-cap
-                               st0 {:type :inbound-frame :peer-id pid :wire-version :v2 :authenticated? true :epoch ep})
-                      [_ fx-cap] (env2/transition-peer-wire-cap
-                                  st1 {:type :inbound-frame :peer-id pid :wire-version :v1 :authenticated? true
-                                       :epoch (inc ep) :v1-mixed-subnet-gossip? true})
-                      srv0 (server-shared/record-server-env2-metric
+                (let [srv0 (server-shared/record-server-env2-metric
                             (server-shared/init-server-env2-metrics)
                             {:type :rx-v2 :peer-id pid :authenticated? true}
                             {:epoch ep})
@@ -5206,8 +5157,6 @@
                             {:type :rx-v1 :peer-id pid :authenticated? true :v1-mixed-subnet-gossip? true :event-type :broadcast}
                             {:epoch (inc ep)})]
                   (and
-                   (some #(= :env2-downgrade-rejected (:code %)) fx-cap)
-                   (not (some #(= :env2-mixed-subnet-v1-gossip-allowed (:code %)) fx-cap))
                    (true? (:downgrade-rejected? srv1))
                    (= :env2-v1-wire-retired (get-in srv1 [:downgrade-diag :reason]))))))
 
@@ -5215,13 +5164,9 @@
   prop-wave49-pin-enforce-rejects-unpinned-v1-wire-retired 40
   (prop/for-all [pid wave49-gen-peer-id
                  ep (gen/choose 100 500000)]
-                (let [st-enf (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true})
-                      [_ fx-enf] (env2/transition-peer-wire-cap
-                                  st-enf {:type :inbound-frame :peer-id pid :wire-version :v1 :authenticated? true :epoch ep})
-                      dec-enf (env2/decode-inbound-wire-v1-or-v2
+                (let [dec-enf (env2/decode-envelope-v2-wire
                                {:type :broadcast :subnet-id "bitecho.org/dev" :from pid}
-                               {:pin-state st-enf :pin-enforce? true :epoch ep
-                                :v1-authenticated-sender pid})
+                               {:epoch ep})
                       srv-enf (server-shared/record-server-env2-metric-detailed
                                (server-shared/init-server-env2-metrics)
                                {:type :rx-v1 :peer-id pid :authenticated? true :event-type :rpc-req}
@@ -5230,7 +5175,6 @@
                       br-enf (browser/record-browser-inbound-env2-event
                               br-node {:type :broadcast :sender pid} :v1 nil {:authenticated? true})]
                   (and
-                   (some #(= :env2-v1-wire-retired (:code %)) fx-enf)
                    (false? (:ok? dec-enf))
                    (= :env2-v1-wire-retired (:error dec-enf))
                    (true? (:downgrade-rejected? srv-enf))
@@ -7021,11 +6965,11 @@
                                                    :generation 1
                                                    :term 7})]
     (testing "Unsigned :chain/consensus with unenforced DTLS attestation (missing :term or :enforce-dtls-attestation?) fails closed with counted :diagnose"
-      (let [r1 (env2/decode-inbound-wire-v1-or-v2
+      (let [r1 (env2/decode-envelope-v2-wire
                 unsigned-cons {:envelope-v2-read? true :dtls-attestation att-no-term})
-            r2 (env2/decode-inbound-wire-v1-or-v2
+            r2 (env2/decode-envelope-v2-wire
                 unsigned-cons {:envelope-v2-read? true :dtls-attestation att-with-term})
-            r3 (env2/decode-inbound-wire-v1-or-v2
+            r3 (env2/decode-envelope-v2-wire
                 unsigned-cons {:envelope-v2-read? true :enforce-dtls-attestation? true :dtls-attestation att-no-term})]
         (is (false? (:ok? r1)))
         (is (= :env2-consensus-unverified (:error r1)))
@@ -7036,7 +6980,7 @@
         (is (= :env2-consensus-unverified (:error r3)))))
 
     (testing "Unsigned :chain/consensus with :enforce-dtls-attestation? true AND integer :term verifies cleanly"
-      (let [r-att (env2/decode-inbound-wire-v1-or-v2
+      (let [r-att (env2/decode-envelope-v2-wire
                    unsigned-cons {:envelope-v2-read? true
                                   :enforce-dtls-attestation? true
                                   :dtls-attestation att-with-term})]
@@ -7060,7 +7004,7 @@
                                :target-cid "0000000000000000000000000000000000000000000000000000000000000001"}}
           signed-rec (:envelope (env2/sign-envelope-v2 unsigned-rec test-mldsa-signer {}))
           wire-bytes (core-mesh/encode-agent-envelope-wire signed-rec)
-          d-res (env2/decode-inbound-wire-v1-or-v2 wire-bytes {:envelope-v2-read? true})
+          d-res (env2/decode-envelope-v2-wire wire-bytes {:envelope-v2-read? true})
           u-res (server-shared/unwrap-server-agent-event-and-track
                  wire-bytes (server-shared/build-agent-unwrap-opts {:envelope-v2-read? true}))
           m1 (server-shared/record-server-env2-metric
@@ -7284,7 +7228,7 @@
       (is (= :v2 (:wire-version wrapped)) (pr-str wrapped))
       (is (= :gossip/msg (:family wrapped)))
       (let [wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
-            unwrapped (core-mesh/unwrap-authenticated-agent-event wire-bs {:envelope-v2-read? true :channel :http})]
+            unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bs {:envelope-v2-read? true :channel :http}))]
         (is (map? unwrapped))
         (is (= :receive-gossip (:type unwrapped)))
         (is (= 2 (:envelope-version unwrapped)))
@@ -7314,7 +7258,7 @@
                                          :env2-state {:peer-caps {"https://ns1.bitecho.org/relay/v1" {:min-v 1 :max-v 2}}}
                                          :epoch 346850})
                                wire-bs (core-mesh/encode-agent-envelope-wire (:envelope wrapped))
-                               unwrapped (core-mesh/unwrap-authenticated-agent-event wire-bs {:envelope-v2-read? true :channel :http})]
+                               unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bs {:envelope-v2-read? true :channel :http}))]
                            (and (= :v2 (:wire-version wrapped))
                                 (= :receive-gossip (:type unwrapped))
                                 (= sub (:subnet-id unwrapped))
@@ -7795,7 +7739,6 @@
                       srv-wrap (server-shared/build-server-env2-wrap-opts {:cfg {}})
                       br-pol (browser/resolve-browser-env2-policy {:light-state {}})
                       br-wrap (browser/build-browser-env2-opts {:light-state {}})
-                      cap-st (env2/init-peer-wire-caps {})
                       ln-wrap (ln-shared/build-outbound-env2-opts {} nil nil)
                       sec-wire (flags/security-flags->wire (flags/build-security-flags-echo {}))
                       boot-res (light-rt/hydrate-startup-state
@@ -7833,9 +7776,6 @@
                    (true? (:envelope-v2-pin-enforce? br-pol))
                    (= "enforcing" (:env2-pin-status br-pol))
                    (true? (:envelope-v2-emit? br-wrap))
-                   (true? (:read-v2? cap-st))
-                   (true? (:emit-v2? cap-st))
-                   (true? (:pin-enforce? cap-st))
                    (true? (:envelope-v2-emit? ln-wrap))
                    (true? (get sec-wire "env2_read"))
                    (true? (get sec-wire "env2_emit"))
@@ -7893,10 +7833,10 @@
                 (let [v1-env (make-fake-v1-agent-envelope pk ev-type req-id)
                       v1-bytes (fressian/encode-canonical v1-env)
                       ;; 1. rpc/envelope_v2
-                      e2-bytes-res (env2/decode-inbound-wire-v1-or-v2 v1-bytes {})
-                      e2-map-res (env2/decode-inbound-wire-v1-or-v2 v1-env {})
+                      e2-bytes-res (env2/decode-envelope-v2-wire v1-bytes {})
+                      e2-map-res (env2/decode-envelope-v2-wire v1-env {})
                       ;; 2. core/mesh
-                      mesh-res (core-mesh/unwrap-authenticated-agent-event v1-bytes)
+                      mesh-res (:event (core-mesh/unwrap-authenticated-agent-event-detailed v1-bytes))
                       ;; 3. hub/wire_ingress
                       wi-det (hub-wire/unwrap-wire-message-detailed v1-bytes)
                       wi-res (env2-h/native->compat
@@ -7913,17 +7853,14 @@
                       br-in (browser/record-browser-inbound-env2-event
                              {:light-state {:diagnostics {}}} v1-env :v1 nil {:authenticated? true})
                       ;; 6. Non-agent protocol payloads rejected fail-closed on strict v2 decode-inbound-wire-v1-or-v2
-                      snap-res (env2/decode-inbound-wire-v1-or-v2
+                      snap-res (env2/decode-envelope-v2-wire
                                 (fressian/encode-canonical {:type :chain-state-snapshot :epoch 10 :state-root pk}) {})
-                      chunk-res (env2/decode-inbound-wire-v1-or-v2
+                      chunk-res (env2/decode-envelope-v2-wire
                                  (fressian/encode-canonical {:type :chunk :cid pk :offset 0}) {})
-                      cons-res (env2/decode-inbound-wire-v1-or-v2
+                      cons-res (env2/decode-envelope-v2-wire
                                 (fressian/encode-canonical {:type :vote :epoch 10 :view 1 :block-cid pk}) {})
-                      ctrl-res (env2/decode-inbound-wire-v1-or-v2
-                                (fressian/encode-canonical {:type :keepalive}) {})
-                      ;; 7. Internal converters preserved
-                      req-v1 {:bitecho/type :rpc-req :type :rpc-req :req-id req-id :op :chain-state :payload {}}
-                      res-v1 {:bitecho/type :rpc-res :type :rpc-res :req-id req-id :op :chain-state :ok? true :data {}}]
+                      ctrl-res (env2/decode-envelope-v2-wire
+                                (fressian/encode-canonical {:type :keepalive}) {})]
                   (and
                    ;; 1. rpc/envelope_v2
                    (false? (:ok? e2-bytes-res))
@@ -7952,15 +7889,11 @@
                    (true? (:last-env2-downgrade-rejected? br-in))
                    (= :env2-v1-wire-retired (:last-env2-downgrade-reason br-in))
                    (= 1 (long (get-in br-in [:light-state :diagnostics :env2-rejected-count] 0)))
-                   ;; 6. BIP-060 Wave 3A: strict v2 decode-inbound-wire-v1-or-v2 rejects all non-v2 frames fail-closed
+                   ;; 6. BIP-062 Wave 1: strict v2 decode-envelope-v2-wire rejects all non-v2 frames fail-closed
                    (= :env2-v1-wire-retired (:error snap-res))
                    (= :env2-v1-wire-retired (:error chunk-res))
                    (= :env2-v1-wire-retired (:error cons-res))
-                   (= :env2-v1-wire-retired (:error ctrl-res))
-                   ;; 7. Internal converters preserved
-                   (= req-v1 (env2/internal-call->v1-req (env2/v1-req->internal-call req-v1)))
-                   (= res-v1 (env2/internal-reply->v1-res (env2/v1-res->internal-reply res-v1)))
-                   (:ok? (env2/v1-event->envelope-v2 req-v1))))))
+                   (= :env2-v1-wire-retired (:error ctrl-res))))))
 
 (defspec ^{:doc "Gate G-A (e): Outbound agent wrapping fails closed when PQC signer is missing or non-PQC (NEVER falls back to :v 1), and succeeds with :v 2 when ML-DSA-65 signer is present."}
   prop-gate-a-outbound-fails-closed-without-pqc-signer 25
@@ -7972,7 +7905,7 @@
                       ml-signer (make-mldsa-signer (str "ga-ml-" seed-suffix))
                       req {:bitecho/type :rpc-req :type :rpc-req :req-id req-id :op :chain-state :payload {:local-only? true}}
                       ;; Missing signer -> fail closed everywhere!
-                      e2-miss (env2/maybe-wrap-outbound-envelope-v2 req nil {})
+                      e2-miss (env2/wrap-agent-event-detailed req ed-pub ed-priv nil {})
                       mesh-miss (core-mesh/wrap-agent-event-detailed req ed-pub ed-priv nil {})
                       mesh-simple-miss (core-mesh/wrap-agent-event req ed-pub ed-priv)
                       srv-miss (server-shared/wrap-server-agent-event-and-track req ed-pub ed-priv nil {:envelope-v2-emit? true})
@@ -7991,8 +7924,8 @@
                       ;; With valid ML-DSA-65 signer -> :v 2 succeeds!
                       mesh-ok (core-mesh/wrap-agent-event-detailed req ed-pub ed-priv nil {:mldsa65-signer ml-signer})
                       unwrapped-ok (when (:envelope mesh-ok)
-                                     (core-mesh/unwrap-authenticated-agent-event
-                                      (core-mesh/encode-agent-envelope-wire (:envelope mesh-ok))))]
+                                     (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                              (core-mesh/encode-agent-envelope-wire (:envelope mesh-ok)))))]
                   (and
                    ;; Fail closed, NEVER :v1 fallback
                    (false? (:ok? e2-miss))
@@ -8070,8 +8003,8 @@
                               :mldsa65-privkey-bytes (:mldsa65-privkey-bytes payer)}
                       wrap-and-unwrap (fn [ev]
                                         (let [w (core-mesh/wrap-agent-event-detailed ev nil nil nil {:mldsa65-signer payer})]
-                                          (core-mesh/unwrap-authenticated-agent-event
-                                           (core-mesh/encode-agent-envelope-wire (:envelope w)))))
+                                          (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                                                   (core-mesh/encode-agent-envelope-wire (:envelope w))))))
                       dh (crypto/sha256-hex (fressian/utf8->bytes (str "deliv-" suffix "-" ep)))
                       ;; 1. :settle-intent
                       settle-ev (hub-econ/attach-event-principal-proof
@@ -8186,7 +8119,7 @@
                 cmd-opts)
           v2-env (first (:net-envelopes hres))
           wire-bytes (core-mesh/encode-agent-envelope-wire v2-env)
-          unwrapped (core-mesh/unwrap-authenticated-agent-event wire-bytes)
+          unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed wire-bytes))
           ;; Validator has NO :network-genesis-cid in config (live devnet config.edn) + cell-shadow read-only enabled
           sm0 (-> (sm/init-state [] "node-0")
                   (assoc :epoch ep
@@ -8226,7 +8159,7 @@
                               :epoch 42
                               :finalized-epoch 42
                               :subnet-id "bitecho.org/dev"
-                              :env2-state (env2/init-peer-wire-caps)}}
+                              :env2-state {}}}
           base-opts {:pubkey-hex ed-hex
                      :privkey-bytes (:private-key ed)
                      :relay-url "https://bitecho.org"
@@ -8242,7 +8175,7 @@
                :payload {:cid cid :offset 0 :length 1024}}
           built (ln-shared/build-signed-storage-rpc-envelope req rpc-opts)
           unwrapped (when (:ok? built)
-                      (core-mesh/unwrap-authenticated-agent-event (:wire-bytes built)))]
+                      (:event (core-mesh/unwrap-authenticated-agent-event-detailed (:wire-bytes built))))]
       (is (true? (:envelope-v2-emit? rpc-opts)))
       (is (true? (:envelope-v2-read? rpc-opts)))
       (is (true? (:envelope-v2-pin-enforce? rpc-opts)))

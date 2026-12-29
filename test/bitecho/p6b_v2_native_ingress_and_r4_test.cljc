@@ -199,7 +199,7 @@
                                :from (:principal-id signer) :to {:kind :validator :id "ns1"}
                                :cap {:min-v 1 :max-v 2}
                                :body {:id "p6b-rpc-1" :op :chain-state :payload {:local-only? true}}})
-            dec (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical rpc-env) {:net-uri env2/default-net-uri})]
+            dec (env2/decode-envelope-v2-wire (fressian/encode-canonical rpc-env) {:net-uri env2/default-net-uri})]
         (is (true? (:ok? dec)))
         (is (= 2 (:wire-version dec)))
         (is (= :rpc/call (:type dec)))
@@ -246,7 +246,7 @@
                                  :from (:principal-id signer) :to {:kind :peer :id "peer-1"}
                                  :cap {:min-v 1 :max-v 2}
                                  :body {:session-id "s1" :counter 1 :kind :offer :ciphertext (det-bytes 9 16)}})
-            dec-good (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical good-sess) {:net-uri env2/default-net-uri})
+            dec-good (env2/decode-envelope-v2-wire (fressian/encode-canonical good-sess) {:net-uri env2/default-net-uri})
             bad-sess {:v 2 :t :session/msg :id "p6b-s-2" :net env2/default-net-uri
                       :from (:principal-id signer) :to {:kind :peer :id "peer-1"}
                       :cap {:min-v 1 :max-v 2}

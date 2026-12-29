@@ -76,43 +76,6 @@
      :rot-reg rot-reg}))
 
 ;; =============================================================================
-;; 1. G2-SIM-1: Tier A/B Saturation Bounds & Unconditional :v 2 (Gate G-A)
-;; =============================================================================
-
-(defspec ^{:doc "G2-SIM-1 (Gate G-A): Tier A/B FIFO saturation invariants under env2/transition-peer-wire-cap."}
-  prop-g2-sim-1-ttl-unpin-and-tier-ab-saturation 30
-  (prop/for-all [start-ep (gen/choose 100 5000)
-                 n-tier-a (gen/choose 2 6)
-                 n-tier-b (gen/choose 10 24)]
-                (let [max-b 8
-                      tier-a-ids (mapv #(str "echp1tiera" % "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") (range n-tier-a))
-                      st0 (first (env2/set-tier-a-peers
-                                  (env2/init-peer-wire-caps {:pin-enforce? true
-                                                             :max-tier-a 16
-                                                             :max-tier-b max-b})
-                                  tier-a-ids))
-                      st-a (reduce (fn [s p]
-                                     (first (env2/transition-peer-wire-cap
-                                             s {:type :inbound-frame :peer-id p :wire-version :v2
-                                                :authenticated? true :epoch start-ep})))
-                                   st0
-                                   tier-a-ids)
-                      st-sat (reduce (fn [s i]
-                                       (first (env2/transition-peer-wire-cap
-                                               s {:type :inbound-frame
-                                                  :peer-id (str "echp1ephem" i "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-                                                  :wire-version :v2 :authenticated? true
-                                                  :epoch (inc start-ep)})))
-                                     st-a
-                                     (range n-tier-b))
-                      all-tier-a-kept? (every? #(= :v2 (env2/peer-pin-version st-sat % nil)) tier-a-ids)
-                      tier-b-bounded? (<= (count (:tier-b-pins st-sat)) max-b)
-                      tier-b-order-bijection? (= (set (:tier-b-order st-sat)) (set (keys (:tier-b-pins st-sat))))]
-                  (and all-tier-a-kept?
-                       tier-b-bounded?
-                       tier-b-order-bijection?))))
-
-;; =============================================================================
 ;; 2. Gate G-A: Unconditional :v 1 Rejection Across Server, Light-Node & Browser
 ;; =============================================================================
 
@@ -137,23 +100,6 @@
                        (= 1 (get s2 "env2_rx_count"))
                        (= 1 (get s2 "env2_rejected_count"))
                        (= 1 (get s2 "env2_v1_wire_retired_count"))))))
-
-(defspec ^{:doc "Gate G-A: ALL :v1 frames (gossip AND unicast) strictly reject with :env2-downgrade-rejected or :env2-v1-wire-retired."}
-  prop-finding-b-d5-mixed-subnet-gossip-vs-unicast-pin 25
-  (prop/for-all [seed-n (gen/choose 1 10000)]
-                (let [{:keys [ed-spki v1-pid rot-reg]} (make-rotated-identity (str "fb-" seed-n))
-                      st0 (env2/init-peer-wire-caps {:pin-enforce? true})
-                      [st1 _] (env2/transition-peer-wire-cap
-                               st0 {:type :inbound-frame :peer-id v1-pid :wire-version :v2 :authenticated? true
-                                    :epoch 500 :alias-registry rot-reg})
-                      [_ fx-enf-gossip] (env2/transition-peer-wire-cap
-                                         st1 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
-                                              :authenticated? true :epoch 501 :alias-registry rot-reg})
-                      [_ fx-enf-unicast] (env2/transition-peer-wire-cap
-                                          st1 {:type :inbound-frame :peer-id ed-spki :wire-version :v1
-                                               :authenticated? true :epoch 501 :alias-registry rot-reg})]
-                  (and (some #(= :env2-downgrade-rejected (:code %)) fx-enf-gossip)
-                       (some #(= :env2-downgrade-rejected (:code %)) fx-enf-unicast)))))
 
 (deftest g2-sim-2-cross-shell-findings-a-and-b-parity-test
   (let [{:keys [ed-spki rot-reg]} (make-rotated-identity "g2-sim-2-cross-shell")
@@ -211,8 +157,7 @@
   prop-finding-c-generic-agent-event-v2-roundtrip-and-fail-closed 20
   (let [dsa @finding-c-test-mldsa-kp
         relay-url "https://ns1.bitecho.org/relay/v1"
-        e2-st (assoc-in (env2/init-peer-wire-caps {:emit-v2? true})
-                        [:peer-caps relay-url] {:min-v 1 :max-v 2})]
+        e2-st {:peer-caps {relay-url {:min-v 1 :max-v 2}}}]
     (prop/for-all
      [ev-type (gen/elements [:register-home-set :query-chain-state :artifact-blob-chunk-req
                              :principal-rotate :submit-vouchers :lock-intent :release-intent
@@ -235,11 +180,11 @@
                       :epoch epoch}
            w-res (core-mesh/wrap-agent-event-detailed ev ed-hex (:private ed-kp) nil wrap-opts)
            wire (core-mesh/encode-agent-envelope-wire (:envelope w-res))
-           in-res (env2/decode-inbound-wire-v1-or-v2 wire {:envelope-v2-read? true :channel :http})
+           in-res (env2/decode-envelope-v2-wire wire {:envelope-v2-read? true :channel :http})
            inner-ev (get-in in-res [:envelope :body :payload :event])
            rpc-probe (transport-rpc/try-dispatch-relay-rpc-envelope wire {:envelope-v2-read? true})
            ;; Negative: forbidden/internal consensus event MUST fail closed on encode AND validate
-           bad-conv (env2/v1-event->envelope-v2 {:type bad-type :epoch epoch} {:peer-id relay-url})
+           bad-conv (env2/wrap-agent-event-detailed {:type bad-type :epoch epoch} ed-hex (:private ed-kp) nil wrap-opts)
            forged-v2 {:v 2 :t :rpc/call :id "forged-1" :net env2/default-net-uri
                       :from (:pid dsa) :to {:kind :validator :id "ns1"} :cap {:min-v 1 :max-v 2}
                       :body {:id "forged-1" :op :bitecho.env2/agent-event
@@ -260,8 +205,7 @@
   prop-finding-c-unicast-gossip-selects-v2-without-subscribers 15
   (let [dsa @finding-c-test-mldsa-kp
         relay-url "https://ns1.bitecho.org/relay/v1"
-        e2-st (assoc-in (env2/init-peer-wire-caps {:emit-v2? true})
-                        [:peer-caps relay-url] {:min-v 1 :max-v 2})]
+        e2-st {:peer-caps {relay-url {:min-v 1 :max-v 2}}}]
     (prop/for-all
      [unicast-kind (gen/elements [:sealed-message :p2p-offer :channel-offer :transfer])
       seq-n (gen/choose 1 5000)]
@@ -303,7 +247,7 @@
                      :finalized-epoch 362400
                      :epoch 362400
                      :envelope-v2-emit? true
-                     :env2-state (env2/init-peer-wire-caps {:emit-v2? true :pin-persist? true})}
+                     :env2-state {}}
                     (ln-shared/record-peer-env2-capability relay-url true)
                     (ln-shared/record-peer-env2-capability relay-origin true))
         cli-opts {:envelope-v2-emit? true :relay-url relay-url}]
@@ -659,9 +603,8 @@
                      (update-in [:sessions sid :outbox]
                                 (fn [ob] (into {} (map (fn [[k v]] [k (assoc v :last-sent-ms 0 :sent-at 0)]) ob))))
                      (assoc :security-flags {:envelope-v2-emit? true :envelope-v2-pin-persist? true}
-                            :env2-state (-> (env2/init-peer-wire-caps {:pin-persist? true})
-                                            (assoc-in [:peer-caps (ln-shared/normalize-env2-peer-key relay-url)]
-                                                      {:max-v 2 :supports-v2? true :source :probe}))))
+                            :env2-state {:peer-caps {(ln-shared/normalize-env2-peer-key relay-url)
+                                                     {:max-v 2 :supports-v2? true :source :probe}}}))
         bob-send (hub-dispatch/handle-command (:state acc) {"cmd" "send" "session_id" sid "text" (str "hi-alice-" seed-str)} bob-sk)
         bob-env (first (:net-envelopes bob-send))
         bob-dsa (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "bob-dsa-" seed-str))))
@@ -672,8 +615,7 @@
                         :mldsa65-signer {:signer-alg :mldsa65 :principal-id bob-pid
                                          :signer-pk (:public-key bob-dsa)
                                          :signer-sk (:private-key bob-dsa)}
-                        :env2-state (assoc-in (env2/init-peer-wire-caps {:emit-v2? true})
-                                              [:peer-caps relay-url] {:min-v 1 :max-v 2})
+                        :env2-state {:peer-caps {relay-url {:min-v 1 :max-v 2}}}
                         :peer-id relay-url
                         :epoch 363500})
         bob-wire (core-mesh/encode-agent-envelope-wire (:envelope bob-v2-signed))
@@ -704,7 +646,7 @@
                                                  (every?
                                                   (fn [e]
                                                     (let [wb (core-mesh/encode-agent-envelope-wire e)
-                                                          res (env2/decode-inbound-wire-v1-or-v2
+                                                          res (env2/decode-envelope-v2-wire
                                                                wb {:envelope-v2-read? true :channel :http :allow-v0? false})]
                                                       (and (:ok? res)
                                                            (= 2 (:wire-version res)))))
@@ -878,7 +820,7 @@
                       sa (atom st-emit)
                       captured-vers (atom [])
                       capture-http-rpc! (fn [_ep wire-bytes _opts on-res]
-                                          (let [d (env2/decode-inbound-wire-v1-or-v2
+                                          (let [d (env2/decode-envelope-v2-wire
                                                    wire-bytes {:envelope-v2-read? true :channel :http :allow-v0? false})]
                                             (swap! captured-vers conj (:wire-version d))
                                             (on-res {:ok? false :status 404 :error :not-found})))

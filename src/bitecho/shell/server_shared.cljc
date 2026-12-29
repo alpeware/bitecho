@@ -1833,7 +1833,9 @@
                      (assoc :env2-peer-caps caps'))))
 
          :rx-v1
-         (let [ph (env2/hash-peer-prefix (:peer-id evt))
+         (let [pid (:peer-id evt)
+               ph (when (schema/non-blank-str? pid)
+                    (subs (crypto/sha256-hex (fressian/utf8->bytes (str/lower-case (str/trim pid)))) 0 16))
                diag (cond-> {:fx/type :fx/diagnose
                              :reason :env2-v1-wire-retired}
                       ph (assoc :peer-hash ph)
@@ -3149,38 +3151,23 @@
               (on-reconnect-error! pid e))))))))
 
 (defn decode-peer-mesh-frame
-  "Decodes an inbound DTLS peer-mesh frame: canonical `:v 2` first (`:enforce-dtls-attestation? true`),
-   with N-1 rolling-upgrade fallback to strict bounded Fressian ONLY when `dtls-attestation` is a
-   genuine `ShellDtlsAttestation` (authenticated DTLS peer link, never relay/agent ingress)."
+  "BIP-062 Wave 1: Strictly decodes an inbound DTLS peer-mesh frame via canonical Envelope v2
+   (`:v 2`, `:enforce-dtls-attestation? true`). Rejects all non-v2 / backref frames fail-closed
+   with a counted `:diagnose` effect (zero N-1 fallback)."
   [payload {:keys [envelope-v2-read? net-uri dtls-attestation]}]
-  (let [dec-res (env2/decode-inbound-wire-v1-or-v2
+  (let [dec-res (env2/decode-envelope-v2-wire
                  payload
-                 {:envelope-v2-read? (if (some? envelope-v2-read?) envelope-v2-read? true)
+                 {:envelope-v2-read? (not (false? envelope-v2-read?))
                   :net-uri (or net-uri env2/default-net-uri)
                   :enforce-dtls-attestation? true
                   :dtls-attestation dtls-attestation})
         v2? (and (:ok? dec-res) (= 2 (:wire-version dec-res)))
-        msg (if v2?
-              (:envelope dec-res)
-              (when (and (env2/dtls-attestation? dtls-attestation)
-                         (#{:env2-v1-wire-retired :wire-size-exceeded :env2-forbidden-wire-backref
-                            :wire-nodes-exceeded :wire-collection-exceeded :wire-depth-exceeded}
-                          (:error dec-res)))
-                (let [v (:value (fressian/decode-wire-bounded
-                                 payload
-                                 (assoc env2/consensus-wire-decode-opts :allow-backrefs? true)))]
-                  (when (and (map? v) (not (env2/envelope-v2-candidate-map? v)))
-                    (env2/strip-forged-dtls-attestation v)))))
-        fallback-diag (when (and (not v2?) (map? msg))
-                        {:fx/type :fx/diagnose
-                         :code :peer-mesh-n1-fressian-fallback
-                         :reason :peer-mesh-n1-fressian-fallback
-                         :severity :info
-                         :count 1
-                         :v2-error (:error dec-res)
-                         :msg-type (:type msg)})]
-    (cond-> {:v2? v2? :msg msg :dec-res dec-res}
-      fallback-diag (assoc :diagnose fallback-diag))))
+        diag (when-not v2?
+               (or (first (:effects dec-res))
+                   (fx/diag-fx (or (:error dec-res) :wire-malformed) {})))]
+    (cond-> {:v2? v2? :msg (when v2? (:envelope dec-res))
+             :dec-res (cond-> dec-res diag (assoc :diagnose diag))}
+      diag (assoc :diagnose diag))))
 
 (defn resolve-forwarded-gossip-wire-bytes
   "Gap3 C5: Preserves original signed Envelope v2 wire bytes when forwarding gossip to `agent-conns`."
@@ -3336,7 +3323,10 @@
                                         (stamp-wire
                                          (if (= :bitecho.env2/agent-event (:op body))
                                            (assoc (get-in body [:payload :event]) :envelope-version 2)
-                                           (assoc (env2/internal-call->v1-req (assoc body :t :rpc/call)) :envelope-version 2))))
+                                           (merge {:bitecho/type :rpc-req :type :rpc-req :req-id (:id body)
+                                                   :op (:op body) :payload (:payload body) :envelope-version 2}
+                                                  (when (contains? body :idem-key) {:dedup-id (:idem-key body)})
+                                                  (select-keys body [:ts-ms :grant :payment :voucher :meta])))))
                              (dispatch-peer-event! peer-hex (stamp-wire msg))))
 
                          :else

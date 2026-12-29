@@ -130,7 +130,7 @@
                                      :signer-sk (:private-key bundle)
                                      :principal-id (:principal-id bundle)}})
           env (:envelope env-res)
-          unwrapped (core-mesh/unwrap-authenticated-agent-event env)
+          unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))
           relay-st (relay/init-relay-state {})
           relay-res (relay/reduce-relay relay-st {:type :relay-submit :envelope env :now-ms 1796942000000})
           st0 (sm/init-state [ed-pub-hex] ed-pub-hex {:basalt-max-view-size 4})

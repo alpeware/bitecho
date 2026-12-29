@@ -11,6 +11,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -117,7 +118,7 @@
         wrapped (mesh/wrap-agent-event clean-ev signer-pub signer-priv nil
                                        {:envelope-v2-emit? true :mldsa65-signer mldsa-signer})
         wire-bytes (fressian/encode-wire wrapped)
-        unwrapped (mesh/unwrap-authenticated-agent-event wire-bytes {:current-epoch current-epoch})]
+        unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed wire-bytes {:current-epoch current-epoch}))]
     (when-not unwrapped
       (throw (ex-info "Failed to unwrap authenticated agent wire envelope"
                       {:type (:type event) :signer-pub signer-pub :event clean-ev})))

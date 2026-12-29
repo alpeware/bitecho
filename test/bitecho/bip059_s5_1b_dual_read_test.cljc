@@ -2,7 +2,7 @@
   "Strict TDD generative and unit tests for BIP-059-S5-1b (Track 1):
    1. Overflow-safe `prescan-fressian-bounds` (`L1`: `(> clen (- len p1))`) + v1-compat
       scalar-only priority-cache pre-scanner hardening on `fressian/decode-wire-strict`.
-   2. Pure dual-read inbound adapter (`env2/decode-inbound-wire-v1-or-v2`), forged
+   2. Pure dual-read inbound adapter (`env2/decode-envelope-v2-wire`), forged
       `:dtls-attestation` stripping, polyglot rejection, pin-enforce downgrade guard,
       and `/statusz` `envelope-v2-status-summary` (`env2_tx == 0` default).
    3. Thin core dual-read adapters in `core/mesh` (`unwrap-authenticated-agent-event`)
@@ -107,9 +107,9 @@
     (let [container-cache-bomb (u8-bytes [fcore/tag-put-priority-cache
                                           (+ fcore/tag-list-packed-length-start 2)
                                           1 2])
-          scan (fr/prescan-fressian-bounds container-cache-bomb fr/default-v1-compat-decode-opts)]
+          scan (fr/prescan-fressian-bounds container-cache-bomb fr/default-bounded-decode-opts)]
       (is (false? (:ok? scan)))
-      (is (= :wire-container-backref-forbidden (:error scan)))
+      (is (= :env2-forbidden-wire-backref (:error scan)))
       (is (nil? (fr/decode-wire container-cache-bomb)))
       (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
                             #"wire|bounds|backref"
@@ -169,7 +169,7 @@
                 :dtls-attestation {:forged true}
                 :nested {"dtls_attestation" {:forged true}}}]
     (testing "Signed PQC ML-DSA-65 Envelope v2 decodes v2-natively without :v1-message projection (Axiom M4, P6-B)"
-      (let [res (env2/decode-inbound-wire-v1-or-v2 v2-bytes {:net-uri env2/default-net-uri})]
+      (let [res (env2/decode-envelope-v2-wire v2-bytes {:net-uri env2/default-net-uri})]
         (is (true? (:ok? res)))
         (is (= 2 (:wire-version res)))
         (is (= :rpc/call (:type res)))
@@ -180,28 +180,28 @@
         (is (= "req-s5-1b-1" (get-in res [:envelope :body :id])))))
 
     (testing "Axiom M4: classical Ed25519 Envelope v2 fails closed by default (:allow-v0? false) unless explicitly opted in"
-      (let [r-default (env2/decode-inbound-wire-v1-or-v2 v2-ed-bytes {:net-uri env2/default-net-uri})
-            r-opt-in (env2/decode-inbound-wire-v1-or-v2 v2-ed-bytes {:net-uri env2/default-net-uri :allow-v0? true})]
+      (let [r-default (env2/decode-envelope-v2-wire v2-ed-bytes {:net-uri env2/default-net-uri})
+            r-opt-in (env2/decode-envelope-v2-wire v2-ed-bytes {:net-uri env2/default-net-uri :allow-v0? true})]
         (is (false? (:ok? r-default)))
         (is (true? (:ok? r-opt-in)))))
 
     (testing "Signed Envelope v2 fails closed when :envelope-v2-read? false"
-      (let [res (env2/decode-inbound-wire-v1-or-v2 v2-bytes {:envelope-v2-read? false})]
+      (let [res (env2/decode-envelope-v2-wire v2-bytes {:envelope-v2-read? false})]
         (is (false? (:ok? res)))
         (is (= :env2-read-disabled (:error res)))
         (is (seq (:effects res)))))
 
     (testing "Polyglot map (:v 2 + :agent-pubkey) rejected fail-closed"
       (let [poly (assoc v2-rpc :agent-pubkey (:pubkey-hex pqc-signer))
-            res (env2/decode-inbound-wire-v1-or-v2 poly {:net-uri env2/default-net-uri})]
+            res (env2/decode-envelope-v2-wire poly {:net-uri env2/default-net-uri})]
         (is (false? (:ok? res)))
         (is (= :env2-polyglot-rejected (:error res)))))
 
     (testing "BIP-060 Wave 3A: All non-v2 wire frames fail closed with :env2-v1-wire-retired + :fx/diagnose"
-      (let [res-v1 (env2/decode-inbound-wire-v1-or-v2 v1-msg {})
+      (let [res-v1 (env2/decode-envelope-v2-wire v1-msg {})
             non-agent {:type :checkpoint-response :epoch 332100 :dtls-attestation {:forged true}
                        :nested {"dtls_attestation" {:forged true}}}
-            res-na (env2/decode-inbound-wire-v1-or-v2 non-agent {})
+            res-na (env2/decode-envelope-v2-wire non-agent {})
             stripped (env2/strip-forged-dtls-attestation non-agent)]
         (is (false? (:ok? res-v1)))
         (is (= :env2-v1-wire-retired (:error res-v1)))
@@ -219,8 +219,8 @@
             snap-v1 {:type :checkpoint-response
                      :epoch 332100
                      :snapshot (u8-bytes (repeat 204800 9))}
-            r-chunk (env2/decode-inbound-wire-v1-or-v2 (fr/encode-canonical chunk-v1) {})
-            r-snap (env2/decode-inbound-wire-v1-or-v2 (fr/encode-canonical snap-v1) {})]
+            r-chunk (env2/decode-envelope-v2-wire (fr/encode-canonical chunk-v1) {})
+            r-snap (env2/decode-envelope-v2-wire (fr/encode-canonical snap-v1) {})]
         (is (false? (:ok? r-chunk)))
         (is (= :env2-v1-wire-retired (:error r-chunk)))
         (is (false? (:ok? r-snap)))
@@ -229,36 +229,18 @@
     (testing "Lumen M3: :v 2 frame with 1200-element vector (> max-collection-len 1024) fails closed"
       (let [big-v2 (build-signed-v2-rpc-call pqc-signer {:args {:items (vec (range 1200))}})
             big-bytes (fr/encode-canonical big-v2)
-            r-in (env2/decode-inbound-wire-v1-or-v2 big-bytes {:net-uri env2/default-net-uri})]
+            r-in (env2/decode-envelope-v2-wire big-bytes {:net-uri env2/default-net-uri})]
         (is (false? (:ok? r-in)))
         (is (= :wire-collection-len-exceeded (:error r-in)))))
 
-    (testing "Pin-after-first-auth with alias-closure blocks authenticated v1 downgrade, ignoring spoofed unauth v1 (Lumen L4)"
-      (let [alias-set #{(:principal-id pqc-signer) (:pubkey-hex pqc-signer)}
-            alias-fn (fn [id] (if (contains? alias-set id) alias-set #{id}))
-            pin0 (env2/init-peer-wire-caps)
-            r1 (env2/decode-inbound-wire-v1-or-v2
-                v2-bytes
-                {:net-uri env2/default-net-uri
-                 :pin-state pin0
-                 :pin-enforce? true
-                 :alias-fn alias-fn
-                 :epoch 332100})
-            pin1 (:pin-state r1)
-            ;; Gate G-A: ALL v1 agent frames (unauthenticated or authenticated) fail closed with :env2-v1-wire-retired
-            r-unauth (env2/decode-inbound-wire-v1-or-v2
+    (testing "BIP-062 Wave 1: Strict v2 wire decoder accepts authenticated v2 and rejects all v1 frames fail-closed"
+      (let [r1 (env2/decode-envelope-v2-wire v2-bytes {:net-uri env2/default-net-uri})
+            r-unauth (env2/decode-envelope-v2-wire
                       {:version 1 :type :rpc-req :agent-pubkey (:pubkey-hex pqc-signer) :op :chain-state}
-                      {:pin-state pin1
-                       :pin-enforce? true
-                       :alias-fn alias-fn
-                       :epoch 332101})
-            r-down (env2/decode-inbound-wire-v1-or-v2
+                      {:net-uri env2/default-net-uri})
+            r-down (env2/decode-envelope-v2-wire
                     {:version 1 :type :rpc-req :agent-pubkey (:pubkey-hex pqc-signer) :op :chain-state}
-                    {:pin-state pin1
-                     :pin-enforce? true
-                     :alias-fn alias-fn
-                     :v1-authenticated-sender (:pubkey-hex pqc-signer)
-                     :epoch 332101})]
+                    {:net-uri env2/default-net-uri})]
         (is (true? (:ok? r1)))
         (is (false? (:ok? r-unauth)))
         (is (= :env2-v1-wire-retired (:error r-unauth)))
@@ -305,7 +287,7 @@
         v2-rpc (build-signed-v2-rpc-call pqc-signer {:req-id "req-dual-mesh-1" :op :chain-state})
         v2-bytes (fr/encode-canonical v2-rpc)]
     (testing "core-mesh/unwrap-authenticated-agent-event accepts signed PQC v2 :rpc/call and binds verified :sender"
-      (let [ev (core-mesh/unwrap-authenticated-agent-event v2-bytes)]
+      (let [ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed v2-bytes))]
         (is (map? ev))
         (is (= :rpc-req (:type ev)))
         (is (= :chain-state (:op ev)))
@@ -315,8 +297,8 @@
 
     (testing "Axiom M4: core-mesh/unwrap-authenticated-agent-event rejects Ed25519 v2 by default"
       (let [ed-v2 (fr/encode-canonical (build-signed-v2-rpc-call ed-signer {}))]
-        (is (nil? (core-mesh/unwrap-authenticated-agent-event ed-v2)))
-        (is (map? (core-mesh/unwrap-authenticated-agent-event ed-v2 {:allow-v0? true})))))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed ed-v2))))
+        (is (map? (:event (core-mesh/unwrap-authenticated-agent-event-detailed ed-v2 {:allow-v0? true}))))))
 
     (testing "Lumen H2: core-mesh/unwrap-authenticated-agent-event enforces allowed-agent-events on v2"
       (let [rec-v2 {:v 2
@@ -330,14 +312,14 @@
                            :seq 1
                            :target-cid (apply str (repeat 64 "a"))}}
             signed-rec (:envelope (env2/sign-envelope-v2 rec-v2 pqc-signer))]
-        (is (nil? (core-mesh/unwrap-authenticated-agent-event (fr/encode-canonical signed-rec))))))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed (fr/encode-canonical signed-rec)))))))
 
     (testing "core-mesh/unwrap-authenticated-agent-event rejects v2 when :envelope-v2-read? false"
-      (is (nil? (core-mesh/unwrap-authenticated-agent-event v2-bytes {:envelope-v2-read? false}))))
+      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed v2-bytes {:envelope-v2-read? false})))))
 
     (testing "core-mesh/unwrap-authenticated-agent-event rejects polyglot map (:v 2 + :agent-pubkey)"
-      (is (nil? (core-mesh/unwrap-authenticated-agent-event
-                 (assoc v2-rpc :agent-pubkey (:pubkey-hex pqc-signer))))))
+      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed
+                         (assoc v2-rpc :agent-pubkey (:pubkey-hex pqc-signer)))))))
 
     (testing "rpc/try-dispatch-relay-rpc-envelope dispatches signed PQC v2 :rpc/call through shared :http handler"
       (let [seen-sender (atom nil)
@@ -502,19 +484,19 @@
     (let [mldsa (deterministic-mldsa65-signer 51)
           deep-payload (reduce (fn [acc _] {:nest acc}) {:leaf 1} (range 40))
           deep-env (build-signed-v2-rpc-call mldsa {:args deep-payload})
-          deep-res (env2/decode-inbound-wire-v1-or-v2 deep-env {:envelope-v2-read? true
-                                                                :net-uri env2/default-net-uri})
+          deep-res (env2/decode-envelope-v2-wire deep-env {:envelope-v2-read? true
+                                                           :net-uri env2/default-net-uri})
           wide-payload {:items (vec (range 1050))}
           wide-env (build-signed-v2-rpc-call mldsa {:args wide-payload})
-          wide-res (env2/decode-inbound-wire-v1-or-v2 wide-env {:envelope-v2-read? true
-                                                                :net-uri env2/default-net-uri})
+          wide-res (env2/decode-envelope-v2-wire wide-env {:envelope-v2-read? true
+                                                           :net-uri env2/default-net-uri})
           big-str (apply str (repeat 70000 "a"))
           big-env (build-signed-v2-rpc-call mldsa {:args {:blob big-str}})
-          big-res (env2/decode-inbound-wire-v1-or-v2 big-env {:envelope-v2-read? true
-                                                              :net-uri env2/default-net-uri})
+          big-res (env2/decode-envelope-v2-wire big-env {:envelope-v2-read? true
+                                                         :net-uri env2/default-net-uri})
           valid-env (build-signed-v2-rpc-call mldsa {:args {:ok true}})
-          valid-res (env2/decode-inbound-wire-v1-or-v2 valid-env {:envelope-v2-read? true
-                                                                  :net-uri env2/default-net-uri})]
+          valid-res (env2/decode-envelope-v2-wire valid-env {:envelope-v2-read? true
+                                                             :net-uri env2/default-net-uri})]
       (is (false? (:ok? deep-res)))
       (is (= :wire-bounds-exceeded (:error deep-res)))
       (is (false? (:ok? wide-res)))
@@ -535,8 +517,8 @@
          (with-redefs [fr/decode-wire (fn [& args]
                                         (swap! unbounded-calls inc)
                                         (apply orig-decode args))]
-           (let [ev (core-mesh/unwrap-authenticated-agent-event raw-bytes {:envelope-v2-read? true
-                                                                           :net-uri env2/default-net-uri})]
+           (let [ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed raw-bytes {:envelope-v2-read? true
+                                                                                            :net-uri env2/default-net-uri}))]
              (is (map? ev))
              (is (= 2 (:envelope-version ev)))
              (is (= :rpc-req (:type ev)))

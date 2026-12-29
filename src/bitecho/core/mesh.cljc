@@ -535,8 +535,6 @@
 
 (def unwrap-authenticated-agent-event-detailed "Re-export of `bitecho.rpc.envelope-v2/unwrap-authenticated-agent-event-detailed`." env2/unwrap-authenticated-agent-event-detailed)
 
-(def unwrap-authenticated-agent-event "Re-export of `bitecho.rpc.envelope-v2/unwrap-authenticated-agent-event`." env2/unwrap-authenticated-agent-event)
-
 ;; =============================================================================
 ;; 4. Pure State Initialization & Snapshot Rebinding
 ;; =============================================================================

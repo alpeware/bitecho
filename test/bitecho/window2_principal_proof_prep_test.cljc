@@ -18,7 +18,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
-            #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.fressian :as fressian]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
@@ -880,7 +879,7 @@
 
     (testing "2-of-3 0x04 :on-deliver carried by unrelated Ed25519 key unwraps with :sender = 0x04 principal and stages :transfer receipt in consensus mode"
       (let [env (make-0x04-on-deliver-envelope ms04 [m1 m2] ms04-pid rx-pid 2500 carrier)
-            u-core (core-mesh/unwrap-authenticated-agent-event env unwrap-opts)
+            u-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed env unwrap-opts))
             sm0 (make-0x04-consensus-sm-state ms04-pid rx-pid (:pub-hex carrier) 100000)
             sm1-core (:state (sm/handle-event sm0 u-core))]
         (is (some? u-core))
@@ -890,7 +889,7 @@
         (is (= ms04-pid (:sender (first (:pending-receipts sm1-core)))))
         (is (= 2500 (:amount (first (:pending-receipts sm1-core)))))
         #?(:clj
-           (let [u-shell (shell-mesh/unwrap-authenticated-agent-event env unwrap-opts)
+           (let [u-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed env unwrap-opts))
                  sm1-shell (:state (sm/handle-event sm0 u-shell))]
              (is (some? u-shell))
              (is (= ms04-pid (:sender u-shell)))
@@ -901,9 +900,9 @@
 
     (testing "Negative: 1-of-3 (< threshold) 0x04 :on-deliver is rejected fail-closed"
       (let [env-1of3 (make-0x04-on-deliver-envelope ms04 [m1] ms04-pid rx-pid 2500 carrier)]
-        (is (nil? (core-mesh/unwrap-authenticated-agent-event env-1of3 unwrap-opts)))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-1of3 unwrap-opts))))
         #?(:clj
-           (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-1of3 unwrap-opts))))))
+           (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-1of3 unwrap-opts)))))))
 
     (testing "Negative: forged :sender mismatch on 0x04 :on-deliver is rejected fail-closed"
       (let [;; Proof is for ms04, but transfer claims :sender = other-m (mismatch against descriptor)
@@ -925,12 +924,12 @@
                                 (:priv carrier)
                                 nil
                                 {:mldsa65-signer (assoc (:signer-map m1) :principal-id (:principal-id m1))})]
-        (is (nil? (core-mesh/unwrap-authenticated-agent-event env-forged-sender unwrap-opts)))
-        (is (nil? (core-mesh/unwrap-authenticated-agent-event env-mutated-sender unwrap-opts)))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-forged-sender unwrap-opts))))
+        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-mutated-sender unwrap-opts))))
         #?(:clj
            (do
-             (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-forged-sender unwrap-opts)))
-             (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-mutated-sender unwrap-opts)))))))))
+             (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-forged-sender unwrap-opts))))
+             (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-mutated-sender unwrap-opts))))))))))
 
 (defspec ^{:doc "Property: any valid 2-of-3 quorum subset for a 0x04 :multisig-mldsa65 :on-deliver transfer carried by an unrelated Ed25519 key unwraps with :sender = 0x04 principal and stages a consensus :transfer receipt, while 1-of-3 is always rejected."}
   prop-0x04-multisig-on-deliver-sender-and-quorum-invariants 6
@@ -950,7 +949,7 @@
       [i j] (gen/elements [[0 1] [0 2] [1 2]])]
      (let [env-ok (make-0x04-on-deliver-envelope ms04 [(nth members i) (nth members j)] ms04-pid rx-pid amount carrier)
            env-low (make-0x04-on-deliver-envelope ms04 [(nth members i)] ms04-pid rx-pid amount carrier)
-           u-core (core-mesh/unwrap-authenticated-agent-event env-ok unwrap-opts)
+           u-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-ok unwrap-opts))
            sm0 (make-0x04-consensus-sm-state ms04-pid rx-pid (:pub-hex carrier) 100000)
            sm1-core (:state (sm/handle-event sm0 u-core))
            core-ok? (and (some? u-core)
@@ -959,9 +958,9 @@
                          (= :transfer (:type (first (:pending-receipts sm1-core))))
                          (= ms04-pid (:sender (first (:pending-receipts sm1-core))))
                          (= amount (:amount (first (:pending-receipts sm1-core))))
-                         (nil? (core-mesh/unwrap-authenticated-agent-event env-low unwrap-opts)))
+                         (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-low unwrap-opts))))
            shell-ok? #?(:clj
-                        (let [u-shell (shell-mesh/unwrap-authenticated-agent-event env-ok unwrap-opts)
+                        (let [u-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-ok unwrap-opts))
                               sm1-shell (:state (sm/handle-event sm0 u-shell))]
                           (and (some? u-shell)
                                (= ms04-pid (:sender u-shell))
@@ -969,7 +968,7 @@
                                (= :transfer (:type (first (:pending-receipts sm1-shell))))
                                (= ms04-pid (:sender (first (:pending-receipts sm1-shell))))
                                (= amount (:amount (first (:pending-receipts sm1-shell))))
-                               (nil? (shell-mesh/unwrap-authenticated-agent-event env-low unwrap-opts))))
+                               (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-low unwrap-opts)))))
                         :cljs true)]
        (and core-ok? shell-ok?)))))
 

@@ -61,7 +61,7 @@
                               use-fressian? gen/boolean]
                              (let [body-map (if use-fressian?
                                               (let [rpc-res (rpc/make-rpc-res "req-1" false nil err-kw)
-                                                    hex (fressian/bytes->hex (fressian/encode-wire rpc-res))]
+                                                    hex (fressian/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))]
                                                 {"ok" false "error" (name err-kw) "rpc_res_hex" hex})
                                               {"ok" false "error" (name err-kw) "detail" "refused"})
                                    decoded (ln-shared/decode-http-rpc-response {:status status :body-map body-map})]
