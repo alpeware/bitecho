@@ -4612,7 +4612,7 @@
              enq! #(run! df %)
              hmap (into {:fx/diagnose df}
                         (keep (fn [[k fk]] (when-let [h (get hs k)] [fk #(h % enq!)])))
-                        [[:stream :fx/stream] [:persist :fx/persist] [:telemetry :fx/telemetry]])]
+                        [[:stream :fx/stream] [:persist :fx/persist] [:telemetry :fx/emit]])]
          (kernel-exec/exec-effects! lfx hmap {:on-diagnose! df})))
      @conn-atom)))
 

@@ -11,13 +11,14 @@
   schema/effect-families)
 
 (def canonical-effect-families
-  "The 6 canonical `:fx/*` effect families permitted across `IShell` boundaries."
+  "The canonical `:fx/*` effect families permitted across `IShell` boundaries."
   #{:fx/stream
     :fx/cas
     :fx/persist
     :fx/crypto
     :fx/timer
-    :fx/telemetry})
+    :fx/emit
+    :fx/diagnose})
 
 (def valid-effect?
   "Returns true iff `fx` conforms to `bitecho.schema/effect-registry`."
@@ -83,8 +84,8 @@
            :severity (or (:severity fx) :error))))
 
 (defn normalize-effect
-  "Idempotently normalizes a canonical 10-family `:fx/*` (or `:fx/telemetry` IShell bridge)
-   effect map. Non-maps and unrecognized tags never drop silently:
+  "Idempotently normalizes a canonical 10-family `:fx/*` effect map.
+   Non-maps and unrecognized tags never drop silently:
    they become `{:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}`."
   [fx]
   (if-not (map? fx)
@@ -97,14 +98,6 @@
         (effect-families tag)
         fx
 
-        (= :fx/telemetry tag)
-        (if (= :diagnose (:op fx))
-          (normalize-diagnose (merge (dissoc fx :fx/type :op :diagnostic)
-                                     (when (map? (:diagnostic fx)) (:diagnostic fx))))
-          (assoc fx
-                 :fx/type :fx/emit
-                 :channel (or (:channel fx) (if (= :rpc-reply (:op fx)) :reply :event))))
-
         :else
         {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw-tag tag :raw fx}))))
 
@@ -114,17 +107,17 @@
   (mapv normalize-effect (or effects [])))
 
 (defn to-ishell-effects
-  "Bridges canonical 10-family `:fx/*` effects onto the 6 BIP-048 `canonical-effect-families`
+  "Bridges canonical 10-family `:fx/*` effects onto `canonical-effect-families`
    so existing `IShell` implementations can execute normalized S1 effects with zero behavior change."
   [effects]
   (mapv (fn [raw]
           (let [fx (normalize-effect raw)]
             (case (:fx/type fx)
               :fx/send (assoc fx :fx/type :fx/stream :op (or (:op fx) :send))
-              :fx/emit (assoc fx :fx/type :fx/telemetry :op (or (:op fx) :emit-event))
-              :fx/diagnose {:fx/type :fx/telemetry :op :diagnose :diagnostic fx}
-              :fx/exec (assoc fx :fx/type :fx/telemetry :op (or (:op fx) :exec))
-              :fx/host (assoc fx :fx/type :fx/telemetry :op (or (:op fx) :host))
+              :fx/emit (assoc fx :op (or (:op fx) :emit-event))
+              :fx/diagnose (assoc fx :op (or (:op fx) :diagnose))
+              :fx/exec (assoc fx :fx/type :fx/emit :op (or (:op fx) :exec))
+              :fx/host (assoc fx :fx/type :fx/emit :op (or (:op fx) :host))
               fx)))
         (or effects [])))
 

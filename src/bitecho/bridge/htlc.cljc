@@ -423,7 +423,7 @@
           res (op-fn htlc-ledger (assoc event :current-epoch eff-epoch))]
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/htlc] (:ledger res))
-         [{:fx/type :fx/telemetry
+         [{:fx/type :fx/emit
            :op :emit-event
            :event (assoc (ok-ev-fn event res) :type ok-ev-type)}]]
         [state [{:fx/type :fx/diagnose

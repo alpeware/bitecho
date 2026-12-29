@@ -184,15 +184,13 @@
                   :state-dir state-dir}})))
 
 (defn- normalize-diag-fx
-  "Converts `:fx/diagnose` effects into canonical `:fx/telemetry` `:diagnose`
-   effects for `IShell` execution while folding counts into `rt-state`."
+  "Folds `:fx/diagnose` counts into `rt-state` and ensures canonical `:fx/diagnose`
+   effects carry `:op :diagnose` for `IShell` execution."
   [rt-state effects]
   (let [[st' folded] (kernel/fold-diagnostics rt-state effects)
         shell-fx (mapv (fn [fx]
                          (if (= :fx/diagnose (:fx/type fx))
-                           {:fx/type :fx/telemetry
-                            :op :diagnose
-                            :diagnostic fx}
+                           (assoc fx :op (or (:op fx) :diagnose))
                            fx))
                        folded)]
     [st' shell-fx]))
@@ -264,7 +262,7 @@
 (defn handle-persist-completion
   "SC-4 / SC-4b: Handles `:persist/saved` or `:persist/failed` from `IShell`.
    - On `:persist/saved`: commits `:durable` and releases gated `:pending-sends`
-     (converting `:fx/release-sends` into their underlying `:fx/stream`/`:fx/telemetry` effects).
+     (converting `:fx/persist` `:release-sends` into their underlying `:fx/stream`/`:fx/emit` effects).
    - On `:persist/failed`: rolls `:durable` back to `:committed`, suppresses all
      dependent sends, increments `:gen` to fence late callbacks, and folds `:fx/diagnose`."
   [rt-state event]
@@ -272,7 +270,8 @@
         [pconn' raw-fx] (kernel/transition-persist pconn event)
         expanded-fx (reduce
                      (fn [acc fx]
-                       (if (= :fx/release-sends (:fx/type fx))
+                       (if (and (= :fx/persist (:fx/type fx))
+                                (= :release-sends (:op fx)))
                          (into acc (map :send (:sends fx)))
                          (conj acc fx)))
                      []
@@ -425,11 +424,7 @@
                               (swap! (:state-atom rt)
                                      (fn [st]
                                        (first (kernel/fold-diagnostics st diags))))
-                              (mapv (fn [d]
-                                      {:fx/type :fx/telemetry
-                                       :op :diagnose
-                                       :diagnostic d})
-                                    diags)))
+                              diags))
           all-valid (into valid (or invalid-diag-fx []))]
       (when (and (seq all-valid) (:shell rt))
         (fx/exec-effects! (:shell rt) all-valid #(enqueue-events! rt %)))

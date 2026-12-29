@@ -1022,8 +1022,7 @@
                {:allow-v0? true
                 :revoked-ids revoked-signers
                 :advisory-twins twin-pubkeys
-                :skip-context-wrap? true
-                :legacy-verify-fn (fn [spki sig] (crypto/verify-canonical spki payload sig))}))
+                :skip-context-wrap? true}))
              []))))
 
 (defn- merge-lkg-targets

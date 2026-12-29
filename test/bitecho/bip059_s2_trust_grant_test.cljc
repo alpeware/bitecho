@@ -33,6 +33,7 @@
             [bitecho.transport.rpc :as rpc]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -695,14 +696,14 @@
                                               :request {:op :pointer-put :subnet "bitecho.org/dev" :path "config/devnet/active.edn" :actor (:pid holder)}
                                               :policy pol}))))
         (is (false? (:ok? (grant/authorized? {:grant g-sdac :request sdac-req :policy pol}))))
-        (is (true? (:ok? (grant/authorized? {:grant g-sdac :request sdac-req :policy (assoc pol :allow-legacy-adapter? true)}))))
-        (is (false? (:ok? (grant/authorized? {:grant (assoc g-sdac :grant/parent-cid "p1")
-                                              :parent-chain {}
-                                              :request sdac-req
-                                              :policy (assoc pol :allow-legacy-adapter? true)}))))
-        (is (false? (:ok? (grant/authorized? {:grant (assoc g-sdac :grant/ops #{})
-                                              :request sdac-req
-                                              :policy (assoc pol :allow-legacy-adapter? true)})))))
+        (is (false? (:ok? (grant/authorized? {:grant g-sdac :request sdac-req :policy (assoc pol :allow-legacy-adapter? true)}))))
+        (is (true? (:ok? (grant/evaluate-grant-policy {:grant g-sdac :request sdac-req :policy pol}))))
+        (is (false? (:ok? (grant/evaluate-grant-policy {:grant (assoc g-sdac :grant/parent-cid "p1")
+                                                        :request sdac-req
+                                                        :policy pol}))))
+        (is (false? (:ok? (grant/evaluate-grant-policy {:grant (assoc g-sdac :grant/ops #{})
+                                                        :request sdac-req
+                                                        :policy pol})))))
       ;; Vector H3: verify-attenuation-hop map-subject and composite-subject fail-closed checks
       (let [root-map (grant/sign-grant
                       (:private issuer)
@@ -927,3 +928,40 @@
       (is (false? (:ok? (grant/reader-entitlement->grant {:epoch-range [:a :b]}))))
       (is (false? (:ok? (grant/peer-rpc-grant->grant (:pid holder) {:allow #{:ping} :expires-epoch "never"}))))
       (is (false? (:ok? (grant/app-grant->grant {:scope :read :expires-at-ms :bad})))))))
+
+(defspec ^{:doc "BIP-065 Wave 1: grant/authorized? ALWAYS fails closed on :legacy-adapter? true (even with :allow-legacy-adapter? true), while grant/evaluate-grant-policy enforces revocation, expiry, op, actor, and cap-ech budget."}
+  prop-bip065-w1-fail-closed-authorized-and-evaluate-grant-policy 40
+  (let [issuer (env2-h/kp-from-seed 191)
+        holder (env2-h/kp-from-seed 192)
+        net "devnet.bitecho.org"
+        gen-cid (apply str (repeat 64 "6"))]
+    (prop/for-all [amt (gen/choose 1 400)
+                   ep (gen/choose 1 120)
+                   revoked? gen/boolean]
+                  (let [sdac (assoc (spend-dac/issue-spend-dac
+                                     (:spki-hex issuer) (:private issuer)
+                                     {:dac-id "sd-w1" :holder (:spki-hex holder) :cap 200
+                                      :issued-epoch 1 :expiry-epoch 50 :allowed-ops #{:blob-get-chunk}})
+                                    :revoked? revoked?)
+                        g-sdac (:grant (grant/spend-dac->grant sdac {:network-uri net :genesis-cid gen-cid}))
+                        req {:op :blob-get-chunk :subnet "global" :path "blobs/x" :actor (:spki-hex holder) :amount amt}
+                        auth-res (grant/authorized?
+                                  {:grant g-sdac
+                                   :request req
+                                   :policy {:allow-legacy-adapter? true
+                                            :legacy-adapter-verified? true
+                                            :trust-anchors #{(:pid issuer)}
+                                            :current-epoch ep}})
+                        pol-res (grant/evaluate-grant-policy
+                                 {:grant g-sdac
+                                  :request req
+                                  :policy {:allow-issuer-equals-subject? true
+                                           :ignore-not-before? true
+                                           :current-epoch ep}})]
+                    (and (false? (:ok? auth-res))
+                         (= :grant-legacy-adapter-forbidden (:error auth-res))
+                         (cond
+                           revoked? (and (false? (:ok? pol-res)) (= :grant-revoked (:error pol-res)))
+                           (>= ep 50) (and (false? (:ok? pol-res)) (= :grant-expired (:error pol-res)))
+                           (> amt 200) (and (false? (:ok? pol-res)) (= :grant-budget-exceeded (:error pol-res)))
+                           :else (true? (:ok? pol-res))))))))

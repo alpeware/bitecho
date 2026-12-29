@@ -1120,16 +1120,24 @@
                     :signer-alg (:signer-alg v1)
                     :effects []})))))))
 
+(defn- multisig-proof-map?
+  [pf]
+  (and (map? pf)
+       (or (= :multisig-mldsa65 (:signer-alg pf))
+           (contains? pf :multisig-descriptor)
+           (contains? pf :member-proofs))))
+
 (defn verify-threshold
   "Single canonical P2 k-of-n threshold signature verifier.
    - Deduplicates BOTH allowed members and presented signers across `64-hex`, `88-hex`, `ech1`,
      derived `0x01 echp1`, and `rotation-registry` aliases (1 physical identity = at most 1 vote).
    - Rejects CRL-revoked (`revoked-ids`) and `:advisory-twin-pubkeys` identities everywhere (including `0x04` inner proofs).
-   - Enforces `pqc-only?` when requested and supports optional `legacy-verify-fn` (`(fn [canon-id sig-or-proof] bool)`)."
+   - Enforces `pqc-only?`, optional `allowed-signer-algs` set, and optional `forbid-multisig-proof?` natively."
   ([allowed-members payload-bytes sigs-or-proofs threshold]
    (verify-threshold allowed-members payload-bytes sigs-or-proofs threshold {}))
   ([allowed-members payload-bytes sigs-or-proofs threshold
-    {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider skip-context-wrap? legacy-verify-fn]
+    {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider
+            skip-context-wrap? allowed-signer-algs forbid-multisig-proof?]
      :or {allow-v0? true pqc-only? false}}]
    (let [th (long (or threshold 1))
          rev-set (normalize-alias-target-set revoked-ids rotation-registry)
@@ -1173,7 +1181,7 @@
        (fail-diag :empty-allowed-members)
 
        :else
-       (let [msg-bytes (if (or legacy-verify-fn (fressian/bytes? payload-bytes))
+       (let [msg-bytes (if (fressian/bytes? payload-bytes)
                          payload-bytes
                          (crypto/canonical-signing-bytes payload-bytes))
              verified-eqs
@@ -1187,6 +1195,7 @@
                     (contains? acc (:eqk matched)) acc
                     (alias-hits-set? signer twin-set rotation-registry) acc
                     (alias-hits-set? signer rev-set rotation-registry) acc
+                    (and forbid-multisig-proof? (multisig-proof-map? sig-or-proof)) acc
                     :else
                     (let [allowed-id (:canon-id matched)
                           canon-id (or (canonical-principal-id signer {:allow-v0? true})
@@ -1199,22 +1208,22 @@
                                              (not (str/starts-with? allowed-id "echp1")))
                                       allowed-id
                                       canon-id)
-                          ok? (cond
-                                legacy-verify-fn
-                                (boolean (legacy-verify-fn verify-id sig-or-proof))
-
-                                :else
-                                (true? (:ok? (verify verify-id
-                                                     msg-bytes
-                                                     sig-or-proof
-                                                     {:context context
-                                                      :allow-v0? allow-v0?
-                                                      :pqc-only? pqc-only?
-                                                      :revoked-ids revoked-ids
-                                                      :advisory-twins advisory-twins
-                                                      :rotation-registry rotation-registry
-                                                      :dsa-provider dsa-provider
-                                                      :skip-context-wrap? skip-context-wrap?}))))]
+                          ver (verify verify-id
+                                      msg-bytes
+                                      sig-or-proof
+                                      {:context context
+                                       :allow-v0? allow-v0?
+                                       :pqc-only? pqc-only?
+                                       :revoked-ids revoked-ids
+                                       :advisory-twins advisory-twins
+                                       :rotation-registry rotation-registry
+                                       :dsa-provider dsa-provider
+                                       :skip-context-wrap? skip-context-wrap?})
+                          ok? (and (true? (:ok? ver))
+                                   (or (not forbid-multisig-proof?)
+                                       (not= :multisig-mldsa65 (:signer-alg ver)))
+                                   (or (nil? allowed-signer-algs)
+                                       (contains? allowed-signer-algs (:signer-alg ver))))]
                       (if ok?
                         (let [sid (or verify-id canon-id)]
                           (assoc acc (:eqk matched) {:signer sid :sig sig-or-proof}))

@@ -219,69 +219,72 @@
   (when-let [body (canonical-grant-body grant)]
     (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical body))))))
 
+(defn- validate-grant-structure
+  [grant ledger-committed?]
+  (if-not (map? grant)
+    (fail-grant :grant-malformed)
+    (let [{kind :grant/kind ops :grant/ops budget :grant/budget nb :grant/not-before exp :grant/expires
+           pglob :grant/path-glob net-uri :grant/network-uri gen-cid :grant/genesis-cid sub-net :grant/subnet
+           sub :grant/subject} grant
+          depth (:grant/depth grant 0)
+          bkind (:kind budget)
+          win-bad? (or (not (nonneg-int? nb)) (not (exact-pos-int? exp))
+                       (if (and ledger-committed? (:legacy-expiry-inclusive? grant)) (exact> nb exp) (exact<= exp nb))
+                       (not (nonneg-int? depth)) (> depth default-max-attenuation-depth))
+          path-req? (or (contains? #{:read :write} kind)
+                        (and (coll? ops) (some #{:pointer-put :pointer-get} ops)))
+          issuer-res (principal/normalize-principal (:grant/issuer grant) {:allow-v0? true})
+          sub-res (if (map? sub) (principal/coerce-principal-spec sub) (principal/normalize-principal sub {:allow-v0? true}))]
+      (cond
+        (not= :grant-v1 (:bitecho/type grant)) (fail-grant :grant-unsupported-type nil {:type (:bitecho/type grant)})
+        (and (contains? grant :legacy-adapter?) (not ledger-committed?))
+        (fail-grant :grant-legacy-adapter-forbidden)
+        (and ledger-committed? (or (some? (:grant/parent-cid grant)) (not (and (nonneg-int? depth) (zero? depth)))))
+        (fail-grant :grant-legacy-chaining-forbidden)
+        (not (contains? grant-kinds kind)) (fail-grant :grant-invalid-kind nil {:kind kind})
+        (not (:ok? issuer-res)) (fail-grant :grant-invalid-issuer nil {:issuer (:grant/issuer grant)})
+        (not (:ok? sub-res)) (fail-grant :grant-invalid-subject nil {:subject sub})
+        (or (not (string? net-uri)) (str/blank? net-uri)) (fail-grant :grant-missing-network-uri)
+        (if ledger-committed?
+          (not (string? gen-cid))
+          (or (not (string? gen-cid)) (not (re-matches #"[0-9a-f]{64}" (str/lower-case gen-cid)))))
+        (fail-grant :grant-invalid-genesis-cid)
+        (or (nil? sub-net) (and (string? sub-net) (str/blank? sub-net)) (and (coll? sub-net) (empty? sub-net)))
+        (fail-grant :grant-missing-subnet)
+        (or (not (coll? ops)) (empty? ops) (not (every? keyword? ops))) (fail-grant :grant-empty-ops-forbidden)
+        (or (and path-req? (nil? pglob))
+            (and (some? pglob) (not (valid-path-glob? pglob))))
+        (fail-grant :grant-invalid-path-glob nil {:path-glob pglob})
+        (not (map? budget)) (fail-grant :grant-missing-budget)
+        (and (contains? non-spend-kinds kind) (or (not= :none bkind) (and (not ledger-committed?) (some spend-ops ops))))
+        (fail-grant :grant-kind-forbids-spend nil {:kind kind :budget-kind bkind})
+        (and (contains? spend-kinds kind) (= :none bkind))
+        (fail-grant :grant-spend-missing-budget nil {:kind kind})
+        (= :spend kind)
+        (cond
+          (not (and (= :cap-ech bkind) (exact-pos-int? (:cap budget)) (nonneg-int? (:spent budget 0)) (exact<= (:spent budget 0) (:cap budget))))
+          (fail-grant :grant-invalid-spend-budget nil {:budget budget})
+          win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
+          :else {:ok? true :grant grant})
+        (= :vault-spend kind)
+        (let [vid (or (:vault-id budget) (:grant/vault-id grant))]
+          (cond
+            (or (not (string? vid)) (str/blank? vid))
+            (fail-grant :grant-missing-vault-id nil {:budget budget})
+            (not (and (= :bps bkind) (exact-pos-int? (:max-per-epoch-bps budget)) (<= (:max-per-epoch-bps budget) 10000)))
+            (fail-grant :grant-invalid-vault-bps nil {:budget budget})
+            win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
+            :else {:ok? true :grant grant}))
+        (or (not (or (= :none bkind) (and (= :cap-ech bkind) (exact-pos-int? (:cap budget)) (nonneg-int? (:spent budget 0)))))
+            win-bad?)
+        (fail-grant :grant-invalid-budget-or-window nil {:budget budget :not-before nb :expires exp :depth depth})
+        :else {:ok? true :grant grant}))))
+
 (defn validate-grant-schema
   "Fail-closed structural & semantic check for `:bitecho/grant-v1` (zero `:budget nil` punning or escalation)."
   ([grant] (validate-grant-schema grant {}))
-  ([grant opts]
-   (if-not (map? grant)
-     (fail-grant :grant-malformed)
-     (let [allow-legacy? (and (true? (:allow-legacy-adapter? opts)) (true? (:legacy-adapter? grant)))
-           {kind :grant/kind ops :grant/ops budget :grant/budget nb :grant/not-before exp :grant/expires
-            pglob :grant/path-glob net-uri :grant/network-uri gen-cid :grant/genesis-cid sub-net :grant/subnet
-            sub :grant/subject} grant
-           depth (:grant/depth grant 0)
-           bkind (:kind budget)
-           win-bad? (or (not (nonneg-int? nb)) (not (exact-pos-int? exp))
-                        (if (and allow-legacy? (:legacy-expiry-inclusive? grant)) (exact> nb exp) (exact<= exp nb))
-                        (not (nonneg-int? depth)) (> depth default-max-attenuation-depth))
-           path-req? (or (contains? #{:read :write} kind)
-                         (and (coll? ops) (some #{:pointer-put :pointer-get} ops)))
-           issuer-res (principal/normalize-principal (:grant/issuer grant) {:allow-v0? true})
-           sub-res (if (map? sub) (principal/coerce-principal-spec sub) (principal/normalize-principal sub {:allow-v0? true}))]
-       (cond
-         (not= :grant-v1 (:bitecho/type grant)) (fail-grant :grant-unsupported-type nil {:type (:bitecho/type grant)})
-         (and (contains? grant :legacy-adapter?) (not allow-legacy?))
-         (fail-grant :grant-legacy-adapter-forbidden)
-         (and allow-legacy? (or (some? (:grant/parent-cid grant)) (not (and (nonneg-int? depth) (zero? depth)))))
-         (fail-grant :grant-legacy-chaining-forbidden)
-         (not (contains? grant-kinds kind)) (fail-grant :grant-invalid-kind nil {:kind kind})
-         (not (:ok? issuer-res)) (fail-grant :grant-invalid-issuer nil {:issuer (:grant/issuer grant)})
-         (not (:ok? sub-res)) (fail-grant :grant-invalid-subject nil {:subject sub})
-         (or (not (string? net-uri)) (str/blank? net-uri)) (fail-grant :grant-missing-network-uri)
-         (if allow-legacy?
-           (not (string? gen-cid))
-           (or (not (string? gen-cid)) (not (re-matches #"[0-9a-f]{64}" (str/lower-case gen-cid)))))
-         (fail-grant :grant-invalid-genesis-cid)
-         (or (nil? sub-net) (and (string? sub-net) (str/blank? sub-net)) (and (coll? sub-net) (empty? sub-net)))
-         (fail-grant :grant-missing-subnet)
-         (or (not (coll? ops)) (empty? ops) (not (every? keyword? ops))) (fail-grant :grant-empty-ops-forbidden)
-         (or (and path-req? (nil? pglob))
-             (and (some? pglob) (not (valid-path-glob? pglob))))
-         (fail-grant :grant-invalid-path-glob nil {:path-glob pglob})
-         (not (map? budget)) (fail-grant :grant-missing-budget)
-         (and (contains? non-spend-kinds kind) (or (not= :none bkind) (and (not allow-legacy?) (some spend-ops ops))))
-         (fail-grant :grant-kind-forbids-spend nil {:kind kind :budget-kind bkind})
-         (and (contains? spend-kinds kind) (= :none bkind))
-         (fail-grant :grant-spend-missing-budget nil {:kind kind})
-         (= :spend kind)
-         (cond
-           (not (and (= :cap-ech bkind) (exact-pos-int? (:cap budget)) (nonneg-int? (:spent budget 0)) (exact<= (:spent budget 0) (:cap budget))))
-           (fail-grant :grant-invalid-spend-budget nil {:budget budget})
-           win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
-           :else {:ok? true :grant grant})
-         (= :vault-spend kind)
-         (let [vid (or (:vault-id budget) (:grant/vault-id grant))]
-           (cond
-             (or (not (string? vid)) (str/blank? vid))
-             (fail-grant :grant-missing-vault-id nil {:budget budget})
-             (not (and (= :bps bkind) (exact-pos-int? (:max-per-epoch-bps budget)) (<= (:max-per-epoch-bps budget) 10000)))
-             (fail-grant :grant-invalid-vault-bps nil {:budget budget})
-             win-bad? (fail-grant :grant-invalid-window-or-depth nil {:not-before nb :expires exp :depth depth})
-             :else {:ok? true :grant grant}))
-         (or (not (or (= :none bkind) (and (= :cap-ech bkind) (exact-pos-int? (:cap budget)) (nonneg-int? (:spent budget 0)))))
-             win-bad?)
-         (fail-grant :grant-invalid-budget-or-window nil {:budget budget :not-before nb :expires exp :depth depth})
-         :else {:ok? true :grant grant})))))
+  ([grant _opts]
+   (validate-grant-structure grant false)))
 
 (defn- hex-str?
   [x]
@@ -475,6 +478,16 @@
                      hop-chk (verify-attenuation-hop child parent)]
                  (if-not (:ok? hop-chk) hop-chk {:ok? true :grant child}))))))))))
 
+(defn- normalize-revoked-set
+  [opts]
+  (into #{} (keep schema/normalize-hex) (or (:revoked-ids opts) (:revoked-dac-ids opts) #{})))
+
+(defn- normalize-trust-anchor-aliases
+  [opts]
+  (into #{} (mapcat #(or (principal/identity-alias-set % (:rotation-registry opts))
+                         (when-let [c (principal/canonical-principal-id % {:allow-v0? true})] #{c})))
+        (or (:trust-anchors opts) #{})))
+
 (defn verify-attenuation-chain
   "Walks `:parent-cid` to trusted root, enforcing depth <= 8, cycle defense, narrowing, signatures & revocation."
   ([leaf parent-chain] (verify-attenuation-chain leaf parent-chain {}))
@@ -485,19 +498,12 @@
        (let [by-id (cond (map? parent-chain) parent-chain
                          (sequential? parent-chain) (into {} (keep #(when (map? %) [(:grant/id %) %])) parent-chain)
                          :else {})
-             revoked (into #{} (keep schema/normalize-hex) (or (:revoked-ids opts) (:revoked-dac-ids opts) #{}))
+             revoked (normalize-revoked-set opts)
              enforce-anchors? (not (true? (:allow-self-signed-root? opts)))
-             anchors (when enforce-anchors?
-                       (into #{} (mapcat #(or (principal/identity-alias-set % (:rotation-registry opts))
-                                              (when-let [c (principal/canonical-principal-id % {:allow-v0? true})] #{c})))
-                             (or (:trust-anchors opts) #{})))]
+             anchors (when enforce-anchors? (normalize-trust-anchor-aliases opts))]
          (loop [cur leaf visited #{} steps 0]
            (let [cid (:grant/id cur)
-                 trusted-legacy? (and (true? (:allow-legacy-adapter? opts))
-                                      (true? (:legacy-adapter? cur)))
-                 sig-ok (if trusted-legacy?
-                          (validate-grant-schema cur opts)
-                          (verify-grant-signature cur opts))]
+                 sig-ok (verify-grant-signature cur opts)]
              (cond
                (not (:ok? sig-ok)) sig-ok
                (contains? revoked cid) (fail-grant :grant-revoked nil {:grant-id cid})
@@ -509,9 +515,8 @@
                    (if (:ok? hop) (recur parent (conj visited cid) (inc steps)) hop))
                  (fail-grant :grant-missing-parent nil {:parent-cid (:grant/parent-cid cur)}))
                :else
-               (let [issuer-als (or (principal/identity-alias-set (:grant/issuer cur) (:rotation-registry opts)) #{})
-                     legacy-root-ok? (and trusted-legacy? (true? (:legacy-adapter-verified? opts)))]
-                 (if (and enforce-anchors? (not legacy-root-ok?) (or (empty? anchors) (not-any? anchors issuer-als)))
+               (let [issuer-als (or (principal/identity-alias-set (:grant/issuer cur) (:rotation-registry opts)) #{})]
+                 (if (and enforce-anchors? (or (empty? anchors) (not-any? anchors issuer-als)))
                    (fail-grant :grant-untrusted-root nil {:issuer (:grant/issuer cur)
                                                           :missing-trust-anchors? (empty? anchors)})
                    {:ok? true :root cur :depth steps}))))))))))
@@ -732,35 +737,48 @@
            :grant/nonce-policy (if paid? {:mode :one-shot} {:mode :sequential-hwm})
            :legacy-kind :app-grant :legacy-raw app-entry}))))))
 
-(defn authorized?
-  "Single pure Sans-IO capability/grant evaluator across P2/P3 (Rules 2, 5)."
-  [{:keys [grant parent-chain request policy]}]
+(defn evaluate-grant-policy
+  "Pure post-chain grant policy evaluator (structural check, revocation, optional trust-anchors,
+   clock/expiry/staleness, issuer/subject separation, subnet/op/path/actor scope, and cap-ech/bps
+   budget enforcement). Used by `authorized?` after cryptographic chain verification and by
+   ledger-committed / cryptographically verified DAC evaluators (`vault-dac`, `spend-dac`, `dac-v1`)."
+  [{:keys [grant request policy]}]
   (let [pol (or policy {})
         req (or request {})
-        legacy? (and (true? (:allow-legacy-adapter? pol)) (true? (:legacy-adapter? grant)))
-        allow-missing-clock? (and legacy? (true? (:allow-missing-clock? pol)))
+        ledger-committed? (true? (:legacy-adapter? grant))
+        struct-res (validate-grant-structure grant ledger-committed?)
+        allow-missing-clock? (and ledger-committed? (true? (:allow-missing-clock? pol)))
         cur-ep (:current-epoch pol)
         max-stale (:max-revocation-staleness-epochs pol default-max-revocation-staleness-epochs)
         sync-ep (:revocation-sync-epoch pol)
-        chain-res (verify-attenuation-chain grant parent-chain pol)
+        revoked (normalize-revoked-set pol)
+        cid (:grant/id grant)
+        check-anchors? (contains? pol :trust-anchors)
+        anchors (when check-anchors? (normalize-trust-anchor-aliases pol))
+        issuer-als (when check-anchors?
+                     (or (principal/identity-alias-set (:grant/issuer grant) (:rotation-registry pol)) #{}))
         sub-id (grant-subject-principal-id (:grant/subject grant))]
     (cond
-      (not (:ok? chain-res)) chain-res
+      (not (:ok? struct-res)) struct-res
+      (or (contains? revoked cid) (true? (:legacy-revoked? grant)))
+      (fail-grant :grant-revoked nil {:grant-id cid})
+      (and check-anchors? (or (empty? anchors) (not-any? anchors issuer-als)))
+      (fail-grant :grant-untrusted-root nil {:issuer (:grant/issuer grant)
+                                             :missing-trust-anchors? (empty? anchors)})
       (or (and (nil? cur-ep) (not allow-missing-clock?))
           (and (some? cur-ep) (not (nonneg-int? cur-ep)))
           (not (nonneg-int? max-stale))
           (and (some? sync-ep) (not (nonneg-int? sync-ep))))
-      (fail-grant :grant-missing-clock nil {:grant-id (:grant/id grant)})
-      (true? (:legacy-revoked? grant)) (fail-grant :grant-revoked nil {:grant-id (:grant/id grant)})
+      (fail-grant :grant-missing-clock nil {:grant-id cid})
       (and (true? (:disallow-never-expires? pol)) (true? (:legacy-never-expires? grant)))
-      (fail-grant :grant-expired nil {:grant-id (:grant/id grant)})
+      (fail-grant :grant-expired nil {:grant-id cid})
       (and (some? cur-ep) (some? sync-ep) (exact> (exact- cur-ep sync-ep) max-stale))
       (fail-grant :revocation-state-stale nil {:current-epoch cur-ep :sync-epoch sync-ep :max-staleness max-stale})
       (and (string? (:network-uri pol)) (not= (:network-uri pol) (:grant/network-uri grant))) (fail-grant :grant-network-mismatch)
       (and (string? (:genesis-cid pol)) (not (str/blank? (:genesis-cid pol))) (not= (:genesis-cid pol) (:grant/genesis-cid grant)))
       (fail-grant :grant-genesis-mismatch)
       (and (contains? spend-kinds (:grant/kind grant))
-           (not (and legacy? (true? (:allow-issuer-equals-subject? pol))))
+           (not (and ledger-committed? (true? (:allow-issuer-equals-subject? pol))))
            (not (principal/identity-aliases-disjoint?
                  (principal/identity-alias-set (:grant/issuer grant) (:rotation-registry pol))
                  (principal/identity-alias-set (or sub-id (:grant/subject grant)) (:rotation-registry pol)))))
@@ -768,8 +786,8 @@
       :else
       (let [nb (:grant/not-before grant)
             exp (:grant/expires grant)
-            skew (when legacy? (:legacy-max-future-skew-epochs grant))
-            ignore-nb? (and legacy? (true? (:ignore-not-before? pol)))
+            skew (when ledger-committed? (:legacy-max-future-skew-epochs grant))
+            ignore-nb? (and ledger-committed? (true? (:ignore-not-before? pol)))
             exp-ok? (or (nil? cur-ep)
                         (true? (:legacy-never-expires? grant))
                         (if (:legacy-expiry-inclusive? grant) (exact<= cur-ep exp) (exact> exp cur-ep)))
@@ -782,7 +800,7 @@
             burn (or burn-fee 0)
             op-kw (cond (keyword? op) op (or (string? op) (symbol? op)) (keyword (str op)) :else nil)
             req-ops (when (coll? ops) (coerce-kw-set ops true))
-            unconstrained-ops? (and legacy? (true? (:legacy-unconstrained-ops? grant)))
+            unconstrained-ops? (and ledger-committed? (true? (:legacy-unconstrained-ops? grant)))
             op-ok? (cond
                      (seq req-ops) (or unconstrained-ops? (boolean (some (:grant/ops grant) req-ops)))
                      (some? op-kw) (or unconstrained-ops? (contains? (:grant/ops grant) op-kw))
@@ -822,9 +840,23 @@
                 (if (exact> new-ep-spent ep-cap)
                   (fail-grant :grant-vault-bps-exceeded nil {:cap (exact->num ep-cap) :spent (exact->num new-ep-spent)})
                   {:ok? true :grant grant :remaining-budget (exact->num (exact- ep-cap new-ep-spent)) :effects []}))))
-          (and (not legacy?) (or (some? amount) (contains? spend-ops op-kw)))
+          (and (not ledger-committed?) (or (some? amount) (contains? spend-ops op-kw)))
           (fail-grant :grant-kind-forbids-spend nil {:kind (:grant/kind grant) :op op})
           :else {:ok? true :grant grant :effects []})))))
+
+(defn authorized?
+  "Single pure Sans-IO capability/grant evaluator across P2/P3 (Rules 2, 5).
+   Always fail-closed: requires a cryptographically verified `:grant/proof` chain
+   anchored in `:trust-anchors` (unless `:allow-self-signed-root? true`), then
+   delegates post-chain policy/budget/expiry/revocation enforcement to `evaluate-grant-policy`."
+  [{:keys [grant parent-chain request policy]}]
+  (let [pol (or policy {})
+        chain-res (verify-attenuation-chain grant parent-chain pol)]
+    (if-not (:ok? chain-res)
+      chain-res
+      (evaluate-grant-policy {:grant grant
+                              :request request
+                              :policy (dissoc pol :trust-anchors)}))))
 
 (defn- valid-dac-v1-hex?
   [s]
@@ -887,18 +919,17 @@
                              (map #(keyword (str/lower-case (name %)))
                                   (if (coll? required-scope) required-scope [required-scope])))
                    auth-res (when (:ok? g-res)
-                              (authorized?
+                              (evaluate-grant-policy
                                {:grant (:grant g-res)
                                 :request {:subnet "global" :path "dac/v1"
                                           :actor (or expected-agent-pubkey norm-agent)
                                           :op (when-not req-ops (keyword (first sorted-scopes)))
                                           :ops req-ops}
-                                :policy (cond-> {:allow-legacy-adapter? true :allow-missing-clock? true
+                                :policy (cond-> {:allow-missing-clock? true
                                                  :current-epoch current-epoch
                                                  :disallow-never-expires? (boolean disallow-never-expires?)
                                                  :revoked-ids revoked-dac-ids :rotation-registry rotation-registry}
-                                          (some? trust-anchors) (assoc :trust-anchors trust-anchors)
-                                          (nil? trust-anchors) (assoc :legacy-adapter-verified? true))}))]
+                                          (some? trust-anchors) (assoc :trust-anchors trust-anchors))}))]
                (cond
                  (or (neg? exp-ep) (and (pos? exp-ep) (< exp-ep iss-ep))) (err "dac-expired")
                  (not (:ok? g-res)) (err "malformed-dac")

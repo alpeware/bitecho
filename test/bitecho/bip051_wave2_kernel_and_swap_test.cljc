@@ -228,10 +228,10 @@
                                               :htlc-id "domA-1"
                                               :current-epoch 150})]
       (is (:ok? tl-check))
-      (is (= :fx/telemetry (:fx/type (first fx-a1))))
-      (is (= :fx/telemetry (:fx/type (first fx-b1))))
-      (is (= :fx/telemetry (:fx/type (first fx-b2))))
-      (is (= :fx/telemetry (:fx/type (first fx-a2))))
+      (is (= :fx/emit (:fx/type (first fx-a1))))
+      (is (= :fx/emit (:fx/type (first fx-b1))))
+      (is (= :fx/emit (:fx/type (first fx-b2))))
+      (is (= :fx/emit (:fx/type (first fx-a2))))
       (is (= :fx/diagnose (:fx/type (first fx-a3))))
       (is (= :htlc-already-settled (:code (first fx-a3))))
       (is (= 1 (get-in k-a3 [:diagnostics :dropped])))
@@ -328,7 +328,7 @@
                                      fx-ledger (get-in k2 [:durable :bridge/fx])]
                                  (and (= :fx-escrow-insufficient (:code (first fx-no-esc)))
                                       (= init-echo (total-fx-supply (get-in k-no-esc [:durable :bridge/fx]) :ECHO))
-                                      (= :fx/telemetry (:fx/type (first fx2)))
+                                      (= :fx/emit (:fx/type (first fx2)))
                                       (= init-echo (total-fx-supply fx-ledger :ECHO))
                                       (= init-tok (total-fx-supply fx-ledger token-asset))
                                       (= in-amt (get-in fx-ledger [:balances [maker :ECHO]]))

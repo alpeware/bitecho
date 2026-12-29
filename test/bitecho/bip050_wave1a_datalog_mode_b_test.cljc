@@ -266,7 +266,9 @@
             [st4 _] (cap-dl/transition st3 {:type :datalog-worker-halted :session-id "s1" :generation (:generation st3)})
             [st5 _] (cap-dl/transition st4 {:type :start-session :session-id "s2" :proof-bytes 1024 :unsealed-bytes 1024 :now-ms 7100})
             [st6 fx-to] (cap-dl/transition st5 {:type :eval-timeout :session-id "s2" :generation (:generation st5)})]
-        (is (some #(= :fx/cancel-datalog-session (:fx/type %)) fx-bump))
+        (is (some #(and (= :fx/exec (:fx/type %))
+                        (= :cancel-datalog-session (:op %)))
+                  fx-bump))
         (is (= 1 (get-in st2 [:datalog :active-slots])) "Slot MUST remain pinned while :reaping")
         (is (some #(= :datalog-reaper-wedged (:code %)) fx-wedge))
         (is (= 1 (get-in st3 [:datalog :active-slots])) "Slot MUST remain pinned even when :datalog-reaper-wedged")

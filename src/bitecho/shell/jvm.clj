@@ -126,8 +126,8 @@
                 dir-res (when has-path? (write-atomic-fsync! state-file encoded))
                 dir-failed? (and (map? dir-res) (false? (:ok? dir-res)))]
             (when dir-failed?
-              (let [diag-fx {:fx/type :fx/telemetry :op :diagnose
-                             :diagnostic {:code :parent-dir-fsync-failed :detail (:detail dir-res)}}]
+              (let [diag-fx {:fx/type :fx/diagnose
+                             :code :parent-dir-fsync-failed :detail (:detail dir-res)}]
                 (when-let [f (:on-telemetry @jvm-atom)] (f diag-fx))
                 (swap! jvm-atom update :telemetry schema/conj-bounded diag-fx)))
             (if (and dir-failed? (boolean (:strict-dir-fsync? @jvm-atom)))
@@ -152,7 +152,7 @@
         (f fx))
       (swap! jvm-atom update :timers schema/conj-bounded fx))
 
-    (:fx/telemetry :fx/emit)
+    (:fx/emit :fx/diagnose)
     (do
       (when-let [f (:on-telemetry @jvm-atom)]
         (f fx))

@@ -3,7 +3,7 @@
    generation-fenced shell lifecycle state machine (`AGENTS.md` Rules 4 & 5).
    - 0 atoms, 0 wall-clock calls, 0 unseeded RNG, 0 direct I/O.
    - Executes all 6 canonical `:fx/*` families (`:fx/stream`, `:fx/cas`,
-     `:fx/persist`, `:fx/crypto`, `:fx/timer`, `:fx/telemetry`) through
+     `:fx/persist`, `:fx/crypto`, `:fx/timer`, `:fx/emit`, `:fx/diagnose`) through
      injectable platform handlers with fail-closed zero-silent-drop diagnostics."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
@@ -100,7 +100,7 @@
       (if-let [err-code (classify-generation-error st event)]
         (reject-stale-generation st cur-gen :dial-open event err-code)
         [(assoc st :phase :open :last-error nil)
-         [{:fx/type :fx/telemetry
+         [{:fx/type :fx/emit
            :op :lifecycle-phase
            :peer-id (:peer-id st)
            :phase :open
@@ -130,7 +130,7 @@
            :op :close-node
            :peer-id (:peer-id st)
            :generation cur-gen}
-          {:fx/type :fx/telemetry
+          {:fx/type :fx/emit
            :op :lifecycle-phase
            :peer-id (:peer-id st)
            :phase :closed
@@ -152,7 +152,7 @@
           (if (and (some? (:pending-persist st))
                    (= actual-req-id expected-req-id))
             [(assoc st :pending-persist nil :last-error nil)
-             [{:fx/type :fx/telemetry
+             [{:fx/type :fx/emit
                :op :persist-committed
                :req-id actual-req-id
                :generation cur-gen}]]

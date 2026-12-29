@@ -1306,20 +1306,21 @@
 
 (defn- persist-jvm-faucet-nullifier!
   [target-rt r now-ms]
-  (when (and target-rt (:subnet-atom target-rt) (:nullifier-blob r))
+  (when-let [sa (and (:nullifier-blob r) (:subnet-atom target-rt))]
     (try-nil
-     #(swap! (:subnet-atom target-rt)
+     #(swap! sa
              (fn [inst]
                (let [nb (:nullifier-blob r)
-                     nptr (:nullifier-pointer r)
-                     bs (or (get-in inst [:data :blobs]) (:blob-store inst) (data/init-blob-store))
-                     bs' (-> (:store (data/put-blob bs nb now-ms))
-                             (data/pin-blob (:blob/cid nb)))
-                     inst1 (-> inst (assoc-in [:data :blobs] bs') (assoc :blob-store bs'))]
-                 (if nptr
-                   (let [d-res (record/apply-pointer-record (or (:data inst1) (data/init-data-state)) nptr {:strict-delta? false})]
-                     (assoc inst1 :data (:state d-res)))
-                   inst1)))))))
+                     d0 (or (:data inst) (data/init-data-state))
+                     bs' (data/pin-blob (:store (data/put-blob (or (:blobs d0) (:blob-store inst) (data/init-blob-store)) nb now-ms)) (:blob/cid nb))
+                     d1 (assoc d0 :blobs bs')
+                     d-res (when-let [p (:nullifier-pointer r)]
+                             (record/apply-pointer-record d1 p {:strict-delta? false}))]
+                 (assoc inst :blob-store bs'
+                        :data (if (:applied? d-res)
+                                (:state d-res)
+                                (do (when d-res (println "[http] nullifier rejected:" (:error d-res)))
+                                    d1)))))))))
 
 (defn- with-jvm-bounded-body!
   [^HttpExchange exchange max-bytes read? f]

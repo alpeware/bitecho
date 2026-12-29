@@ -49,7 +49,7 @@
 
 (defn- record-diagnose!
   [browser-atom cause detail]
-  (let [diag {:fx/type :fx/telemetry
+  (let [diag {:fx/type :fx/diagnose
               :level :diagnose
               :cause cause
               :detail detail}]
@@ -71,7 +71,7 @@
         (-> st
             (assoc :cas (assoc (dissoc cas evict-cid) cid payload))
             (assoc :cas-order (subvec order' 1))
-            (update :telemetry schema/conj-bounded {:fx/type :fx/telemetry
+            (update :telemetry schema/conj-bounded {:fx/type :fx/diagnose
                                                     :level :diagnose
                                                     :cause :browser-shell-cas-evicted
                                                     :detail evict-cid})))
@@ -212,7 +212,7 @@
             (record-diagnose! browser-atom :on-timer-hook-failed (ex-message ex)))))
       (swap! browser-atom update :timers schema/conj-bounded fx))
 
-    (:fx/telemetry :fx/emit)
+    (:fx/emit :fx/diagnose)
     (do
       (swap! browser-atom update :telemetry schema/conj-bounded fx)
       (when-let [f (:on-telemetry @browser-atom)]
@@ -220,7 +220,7 @@
           (f fx)
           (catch :default ex
             (swap! browser-atom update :telemetry schema/conj-bounded
-                   {:fx/type :fx/telemetry
+                   {:fx/type :fx/diagnose
                     :level :diagnose
                     :cause :on-telemetry-hook-failed
                     :detail (ex-message ex)})))))

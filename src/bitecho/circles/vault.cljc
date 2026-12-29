@@ -246,10 +246,12 @@
         (and (>= th 1)
              (:ok? (principal/verify-threshold
                     (:pubkeys ms) tuple sig-map th
-                    {:allow-v0? allow-v0?
+                    {:context :tx
+                     :allow-v0? allow-v0?
+                     :pqc-only? (not allow-v0?)
+                     :skip-context-wrap? true
                      :advisory-twins twin-set
-                     :rotation-registry rot
-                     :legacy-verify-fn #(verify-vault-sig %1 tuple %2 allow-v0? {:rotation-registry rot})}))))
+                     :rotation-registry rot}))))
 
       (and single-pk (or (map? principal-proof) (string? signature)) (not (circle/advisory-twin? twin-set single-pk)))
       (let [allowed? (or (and vault-payer (principal/principal-equal? single-pk vault-payer rot))
@@ -339,10 +341,12 @@
             valid-ok? (and (map? root-ms) (seq (:pubkeys root-ms)) (>= th 1)
                            (:ok? (principal/verify-threshold
                                   (:pubkeys root-ms) tuple sigs th
-                                  {:allow-v0? allow-v0?
+                                  {:context :tx
+                                   :allow-v0? allow-v0?
+                                   :pqc-only? (not allow-v0?)
+                                   :skip-context-wrap? true
                                    :advisory-twins twin-set
-                                   :rotation-registry (:rotation-registry state)
-                                   :legacy-verify-fn #(verify-vault-sig %1 tuple %2 allow-v0? {:rotation-registry (:rotation-registry state)})})))
+                                   :rotation-registry (:rotation-registry state)})))
             unalloc (long0 state :root-unallocated)]
         (cond
           (not (or proof-ok? valid-ok?)) (fail :unauthorized-vault-create {:vault-id vault-id})
@@ -722,15 +726,13 @@
         has-owner? (and (string? owner-id) (not (str/blank? owner-id)))
         g-res (when (and dac v has-owner?) (grant/vault-dac->grant v dac state))
         auth-res (when (:ok? g-res)
-                   (grant/authorized?
+                   (grant/evaluate-grant-policy
                     {:grant (:grant g-res)
                      :request {:subnet (or (:entity-uri v) "global")
                                :actor (or eff-holder holder-pk)
                                :op :vault-spend-dac-spend
                                :amount amt}
-                     :policy {:allow-legacy-adapter? true
-                              :legacy-adapter-verified? true
-                              :allow-issuer-equals-subject? (map? (:owner-multisig v))
+                     :policy {:allow-issuer-equals-subject? (map? (:owner-multisig v))
                               :ignore-not-before? true
                               :current-epoch ep
                               :vault-balance (long (or (:balance v) 0))

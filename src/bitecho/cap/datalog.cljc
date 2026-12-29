@@ -846,7 +846,7 @@
    - `:start-session`: enforces `:max-concurrent-sessions`, `:reserved-authenticated-sessions`,
      `:max-sessions-per-principal` (`2` auth / `1` anon), cooldowns, and byte limits (`W2.2`).
    - `:bump-generation`: increments `:generation`, transitions all `:running` sessions to `:reaping`,
-     emits `:fx/cancel-datalog-session`, and keeps RAM/slot reservations pinned until `:datalog-worker-halted`.
+     emits `:fx/exec` (`:op :cancel-datalog-session`), and keeps RAM/slot reservations pinned until `:datalog-worker-halted`.
    - `:logical-tick`: rejects mismatched `:generation != cur-gen` (`Axiom L3`) via
      `:stale-logical-tick-ignored`, and emits `:datalog-reaper-wedged` once per wedged session while keeping reservations pinned.
    - `:datalog-worker-halted` / `:datalog-settle` / `:eval-timeout`: releases slot & evicts ephemeral anon key."
@@ -944,7 +944,8 @@
              (fn [[m fx] sid s]
                (if (= :running (:status s))
                  [(assoc m sid (assoc s :status :reaping :cancelled? true :reap-started-ms eff-now :wedged-reported? false))
-                  (conj fx {:fx/type :fx/cancel-datalog-session
+                  (conj fx {:fx/type :fx/exec
+                            :op :cancel-datalog-session
                             :session-id sid
                             :generation next-gen})]
                  [(assoc m sid s) fx]))

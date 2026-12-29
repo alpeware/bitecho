@@ -66,7 +66,7 @@
     :fx/timer
     (swap! sim-atom update :timers conj fx)
 
-    :fx/telemetry
+    (:fx/emit :fx/diagnose)
     (swap! sim-atom update :telemetry conj fx)
 
     nil))

@@ -169,14 +169,14 @@
                                                            "subnet_id" child-sub
                                                            "parent_subnet" parent-sub}
                                                  (:privkey holder))
-          parent-ptr-valid (get-in (:state res-valid) [:subnets parent-sub :data :pointers [parent-sub (str "anchor/" child-sub)]])
+          parent-ptr-valid (record/state-resolve-pointer (get-in (:state res-valid) [:subnets parent-sub :data]) parent-sub (str "anchor/" child-sub))
           ;; Expired DAC holder runs anchor-subnet at epoch 10 -> parent subnet rejects (pointer NOT stored)
           st-expired (assoc st-with-parent :dac expired-dac)
           res-expired (hub-dispatch/handle-command st-expired {"cmd" "anchor-subnet"
                                                                "subnet_id" child-sub
                                                                "parent_subnet" parent-sub}
                                                    (:privkey holder))
-          parent-ptr-expired (get-in (:state res-expired) [:subnets parent-sub :data :pointers [parent-sub (str "anchor/" child-sub)]])]
+          parent-ptr-expired (record/state-resolve-pointer (get-in (:state res-expired) [:subnets parent-sub :data]) parent-sub (str "anchor/" child-sub))]
       (is (true? (get-in res-valid [:response "ok"])))
       (is (some? parent-ptr-valid) "Valid anchor-DAC holder MUST be admitted by parent subnet via handle-multiplexed-anchor-effects")
       (is (nil? parent-ptr-expired) "Expired anchor-DAC holder MUST be rejected by parent subnet at epoch 10"))))

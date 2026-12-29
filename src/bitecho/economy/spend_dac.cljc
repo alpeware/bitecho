@@ -301,7 +301,7 @@
       :else
       (let [g-res (grant/spend-dac->grant allowance)
             auth-res (when (:ok? g-res)
-                       (grant/authorized?
+                       (grant/evaluate-grant-policy
                         {:grant (:grant g-res)
                          :request {:subnet "global"
                                    :path "spend-dac/v1"
@@ -309,9 +309,7 @@
                                    :op op
                                    :amount amount
                                    :burn-fee burn-fee}
-                         :policy {:allow-legacy-adapter? true
-                                  :legacy-adapter-verified? true
-                                  :allow-issuer-equals-subject? true
+                         :policy {:allow-issuer-equals-subject? true
                                   :ignore-not-before? true
                                   :current-epoch cur-ep
                                   :rotation-registry (:rotation-registry ledger-state)}}))

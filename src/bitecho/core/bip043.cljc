@@ -362,48 +362,47 @@
            (diagnose-error :invalid-quorum-config {:threshold req-thresh
                                                    :trusted-count (count trusted-set)})
            (let [signing-bytes (fressian/utf8->bytes (canonical-repo-manifest-signing-str manifest))
-                 sigs-in (map (fn [{:keys [owner-pubkey] :as e}]
-                                {:signer owner-pubkey :sig-or-proof e})
-                              (:sigs manifest))
-                 ver (principal/verify-threshold
-                      trusted-set
-                      signing-bytes
-                      sigs-in
-                      req-thresh
-                      {:allow-v0? true
-                       :skip-context-wrap? true
-                       :legacy-verify-fn
-                       (fn [_ {:keys [owner-pubkey sig sig-alg mldsa65-sig mldsa65-pk mldsa65-pk-sig]}]
+                 dsa-prov (pqc/default-mldsa65-provider)
+                 eligible-sigs
+                 (keep (fn [{:keys [owner-pubkey sig sig-alg mldsa65-sig mldsa65-pk mldsa65-pk-sig]}]
                          (let [norm-ed64 (kp/normalize-pubkey-hex owner-pubkey)
                                pinned-dsa (get pinned-dsa-map norm-ed64)]
                            (cond
                              (or (nil? sig-alg) (= :ed25519 sig-alg))
-                             (and (nil? pinned-dsa)
-                                  (boolean (crypto/verify owner-pubkey signing-bytes sig)))
+                             (when (nil? pinned-dsa)
+                               {:signer owner-pubkey :sig-or-proof sig})
 
                              (= :hybrid-ed25519-mldsa65 sig-alg)
                              (let [norm-dsa (when (string? mldsa65-pk) (str/lower-case (str/trim mldsa65-pk)))
                                    pin-ok? (or (nil? pinned-dsa) (= pinned-dsa norm-dsa))
-                                   bind-ok? (and (string? mldsa65-pk-sig)
+                                   bind-ok? (and pin-ok?
+                                                 (string? mldsa65-pk-sig)
                                                  (boolean (crypto/verify owner-pubkey
                                                                          (pqc/mldsa65-pk-binding-bytes norm-ed64 norm-dsa)
                                                                          mldsa65-pk-sig)))
-                                   ed-ok? (and pin-ok? bind-ok?
-                                               (boolean (crypto/verify owner-pubkey signing-bytes sig)))
-                                   dsa-pk-b (when ed-ok?
+                                   dsa-pk-b (when bind-ok?
                                               (try (fressian/hex->bytes norm-dsa)
                                                    (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                   dsa-sig-b (when ed-ok?
+                                   dsa-sig-b (when bind-ok?
                                                (try (fressian/hex->bytes mldsa65-sig)
                                                     (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                   dsa-res (when (and ed-ok? dsa-pk-b dsa-sig-b)
-                                             (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
+                                   dsa-res (when (and bind-ok? dsa-pk-b dsa-sig-b)
+                                             (pqc/mldsa65-verify dsa-prov
                                                                  dsa-pk-b
                                                                  signing-bytes
                                                                  dsa-sig-b))]
-                               (boolean (and ed-ok? (:ok? dsa-res))))
+                               (when (:ok? dsa-res)
+                                 {:signer owner-pubkey :sig-or-proof sig}))
 
-                             :else false)))})
+                             :else nil)))
+                       (:sigs manifest))
+                 ver (principal/verify-threshold
+                      trusted-set
+                      signing-bytes
+                      eligible-sigs
+                      req-thresh
+                      {:allow-v0? true
+                       :skip-context-wrap? true})
                  verified-signers (set (:verified-signers ver))]
              (if (:ok? ver)
                {:ok? true

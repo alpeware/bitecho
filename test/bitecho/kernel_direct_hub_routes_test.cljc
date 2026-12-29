@@ -2107,7 +2107,7 @@
            :doc "Persist barrier always executes strictly before outbound sends and aborts on failure."}
   prop-persist-barrier-strictly-before-outbound-sends 50
   (prop/for-all [barrier-mode (gen/elements [:ok-true :ok-map :fail-false :fail-map :fail-throw])
-                 send-kind (gen/elements [:fx/send :fx/net :net-envelope :send-vote])
+                 send-kind (gen/elements [:fx/send :net-envelope :send-vote])
                  n-sends (gen/choose 1 5)
                  n-local (gen/choose 0 3)]
                 (let [trace (atom [])
@@ -2131,7 +2131,6 @@
                            all-fx
                            {:fx/emit (fn [fx] (swap! trace conj [:emit (:id fx)]))
                             :fx/send send-handler
-                            :fx/net send-handler
                             :net-envelope send-handler
                             :send-vote send-handler}
                            {:persist-barrier-fn barrier-fn
@@ -4720,7 +4719,7 @@
             {:fx/type :fx/persist :op :save :req-id :r2 :fail? true}
             {:fx/type :fx/crypto :op :sign}
             {:fx/type :fx/timer :op :schedule :ms 100}
-            {:fx/type :fx/telemetry :op :emit}
+            {:fx/type :fx/emit :op :emit}
             {:fx/type :fx/unknown-rogue :op :noop}])
           res (kernel-exec/exec-effects!
                valid
@@ -4738,12 +4737,12 @@
                                 {:follow-up-events [{:op :persist-ack :req-id (:req-id fx)}]}))
                 :fx/crypto (fn [fx] (swap! seen conj (:fx/type fx)))
                 :fx/timer (fn [fx] (swap! seen conj (:fx/type fx)))
-                :fx/telemetry (fn [fx] (swap! seen conj (:fx/type fx)))}
+                :fx/emit (fn [fx] (swap! seen conj (:fx/type fx)))}
                {:on-diagnose! #(swap! diags conj %)})]
       (is (= 6 (:executed res)))
       (is (= 2 (:errors res)))
       (is (= 1 (count invalid)))
-      (is (= [:fx/stream :fx/stream :fx/cas :fx/persist :fx/persist :fx/crypto :fx/timer :fx/telemetry]
+      (is (= [:fx/stream :fx/stream :fx/cas :fx/persist :fx/persist :fx/crypto :fx/timer :fx/emit]
              @seen))
       (is (some #(= :cas-done (:op %)) (:follow-up-events res)))
       (is (some #(= :persist-ack (:op %)) (:follow-up-events res)))
@@ -5183,8 +5182,8 @@
                                                                   :generation (:gen pconn)
                                                                   :seq (:seq c)})
                                        [pconn' fx] (kernel/transition-persist pconn ev)
-                                       save-fx (filter #(= :fx/persist (:fx/type %)) fx)
-                                       release-fx (filter #(= :fx/release-sends (:fx/type %)) fx)
+                                       save-fx (filter #(and (= :fx/persist (:fx/type %)) (= :save-root (:op %))) fx)
+                                       release-fx (filter #(and (= :fx/persist (:fx/type %)) (= :release-sends (:op %))) fx)
                                        inv-ok? (and
                                                 ;; Never more than 1 persist effect dispatched at once
                                                 (<= (count save-fx) 1)
@@ -5558,7 +5557,7 @@
 
 (deftest ishell-six-canonical-effect-families-test
   (testing "SC-1/Wave 2: canonical-effect-families defines exactly the 6 BIP-048 :fx/* families and rejects unknown families fail-closed"
-    (is (= #{:fx/stream :fx/cas :fx/persist :fx/crypto :fx/timer :fx/telemetry}
+    (is (= #{:fx/stream :fx/cas :fx/persist :fx/crypto :fx/timer :fx/emit :fx/diagnose}
            fx/canonical-effect-families))
     (is (true? (fx/ishell-effect? {:fx/type :fx/persist :op :save-root :seq 1 :durable {}})))
     (is (true? (fx/ishell-effect? {:fx/type :fx/stream :op :send :stream-id "s1" :payload {}})))
@@ -6064,7 +6063,7 @@
            (fx/exec-effects!
             bsh
             [{:fx/type :fx/stream :stream-id "s1" :payload {:a 1}}
-             {:fx/type :fx/telemetry :level :info :cause :probe}
+             {:fx/type :fx/emit :level :info :cause :probe}
              {:fx/type :fx/unknown-kind :foo 1}
              {:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 5 :voted-epochs #{5}}}]
             (fn [evs] (swap! events into evs)))
@@ -9284,7 +9283,7 @@
                               (:state-atom rt) kernel/step-one
                               {:op :conn/dial-started :ingress :shell :genesis-cid p1a-genesis-cid
                                :scope :conn :generation gen-n :peer-id (str "w4b-" req-suffix)}
-                              {:fx/stream noop :fx/telemetry noop :fx/emit noop})]
+                              {:fx/stream noop :fx/emit noop :fx/diagnose noop})]
                      (and deleted? (false? (:cap-exceeded? res))
                           (diag-conserved? (:diagnostics @(:state-atom rt)))))
                    :cljs

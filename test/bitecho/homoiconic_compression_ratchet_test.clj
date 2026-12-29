@@ -50,22 +50,20 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-064 Wave 3 FINAL re-baseline:
-   routed final 8 pointer-table writers through core/record/apply-record (pointer-table-writers 8->0),
-   removed legacy pointer read fallbacks, folded Lumen 1054/1056 L1 rec-fx forwarding;
-   tightened :min-cljc-share 0.786936->0.786978, :max-shell-total-sexprs 103252->103233,
-   :max-shell-node-light-sexprs 26354->26352, :max-shell-node-full-sexprs 21461->21448,
-   :max-shell-jvm-full-sexprs 11406->11405, :min-defspec-share 0.33044->0.33067;
-   re-baselined :max-test-sexprs & :max-test-prod-sexpr-ratio for Wave 3 defspec). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-065 Wave 1 re-baseline:
+   eliminated all 4 unregistered :fx/* families (4->0) and all 10 :legacy-adapter-bypass sites (10->0);
+   tightened :max-total-sexprs 329343->329321, :min-cljc-share 0.786978->0.786982,
+   :max-shell-total-sexprs 103233->103228, :min-defspec-share 0.33067->0.33113;
+   re-baselined :max-test-sexprs & :max-test-prod-sexpr-ratio for 2 new Wave 1 defspecs). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329372
+   :max-total-sexprs 329350
    :max-sexprs-per-cap 8034.0
    :min-cljc-share 0.786997
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-064 Wave 3 FINAL; zero slack)
-   :max-shell-total-sexprs 103233
+   ;; P4: Per-target shell s-exprs (BIP-065 Wave 1; zero slack)
+   :max-shell-total-sexprs 103228
    :max-shell-browser-sexprs 23252
    :max-shell-node-light-sexprs 26352
    :max-shell-jvm-light-sexprs 7923
@@ -95,14 +93,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-064 Wave 3B hotfix)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-065 Wave 1)
    :max-test-files 280
-   :max-test-sexprs 345217
-   :max-test-prod-sexpr-ratio 1.048107
+   :max-test-sexprs 345381
+   :max-test-prod-sexpr-ratio 1.04868
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.33079})
+   :min-defspec-share 0.33124})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
@@ -1039,7 +1037,7 @@
                        (empty? (scan "src/bitecho/fressian.cljc" "(def o default-v1-compat-decode-opts)"))))))
 
 (defspec ^{:fast true
-           :doc "BIP-060 T4: :cap/invoke verb preserves state and emits canonical :fx/telemetry :cap/invoked effect."}
+           :doc "BIP-060 T4: :cap/invoke verb preserves state and emits canonical :fx/emit :cap/invoked effect."}
   prop-cap-invoke-verb-telemetry-invariant 30
   (prop/for-all [cap-id (gen/not-empty gen/string-alphanumeric)
                  target (gen/not-empty gen/string-alphanumeric)]
@@ -1049,7 +1047,7 @@
                                                           :target target})]
                   (and (= st next-st)
                        (= 1 (count fx))
-                       (= :fx/telemetry (:fx/type (first fx)))
+                       (= :fx/emit (:fx/type (first fx)))
                        (= :emit-event (:op (first fx)))
                        (= :cap/invoked (get-in (first fx) [:event :type]))
                        (= cap-id (get-in (first fx) [:event :cap-id]))

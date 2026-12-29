@@ -382,14 +382,18 @@
                        :grant/not-before 1
                        :grant/expires 50
                        :grant/nonce-policy {:mode :sequential-hwm}}
-            auth-res (grant/authorized?
+            auth-res (grant/evaluate-grant-policy
                       {:grant self-sdac
                        :request {:subnet "global" :actor s1-pk :op :transfer :amount 100}
-                       :policy {:allow-legacy-adapter? true
-                                :allow-self-signed-root? true
-                                :current-epoch 10}})]
+                       :policy {:current-epoch 10}})]
         (is (false? (:ok? auth-res)))
-        (is (= :grant-issuer-subject-conflict (:error auth-res)))))))
+        (is (= :grant-issuer-subject-conflict (:error auth-res)))
+        (is (= :grant-legacy-adapter-forbidden
+               (:error (grant/authorized?
+                        {:grant self-sdac
+                         :request {:subnet "global" :actor s1-pk :op :transfer :amount 100}
+                         :policy {:allow-self-signed-root? true
+                                  :current-epoch 10}}))))))))
 
 (defspec ^{:doc "H5: Vault without any identifiable owner fails closed with counted :vault-missing-owner diagnostic (no synthetic zero payer)."}
   prop-h5-vault-without-owner-fails-closed 20

@@ -1422,16 +1422,13 @@
             nested-multisig? (some (fn [[_ pf]] (multisig-proof-shape? pf)) principal-proofs)
             ver (principal/verify-threshold
                  trusted payload-bytes principal-proofs required-thresh
-                 {:revoked-ids revoked
-                  :legacy-verify-fn
-                  (fn [npk pf]
-                    (when (and (map? pf) (not (multisig-proof-shape? pf)))
-                      (let [v (principal/verify-principal-proof
-                               npk payload-bytes pf dsa-prov
-                               {:context :pointer :allow-v0? false})]
-                        (and (true? (:ok? v))
-                             (not= :multisig-mldsa65 (:signer-alg v))
-                             (contains? single-signer-pqc-algs (:signer-alg v))))))})]
+                 {:context :pointer
+                  :allow-v0? false
+                  :pqc-only? true
+                  :revoked-ids revoked
+                  :dsa-provider dsa-prov
+                  :allowed-signer-algs single-signer-pqc-algs
+                  :forbid-multisig-proof? true})]
         (cond
           revoked-present? {:ok? false :error :revoked-deploy-authority}
           nested-multisig? {:ok? false :error :nested-multisig-not-allowed}

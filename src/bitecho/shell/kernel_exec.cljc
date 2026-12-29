@@ -17,7 +17,7 @@
   32)
 
 (def ^:private outbound-send-tags
-  #{:fx/send :fx/net :send :broadcast :net-envelope :net/send-envelopes
+  #{:fx/send :send :broadcast :net-envelope :net/send-envelopes
     :relay-send :http/replicate-pointer :http/replicate-blob :broadcast-heartbeat})
 
 (defn- raw-tag-of [fx]
@@ -297,5 +297,5 @@
      :fx/crypto delegate!
      :fx/timer delegate!
      :fx/stream delegate!
-     :fx/telemetry delegate!
-     :fx/emit delegate!}))
+     :fx/emit delegate!
+     :fx/diagnose delegate!}))

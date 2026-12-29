@@ -109,7 +109,7 @@
 
 (defmethod apply-verb :node/status
   [state _event]
-  [state [{:fx/type :fx/telemetry
+  [state [{:fx/type :fx/emit
            :op :rpc-reply
            :payload {:durable-keys (vec (sort (keys (:durable state))))
                      :diagnostics (:diagnostics state)}}]])
@@ -129,7 +129,7 @@
         lookup-cid (when cid-matches-ptr? (or cid (:cid ptr)))
         blob (when (and ps lookup-cid) (get-in ps [:blobs lookup-cid]))]
     (if (and blob cid-matches-ptr?)
-      [state [{:fx/type :fx/telemetry
+      [state [{:fx/type :fx/emit
                :op :rpc-reply
                :payload {:cid (:cid blob)
                          :pointer ptr
@@ -276,7 +276,7 @@
                             (and (or (nil? sub) (= s sub))
                                  (or (nil? prefix) (str/starts-with? (str p) (str prefix))))))
                   (mapv (fn [[[s p] entry]] (assoc entry :subnet s :path p))))]
-    [state [{:fx/type :fx/telemetry
+    [state [{:fx/type :fx/emit
              :op :rpc-reply
              :payload {:pointers ptrs
                        :pinned-count (count (:pinned-cids ps))}}]]))
@@ -335,7 +335,7 @@
 
 (defmethod apply-verb :cap/invoke
   [state event]
-  [state [{:fx/type :fx/telemetry
+  [state [{:fx/type :fx/emit
            :op :emit-event
            :event {:type :cap/invoked
                    :cap-id (:cap-id event)
@@ -461,7 +461,7 @@
                         :req-id req-id
                         :envelope signed-env})
                  true
-                 (conj {:fx/type :fx/telemetry
+                 (conj {:fx/type :fx/emit
                         :op :emit-event
                         :event {:type :crypto/done
                                 :req-id req-id}}))]
@@ -520,7 +520,7 @@
           res (op-fn fx-ledger event)]
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/fx] (:ledger res))
-         [{:fx/type :fx/telemetry
+         [{:fx/type :fx/emit
            :op :emit-event
            :event {:type ok-ev-type
                    :maker (:maker event)
@@ -572,7 +572,7 @@
                 :max-quote-ttl-epochs eff-ttl})]
       (if (:ok? res)
         [(assoc-in state [:durable :bridge/fx] (:ledger res))
-         [{:fx/type :fx/telemetry
+         [{:fx/type :fx/emit
            :op :emit-event
            :event {:type :bridge/swapped
                    :quote-id (:quote-id res)
@@ -885,7 +885,7 @@
                                   :target (or (:target event) (:target entry))
                                   :last-error nil)]
             [(assoc-in state [:ephemeral :conns peer-id] next-entry)
-             [{:fx/type :fx/telemetry
+             [{:fx/type :fx/emit
                :op :emit-event
                :event {:type :conn/opened
                        :peer-id peer-id
@@ -1258,7 +1258,9 @@
                                 :pending-sends remaining))
                 fx (cond-> []
                      (seq released)
-                     (conj {:fx/type :fx/release-sends
+                     (conj {:fx/type :fx/persist
+                            :op :release-sends
+                            :seq c-seq
                             :committed-seq c-seq
                             :sends released})
                      q

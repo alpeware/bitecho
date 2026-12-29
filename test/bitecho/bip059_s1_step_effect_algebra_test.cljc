@@ -51,7 +51,7 @@
       {:kind :unknown-legacy-kind :bar 2}
       :not-a-map])]))
 
-(defspec ^{:doc "BIP-060 W2-B: fx/normalize-effect is strictly closed over canonical 10-family :fx/* (+ :fx/telemetry bridge), idempotent, and fails closed on unknown tags."}
+(defspec ^{:doc "BIP-060 W2-B / BIP-065 W1: fx/normalize-effect is strictly closed over canonical 10-family :fx/*, idempotent, and fails closed on unknown tags."}
   prop-fx-normalize-idempotent-and-total-test 120
   (prop/for-all [raw-fx (gen/vector gen-canonical-or-unknown-effect 0 25)]
                 (let [norm1 (fx/normalize-effects raw-fx)
@@ -97,7 +97,7 @@
       (is (map? (:opt spec)) (str "Missing :opt for " k)))
     (is (not-any? schema/valid-effect? [{:fx/type :fx/unknown} :not-a-map]))
     (is (not-any? fx/diagnose? [nil {:fx/type :fx/emit}])))
-  (testing "BIP-060 W2-B: IShell lives in bitecho.fx and normalize-effect is strictly closed over schema/effect-families (+ :fx/telemetry)"
+  (testing "BIP-060 W2-B / BIP-065 W1: IShell lives in bitecho.fx and normalize-effect is strictly closed over schema/effect-families"
     (is (and (some? fx/IShell) (fn? fx/exec-effects!) (set? fx/canonical-effect-families)))
     (doseq [raw [{:effect :send-envelope :to "p1"}
                  {:effect :wal-append-fsync :seq 1}
@@ -347,3 +347,21 @@
 ;; =============================================================================
 
 ;; Static purity/diagnostics ratchet superseded by homoiconic_compression_ratchet_test.clj (Wave 9B).
+
+(defspec ^{:doc "BIP-065 Wave 1: canonical :fx/emit, :fx/diagnose, :fx/persist (:release-sends), and :fx/exec (:cancel-datalog-session) conform to schema/effect-registry and round-trip through IShell; unregistered :fx/telemetry fails closed."}
+  prop-bip065-w1-canonical-fx-roundtrip-and-telemetry-rejected 50
+  (prop/for-all [c-seq (gen/choose 0 1000)
+                 gen-n (gen/choose 1 100)
+                 sid (gen/elements ["s1" "s2" "s3"])]
+                (let [emit-fx {:fx/type :fx/emit :op :emit-event :event {:type :cap/invoked}}
+                      diag-fx {:fx/type :fx/diagnose :op :diagnose :code :bad-sig}
+                      rel-fx {:fx/type :fx/persist :op :release-sends :seq c-seq :committed-seq c-seq :sends []}
+                      cancel-fx {:fx/type :fx/exec :op :cancel-datalog-session :session-id sid :generation gen-n}
+                      canonical-batch [emit-fx diag-fx rel-fx cancel-fx]
+                      ishell-batch (fx/to-ishell-effects canonical-batch)
+                      tel-norm (fx/normalize-effect {:fx/type :fx/telemetry :op :emit-event :event {:x 1}})]
+                  (and (every? schema/valid-effect? canonical-batch)
+                       (every? #(contains? schema/effect-families (:fx/type %)) ishell-batch)
+                       (every? fx/ishell-effect? ishell-batch)
+                       (= :fx/diagnose (:fx/type tel-norm))
+                       (= :unknown-effect-kind (:code tel-norm))))))

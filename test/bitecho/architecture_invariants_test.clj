@@ -42,13 +42,14 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-064 Wave 3 FINAL: pointer-table-writers 8->0)."
+   (zero slack, monotonic — tightened in BIP-065 Wave 1: fx-unregistered-families 4->0,
+   legacy-adapter-bypass 10->0, raw-signing-calls 238->235)."
   {:max-zero-caller-primitives 6
    :max-mutable-cells 243
    :max-effect-executors-broad 72
    :max-legacy-effect-shapes 426
    :max-fx-op-pairs 131
-   :max-fx-unregistered-families 4
+   :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 242
    :max-re-export-aliases 366
@@ -60,9 +61,9 @@
    :max-v2-projection-sites 0
    :max-v1-fallback-decodes 0
    :max-unbounded-wire-decodes 0
-   :max-raw-signing-calls 238
+   :max-raw-signing-calls 235
    :max-pipe-signing-strings 59
-   :max-legacy-adapter-bypass 10
+   :max-legacy-adapter-bypass 0
    :max-revocation-stores 19
    :max-domain-fns-in-config 13
    :max-node-unhandled-snapshot-ops 0
