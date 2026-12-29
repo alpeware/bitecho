@@ -40,6 +40,7 @@ Complete registry of committed Bitecho Improvement Proposals (**BIP-000** throug
 | **BIP-051** | Wave 1 / `v0.23.36` | `:stage-1-consented` | [`bip-051-bridge-fx-htlc.edn`](bip-051-bridge-fx-htlc.edn) ([Spec](BIP-051.md) `e57987c6053e2abf65b2ef95c54b2d0c3e7b1f90ea55e667eefdc81bc4138013`) | `b1ddcaaab76835e6dc3dc3fe8788d657da65320ac147d0c169f0d77493b21e04` |
 | **BIP-052** | Wave 1 / `v0.23.36` | `:stage-1-consented` | [`bip-052-cap-vcs.edn`](bip-052-cap-vcs.edn) ([Spec](BIP-052.md) `d14eb8d1038ceb80d41dae938fded336e901463ff42ade7eb9c60a9e17bbf215`) | `cf1e9a3a7b9f1a5839da28602f1d2d3f825ec82906e00e32843797301afdfc82` |
 | **BIP-060** | Phase 3 / Ratchet v2 | `:stage-1-consented` | [Spec](BIP-060.md) | `de27716da59a2c8dadf19dcb6dfcb4f71afee828650217e36cf06162ce222bf9` |
+| **BIP-061** | P1 Ownership Inversion & Slim `IShell` | `:draft` | [Spec](BIP-061.md) | `5d45422cc05d449a828f33fc50688b956e5787eb4cae36138e277eabc645329a` |
 
 ## Active Staged Rollouts
 
