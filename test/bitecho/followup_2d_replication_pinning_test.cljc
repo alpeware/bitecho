@@ -160,7 +160,7 @@
                                            :pointer crqc-bip-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (nil? (get-in (:state res) [:governance :bips [subnet "BIP-999"]])))
-        (is (nil? (get-in (:state res) [:governance :pointers [subnet "bip/BIP-999"]])))
+        (is (nil? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]])))
         (is (= 1 (get-in (:state res) [:diagnostics :governance-replication-rejected])))
         (is (= 1 (get-in (:state res) [:diagnostics :replication-pin-rejected])))
         (is (= "pqc-mldsa65-pk-mismatch" (get (first (:stdout-events res)) "cause")))))
@@ -174,7 +174,7 @@
                                            :pointer honest-bip-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
         (is (some? (get-in (:state res) [:governance :bips [subnet "BIP-999"]])))
-        (is (some? (get-in (:state res) [:governance :pointers [subnet "bip/BIP-999"]])))
+        (is (some? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]])))
         (is (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0)))))
 
     (testing ":governance-replicate :bounty-create rejects CRQC-substituted capability-pointer fail-closed"

@@ -6835,7 +6835,7 @@
                     (str/replace (str/trim (str req-path)) #"^/+" ""))
         req-sub (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) config/default-network-uri)
         cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
-                         (get-in @state-atom [:artifact-pointers [(str req-sub) norm-path] :pointer/target]))
+                         (:pointer/target (core-record/state-resolve-pointer @state-atom (str req-sub) norm-path)))
         fallback-cid (or (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map) cached-ptr-cid)
         hot-blob? (boolean (and fallback-cid
                                 (or (get-in @state-atom [:artifact-blobs fallback-cid])

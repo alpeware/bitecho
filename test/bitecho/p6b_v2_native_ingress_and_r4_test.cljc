@@ -99,11 +99,7 @@
                   handler (case kind
                             :storage wire-ingress/handle-wire-storage-replicate
                             :artifact wire-ingress/handle-wire-artifact-replicate
-                            :capability wire-ingress/handle-wire-capability-replicate)
-                  ptr-key (case kind
-                            :storage :storage-pointers
-                            :artifact :artifact-pointers
-                            :capability :capabilities)]
+                            :capability wire-ingress/handle-wire-capability-replicate)]
               (loop [rem steps
                      w-st {}
                      d-st {:blobs {} :pointers {} :pointer-chains {}}]
@@ -111,8 +107,11 @@
                   true
                   (let [{:keys [seq term tag]} (first rem)
                         {:keys [ptr blob]} (make-signed-ptr-and-blob ed-kp subnet path seq term tag)
-                        existing (get-in w-st [ptr-key [subnet path]])
-                        cur-seq (long (or (when existing (:pointer/seq existing)) 0))
+                        existing (or (when (= :capability kind) (get-in w-st [:capabilities [subnet path]]))
+                                     (record/state-resolve-pointer w-st subnet path))
+                        cur-seq (long (or (when existing (:pointer/seq existing))
+                                          (record/state-min-seq w-st subnet path)
+                                          0))
                         ptr-ver (data/verify-pointer ptr nil)
                         expected-ord (record/compare-record-order existing ptr
                                                                   {:principal-type (:principal-type ptr-ver)

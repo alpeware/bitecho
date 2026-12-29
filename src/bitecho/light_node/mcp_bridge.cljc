@@ -9,7 +9,8 @@
    - Fail-closed origin, source-identity, envelope, and subnet validation with counted
      `:diagnose` effects (Rule 5).
    100% pure `.cljc` portable across JVM and ClojureScript."
-  (:require [bitecho.fressian :as fressian]
+  (:require [bitecho.core.record :as core-record]
+            [bitecho.fressian :as fressian]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.schema :as schema]
@@ -1094,7 +1095,7 @@
   [app-origin app-cid cached light-state match-ptr-fn verify-ptr-fn]
   (let [norm-cid (when (string? app-cid) (str/lower-case (str/trim app-cid)))
         parsed (artifact-browser/parse-app-origin app-origin)
-        all-ptrs (when light-state (concat (vals (:artifact-pointers light-state)) (vals (:pointers light-state))))
+        all-ptrs (when light-state (vals (core-record/state-all-pointers light-state)))
         eff (match-ptr-fn parsed norm-cid all-ptrs cached verify-ptr-fn)]
     (artifact-browser/verify-app-grant-identity
      {:app-origin app-origin :app-cid norm-cid

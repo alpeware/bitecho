@@ -10,6 +10,7 @@
             [bitecho.config.flags :as flags]
             [bitecho.core.executor :as executor]
             [bitecho.core.p2p-ring :as p2p-ring]
+            [bitecho.core.record :as core-record]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.puzzle-ops :as puzzle]
@@ -994,12 +995,7 @@
                           :burn burn-amt
                           :local-only? local-only?
                           :net-envelopes []}}
-          (let [local-prev-seq (long (or (get-in state [:artifact-min-seqs [subnet ptr-path]])
-                                         (when-let [p (get-in state [:artifact-pointers [subnet ptr-path]])]
-                                           (:pointer/seq p))
-                                         (when-let [t (get-in state [:artifact-tombstones [subnet ptr-path]])]
-                                           (:pointer/seq t))
-                                         0))
+          (let [local-prev-seq (core-record/state-min-seq state subnet ptr-path)
                 prev-seq (max local-prev-seq (long (or min-remote-seq 0)))
                 seq-num (long (if (some? (:seq parsed)) (:seq parsed) (inc prev-seq)))]
             (cond

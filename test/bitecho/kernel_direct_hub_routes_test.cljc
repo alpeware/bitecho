@@ -43,6 +43,7 @@
             [bitecho.hub.session :as hub-sess]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.index.entity-envelope :as entity-env]
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dash]
@@ -9654,3 +9655,99 @@
                            (true? (:idempotent-replay? fsend-dup))
                            (= {:out val-n} (:result fsend-dup))
                            (= :rpc-idempotency-payload-mismatch (:code fdiag-tamper))))))))
+
+;; =============================================================================
+;; BIP-064 Wave 1 (P5): hub/storage & hub/wire_ingress via core/record:apply-record
+;; =============================================================================
+
+(defspec ^{:doc "BIP-064 Wave 1 (P5): proves hub/storage puts/gets/lists and hub/wire_ingress pointer replication write strictly via core.record/apply-record into :record-table (monotonic seq, replay/downgrade rejected fail-closed, round-trip resolve via record/resolve-record, zero :artifact-pointers/:storage-pointers dual-write drift)."}
+  prop-bip064-wave1-storage-and-wire-ingress-pointers-via-apply-record 25
+  (prop/for-all [slot-suffix gen/string-alphanumeric
+                 art-suffix gen/string-alphanumeric
+                 v1 gen/string-alphanumeric
+                 v2 gen/string-alphanumeric]
+                (let [{:keys [state pubkey privkey]} (fresh-light-state)
+                      sub "devnet.bitecho.org"
+                      slot (str "s-" (if (str/blank? slot-suffix) "a" slot-suffix))
+                      storage-path (str "storage/" pubkey "/" slot)
+                      art-path (str "notes/doc-" (if (str/blank? art-suffix) "x" art-suffix) ".txt")
+                      ;; 1. hub/storage: local-only storage-put -> storage-get -> storage-list
+                      [st1 fx1] (hub-storage/exec-storage-put
+                                 state
+                                 {"subnet_id" sub "slot_id" slot "data" {:v v1} "local_only" true "burn" 0}
+                                 privkey sub)
+                      rep1 (hub-common/fx-reply fx1)
+                      rec-s1 (record/resolve-record (:record-table st1) sub storage-path)
+                      [_ fx-get1] (hub-storage/exec-storage-get st1 {"subnet_id" sub "slot_id" slot} privkey sub)
+                      rep-get1 (hub-common/fx-reply fx-get1)
+                      [_ fx-list1] (hub-storage/exec-storage-list st1 {"subnet_id" sub})
+                      rep-list1 (hub-common/fx-reply fx-list1)
+                      ;; 2. hub/storage: artifact-put -> artifact-get -> artifact-revoke
+                      [st2 fx2] (hub-storage/exec-artifact-put
+                                 st1
+                                 {"subnet_id" sub "path" art-path "text" (str "v1:" v1) "burn" 0}
+                                 privkey sub)
+                      rep2 (hub-common/fx-reply fx2)
+                      rec-a1 (record/resolve-record (:record-table st2) sub art-path)
+                      [_ fx-aget] (hub-storage/exec-artifact-get st2 {"subnet_id" sub "path" art-path} sub)
+                      rep-aget (hub-common/fx-reply fx-aget)
+                      [st3 _] (hub-storage/exec-artifact-revoke
+                               st2
+                               {"subnet_id" sub "path" art-path "burn" 0}
+                               privkey sub)
+                      rec-a1-after-rev (record/resolve-record (:record-table st3) sub art-path)
+                      ;; 3. hub/wire_ingress: storage-replicate & artifact-replicate into fresh peer
+                      {peer0 :state} (fresh-light-state)
+                      [peer1 _] (hub-wire/handle-wire-storage-replicate
+                                 peer0
+                                 {:subnet-id sub :path storage-path
+                                  :blob (get rep1 "blob") :pointer (get rep1 "pointer")})
+                      peer-rec-s1 (record/resolve-record (:record-table peer1) sub storage-path)
+                      ;; Replay / downgrade on wire_ingress MUST fail closed & keep record-table unchanged
+                      [st-s2 fx-s2] (hub-storage/exec-storage-put
+                                     st1
+                                     {"subnet_id" sub "slot_id" slot "data" {:v v2} "local_only" true "burn" 0}
+                                     privkey sub)
+                      rep-s2 (hub-common/fx-reply fx-s2)
+                      [peer2 _] (hub-wire/handle-wire-storage-replicate
+                                 peer1
+                                 {:subnet-id sub :path storage-path
+                                  :blob (get rep-s2 "blob") :pointer (get rep-s2 "pointer")})
+                      [peer-stale _] (hub-wire/handle-wire-storage-replicate
+                                      peer2
+                                      {:subnet-id sub :path storage-path
+                                       :blob (get rep1 "blob") :pointer (get rep1 "pointer")})
+                      [peer3 _] (hub-wire/handle-wire-artifact-replicate
+                                 peer2
+                                 {:subnet-id sub :path art-path
+                                  :blob (get rep2 "blob") :pointer (get rep2 "pointer")})
+                      peer-rec-a1 (record/resolve-record (:record-table peer3) sub art-path)]
+                  (and (true? (get rep1 "ok"))
+                       (some? rec-s1)
+                       (= (get rep1 "cid") (:target rec-s1))
+                       (= 1 (:seq rec-s1))
+                       (true? (get rep-get1 "ok"))
+                       (= {:v v1} (get rep-get1 "data"))
+                       (true? (get rep-list1 "ok"))
+                       (some #(= storage-path (get % "path")) (get rep-list1 "slots"))
+                       (true? (get rep2 "ok"))
+                       (some? rec-a1)
+                       (= (get rep2 "cid") (:target rec-a1))
+                       (true? (get rep-aget "ok"))
+                       (= (str "v1:" v1) (get rep-aget "text"))
+                       (nil? rec-a1-after-rev)
+                       (= 2 (get-in st3 [:record-table :records [sub art-path] :seq]))
+                       ;; Wire ingress writes strictly into :record-table & rejects stale downgrade
+                       (some? peer-rec-s1)
+                       (= (get rep1 "cid") (:target peer-rec-s1))
+                       (= (get rep-s2 "cid") (:target (record/resolve-record (:record-table peer2) sub storage-path)))
+                       (= (:record-table peer2) (:record-table peer-stale))
+                       (pos? (long (get-in peer-stale [:diagnostics :replication-rejected] 0)))
+                       (some? peer-rec-a1)
+                       (= (get rep2 "cid") (:target peer-rec-a1))
+                       ;; ZERO dual-write drift into legacy :storage-pointers / :artifact-pointers / :pointers
+                       (empty? (:storage-pointers st1))
+                       (empty? (:artifact-pointers st2))
+                       (empty? (:storage-pointers st-s2))
+                       (empty? (:storage-pointers peer2))
+                       (empty? (:artifact-pointers peer3))))))

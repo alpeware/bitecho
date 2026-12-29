@@ -6,6 +6,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
+            [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
@@ -311,15 +312,22 @@
                                       (assoc a [(str s) (str p)] {:kind (k-fn p) :ptr ptr :tomb? (t-fn ptr)})
                                       a))
                                   m (or src {})))
-                merged (-> {}
-                           (put-all (:pointers state) infer-ptr-kind ptr-tombstone? (constantly true))
-                           (put-all (:artifact-pointers state) (constantly :artifact) (constantly false)
-                                    (fn [s p ptr]
-                                      (and (not (ptr-tombstone? ptr)) (not (tombs [s p])) (not (stors [s p]))
-                                           (not (caps [s p])) (not (#{:storage :capability} (infer-ptr-kind p))))))
-                           (put-all tombs (constantly :artifact) (constantly true) (constantly true))
-                           (put-all stors (constantly :storage) (constantly false) (constantly true))
-                           (put-all caps (constantly :capability) (constantly false) (constantly true)))]
+                merged (reduce-kv
+                        (fn [a [s p] rec]
+                          (if (map? rec)
+                            (assoc a [(str s) (str p)]
+                                   {:kind (infer-ptr-kind p) :ptr (core-record/record->pointer rec) :tomb? (nil? (:target rec))})
+                            a))
+                        (-> {}
+                            (put-all (:pointers state) infer-ptr-kind ptr-tombstone? (constantly true))
+                            (put-all (:artifact-pointers state) (constantly :artifact) (constantly false)
+                                     (fn [s p ptr]
+                                       (and (not (ptr-tombstone? ptr)) (not (tombs [s p])) (not (stors [s p]))
+                                            (not (caps [s p])) (not (#{:storage :capability} (infer-ptr-kind p))))))
+                            (put-all tombs (constantly :artifact) (constantly true) (constantly true))
+                            (put-all stors (constantly :storage) (constantly false) (constantly true))
+                            (put-all caps (constantly :capability) (constantly false) (constantly true)))
+                        (or (get-in state [:record-table :records]) {}))]
             (->> merged
                  (keep (fn [[[s p] {k :kind ptr :ptr t? :tomb?}]]
                          (let [a (some-> (:pointer/authority ptr) str str/lower-case)]

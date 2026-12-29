@@ -504,10 +504,10 @@
 (defn collect-state-pinned-cids
   "Shared pure pin-closure collector (`Axiom L2`) for production GC & cache eviction shells
    (`node_main.cljs`, `shell/light_node.clj`, `shell/browser.cljc`, `shell/light_node_shared.cljc`).
-   Collects all active protected CIDs across `:pinned-cids`, `:pinned-checkpoint-cids`, `:pointers`,
-   `:artifact-pointers`, `:storage-pointers`, `:capabilities`, `:pointer-chains`, `:pointer-archives`,
-   `:active-release`/`:lkg-release` assets, and caller-supplied `external-cids` (BIP-017a chunk
-   children + `config/*` deploy assets)."
+   Collects all active protected CIDs across `:record-table`, `:pinned-cids`, `:pinned-checkpoint-cids`,
+   `:pointers`, `:artifact-pointers`, `:storage-pointers`, `:capabilities`, `:pointer-chains`,
+   `:pointer-archives`, `:active-release`/`:lkg-release` assets, and caller-supplied `external-cids`
+   (BIP-017a chunk children + `config/*` deploy assets)."
   ([state] (collect-state-pinned-cids state nil))
   ([state external-cids]
    (let [ptr-target (fn [v]
@@ -519,6 +519,8 @@
                    (:storage-pointers state)
                    (:capabilities state)
                    (get-in state [:governance :pointers])]
+         rt-cids (concat (when-let [rt (:record-table state)] (pinned-cids rt))
+                         (when-let [rt (get-in state [:data :record-table])] (pinned-cids rt)))
          chain-entries (mapcat (fn [c] (if (sequential? c) c []))
                                (concat (vals (or (:pointer-chains state) {}))
                                        (vals (or (get-in state [:data :pointer-chains]) {}))))
@@ -528,7 +530,8 @@
                                   []))
                               (vals (or (:pointer-archives state) {})))]
      (into #{}
-           (concat (keep schema/normalize-cid64 (or (:pinned-cids state) []))
+           (concat rt-cids
+                   (keep schema/normalize-cid64 (or (:pinned-cids state) []))
                    (keep schema/normalize-cid64 (or (:pinned-checkpoint-cids state) []))
                    (keep schema/normalize-cid64 (or (get-in state [:data :pinned-checkpoint-cids]) []))
                    (mapcat #(keep ptr-target (vals (or % {}))) ptr-maps)
@@ -537,3 +540,110 @@
                    (extract-release-asset-cids (:active-release state))
                    (extract-release-asset-cids (:lkg-release state))
                    (keep schema/normalize-cid64 (or external-cids [])))))))
+
+;; =============================================================================
+;; BIP-064 Wave 1 (`P5`): Canonical `:record-table` State Projection & Apply Helpers
+;; =============================================================================
+
+(defn record->pointer
+  "Returns the signed `:pointer/*` map for `rec` (`:raw-pointer` if attached, else synthesized)."
+  [rec]
+  (when (map? rec)
+    (or (:raw-pointer rec)
+        (cond-> {:pointer/subnet (:subnet rec) :pointer/path (:path rec)
+                 :pointer/authority (:authority rec) :pointer/seq (:seq rec)
+                 :pointer/leader-term (long (or (:leader-term rec) 0))
+                 :pointer/target (:target rec) :pointer/mode (or (:mode rec) :full)}
+          (:prev-cid rec) (assoc :pointer/prev-cid (:prev-cid rec))
+          (:anchor-cid rec) (assoc :pointer/anchor-cid (:anchor-cid rec))
+          (some? (:chain-depth rec)) (assoc :pointer/chain-depth (:chain-depth rec))))))
+
+(defn state-resolve-pointer
+  "Canonical read of active non-tombstoned `:pointer/*` at `[subnet path]` from `:record-table`."
+  [state subnet path]
+  (when (and (map? state) subnet path)
+    (let [k [(str subnet) (str path)]
+          rt (get-in state [:record-table :records])]
+      (if (and (map? rt) (contains? rt k))
+        (let [rec (get rt k)] (when (:target rec) (record->pointer rec)))
+        (when-let [p (some #(get-in state [% k]) [:storage-pointers :artifact-pointers :pointers])]
+          (when (:pointer/target p) p))))))
+
+(defn state-resolve-tombstone
+  "Canonical read of tombstoned `:pointer/*` at `[subnet path]` from `:record-table`."
+  [state subnet path]
+  (when (and (map? state) subnet path)
+    (let [k [(str subnet) (str path)]
+          rt (get-in state [:record-table :records])]
+      (if (and (map? rt) (contains? rt k))
+        (let [rec (get rt k)] (when (nil? (:target rec)) (record->pointer rec)))
+        (get-in state [:artifact-tombstones k])))))
+
+(defn state-min-seq
+  "Canonical monotonic sequence floor at `[subnet path]` from `:record-table` and legacy maps."
+  [state subnet path]
+  (if-not (and (map? state) subnet path)
+    0
+    (let [k [(str subnet) (str path)]]
+      (reduce (fn [acc p]
+                (let [v (get-in state p)]
+                  (if (schema/safe-long-int? v) (max acc (long v)) acc)))
+              0
+              [[:record-table :records k :seq] [:storage-min-seqs k] [:artifact-min-seqs k]
+               [:storage-pointers k :pointer/seq] [:artifact-pointers k :pointer/seq]
+               [:artifact-tombstones k :pointer/seq] [:pointers k :pointer/seq]]))))
+
+(defn state-chain-info
+  "Canonical delta-chain metadata at `[subnet path]` derived from `[:record-table :chains]`."
+  [state subnet path]
+  (when (and (map? state) subnet path)
+    (let [k [(str subnet) (str path)]
+          ch (get-in state [:record-table :chains k])]
+      (if (seq ch)
+        (let [cids (into [] (keep :target) ch)]
+          {:anchor-cid (first cids) :chain-cids cids
+           :chain-bytes (reduce + 0 (map #(long (or (:size-bytes %) 0)) ch))
+           :base-bytes (long (or (:size-bytes (first ch)) 0))})
+        (get-in state [:storage-chains k])))))
+
+(defn state-all-pointers
+  "Returns `{[subnet path] ptr}` of all active pointers from `:record-table` over legacy maps."
+  [state]
+  (if-not (map? state)
+    {}
+    (reduce-kv
+     (fn [acc k rec] (if (:target rec) (assoc acc k (record->pointer rec)) (dissoc acc k)))
+     (merge (:pointers state) (:artifact-pointers state) (:storage-pointers state))
+     (or (get-in state [:record-table :records]) {}))))
+
+(defn lift-legacy-pointers-to-record-table
+  "One-time read-boundary lift (`BIP-064 Wave 1`): lifts legacy pointer maps into `:record-table`."
+  [state]
+  (if-not (map? state)
+    state
+    (let [rt0 (or (:record-table state) (init-record-table))
+          rt1 (reduce (fn [t ptr]
+                        (if-let [r (when (map? ptr) (apply-record t (assoc ptr :raw-pointer ptr) {:strict-delta? false}))]
+                          (if (:applied? r) (:table r) t)
+                          t))
+                      rt0
+                      (mapcat #(vals (get state %)) [:pointers :storage-pointers :artifact-pointers :artifact-tombstones]))]
+      (if (= rt0 rt1) state (assoc state :record-table rt1)))))
+
+(defn apply-pointer-record
+  "Applies a signed `:pointer/*` map into `:record-table` strictly via `apply-record`."
+  ([state ptr] (apply-pointer-record state ptr {}))
+  ([state ptr opts]
+   (let [rt0 (or (:record-table state) (init-record-table))
+         k [(str (or (:pointer/subnet ptr) (:subnet ptr) "")) (str (or (:pointer/path ptr) (:path ptr) ""))]
+         rt1 (if (contains? (:records rt0) k)
+               rt0
+               (if-let [leg (some #(get-in state [% k]) [:storage-pointers :artifact-pointers :artifact-tombstones :pointers])]
+                 (let [ex (:record (normalize-record (assoc leg :raw-pointer leg)))
+                       ch (some->> (get-in state [:storage-chains k :chain-cids]) seq (mapv #(hash-map :target % :cid %)))]
+                   (cond-> rt0 ex (assoc-in [:records k] ex) ch (assoc-in [:chains k] ch)))
+                 rt0))
+         in-rec (cond-> (assoc ptr :raw-pointer ptr)
+                  (:size-bytes opts) (assoc :size-bytes (long (:size-bytes opts))))
+         res (apply-record rt1 in-rec opts)]
+     (assoc res :state (if (:applied? res) (assoc state :record-table (:table res)) state)))))

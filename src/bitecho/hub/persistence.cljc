@@ -228,7 +228,9 @@
                                               :artifact-pointers merged-ptrs)
                      (some? seen-set) (assoc :broadcast-seen seen-set)
                      (some? sub-set) (assoc :subscribed-subnets sub-set))]
-      (hub-common/hydrate-read-index-into-state hydrated))))
+      (-> hydrated
+          record/lift-legacy-pointers-to-record-table
+          hub-common/hydrate-read-index-into-state))))
 
 (defn should-attempt-inband-chain-state-fallback?
   "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only`, `http-relay`,

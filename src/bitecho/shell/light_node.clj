@@ -761,7 +761,7 @@
                             (:subnet-id @state-atom) config/default-network-uri))
            cached-ptr-cid (when (and (= eff-verb "artifact-get") (nil? explicit-cid))
                             (or (when norm-path
-                                  (get-in @state-atom [:artifact-pointers [req-sub norm-path] :pointer/target]))
+                                  (:pointer/target (core-record/state-resolve-pointer @state-atom req-sub norm-path)))
                                 (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
            sync-attempted?
            (boolean
@@ -835,7 +835,7 @@
                     st)]
        (if (and sync-attempted?
                 norm-path
-                (let [tcid (get-in hyd-st [:artifact-pointers [req-sub norm-path] :pointer/target])]
+                (let [tcid (:pointer/target (core-record/state-resolve-pointer hyd-st req-sub norm-path))]
                   (and tcid (or (get-in hyd-st [:artifact-blobs tcid])
                                 (get-in hyd-st [:blobs tcid])))))
          (vary-meta hyd-st assoc :bitecho/sync-completed? true)

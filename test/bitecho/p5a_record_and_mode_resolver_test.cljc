@@ -229,9 +229,9 @@
                                      :pointer/anchor-cid (:blob/cid b0)
                                      :pointer/chain-depth 17})
             r-deep (wire-storage st1 {:subnet-id subnet :path path :pointer p-deep :blob b2})]
-        (is (= (:blob/cid b0) (get-in st0 [:storage-pointers [subnet path] :pointer/target])))
-        (is (= (:blob/cid b1) (get-in st1 [:storage-pointers [subnet path] :pointer/target])))
-        (is (= [(:blob/cid b0) (:blob/cid b1)] (get-in st1 [:storage-chains [subnet path] :chain-cids])))
+        (is (= (:blob/cid b0) (:target (record/resolve-record (:record-table st0) subnet path))))
+        (is (= (:blob/cid b1) (:target (record/resolve-record (:record-table st1) subnet path))))
+        (is (= [(:blob/cid b0) (:blob/cid b1)] (:chain-cids (record/state-chain-info st1 subnet path))))
         (doseq [[label res expected-kw]
                 [[:prev r-bad-prev :delta-prev-mismatch]
                  [:auth r-bad-auth :delta-authority-mismatch]
@@ -240,8 +240,7 @@
           (is (= (name expected-kw) (diag-cause res)) (str label " cause"))
           (is (= 1 (get-in (:state res) [:diagnostics :replication-rejected])) (str label " rejected diag"))
           (is (= 1 (get-in (:state res) [:diagnostics expected-kw])) (str label " specific diag"))
-          (is (= (:storage-pointers st1) (:storage-pointers (:state res))) (str label " zero pointer mutation"))
-          (is (= (:storage-chains st1) (:storage-chains (:state res))) (str label " zero chain mutation")))))
+          (is (= (:record-table st1) (:record-table (:state res))) (str label " zero record-table mutation")))))
 
     (testing "Generative parity: :idempotent / :equivocation / :stale semantics hold 100%"
       (let [prop-par
@@ -256,13 +255,13 @@
                  (let [[sq term tag] (first rem)
                        b (make-blob tag)
                        ptr (make-signed-ptr kp-a subnet path sq term (:blob/cid b))
-                       existing (get-in st [:storage-pointers [subnet path]])
-                       cur-seq (long (or (get-in st [:storage-min-seqs [subnet path]]) 0))
+                       existing (record/state-resolve-pointer st subnet path)
+                       cur-seq (record/state-min-seq st subnet path)
                        expected (record/compare-record-order existing ptr {:min-floor cur-seq})
                        res (wire-storage st {:subnet-id subnet :path path :pointer ptr :blob b})
                        cause (diag-cause res)
                        ok? (case expected
-                             :advance (= (:blob/cid b) (get-in (:state res) [:storage-pointers [subnet path] :pointer/target]))
+                             :advance (= (:blob/cid b) (:target (record/resolve-record (:record-table (:state res)) subnet path)))
                              :idempotent (and (empty? (:stdout-events res)) (= st (:state res)))
                              :stale (= "stale-sequence" cause)
                              :equivocation (and (= "remote-pointer-equivocation" cause)

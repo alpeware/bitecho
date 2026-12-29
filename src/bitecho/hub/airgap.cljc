@@ -6,6 +6,7 @@
      locked S6 template (`H1` untrusted ingress guard, recursive secret scrubbing covering all
      widened keys, subtracted `diag-delta-effects`, and `:extra` key pass-through)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.record :as core-record]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -619,7 +620,7 @@
                   (or (get-in parent-inst [:data :pointers ptr-key])
                       (get-in parent-inst [:pointers ptr-key])))
                 (when ptr-key
-                  (get-in state [:artifact-pointers ptr-key])))
+                  (core-record/state-resolve-pointer state parent-sid anchor-path)))
         target-cid (when (map? ptr) (:pointer/target ptr))
         blob (or explicit-blob
                  (when (and parent-inst target-cid)

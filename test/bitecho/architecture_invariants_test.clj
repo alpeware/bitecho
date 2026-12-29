@@ -42,8 +42,7 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-063 Wave 3: payment-hwm-writers 11->1,
-   mutable-cells 247->243, diag-writes 738->736)."
+   (zero slack, monotonic — tightened in BIP-064 Wave 1: pointer-table-writers 69->30)."
   {:max-zero-caller-primitives 6
    :max-mutable-cells 243
    :max-effect-executors-broad 72
@@ -56,7 +55,7 @@
    :max-diag-writes 736
    :max-dropped-effect-calls 16
    :max-underscore-state-keys 7
-   :max-pointer-table-writers 69
+   :max-pointer-table-writers 30
    :max-cell-legacy-branches 58
    :max-v2-projection-sites 0
    :max-v1-fallback-decodes 0

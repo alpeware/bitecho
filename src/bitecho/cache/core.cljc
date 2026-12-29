@@ -10,7 +10,8 @@
      (`--min-free-disk-bytes`, `--min-free-disk-pct`) guardrails.
    - Reconstructible cache index (`cache/index.fressian`, NEVER inside `state.fressian` per Axiom A2).
    - Migration disk-headroom & Tier 2 spill / fail-closed ENOSPC planner (V2, A1)."
-  (:require [bitecho.schema :as schema]
+  (:require [bitecho.core.record :as record]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -236,7 +237,7 @@
               path (str (or (get cmd-map "path") (:path cmd-map)
                             (str "storage/" (:pubkey state) "/" slot)))
               ptr (or (get cmd-map "pointer") (:pointer cmd-map)
-                      (get-in state [:storage-pointers [subnet path]]))
+                      (record/state-resolve-pointer state subnet path))
               target-cid (normalize-cid (:pointer/target ptr))]
           (when (and target-cid
                      (nil? (get-in state [:storage-blobs target-cid]))
@@ -249,8 +250,7 @@
                 path (str/replace (str/trim raw-path) #"^/+" "")
                 explicit-cid (normalize-cid (or (get cmd-map "cid") (:cid cmd-map)))
                 ptr (when-not (str/blank? path)
-                      (or (get-in state [:artifact-pointers [subnet path]])
-                          (get-in state [:pointers [subnet path]])))
+                      (record/state-resolve-pointer state subnet path))
                 target-cid (or explicit-cid (normalize-cid (:pointer/target ptr)))]
             (when (and target-cid
                        (nil? (get-in state [:artifact-blobs target-cid]))
@@ -281,9 +281,9 @@
               path (str (or (get cmd-map "path") (:path cmd-map)
                             (str "storage/" (:pubkey state) "/" slot)))
               ptr (or (get cmd-map "pointer") (:pointer cmd-map)
-                      (get-in state [:storage-pointers [subnet path]]))
+                      (record/state-resolve-pointer state subnet path))
               target-cid (normalize-cid (:pointer/target ptr))
-              chain-cids (->> (get-in state [:storage-chains [subnet path] :chain-cids] [])
+              chain-cids (->> (or (:chain-cids (record/state-chain-info state subnet path)) [])
                               (keep normalize-cid)
                               vec)
               cached (get-in state [:storage-read-cache [subnet path]])

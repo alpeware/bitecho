@@ -4403,7 +4403,7 @@
                                               :source-cid scid :source-bytes sbytes :source-str sstr}))]
                 (cond
                   (and (string? ptr-path) (string? mcid) (string? auth) (string? req-sub))
-                  (let [ptr (get-in core-st [:artifact-pointers [req-sub ptr-path]])
+                  (let [ptr (core-record/state-resolve-pointer core-st req-sub ptr-path)
                         vptr (plugin-rpc/verify-signed-pointer-for-plugin-install
                               ptr mcid req-sub ptr-path
                               {:rotation-registry (:rotation-registry core-st)
@@ -4653,7 +4653,7 @@
                                                :service-seq e-seq :ts-ms (.now js/Date) :state (:state cur-exec)}
                                          :payload (:payload cur-exec) :capabilities e-caps :bounds (:bounds cur-exec)
                                          :artifact-ro-fn (fn [{:keys [subnet cid path max-bytes]}]
-                                                           (let [t (or cid (get-in cur-core [:artifact-pointers [subnet path] :pointer/target]))
+                                                           (let [t (or cid (:pointer/target (core-record/state-resolve-pointer cur-core subnet path)))
                                                                  bs (when t (get-in cur-core [:artifact-blobs t :blob/bytes] (get-in cur-core [:blobs t :blob/bytes])))]
                                                              (cond (nil? bs) {:ok? false :error :artifact-not-found}
                                                                    (> (fressian/count-bytes bs) max-bytes) {:ok? false :error :artifact-too-large}

@@ -3,7 +3,8 @@
    detached owner envelope verification, quota accounting, refcounted GC eligibility,
    and safe blob HTTP response headers for BIP-017a chunked large-artifact storage
    (Rules 1, 2, 5)."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.core.record :as core-record]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             #?(:clj [clojure.data.json :as json])
@@ -646,11 +647,9 @@
    (resolve-chunked-pointer-seq state subnet path explicit-seq 0))
   ([state subnet path explicit-seq remote-seq]
    (let [clean-path (str/replace (str/trim (str (or path ""))) #"^/+" "")
-         local-min (long (or (get-in state [:artifact-min-seqs [subnet clean-path]]) 0))
-         local-ptr (long (or (get-in state [:artifact-pointers [subnet clean-path] :pointer/seq]) 0))
-         local-tomb (long (or (get-in state [:artifact-tombstones [subnet clean-path] :pointer/seq]) 0))
+         local-seq (core-record/state-min-seq state subnet clean-path)
          rem-s (long (or remote-seq 0))
-         prev-seq (max local-min local-ptr local-tomb rem-s)
+         prev-seq (max local-seq rem-s)
          seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
      (if (<= seq-num prev-seq)
        {:ok? false

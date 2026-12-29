@@ -30,10 +30,10 @@
 
 (defn hydrate-bip-from-artifacts
   "Batch 2 (#14): Hydrates a local `[:governance :bips]` entry from replicated/local
-   `:artifact-pointers` matching `bip/<id>` or `web/bip/<id>` (with optional `.md`)."
+   `:record-table` pointers matching `bip/<id>` or `web/bip/<id>` (with optional `.md`)."
   [state gov-st subnet bip-id]
   (when-not (str/blank? bip-id)
-    (let [art-ptrs (or (:artifact-pointers state) {})
+    (let [art-ptrs (record/state-all-pointers state)
           id-low (str/lower-case bip-id)
           candidate-subs (distinct [subnet gov/dev-subnet-id "bitecho.org/infra"])
           candidate-paths (distinct [(str "bip/" bip-id)
@@ -100,7 +100,7 @@
           (let [slot (str (or (common/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
                 subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
                 path (str "storage/" (:pubkey state) "/" slot)
-                min-seq (long (get-in state [:storage-min-seqs [subnet path]] 0))
+                min-seq (record/state-min-seq state subnet path)
                 seq-num (long (or (common/kget effective-map "seq" :seq) (inc min-seq)))
                 context (common/kget effective-map "context" :context)
                 nonce (common/kget effective-map "nonce" :nonce)
@@ -109,9 +109,8 @@
                 req-mode (if (some? raw-mode)
                            (delta/normalize-write-mode raw-mode)
                            :full)
-                prev-ptr (or (get-in state [:storage-pointers [subnet path]])
-                             (get-in state [:pointers [subnet path]]))
-                chain-info (get-in state [:storage-chains [subnet path]])
+                prev-ptr (record/state-resolve-pointer state subnet path)
+                chain-info (record/state-chain-info state subnet path)
                 cached (get-in state [:storage-read-cache [subnet path]])
                 prev-res (when (and (contains? #{:delta :auto} req-mode) (some? prev-ptr))
                            (if (and (map? cached)
@@ -157,15 +156,6 @@
                     prev-cids (vec (or (:chain-cids chain-info)
                                        (when prev-ptr [(:pointer/target prev-ptr)])
                                        []))
-                    next-chain (if (= :delta eff-mode)
-                                 {:anchor-cid (or (:pointer/anchor-cid ptr) (:anchor-cid chain-info))
-                                  :chain-cids (conj prev-cids cid)
-                                  :chain-bytes (:chain-bytes pack-res)
-                                  :base-bytes (:base-bytes pack-res)}
-                                 {:anchor-cid cid
-                                  :chain-cids [cid]
-                                  :chain-bytes size-bytes
-                                  :base-bytes size-bytes})
                     obsolete-cids (if (= :full eff-mode)
                                     (vec (remove #{cid} prev-cids))
                                     [])
@@ -206,13 +196,12 @@
                                       (update :blobs #(apply dissoc (or % {}) obsolete-cids))
                                       (update :storage-blobs #(apply dissoc (or % {}) obsolete-cids)))
                                   st-after-burn)
-                        st-local (-> st-base
+                        rec-res (record/apply-pointer-record st-base ptr
+                                                             {:size-bytes size-bytes
+                                                              :strict-delta? (= :delta eff-mode)})
+                        st-local (-> (:state rec-res)
                                      (assoc-in [:blobs cid] blob)
-                                     (assoc-in [:pointers [subnet path]] ptr)
                                      (assoc-in [:storage-blobs cid] blob)
-                                     (assoc-in [:storage-pointers [subnet path]] ptr)
-                                     (assoc-in [:storage-min-seqs [subnet path]] seq-num)
-                                     (assoc-in [:storage-chains [subnet path]] next-chain)
                                      (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data data})
                                      (common/bump-diag :storage-put-local-only)
                                      (common/sync-read-index-pointer st-after-burn subnet path :storage ptr))]
@@ -240,7 +229,6 @@
                                 :slot slot
                                 :seq seq-num
                                 :mode eff-mode
-                                :chain-info next-chain
                                 :obsolete-cids obsolete-cids
                                 :plain-data data
                                 :size-bytes size-bytes
@@ -278,7 +266,7 @@
                        vec)
         confirmed? (and (true? (or (:ok? outcome) (get outcome "ok")))
                         (seq endpoints))
-        {:keys [cid path subnet slot mode chain-info obsolete-cids plain-data
+        {:keys [cid path subnet slot mode obsolete-cids plain-data
                 size-bytes burn blob pointer state-after-burn]} publish-intent
         seq-num (:seq publish-intent)]
     (if confirmed?
@@ -288,17 +276,17 @@
                             (update :blobs #(apply dissoc (or % {}) obsolete-cids))
                             (update :storage-blobs #(apply dissoc (or % {}) obsolete-cids)))
                         base-st)
-            st-committed (-> (cond-> (-> pruned-st
+            eff-mode (or mode (:pointer/mode pointer) :full)
+            eff-size (or size-bytes (when blob (fressian/count-bytes (:blob/bytes blob))) 0)
+            rec-res (record/apply-pointer-record pruned-st pointer
+                                                 {:size-bytes eff-size
+                                                  :strict-delta? (= :delta eff-mode)})
+            st-committed (-> (cond-> (-> (:state rec-res)
                                          (assoc-in [:blobs cid] blob)
-                                         (assoc-in [:pointers [subnet path]] pointer)
-                                         (assoc-in [:storage-blobs cid] blob)
-                                         (assoc-in [:storage-pointers [subnet path]] pointer)
-                                         (assoc-in [:storage-min-seqs [subnet path]] seq-num))
-                               chain-info (assoc-in [:storage-chains [subnet path]] chain-info)
+                                         (assoc-in [:storage-blobs cid] blob))
                                (contains? publish-intent :plain-data)
                                (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data plain-data}))
                              (common/sync-read-index-pointer base-st subnet path :storage pointer))
-            eff-mode (or mode (:pointer/mode pointer) :full)
             cache-eff (when blob
                         {:fx/type :fx/cas :op :cache-put
                          :cid cid
@@ -366,7 +354,7 @@
   (let [slot (str (or (common/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
         subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
         path (str (or (common/kget effective-map "path" :path) (str "storage/" (:pubkey state) "/" slot)))
-        ptr (or (common/kget effective-map "pointer" :pointer) (get-in state [:storage-pointers [subnet path]]))
+        ptr (or (common/kget effective-map "pointer" :pointer) (record/state-resolve-pointer state subnet path))
         target-cid (when ptr (:pointer/target ptr))
         explicit-blob (common/kget effective-map "blob" :blob)
         blobs-by-cid (cond-> (merge (:blobs state) (:storage-blobs state))
@@ -380,7 +368,7 @@
                        (= target-cid (:cid cached-entry)))
         min-expected (long (or (common/kget effective-map "min_seq" "min-seq" :min-seq
                                             "min_expected_seq" "min-expected-seq" :min-expected-seq)
-                               (get-in state [:storage-min-seqs [subnet path]] 0)))
+                               (record/state-min-seq state subnet path)))
         context (common/kget effective-map "context" :context)]
     (if (or (nil? ptr) (and (nil? blob) (not warm-hit?)))
       (common/hub-ok state {"ok" false "error" "missing-storage-entry"})
@@ -393,19 +381,19 @@
                                              :min-expected-seq min-expected
                                              :context context})]
         (if (:ok? res)
-          (common/hub-ok (-> state
-                             (assoc-in [:storage-min-seqs [subnet path]] (:seq res))
-                             (assoc-in [:storage-read-cache [subnet path]] {:cid (:cid res) :data (:data res)}))
-                         {"ok" true
-                          "data" (:data res)
-                          "seq" (:seq res)
-                          "cid" (:cid res)
-                          "path" (:path res)
-                          "slot" slot
-                          "slot_id" slot
-                          "subnet_id" subnet
-                          "mode" (name (or (:mode res) :full))
-                          "hops" (long (or (:hops res) 0))})
+          (let [{st' :state rec-fx :effects} (record/apply-pointer-record state ptr {:strict-delta? false})]
+            (common/hub-ok (assoc-in st' [:storage-read-cache [subnet path]] {:cid (:cid res) :data (:data res)})
+                           {"ok" true
+                            "data" (:data res)
+                            "seq" (:seq res)
+                            "cid" (:cid res)
+                            "path" (:path res)
+                            "slot" slot
+                            "slot_id" slot
+                            "subnet_id" subnet
+                            "mode" (name (or (:mode res) :full))
+                            "hops" (long (or (:hops res) 0))}
+                           rec-fx))
           (common/hub-ok state {"ok" false "error" (name (:error res))}))))))
 
 (defn exec-storage-list
@@ -526,10 +514,7 @@
                 blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
                 p0 #(long (or (common/parse-long-safe % 0) 0))
-                local-prev-seq (max 0
-                                    (p0 (get-in state [:artifact-min-seqs [subnet path]]))
-                                    (p0 (get-in state [:artifact-pointers [subnet path] :pointer/seq]))
-                                    (p0 (get-in state [:artifact-tombstones [subnet path] :pointer/seq])))
+                local-prev-seq (record/state-min-seq state subnet path)
                 remote-seq (p0 (common/kget effective-map "min_remote_seq" :min-remote-seq))
                 prev-seq (max local-prev-seq remote-seq)
                 explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
@@ -675,10 +660,12 @@
             manifest-blob (when chunked? (:manifest-blob net-receipt))
             manifest-blob-cid (when chunked? (or (:cid net-receipt) (:blob/cid manifest-blob)))
             eff-cid (if chunked? manifest-blob-cid cid)
-            next-state (cond-> (-> state
+            rec-res (record/apply-pointer-record state eff-pointer
+                                                 {:size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
+                                                  :strict-delta? false})
+            next-state (cond-> (-> (:state rec-res)
                                    (assoc-in [:artifact-blobs cid] blob)
-                                   (assoc-in [:artifact-pointers [subnet path]] eff-pointer)
-                                   (assoc-in [:artifact-min-seqs [subnet path]] seq))
+                                   (common/sync-read-index-pointer state subnet path :artifact eff-pointer))
                          (and chunked? manifest-blob-cid manifest-blob)
                          (assoc-in [:artifact-blobs manifest-blob-cid] manifest-blob)
                          (pos? burn-amt)
@@ -708,9 +695,7 @@
 (defn exec-artifact-put
   "Executes `artifact-put` command purely within the storage hub."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-burn (if (contains? effective-map "burn")
-                   (get effective-map "burn")
-                   (:burn effective-map))
+  (let [raw-burn (common/kget-some effective-map "burn" :burn)
         default-burn (if (get state :economy-enabled? true)
                        (max 100 (common/effective-signaling-burn-floor state))
                        0)
@@ -721,14 +706,9 @@
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (get effective-map "subnet_id")
-                            (get effective-map "subnet-id")
-                            (:subnet-id effective-map)
-                            sub-id
-                            (:subnet-id state)
-                            "global"))
-            raw-path (str (or (get effective-map "path") (:path effective-map) ""))
-            path (str/replace (str/trim raw-path) #"^/+" "")
+            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+                            sub-id (:subnet-id state) "global"))
+            path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")
             bs (extract-artifact-bytes effective-map)]
         (cond
           (or (str/blank? path) (str/includes? path ".."))
@@ -740,21 +720,14 @@
                          {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
-          (let [explicit-mt (or (get effective-map "media_type")
-                                (get effective-map "media-type")
-                                (:media-type effective-map))
+          (let [explicit-mt (common/kget effective-map "media_type" "media-type" :media-type)
                 media-type (infer-artifact-media-type path explicit-mt)
                 blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
-                local-prev-seq (long (or (get-in st-after-burn [:artifact-min-seqs [subnet path]])
-                                         (when-let [p (get-in st-after-burn [:artifact-pointers [subnet path]])]
-                                           (:pointer/seq p))
-                                         (when-let [t (get-in st-after-burn [:artifact-tombstones [subnet path]])]
-                                           (:pointer/seq t))
-                                         0))
-                remote-seq (long (or (common/parse-long-safe (or (get effective-map "min_remote_seq") (:min-remote-seq effective-map)) 0) 0))
+                local-prev-seq (record/state-min-seq st-after-burn subnet path)
+                remote-seq (long (or (common/parse-long-safe (common/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
                 prev-seq (max local-prev-seq remote-seq)
-                explicit-seq (common/parse-long-safe (or (get effective-map "seq") (:seq effective-map)) nil)
+                explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
@@ -826,13 +799,13 @@
                                                              (common/freeze-payload rep-payload)
                                                              burn-amt
                                                              outer-sub)]
-                                             (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                        (common/hub-fx (-> st-after-burn
+                                             (merge rep-payload gossip-env {:p2p-broadcast? true})))
+                            rec-res (record/apply-pointer-record st-after-burn ptr
+                                                                 {:size-bytes (fressian/count-bytes bs)
+                                                                  :strict-delta? false})]
+                        (common/hub-fx (-> (:state rec-res)
                                            (assoc-in [:blobs cid] blob)
-                                           (assoc-in [:pointers [subnet path]] ptr)
-                                           (assoc-in [:artifact-pointers [subnet path]] ptr)
                                            (update :artifact-tombstones dissoc [subnet path])
-                                           (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
                                            (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
                                        {:reply (cond-> {"ok" true
                                                         "subnet_id" subnet
@@ -857,9 +830,7 @@
 (defn exec-artifact-revoke
   "Executes `artifact-revoke` tombstone command purely within the storage hub."
   [state effective-map privkey-bytes sub-id]
-  (let [raw-burn (if (contains? effective-map "burn")
-                   (get effective-map "burn")
-                   (:burn effective-map))
+  (let [raw-burn (common/kget-some effective-map "burn" :burn)
         default-burn (if (get state :economy-enabled? true)
                        (max 100 (common/effective-signaling-burn-floor state))
                        0)
@@ -870,26 +841,16 @@
     (if-not (:ok? burn-chk)
       (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
-            subnet (str (or (get effective-map "subnet_id")
-                            (get effective-map "subnet-id")
-                            (:subnet-id effective-map)
-                            sub-id
-                            (:subnet-id state)
-                            "global"))
-            raw-path (str (or (get effective-map "path") (:path effective-map) ""))
-            path (str/replace (str/trim raw-path) #"^/+" "")]
+            subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+                            sub-id (:subnet-id state) "global"))
+            path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")]
         (if (or (str/blank? path) (str/includes? path ".."))
           (common/hub-ok (common/bump-diag state :artifact-revoke-rejected)
                          {"ok" false "error" "invalid-artifact-path" "path" path})
-          (let [local-prev-seq (long (or (get-in st-after-burn [:artifact-min-seqs [subnet path]])
-                                         (when-let [p (get-in st-after-burn [:artifact-pointers [subnet path]])]
-                                           (:pointer/seq p))
-                                         (when-let [t (get-in st-after-burn [:artifact-tombstones [subnet path]])]
-                                           (:pointer/seq t))
-                                         0))
-                remote-seq (long (or (common/parse-long-safe (or (get effective-map "min_remote_seq") (:min-remote-seq effective-map)) 0) 0))
+          (let [local-prev-seq (record/state-min-seq st-after-burn subnet path)
+                remote-seq (long (or (common/parse-long-safe (common/kget effective-map "min_remote_seq" :min-remote-seq) 0) 0))
                 prev-seq (max local-prev-seq remote-seq)
-                explicit-seq (common/parse-long-safe (or (get effective-map "seq") (:seq effective-map)) nil)
+                explicit-seq (common/parse-long-safe (common/kget effective-map "seq" :seq) nil)
                 seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
             (if (<= seq-num prev-seq)
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
@@ -935,12 +896,10 @@
                                                          (common/freeze-payload rep-payload)
                                                          burn-amt
                                                          outer-sub)]
-                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                    (common/hub-fx (-> st-after-burn
-                                       (assoc-in [:pointers [subnet path]] ptr)
-                                       (update :artifact-pointers dissoc [subnet path])
+                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))
+                        rec-res (record/apply-pointer-record st-after-burn ptr {:strict-delta? false})]
+                    (common/hub-fx (-> (:state rec-res)
                                        (assoc-in [:artifact-tombstones [subnet path]] ptr)
-                                       (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
                                        (common/sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
                                    {:reply {"ok" true
                                             "subnet_id" subnet
@@ -982,15 +941,10 @@
 (defn exec-artifact-get
   "Executes `artifact-get` command purely within the storage hub."
   [state effective-map sub-id]
-  (let [subnet (str (or (get effective-map "subnet_id")
-                        (get effective-map "subnet-id")
-                        (:subnet-id effective-map)
-                        sub-id
-                        (:subnet-id state)
-                        "global"))
-        raw-path (str (or (get effective-map "path") (:path effective-map) ""))
-        path (str/replace (str/trim raw-path) #"^/+" "")
-        raw-cid (or (get effective-map "cid") (:cid effective-map))
+  (let [subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id)
+                        sub-id (:subnet-id state) "global"))
+        path (str/replace (str/trim (str (or (common/kget effective-map "path" :path) ""))) #"^/+" "")
+        raw-cid (common/kget effective-map "cid" :cid)
         explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
                        (str/lower-case (str/trim (str raw-cid))))]
     (cond
@@ -1012,7 +966,7 @@
       (let [blob (or (get-in state [:artifact-blobs explicit-cid])
                      (get-in state [:blobs explicit-cid]))
             ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p))
-                      (or (:artifact-pointers state) (:pointers state)))]
+                      (record/state-all-pointers state))]
         (if-not (and blob (data/verify-blob blob))
           (common/hub-ok (common/bump-diag state :artifact-get-missing)
                          {"ok" false
@@ -1047,10 +1001,15 @@
                                     "manifest_cid" (:manifest-cid resolved)))))))
 
       :else
-      (let [tomb (or (get-in state [:artifact-tombstones [subnet path]])
+      (let [tomb (or (record/state-resolve-tombstone state subnet path)
+                     (some (fn [[[_ p] rec]]
+                             (when (and (= p path) (nil? (:target rec)))
+                               (record/record->pointer rec)))
+                           (get-in state [:record-table :records]))
                      (some (fn [[[_ p] t]] (when (= p path) t)) (:artifact-tombstones state)))
-            ptr (or (get-in state [:artifact-pointers [subnet path]])
-                    (some (fn [[[_ p] candidate-ptr]] (when (= p path) candidate-ptr)) (:artifact-pointers state)))
+            all-ptrs (record/state-all-pointers state)
+            ptr (or (record/state-resolve-pointer state subnet path)
+                    (some (fn [[[_ p] candidate-ptr]] (when (= p path) candidate-ptr)) all-ptrs))
             cid (or (when ptr (:pointer/target ptr)) explicit-cid)
             local-blob (when cid (or (get-in state [:artifact-blobs cid])
                                      (get-in state [:blobs cid])))
@@ -1281,9 +1240,11 @@
                                                          (common/freeze-payload rep-payload)
                                                          burn-amt
                                                          outer-sub)]
-                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-                    (common/hub-fx (-> st-after-burn
-                                       (assoc-in [:pointers [subnet path]] ptr)
+                                         (merge rep-payload gossip-env {:p2p-broadcast? true})))
+                        rec-res (record/apply-pointer-record st-after-burn ptr
+                                                             {:size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
+                                                              :strict-delta? false})]
+                    (common/hub-fx (-> (:state rec-res)
                                        (assoc-in [:blobs cid] blob)
                                        (assoc-in [:capabilities [subnet path]] ptr)
                                        (assoc-in [:capability-blobs cid] blob)
@@ -1628,10 +1589,7 @@
                          (:subnet-id state)
                          "global"))
         norm-path (str/replace (str/trim (str (or path (get m "path") (:path m) ""))) #"^/+" "")
-        min-seq-v (long (or (common/parse-long-safe (get-in state [:artifact-min-seqs [eff-sub norm-path]]) 0) 0))
-        ptr-seq-v (long (or (common/parse-long-safe (get-in state [:artifact-pointers [eff-sub norm-path] :pointer/seq]) 0) 0))
-        tomb-seq-v (long (or (common/parse-long-safe (get-in state [:artifact-tombstones [eff-sub norm-path] :pointer/seq]) 0) 0))
-        local-prev-seq (max 0 min-seq-v ptr-seq-v tomb-seq-v)
+        local-prev-seq (record/state-min-seq state eff-sub norm-path)
         existing-remote (long (max 0 (long (or (common/parse-long-safe (or (get m "min_remote_seq")
                                                                            (:min-remote-seq m)) 0) 0))))
         local-floor (max local-prev-seq existing-remote)]
@@ -1779,7 +1737,7 @@
                       (when (and parent-inst ptr-key)
                         (or (get-in parent-inst [:data :pointers ptr-key])
                             (get-in parent-inst [:pointers ptr-key])))
-                      (when ptr-key (get-in state [:artifact-pointers ptr-key])))
+                      (when ptr-key (record/state-resolve-pointer state parent-sid anchor-path)))
               cid (when (map? ptr) (:pointer/target ptr))
               blob (or (:blob m) (get m "blob")
                        (when (and parent-inst cid)
@@ -1809,7 +1767,7 @@
              :kind :bip
              :subnet subnet
              :path (str "bip/" bip-id ".md")
-             :local-cid (get-in state [:artifact-pointers [subnet (str "bip/" bip-id ".md")] :pointer/target])
+             :local-cid (:pointer/target (record/state-resolve-pointer state subnet (str "bip/" bip-id ".md")))
              :sync? sync?}))
 
         "artifact-list"
@@ -1845,33 +1803,32 @@
             {:needed? false}
 
             (and path
-                 (let [ptr (get-in state [:artifact-pointers [subnet path]])
+                 (let [ptr (record/state-resolve-pointer state subnet path)
                        target (when (map? ptr) (:pointer/target ptr))]
                    (or sync? (not (and ptr target (has-blob? target))))))
             {:needed? true
              :kind :artifact-path
              :subnet subnet
              :path path
-             :local-cid (get-in state [:artifact-pointers [subnet path] :pointer/target])
+             :local-cid (:pointer/target (record/state-resolve-pointer state subnet path))
              :sync? sync?}
 
             :else
             {:needed? false}))
 
         "storage-get"
-        (let [slot (str (or (get m "slot_id") (get m "slot-id") (:slot_id m) (:slot-id m)
-                            (get m "slot") (:slot m) "default"))
-              subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-              path (str (or (get m "path") (:path m) (str "storage/" (:pubkey state) "/" slot)))
-              explicit-ptr (or (get m "pointer") (:pointer m))
-              ptr (or explicit-ptr (get-in state [:storage-pointers [subnet path]]))
+        (let [slot (str (or (common/kget m "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
+              subnet (str (or (common/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+              path (str (or (common/kget m "path" :path) (str "storage/" (:pubkey state) "/" slot)))
+              explicit-ptr (common/kget m "pointer" :pointer)
+              ptr (or explicit-ptr (record/state-resolve-pointer state subnet path))
               cid (when (map? ptr) (:pointer/target ptr))
-              blob (or (get m "blob") (:blob m)
+              blob (or (common/kget m "blob" :blob)
                        (when cid (or (get-in state [:storage-blobs cid])
                                      (get-in state [:blobs cid]))))
-              min-seq (long (or (get m "min_seq") (get m "min-seq") (:min-seq m)
-                                (get m "min_expected_seq") (get m "min-expected-seq") (:min-expected-seq m)
-                                (get-in state [:storage-min-seqs [subnet path]] 0)))]
+              min-seq (long (or (common/kget m "min_seq" "min-seq" :min-seq
+                                             "min_expected_seq" "min-expected-seq" :min-expected-seq)
+                                (record/state-min-seq state subnet path)))]
           (if (or (some? explicit-ptr)
                   (and ptr blob (not sync?)
                        (>= (long (or (:pointer/seq ptr) 0)) min-seq)))
@@ -2081,20 +2038,22 @@
                 p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
                 [existing-ptr min-floor]
                 (case kind
-                  :storage-path
-                  [(or (get-in state [:storage-pointers [p-sub p-path]])
-                       (get-in state [:pointers [p-sub p-path]]))
-                   (long (or (get-in state [:storage-min-seqs [p-sub p-path]]) 0))]
-
                   :capability
-                  [(get-in state [:capabilities [p-sub p-path]]) 0]
+                  [(or (get-in state [:capabilities [p-sub p-path]])
+                       (record/state-resolve-pointer state p-sub p-path))
+                   0]
 
-                  [(or (get-in state [:artifact-pointers [p-sub p-path]])
-                       (get-in state [:pointers [p-sub p-path]]))
-                   (long (or (get-in state [:artifact-min-seqs [p-sub p-path]]) 0))])]
+                  [(or (record/state-resolve-pointer state p-sub p-path)
+                       (record/state-resolve-tombstone state p-sub p-path))
+                   (record/state-min-seq state p-sub p-path)])]
             (if-let [bad (check-remote-pointer-monotonicity state kind p-sub p-path existing-ptr ptr min-floor (:principal-type v))]
               bad
-              (let [next-st
+              (let [rec-opts (cond-> {:size-bytes (if blob-bytes (fressian/count-bytes blob-bytes) 0)
+                                      :min-floor min-floor
+                                      :strict-delta? false}
+                               (:principal-type v) (assoc :principal-type (:principal-type v)))
+                    {st-rec :state rec-fx :effects} (record/apply-pointer-record state ptr rec-opts)
+                    next-st
                     (case kind
                       (:anchor :bip :artifact-path)
                       (let [blob-map {:blob/cid cid
@@ -2103,10 +2062,7 @@
                                                          :anchor "application/fressian"
                                                          :bip "text/markdown"
                                                          (infer-artifact-media-type p-path (:blob/media-type ptr)))}]
-                        (-> state
-                            (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                            (assoc-in [:pointers [p-sub p-path]] ptr)
-                            (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                        (-> st-rec
                             (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
                             (assoc-in [:artifact-blobs cid] blob-map)
                             (assoc-in [:blobs cid] blob-map)
@@ -2116,9 +2072,8 @@
                       (let [blob-map {:blob/cid cid
                                       :blob/bytes blob-bytes
                                       :blob/media-type "application/x-bitecho-capability"}]
-                        (-> state
+                        (-> st-rec
                             (assoc-in [:capabilities [p-sub p-path]] ptr)
-                            (assoc-in [:pointers [p-sub p-path]] ptr)
                             (assoc-in [:capability-blobs cid] blob-map)
                             (assoc-in [:blobs cid] blob-map)
                             (common/sync-read-index-capability state p-sub p-path ptr blob-map)))
@@ -2127,22 +2082,20 @@
                       (let [blob-map {:blob/cid cid
                                       :blob/bytes blob-bytes
                                       :blob/media-type (infer-artifact-media-type p-path (:blob/media-type ptr))}]
-                        (-> state
-                            (assoc-in [:storage-pointers [p-sub p-path]] ptr)
-                            (assoc-in [:pointers [p-sub p-path]] ptr)
-                            (assoc-in [:storage-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                        (-> st-rec
                             (assoc-in [:storage-blobs cid] blob-map)
                             (assoc-in [:blobs cid] blob-map)
                             (common/sync-read-index-pointer state p-sub p-path :storage ptr)))
 
                       state)]
-                {:ok? true
-                 :state next-st
-                 :cid cid
-                 :pointer ptr}))))))))
+                (cond-> {:ok? true
+                         :state next-st
+                         :cid cid
+                         :pointer ptr}
+                  (seq rec-fx) (assoc :effects rec-fx))))))))))
 
 (defn- hydrate-fetched-pointer
-  [state subnet path raw-ptr verify-ctx {:keys [list-kind diag-kind ptr-key seq-key idx-kind clear-tombstone?]}]
+  [state subnet path raw-ptr verify-ctx {:keys [list-kind diag-kind idx-kind clear-tombstone?]}]
   (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path verify-ctx)]
     (if-not (:ok? v)
       {:ok? false
@@ -2152,46 +2105,43 @@
       (let [ptr (:pointer v)
             p-sub (str (:pointer/subnet ptr))
             p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
-            existing-ptr (or (get-in state [ptr-key [p-sub p-path]])
-                             (get-in state [:pointers [p-sub p-path]]))
-            min-floor (long (or (get-in state [seq-key [p-sub p-path]]) 0))]
+            existing-ptr (or (record/state-resolve-pointer state p-sub p-path)
+                             (record/state-resolve-tombstone state p-sub p-path))
+            min-floor (record/state-min-seq state p-sub p-path)]
         (if-let [bad (check-remote-pointer-monotonicity state diag-kind p-sub p-path existing-ptr ptr min-floor (:principal-type v))]
           bad
           (if (= existing-ptr ptr)
             {:ok? true :state state :cid (:pointer/target ptr) :pointer ptr}
-            {:ok? true
-             :state (-> state
-                        (assoc-in [ptr-key [p-sub p-path]] ptr)
-                        (assoc-in [:pointers [p-sub p-path]] ptr)
-                        (assoc-in [seq-key [p-sub p-path]] (:pointer/seq ptr))
-                        (cond-> clear-tombstone?
-                          (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path])))
-                        (common/sync-read-index-pointer state p-sub p-path idx-kind ptr))
-             :cid (:pointer/target ptr)
-             :pointer ptr}))))))
+            (let [rec-opts (cond-> {:min-floor min-floor :strict-delta? false}
+                             (:principal-type v) (assoc :principal-type (:principal-type v)))
+                  {st-rec :state rec-fx :effects} (record/apply-pointer-record state ptr rec-opts)]
+              (cond-> {:ok? true
+                       :state (-> st-rec
+                                  (cond-> clear-tombstone?
+                                    (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path])))
+                                  (common/sync-read-index-pointer state p-sub p-path idx-kind ptr))
+                       :cid (:pointer/target ptr)
+                       :pointer ptr}
+                (seq rec-fx) (assoc :effects rec-fx)))))))))
 
 (defn hydrate-fetched-artifact-pointer
   "Pure Sans-IO (#6 / lumen-0196): verifies a fetched pointer's Ed25519 signature fail-closed,
-   enforces monotonic `(leader-term, seq)` order, and hydrates `:artifact-pointers`, `:pointers`,
-   `:artifact-min-seqs`, and `:read-index`."
+   enforces monotonic `(leader-term, seq)` order, and hydrates `:record-table` and `:read-index`."
   ([state subnet path raw-ptr]
    (hydrate-fetched-artifact-pointer state subnet path raw-ptr nil))
   ([state subnet path raw-ptr verify-ctx]
    (hydrate-fetched-pointer state subnet path raw-ptr verify-ctx
                             {:list-kind :artifact-list :diag-kind :artifact-pointer
-                             :ptr-key :artifact-pointers :seq-key :artifact-min-seqs
                              :idx-kind :artifact :clear-tombstone? true})))
 
 (defn hydrate-fetched-storage-pointer
   "Pure Sans-IO (lumen-0196): verifies a fetched storage pointer fail-closed, enforces
-   monotonic `(leader-term, seq)` order, and hydrates `:storage-pointers`, `:pointers`,
-   `:storage-min-seqs`, and `:read-index`."
+   monotonic `(leader-term, seq)` order, and hydrates `:record-table` and `:read-index`."
   ([state subnet path raw-ptr]
    (hydrate-fetched-storage-pointer state subnet path raw-ptr nil))
   ([state subnet path raw-ptr verify-ctx]
    (hydrate-fetched-pointer state subnet path raw-ptr verify-ctx
                             {:list-kind :storage-list :diag-kind :storage-pointer
-                             :ptr-key :storage-pointers :seq-key :storage-min-seqs
                              :idx-kind :storage :clear-tombstone? false})))
 
 (def max-artifact-list-readthrough-entries

@@ -324,16 +324,6 @@
          (seq pins) (assoc :trusted-mldsa65-pubkeys pins)
          req-pqc? (assoc :require-pqc-identity? true))))))
 
-(defn- apply-replicated-record
-  [existing-ptr prev-chain-cids ptr opts]
-  (let [ex (when existing-ptr (:record (record/normalize-record existing-ptr)))
-        k (when ex [(:subnet ex) (:path ex)])
-        ch (into [] (keep #(when % {:target % :cid %})) prev-chain-cids)
-        t0 (cond-> (record/init-record-table {:retention-policy :retention/latest})
-             ex (assoc-in [:records k] ex)
-             (and k (seq ch)) (assoc-in [:chains k] ch))]
-    (record/apply-record t0 ptr opts)))
-
 (defn- reject-replication
   [state reason-key subnet path subnet-mismatch? check-blob? valid-blob? valid-ptr? ptr-ver target-match? rec-res]
   (let [ptr-err (:error ptr-ver)
@@ -361,20 +351,15 @@
 
 (defn handle-wire-storage-replicate
   "Pure handler for incoming `:storage-replicate` messages with PQC-pin, subnet-mismatch,
-   and `record/apply-record` ordering/equivocation/delta-chain parity (`R4` / Slice P5-A)."
+   and `record/apply-record` ordering/equivocation/delta-chain parity (`R4` / BIP-064 Wave 1)."
   [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer")))
         subnet (str (or (:subnet-id msg) (get msg "subnet_id") (when ptr (:pointer/subnet ptr)) "global"))
         path (str (or (:path msg) (get msg "path") (when ptr (:pointer/path ptr))))
-        existing-ptr (or (get-in state [:storage-pointers [subnet path]])
-                         (get-in state [:pointers [subnet path]]))
-        current-seq (long (or (get-in state [:storage-min-seqs [subnet path]])
-                              (when existing-ptr (:pointer/seq existing-ptr))
-                              0))
-        prev-chain (get-in state [:storage-chains [subnet path]])
-        prev-cids (vec (or (:chain-cids prev-chain)
-                           (when-let [t (:pointer/target existing-ptr)] [t])
+        current-seq (record/state-min-seq state subnet path)
+        prev-cids (vec (or (:chain-cids (record/state-chain-info state subnet path))
+                           (when-let [t (:pointer/target (record/state-resolve-pointer state subnet path))] [t])
                            []))
         subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
         ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
@@ -382,11 +367,13 @@
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
         valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         target-match? (boolean (and valid-blob? valid-ptr? (= (:pointer/target ptr) (:blob/cid blob))))
+        sz (if valid-blob? (fressian/count-bytes (:blob/bytes blob)) 0)
         rec-res (when (and valid-blob? valid-ptr? target-match?)
-                  (apply-replicated-record existing-ptr prev-cids ptr
-                                           {:principal-type (:principal-type ptr-ver)
-                                            :min-floor current-seq
-                                            :strict-delta? (= :delta (:pointer/mode ptr))}))]
+                  (record/apply-pointer-record state ptr
+                                               {:principal-type (:principal-type ptr-ver)
+                                                :min-floor current-seq
+                                                :size-bytes sz
+                                                :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
       [state []]
@@ -397,31 +384,17 @@
 
       :else
       (let [cid (:blob/cid blob)
-            sz (fressian/count-bytes (:blob/bytes blob))
             delta-mode? (= :delta (:pointer/mode ptr))
             obsolete-cids (if delta-mode? [] (vec (remove #{cid} prev-cids)))
-            next-chain (if delta-mode?
-                         {:anchor-cid (or (:pointer/anchor-cid ptr) (:anchor-cid prev-chain))
-                          :chain-cids (conj prev-cids cid)
-                          :chain-bytes (+ (long (or (:chain-bytes prev-chain) (:base-bytes prev-chain) 0)) sz)
-                          :base-bytes (long (or (:base-bytes prev-chain) sz))}
-                         {:anchor-cid cid
-                          :chain-cids [cid]
-                          :chain-bytes sz
-                          :base-bytes sz})
             evt {"event" "storage-replicated"
                  "subnet_id" subnet
                  "path" path
                  "cid" cid
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        [(-> state
+        [(-> (:state rec-res)
              (assoc :blobs (assoc (reduce dissoc (or (:blobs state) {}) obsolete-cids) cid blob))
              (assoc :storage-blobs (assoc (reduce dissoc (or (:storage-blobs state) {}) obsolete-cids) cid blob))
-             (assoc-in [:pointers [subnet path]] ptr)
-             (assoc-in [:storage-pointers [subnet path]] ptr)
-             (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr))
-             (assoc-in [:storage-chains [subnet path]] next-chain)
              (hub-common/sync-read-index-pointer state subnet path :storage ptr))
          [(hub-common/cas-fx {:cid cid
                               :blob blob
@@ -431,18 +404,13 @@
           (hub-common/stdout-fx evt)]]))))
 
 (defn handle-wire-artifact-replicate
-  "Pure handler for incoming `:artifact-replicate` / `:replicate-pointer` messages (`R4` / Slice P5-A)."
+  "Pure handler for incoming `:artifact-replicate` / `:replicate-pointer` messages (`R4` / BIP-064 Wave 1)."
   [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer") msg))
         subnet (str (or (:subnet-id msg) (get msg "subnet_id") (when ptr (:pointer/subnet ptr)) "global"))
         path (str/replace (str/trim (str (or (:path msg) (get msg "path") (when ptr (:pointer/path ptr)) ""))) #"^/+" "")
-        existing-ptr (or (get-in state [:artifact-pointers [subnet path]])
-                         (get-in state [:artifact-tombstones [subnet path]])
-                         (get-in state [:pointers [subnet path]]))
-        current-seq (long (or (get-in state [:artifact-min-seqs [subnet path]])
-                              (when existing-ptr (:pointer/seq existing-ptr))
-                              0))
+        current-seq (record/state-min-seq state subnet path)
         subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
         ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
         ptr-ver (when (and (map? ptr) (not (str/blank? path)) (not subnet-mismatch?))
@@ -456,12 +424,12 @@
                           (and valid-blob? (= (:pointer/target ptr) (:blob/cid blob)))
                           (or (some? (get-in state [:artifact-blobs (:pointer/target ptr)]))
                               (some? (get-in state [:blobs (:pointer/target ptr)])))))
-        prev-cids (vec (when-let [t (:pointer/target existing-ptr)] [t]))
         rec-res (when (and valid-ptr? target-match?)
-                  (apply-replicated-record existing-ptr prev-cids ptr
-                                           {:principal-type (:principal-type ptr-ver)
-                                            :min-floor current-seq
-                                            :strict-delta? (= :delta (:pointer/mode ptr))}))]
+                  (record/apply-pointer-record state ptr
+                                               {:principal-type (:principal-type ptr-ver)
+                                                :min-floor current-seq
+                                                :size-bytes (if valid-blob? (fressian/count-bytes (:blob/bytes blob)) 0)
+                                                :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
       [(cond-> state
@@ -486,11 +454,8 @@
                  "tombstoned" true
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        [(-> state
-             (assoc-in [:pointers [subnet path]] ptr)
-             (assoc :artifact-pointers (dissoc (or (:artifact-pointers state) {}) [subnet path]))
+        [(-> (:state rec-res)
              (assoc :artifact-tombstones (assoc (or (:artifact-tombstones state) {}) [subnet path] ptr))
-             (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
              (hub-common/sync-read-index-tombstone state subnet path :artifact ptr))
          [(hub-common/stdout-fx evt)]])
 
@@ -501,12 +466,9 @@
                  "cid" (:pointer/target ptr)
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        [(-> state
+        [(-> (:state rec-res)
              (cond-> valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
-             (assoc-in [:pointers [subnet path]] ptr)
-             (assoc :artifact-pointers (assoc (or (:artifact-pointers state) {}) [subnet path] ptr))
              (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [subnet path]))
-             (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
              (hub-common/sync-read-index-pointer state subnet path :artifact ptr))
          (cond-> [(hub-common/stdout-fx evt)]
            valid-blob? (conj (hub-common/cas-fx {:cid (:blob/cid blob)
@@ -516,26 +478,29 @@
                                                  :tier :active-pointer})))]))))
 
 (defn handle-wire-capability-replicate
-  "Pure handler for incoming `:capability-replicate` messages (`R4` / Slice P5-A)."
+  "Pure handler for incoming `:capability-replicate` messages (`R4` / BIP-064 Wave 1)."
   [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))
         ptr (normalize-wire-pointer (or (:pointer msg) (get msg "pointer")))
         subnet (str (or (:subnet-id msg) (get msg "subnet_id") (when ptr (:pointer/subnet ptr)) "global"))
         path (str (or (:path msg) (get msg "path") (when ptr (:pointer/path ptr))))
-        existing-ptr (get-in state [:capabilities [subnet path]])
-        current-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) 0))
+        existing-ptr (or (get-in state [:capabilities [subnet path]])
+                         (record/state-resolve-pointer state subnet path))
+        current-seq (long (or (when existing-ptr (:pointer/seq existing-ptr))
+                              (record/state-min-seq state subnet path)
+                              0))
         subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
         ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
         ptr-ver (when (and (map? ptr) (not subnet-mismatch?)) (data/verify-pointer ptr ptr-ctx))
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
         valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         target-match? (boolean (and valid-blob? valid-ptr? (= (:pointer/target ptr) (:blob/cid blob))))
-        prev-cids (vec (when-let [t (:pointer/target existing-ptr)] [t]))
         rec-res (when (and valid-blob? valid-ptr? target-match?)
-                  (apply-replicated-record existing-ptr prev-cids ptr
-                                           {:principal-type (:principal-type ptr-ver)
-                                            :min-floor current-seq
-                                            :strict-delta? (= :delta (:pointer/mode ptr))}))]
+                  (record/apply-pointer-record state ptr
+                                               {:principal-type (:principal-type ptr-ver)
+                                                :min-floor current-seq
+                                                :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                                                :strict-delta? (= :delta (:pointer/mode ptr))}))]
     (cond
       (:idempotent? rec-res)
       [state []]
@@ -551,9 +516,8 @@
                  "cid" (:blob/cid blob)
                  "seq" (:pointer/seq ptr)
                  "authority" (:pointer/authority ptr)}]
-        [(-> state
+        [(-> (:state rec-res)
              (assoc-in [:blobs (:blob/cid blob)] blob)
-             (assoc-in [:pointers [subnet path]] ptr)
              (assoc-in [:capability-blobs (:blob/cid blob)] blob)
              (assoc-in [:capabilities [subnet path]] ptr)
              (hub-common/sync-read-index-capability state subnet path ptr blob))
@@ -618,13 +582,17 @@
             (if (and ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
               (reject-ptr "bip-submit" subnet-mismatch? ptr-ver)
               (let [cid (or (:cid body) (:blob/cid blob))
-                    path (str "bip/" bip-id)
                     gov-st' (-> gov-st0
                                 (cond-> (and cid blob) (assoc-in [:blobs cid] blob))
-                                (cond-> ptr (assoc-in [:pointers [subnet path]] ptr))
                                 (assoc-in [:bips [subnet bip-id]] bip)
-                                (assoc-in [:bips bip-id] bip))]
-                [(assoc state :governance gov-st') [(hub-common/stdout-fx evt)]])))
+                                (assoc-in [:bips bip-id] bip))
+                    {st1 :state rec-fx :effects}
+                    (if ptr
+                      (record/apply-pointer-record state ptr
+                                                   {:principal-type (:principal-type ptr-ver)
+                                                    :strict-delta? false})
+                      {:state state :effects []})]
+                [(assoc st1 :governance gov-st') (into [(hub-common/stdout-fx evt)] rec-fx)])))
 
           :bip-response
           (let [bip-id (str (or (:bip-id body) ""))
@@ -654,14 +622,19 @@
               (let [cap-path (str "bounty/" bounty-id)
                     gov-st' (-> gov-st0
                                 (cond-> (and cap-cid cap-blob) (assoc-in [:blobs cap-cid] cap-blob))
-                                (cond-> cap-ptr (assoc-in [:pointers [subnet cap-path]] cap-ptr))
                                 (assoc-in [:bounties [subnet bounty-id]] bounty)
-                                (assoc-in [:bounties bounty-id] bounty))]
-                [(-> state
+                                (assoc-in [:bounties bounty-id] bounty))
+                    {st1 :state rec-fx :effects}
+                    (if cap-ptr
+                      (record/apply-pointer-record state cap-ptr
+                                                   {:principal-type (:principal-type ptr-ver)
+                                                    :strict-delta? false})
+                      {:state state :effects []})]
+                [(-> st1
                      (assoc :governance gov-st')
                      (cond-> cap-ptr (assoc-in [:capabilities [subnet cap-path]] cap-ptr))
                      (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
-                 [(hub-common/stdout-fx evt)]])))
+                 (into [(hub-common/stdout-fx evt)] rec-fx)])))
 
           :bounty-settle
           (let [bounty-id (str (or (:bounty-id body) ""))

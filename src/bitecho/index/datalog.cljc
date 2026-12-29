@@ -10,7 +10,8 @@
      group keys, or decrypted plaintext.
    - Monotonic invalidation parity: every overwrite, tombstone, revocation, or subnet
      update retracts prior entity datoms before asserting the new state."
-  (:require [bitecho.core.storage :as storage]
+  (:require [bitecho.core.record :as core-record]
+            [bitecho.core.storage :as storage]
             [clojure.set :as set]
             [clojure.string :as str]
             [datalog.btree :as btree]
@@ -129,7 +130,7 @@
       (reduce (fn [m [_ a v _]] (assoc m a v)) {} datoms))))
 
 (def ^:private source-ref-keys
-  [:pointers :artifact-pointers :artifact-tombstones :storage-pointers
+  [:record-table :pointers :artifact-pointers :artifact-tombstones :storage-pointers
    :capabilities :capability-blobs :blobs :subscribed-subnets
    :petnames :petname-meta :directory-cache :governance :bounty-escrows :cells :sessions])
 
@@ -489,6 +490,17 @@
                           ri))
                       ri3
                       stor-ptrs)
+          ;; 4b. Canonical `:record-table` (BIP-064 Wave 1 — authoritative over legacy pointer maps)
+          ri4b (reduce (fn [ri [[sub path] rec]]
+                         (if (map? rec)
+                           (let [ptr (core-record/record->pointer rec)
+                                 k (infer-pointer-kind path)]
+                             (if (nil? (:target rec))
+                               (tombstone-pointer ri sub path k ptr)
+                               (upsert-pointer ri sub path k ptr)))
+                           ri))
+                       ri4
+                       (or (get-in state [:record-table :records]) {}))
           ;; 5. Capabilities (verified-once on hydrate; always index pointer kind as :capability)
           ri5 (reduce (fn [ri [[sub path] ptr]]
                         (if (map? ptr)
@@ -499,7 +511,7 @@
                               (upsert-capability ri' sub path ptr blob)
                               ri'))
                           ri))
-                      ri4
+                      ri4b
                       cap-ptrs)
           ;; 6. Subscribed subnets
           ri6 (sync-subscribed-subnets ri5 (:subscribed-subnets state))
