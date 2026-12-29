@@ -328,6 +328,52 @@
         merged-voted (into base-voted (map long floor-voted))]
     (assoc base :voted-epochs merged-voted)))
 
+(defn step-validator-root
+  "Pure atomic validator root reducer (`SC-4b` + `INC-2026-12-28` wire-generation guard):
+   Steps `root0` with `ev` via `kernel/step-chain-event` using shell-owned `cur-gen`
+   (NEVER trusting wire `:generation` or `:ingress`), staging `:pending-vote-barrier`
+   when `persist?` is true and vote-shaped commands are emitted."
+  [root0 ev {:keys [from-network? persist?]}]
+  (let [gcid (or (get-in root0 [:durable :chain :config :network-genesis-cid])
+                 kernel/zero-genesis-cid)
+        cur-gen (long (or (get-in root0 [:ephemeral :kernel/generations [gcid :chain]]) 1))
+        res (try
+              (kernel/step-chain-event
+               root0 ev
+               {:genesis-cid gcid
+                :ingress (if from-network?
+                           :wire
+                           (or (:ingress ev) (if (= (:type ev) :tick) :timer :internal)))
+                :scope :chain
+                :generation cur-gen})
+              (catch #?(:clj Throwable :cljs :default) t {:exception t}))]
+    (if-let [t (:exception res)]
+      (let [msg (schema/err-msg t)]
+        [(-> root0
+             (update-in [:durable :chain :event-errors-count] (fnil inc 0))
+             (assoc-in [:durable :chain :last-event-error] msg))
+         [{:fx/type :fx/diagnose :code :validator-event-error :event-type (:type ev) :detail msg}]])
+      (let [{new-state :state effects :effects k1 :kernel} res
+            v-cmds (when persist? (filterv vote-shaped-command? effects))
+            v-eps (keep vote-command-epoch v-cmds)
+            root1 (cond-> (merge root0 (select-keys k1 [:durable :ephemeral :diagnostics]))
+                    (seq v-cmds)
+                    (assoc-in [:ephemeral :pending-vote-barrier]
+                              {:prev (select-keys root0 [:durable :ephemeral :diagnostics])
+                               :max-ep (reduce max 0 v-eps)
+                               :voted-epochs (into (set (or (:voted-epochs new-state) #{})) v-eps)
+                               :cmd-type (or (:op (first v-cmds)) (:type (first v-cmds)))})
+                    (empty? v-cmds)
+                    (update :ephemeral dissoc :pending-vote-barrier))]
+        [root1 effects]))))
+
+(defn rollback-pending-vote-barrier
+  "Pure `SC-4b` rollback helper restoring `:prev` kernel slices when vote-floor persistence fails."
+  [st]
+  (if-let [prev (get-in st [:ephemeral :pending-vote-barrier :prev])]
+    (-> (merge st prev) (update :ephemeral dissoc :pending-vote-barrier))
+    st))
+
 (defn step-runtime
   "Pure batch runtime transition: `(step-runtime rt-state events) -> {:state rt-state' :effects shell-fx}`."
   [rt-state events]

@@ -68,4 +68,18 @@
       (is (some #(= :fx/diagnose (:fx/type %)) eff3))
       (is (= 1 (kernel/current-generation st4)))
       (is (= :idle (:phase rt-sum)))
-      (is (= false (:shutting_down rt-sum))))))
+      (is (= false (:shutting_down rt-sum)))))
+
+  (testing "Lumen 1030 L2: step-shutdown-once is idempotent and step-control-enqueue/complete maintain FIFO serialization"
+    (let [rt0 (light-rt/init-node-runtime {:core {:pubkey "pk-ctrl"}})
+          [rt-s1 f1?] (light-rt/step-shutdown-once rt0)
+          [rt-s2 f2?] (light-rt/step-shutdown-once rt-s1)
+          [rt1 n1] (light-rt/step-control-enqueue rt0 "c1")
+          [rt2 n2] (light-rt/step-control-enqueue rt1 "c2")
+          [rt3 n3] (light-rt/step-control-enqueue rt2 "c3")
+          [rt4 c1] (light-rt/step-control-complete rt3)
+          [rt5 c2] (light-rt/step-control-complete rt4)
+          [rt6 c3] (light-rt/step-control-complete rt5)]
+      (is (= [true false true true] [f1? f2? (= rt-s1 rt-s2) (get-in rt-s1 [:control :shutting-down?])]))
+      (is (= ["c1" nil nil ["c2" "c3"]] [n1 n2 n3 (get-in rt3 [:control :queue])]))
+      (is (= ["c2" "c3" nil false] [c1 c2 c3 (get-in rt6 [:control :processing?])])))))

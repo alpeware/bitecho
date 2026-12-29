@@ -3448,15 +3448,15 @@
   [^js client-sock ^js backend-sock shell-atom]
   (let [pair-id (str "pt-" (get-in (swap! runtime-metrics-atom update-in [:passthrough-registry :next-id] inc0)
                                    [:passthrough-registry :next-id]))
-        pair-atom (make-io-cell (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id}))
-        drain-atom (make-io-cell {:started-at nil :timer nil})
+        pair-atom (make-io-cell {:pair (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id})
+                                 :started-at nil :timer nil})
         diag-cleanup-err! (fn [op ^js e]
                             (apply-shell-event! shell-atom
                                                 {:type :drop
                                                  :reason :passthrough-cleanup-error
                                                  :detail (str op ":" (or (when e (.-message e)) (str e)))}))
         clear-timer! (fn []
-                       (let [prev (swap-prev! drain-atom assoc :timer nil)]
+                       (let [prev (swap-prev! pair-atom assoc :timer nil)]
                          (when-let [t (:timer prev)]
                            (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (schema/long0 %))))
                            (js/clearTimeout t))))
@@ -3481,11 +3481,11 @@
                                 (try (.destroy s) (catch :default e (diag-cleanup-err! (str "destroy-" label) e))))
                               (cleanup-pair!))
         step! (fn step! [ev]
-                (let [prev-phase (:phase @pair-atom)
-                      effs (server-shared/step-atom-pair! pair-atom #(core-infra/transition-passthrough-pair % ev))
-                      next-phase (:phase @pair-atom)]
+                (let [prev-phase (get-in @pair-atom [:pair :phase])
+                      effs (server-shared/step-atom-in! pair-atom [:pair] #(core-infra/transition-passthrough-pair % ev))
+                      next-phase (get-in @pair-atom [:pair :phase])]
                   (when (and (not= prev-phase :draining) (= next-phase :draining))
-                    (swap! drain-atom assoc :started-at (.now js/Date))
+                    (swap! pair-atom assoc :started-at (.now js/Date))
                     (when-let [cap-res (server-shared/step-atom-in!
                                         runtime-metrics-atom [:passthrough-registry]
                                         (fn [reg]
@@ -3516,13 +3516,13 @@
                       (let [ms (schema/long0 timeout-ms core-infra/default-passthrough-drain-timeout-ms)
                             ^js t (js/setTimeout
                                    (fn []
-                                     (when (:timer (swap-prev! drain-atom assoc :timer nil))
+                                     (when (:timer (swap-prev! pair-atom assoc :timer nil))
                                        (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (schema/long0 %)))))
                                      (step! {:type :drain-timeout :side side :generation 1}))
                                    ms)]
                         (when (.-unref t) (.unref t))
                         (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] inc0)
-                        (swap! drain-atom assoc :timer t)))
+                        (swap! pair-atom assoc :timer t)))
                     :diagnose
                     #(apply-shell-event! shell-atom
                                          (cond-> {:type :drop :reason (:reason %)}
@@ -3534,9 +3534,9 @@
     (doseq [[side ^js s ^js peer] [[:client client-sock backend-sock] [:backend backend-sock client-sock]]]
       (.on s "drain"
            (fn []
-             (when (= :draining (:phase @pair-atom))
+             (when (= :draining (get-in @pair-atom [:pair :phase]))
                (step! {:type :drain-progress :side side
-                       :elapsed-ms (- (.now js/Date) (schema/long0 (:started-at @drain-atom) (.now js/Date)))
+                       :elapsed-ms (- (.now js/Date) (schema/long0 (:started-at @pair-atom) (.now js/Date)))
                        :generation 1}))))
       (.on s "error" (fn [^js e] (step! {:type :socket-error :side side :detail (.-message e) :generation 1})))
       (.once s "finish" (fn [] (step! {:type :socket-finish :side side :generation 1})))
@@ -4228,69 +4228,46 @@
 
 (defn- step-validator-event!
   [ctx event from-network?]
-  (let [{:keys [state-atom snapshot-file persist?]} ctx]
+  (let [{:keys [state-atom snapshot-file persist?]} ctx
+        ka (:kernel-atom ctx)
+        vsh (:vote-barrier-shell ctx)]
     (if (and from-network? (not (core-mesh/valid-network-event? event)))
       (do
         (swap! state-atom update :dropped-network-events-count inc0)
         (log-diag! :dropped-network-event :event-type (:type event)))
-      (let [queue-atom (make-io-cell (conj #queue [] event))
-            tick? (= (:type event) :tick)]
-        (loop [steps 0]
-          (when (and (seq @queue-atom) (< steps 256))
-            (let [ev (peek @queue-atom)
-                  _ (swap! queue-atom pop)
-                  ka (:kernel-atom ctx)
-                  root0 (if ka
-                          @ka
-                          (kernel/init-kernel-state {:chain @state-atom}))
-                  gcid (or (get-in root0 [:durable :chain :config :network-genesis-cid])
-                           kernel/zero-genesis-cid)
-                  cur-gen (long (or (get-in root0 [:ephemeral :kernel/generations [gcid :chain]]) 1))
-                  res (try
-                        (kernel/step-chain-event
-                         root0
-                         ev
-                         {:genesis-cid gcid
-                          :ingress (if from-network?
-                                     :wire
-                                     (or (:ingress ev) (if (= (:type ev) :tick) :timer :internal)))
-                          :scope :chain
-                          :generation cur-gen})
-                        (catch :default t {:exception t}))]
-              (if-let [t (:exception res)]
-                (do
-                  (swap! state-atom #(-> % (update :event-errors-count inc0) (assoc :last-event-error (or (.-message t) (str t)))))
-                  (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :validator-event-error})
-                  (log-diag! :validator-event-error :event-type (:type ev) :detail (or (.-message t) (str t))))
-                (let [{new-state :state effects :effects k1 :kernel} res
-                      v-cmds (when persist? (filterv #(and (core-mesh/is-network-command? %) (bip048-rt/vote-shaped-command? %)) effects))
-                      v-eps (keep bip048-rt/vote-command-epoch v-cmds)
-                      max-ep (reduce max 0 v-eps)
-                      vsh (:vote-barrier-shell ctx)
-                      barrier-ok?
-                      (if (empty? v-cmds)
-                        true
-                        (if (and (pos? max-ep) vsh)
-                          (let [p-res (node-shell/persist-durable-barrier! vsh {:epoch max-ep :voted-epochs (into (set (or (:voted-epochs new-state) #{})) v-eps)})]
-                            (or (:ok? p-res)
-                                (do (log-diag! :sc4-vote-persist-failed :epoch max-ep :cmd-type (or (:op (first v-cmds)) (:type (first v-cmds))) :error (:error p-res)) false)))
-                          (do (log-diag! :sc4-vote-barrier-missing :epoch max-ep :cmd-type (or (:op (first v-cmds)) (:type (first v-cmds)))) false)))]
-                  (when barrier-ok?
-                    (if ka
-                      (swap! ka merge (select-keys k1 [:durable :ephemeral :diagnostics]))
-                      (reset! state-atom new-state))
-                    (when-let [rr (:rotation-registry new-state)]
-                      (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
-                    (doseq [eff effects
-                            :let [[kind v] (core-mesh/classify-validator-fx eff)]]
-                      (case kind
-                        :ignore nil
-                        :diagnose (log-diagnostic! v)
-                        :network (send-net-out-cmd! ctx v)
-                        :enqueue (swap! queue-atom conj v)
-                        (log-diag! :unhandled-validator-fx :fx-type (:fx/type v) :op (:op v)))))))
-              (recur (inc steps)))))
-        (when (and persist? snapshot-file tick?)
+      (let [step-opts {:from-network? from-network? :persist? persist?}
+            persist-barrier-fn
+            (when persist?
+              (fn []
+                (if-let [{:keys [max-ep voted-epochs cmd-type]} (get-in @ka [:ephemeral :pending-vote-barrier])]
+                  (if (and (pos? max-ep) vsh)
+                    (let [p-res (node-shell/persist-durable-barrier! vsh {:epoch max-ep :voted-epochs voted-epochs})]
+                      (if (:ok? p-res)
+                        (do (swap! ka update :ephemeral dissoc :pending-vote-barrier) {:ok? true})
+                        (do (log-diag! :sc4-vote-persist-failed :epoch max-ep :cmd-type cmd-type :error (:error p-res))
+                            {:ok? false :error (:error p-res)})))
+                    (do (log-diag! :sc4-vote-barrier-missing :epoch max-ep :cmd-type cmd-type)
+                        {:ok? false :error :sc4-vote-barrier-missing}))
+                  {:ok? true})))
+            handlers
+            {:fx/emit (fn [_] nil)
+             :fx/send #(send-net-out-cmd! ctx %)
+             :fx/diagnose (fn [eff]
+                            (when (= :validator-event-error (:code eff))
+                              (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :validator-event-error}))
+                            (log-diagnostic! eff))
+             [:fx/exec :submit-transcript]
+             #(hash-map :follow-up-events [(assoc (dissoc % :fx/type :op) :type :submit-transcript)])}]
+        (kernel-exec/step-and-exec!
+         ka #(bip048-rt/step-validator-root %1 %2 step-opts) event handlers
+         {:max-depth 256
+          :persist-barrier-fn persist-barrier-fn
+          :on-barrier-rollback! (fn [_] (swap! ka bip048-rt/rollback-pending-vote-barrier))
+          :on-diagnose! log-diagnostic!
+          :default-handler #(log-diag! :unhandled-validator-fx :fx-type (:fx/type %) :op (:op %))})
+        (when-let [rr (:rotation-registry @state-atom)]
+          (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
+        (when (and persist? snapshot-file (= (:type event) :tick))
           (save-validator-state-to-disk!
            snapshot-file @state-atom false
            {:node-id (:node-id ctx)
@@ -5179,15 +5156,11 @@
                          (if loaded-floor
                            (bip048-rt/merge-voted-floor-into-state base loaded-floor)
                            base))
-         validator-root-atom (atom (assoc (kernel/init-kernel-state {:chain initial-state})
-                                          :peer-conns {}
-                                          :agent-conns {}
-                                          :peer-snapshot-waiters {}
-                                          :ledger-sync (core-mesh/init-ledger-sync-state)
-                                          :interval nil
-                                          :peer-ice-pwds {}
-                                          :val-aux {:stun-handle nil :stop-updater nil}
-                                          :http-srv nil))
+         rt (bip048-rt/create-runtime {:chain initial-state} vote-barrier-shell)
+         validator-root-atom (:state-atom rt)
+         _ (swap! validator-root-atom assoc
+                  :peer-conns {} :agent-conns {} :peer-snapshot-waiters {}
+                  :ledger-sync (core-mesh/init-ledger-sync-state) :peer-ice-pwds {} :val-aux {})
          state-atom (root-path-cursor validator-root-atom [:durable :chain])
          _ (when-let [rr (or (:rotation-registry initial-state) (:rotation-registry config))]
              (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
@@ -5241,7 +5214,6 @@
          timeout-ms (max 20000 (* 2 tick-interval))
          rem-ms (mod (.now js/Date) tick-interval)
          initial-delay (if (zero? rem-ms) tick-interval (- tick-interval rem-ms))
-         interval-atom (root-path-cursor validator-root-atom :interval)
          maybe-trigger-ledger-reconcile!
          (fn []
            (when (and (:needs-ledger-reconcile? @state-atom)
@@ -5292,7 +5264,7 @@
          init-timer (js/setTimeout
                      (fn []
                        (tick-fn!)
-                       (reset! interval-atom (js/setInterval tick-fn! tick-interval)))
+                       (swap! validator-root-atom assoc :interval (js/setInterval tick-fn! tick-interval)))
                      initial-delay)
          listen-agents? (and (= transport :datachannel)
                              (boolean (get-in config [:cluster :listen-agents?] false)))
@@ -5323,21 +5295,19 @@
          val-stun-enabled? (and (not (:embedded? opts))
                                 (or (true? (get-in config [:stun :enabled?]))
                                     (pos? val-stun-port)))
-         val-aux-atom (root-path-cursor validator-root-atom :val-aux)
          _ (when val-stun-enabled?
              (start-node-stun-server!
               (cond-> config
                 (pos? val-stun-port) (assoc-in [:stun :port] val-stun-port))
               nil
-              (fn [h] (swap! val-aux-atom assoc :stun-handle h))))
-         http-srv-atom (root-path-cursor validator-root-atom :http-srv)
+              (fn [h] (swap! validator-root-atom assoc-in [:val-aux :stun-handle] h))))
          _ (start-validator-http-server!
             (get config :http {})
             ctx
             (count (disj (set (keys nodes-cfg)) node-id))
             initial-state
             (fn [srv bound-port]
-              (reset! http-srv-atom srv)
+              (swap! validator-root-atom assoc :http-srv srv)
               (when-let [cb (:on-ready opts)]
                 (cb {:http-port bound-port}))))
          stop-telemetry! (when (and (not (:embedded? opts))
@@ -5347,15 +5317,15 @@
                  (swap! runtime-metrics-atom
                         status-core/transition-full-node-runtime-metrics
                         {:type :mark-shutting-down})
-                 (when-let [su (:stop-updater @val-aux-atom)] (try (su) (catch :default _ nil)))
+                 (when-let [su (get-in @validator-root-atom [:val-aux :stop-updater])] (try (su) (catch :default _ nil)))
                  (when stop-telemetry! (stop-telemetry!))
                  (js/clearTimeout init-timer)
-                 (when-let [iv @interval-atom] (js/clearInterval iv))
-                 (when-let [srv @http-srv-atom] (safe-close! srv))
+                 (when-let [iv (:interval @validator-root-atom)] (js/clearInterval iv))
+                 (when-let [srv (:http-srv @validator-root-atom)] (safe-close! srv))
                  (when agent-listener (safe-close-dc! agent-listener))
                  (when agent-tcp-listener (safe-close-dc! agent-tcp-listener))
                  (when ingress-tcp-listener (safe-close-dc! ingress-tcp-listener))
-                 (when-let [sf (a-get val-aux-atom :stun-handle :stop-fn)] (try (sf) (catch :default _ nil)))
+                 (when-let [sf (get-in @validator-root-atom [:val-aux :stun-handle :stop-fn])] (try (sf) (catch :default _ nil)))
                  (doseq [[peer-hex _] @peer-conns]
                    (apply-mesh-conn-event! peer-conns peer-hex {:type :shutdown}))
                  (doseq [[k _] @agent-conns]
@@ -5367,7 +5337,7 @@
                      :keep-epochs (:snapshot-keep-epochs config)
                      :min-keep (:snapshot-min-keep config)})))
          _ (when (and (not (:embedded? opts)) (:auto-update-pointer config))
-             (swap! val-aux-atom assoc :stop-updater
+             (swap! validator-root-atom assoc-in [:val-aux :stop-updater]
                     (start-full-node-auto-updater!
                      node-id config stop!
                      {:peer-conns peer-conns :state-atom state-atom :identity identity})))]
@@ -5384,7 +5354,6 @@
       :agent-listener agent-listener
       :agent-tcp-listener agent-tcp-listener
       :ingress-tcp-listener ingress-tcp-listener
-      :http-server-atom http-srv-atom
       :config config
       :dispatch-event! (fn [ev] (step-validator-event! ctx ev false))
       :stop! stop!})))
@@ -5400,16 +5369,15 @@
       (cb [])
       (let [n-str (str (or nonce ""))
             k [target-pubkey n-str]
-            snaps-atom (make-io-cell [])
-            q-atom (make-io-cell {:settled? false :timer-id nil})
+            q-atom (make-io-cell {:snaps [] :settled? false :timer-id nil})
             finish! (fn []
                       (let [prev (swap-prev! q-atom assoc :settled? true :timer-id nil)]
                         (when-not (:settled? prev)
                           (when-let [t (:timer-id prev)] (js/clearTimeout t))
                           (swap! w-atom dissoc k)
-                          (cb @snaps-atom))))
+                          (cb (:snaps prev)))))
             payload (server-shared/encode-peer-chain-state-query target-pubkey n-str)]
-        (swap! w-atom assoc k {:snapshots-atom snaps-atom
+        (swap! w-atom assoc k {:add-snap! (fn [s] (:snaps (swap! q-atom update :snaps conj s)))
                                :done-fn finish!
                                :target-count (count open-conns)})
         (swap! q-atom assoc :timer-id (js/setTimeout finish! (schema/long0 timeout-ms 800)))
@@ -5725,9 +5693,8 @@
                    (if (pos-parsed? parsed) (long parsed) d)))
         watchdog-ms (env-ms "BITECHO_SHUTDOWN_WATCHDOG_MS" 5000)
         hang-ms (env-ms "BITECHO_TEST_HANG_SHUTDOWN_MS" 0)
-        shutting-down? (make-io-cell false)
         shutdown! (fn []
-                    (when (compare-and-set! shutting-down? false true)
+                    (when-not (:graceful-shutdown-started? (swap-prev! runtime-metrics-atom assoc :graceful-shutdown-started? true))
                       (when mark-shutting-down?
                         (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :mark-shutting-down}))
                       (let [wd (js/setTimeout

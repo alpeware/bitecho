@@ -3366,7 +3366,9 @@
                                (let [k [(:target-pubkey msg) (or (:nonce msg) "")]
                                      snap (:snapshot msg)]
                                  (when-let [waiter (and (map? snap) (get @w-atom k))]
-                                   (let [snaps (swap! (:snapshots-atom waiter) conj snap)]
+                                   (let [snaps (if-let [add-fn (:add-snap! waiter)]
+                                                 (add-fn snap)
+                                                 (swap! (:snapshots-atom waiter) conj snap))]
                                      (when (>= (count snaps) (long (or (:target-count waiter) 5)))
                                        (when-let [done-fn (:done-fn waiter)]
                                          (done-fn))

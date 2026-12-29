@@ -50,38 +50,35 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-061 Wave 4C re-baseline:
-   wired BrowserShell + runtime/create-runtime + kernel-exec/step-and-exec! + IKeyProvider
-   into browser_main.cljs (:primitive-prod-callers :create-runtime 2->3, :step-and-exec! 2->3),
-   routed browser blob cache effects through BrowserShell :fx/cas via direct-return
-   exec-browser-cas!, collapsed init-node atom into browser-runtime-atom & 4 browser_main
-   atom cursors (mutable-cells 268->264, total-atoms 97->96, shell-atoms 26->25), deduplicated
-   browser IDB store helper & moved bootstrap/petname defaults into shell/browser.cljc, and
-   decoupled acme/light-node.args from browser/light-node-shared reachability (:reachable-ns-counts
-   :browser 103, :node-light 103->102); tightened :max-total-sexprs, :max-sexprs-per-cap,
-   :min-cljc-share, :max-shell-total-sexprs, :max-shell-browser-sexprs,
-   :max-shell-node-light-sexprs, :max-total-atoms, :max-shell-atoms, :max-diag-update-ins,
-   :max-reachable-node-light, :max-test-sexprs, and :min-defspec-share). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-061 Wave 5A re-baseline:
+   closed Lumen 1030 L1-L3 & Lumen 1031 L1-L2, wired NodeShell + runtime/create-runtime +
+   kernel-exec/step-and-exec! + pure runtime/step-validator-root into full_node_main.cljs
+   (:primitive-prod-callers :create-runtime 3->4, :step-and-exec! 3->4), collapsed 8
+   mutable-cells in full_node_main.cljs (mutable-cells 264->256, total-atoms 96->95,
+   shell-atoms 25->24, effect-executors-broad 76->75); tightened :max-total-sexprs,
+   :max-sexprs-per-cap, :min-cljc-share, :max-shell-total-sexprs, :max-shell-browser-sexprs,
+   :max-shell-node-full-sexprs, :max-total-atoms, :max-shell-atoms, :max-test-sexprs,
+   :max-test-prod-sexpr-ratio, and :min-defspec-share). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 331851
-   :max-sexprs-per-cap 8094.0
-   :min-cljc-share 0.787925
+   :max-total-sexprs 331828
+   :max-sexprs-per-cap 8093.4
+   :min-cljc-share 0.788290
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-061 Wave 4C; zero slack)
-   :max-shell-total-sexprs 103454
-   :max-shell-browser-sexprs 23253
+   ;; P4: Per-target shell s-exprs (BIP-061 Wave 5A; zero slack)
+   :max-shell-total-sexprs 103332
+   :max-shell-browser-sexprs 23252
    :max-shell-node-light-sexprs 26362
    :max-shell-jvm-light-sexprs 7925
-   :max-shell-node-full-sexprs 21504
+   :max-shell-node-full-sexprs 21471
    :max-shell-jvm-full-sexprs 11502
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 6
-   :max-total-atoms 96
+   :max-total-atoms 95
    :max-crypto-atoms 71
-   :max-shell-atoms 25
+   :max-shell-atoms 24
    :max-economy-atoms 0
    :max-volatiles 30
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
@@ -100,14 +97,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-061 Wave 4C)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-061 Wave 5A)
    :max-test-files 280
-   :max-test-sexprs 343397
-   :max-test-prod-sexpr-ratio 1.0348
+   :max-test-sexprs 343370
+   :max-test-prod-sexpr-ratio 1.03479
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 51
-   :min-defspec-share 0.3274})
+   :min-defspec-share 0.32765})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

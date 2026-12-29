@@ -199,72 +199,45 @@
       (swap! node-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
-    (let [res (when-let [f (:on-cas @node-atom)] (f fx))]
-      (swap! node-atom
-             (fn [st]
-               (case (:op fx)
-                 :put-chunk (assoc-in st [:cas (:cid fx)] (:bytes fx))
-                 :delete-chunk (update st :cas dissoc (:cid fx))
-                 (update st :cas-ops schema/conj-bounded fx))))
-      res)
+    (if-let [f (:on-cas @node-atom)]
+      (f fx)
+      (do
+        (swap! node-atom
+               (fn [st]
+                 (case (:op fx)
+                   :put-chunk (assoc-in st [:cas (:cid fx)] (:bytes fx))
+                   :delete-chunk (update st :cas dissoc (:cid fx))
+                   (update st :cas-ops schema/conj-bounded fx))))
+        nil))
 
     :fx/persist
     (let [st @node-atom
           state-file (:state-file st)
           allow-mem? (boolean (:allow-memory-only? st))
           has-path? (and (string? state-file) (not (str/blank? state-file)))
-          san (runtime/sanitize-persist-durable (:durable fx))]
+          san (runtime/sanitize-persist-durable (:durable fx))
+          fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
       (cond
-        (not (:ok? san))
-        (enqueue-events! [{:op :persist/failed
-                           :ingress :shell
-                           :generation (:gen fx)
-                           :seq (:seq fx)
-                           :error (:code san)}])
-
-        (and (not has-path?) (not allow-mem?))
-        (enqueue-events! [{:op :persist/failed
-                           :ingress :shell
-                           :generation (:gen fx)
-                           :seq (:seq fx)
-                           :error :missing-state-file}])
-
+        (not (:ok? san)) (fail! (:code san))
+        (and (not has-path?) (not allow-mem?)) (fail! :missing-state-file)
         :else
         (try
           (let [encoded (fressian/encode-canonical (:durable san))
                 tmp-seq (:tmp-seq (swap! node-atom update :tmp-seq (fnil inc 0)))
-                dir-res (when has-path?
-                          (write-atomic-fsync! state-file encoded tmp-seq))
-                dir-failed? (and (map? dir-res) (false? (:ok? dir-res)))
-                strict-dir? (boolean (:strict-dir-fsync? @node-atom))]
+                dir-res (when has-path? (write-atomic-fsync! state-file encoded tmp-seq))
+                dir-failed? (and (map? dir-res) (false? (:ok? dir-res)))]
             (when dir-failed?
-              (let [diag-fx {:fx/type :fx/telemetry
-                             :op :diagnose
-                             :diagnostic {:code :parent-dir-fsync-failed
-                                          :detail (:detail dir-res)}}]
-                (when-let [f (:on-telemetry @node-atom)]
-                  (f diag-fx))
+              (let [diag-fx {:fx/type :fx/telemetry :op :diagnose
+                             :diagnostic {:code :parent-dir-fsync-failed :detail (:detail dir-res)}}]
+                (when-let [f (:on-telemetry @node-atom)] (f diag-fx))
                 (swap! node-atom update :telemetry schema/conj-bounded diag-fx)))
-            (if (and dir-failed? strict-dir?)
-              (enqueue-events! [{:op :persist/failed
-                                 :ingress :shell
-                                 :generation (:gen fx)
-                                 :seq (:seq fx)
-                                 :error :parent-dir-fsync-failed}])
+            (if (and dir-failed? (boolean (:strict-dir-fsync? @node-atom)))
+              (fail! :parent-dir-fsync-failed)
               (do
-                (when-let [f (:on-persist @node-atom)]
-                  (f fx))
+                (when-let [f (:on-persist @node-atom)] (f fx))
                 (swap! node-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (.-length encoded)})
-                (enqueue-events! [{:op :persist/saved
-                                   :ingress :shell
-                                   :generation (:gen fx)
-                                   :seq (:seq fx)}]))))
-          (catch :default _
-            (enqueue-events! [{:op :persist/failed
-                               :ingress :shell
-                               :generation (:gen fx)
-                               :seq (:seq fx)
-                               :error :persist-io-failed}])))))
+                (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}]))))
+          (catch :default _ (fail! :persist-io-failed)))))
 
     :fx/crypto
     (do

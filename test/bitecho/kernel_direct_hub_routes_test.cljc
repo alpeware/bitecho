@@ -94,6 +94,9 @@
 (def ^:private test-genesis-cid
   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
+(defn- diag-conserved? [d]
+  (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))
+
 (defn- fresh-light-state
   []
   (let [kp (crypto/generate-keypair)
@@ -399,7 +402,7 @@
                       k-stalled (get-in k-res [:state :durable :hub/sync :diagnostics :finalized-epoch-stalled] 0)]
                   (and (= hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts))
                        (= (long (or (get-in hub-res [:state :diagnostics :finalized-epoch-stalled]) 0)) (long k-stalled))
-                       (= (:dropped k-diag) (reduce + 0 (vals (:causes k-diag))))))))
+                       (diag-conserved? k-diag)))))
 
 (deftest sync-hub-faucet-and-diag-conservation-test
   (testing "prepare-faucet-claim invalid request emits exactly 1 diagnostic (no double-counting)"
@@ -414,7 +417,7 @@
           d (get-in k-res [:state :diagnostics])]
       (is (= (get-in legacy-res [:response "error"]) (get-in hub-res [:response "error"])))
       (is (= 1 (get-in d [:causes :faucet-claim-invalid-request])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+      (is (diag-conserved? d))))
 
   (testing "commit-faucet-claim failure emits exactly 1 :faucet-claim-failed diagnostic"
     (let [st0 (make-sync-light-state "s6-3-faucet-fail")
@@ -426,7 +429,7 @@
                                   :outcome {:ok? false :status 503 :body "down"}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :faucet-claim-failed])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+      (is (diag-conserved? d)))))
 
 (deftest sync-hub-ingress-guard-and-schema-test
   (testing "H1 template: :hub.sync/exec is in schema/verb-registry and rejects :wire/:rpc/:mcp fail-closed"
@@ -443,13 +446,13 @@
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :hub/sync])))
           (is (= 1 (get-in d [:causes :hub-sync-untrusted-ingress])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+          (is (diag-conserved? d))))
       (let [r-unk (kernel/step k0 [{:op :hub.sync/exec
                                     :genesis-cid test-genesis-cid
                                     :action :nonexistent-sync-action}])
             d (get-in r-unk [:state :diagnostics])]
         (is (= 1 (get-in d [:causes :unknown-sync-hub-op])))
-        (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))))
+        (is (diag-conserved? d))))))
 
 (deftest runtime-adapter-unconditional-generation-fence-test
   (testing "All generation-bound callbacks fail closed on nil or non-integer :generation even at cur-gen == 0"
@@ -738,7 +741,7 @@
                        (true? (get-in k-lookup [:response "ok"]))
                        (= (str/lower-case peer-pub)
                           (some-> (get-in k-lookup [:response "pubkey"]) str/lower-case))
-                       (= (:dropped k-diag) (reduce + 0 (vals (:causes k-diag))))))))
+                       (diag-conserved? k-diag)))))
 
 (defspec ^{:doc "Generative parity: valid-directory-path? and normalize-directory-path agree between light-core and hub/identity."}
   prop-identity-hub-directory-path-parity 25
@@ -761,7 +764,7 @@
                                   :cmd {"state_hex" "not-valid-hex" "sha256" (apply str (repeat 64 "0"))}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :state-import-rejected])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+      (is (diag-conserved? d))))
 
   (testing "exec-export-state -> exec-import-state roundtrips cleanly via both light-core shims and hub/identity"
     (let [{st0 :state} (make-id-light-state)
@@ -802,13 +805,13 @@
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :hub/identity])))
           (is (= 1 (get-in d [:causes :hub-identity-untrusted-ingress])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+          (is (diag-conserved? d))))
       (let [r-unk (kernel/step k0 [{:op :hub.identity/exec
                                     :genesis-cid test-genesis-cid
                                     :action :nonexistent-identity-action}])
             d (get-in r-unk [:state :diagnostics])]
         (is (= 1 (get-in d [:causes :unknown-identity-hub-op])))
-        (is (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+        (is (diag-conserved? d)))))
 
   (testing "Axiom 2895 L1: :privkey-bytes never leaks into emitted responses, effects, or diagnostics"
     (let [{st0 :state priv :privkey-bytes} (make-id-light-state)
@@ -1063,7 +1066,7 @@
                                   :cmd {"text" bad-line}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :chunk-checksum-mismatch])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+      (is (diag-conserved? d))))
 
   (testing "exec-export-poll returns signed poll_request via mounted kernel/step"
     (let [{st0 :state priv :privkey-bytes} (make-airgap-light-state)
@@ -1111,13 +1114,13 @@
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :hub/airgap])))
           (is (= 1 (get-in d [:causes :hub-airgap-untrusted-ingress])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+          (is (diag-conserved? d))))
       (let [r-unk (kernel/step k0 [{:op :hub.airgap/exec
                                     :genesis-cid test-genesis-cid
                                     :action :nonexistent-airgap-action}])
             d (get-in r-unk [:state :diagnostics])]
         (is (= 1 (get-in d [:causes :unknown-airgap-hub-op])))
-        (is (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+        (is (diag-conserved? d)))))
 
   (testing "Widened secret scrubbing removes all secret keys from responses, effects, and diagnostics"
     (let [{st0 :state priv :privkey-bytes} (make-airgap-light-state)
@@ -1234,7 +1237,7 @@
                           (get-in (:state k-put) [:durable :hub/storage :artifact-pointers ["bitecho.org/dev" path]]))
                        (true? (get-in get-reply [:payload "ok"]))
                        (= payload (get-in get-reply [:payload "data"]))
-                       (= (:dropped k-diag) (reduce + 0 (vals (:causes k-diag))))))))
+                       (diag-conserved? k-diag)))))
 
 (deftest storage-hub-prepare-commit-and-readthrough-parity-test
   (testing "prepare-artifact-put / commit-artifact-put-outcome / plan-pointer-readthrough match across shims and mounted kernel"
@@ -1261,7 +1264,7 @@
       (is (false? (get-in fail-legacy [:response "ok"])))
       (is (= "artifact-replica-quorum-unmet" (get-in fail-legacy [:response "error"])))
       (is (pos? (long (get-in (:state k-fail) [:diagnostics :causes :artifact-replica-quorum-unmet] 0))))
-      (is (= (:dropped k-diag) (reduce + 0 (vals (:causes k-diag))))))))
+      (is (diag-conserved? k-diag)))))
 
 (deftest axiom-2885-l2-kernel-seed-subnet-policies-test
   (testing "Axiom 2885 L2: :storage/put fails closed before policy seed and succeeds after :hub.storage/seed-policies"
@@ -1300,7 +1303,7 @@
           d0 (get-in r-unseeded [:state :diagnostics])
           d1 (get-in r-seeded [:state :diagnostics])]
       (is (= 1 (get-in d0 [:causes :missing-subnet-policy])))
-      (is (= (:dropped d0) (reduce + 0 (vals (:causes d0)))))
+      (is (diag-conserved? d0))
       (is (zero? (:dropped d1)))
       (is (= cid (get-in (:state r-seeded) [:durable :physics/storage :record-table :records [sub path] :cid])))))
 
@@ -1321,7 +1324,7 @@
           (is (nil? (get-in (:state r) [:durable :subnet-policies sub]))
               (str "Must reject policy seed on ingress=" bad-ing))
           (is (= 1 (get-in d [:causes :unauthorized-policy-seed])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+          (is (diag-conserved? d))))
       (doseq [bad-ing [:wire :rpc :mcp]]
         (let [ev (cond-> {:op :hub.storage/exec
                           :ingress bad-ing
@@ -1333,7 +1336,7 @@
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :hub/storage])))
           (is (= 1 (get-in d [:causes :hub-storage-untrusted-ingress])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))))
+          (is (diag-conserved? d))))))
 
   (testing "Lumen 449 L1: prepare-storage-put preserves :effects and maintains exact diagnostic conservation"
     (let [ident (env2-h/make-spki-identity "s6-1-l1-prep")
@@ -1348,7 +1351,7 @@
           diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects r))]
       (is (some #(= :missing-payload (get-in % [:detail :failure-type])) diag-fx))
       (is (= 1 (get-in d [:causes :storage-put-missing-payload])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+      (is (diag-conserved? d))))
 
   (testing "Vector 1535 M1: commit-storage-put failure emits exactly 1 :storage-publish-failed diagnostic (no double-counting)"
     (let [ident (env2-h/make-spki-identity "s6-1-m1-nodup")
@@ -1368,7 +1371,7 @@
                               :outcome {:ok? false :status 403 :error "forbidden"}}])
           d (get-in r [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :storage-publish-failed])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+      (is (diag-conserved? d)))))
 
 (deftest storage-hub-schema-and-diagnostic-conservation-test
   (testing "schema/verb-registry includes :hub.storage/* verbs and unknown action emits counted :fx/diagnose"
@@ -1380,7 +1383,7 @@
                                 :action :nonexistent-action}])
           diag (get-in res [:state :diagnostics])]
       (is (= 1 (get-in diag [:causes :unknown-storage-hub-op])))
-      (is (= (:dropped diag) (reduce + 0 (vals (:causes diag))))))))
+      (is (diag-conserved? diag)))))
 
 (defn- make-msg-light-state
   [{:keys [pubkey-hex]} & [{:keys [subnet-id] :or {subnet-id "bitecho.org/welcome-01"}}]]
@@ -1437,7 +1440,7 @@
                        (= 1 (count (get-in (:state k-rx) [:durable :hub/messaging :broadcast-inbox])))
                        (= 1 (get-in k-diag [:causes :broadcast-duplicates-dropped]))
                        (= 1 (get-in k-diag [:causes :received-but-not-emitted]))
-                       (= (:dropped k-diag) (reduce + 0 (vals (:causes k-diag))))))))
+                       (diag-conserved? k-diag)))))
 
 (defspec ^{:doc "Generative P2P candidate parse, session-id determinism, failure & stale-session invalidation."}
   prop-messaging-hub-p2p-signaling-and-stale-session 25
@@ -1521,9 +1524,9 @@
                                     :privkey-bytes (:privkey alice)}])
           diag-burn (get-in k-bad-burn [:state :diagnostics])]
       (is (= 1 (get-in diag-rej [:causes :encrypted-broadcast-missing-key])))
-      (is (= (:dropped diag-rej) (reduce + 0 (vals (:causes diag-rej)))))
+      (is (diag-conserved? diag-rej))
       (is (= 1 (get-in diag-burn [:causes :invalid-burn])))
-      (is (= (:dropped diag-burn) (reduce + 0 (vals (:causes diag-burn)))))
+      (is (diag-conserved? diag-burn))
       (is (some? b-st)))))
 
 (deftest messaging-hub-ingress-gating-and-diag-conservation-test
@@ -1541,14 +1544,14 @@
               d (get-in res [:state :diagnostics])]
           (is (= 1 (get-in d [:causes :hub-msg-untrusted-ingress])) (str "Expected fail-closed for " bad-ing))
           (is (= st0 (get-in res [:state :durable :hub/messaging])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+          (is (diag-conserved? d)))))
     (let [k0 (kernel/init-kernel-state)
           res (kernel/step k0 [{:op :hub.msg/exec
                                 :genesis-cid test-genesis-cid
                                 :action :nonexistent-msg-action}])
           d (get-in res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :unknown-messaging-hub-op])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+      (is (diag-conserved? d)))))
 
 (defn- make-econ-light-state
   [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
@@ -1613,7 +1616,7 @@
                        (true? (hub-econ/verify-dac-revocation rev-hub))
                        (nil? (get-in k1 [:state :durable :hub/economy :dac]))
                        (contains? (get-in k1 [:state :durable :hub/economy :revoked-dacs]) (:dac-id dac-hub))
-                       (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+                       (diag-conserved? d)))))
 
 (defspec ^{:doc "Generative parity: exec-transfer + handle-wire-transfer + network replay rejection across legacy, hub, and kernel."}
   prop-economy-hub-transfer-and-wire-replay-parity 25
@@ -1649,7 +1652,7 @@
                        (= (:response hub-tx) (:payload tx-reply))
                        (= (+ 1000 amount) (get-in k-rx [:state :durable :hub/economy :account :balance]))
                        (= 1 (get-in kb-diag [:causes :network-replay-rejected]))
-                       (= (:dropped kb-diag) (reduce + 0 (vals (:causes kb-diag))))))))
+                       (diag-conserved? kb-diag)))))
 
 (deftest economy-hub-keystore-locked-and-diag-conservation-test
   (testing "keystore-locked transfer/lock/release/refund emits exactly 1 diagnostic (zero double-counting)"
@@ -1666,7 +1669,7 @@
       (is (false? (get-in reply [:payload "ok"])))
       (is (= "keystore-locked" (get-in reply [:payload "error"])))
       (is (= 1 (get-in d [:causes :keystore-locked-write-rejected])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+      (is (diag-conserved? d))))
 
   (testing "exec-vault-status, exec-escrows, and exec-spend-dac-list match legacy shims bit-for-bit"
     (let [alice (env2-h/make-spki-identity "s6-5b-read-a")
@@ -1699,7 +1702,7 @@
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :hub/economy])))
           (is (= 1 (get-in d [:causes :hub-economy-untrusted-ingress])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))
+          (is (diag-conserved? d))
           (is (not (some #(contains? % :privkey-bytes) (:effects r))))))
       (let [r-unk (kernel/step k0 [{:op :hub.economy/exec
                                     :genesis-cid test-genesis-cid
@@ -1707,7 +1710,7 @@
                                     :privkey-bytes secret-bytes}])
             d (get-in r-unk [:state :diagnostics])]
         (is (= 1 (get-in d [:causes :unknown-economy-hub-op])))
-        (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))
+        (is (diag-conserved? d))
         (is (not (some #(contains? % :privkey-bytes) (:effects r-unk))))))))
 
 (defn- make-sess-light-state
@@ -1791,7 +1794,7 @@
                        (true? (get-in send-res [:response "ok"]))
                        (= (str "hi-" slug) (:text (first (get-in ib-res [:response "messages"]))))
                        (= "closed" (get-in ka-close [:state :durable :hub/session :sessions sid :state]))
-                       (= (:dropped d) (reduce + 0 (vals (:causes d))))))))
+                       (diag-conserved? d)))))
 
 (deftest session-hub-diag-conservation-and-policy-test
   (testing "handle-wire-offer cross-network replay emits exactly 1 :network-replay-rejected diagnostic"
@@ -1808,7 +1811,7 @@
                                    :msg off-msg}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :network-replay-rejected])))
-      (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))))
+      (is (diag-conserved? d))))
 
   (testing "exec-rendezvous-policy and exec-inbox match legacy shims bit-for-bit"
     (let [alice (env2-h/make-spki-identity "s6-5e-pol-a")
@@ -1839,7 +1842,7 @@
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :hub/session])))
           (is (= 1 (get-in d [:causes :hub-session-untrusted-ingress])))
-          (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))
+          (is (diag-conserved? d))
           (is (false? (contains-secret-key? (:effects r))))))
       (let [r-unk (kernel/step k0 [{:op :hub.session/exec
                                     :genesis-cid test-genesis-cid
@@ -1847,7 +1850,7 @@
                                     :privkey-bytes secret-bytes}])
             d (get-in r-unk [:state :diagnostics])]
         (is (= 1 (get-in d [:causes :unknown-session-hub-op])))
-        (is (= (:dropped d) (reduce + 0 (vals (:causes d)))))
+        (is (diag-conserved? d))
         (is (false? (contains-secret-key? (:effects r-unk))))))))
 
 (defn- make-pqc-test-fixture
@@ -5095,7 +5098,7 @@
                                     rem-cmds cmds]
                                (if (empty? rem-cmds)
                                  (let [d (:diagnostics pconn)]
-                                   (and (= (:dropped d) (reduce + 0 (vals (:causes d))))
+                                   (and (diag-conserved? d)
                                         (or (nil? (:in-flight pconn))
                                             (map? (:in-flight pconn)))))
                                  (let [c (first rem-cmds)
@@ -8647,38 +8650,28 @@
                     (if (empty? xs)
                       (let [d (:diagnostics k)
                             c (get-in k [:ephemeral :conns peer-id])]
-                        (and (= (long (:dropped d 0))
-                                (reduce + 0 (vals (:causes d))))
+                        (and (diag-conserved? d)
                              (or (nil? c)
                                  (and (= (:phase m) (:phase c))
                                       (= (:gen m) (long (:generation c 0)))))))
                       (let [cmd (first xs)
                             cur-gen (:gen m)
                             stale-gen (max 0 (dec cur-gen))
-                            ev (case cmd
-                                 :dial {:op :conn/dial :genesis-cid gcid :ingress :internal
-                                        :peer-id peer-id :transport :webrtc :target "wss://ns1"}
-                                 :reconnect {:op :conn/reconnect :genesis-cid gcid :ingress :internal
-                                             :peer-id peer-id :transport :webrtc :target "wss://ns2"}
-                                 :open-cur {:op :conn/open :genesis-cid gcid :ingress :internal
-                                            :peer-id peer-id :generation cur-gen}
-                                 :open-stale {:op :conn/open :genesis-cid gcid :ingress :internal
-                                              :peer-id peer-id :generation stale-gen}
-                                 :fail-cur {:op :conn/fail :genesis-cid gcid :ingress :internal
-                                            :peer-id peer-id :generation cur-gen :error "ice-timeout"}
-                                 :fail-stale {:op :conn/fail :genesis-cid gcid :ingress :internal
-                                              :peer-id peer-id :generation stale-gen :error "old-timeout"}
-                                 :close-cur {:op :conn/close :genesis-cid gcid :ingress :internal
-                                             :peer-id peer-id :generation cur-gen :reason :peer-closed}
-                                 :close-stale {:op :conn/close :genesis-cid gcid :ingress :internal
-                                               :peer-id peer-id :generation stale-gen :reason :old-close}
-                                 :shutdown {:op :conn/shutdown :genesis-cid gcid :ingress :internal
-                                            :peer-id peer-id :reason :stop})
+                            ev (merge {:genesis-cid gcid :ingress :internal :peer-id peer-id}
+                                      (case cmd
+                                        :dial {:op :conn/dial :transport :webrtc :target "wss://ns1"}
+                                        :reconnect {:op :conn/reconnect :transport :webrtc :target "wss://ns2"}
+                                        :open-cur {:op :conn/open :generation cur-gen}
+                                        :open-stale {:op :conn/open :generation stale-gen}
+                                        :fail-cur {:op :conn/fail :generation cur-gen :error "ice-timeout"}
+                                        :fail-stale {:op :conn/fail :generation stale-gen :error "old-timeout"}
+                                        :close-cur {:op :conn/close :generation cur-gen :reason :peer-closed}
+                                        :close-stale {:op :conn/close :generation stale-gen :reason :old-close}
+                                        :shutdown {:op :conn/shutdown :reason :stop}))
                             [k' fx] (kernel/step-one k ev)
                             d' (:diagnostics k')
                             c' (get-in k' [:ephemeral :conns peer-id])
-                            conserved? (= (long (:dropped d' 0))
-                                          (reduce + 0 (vals (:causes d'))))
+                            conserved? (diag-conserved? d')
                             m' (case cmd
                                  (:dial :reconnect)
                                  (if (:shutdown? m)
@@ -8883,7 +8876,7 @@
                     (if (empty? xs)
                       (let [d (:diagnostics k)
                             san (bip048-rt/strip-ephemeral-for-disk k)]
-                        (and (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))
+                        (and (diag-conserved? d)
                              (= (set (keys (:pending m)))
                                 (set (keys (get-in k [:ephemeral :crypto-pending]))))
                              (true? (:ok? san))
@@ -8906,7 +8899,7 @@
                                                             :envelope (dissoc (env2/sample-envelope-v2 :rpc/call) :from :proof)
                                                             :on-done {:action :send}})
                                 d' (:diagnostics k')]
-                            (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                            (if (and (diag-conserved? d')
                                      (some #(= :fx/crypto (:fx/type %)) fx)
                                      (contains? (get-in k' [:ephemeral :crypto-pending]) rid))
                               (recur k'
@@ -8932,7 +8925,7 @@
                                                               :result {:ok? true :signed-envelope signed-env}
                                                               :signed-envelope signed-env})
                                   d' (:diagnostics k')]
-                              (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                              (if (and (diag-conserved? d')
                                        (not (contains? (get-in k' [:ephemeral :crypto-pending]) active-id))
                                        (some #(= :fx/send (:fx/type %)) fx))
                                 (recur k' (update m :pending dissoc active-id) (rest xs))
@@ -8951,7 +8944,7 @@
                                                               :req-id active-id
                                                               :result {:ok? true}})
                                   d' (:diagnostics k')]
-                              (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                              (if (and (diag-conserved? d')
                                        (= (:durable k) (:durable k'))
                                        (= (get-in k [:ephemeral :crypto-pending])
                                           (get-in k' [:ephemeral :crypto-pending]))
@@ -8979,7 +8972,7 @@
                                   d' (:diagnostics k')]
                               (if (and (= :crypto/failed (:op fail-ev))
                                        (= :keystore-locked (:reason fail-ev))
-                                       (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                                       (diag-conserved? d')
                                        (= (:durable k) (:durable k'))
                                        (not (contains? (get-in k' [:ephemeral :crypto-pending]) active-id))
                                        (some #(and (= :fx/diagnose (:fx/type %))
@@ -8997,7 +8990,7 @@
                                                             :req-id "nonexistent-req-id"
                                                             :result {:ok? true}})
                                 d' (:diagnostics k')]
-                            (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                            (if (and (diag-conserved? d')
                                      (= (:durable k) (:durable k'))
                                      (some #(and (= :fx/diagnose (:fx/type %))
                                                  (= :crypto-unknown-req-id (:code %)))
@@ -9172,7 +9165,7 @@
                  gen-hi (gen/choose 2 50)]
                 (let [cap kernel/max-crypto-pending
                       ov-diag? #(and (= :fx/diagnose (:fx/type %)) (= :crypto-pending-overflow (:code %)) (= cap (:limit %)))
-                      diag-ok? #(= (long (:dropped % 0)) (reduce + 0 (vals (:causes %))))
+                      diag-ok? diag-conserved?
                       bs #?(:clj (byte-array [1 2 3]) :cljs (js/Uint8Array. #js [1 2 3]))
                       [k-after over-fx]
                       (reduce
@@ -9205,27 +9198,36 @@
                        (= gen-hi (kernel/current-generation {:kernel {:ephemeral {:kernel/generations {["g" :a] gen-hi}}}}))
                        (= 1 (kernel/current-generation {}))))))
 
+(defn- verify-crypto-sign-cutover
+  "Shared helper verifying `create-runtime` + `step-and-exec!` `:crypto/sign` with `IKeyProvider`."
+  [sh req-suffix gen-n]
+  (let [rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} sh)
+        rid (str "cut-" req-suffix)
+        bs #?(:clj (byte-array [7 8 9]) :cljs (js/Uint8Array. #js [7 8 9]))
+        res (kernel-exec/step-and-exec!
+             (:state-atom rt) kernel/step-one
+             {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
+              :scope :crypto :generation gen-n :req-id rid :crypto-op :sign-ed25519 :payload bs}
+             (kernel-exec/make-shell-exec-handlers sh))
+        st-end @(:state-atom rt)]
+    (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
+         (empty? (get-in st-end [:ephemeral :crypto-pending]))
+         (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
+         (diag-conserved? (:diagnostics st-end)))))
+
 (defn- verify-shell-live-cutover
   "Shared Wave 4A/4B/4C helper exercising `create-runtime` + `step-and-exec!` + `IKeyProvider` + all 5 hooks."
   [make-shell exec-cas-fn req-suffix gen-n extra-fx]
-  (let [kp-map (crypto/generate-keypair)
-        kprov (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)
+  (let [kprov (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)
         hooks (atom {:cas [] :persist [] :timer [] :stream [] :telemetry []})
         rec (fn [k] #(swap! hooks update k conj %))
         sh (make-shell {:allow-memory-only? true :key-provider kprov
                         :on-cas (fn [fx] (swap! hooks update :cas conj fx) :cas-ok)
                         :on-persist (rec :persist) :on-timer (rec :timer)
                         :on-stream-send (rec :stream) :on-telemetry (rec :telemetry)})
-        rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} sh)
-        rid (str "cut-" req-suffix)
-        bs #?(:clj (byte-array [7 8 9]) :cljs (js/Uint8Array. #js [7 8 9]))
         b1 #?(:clj (byte-array [1]) :cljs (js/Uint8Array. #js [1]))
-        res (kernel-exec/step-and-exec!
-             (:state-atom rt) kernel/step-one
-             {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
-              :scope :crypto :generation gen-n :req-id rid :crypto-op :sign-ed25519 :payload bs}
-             (kernel-exec/make-shell-exec-handlers sh))
         cas-fx {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" req-suffix) :bytes b1}
+        sign-ok? (verify-crypto-sign-cutover sh req-suffix gen-n)
         cas-res (if exec-cas-fn (exec-cas-fn sh cas-fx) (do (fx/exec-effects! sh [cas-fx] (fn [_] nil)) :cas-ok))
         _ (fx/exec-effects!
            sh
@@ -9234,17 +9236,11 @@
                   {:fx/type :fx/stream :op :send :stream-id "s1" :payload {:k 1}}]
                  extra-fx)
            (fn [_] nil))
-        st-end @(:state-atom rt)
-        h @hooks
-        d (:diagnostics st-end)]
-    (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
-         (empty? (get-in st-end [:ephemeral :crypto-pending]))
-         (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
-         (= :cas-ok cas-res)
+        h @hooks]
+    (and sign-ok? (= :cas-ok cas-res)
          (every? #(= 1 (count (get h %))) [:cas :persist :timer :stream])
          (>= (count (:telemetry h)) 1)
-         (nil? (:signer-sk @(:state-atom sh)))
-         (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))))
+         (nil? (:signer-sk @(:state-atom sh))))))
 
 #?(:clj
    (defspec ^{:doc "BIP-061 Wave 4A (Lumen 1023 L2 + JvmShell Live Cutover): runtime/create-runtime + JvmShell (with IKeyProvider and :on-cas/:on-persist/:on-timer/:on-stream-send/:on-telemetry hooks) + kernel-exec/step-and-exec! executes end-to-end with zero raw :signer-sk maps."}
@@ -9264,18 +9260,16 @@
                                            (ns-resolve 'bitecho.shell.runtime-adapter 'exec-shell-lifecycle-effects!)
                                            (ns-resolve 'bitecho.shell.light-node-shared 'apply-shell-lifecycle-event!)
                                            (ns-resolve 'bitecho.light-node.runtime 'reduce-runtime-event)])
-                         kp-map (crypto/generate-keypair)
                          rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid}
-                                                      (sim/create-sim-shell {:key-provider (kp/make-memory-key-provider (:private-key kp-map) :ephemeral-memory)}))
+                                                      (sim/create-sim-shell {:key-provider (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)}))
                          noop (fn [_] {:follow-up-events []})
                          res (kernel-exec/step-and-exec!
                               (:state-atom rt) kernel/step-one
                               {:op :conn/dial-started :ingress :shell :genesis-cid p1a-genesis-cid
                                :scope :conn :generation gen-n :peer-id (str "w4b-" req-suffix)}
-                              {:fx/stream noop :fx/telemetry noop :fx/emit noop})
-                         d (:diagnostics @(:state-atom rt))]
+                              {:fx/stream noop :fx/telemetry noop :fx/emit noop})]
                      (and deleted? (false? (:cap-exceeded? res))
-                          (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))
+                          (diag-conserved? (:diagnostics @(:state-atom rt)))))
                    :cljs
                    (verify-shell-live-cutover node-shell/create-node-shell node-shell/exec-node-cas! req-suffix gen-n nil))))
 
@@ -9284,22 +9278,46 @@
   (prop/for-all [req-suffix (gen/not-empty gen/string-alphanumeric)
                  gen-n (gen/choose 1 25)]
                 #?(:clj
-                   (let [kprov (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)
-                         ssh (sim/create-sim-shell {:key-provider kprov})
-                         rt (bip048-rt/create-runtime {:genesis-cid p1a-genesis-cid} ssh)
-                         rid (str "w4c-" req-suffix)
-                         res (kernel-exec/step-and-exec!
-                              (:state-atom rt) kernel/step-one
-                              {:op :crypto/sign :ingress :internal :genesis-cid p1a-genesis-cid
-                               :scope :crypto :generation gen-n :req-id rid
-                               :crypto-op :sign-ed25519 :payload (byte-array [7 8 9])}
-                              (kernel-exec/make-shell-exec-handlers ssh))
-                         st-end @(:state-atom rt)
-                         d (:diagnostics st-end)]
-                     (and (false? (:cap-exceeded? res)) (= 2 (:steps res))
-                          (empty? (get-in st-end [:ephemeral :crypto-pending]))
-                          (some? (get-in st-end [:ephemeral :crypto-results rid :signature]))
-                          (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))))
+                   (verify-crypto-sign-cutover
+                    (sim/create-sim-shell {:key-provider (kp/make-memory-key-provider (:private-key (crypto/generate-keypair)) :ephemeral-memory)})
+                    req-suffix gen-n)
                    :cljs
                    (verify-shell-live-cutover browser-shell/create-browser-shell browser-shell/exec-browser-cas!
                                               req-suffix gen-n [{:fx/type :fx/emit :op :status :detail req-suffix}]))))
+
+(defspec ^{:doc "BIP-061 Wave 5A Strict TDD: (1) JvmShell/NodeShell/BrowserShell skip redundant in-memory :cas copy when :on-cas is wired (L1), (2) apply-conn-event! diagnoses unhandled lifecycle effects when handlers are omitted (L3), and (3) atomic step-and-exec! over runtime/step-validator-root preserves shell-owned cur-gen wire-generation guard and SC-4b vote barrier rollback."}
+  prop-wave5a-cas-no-redundant-copy-and-validator-atomic-step 20
+  (prop/for-all [cid-suf (gen/not-empty gen/string-alphanumeric)
+                 wire-gen (gen/choose 2 99)]
+                (let [cid (str "w5a-" cid-suf)
+                      cas-fx {:fx/type :fx/cas :op :put-chunk :cid cid :bytes #?(:clj (byte-array [1 2 3]) :cljs (js/Uint8Array. #js [1 2 3]))}
+                      check-cas (fn [make-sh]
+                                  (let [seen (atom [])
+                                        sh-h (make-sh {:allow-memory-only? true :on-cas #(do (swap! seen conj (:cid %)) :ok)})
+                                        sh-m (make-sh {:allow-memory-only? true})]
+                                    (fx/exec-effects! sh-h [cas-fx] (fn [_] nil))
+                                    (fx/exec-effects! sh-m [cas-fx] (fn [_] nil))
+                                    (and (= [cid] @seen) (nil? (get-in @(:state-atom sh-h) [:cas cid]))
+                                         (some? (get-in @(:state-atom sh-m) [:cas cid])))))
+                      diags (atom [])
+                      _ (ln-shared/apply-conn-event! :w5a-peer (fn [_] nil) (atom (ln-shared/init-conn-state :w5a-peer))
+                                                     {:type :dial-started :generation 1} {:on-diagnose! #(swap! diags conj %)})
+                      ka (:state-atom (bip048-rt/create-runtime {:chain {:config {:network-genesis-cid p1a-genesis-cid}}} nil))
+                      sent (atom [])
+                      exec-res (kernel-exec/step-and-exec!
+                                ka (fn [r0 ev]
+                                     (let [[r1 fx] (bip048-rt/step-validator-root r0 ev {:from-network? true :persist? true})]
+                                       [(assoc-in r1 [:ephemeral :pending-vote-barrier :prev] (select-keys r0 [:durable :ephemeral :diagnostics]))
+                                        (conj (vec fx) {:fx/type :fx/send :op :send-vote :vote {:epoch 7}})]))
+                                {:type :receive-vote :generation wire-gen :ingress :internal}
+                                {:fx/send #(swap! sent conj %) :fx/emit (fn [_] nil) :fx/diagnose (fn [_] nil)}
+                                {:max-depth 256
+                                 :persist-barrier-fn (fn [] {:ok? false :error :disk-fail})
+                                 :on-barrier-rollback! (fn [_] (swap! ka bip048-rt/rollback-pending-vote-barrier))
+                                 :on-diagnose! (fn [_] nil)})]
+                  (and #?(:clj (check-cas jvm-shell/create-jvm-shell)
+                          :cljs (and (check-cas node-shell/create-node-shell) (check-cas browser-shell/create-browser-shell)))
+                       (boolean (some #(= :unknown-effect-type (:code %)) @diags))
+                       (empty? @sent) (= 1 (get-in exec-res [:summary :aborted-sends]))
+                       (nil? (get-in @ka [:ephemeral :pending-vote-barrier]))
+                       (= 1 (long (or (get-in @ka [:ephemeral :kernel/generations [p1a-genesis-cid :chain]]) 1)))))))

@@ -4602,14 +4602,10 @@
      (when (seq lfx)
        (let [hs (:handlers opts)
              enq! #(run! df %)
-             wrap (fn [k] (if-let [h (get hs k)] #(h % enq!) (fn [_] nil)))]
-         (kernel-exec/exec-effects!
-          lfx
-          {:fx/diagnose df
-           :fx/stream (wrap :stream)
-           :fx/persist (wrap :persist)
-           :fx/telemetry (wrap :telemetry)}
-          {:on-diagnose! df})))
+             hmap (into {:fx/diagnose df}
+                        (keep (fn [[k fk]] (when-let [h (get hs k)] [fk #(h % enq!)])))
+                        [[:stream :fx/stream] [:persist :fx/persist] [:telemetry :fx/telemetry]])]
+         (kernel-exec/exec-effects! lfx hmap {:on-diagnose! df})))
      @conn-atom)))
 
 (defn send-all-envelopes!

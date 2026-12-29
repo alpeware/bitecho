@@ -910,13 +910,10 @@
               {:principal-id (or principal-id pubkey-hex)
                :allow-memory-only? true
                :key-provider (active-browser-key-provider {:keypair keypair :light-state light-st})
-               :on-cas (fn [cas-fx]
-                         (case (:op cas-fx)
-                           :put-chunk
-                           (browser/persist-blob-cache-entry!
-                            (:cid cas-fx) (:bytes cas-fx) (:meta cas-fx) (:cb cas-fx))
-                           :delete-chunk
-                           (browser/delete-blob-cache-entry! (:cid cas-fx) (:cb cas-fx))
+               :on-cas (fn [{:keys [op cid bytes meta cb]}]
+                         (case op
+                           :put-chunk (browser/persist-blob-cache-entry! cid bytes meta cb)
+                           :delete-chunk (browser/delete-blob-cache-entry! cid cb)
                            nil))
                :on-telemetry (fn [t-fx]
                                (when-let [c (or (:cause t-fx) (get-in t-fx [:diagnostic :code]) (:op t-fx))]
@@ -941,6 +938,7 @@
                                    :x25519 x25519
                                    :conn conn-state
                                    :mesh-conns mesh-conns
+                                   :node-slot node-slot
                                    :browser-shell bsh
                                    :runtime rt
                                    :step-runtime! step-runtime!
@@ -4239,10 +4237,13 @@
         (try
           (step! {:op :conn/closed :ingress :shell
                   :genesis-cid (or (get-in cur [:light-state :genesis-anchor-cid]) "browser")
-                  :scope :conn :generation (inc (kernel/current-generation (:light-state cur)))
+                  :scope :conn
+                  :generation (inc (kernel/current-generation (if-let [ra (get-in cur [:runtime :state-atom])] @ra (:light-state cur))))
                   :peer-id (or (:peer-id cur) "browser")})
           (catch :default _ nil)))
-      (reset! na nil)
+      (if-let [slot (:node-slot cur)]
+        (swap! browser-runtime-atom update :nodes dissoc slot)
+        (reset! na nil))
       (when (= na @active-node-atom)
         (reset! active-node-atom nil))
       (notify-ui-listeners!)
@@ -4253,15 +4254,13 @@
    `browser-runtime-atom` `:verified-app-pointers` (bounded FIFO max 64 entries, Axiom M2 / L1)."
   [authority path cid]
   (let [eff-cid (when (string? cid) (str/lower-case (str/trim cid)))]
-    (when (and (string? authority) (not (str/blank? authority))
-               (string? path) (not (str/blank? path))
-               (string? eff-cid) (re-matches #"[a-f0-9]{64}" eff-cid))
+    (when (and (every? schema/non-blank-str? [authority path eff-cid])
+               (re-matches #"[a-f0-9]{64}" eff-cid))
       (let [app-origin (str "bitecho-app://" authority "/" path)
             k [app-origin eff-cid]]
         (swap! browser-runtime-atom
                (fn [rt]
-                 (let [order0 (vec (remove #(= % k) (:verified-app-pointers-order rt [])))
-                       order1 (conj order0 k)
+                 (let [order1 (conj (vec (remove #{k} (:verified-app-pointers-order rt []))) k)
                        evict-k (when (> (count order1) 64) (first order1))
                        order2 (if evict-k (subvec order1 1) order1)
                        m0 (:verified-app-pointers rt {})

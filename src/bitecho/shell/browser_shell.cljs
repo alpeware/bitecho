@@ -139,23 +139,24 @@
       (swap! browser-atom update :sent-stream-frames schema/conj-bounded fx))
 
     :fx/cas
-    (let [res (when-let [f (:on-cas @browser-atom)]
-                (try
-                  (f fx)
-                  (catch :default ex
-                    (record-diagnose! browser-atom :on-cas-hook-failed (ex-message ex))
-                    nil)))]
-      (case (:op fx)
-        :put-chunk
-        (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
-        :delete-chunk
-        (swap! browser-atom
-               (fn [st]
-                 (-> st
-                     (update :cas dissoc (:cid fx))
-                     (update :cas-order (fn [ord] (vec (remove #(= % (:cid fx)) (or ord []))))))))
-        (swap! browser-atom update :cas-ops schema/conj-bounded fx))
-      res)
+    (if-let [f (:on-cas @browser-atom)]
+      (try
+        (f fx)
+        (catch :default ex
+          (record-diagnose! browser-atom :on-cas-hook-failed (ex-message ex))
+          nil))
+      (do
+        (case (:op fx)
+          :put-chunk
+          (swap! browser-atom put-cas-bounded (:cid fx) (:bytes fx))
+          :delete-chunk
+          (swap! browser-atom
+                 (fn [st]
+                   (-> st
+                       (update :cas dissoc (:cid fx))
+                       (update :cas-order (fn [ord] (vec (remove #(= % (:cid fx)) (or ord []))))))))
+          (swap! browser-atom update :cas-ops schema/conj-bounded fx))
+        nil))
 
     :fx/persist
     (let [st @browser-atom
@@ -163,70 +164,36 @@
           allow-mem? (boolean (:allow-memory-only? st))
           has-key? (and (string? storage-key) (not (str/blank? storage-key)))
           adapter (or (:persist-adapter st) (default-browser-storage-adapter))
-          san (runtime/sanitize-persist-durable (:durable fx))]
+          san (runtime/sanitize-persist-durable (:durable fx))
+          fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
       (cond
-        (not (:ok? san))
-        (enqueue-events! [{:op :persist/failed
-                           :ingress :shell
-                           :generation (:gen fx)
-                           :seq (:seq fx)
-                           :error (:code san)}])
-
-        (and (not has-key?) (not allow-mem?))
-        (enqueue-events! [{:op :persist/failed
-                           :ingress :shell
-                           :generation (:gen fx)
-                           :seq (:seq fx)
-                           :error :missing-storage-key}])
-
-        (and has-key? (not (and adapter (fn? (:save! adapter)))))
-        (enqueue-events! [{:op :persist/failed
-                           :ingress :shell
-                           :generation (:gen fx)
-                           :seq (:seq fx)
-                           :error :storage-adapter-unavailable}])
-
+        (not (:ok? san)) (fail! (:code san))
+        (and (not has-key?) (not allow-mem?)) (fail! :missing-storage-key)
+        (and has-key? (not (and adapter (fn? (:save! adapter))))) (fail! :storage-adapter-unavailable)
         :else
         (try
-          (let [floor (:voted-epochs-floor st)
-                incoming-voted (:voted-epochs (:durable san))
-                merged-floor (merge-and-prune-voted-epochs floor incoming-voted)
-                durable-to-save (if (or (contains? (:durable san) :voted-epochs)
-                                        (seq merged-floor))
-                                  (assoc (:durable san) :voted-epochs merged-floor)
-                                  (:durable san))
+          (let [d (:durable san)
+                merged-floor (merge-and-prune-voted-epochs (:voted-epochs-floor st) (:voted-epochs d))
+                durable-to-save (if (or (contains? d :voted-epochs) (seq merged-floor))
+                                  (assoc d :voted-epochs merged-floor)
+                                  d)
                 encoded (fressian/encode-canonical durable-to-save)
-                save-ret (when has-key?
-                           ((:save! adapter) storage-key encoded))]
+                save-ret (when has-key? ((:save! adapter) storage-key encoded))]
             (if (thenable? save-ret)
               (do
                 (record-diagnose! browser-atom
                                   :browser-shell-async-adapter-rejected
                                   "BrowserShell :save! must be synchronous; Promise/thenable rejected fail-closed")
-                (enqueue-events! [{:op :persist/failed
-                                   :ingress :shell
-                                   :generation (:gen fx)
-                                   :seq (:seq fx)
-                                   :error :async-adapter-unsupported}]))
+                (fail! :async-adapter-unsupported))
               (do
                 (when-let [f (:on-persist @browser-atom)]
-                  (try
-                    (f fx)
-                    (catch :default ex
-                      (record-diagnose! browser-atom :on-persist-hook-failed (ex-message ex)))))
+                  (try (f fx)
+                       (catch :default ex (record-diagnose! browser-atom :on-persist-hook-failed (ex-message ex)))))
                 (swap! browser-atom assoc
                        :voted-epochs-floor merged-floor
                        :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (.-length encoded)})
-                (enqueue-events! [{:op :persist/saved
-                                   :ingress :shell
-                                   :generation (:gen fx)
-                                   :seq (:seq fx)}]))))
-          (catch :default _
-            (enqueue-events! [{:op :persist/failed
-                               :ingress :shell
-                               :generation (:gen fx)
-                               :seq (:seq fx)
-                               :error :persist-io-failed}])))))
+                (enqueue-events! [{:op :persist/saved :ingress :shell :generation (:gen fx) :seq (:seq fx)}]))))
+          (catch :default _ (fail! :persist-io-failed)))))
 
     :fx/crypto
     (do

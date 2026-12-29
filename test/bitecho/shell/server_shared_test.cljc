@@ -10570,21 +10570,22 @@
     (let [conn-atom (atom (ln-shared/init-conn-state :fallback-peer))
           swaps (volatile! 0)]
       (add-watch conn-atom ::cnt (fn [_ _ _ _] (vswap! swaps inc)))
-      ;; 1) :dial-started with explicit :generation 3
+      ;; 1) :dial-started with explicit :generation 3 (1 swap-transition! + 1 non-silent :unknown-effect-type diagnose when :stream handler omitted)
       (let [c1 (ln-shared/apply-conn-event! :fallback-peer (fn [_] nil) conn-atom {:type :dial-started :generation 3})]
-        (is (= 1 @swaps) "apply-conn-event! must execute ONE atomic swap-transition!")
+        (is (= 2 @swaps) "1 atomic swap-transition! + 1 non-silent :unknown-effect-type diagnose for unhandled :fx/stream")
+        (is (some #(= :unknown-effect-type (:code %)) (:diagnostics c1)))
         (is (= 3 (:generation c1)))
         (is (= 3 (get-in c1 [:shell-lifecycle :generation]))))
       ;; 2) :dial-ok with omitted :generation -> emits :fx/diagnose (:missing-or-stale-generation), recorded in :diagnostics
       (let [c2 (ln-shared/apply-conn-event! :fallback-peer (fn [_] nil) conn-atom {:type :dial-ok})]
-        (is (= 2 @swaps) "still ONE atomic swap even when default fallback handles diagnostics")
+        (is (= 3 @swaps) "still ONE atomic swap even when default fallback handles diagnostics")
         (is (= 3 (:generation c2)))
         (is (= 3 (get-in c2 [:shell-lifecycle :generation])))
         (is (some #(= :missing-or-stale-generation (:code %)) (:diagnostics c2))
             "missing-generation :fx/diagnose MUST be recorded in conn :diagnostics even when opts is nil"))
       ;; 3) Stale :dial-started with :generation 1 -> rejected, generation stays 3 on both, diagnostic recorded
       (let [c3 (ln-shared/apply-conn-event! :fallback-peer (fn [_] nil) conn-atom {:type :dial-started :generation 1})]
-        (is (= 3 @swaps))
+        (is (= 4 @swaps))
         (is (= 3 (:generation c3)))
         (is (= 3 (get-in c3 [:shell-lifecycle :generation])))
         (is (some #(= :ignore-stale (:op %)) (:diagnostics c3))))))

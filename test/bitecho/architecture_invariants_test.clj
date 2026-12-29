@@ -42,11 +42,12 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-061 Wave 4C: mutable-cells 268->264,
-   dup-names-ge2 255->253, diag-writes 747->744, unbounded-wire-decodes 53->50)."
+   (zero slack, monotonic — tightened in BIP-061 Wave 5A: mutable-cells 264->256,
+   effect-executors-broad 76->75; primitive-prod-callers :create-runtime 3->4,
+   :step-and-exec! 3->4)."
   {:max-zero-caller-primitives 7
-   :max-mutable-cells 264
-   :max-effect-executors-broad 76
+   :max-mutable-cells 256
+   :max-effect-executors-broad 75
    :max-legacy-effect-shapes 446
    :max-fx-op-pairs 137
    :max-fx-unregistered-families 4
