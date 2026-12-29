@@ -14,6 +14,9 @@
             [bitecho.state.root :as state-root]
             [datachannel.api :as api]))
 
+(defn- wall-ms []
+  #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))
+
 (defn apply-mesh-conn-event!
   "Atomically transitions `k` in `conns-atom` via `core-mesh/transition-mesh-conn`,
    prunes closed tombstones, executes resulting effects via `execute-effects!`,
@@ -21,11 +24,12 @@
   ([conns-atom k event execute-effects!]
    (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
   ([conns-atom k event execute-effects! opts]
-   (let [max-tomb (long (or (:max-tombstones opts) 64))
+   (let [ev (cond-> event (and (map? event) (not (:now-ms event))) (assoc :now-ms (wall-ms)))
+         max-tomb (long (or (:max-tombstones opts) 64))
          effects (state-root/swap-transition!
                   conns-atom
                   (fn [conns]
-                    (let [[new-conn fx] (core-mesh/transition-mesh-conn (get conns k) event)]
+                    (let [[new-conn fx] (core-mesh/transition-mesh-conn (get conns k) ev)]
                       [(core-mesh/prune-closed-conn-tombstones (assoc conns k new-conn) max-tomb)
                        fx])))]
      (when execute-effects!
@@ -60,22 +64,16 @@
    to `:on-diagnostics!` (Rule 5) and bounding closed tombstones when `:max-tombstones` is set."
   [agent-conns anon-max-age-ms auth-max-age-ms now-ms {:keys [apply-event! on-diagnostics! max-tombstones]}]
   (when agent-conns
-    (let [conns-map (if (derefable-ref? agent-conns) @agent-conns agent-conns)
-          {:keys [reap-keys effects diagnostics]}
+    (let [{:keys [reap-keys effects diagnostics]}
           (core-infra/plan-idle-agent-reap
-           conns-map now-ms
+           (if (derefable-ref? agent-conns) @agent-conns agent-conns) now-ms
            {:anon-idle-ms (long (or anon-max-age-ms core-infra/default-anon-agent-idle-ms))
-            :auth-idle-ms (long (or auth-max-age-ms core-infra/default-auth-agent-idle-ms))})
-          reap-diags (or (seq effects) (seq diagnostics))]
+            :auth-idle-ms (long (or auth-max-age-ms core-infra/default-auth-agent-idle-ms))})]
       (doseq [k reap-keys]
         (apply-event! agent-conns k {:type :reap :now-ms now-ms}))
       (when (and (derefable-ref? agent-conns) (integer? max-tombstones))
-        (let [cap (max 1 (long max-tombstones))
-              cur @agent-conns
-              closed-cnt (count (filter (fn [[_ c]] (#{:down :failed} (:phase c))) cur))]
-          (when (> closed-cnt cap)
-            (swap! agent-conns core-mesh/prune-closed-conn-tombstones cap))))
-      (when (and on-diagnostics! reap-diags)
+        (swap! agent-conns core-mesh/prune-closed-conn-tombstones (max 1 (long max-tombstones))))
+      (when-let [reap-diags (and on-diagnostics! (or (seq effects) (seq diagnostics)))]
         (on-diagnostics! (vec reap-diags)))
       (count reap-keys))))
 
@@ -97,17 +95,15 @@
   [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established? subnet-policies current-epoch revoked-dac-ids rotation-registry]}]
   (when agent-conns
     (if-let [wire-bytes (core-mesh/ensure-fressian-wire-bytes frozen-evt)]
-      (let [conf-res (relay/check-gossip-wire-confidentiality subnet-policies wire-bytes)]
+      (let [conf-res (relay/check-gossip-wire-confidentiality subnet-policies wire-bytes)
+            subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)]
         (if-not (:ok? conf-res)
-          (let [reason (or (:error conf-res) :cleartext-rejected-on-encrypted-subnet)
-                subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)]
-            (when (fn? apply-event!)
-              (apply-event! agent-conns (or exclude-sender :confidentiality-gate)
-                            {:type :diagnose
-                             :reason reason
-                             :subnet subnet-id})))
+          (when (fn? apply-event!)
+            (apply-event! agent-conns (or exclude-sender :confidentiality-gate)
+                          {:type :diagnose
+                           :reason (or (:error conf-res) :cleartext-rejected-on-encrypted-subnet)
+                           :subnet subnet-id}))
           (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)
-                subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)
                 acl-opts {:subnet-policies subnet-policies
                           :current-epoch current-epoch
                           :revoked-dac-ids revoked-dac-ids
@@ -499,7 +495,7 @@
            subnet-policies-fn on-gossip-rejected! on-gossip-admitted! on-other-event!
            channel-id-fn on-close-extra! now-ms-fn]}]
   (let [cap (long (or max-agent-conns state-root/default-max-agent-conns))
-        now! (or now-ms-fn (fn [] #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))]
+        now! (or now-ms-fn wall-ms)]
     (fn [agent-node]
       (when prepare-agent-node! (prepare-agent-node! agent-node))
       (let [remote-ip (defense/extract-transport-ip

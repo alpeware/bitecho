@@ -220,37 +220,28 @@
             b-stale (deliver-envelopes (:state b-no-ttl) (:sk bob) (:net-envelopes r-stale) {:now-ms 2000000})
             a-stale (deliver-envelopes (:state r-stale) (:sk alice) (:net-envelopes b-stale) {:now-ms 1000010})
             stale-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-stale))]
-        (is (false? (get exp-evt "ok")))
-        (is (= "peer-rpc-grant-expired" (get exp-evt "error")))
-        (is (false? (get stale-evt "ok")))
-        (is (= "peer-rpc-stale-timestamp" (get stale-evt "error")))))
+        (is (= [false "peer-rpc-grant-expired" false "peer-rpc-stale-timestamp"]
+               [(get exp-evt "ok") (get exp-evt "error") (get stale-evt "ok") (get stale-evt "error")]))))
 
-    (testing "H1 regression: CLI rpc-policy without explicit now_ms uses real wall-clock (not 1970-01-01)"
-      (let [b-cli (hub-dispatch/handle-command (:state bob)
-                                               {"cmd" "rpc-policy"
-                                                "peer" (:pk alice)
-                                                "allow" "status"
-                                                "ttl_ms" 900000}
-                                               (:sk bob))
-            exp-ms (get-in (:state b-cli) [:peer-rpc-state :policy :peers (:pk alice) :expires-at-ms])]
-        (is (integer? exp-ms))
-        (is (> exp-ms 1700000000000))))))
+    (testing "H1 regression (Wave 7B Sans-IO): rpc-policy uses shell-injected :now-ms when supplied and pure logical clock when omitted"
+      (let [cmd {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "status" "ttl_ms" 900000}
+            exp-pure (get-in (:state (hub-dispatch/handle-command (:state bob) cmd (:sk bob)))
+                             [:peer-rpc-state :policy :peers (:pk alice) :expires-at-ms])
+            exp-wall (get-in (:state (hub-dispatch/handle-command (:state bob) cmd (:sk bob) {:now-ms 1750000000000}))
+                             [:peer-rpc-state :policy :peers (:pk alice) :expires-at-ms])]
+        (is (and (integer? exp-pure) (> exp-pure 900000)))
+        (is (= 1750000900000 exp-wall))))))
 
 (deftest bip053-cli-verb-parsing-test
   (testing "rpc, repl, rpc-policy, and rpc-respond parse cleanly via light-node/cli"
-    (let [p-rpc (cli/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status" "--payload" "{:verbose true}"])
-          p-repl (cli/parse-cli-command ["repl" "--session-id" "s-1" "--expr" "(repl/epoch)"])
-          p-pol (cli/parse-cli-command ["rpc-policy" "--peer" "aa11" "--allow" "status,sci-eval" "--tier" "readonly"])
-          p-rev (cli/parse-cli-command ["rpc-policy" "--peer" "aa11" "--revoke"])]
-      (is (= "rpc" (get-in p-rpc [:cmd-map "cmd"])))
-      (is (= "nexus" (get-in p-rpc [:cmd-map "peer"])))
-      (is (= "status" (get-in p-rpc [:cmd-map "op"])))
-      (is (= "repl" (get-in p-repl [:cmd-map "cmd"])))
-      (is (= "(repl/epoch)" (get-in p-repl [:cmd-map "expr"])))
-      (is (= "rpc-policy" (get-in p-pol [:cmd-map "cmd"])))
-      (is (= "status,sci-eval" (get-in p-pol [:cmd-map "allow"])))
-      (is (= "readonly" (get-in p-pol [:cmd-map "tier"])))
-      (is (true? (get-in p-rev [:cmd-map "revoke"])))))
+    (let [p-rpc (:cmd-map (cli/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status" "--payload" "{:verbose true}"]))
+          p-repl (:cmd-map (cli/parse-cli-command ["repl" "--session-id" "s-1" "--expr" "(repl/epoch)"]))
+          p-pol (:cmd-map (cli/parse-cli-command ["rpc-policy" "--peer" "aa11" "--allow" "status,sci-eval" "--tier" "readonly"]))
+          p-rev (:cmd-map (cli/parse-cli-command ["rpc-policy" "--peer" "aa11" "--revoke"]))]
+      (is (= ["rpc" "nexus" "status"] [(get p-rpc "cmd") (get p-rpc "peer") (get p-rpc "op")]))
+      (is (= ["repl" "(repl/epoch)"] [(get p-repl "cmd") (get p-repl "expr")]))
+      (is (= ["rpc-policy" "status,sci-eval" "readonly"] [(get p-pol "cmd") (get p-pol "allow") (get p-pol "tier")]))
+      (is (true? (get p-rev "revoke")))))
 
   (testing "Structured :devops-admin argv builder uses fixed binary paths and rejects shell injection"
     (let [ok-svc (peer-rpc/build-devops-admin-argv {:verb :service-restart

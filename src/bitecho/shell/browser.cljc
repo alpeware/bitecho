@@ -2977,78 +2977,68 @@
    Executes a parsed CLI command against browser node state and returns:
    {:ok? bool :state updated-state :response map :net-envelopes vector :verb str}."
   [state cmd-or-args privkey-bytes]
-  (let [parse-res (cli/parse-cli-command cmd-or-args)]
-    (if-not (:ok? parse-res)
+  (let [{:keys [ok? error verb opts cmd-map]} (cli/parse-cli-command cmd-or-args)]
+    (if-not ok?
       {:ok? false
-       :error (:error parse-res)
-       :verb (:verb parse-res)
+       :error error
+       :verb verb
        :state state
-       :response {"ok" false "error" (name (or (:error parse-res) :invalid-verb))}
+       :response {"ok" false "error" (name (or error :invalid-verb))}
        :net-envelopes []
        :stdout-events []}
-      (let [opts (:opts parse-res)
-            cmd-map (:cmd-map parse-res)
-            help-requested? (or (cli/help-requested? opts)
-                                (cli/help-requested? cmd-map))]
-        (if help-requested?
-          {:ok? true
-           :state state
-           :verb (:verb parse-res)
-           :response (assoc (cli/public-help-payload) "verb" (:verb parse-res))
-           :net-envelopes []
-           :stdout-events []
-           :cache-effects []}
-          (let [has-light-state? (map? (:light-state state))
-                base-target (if has-light-state? (:light-state state) state)
-                liveness-target (if (and has-light-state? (= "status" (:verb parse-res)))
-                                  (let [mc (:mesh-conns state)
-                                        peer-entries (if (map? (:peers mc)) (:peers mc) mc)
-                                        open-from-mc (count (filter (fn [[_ v]] (and (map? v) (= :open (:phase v)))) peer-entries))
-                                        open-peers (long (or (:mesh-open-peers state)
-                                                             (when (pos? open-from-mc) open-from-mc)
-                                                             (when (= :open (get-in state [:conn :phase])) 1)
-                                                             0))
-                                        conn-err (or (get-in state [:conn :last-error]) (:connection-error state))
-                                        relay-active? (boolean (kget state :relay-fallback-healthy? :relay-fallback-active?))]
-                                    (project-light-state-liveness base-target
-                                                                  {:mesh-open-peers open-peers
-                                                                   :relay-fallback-active? relay-active?
-                                                                   :connection-error conn-err}))
-                                  base-target)
-                res (hub-dispatch/handle-command liveness-target (:cmd-map parse-res) privkey-bytes)
-            ;; Rule 4: never write projected liveness back into persisted :light-state,
-            ;; but preserve counted :legacy-verb-used diagnostics (BIP-039 Wave B M4).
-                legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
-                next-light (if (= "status" (:verb parse-res))
-                             (cond-> base-target
-                               (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
-                             (:state res))
-                updated-state (if has-light-state?
-                                (assoc state :light-state next-light)
-                                next-light)]
-            {:ok? (boolean (get-in res [:response "ok"] true))
-             :state updated-state
-             :verb (:verb parse-res)
-             :cmd (get (:cmd-map parse-res) "cmd")
-             :response (:response res)
-             :net-envelopes (or (:net-envelopes res) [])
-             :p2p-dial (:p2p-dial res)
-             :stdout-events (or (:stdout-events res) [])
-             :cache-effects (or (:cache-effects res) [])
-             :effects (vec (or (:effects res) []))}))))))
+      (if (or (cli/help-requested? opts) (cli/help-requested? cmd-map))
+        {:ok? true
+         :state state
+         :verb verb
+         :response (assoc (cli/public-help-payload) "verb" verb)
+         :net-envelopes []
+         :stdout-events []
+         :cache-effects []}
+        (let [has-light-state? (map? (:light-state state))
+              base-target (if has-light-state? (:light-state state) state)
+              liveness-target (if (and has-light-state? (= "status" verb))
+                                (let [mc (:mesh-conns state)
+                                      open-from-mc (count (filter #(= :open (:phase (val %))) (if (map? (:peers mc)) (:peers mc) mc)))]
+                                  (project-light-state-liveness
+                                   base-target
+                                   {:mesh-open-peers (long (or (:mesh-open-peers state)
+                                                               (when (pos? open-from-mc) open-from-mc)
+                                                               (when (= :open (get-in state [:conn :phase])) 1)
+                                                               0))
+                                    :relay-fallback-active? (boolean (kget state :relay-fallback-healthy? :relay-fallback-active?))
+                                    :connection-error (or (get-in state [:conn :last-error]) (:connection-error state))}))
+                                base-target)
+              cmd-in (cond-> cmd-map
+                       (and (= "storage-put" (get cmd-map "cmd")) (not-any? cmd-map ["nonce" :nonce]))
+                       (assoc :nonce (crypto/random-bytes 24)))
+              {:keys [response net-envelopes p2p-dial stdout-events cache-effects effects] :as res}
+              (hub-dispatch/handle-command
+               liveness-target cmd-in privkey-bytes
+               {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis))
+                :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))})
+              legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
+              next-light (if (= "status" verb)
+                           (cond-> base-target
+                             (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
+                           (:state res))]
+          {:ok? (boolean (get response "ok" true))
+           :state (if has-light-state? (assoc state :light-state next-light) next-light)
+           :verb verb
+           :cmd (get cmd-map "cmd")
+           :response response
+           :net-envelopes (or net-envelopes [])
+           :p2p-dial p2p-dial
+           :stdout-events (or stdout-events [])
+           :cache-effects (or cache-effects [])
+           :effects (vec (or effects []))})))))
 
 (defn- parse-semver-tuple
   [v]
   (when (schema/non-blank-str? v)
-    (let [clean (-> (str/trim v)
-                    (str/replace #"^v" "")
-                    (str/split #"[-+]")
-                    first)
-          parts (str/split clean #"\.")]
-      (when (seq parts)
-        (mapv #(try #?(:clj (Long/parseLong %) :cljs (js/parseInt % 10))
-                    (catch #?(:clj Exception :cljs :default) _ 0))
-              parts)))))
+    (when-let [parts (seq (str/split (first (str/split (str/replace (str/trim v) #"^v" "") #"[-+]")) #"\."))]
+      (mapv #(try #?(:clj (Long/parseLong %) :cljs (js/parseInt % 10))
+                  (catch #?(:clj Exception :cljs :default) _ 0))
+            parts))))
 
 (defn check-browser-bundle-freshness
   "Pure helper (`BIP-010` / `P-WEB-1` item 4, Rule 5):

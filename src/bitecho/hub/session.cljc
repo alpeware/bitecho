@@ -610,13 +610,23 @@
                       :stdout-events []})
 
                    :else
-                   (let [offer-nonce (basalt/bytes->hex (crypto/random-bytes 32))
+                   (let [epoch (:epoch state)
+                         explicit-offer-nonce (or (get cmd-map "offer_nonce")
+                                                  (:offer-nonce cmd-map)
+                                                  (:offer-nonce opts))
+                         offer-nonce (if (and (string? explicit-offer-nonce) (not (str/blank? explicit-offer-nonce)))
+                                       explicit-offer-nonce
+                                       (crypto/sha256-hex
+                                        (fressian/encode ["bitecho-offer-nonce-v1"
+                                                          caller callee epoch
+                                                          (count (:sessions state))
+                                                          (long (:offer-seq state 0))
+                                                          (long (:now-ms opts 0))])))
                          kp-eph (if privkey-bytes
                                   (sealed/derive-offer-x25519-keypair privkey-bytes offer-nonce caller callee)
                                   (sealed/generate-x25519-keypair))
                          eph-pub-hex (basalt/bytes->hex (:public kp-eph))
                          session-id (hub-msg/compute-session-id caller callee eph-pub-hex)
-                         epoch (:epoch state)
                          active-dac (when-let [d (:dac state)]
                                       (when (:ok? (hub-econ/verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                           :current-epoch epoch
@@ -708,6 +718,7 @@
                                              (assoc :ephemeral-kem-dk (:private-key kem-kp)))
                              new-state (cond-> (-> state
                                                    (assoc-in [:sessions session-id] session-entry)
+                                                   (update :offer-seq (fnil inc 0))
                                                    (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
                                          (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
                                          (update-in [:account :spendable] - burn-amt))]

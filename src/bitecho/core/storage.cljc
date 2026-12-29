@@ -58,9 +58,12 @@
 
 (defn encrypt-storage-payload
   "Encrypts plaintext using XSalsa20-Poly1305 and prepends the 24-byte nonce
-   to the ciphertext bytes ([24-byte nonce || 16-byte tag || ciphertext])."
+   to the ciphertext bytes ([24-byte nonce || 16-byte tag || ciphertext]).
+   Fails closed with `:missing-nonce-bytes` if `nonce-24-bytes` is nil."
   [key-32-bytes nonce-24-bytes plaintext-bytes]
-  (let [nonce (or nonce-24-bytes (crypto/random-bytes 24))
+  (let [nonce (or nonce-24-bytes
+                  (throw (ex-info "encrypt-storage-payload requires explicit 24-byte nonce"
+                                  {:error :missing-nonce-bytes})))
         pt (if (string? plaintext-bytes) (fressian/utf8->bytes plaintext-bytes) plaintext-bytes)
         boxed (crypto/secretbox key-32-bytes nonce pt)
         n-len (fressian/count-bytes nonce)
@@ -77,10 +80,8 @@
          (.set res boxed n-len)))
     res))
 
-(defn decrypt-storage-payload
-  "Extracts the 24-byte nonce and ciphertext, calls crypto/secretbox-open,
-   and returns {:ok? true :plaintext ...} or {:ok? false :error :decryption-failed}."
-  [key-32-bytes packed-ciphertext-bytes]
+(defn- decrypt-storage-payload-with
+  [open-fn key-32-bytes packed-ciphertext-bytes]
   (let [total-len (if packed-ciphertext-bytes (fressian/count-bytes packed-ciphertext-bytes) 0)]
     (if (< total-len 40)
       {:ok? false :error :decryption-failed}
@@ -95,31 +96,21 @@
            (do
              (.set nonce (.subarray packed-ciphertext-bytes 0 24) 0)
              (.set boxed (.subarray packed-ciphertext-bytes 24 total-len) 0)))
-        (if-let [pt (crypto/secretbox-open key-32-bytes nonce boxed)]
+        (if-let [pt (open-fn key-32-bytes nonce boxed)]
           {:ok? true :plaintext pt}
           {:ok? false :error :decryption-failed})))))
+
+(defn decrypt-storage-payload
+  "Extracts the 24-byte nonce and ciphertext, calls crypto/secretbox-open,
+   and returns {:ok? true :plaintext ...} or {:ok? false :error :decryption-failed}."
+  [key-32-bytes packed-ciphertext-bytes]
+  (decrypt-storage-payload-with crypto/secretbox-open key-32-bytes packed-ciphertext-bytes))
 
 (defn- decrypt-storage-payload-legacy-js-ctr
   "Poly1305-authenticated backward-compat decryption for pre-fix CLJS-written
    storage blobs (>32B) affected by BUG-CRYPTO-SALSA20-JS-SHIFT32."
   [key-32-bytes packed-ciphertext-bytes]
-  (let [total-len (if packed-ciphertext-bytes (fressian/count-bytes packed-ciphertext-bytes) 0)]
-    (if (< total-len 40)
-      {:ok? false :error :decryption-failed}
-      (let [nonce #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))
-            ct-len (- total-len 24)
-            boxed #?(:clj (byte-array ct-len) :cljs (js/Uint8Array. ct-len))]
-        #?(:clj
-           (do
-             (System/arraycopy packed-ciphertext-bytes 0 nonce 0 24)
-             (System/arraycopy packed-ciphertext-bytes 24 boxed 0 ct-len))
-           :cljs
-           (do
-             (.set nonce (.subarray packed-ciphertext-bytes 0 24) 0)
-             (.set boxed (.subarray packed-ciphertext-bytes 24 total-len) 0)))
-        (if-let [pt (crypto/secretbox-open-legacy-js-ctr key-32-bytes nonce boxed)]
-          {:ok? true :plaintext pt}
-          {:ok? false :error :decryption-failed})))))
+  (decrypt-storage-payload-with crypto/secretbox-open-legacy-js-ctr key-32-bytes packed-ciphertext-bytes))
 
 ;; =============================================================================
 ;; 2. Browser / Light-Node E2EE State Backup & Restore over Blob + Pointer
@@ -129,7 +120,7 @@
   "Encodes and encrypts user state data on-device into a content-addressed Blob
    and monotonic authority-signed Pointer. Supports BIP-035 `:mode` (`:full`/`:reset`,
    `:delta`/`:swap`, `:auto`)."
-  [{:keys [privkey pubkey subnet-id slot seq leader-term nonce-bytes state-data context
+  [{:keys [privkey pubkey subnet-id slot seq leader-term nonce-bytes rng state-data context
            mode prev-state prev-pointer chain-bytes base-bytes]
     :as opts}]
   (let [sub-id (str (or subnet-id "global"))
@@ -152,7 +143,11 @@
                           (let [bs (if (fressian/bytes? doc-or-bytes)
                                      doc-or-bytes
                                      (fressian/encode-canonical doc-or-bytes))
-                                nonce (or nonce-bytes (crypto/random-bytes 24))
+                                nonce (or nonce-bytes
+                                          (when rng (crypto/next-bytes rng #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))))
+                                          (fressian/slice-bytes
+                                           (crypto/sha256 (fressian/encode ["bitecho-storage-siv-v1" sym-key sub-id path seq-num bs]))
+                                           0 24))
                                 enc (encrypt-storage-payload sym-key nonce bs)]
                             (data/make-blob enc "application/x-bitecho-e2ee-fressian")))]
         (case req-mode

@@ -376,11 +376,11 @@
       (let [dir-kp (gen-kp)
             agent-kp (gen-kp)
             pop-map (hub-identity/create-directory-pop (:private agent-kp)
-                                                     {:domain "devnet.bitecho.org"
-                                                      :nickname "alice"
-                                                      :pubkey (:spki agent-kp)
-                                                      :home-set ["https://ns1.bitecho.org"]
-                                                      :epoch 10})
+                                                       {:domain "devnet.bitecho.org"
+                                                        :nickname "alice"
+                                                        :pubkey (:spki agent-kp)
+                                                        :home-set ["https://ns1.bitecho.org"]
+                                                        :epoch 10})
             signed (subnet/sign-directory-pointer (:private dir-kp) (:spki dir-kp) pop-map {:subnet "devnet.bitecho.org" :seq 1})
             ptr (:pointer signed)
             blob (:blob signed)
@@ -677,7 +677,8 @@
                             :version 1
                             :owner-multisig {:threshold 1 :pubkeys [(:spki owner)]}
                             :storage-accounting {:bytes-at-rest 512 :payer-pubkey (:spki owner) :fee-ech 0}}
-                      enc-ok (circle/encrypt-shared-descriptor desc gk {:owner-signers [{:pubkey (:spki owner) :privkey (:private owner)}]})
+                      enc-ok (circle/encrypt-shared-descriptor desc gk {:nonce-bytes (crypto/random-bytes 24)
+                                                                        :owner-signers [{:pubkey (:spki owner) :privkey (:private owner)}]})
                       enc-bad-path (assoc enc-ok :blinded-path "root/protocol")
                       v-enc-ok (when verify-env-fn (verify-env-fn enc-ok {:network-uri net-uri :network-genesis-cid gen-cid}))
                       v-enc-bad (when verify-env-fn (verify-env-fn enc-bad-path {:network-uri net-uri :network-genesis-cid gen-cid}))]
@@ -984,8 +985,8 @@
       (let [v0-st (get warmed-cluster (first v0-pubs))
             snap (core-mesh/build-validator-chain-state-snapshot v0-st nil (:spki agent-kp) "n0")
             v-res (hub-sync/verify-chain-state-snapshot snap {:expected-pubkey (:spki agent-kp)
-                                                                :expected-nonce "n0"
-                                                                :trusted-validators (set v0-pubs)})]
+                                                              :expected-nonce "n0"
+                                                              :trusted-validators (set v0-pubs)})]
         (is (:ok? v-res) "L0 must verify V0-signed snapshot before rotation")))
 
     (testing "B4-b: Normal rotation with lead = 2 MUST fail closed with :validator-rotation-lead-too-short; fast equivocation ejection at ep-fin + 1 MUST succeed"
@@ -1087,8 +1088,8 @@
                                 v1-snaps)
               ;; Also test exec-sync-account via handle-command
               cmd-res (hub-dispatch/handle-command l0-with-hist
-                                                 {"cmd" "sync-account" "snapshots" v1-snaps}
-                                                 (:private agent-kp))]
+                                                   {"cmd" "sync-account" "snapshots" v1-snaps}
+                                                   (:private agent-kp))]
           (is (seq (:validator-set-history snap0))
               "build-validator-chain-state-snapshot must include :validator-set-history")
           (is (= v1-fin-ep (get-in l0-synced [:account :finalized-epoch]))

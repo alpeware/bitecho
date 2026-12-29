@@ -26,10 +26,6 @@
 
 (def ^:private bytes? fressian/bytes?)
 
-(defn- now-ms-default []
-  #?(:clj (System/currentTimeMillis)
-     :cljs (long (.now js/Date))))
-
 (defn- derefable? [x]
   #?(:clj (instance? clojure.lang.IDeref x)
      :cljs (satisfies? IDeref x)))
@@ -970,7 +966,7 @@
       (case (:type event)
         (:dial-started :accept-started)
         (let [next-gen (long (or (:generation event) (inc (long (:generation conn 0)))))
-              now-ms (long (or (:now-ms event) (now-ms-default)))
+              now-ms (long (or (:now-ms event) (:last-rx-at conn) (:created-at conn) 0))
               old-node (:node conn)
               new-node (:node event)
               effects (if (and old-node (not= old-node new-node))
@@ -995,7 +991,7 @@
 
         (:on-open :on-data-channel)
         (let [target-gen (long (or (:generation event) (:generation conn 0)))
-              now-ms (long (or (:now-ms event) (now-ms-default)))
+              now-ms (long (or (:now-ms event) (:last-rx-at conn) (:created-at conn) 0))
               old-node (:node conn)
               new-node (or (:node event) old-node)
               cid (if (contains? event :channel-id) (:channel-id event) (:channel-id conn))
@@ -1014,7 +1010,7 @@
           [new-conn effects])
 
         :on-message
-        (let [now-ms (long (or (:now-ms event) (now-ms-default)))
+        (let [now-ms (long (or (:now-ms event) (:last-rx-at conn) (:created-at conn) 0))
               cid (if (and (contains? event :channel-id) (some? (:channel-id event)))
                     (:channel-id event)
                     (:channel-id conn))

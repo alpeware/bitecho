@@ -609,7 +609,9 @@
    (encrypt-shared-descriptor descriptor group-key-bytes nil))
   ([descriptor group-key-bytes opts]
    (let [plaintext (fressian/encode-canonical (select-keys descriptor [:members :home-set :allocation-ech :purpose-cid :policy :lease-holder-uri]))
-         nonce-24 (or (:nonce-bytes opts) (crypto/random-bytes 24))
+         nonce-24 (or (:nonce-bytes opts)
+                      (when-let [r (:rng opts)] (crypto/next-bytes r #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))))
+                      (throw (ex-info "missing nonce" {:error :missing-nonce-bytes})))
          ciphertext (crypto/secretbox group-key-bytes nonce-24 plaintext)
          norm-ms (normalize-owner-multisig (:owner-multisig descriptor))
          base (cond-> (merge {:bitecho/type :directory/encrypted-entity-envelope :schema-version 2 :visibility :shared-encrypted

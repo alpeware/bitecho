@@ -24,18 +24,16 @@
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(defn- now-utc-ms []
-  #?(:clj (System/currentTimeMillis)
-     :cljs (.now js/Date)))
+(defn- state-default-now-ms
+  [state]
+  (inc (long (max 0 (or (:now-ms state)
+                        (get (peek (:event-history state)) "timestamp_ms")
+                        0)))))
 
 (defn- with-default-now-ms
-  [m]
-  (if (and (map? m)
-           (nil? (:now-ms m))
-           (nil? (get m "now_ms"))
-           (nil? (:timestamp m))
-           (nil? (get m "timestamp")))
-    (assoc m :now-ms (now-utc-ms))
+  [state m]
+  (if (and (map? m) (not (some m [:now-ms "now_ms" :timestamp "timestamp"])))
+    (assoc m :now-ms (state-default-now-ms state))
     m))
 
 (declare handle-wire-payload enqueue-actionable-events dispatch-multiplexed-command)
@@ -491,11 +489,9 @@
 ;; -----------------------------------------------------------------------------
 
 (defn enqueue-actionable-events
-  "Delegates to `bitecho.hub.ops/enqueue-actionable-events`, injecting `(now-utc-ms)` when `ts-ms` is omitted."
-  ([state events]
-   (hub-ops/enqueue-actionable-events state events (now-utc-ms)))
-  ([state events ts-ms]
-   (hub-ops/enqueue-actionable-events state events (or ts-ms (now-utc-ms)))))
+  "Delegates to `bitecho.hub.ops/enqueue-actionable-events`, using `(state-default-now-ms state)` when `ts-ms` is omitted."
+  ([state events] (enqueue-actionable-events state events nil))
+  ([state events ts-ms] (hub-ops/enqueue-actionable-events state events (or ts-ms (state-default-now-ms state)))))
 
 (defn detect-relay-broadcast-gap
   "Delegated to `bitecho.hub.messaging/detect-relay-broadcast-gap`."
@@ -504,10 +500,8 @@
 
 (defn retransmit-unacked-outbox
   "Delegated to `bitecho.hub.session/retransmit-unacked-outbox`."
-  ([state sid]
-   (hub-session/retransmit-unacked-outbox state sid 0 0 nil {:enqueue-actionable-events-fn enqueue-actionable-events}))
-  ([state sid now-ms rto-ms]
-   (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms nil {:enqueue-actionable-events-fn enqueue-actionable-events}))
+  ([state sid] (retransmit-unacked-outbox state sid 0 0 nil))
+  ([state sid now-ms rto-ms] (retransmit-unacked-outbox state sid now-ms rto-ms nil))
   ([state sid now-ms rto-ms privkey-bytes]
    (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes {:enqueue-actionable-events-fn enqueue-actionable-events})))
 
@@ -517,26 +511,26 @@
   (hub-session/commit-delivery-outcome state intent outcome {:enqueue-actionable-events-fn enqueue-actionable-events}))
 
 (defn prepare-storage-put
-  "Delegates to `bitecho.hub.storage/prepare-storage-put` (injecting wall-clock `:now-ms` when omitted)."
+  "Delegates to `bitecho.hub.storage/prepare-storage-put` (injecting logical `:now-ms` when omitted)."
   [state cmd-map privkey-bytes default-subnet]
-  (hub-storage/prepare-storage-put state (with-default-now-ms cmd-map) privkey-bytes default-subnet))
+  (hub-storage/prepare-storage-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))
 
 (defn prepare-artifact-put
-  "Delegates to `bitecho.hub.storage/prepare-artifact-put` (injecting wall-clock `:now-ms` when omitted)."
+  "Delegates to `bitecho.hub.storage/prepare-artifact-put` (injecting logical `:now-ms` when omitted)."
   [state cmd-map privkey-bytes default-subnet]
-  (hub-storage/prepare-artifact-put state (with-default-now-ms cmd-map) privkey-bytes default-subnet))
+  (hub-storage/prepare-artifact-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))
 
 (defn exec-artifact-revoke
-  "Delegates to `bitecho.hub.storage/exec-artifact-revoke` (injecting wall-clock `:now-ms` when omitted)."
+  "Delegates to `bitecho.hub.storage/exec-artifact-revoke` (injecting logical `:now-ms` when omitted)."
   [state effective-map privkey-bytes sub-id]
-  (hub-storage/exec-artifact-revoke state (with-default-now-ms effective-map) privkey-bytes sub-id))
+  (hub-storage/exec-artifact-revoke state (with-default-now-ms state effective-map) privkey-bytes sub-id))
 
 (defn prepare-vcs-write
-  "Delegates to `bitecho.hub.ops/prepare-vcs-write`, injecting `(now-utc-ms)` when `:now-ms` is omitted."
+  "Delegates to `bitecho.hub.ops/prepare-vcs-write`, using `(state-default-now-ms state)` when `:now-ms` is omitted."
   [state req privkey-bytes default-sub]
   (hub-ops/prepare-vcs-write
    state
-   (if (contains? req :now-ms) req (assoc req :now-ms (now-utc-ms)))
+   (if (contains? req :now-ms) req (assoc req :now-ms (state-default-now-ms state)))
    privkey-bytes
    default-sub))
 
@@ -551,7 +545,7 @@
    state session-id sender msg-seq frame ack-env privkey-bytes transport-opts
    {:send-fn hub-session/exec-send
     :correlate-ops peer-rpc-correlate-ops
-    :now-ms (now-utc-ms)}))
+    :now-ms (long (or (:now-ms transport-opts) (:now-ms state) (state-default-now-ms state)))}))
 
 ;; -----------------------------------------------------------------------------
 ;; Canonical Command Dispatch
@@ -625,7 +619,10 @@
                                                           (:genesis-anchor-cid state)
                                                           (:scope opts)
                                                           (:generation opts))
-                             eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil) (now-utc-ms)))
+                             eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
+                                               (:now-ms opts)
+                                               (:now-ms state)
+                                               (state-default-now-ms state)))
                              light-st-in (dissoc state :kernel)
                              [k1 kfx] (kernel/step-one
                                        k0
@@ -639,6 +636,7 @@
                                                 :privkey-bytes privkey-bytes
                                                 :subnet-id sub-id-str
                                                 :opts (assoc (if (map? opts) opts {})
+                                                             :now-ms eff-now
                                                              :retransmit-fn retransmit-unacked-outbox
                                                              :sync-account-fn hub-sync/exec-sync-account
                                                              :public-help-fn cli/public-help-payload
@@ -694,17 +692,14 @@
 
 (defn handle-wire-p2p-hub-relay-guarded
   "Delegated to `bitecho.hub.messaging/handle-wire-p2p-hub-relay-guarded`."
-  ([state msg privkey-bytes]
-   (hub-msg/handle-wire-p2p-hub-relay-guarded state msg privkey-bytes {:dispatch-wire-payload-fn handle-wire-payload}))
+  ([state msg privkey-bytes] (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes nil))
   ([state msg privkey-bytes opts]
    (hub-msg/handle-wire-p2p-hub-relay-guarded state msg privkey-bytes (assoc (or opts {}) :dispatch-wire-payload-fn handle-wire-payload))))
 
 (defn handle-wire-p2p-link-bind
   "Delegated to `bitecho.hub.messaging/handle-wire-p2p-link-bind`."
-  ([state msg]
-   (hub-msg/handle-wire-p2p-link-bind state msg nil {:retransmit-fn retransmit-unacked-outbox}))
-  ([state msg privkey-bytes]
-   (hub-msg/handle-wire-p2p-link-bind state msg privkey-bytes {:retransmit-fn retransmit-unacked-outbox}))
+  ([state msg] (handle-wire-p2p-link-bind state msg nil nil))
+  ([state msg privkey-bytes] (handle-wire-p2p-link-bind state msg privkey-bytes nil))
   ([state msg privkey-bytes opts]
    (hub-msg/handle-wire-p2p-link-bind state msg privkey-bytes (assoc (or opts {}) :retransmit-fn retransmit-unacked-outbox))))
 

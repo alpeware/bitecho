@@ -2618,10 +2618,11 @@
                      (let [body-json (when body-bytes (parse-json-fn body-bytes))
                            net-uri (or (get body-json "network_uri") (get query-params "network_uri")
                                        (:network-uri config) "devnet.bitecho.org")
+                           nonce (fressian/bytes->hex (crypto/random-bytes 16))
                            ch (:challenge (step-faucet! faucet-atom #(faucet/issue-faucet-challenge
                                                                       %
                                                                       {:network-uri net-uri
-                                                                       :nonce (fressian/bytes->hex (crypto/random-bytes 16))}
+                                                                       :nonce nonce}
                                                                       now-ms)))]
                        (send-json! 200 {"ok" true "challenge" ch})))]
         (if (= method :POST) (read-body! 16384 false issue!) (issue! nil))))

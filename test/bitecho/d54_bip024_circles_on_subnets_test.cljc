@@ -657,14 +657,12 @@
       (is (:ok? ok-res))
       (is (false? (:ok? sybil-res)))
       (is (= :faucet-hardware-already-claimed (:error sybil-res)))
-      (is (:ok? issued-res))
-      (is (= 1000 (:earmarked-voucher-balance (:state issued-res))))
-      (is (:ok? redeemed))
-      (is (= 0 (:earmarked-voucher-balance (:state redeemed))))
-      (is (= 1000 (get-in (:state redeemed) [:ledger (:spki-hex claimant) :balance])))
+      (is (= [true 1000 true 0 1000]
+             [(:ok? issued-res) (:earmarked-voucher-balance (:state issued-res))
+              (:ok? redeemed) (:earmarked-voucher-balance (:state redeemed))
+              (get-in (:state redeemed) [:ledger (:spki-hex claimant) :balance])]))
       ;; Blinded voucher receipt never links hardware nullifier to claimant
-      (is (not (contains? (:voucher-receipt redeemed) :hardware-nullifier)))
-      (is (not (contains? (:voucher-receipt redeemed) :credential-id-hash))))))
+      (is (not-any? (:voucher-receipt redeemed) [:hardware-nullifier :credential-id-hash])))))
 
 ;; =============================================================================
 ;; 5. Blocker 6 (INV-C4, INV-C5):
@@ -673,121 +671,44 @@
 
 (deftest test-blocker6-sovereignty-sociocracy-purpose-cid-and-privacy
   (testing "Unified descriptor uses :purpose-cid (NOT :values-cid), enforces sovereign roots, sociocracy, grow-only twins & :shared-encrypted"
-    (let [r1 (gen-kp)
-          r2 (gen-kp)
-          p1 (gen-kp)
-          p2 (gen-kp)
-          indiv (gen-kp)
-          twin (gen-kp)
-          root-desc (circle/create-entity-descriptor
-                     {:network-uri "devnet.bitecho.org"
-                      :network-genesis-cid test-genesis-cid
-                      :entity-kind :circle
-                      :visibility :public
-                      :path "root"
-                      :owner-multisig {:threshold 2 :pubkeys [(:spki-hex r1) (:spki-hex r2)]}
-                      :members {(:spki-hex r1) {:roles #{:steward}}
-                                (:spki-hex r2) {:roles #{:maintainer}}}
-                      :purpose-cid test-purpose-cid
-                      :consent-round-cid test-consent-cid
-                      :custody-bucket :bootstrap
-                      :allocation-ech 1000000
-                      :retention-policy (sample-retention)
-                      :storage-accounting (sample-storage (:spki-hex r1))
-                      :issued-epoch 10
-                      :expires-epoch 27280}
-                     [{:pubkey (:spki-hex r1) :privkey (:private r1)}
-                      {:pubkey (:spki-hex r2) :privkey (:private r2)}])
-          ;; Sovereign individual root <net>/id/<pubkey-cid>
-          indiv-cid (circle/pubkey-cid (:spki-hex indiv))
-          sov-desc (circle/create-entity-descriptor
-                    {:network-uri "devnet.bitecho.org"
-                     :network-genesis-cid test-genesis-cid
-                     :entity-kind :sovereign-id
-                     :visibility :public
-                     :path (str "id/" indiv-cid)
-                     :owner-multisig {:threshold 1 :pubkeys [(:spki-hex indiv)]}
-                     :purpose-cid test-purpose-cid
-                     :retention-policy (sample-retention)
-                     :storage-accounting (sample-storage (:spki-hex indiv))
-                     :issued-epoch 10
-                     :expires-epoch 27280}
-                    [{:pubkey (:spki-hex indiv) :privkey (:private indiv)}])
-          ;; Reject reparenting root/protocol under root/inc (INV-C4)
-          bad-proto (circle/create-entity-descriptor
-                     {:network-uri "devnet.bitecho.org"
-                      :network-genesis-cid test-genesis-cid
-                      :entity-kind :circle
-                      :visibility :public
-                      :path "root/inc/protocol"
-                      :parent-path "root/inc"
-                      :canonical-circle :protocol
-                      :owner-multisig {:threshold 2 :pubkeys [(:spki-hex p1) (:spki-hex p2)]}
-                      :purpose-cid test-purpose-cid
-                      :retention-policy (sample-retention)
-                      :storage-accounting (sample-storage (:spki-hex p1))
-                      :issued-epoch 10
-                      :expires-epoch 27280}
-                     [{:pubkey (:spki-hex p1) :privkey (:private p1)}
-                      {:pubkey (:spki-hex p2) :privkey (:private p2)}])
+    (let [[r1 r2 p1 p2 indiv twin] (repeatedly 6 gen-kp)
+          base-desc {:network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid :entity-kind :circle
+                     :visibility :public :purpose-cid test-purpose-cid :retention-policy (sample-retention)
+                     :issued-epoch 10 :expires-epoch 27280}
+          mk-desc (fn [extra kps]
+                    (circle/create-entity-descriptor
+                     (merge base-desc {:owner-multisig {:threshold (count kps) :pubkeys (mapv :spki-hex kps)}
+                                       :storage-accounting (sample-storage (:spki-hex (first kps)))} extra)
+                     (mapv #(hash-map :pubkey (:spki-hex %) :privkey (:private %)) kps)))
+          root-desc (mk-desc {:path "root" :members {(:spki-hex r1) {:roles #{:steward}} (:spki-hex r2) {:roles #{:maintainer}}}
+                              :consent-round-cid test-consent-cid :custody-bucket :bootstrap :allocation-ech 1000000} [r1 r2])
+          sov-desc (mk-desc {:entity-kind :sovereign-id :path (str "id/" (circle/pubkey-cid (:spki-hex indiv)))} [indiv])
+          bad-proto (mk-desc {:path "root/inc/protocol" :parent-path "root/inc" :canonical-circle :protocol} [p1 p2])
           ;; Sociocratic consent round: zero :paramount-objection, double-linked, bars advisory twins
           twin-reg (circle/register-advisory-twin #{} (:spki-hex twin))
-          consent-ok (circle/verify-consent-round
-                      {:proposal-cid test-consent-cid
-                       :lead-link-pubkey (:spki-hex r1)
-                       :delegate-link-pubkey (:spki-hex p1)
-                       :ballots {(:spki-hex r1) (circle/sign-consent-ballot (:private r1) (:spki-hex r1) test-consent-cid :consent)
-                                 (:spki-hex p1) (circle/sign-consent-ballot (:private p1) (:spki-hex p1) test-consent-cid :consent)
-                                 (:spki-hex r2) (circle/sign-consent-ballot (:private r2) (:spki-hex r2) test-consent-cid :consent)}
-                       :quorum-size 2}
-                      {:advisory-twin-pubkeys twin-reg})
-          consent-blocked (circle/verify-consent-round
-                           {:proposal-cid test-consent-cid
-                            :lead-link-pubkey (:spki-hex r1)
-                            :delegate-link-pubkey (:spki-hex p1)
-                            :ballots {(:spki-hex r1) (circle/sign-consent-ballot (:private r1) (:spki-hex r1) test-consent-cid :consent)
-                                      (:spki-hex p1) (circle/sign-consent-ballot (:private p1) (:spki-hex p1) test-consent-cid :paramount-objection)}
-                            :quorum-size 2}
-                           {:advisory-twin-pubkeys twin-reg})
-          consent-twin-spoof (circle/verify-consent-round
-                              {:proposal-cid test-consent-cid
-                               :lead-link-pubkey (:spki-hex twin)
-                               :delegate-link-pubkey (:spki-hex p1)
-                               :ballots {(:spki-hex twin) (circle/sign-consent-ballot (:private twin) (:spki-hex twin) test-consent-cid :consent)
-                                         (:spki-hex p1) (circle/sign-consent-ballot (:private p1) (:spki-hex p1) test-consent-cid :consent)}
-                               :quorum-size 2}
-                              {:advisory-twin-pubkeys twin-reg})
+          bal #(circle/sign-consent-ballot (:private %) (:spki-hex %) test-consent-cid %2)
+          v-round #(circle/verify-consent-round (merge {:proposal-cid test-consent-cid :delegate-link-pubkey (:spki-hex p1) :quorum-size 2} %) {:advisory-twin-pubkeys twin-reg})
+          consent-ok (v-round {:lead-link-pubkey (:spki-hex r1) :ballots {(:spki-hex r1) (bal r1 :consent) (:spki-hex p1) (bal p1 :consent) (:spki-hex r2) (bal r2 :consent)}})
+          consent-blocked (v-round {:lead-link-pubkey (:spki-hex r1) :ballots {(:spki-hex r1) (bal r1 :consent) (:spki-hex p1) (bal p1 :paramount-objection)}})
+          consent-twin-spoof (v-round {:lead-link-pubkey (:spki-hex twin) :ballots {(:spki-hex twin) (bal twin :consent) (:spki-hex p1) (bal p1 :consent)}})
           ;; Two-mode privacy: :shared-encrypted leaks zero plaintext roster/home-set
           group-key (crypto/sha256 (fressian/utf8->bytes "circle-group-key-32bytes"))
-          priv-desc (assoc root-desc
-                           :path "root/inc/secret-proj"
-                           :parent-path "root/inc"
-                           :visibility :shared-encrypted
-                           :home-set ["https://hidden-relay.example.org"])
-          enc-envelope (circle/encrypt-shared-descriptor priv-desc group-key)
-          enc-str (pr-str enc-envelope)
-          decrypted (circle/decrypt-shared-descriptor enc-envelope group-key)]
+          priv-desc (assoc root-desc :path "root/inc/secret-proj" :parent-path "root/inc" :visibility :shared-encrypted :home-set ["https://hidden-relay.example.org"])
+          enc-envelope (circle/encrypt-shared-descriptor priv-desc group-key {:nonce-bytes (crypto/random-bytes 24)})
+          v-ctx {:network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid}]
       (is (= test-purpose-cid (:purpose-cid root-desc)))
       (is (not (contains? root-desc :values-cid)))
-      (is (:ok? (circle/verify-entity-descriptor root-desc {:network-uri "devnet.bitecho.org"
-                                                            :network-genesis-cid test-genesis-cid
-                                                            :advisory-twin-pubkeys twin-reg})))
-      (is (:ok? (circle/verify-entity-descriptor sov-desc {:network-uri "devnet.bitecho.org"
-                                                           :network-genesis-cid test-genesis-cid})))
-      ;; Org CANNOT revoke sovereign root
+      (is (:ok? (circle/verify-entity-descriptor root-desc (assoc v-ctx :advisory-twin-pubkeys twin-reg))))
+      (is (:ok? (circle/verify-entity-descriptor sov-desc v-ctx)))
       (is (false? (:ok? (circle/can-org-revoke-entity? root-desc sov-desc))))
-      (is (false? (:ok? (circle/verify-entity-descriptor bad-proto {:network-uri "devnet.bitecho.org"
-                                                                    :network-genesis-cid test-genesis-cid}))))
+      (is (false? (:ok? (circle/verify-entity-descriptor bad-proto v-ctx))))
       (is (:ok? consent-ok))
-      (is (false? (:ok? consent-blocked)))
-      (is (= :paramount-objection-present (:error consent-blocked)))
-      (is (false? (:ok? consent-twin-spoof)))
-      (is (= :advisory-twin-cannot-consent (:error consent-twin-spoof)))
-      ;; Encrypted descriptor leaks zero plaintext roster or home-set
+      (is (= [false :paramount-objection-present] [(:ok? consent-blocked) (:error consent-blocked)]))
+      (is (= [false :advisory-twin-cannot-consent] [(:ok? consent-twin-spoof) (:error consent-twin-spoof)]))
       (is (str/includes? (:blinded-path enc-envelope) "/enc/"))
-      (is (not (str/includes? enc-str "hidden-relay.example.org")))
+      (is (not (str/includes? (pr-str enc-envelope) "hidden-relay.example.org")))
       (is (not (contains? enc-envelope :members)))
-      (is (= (:members priv-desc) (:members (:descriptor decrypted)))))))
+      (is (= (:members priv-desc) (:members (:descriptor (circle/decrypt-shared-descriptor enc-envelope group-key))))))))
 
 ;; =============================================================================
 ;; 6. Blocker 7 & §8: Deterministic MC CRN, Time-Compression & Fractal Isolation
@@ -826,22 +747,22 @@
     (let [kp (gen-kp)
           st0 (hub-pers/init-light-state {:pubkey-hex (:spki-hex kp)} {})
           r-hier (hub-dispatch/handle-command st0
-                                            {"cmd" "directory-register"
-                                             "name" "root/protocol/dev/nexus"
-                                             "domain" "devnet.bitecho.org"
-                                             "local_only" true}
-                                            (:private kp))
+                                              {"cmd" "directory-register"
+                                               "name" "root/protocol/dev/nexus"
+                                               "domain" "devnet.bitecho.org"
+                                               "local_only" true}
+                                              (:private kp))
           r-qual (hub-dispatch/handle-command st0
-                                            {"cmd" "directory-register"
-                                             "name" "devnet.bitecho.org/root/inc/board"
-                                             "local_only" true}
-                                            (:private kp))
+                                              {"cmd" "directory-register"
+                                               "name" "devnet.bitecho.org/root/inc/board"
+                                               "local_only" true}
+                                              (:private kp))
           r-flat (hub-dispatch/handle-command st0
-                                            {"cmd" "directory-register"
-                                             "name" "alice"
-                                             "domain" "devnet.bitecho.org"
-                                             "local_only" true}
-                                            (:private kp))]
+                                              {"cmd" "directory-register"
+                                               "name" "alice"
+                                               "domain" "devnet.bitecho.org"
+                                               "local_only" true}
+                                              (:private kp))]
       (is (true? (get-in r-hier [:response "ok"])))
       (is (= "devnet.bitecho.org/root/protocol/dev/nexus" (get-in r-hier [:response "uri"])))
       (is (= "root/protocol/dev/nexus" (get-in r-hier [:response "nickname"])))
@@ -912,75 +833,44 @@
                            :principal {:type :directory-entity
                                        :authority (:spki-hex auth-kp)
                                        :owner-multisig {:threshold 1 :pubkeys [(:spki-hex old-kp)]}}}]
-          acl-bare [{:pattern "dir/*"
-                     :principal {:type :directory-entity
-                                 :authority (:spki-hex auth-kp)}}]
-          ;; F7: Bare ACL without prior :owner-multisig MUST fail closed (never trust proof-claimed owners)
+          acl-bare [{:pattern "dir/*" :principal {:type :directory-entity :authority (:spki-hex auth-kp)}}]
+          rot-ctx {:subnet net :path-acl acl-with-prior :incoming-pubkeys [(:spki-hex new-kp)] :current-epoch 10}
           r-bare (data/verify-pointer ptr2 {:subnet net :path-acl acl-bare :current-epoch 10})
-          ;; F7: Missing incoming-key PoP on rotation fails closed through verify-pointer
-          r-no-pop (data/verify-pointer ptr2-no-pop {:subnet net :path-acl acl-with-prior
-                                                     :incoming-pubkeys [(:spki-hex new-kp)] :current-epoch 10})
-          ;; F7: Valid prior owner + incoming-key PoP passes through verify-pointer
-          r-ok (data/verify-pointer ptr2 {:subnet net :path-acl acl-with-prior
-                                          :incoming-pubkeys [(:spki-hex new-kp)]
-                                          :prev-pointer {:pointer/seq 1}
-                                          :current-epoch 10})
-          ;; F6: Non-monotonic :pointer/seq (2 <= 2 or 2 <= 3) fails closed!
-          r-replay (data/verify-pointer ptr2 {:subnet net :path-acl acl-with-prior
-                                              :incoming-pubkeys [(:spki-hex new-kp)]
-                                              :prev-pointer {:pointer/seq 2}
-                                              :current-epoch 10})]
-      (is (false? (:ok? r-bare)))
-      (is (= :missing-prior-owner-multisig (:error r-bare)))
-      (is (false? (:ok? r-no-pop)))
-      (is (= :missing-or-invalid-incoming-pop (:error r-no-pop)))
+          r-no-pop (data/verify-pointer ptr2-no-pop rot-ctx)
+          r-ok (data/verify-pointer ptr2 (assoc rot-ctx :prev-pointer {:pointer/seq 1}))
+          r-replay (data/verify-pointer ptr2 (assoc rot-ctx :prev-pointer {:pointer/seq 2}))]
+      (is (= [false :missing-prior-owner-multisig] [(:ok? r-bare) (:error r-bare)]))
+      (is (= [false :missing-or-invalid-incoming-pop] [(:ok? r-no-pop) (:error r-no-pop)]))
       (is (:ok? r-ok))
-      (is (false? (:ok? r-replay)))
-      (is (= :non-monotonic-pointer-seq (:error r-replay)))))
+      (is (= [false :non-monotonic-pointer-seq] [(:ok? r-replay) (:error r-replay)]))))
 
   (testing "F9, F14 & F15: :consent-round-cid validation, CSPRNG secretbox nonce non-reuse, and authenticated cancel-recovery"
     (let [r1 (gen-kp)
           g1 (gen-kp)
           attacker (gen-kp)
           desc-no-consent (circle/create-entity-descriptor
-                           {:network-uri "devnet.bitecho.org"
-                            :network-genesis-cid test-genesis-cid
-                            :entity-kind :circle
-                            :visibility :public
-                            :path "root"
+                           {:network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid
+                            :entity-kind :circle :visibility :public :path "root"
                             :owner-multisig {:threshold 1 :pubkeys [(:spki-hex r1)]}
-                            :purpose-cid test-purpose-cid
-                            :consent-round-cid nil
+                            :purpose-cid test-purpose-cid :consent-round-cid nil
                             :policy {:recovery-policy {:guardians [(:spki-hex g1)] :threshold 1 :timelock-epochs 168}}
-                            :retention-policy (sample-retention)
-                            :storage-accounting (sample-storage (:spki-hex r1))
-                            :issued-epoch 10
-                            :expires-epoch 27280}
+                            :retention-policy (sample-retention) :storage-accounting (sample-storage (:spki-hex r1))
+                            :issued-epoch 10 :expires-epoch 27280}
                            [{:pubkey (:spki-hex r1) :privkey (:private r1)}])
-          ;; F9: Missing :consent-round-cid on constitutional root MUST fail
-          r-f9 (circle/verify-entity-descriptor desc-no-consent {:network-uri "devnet.bitecho.org"
-                                                                 :network-genesis-cid test-genesis-cid})
-          ;; F14: Two encryptions of identical descriptor use distinct CSPRNG nonces
+          r-f9 (circle/verify-entity-descriptor desc-no-consent {:network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid})
           gk (crypto/sha256 (fressian/utf8->bytes "f14-key"))
-          e1 (circle/encrypt-shared-descriptor desc-no-consent gk)
-          e2 (circle/encrypt-shared-descriptor desc-no-consent gk)
-          ;; F15: cancel-recovery rejects unauthorized attacker and succeeds with owner sig
-          pending {:new-owner-multisig {:threshold 1 :pubkeys [(:spki-hex g1)]}
-                   :initiated-epoch 50
-                   :executable-epoch 218
-                   :status :pending}
+          e1 (circle/encrypt-shared-descriptor desc-no-consent gk {:nonce-bytes (crypto/random-bytes 24)})
+          e2 (circle/encrypt-shared-descriptor desc-no-consent gk {:nonce-bytes (crypto/random-bytes 24)})
+          pending {:new-owner-multisig {:threshold 1 :pubkeys [(:spki-hex g1)]} :initiated-epoch 50 :executable-epoch 218 :status :pending}
           tuple (circle/cancel-recovery-signing-tuple desc-no-consent pending)
-          att-sig (basalt/bytes->hex (crypto/sign-canonical (:private attacker) tuple))
-          own-sig (basalt/bytes->hex (crypto/sign-canonical (:private r1) tuple))
-          c-unauth (circle/cancel-recovery desc-no-consent pending {:owner-signatures {(:spki-hex attacker) att-sig}})
-          c-auth (circle/cancel-recovery desc-no-consent pending {:owner-signatures {(:spki-hex r1) own-sig}})]
-      (is (false? (:ok? r-f9)))
-      (is (= :missing-or-invalid-consent-round-cid (:error r-f9)))
+          c-unauth (circle/cancel-recovery desc-no-consent pending {:owner-signatures {(:spki-hex attacker) (basalt/bytes->hex (crypto/sign-canonical (:private attacker) tuple))}})
+          c-auth (circle/cancel-recovery desc-no-consent pending {:owner-signatures {(:spki-hex r1) (basalt/bytes->hex (crypto/sign-canonical (:private r1) tuple))}})]
+      (is (= [false :missing-or-invalid-consent-round-cid] [(:ok? r-f9) (:error r-f9)]))
       (is (not= (:nonce-hex e1) (:nonce-hex e2)))
-      (is (false? (:ok? c-unauth)))
-      (is (= :unauthorized-recovery-cancel (:error c-unauth)))
-      (is (:ok? c-auth))
-      (is (= :cancelled (get-in c-auth [:pending-recovery :status])))))
+      (is (= :missing-nonce-bytes (try (circle/encrypt-shared-descriptor desc-no-consent gk) nil
+                                       (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) ex (:error (ex-data ex))))))
+      (is (= [false :unauthorized-recovery-cancel] [(:ok? c-unauth) (:error c-unauth)]))
+      (is (= [true :cancelled] [(:ok? c-auth) (get-in c-auth [:pending-recovery :status])]))))
 
   (testing "MUT-12: :pointer/expires-epoch is strictly compared against :current-epoch and NEVER :now-ms"
     (let [auth-kp (gen-kp)

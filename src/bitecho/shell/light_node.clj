@@ -3328,25 +3328,22 @@
                                   {:error ferr :halt-crash-loop? true}))))
             arch-rec (reconcile-archival-startup! (:state floor-rec) identity {})
             initial-state (:state arch-rec)
-            _ (when (or (:needs-save? hyd)
-                        (not= (:state floor-rec) initial-state))
-                (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
+            _ (when (or (:needs-save? hyd) (not= (:state floor-rec) initial-state))
+                (try (save-light-state! state-file initial-state) (catch Exception _)))
             state-atom (server-shared/init-atom-cursor! serve-root-atom [:state] initial-state)
-            _ (swap! state-atom hub-ops/enable-peer-devops-admin-policy
-                     (boolean (:enable-peer-devops-admin? opts)))
-            _ (swap! state-atom hub-ops/enable-plugin-rpc-policy
-                     (boolean (:enable-plugin-rpc? opts))
-                     (boolean (:plugin-allow-describe? opts)))
+            _ (swap! state-atom hub-ops/enable-peer-devops-admin-policy (:enable-peer-devops-admin? opts))
+            _ (swap! state-atom hub-ops/enable-plugin-rpc-policy (:enable-plugin-rpc? opts) (:plugin-allow-describe? opts))
             _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))
                 (maybe-auto-restore-corrupt-state!
                  state-atom identity state-file
                  (light-rt/resolve-effective-relay-url opts bootstrap (infer-bootstrap-relay-url bootstrap opts))
                  opts))
-            conn-atom (server-shared/make-atom-cursor serve-root-atom [:conn])
-            daemon-running? (server-shared/make-atom-cursor serve-root-atom [:daemon-running?])
-            p2p-peers-atom (server-shared/make-atom-cursor serve-root-atom [:p2p-peers])
-            ingress-peers-atom (server-shared/make-atom-cursor serve-root-atom [:ingress-peers])
-            peer-ice-pwds (server-shared/make-atom-cursor serve-root-atom [:peer-ice-pwds])
+            cursor #(server-shared/make-atom-cursor serve-root-atom [%])
+            conn-atom (cursor :conn)
+            daemon-running? (cursor :daemon-running?)
+            p2p-peers-atom (cursor :p2p-peers)
+            ingress-peers-atom (cursor :ingress-peers)
+            peer-ice-pwds (cursor :peer-ice-pwds)
             cleaned-flag (server-shared/init-atom-cursor! serve-root-atom [:cleaned-flag] false)
             started-res (server-shared/init-atom-cursor!
                          serve-root-atom [:started-res]
@@ -3357,13 +3354,11 @@
                           :ingress-peers-atom ingress-peers-atom
                           :peer-ice-pwds peer-ice-pwds
                           :conn-atom conn-atom
-                          :apply-conn-event! apply-conn-event!})]
+                          :apply-conn-event! apply-conn-event!
+                          :on-dissoc-serve-conn! #(swap! jvm-light-runtime-atom update :serve-conn-atoms dissoc state-atom)})]
         (swap! jvm-light-runtime-atom assoc-in [:serve-conn-atoms state-atom] conn-atom)
         (try
-          (let [_ (swap! started-res assoc
-                         :on-dissoc-serve-conn!
-                         #(swap! jvm-light-runtime-atom update :serve-conn-atoms dissoc state-atom))
-                _ (ln-shared/load-transport-floor!
+          (let [_ (ln-shared/load-transport-floor!
                    conn-atom state-dir nil
                    {:apply-conn-event! apply-conn-event!
                     :floor-file-path #(.getPath (io/file % "transport-floor.edn"))
@@ -3378,28 +3373,24 @@
                                    :save-state-async! save-light-state-async!})
                 event-out (fn [ev]
                             (emit-json-line! out-writer ev events-out)
-                            (when (and (true? (:enable-peer-devops-admin? opts))
-                                       (map? ev)
+                            (when (and (:enable-peer-devops-admin? opts)
                                        (= "peer-rpc-exec-request" (get ev "event"))
                                        (str/starts-with? (str (get ev "op")) "devops/"))
                               (ln-shared/handle-devops-rpc-exec-request!
                                opts devops-reply-fn! ev
-                               (fn [o op payload req-id idem-key]
-                                 (ln-shared/execute-structured-devops-plan!
-                                  o op payload req-id idem-key
-                                  run-bounded-devops-process!)))))
+                               #(ln-shared/execute-structured-devops-plan!
+                                 %1 %2 %3 %4 %5 run-bounded-devops-process!))))
                 serve-cmd-lock (Object.)
                 conn-opts-atom (server-shared/init-atom-cursor! serve-root-atom [:conn-opts] nil)
-                reconnect-fn (fn []
-                               (ln-shared/run-serve-reconnect!
-                                state-atom conn-atom conn-opts-atom identity bootstrap
-                                {:apply-conn-event! apply-conn-event!
-                                 :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
-                                 :sync-conn-diagnostics! sync-conn-diagnostics!
-                                 :build-recovery-envelopes build-reconnect-recovery-envelopes
-                                 :send-all-envelopes! send-all-envelopes!
-                                 :send-all-envelopes-async! send-all-envelopes-async!}
-                                clojure.core/identity))
+                reconnect-fn #(ln-shared/run-serve-reconnect!
+                               state-atom conn-atom conn-opts-atom identity bootstrap
+                               {:apply-conn-event! apply-conn-event!
+                                :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
+                                :sync-conn-diagnostics! sync-conn-diagnostics!
+                                :build-recovery-envelopes build-reconnect-recovery-envelopes
+                                :send-all-envelopes! send-all-envelopes!
+                                :send-all-envelopes-async! send-all-envelopes-async!}
+                               clojure.core/identity)
                 mdns-host (mdns/generate-mdns-hostname)
                 lan-ip (detect-lan-ipv4)
                 {:keys [tcp-port udp-port]} (resolve-p2p-ingress-ports opts)

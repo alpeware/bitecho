@@ -378,11 +378,16 @@
              (integer? ep) (assoc :epoch (long ep)))
            (keep #(when-let [v (opt %)] [% v]) [:net-uri :subnet-min-version :to])))))
 
+(defn- with-storage-nonce [m]
+  (cond-> m (not-any? m ["nonce" :nonce]) (assoc :nonce (crypto/random-bytes 24))))
+
 (defn build-cmd-opts
   "Builds merged PQC + Envelope v2 command opts for `hub-dispatch/handle-command`."
   ([st identity cli-opts] (build-cmd-opts st identity cli-opts nil))
   ([st identity cli-opts peer-id]
-   (merge (light-rt/identity->pqc-cmd-opts identity)
+   (merge {:now-ms (now-ms)
+           :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
+          (light-rt/identity->pqc-cmd-opts identity)
           (build-outbound-env2-opts st identity cli-opts (when peer-id {:peer-id peer-id})))))
 
 (defn- resolve-mesh-peer-id
@@ -391,11 +396,9 @@
 
 (defn- assoc-dial-env2-ctx
   [dial-info identity opts peer-id]
-  (if (and (map? dial-info) (map? identity))
-    (assoc dial-info :env2-ctx (cond-> {:identity identity}
-                                 (map? opts) (assoc :opts opts)
-                                 peer-id (assoc :peer-id peer-id)))
-    dial-info))
+  (cond-> dial-info
+    (and (map? dial-info) (map? identity))
+    (assoc :env2-ctx (cond-> {:identity identity} (map? opts) (assoc :opts opts) peer-id (assoc :peer-id peer-id)))))
 
 (defn merge-diagnostics-deltas!
   "Merges per-key numeric diagnostic counter deltas (and changed non-numeric entries)
@@ -406,18 +409,16 @@
                         (keep (fn [[k v]]
                                 (let [prev (get before-diag k)]
                                   (when (not= prev v)
-                                    (if (and (number? v) (or (nil? prev) (number? prev)))
+                                    (if (and (number? v) (number? (or prev 0)))
                                       [:inc k (- (long v) (schema/long0 prev))]
                                       [:set k v]))))
                               after-diag))]
       (swap! state-atom
-             (fn [cur]
-               (reduce (fn [acc [op k v]]
-                         (if (= :inc op)
-                           (update-in acc [:diagnostics k] (fnil + 0) v)
-                           (assoc-in acc [:diagnostics k] v)))
-                       cur
-                       changes))))))
+             #(reduce (fn [acc [op k v]]
+                        (if (= :inc op)
+                          (update-in acc [:diagnostics k] (fnil + 0) v)
+                          (assoc-in acc [:diagnostics k] v)))
+                      % changes)))))
 
 (defn upgrade-reactive-envelopes!
   "Wave 45d (Finding E) / Wave 49 H2: Upgrades ALL reactive/maintenance `:net-envelopes`
@@ -1051,25 +1052,24 @@
                             (:storage-put-net? cls2)
                             (let [st0 @state-atom
                                   art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
-                                  art-relay-urls (vec (remove str/blank? [art-relay]))
-                                  hyd? (boolean (and state-file
-                                                     (seq (cache/resolve-read-chain-cids st0 "storage-put" effective-map-with-now))))
+                                  hyd? (and state-file
+                                            (seq (cache/resolve-read-chain-cids st0 "storage-put" effective-map-with-now)))
+                                  prune #(cond-> % (and hyd? (:state %)) (update :state cache/prune-inline-hot-blobs 0))
                                   run-prep!
                                   (fn [st-for-prep]
-                                    (let [sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id st-for-prep) "global"))
-                                          prep (hub-dispatch/prepare-storage-put st-for-prep effective-map-with-now (:privkey-bytes identity) sub-str)]
+                                    (let [prep (hub-dispatch/prepare-storage-put
+                                                st-for-prep (with-storage-nonce effective-map-with-now) (:privkey-bytes identity)
+                                                (str (or (get effective-map-with-now "subnet_id") (:subnet-id st-for-prep) "global")))]
                                       (if-not (:ok? prep)
-                                        (after-cmd! (cond-> (dissoc prep :ok?)
-                                                      (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
+                                        (after-cmd! (prune (dissoc prep :ok?)))
                                         ((:post-artifact! io)
                                          art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now)
                                          (fn [net-receipt]
-                                           (let [committed (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
-                                                 committed (cond-> committed
-                                                             (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                                             (after-cmd! (finalize-publish-commit committed net-receipt prep))))))))]
+                                           (after-cmd! (finalize-publish-commit
+                                                        (prune (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt))
+                                                        net-receipt prep)))))))]
                               (if hyd?
-                                ((:hydrate-state-for-read! io) state-file state-atom "storage-put" effective-map-with-now art-relay-urls run-prep!)
+                                ((:hydrate-state-for-read! io) state-file state-atom "storage-put" effective-map-with-now (if (str/blank? art-relay) [] [art-relay]) run-prep!)
                                 (run-prep! st0)))
 
                             (:artifact-put-net? cls2)
@@ -1552,26 +1552,25 @@
                                 (:storage-put-net? cls)
                                 (if-let [post-fn (:post-artifact! io)]
                                   (let [st0 @state-atom
-                                        net-urls (vec (remove str/blank? [art-relay]))
-                                        hyd-read? (boolean (and state-file
-                                                                (:hydrate-state-for-read! io)
-                                                                (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
+                                        hyd-read? (and state-file
+                                                       (:hydrate-state-for-read! io)
+                                                       (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map)))
+                                        prune #(cond-> % (and hyd-read? (:state %)) (update :state cache/prune-inline-hot-blobs 0))
                                         run-prep!
                                         (fn [st-for-prep]
-                                          (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
-                                                prep (hub-dispatch/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
+                                          (let [prep (hub-dispatch/prepare-storage-put
+                                                      st-for-prep (with-storage-nonce cmd-map) (:privkey-bytes identity)
+                                                      (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global")))]
                                             (if-not (:ok? prep)
-                                              (done-one! (cond-> (dissoc prep :ok?)
-                                                           (and hyd-read? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
+                                              (done-one! (prune (dissoc prep :ok?)))
                                               (post-fn
                                                art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map)
                                                (fn [net-receipt]
-                                                 (let [committed (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
-                                                       committed (cond-> committed
-                                                                   (and hyd-read? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                                                   (done-one! (finalize-publish-commit committed net-receipt prep))))))))]
+                                                 (done-one! (finalize-publish-commit
+                                                             (prune (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt))
+                                                             net-receipt prep)))))))]
                                     (if hyd-read?
-                                      ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map net-urls run-prep!)
+                                      ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map (if (str/blank? art-relay) [] [art-relay]) run-prep!)
                                       (run-prep! st0)))
                                   (unsupported-verb! done-one! verb))
 
@@ -1598,9 +1597,8 @@
                                         (let [cmd-res (hub-dispatch/handle-command
                                                        st-for-cmd cmd-map (:privkey-bytes identity)
                                                        (build-cmd-opts st-for-cmd identity opts effective-relay-url))]
-                                          (done-one! (if hyd-read?
-                                                       (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
-                                                       cmd-res))))]
+                                          (done-one! (cond-> cmd-res
+                                                       hyd-read? (update :state cache/prune-inline-hot-blobs 0)))))]
                                   (cond
                                     hyd-read?
                                     ((:hydrate-state-for-read! io)
