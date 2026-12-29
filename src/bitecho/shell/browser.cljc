@@ -1994,7 +1994,7 @@
   [cb]
   (let [mem-load! (fn [_]
                     (let [bytes (get @*in-memory-idb-store* "light-node-state")
-                          decoded (when bytes (sanitize-state-for-persistence (fressian/decode-wire bytes)))]
+                          decoded (when bytes (sanitize-state-for-persistence (fressian/decode-local-persistence-wire bytes)))]
                       (cb nil decoded)))]
     #?(:cljs
        (with-idb-store!
@@ -2004,7 +2004,7 @@
              (gobj/set get-req "onsuccess"
                        (fn [ev]
                          (if-let [bytes (gobj/get (gobj/get ev "target") "result")]
-                           (let [raw-decoded (fressian/decode-wire bytes)
+                           (let [raw-decoded (fressian/decode-local-persistence-wire bytes)
                                  extracted (hub-pers/extract-legacy-inline-blobs raw-decoded)]
                              (when (:had-inline-blobs? extracted)
                                (doseq [[cid info] (:unique-blobs extracted)]

@@ -1067,7 +1067,7 @@
           (try
             (let [res (resolve-path-blob! rt "tls/current-cert" (.now js/Date))]
               (when (:ok? res)
-                (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
+                (let [decoded (:value (fressian/decode-wire-bounded (get-in res [:blob :blob/bytes])))
                       cert-pem (:cert-pem decoded)
                       enc-key (:encrypted-key decoded)
                       key-pem (when enc-key (server-shared/decrypt-tls-key-pem tls-secret enc-key node-aes-gcm-decrypt))]
@@ -2454,7 +2454,8 @@
        (try
          (let [raw-env (or (:wire-bytes eff) (:envelope eff))
                env (if (fressian/bytes? raw-env)
-                     (try (fressian/decode-wire raw-env) (catch :default _ (:envelope eff)))
+                     (or (:value (fressian/decode-wire-bounded raw-env :cas-chunk))
+                         (:envelope eff))
                      raw-env)]
            (server-shared/forward-colocated-validator-envelope!
             {:env env :config (:config rt) :default-sender nil
@@ -2748,7 +2749,7 @@
         (let [bs (get-in r [:blob :blob/bytes])
               mt (get-in r [:blob :blob/media-type])]
           (if (= mt "application/fressian")
-            (let [d (try (fressian/decode-wire bs) (catch :default _ nil))]
+            (let [d (:value (fressian/decode-wire-bounded bs))]
               (when (map? d) (:key-auth d)))
             (fressian/bytes->utf8 bs)))
         (let [acme-file (.join node-path (:state-dir rt) "acme" (.basename node-path token))]
@@ -2823,7 +2824,7 @@
   (when-let [b (:blob/bytes blob)]
     (try
       (if (= "application/fressian" (:blob/media-type blob))
-        (fressian/decode-wire b)
+        (:value (fressian/decode-wire-bounded b))
         (let [s (.toString (u8->buf b) "utf8")]
           (or (hub-identity/parse-directory-descriptor-text s)
               (js->clj (js/JSON.parse s) :keywordize-keys true))))
@@ -6196,7 +6197,7 @@
         sub2 (:state (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000}))
         snap-bytes (fressian/encode-canonical {:subnet-id (:subnet-id sub2)
                                                :pointers (get-in sub2 [:data :pointers])})
-        snap-decoded (fressian/decode-wire snap-bytes)
+        snap-decoded (:value (fressian/decode-wire-bounded snap-bytes))
         dac (spend-dac/issue-spend-dac auth-pk auth-sk {:dac-id "node-dac-1" :holder holder-pk :cap 1000000 :issued-epoch 10 :expiry-epoch 1000})
         intent (spend-dac/sign-spend-dac-intent holder-sk {:spend-dac-id "node-dac-1" :holder holder-pk :op :transfer :amount 50000 :burn-fee 100 :epoch 11 :nonce "n1"})
         spend-res (spend-dac/validate-and-apply-spend-dac-debit

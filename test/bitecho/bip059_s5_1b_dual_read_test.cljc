@@ -1,12 +1,12 @@
 (ns bitecho.bip059-s5-1b-dual-read-test
-  "Strict TDD generative and unit tests for BIP-059-S5-1b (Track 1):
-   1. Overflow-safe `prescan-fressian-bounds` (`L1`: `(> clen (- len p1))`) + v1-compat
-      scalar-only priority-cache pre-scanner hardening on `fressian/decode-wire-strict`.
-   2. Pure dual-read inbound adapter (`env2/decode-envelope-v2-wire`), forged
+  "Strict TDD generative and unit tests for BIP-059-S5-1b / BIP-062 Envelope v2 ingress:
+   1. Overflow-safe `prescan-fressian-bounds` (`L1`: `(> clen (- len p1))`) + bounded
+      wire pre-scanner hardening on `fressian/decode-wire-bounded` / `fressian/decode-wire-strict`.
+   2. Pure canonical v2 inbound adapter (`env2/decode-envelope-v2-wire`), forged
       `:dtls-attestation` stripping, polyglot rejection, pin-enforce downgrade guard,
-      and `/statusz` `envelope-v2-status-summary` (`env2_tx == 0` default).
-   3. Thin core dual-read adapters in `core/mesh` (`unwrap-authenticated-agent-event`)
-      and `transport/rpc` (`try-dispatch-relay-rpc-envelope`) sharing v1 auth & ledgers.
+      and `/statusz` `envelope-v2-status-summary`.
+   3. Single pure ingress fold (`env2/admit-wire-frame`) and `transport/rpc`
+      (`try-dispatch-relay-rpc-envelope`) sharing v2 auth & ledgers.
    4. Rule 6 CLI flag inventory & strict parsing (`--envelope-v2-{read,emit,pin-enforce,pin-persist,unpin-epoch}`).
    5. Static acyclicity CI guard (`bip-059-s5-envelope-v2.md` §5.7): bootstrap/update/JCS
       edge namespaces have 0 transitive requires on `bitecho.rpc.{envelope-v2,pipeline,service-gateway}`."

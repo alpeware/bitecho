@@ -296,10 +296,8 @@
                       (let [m (edn/read-string (fressian/bytes->utf8 raw-bytes))]
                         (when (map? m) m))
                       (catch #?(:clj Exception :cljs :default) _ nil))
-                    (try
-                      (let [m (fressian/decode-wire raw-bytes)]
-                        (when (map? m) m))
-                      (catch #?(:clj Exception :cljs :default) _ nil)))]
+                    (let [m (:value (fressian/decode-wire-bounded raw-bytes :large))]
+                      (when (map? m) m)))]
        (if-not (map? tree)
          {:ok? false :error :vcs-invalid-tree-blob}
          (let [v (vcs-patch/validate-tree tree (or opts {}))]

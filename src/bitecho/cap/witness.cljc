@@ -1066,8 +1066,7 @@
                  (= target-cid blob-hash))
       (witness-fail :forbidden-witness-descriptor-publish :pointer-admit
                     {:path (:pointer/path ptr) :subnet (:pointer/subnet ptr)})
-      (let [decoded (try (fressian/decode-wire blob-bytes)
-                         (catch #?(:clj Exception :cljs :default) _ nil))
+      (let [decoded (:value (fressian/decode-wire-bounded blob-bytes))
             auth-pk (normalize-witness-pubkey (:pointer/authority ptr))]
         (if-not (and (map? decoded) auth-pk)
           (witness-fail :forbidden-witness-descriptor-publish :pointer-admit {:reason :malformed-payload})

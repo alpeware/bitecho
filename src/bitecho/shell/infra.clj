@@ -630,7 +630,7 @@
             {:load-cert-key! (fn [r]
                                (let [res (resolve-path-blob! r "tls/current-cert" (System/currentTimeMillis))]
                                  (when (:ok? res)
-                                   (let [decoded (fressian/decode-wire (get-in res [:blob :blob/bytes]))
+                                   (let [decoded (:value (fressian/decode-wire-bounded (get-in res [:blob :blob/bytes])))
                                          enc-key (:encrypted-key decoded)]
                                      {:cert-pem (:cert-pem decoded)
                                       :key-pem (when enc-key (decrypt-tls-key-pem (:tls-secret r) enc-key))}))))
@@ -1258,10 +1258,11 @@
                                                (fn [evt]
                                                  (try
                                                    (let [p (:payload evt)
-                                                         msg (when (fressian/bytes? p) (fressian/decode-wire p))]
+                                                         res (when (fressian/bytes? p) (fressian/decode-wire-bounded p :large))
+                                                         msg (:value res)]
                                                      (if (map? msg)
                                                        (receive-peer-message! rt msg)
-                                                       (apply-shell-event! shell-atom {:type :drop :reason :malformed-peer-frame :detail pid})))
+                                                       (apply-shell-event! shell-atom {:type :drop :reason (or (:error res) :malformed-peer-frame) :detail pid})))
                                                    (catch Exception e
                                                      (apply-shell-event! shell-atom {:type :drop :reason :peer-decode-error :detail (.getMessage e)}))))
                                                :on-error

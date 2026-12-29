@@ -1031,8 +1031,7 @@
               blob-bs (when blob-entry (:bytes blob-entry))
               blob-ka (when (bytes? blob-bs)
                         (if (= "application/fressian" (:media-type blob-entry))
-                          (let [d (try (fressian/decode-wire blob-bs)
-                                       (catch #?(:clj Exception :cljs :default) _ nil))]
+                          (let [d (:value (fressian/decode-wire-bounded blob-bs))]
                             (when (map? d) (:key-auth d)))
                           (str/trim (fressian/bytes->utf8 blob-bs))))]
           (if (and (string? tok)
@@ -1065,8 +1064,7 @@
               (if-not (bytes? blob-bs)
                 {:ok? false :error :missing-cert-blob}
                 (let [decoded (when (and blob-entry (= "application/fressian" (:media-type blob-entry)))
-                                (try (fressian/decode-wire blob-bs)
-                                     (catch #?(:clj Exception :cljs :default) _ nil)))
+                                (:value (fressian/decode-wire-bounded blob-bs)))
                       cert-der (cond
                                  (and (map? decoded) (bytes? (:cert-der decoded)))
                                  (:cert-der decoded)
@@ -1107,8 +1105,7 @@
                            (get-in (:blobs ctx) [:entries target]))
               blob-bs (when blob-entry (:bytes blob-entry))
               decoded (when (and (bytes? blob-bs) (= "application/fressian" (:media-type blob-entry)))
-                        (try (fressian/decode-wire blob-bs)
-                             (catch #?(:clj Exception :cljs :default) _ nil)))
+                        (:value (fressian/decode-wire-bounded blob-bs)))
               blob-scopes (when (and (map? decoded) (seq (:scopes decoded)))
                             (set (map norm-cap (:scopes decoded))))
               blob-agent (when (and (map? decoded) (string? (:agent-pubkey decoded)))
@@ -1167,8 +1164,7 @@
                               (get-in ctx [:blob :bytes]))]
               (if-not (bytes? blob-bs)
                 {:ok? false :error :missing-anchor-blob}
-                (let [decoded (try (fressian/decode-wire blob-bs)
-                                   (catch #?(:clj Exception :cljs :default) _ nil))]
+                (let [decoded (:value (fressian/decode-wire-bounded blob-bs))]
                   (if-not (and (map? decoded)
                                (= :subnet-state-root (:bitecho/type decoded))
                                (= (str child-sid) (str (:child-subnet decoded)))

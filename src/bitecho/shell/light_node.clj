@@ -932,7 +932,7 @@
          loaded (when (.exists idx-f)
                   (try
                     (let [raw (Files/readAllBytes (.toPath idx-f))
-                          dec-idx (when (pos? (alength raw)) (fressian/decode-wire raw))]
+                          dec-idx (when (pos? (alength raw)) (fressian/decode-local-persistence-wire raw))]
                       (when (and (map? dec-idx)
                                  (= cache/cache-index-schema-version (:schema dec-idx))
                                  (map? (:entries dec-idx)))

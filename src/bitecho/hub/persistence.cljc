@@ -28,11 +28,11 @@
   (fressian/encode-wire payload))
 
 (defn thaw-payload
-  "Decodes a wire payload using Fressian wire codec (decode-wire),
+  "Decodes a wire payload using bounded Fressian wire codec (`decode-wire-bounded`),
    supporting Fressian and legacy Nippy payloads.
    Always strips untrusted shell-boundary crypto tags from the result."
   [payload-bytes]
-  (fressian/decode-wire payload-bytes))
+  (:value (fressian/decode-wire-bounded payload-bytes :large)))
 
 (def invalidate-stale-p2p-sessions "Delegated to `bitecho.hub.messaging/invalidate-stale-p2p-sessions`." hub-msg/invalidate-stale-p2p-sessions)
 (def inline-blob-state-keys

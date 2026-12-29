@@ -294,7 +294,7 @@
                               (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)
                               (let [raw-pp (str/trim (second (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)))
                                     parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
-                                                (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
+                                                (try (:value (fressian/decode-wire-bounded (fressian/hex->bytes raw-pp) :cas-chunk))
                                                      (catch #?(:clj Exception :cljs :default) _ nil)))]
                                 (if (map? parsed-pp)
                                   (assoc acc :principal-proof parsed-pp)

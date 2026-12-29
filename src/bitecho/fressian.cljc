@@ -648,6 +648,22 @@
                      fcore/tag-float-array
                      fcore/tag-object-array}})
 
+(def large-wire-bounded-decode-opts
+  "Bounded decode-time limits for large legitimate wire/blob payloads (validator
+   snapshots, chunked blobs, VCS trees, peer anti-entropy sync, preserved-accounts,
+   and gossip/mesh payloads) up to 4 MiB, enforcing iterative depth/node/collection/tag
+   bounds fail-closed before Fressian decode."
+  {:max-raw-bytes 4194304
+   :max-decompressed-bytes 4194304
+   :max-depth 64
+   :max-nodes 131072
+   :max-collection-len 65536
+   :allow-backrefs? false
+   :allow-scalar-backrefs-only? false
+   :forbidden-tags #{fcore/tag-regex
+                     fcore/tag-bigdec
+                     fcore/tag-structtype}})
+
 (defn- bounded-diag-fail
   [code detail]
   {:ok? false
@@ -1126,7 +1142,12 @@
       or `{:ok? false :error kw :effects [...]}`."
   ([ba] (decode-wire-bounded ba {}))
   ([ba opts]
-   (let [merged (merge default-bounded-decode-opts opts)
+   (let [opts-map (cond
+                    (= :large opts) large-wire-bounded-decode-opts
+                    (keyword? opts) {:class opts}
+                    (map? opts) opts
+                    :else {})
+         merged (merge default-bounded-decode-opts opts-map)
          cls (:class merged)
          class-cap (long (or (get wire-class-max-bytes cls) (:standard wire-class-max-bytes)))
          max-raw (long (or (:max-raw-bytes merged) class-cap))

@@ -143,8 +143,7 @@
           unwrapped (or (try (hub-wire/unwrap-wire-message env-val)
                              (catch #?(:clj Exception :cljs :default) _ nil))
                         (when (fressian/bytes? env-val)
-                          (try (fressian/decode-wire env-val)
-                               (catch #?(:clj Exception :cljs :default) _ nil)))
+                          (:value (fressian/decode-wire-bounded env-val :large)))
                         (when (map? env-val) env-val))]
       (when (map? unwrapped)
         (let [raw-type (or (:bitecho/type unwrapped) (:type unwrapped) (get unwrapped "type"))
@@ -604,7 +603,7 @@
   "Cross-platform loader for `subnet-pointers.fressian`; returns decoded map or `nil` on missing/corrupt."
   [state-dir {:keys [read-bytes! on-error!]}]
   (when state-dir
-    (try (when-let [bs (read-bytes! state-dir)] (fressian/decode-wire bs))
+    (try (when-let [bs (read-bytes! state-dir)] (fressian/decode-local-persistence-wire bs))
          (catch #?(:clj Exception :cljs :default) e (when on-error! (on-error! e)) nil))))
 
 (defn maybe-hot-reload-tls!
@@ -1591,7 +1590,8 @@
   (let [try-or (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
         parsed (or (when (and body-str parse-json-fn) (try-or #(parse-json-fn body-str)))
                    (when body-str (try-or #(edn/read-string body-str)))
-                   (when (and body-bytes (pos? (fressian/count-bytes body-bytes))) (try-or #(fressian/decode-wire body-bytes))))
+                   (when (and body-bytes (pos? (fressian/count-bytes body-bytes)))
+                     (:value (fressian/decode-wire-bounded body-bytes))))
         raw-ptr (when (map? parsed) (or (get parsed "pointer") (:pointer parsed) parsed))]
     (core-infra/normalize-artifact-pointer raw-ptr)))
 
@@ -1748,7 +1748,9 @@
   "Parses `POST /directory/v1/*` Fressian or JSON body into `{:fressian? :pop-map :rotation-record}`."
   [{:keys [content-type body-bytes parse-json-fn]}]
   (let [fressian? (str/includes? (str/lower-case (str (or content-type ""))) "fressian")
-        parsed (try (if fressian? (fressian/decode-wire body-bytes) (parse-json-fn body-bytes))
+        parsed (try (if fressian?
+                      (:value (fressian/decode-wire-bounded body-bytes))
+                      (parse-json-fn body-bytes))
                     (catch #?(:clj Exception :cljs :default) _ nil))
         pop-map (if (and (map? parsed) (map? (map-get parsed "pop" :pop)))
                   (map-get parsed "pop" :pop)
@@ -2233,7 +2235,7 @@
         dec-f (fn [p]
                 (let [[u8 s] (read-file! p)
                       tm (fn [f] (try (let [d (f u8)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
-                  [u8 (or (tm fressian/decode) (tm fressian/decode-wire) (edn/read-string s))]))]
+                  [u8 (or (tm fressian/decode) (tm fressian/decode-local-persistence-wire) (edn/read-string s))]))]
     (try
       (let [[in-s ptr-p acct-p out-s] (mapv arg ["--in-snapshot" "--reset-pointer" "--preserved-accounts" "--out-snapshot"])]
         (if-not (and in-s ptr-p acct-p out-s)

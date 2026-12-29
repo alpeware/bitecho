@@ -405,7 +405,7 @@
              (pos? (fressian/count-bytes raw-bytes))
              (not (fressian/nippy-payload? raw-bytes)))
     (let [try-m (fn [f] (try (let [d (f raw-bytes)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
-      (when-let [raw-state (or (try-m fressian/decode) (try-m fressian/decode-wire))]
+      (when-let [raw-state (or (try-m fressian/decode) (try-m fressian/decode-local-persistence-wire))]
         (restore-unserializable-state raw-state)))))
 
 ;; =============================================================================
@@ -1496,7 +1496,7 @@
   [x]
   (cond
     (map? x) x
-    (bytes? x) (try (fressian/decode-wire x) (catch #?(:clj Exception :cljs :default) _ nil))
+    (bytes? x) (:value (fressian/decode-wire-bounded x :large))
     :else nil))
 
 (defn- unwrap-gossip-msg
@@ -1511,7 +1511,9 @@
 (defn extract-gossip-msg-id
   "Extracts or computes a deterministic message ID from a frozen or thawed gossip event/envelope."
   [evt-or-bytes]
-  (let [thawed (if (bytes? evt-or-bytes) (fressian/decode-wire evt-or-bytes) (when (map? evt-or-bytes) evt-or-bytes))
+  (let [thawed (if (bytes? evt-or-bytes)
+                 (:value (fressian/decode-wire-bounded evt-or-bytes :large))
+                 (when (map? evt-or-bytes) evt-or-bytes))
         msg (unwrap-gossip-msg thawed false)]
     (or (:message-id msg) (:message_id msg)
         (when-let [p (:payload msg)]
@@ -1523,7 +1525,7 @@
 (defn ensure-fressian-wire-bytes
   "Ensures outbound agent wire payload is valid Fressian-encoded map,
    re-encoding if given a map or a legacy Nippy byte array.
-   Strictly validates non-Nippy byte arrays via fressian/decode-wire,
+   Strictly validates non-Nippy byte arrays via fressian/decode-wire-bounded,
    returning nil for non-map or malformed/garbage bytes."
   [evt-or-bytes]
   (cond

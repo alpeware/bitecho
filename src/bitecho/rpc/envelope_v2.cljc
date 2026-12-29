@@ -1602,9 +1602,8 @@
                   (sequential? raw-p) (seq->bytes raw-p)
                   :else nil)
         decoded (when (fressian/bytes? payload)
-                  (or (try (let [v (fressian/decode-wire payload)]
-                             (when (or (map? v) (record? v)) v))
-                           (catch #?(:clj Exception :cljs :default) _ nil))
+                  (or (let [v (:value (fressian/decode-wire-bounded payload :cas-chunk))]
+                        (when (or (map? v) (record? v)) v))
                       (try (let [v (fressian/decode payload)]
                              (when (or (map? v) (record? v)) v))
                            (catch #?(:clj Exception :cljs :default) _ nil))
@@ -1721,7 +1720,7 @@
 
         :lock-intent
         (let [payer (:payer base-event)
-              v1-payer? (echp1-str? payer)
+              echp1-payer? (echp1-str? payer)
               eff-payer (or payer verified-sender)
               receiver (:receiver base-event)
               amount (:amount base-event)
@@ -1732,7 +1731,7 @@
                                (let [tb (:take-bps base-event)]
                                  (and (integer? tb)
                                       (<= 1 (long tb) burn/max-settlement-take-bps))))]
-          (when (and (or (not v1-payer?) (verify-v2-event-principal-proof? base-event payer opts))
+          (when (and (or (not echp1-payer?) (verify-v2-event-principal-proof? base-event payer opts))
                      (valid-optional-bounty-id? base-event)
                      take-bps-ok?
                      (string? receiver)
@@ -1743,12 +1742,12 @@
                      (string? deliverable-hash)
                      (escrow/valid-deliverable-hash? deliverable-hash)
                      (integer? expires-epoch)
-                     (or (not v1-payer?) (integer? (:created-epoch base-event)))
+                     (or (not echp1-payer?) (integer? (:created-epoch base-event)))
                      (if (some? created-epoch)
                        (and (integer? created-epoch) (> expires-epoch created-epoch))
                        (pos? expires-epoch)))
             (cond-> (finalize (assoc base-event :payer eff-payer) verified-sender)
-              (and (not v1-payer?) (nil? (:created-epoch base-event)) (some? created-epoch))
+              (and (not echp1-payer?) (nil? (:created-epoch base-event)) (some? created-epoch))
               (assoc :created-epoch created-epoch))))
 
         :release-intent

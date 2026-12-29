@@ -382,7 +382,8 @@
          dac-hdr (first (get headers :header/x-bitecho-dac))
          parsed-dac (when (and (string? dac-hdr) (not (str/blank? dac-hdr)))
                       (try
-                        (let [d (fressian/decode-wire (acme-proto/base64url-decode (str/trim dac-hdr)))]
+                        (let [d (:value (fressian/decode-wire-bounded
+                                         (acme-proto/base64url-decode (str/trim dac-hdr))))]
                           (when (map? d) d))
                         (catch Exception _ nil)))]
      {:request/method method
@@ -947,7 +948,7 @@
         (let [bs (get-in res [:blob :blob/bytes])
               mt (get-in res [:blob :blob/media-type])]
           (if (= mt "application/fressian")
-            (let [d (try (fressian/decode-wire bs) (catch Exception _ nil))]
+            (let [d (:value (fressian/decode-wire-bounded bs))]
               (when (map? d) (:key-auth d)))
             (fressian/bytes->utf8 bs)))))))
 
@@ -1220,7 +1221,7 @@
                                            (some (fn [cand]
                                                    (let [r (infra/resolve-path-blob! subnet-runtime cand)]
                                                      (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
-                                                       (or (try-nil #(let [d (fressian/decode-wire bs)] (when (map? d) d)))
+                                                       (or (let [d (:value (fressian/decode-wire-bounded bs))] (when (map? d) d))
                                                            (try-nil #(hub-identity/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8)))))))
                                                  candidates))]
                                 (if desc
@@ -2369,7 +2370,8 @@
                                          (try
                                            (let [raw-env (or (:wire-bytes eff) (:envelope eff))
                                                  env (if (bytes? raw-env)
-                                                       (try (fressian/decode-wire raw-env) (catch Exception _ (:envelope eff)))
+                                                       (or (:value (fressian/decode-wire-bounded raw-env :cas-chunk))
+                                                           (:envelope eff))
                                                        raw-env)
                                                  edge-id (:peer-identity subnet-runtime)
                                                  edge-pk (or (:pubkey-hex edge-id) (:pubkey edge-id))

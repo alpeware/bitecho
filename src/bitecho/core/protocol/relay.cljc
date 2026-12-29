@@ -568,8 +568,7 @@
   (let [decoded (cond
                   (map? wire-bytes-or-msg) wire-bytes-or-msg
                   (bytes? wire-bytes-or-msg)
-                  (try (fressian/decode-wire wire-bytes-or-msg)
-                       (catch #?(:clj Exception :cljs :default) _ nil))
+                  (:value (fressian/decode-wire-bounded wire-bytes-or-msg :cas-chunk))
                   :else nil)
         raw-inner (when (map? decoded)
                     (or (get-in decoded [:event :message :payload])
@@ -578,8 +577,7 @@
                         (:payload decoded)))
         inner-msg (cond
                     (bytes? raw-inner)
-                    (let [m (try (fressian/decode-wire raw-inner)
-                                 (catch #?(:clj Exception :cljs :default) _ nil))]
+                    (let [m (:value (fressian/decode-wire-bounded raw-inner :cas-chunk))]
                       (when (map? m) m))
                     (map? raw-inner) raw-inner
                     :else nil)

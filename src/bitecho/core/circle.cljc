@@ -669,13 +669,14 @@
       :else {:ok? true :cid (descriptor-cid envelope) :blinded-path b-path})))
 
 (defn- decode-canonical-map-exact
-  "Decodes `pt` with `fressian/decode-wire` and verifies exact canonical
+  "Decodes `pt` with `fressian/decode-wire-bounded` and verifies exact canonical
    re-encoding parity (`encode-canonical(decoded) == pt`) for a map. Required on
    CLJS where `clj-fressian` may return partial/tagged garbage on corrupted
    trailing bytes instead of throwing."
   [pt]
   (try
-    (let [decoded (fressian/decode-wire pt)]
+    (let [res (fressian/decode-wire-bounded pt)
+          decoded (when (:ok? res) (:value res))]
       (when (and (map? decoded) (= (fressian/bytes->hex (fressian/encode-canonical decoded)) (fressian/bytes->hex pt)))
         decoded))
     (catch #?(:clj Throwable :cljs :default) _ nil)))
@@ -864,8 +865,7 @@
       (let [actual-cid (str/lower-case (basalt/bytes->hex (crypto/sha256 raw-bytes)))]
         (if (not= actual-cid norm-cid)
           (diag-fail :cold-root-recovery-cid-mismatch {:expected norm-cid :actual actual-cid})
-          (let [bundle (try (fressian/decode-wire raw-bytes)
-                            (catch #?(:clj Throwable :cljs :default) _ nil))]
+          (let [bundle (:value (fressian/decode-wire-bounded raw-bytes :large))]
             (if-not (map? bundle)
               (diag-fail :cold-root-recovery-decode-failed {:cid norm-cid})
               (apply-cold-root-recovery state bundle ctx))))))))

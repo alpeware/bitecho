@@ -236,7 +236,7 @@
          pproof (when pp-raw
                   (let [raw-pp (str/trim pp-raw)
                         parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
-                                    (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
+                                    (try (:value (fressian/decode-wire-bounded (fressian/hex->bytes raw-pp) :cas-chunk))
                                          (catch #?(:clj Exception :cljs :default) _ nil)))]
                     (when-not (map? parsed-pp)
                       (throw (ex-info "Invalid descriptor: Authority Principal Proof hex is invalid or oversized"

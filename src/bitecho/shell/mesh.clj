@@ -132,7 +132,7 @@
         (when (and (pos? (alength raw-bytes))
                    (not (fressian/nippy-payload? raw-bytes)))
           (when-let [raw-state (some #(try (% raw-bytes) (catch Exception _ nil))
-                                     [fressian/decode fressian/decode-wire])]
+                                     [fressian/decode fressian/decode-local-persistence-wire])]
             (restore-unserializable-state raw-state)))))))
 
 (defn prune-epoch-snapshots!
@@ -911,7 +911,7 @@
             (if (= transport :in-memory)
               (doseq [target targets]
                 (when-let [peer-entry (get-in @in-mem-bus [:in-memory-bus target])]
-                  (let [thawed (assoc (fressian/decode-wire frozen)
+                  (let [thawed (assoc (:value (fressian/decode-wire-bounded frozen :large))
                                       :sender sender-hex
                                       :sender-pubkey-bytes (get-in identity [:keypair :public])
                                       :rng (java.util.Random.))]

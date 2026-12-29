@@ -614,8 +614,7 @@
             (let [bs (get-in blob-res [:blob :blob/bytes])
                   mt (get-in blob-res [:blob :blob/media-type] "")]
               (if (= mt "application/fressian")
-                (try (fressian/decode-wire bs)
-                     (catch #?(:clj Exception :cljs :default) _ nil))
+                (:value (fressian/decode-wire-bounded bs :large))
                 (fressian/bytes->utf8 bs)))))))))
 
 (defn- collect-subnet-acme-dns-txt

@@ -3719,7 +3719,7 @@
      (try-nil
       #(let [payload (:payload evt)
              msg (if ((:bytes-pred io) payload)
-                   (fressian/decode-wire payload)
+                   (:value (fressian/decode-wire-bounded payload :large))
                    (fressian/strip-untrusted-crypto-tags payload))]
          (when (and (map? msg) (= :chain-state-snapshot (schema/kget msg :bitecho/type :type)))
            (settle! msg)))))
@@ -3749,7 +3749,7 @@
        (try-nil
         #(let [payload (:payload evt)
                decoded (if ((:bytes-pred io) payload)
-                         (fressian/decode-wire payload)
+                         (:value (fressian/decode-wire-bounded payload))
                          (fressian/strip-untrusted-crypto-tags payload))
                inner (or (:payload decoded) decoded)]
            (when (and (map? inner)

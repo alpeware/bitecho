@@ -1368,7 +1368,7 @@
          :effects [diag]})
       (let [accounts-map (or (:accounts preserved-accounts-blob)
                              (when (bytes? blob-bytes)
-                               (:preserved-accounts (fressian/decode-wire blob-bytes)))
+                               (:preserved-accounts (:value (fressian/decode-wire-bounded blob-bytes :large))))
                              {})
             restored-ledger (into {}
                                   (map (fn [[pk acct]]

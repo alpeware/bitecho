@@ -988,7 +988,7 @@
                             (if-not (:ok? unpad)
                               unpad
                               (let [raw (:raw unpad)
-                                    inner (try (fressian/decode-wire raw) (catch #?(:clj Exception :cljs :default) _ nil))
+                                    inner (:value (fressian/decode-wire-bounded raw :cas-chunk))
                                     exact? (and (map? inner)
                                                 (try (bytes-equal? raw (fressian/encode-canonical inner))
                                                      (catch #?(:clj Exception :cljs :default) _ false)))

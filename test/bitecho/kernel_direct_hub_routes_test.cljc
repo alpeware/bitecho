@@ -9373,3 +9373,44 @@
                        all-bad-closed?
                        (diag-conserved? (:diagnostics final-st))
                        (= (count bad-frames) (:dropped (:diagnostics final-st)))))))
+
+(defspec ^{:doc "BIP-062 Wave 3 (P6 Bounded Decode Sweep): decode-wire-bounded rejects deeply nested (> max-depth), oversized node-count (> max-nodes), and oversized raw-byte (> max-raw-bytes) Fressian wire payloads fail-closed with counted :fx/diagnose without OOM/stack overflow, while valid canonical validator snapshots and events decode cleanly."}
+  prop-bip062-wave3-bounded-wire-decode-rejects-bombs-and-accepts-valid-snapshots 30
+  (prop/for-all [depth-excess (gen/choose 1 12)
+                 node-excess (gen/choose 1 20)
+                 epoch (gen/choose 1 100000)
+                 node-id (gen/not-empty gen/string-alphanumeric)
+                 bal (gen/choose 0 100000000)]
+                (let [;; 1. Deeply nested payload exceeding :max-depth (32)
+                      deep-val (reduce (fn [acc _] {:n acc}) :leaf (range (+ 32 depth-excess)))
+                      deep-bytes (fressian/encode-canonical deep-val)
+                      r-deep (fressian/decode-wire-bounded deep-bytes fressian/default-bounded-decode-opts)
+                      ;; 2. Oversized node-count payload exceeding custom :max-nodes (64)
+                      wide-val (vec (range (+ 64 node-excess)))
+                      wide-bytes (fressian/encode-canonical wide-val)
+                      r-wide (fressian/decode-wire-bounded wide-bytes (assoc fressian/default-bounded-decode-opts :max-nodes 64))
+                      ;; 3. Oversized raw bytes exceeding :max-raw-bytes (256)
+                      big-bytes (fressian/encode-canonical {:blob (apply str (repeat 400 "a"))})
+                      r-big (fressian/decode-wire-bounded big-bytes (assoc fressian/default-bounded-decode-opts :max-raw-bytes 256))
+                      ;; 4. Valid realistic validator snapshot + event
+                      snap {:bitecho/type :chain-state-snapshot
+                            :epoch epoch
+                            :node-id node-id
+                            :ledger {node-id {:balance bal :seq epoch}}
+                            :pointers {["bitecho.org/dev" "subnet/policy"] {:pointer/seq epoch}}}
+                      snap-bytes (fressian/encode-canonical snap)
+                      r-snap-std (fressian/decode-wire-bounded snap-bytes fressian/default-bounded-decode-opts)
+                      r-snap-lg (fressian/decode-wire-bounded snap-bytes fressian/large-wire-bounded-decode-opts)]
+                  (and (false? (:ok? r-deep))
+                       (keyword? (:error r-deep))
+                       (some fx/diagnose? (:effects r-deep))
+                       (false? (:ok? r-wide))
+                       (keyword? (:error r-wide))
+                       (some fx/diagnose? (:effects r-wide))
+                       (false? (:ok? r-big))
+                       (= :wire-size-exceeded (:error r-big))
+                       (some fx/diagnose? (:effects r-big))
+                       (true? (:ok? r-snap-std))
+                       (= snap (:value r-snap-std))
+                       (true? (:ok? r-snap-lg))
+                       (= snap (:value r-snap-lg))))))

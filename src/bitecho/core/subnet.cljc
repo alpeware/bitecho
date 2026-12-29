@@ -491,8 +491,7 @@
              entry (when target (get entries target))
              bs (when entry (or (:blob/bytes entry) (:bytes entry)))
              decoded (when (bytes? bs)
-                       (try (fressian/decode-wire bs)
-                            (catch #?(:clj Exception :cljs :default) _ nil)))]
+                       (:value (fressian/decode-wire-bounded bs)))]
          (if (and (map? decoded) (seq (:signers decoded)))
            (assoc acc spath {:signers (set (keep normalize-principal-or-pubkey (:signers decoded)))
                              :threshold (long (or (:threshold decoded) 2))})
@@ -773,7 +772,7 @@
              (if-not (:ok? v-ptr)
                v-ptr
                (let [child-sid (subs path (count "anchor/"))
-                     decoded (try (fressian/decode-wire blob-bs) (catch #?(:clj Exception :cljs :default) _ nil))]
+                     decoded (:value (fressian/decode-wire-bounded blob-bs))]
                  (if-not (and (map? decoded)
                               (= :subnet-state-root (:bitecho/type decoded))
                               (= child-sid (str (:child-subnet decoded)))
@@ -787,7 +786,7 @@
                                           (integer? (:child-epoch pb)) pb
                                           :else (when-let [bs (or (:bytes pb) (:blob/bytes pb) (:bytes prev-anchor-entry) (:blob/bytes prev-anchor-entry))]
                                                   (when (bytes? bs)
-                                                    (try (fressian/decode-wire bs) (catch #?(:clj Exception :cljs :default) _ nil))))))
+                                                    (:value (fressian/decode-wire-bounded bs))))))
                          prev-epoch (when (and (map? prev-decoded) (integer? (:child-epoch prev-decoded)))
                                       (long (:child-epoch prev-decoded)))
                          prev-cid (when prev-anchor-entry
@@ -1041,8 +1040,7 @@
                                              prev-target (:pointer/target prev-ptr)
                                              prev-blob (when prev-target (get-in inst1 [:data :blobs :entries prev-target]))
                                              prev-decoded (when (:bytes prev-blob)
-                                                            (try (fressian/decode-wire (:bytes prev-blob))
-                                                                 (catch #?(:clj Exception :cljs :default) _ nil)))
+                                                            (:value (fressian/decode-wire-bounded (:bytes prev-blob))))
                                              prev-entry (when (or prev-ptr prev-decoded)
                                                           {:pointer prev-ptr :state-root prev-decoded :target prev-target})]
                                          (verify-subnet-anchor ptr (:blob pre-blob-read) ctx prev-entry)))]
@@ -1112,8 +1110,8 @@
                                              :applied? false
                                              :error :missing-policy-blob
                                              :effects (:effects blob-read)}
-                                            (let [decoded (try (fressian/decode-wire (get-in blob-read [:blob :blob/bytes]))
-                                                               (catch #?(:clj Exception :cljs :default) _ nil))
+                                            (let [decoded (:value (fressian/decode-wire-bounded
+                                                                   (get-in blob-read [:blob :blob/bytes]) :cas-chunk))
                                                   merged-pol (when (map? decoded)
                                                                (cond-> decoded
                                                                  (:subnet/genesis-policy-cid policy)
@@ -1344,8 +1342,7 @@
        (let [v-ptr (data/verify-pointer pointer ctx)]
          (if-not (:ok? v-ptr)
            v-ptr
-           (let [desc (try (fressian/decode-wire (:blob/bytes blob))
-                           (catch #?(:clj Exception :cljs :default) _ nil))]
+           (let [desc (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
              (cond
                (not (map? desc))
                {:ok? false :error :malformed-descriptor}
@@ -1395,8 +1392,7 @@
       (let [v-ptr (data/verify-pointer pointer ctx)]
         (if-not (:ok? v-ptr)
           v-ptr
-          (let [desc (try (fressian/decode-wire (:blob/bytes blob))
-                          (catch #?(:clj Exception :cljs :default) _ nil))]
+          (let [desc (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
             (cond
               (not (map? desc))
               {:ok? false :error :malformed-descriptor}
@@ -1468,8 +1464,7 @@
        (let [v-ptr (data/verify-pointer pointer ctx)]
          (if-not (:ok? v-ptr)
            v-ptr
-           (let [dac (try (fressian/decode-wire (:blob/bytes blob))
-                          (catch #?(:clj Exception :cljs :default) _ nil))]
+           (let [dac (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
              (if (and (map? dac)
                       (integer? current-epoch)
                       (:ok? (data/verify-dac dac {:expected-agent-pubkey (:agent-pubkey dac)
@@ -1528,8 +1523,7 @@
       (let [v-ptr (data/verify-pointer pointer ctx)]
         (if-not (:ok? v-ptr)
           v-ptr
-          (let [hs (try (fressian/decode-wire (:blob/bytes blob))
-                        (catch #?(:clj Exception :cljs :default) _ nil))]
+          (let [hs (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
             (if (and (map? hs) (= (:callee hs) (:pointer/authority (:pointer v-ptr))))
               {:ok? true :valid? true :home-set hs :pointer (:pointer v-ptr)}
               {:ok? false :error :invalid-home-set})))))))

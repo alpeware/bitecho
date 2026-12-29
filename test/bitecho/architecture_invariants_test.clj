@@ -42,8 +42,7 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-062 Wave 2: wire-ingress-decoders 11->1,
-   effect-executors-broad 74->73, unbounded-wire-decodes 50->49)."
+   (zero slack, monotonic — tightened in BIP-062 Wave 3: unbounded-wire-decodes 49->0)."
   {:max-zero-caller-primitives 6
    :max-mutable-cells 247
    :max-effect-executors-broad 73
@@ -60,7 +59,7 @@
    :max-cell-legacy-branches 58
    :max-v2-projection-sites 0
    :max-v1-fallback-decodes 0
-   :max-unbounded-wire-decodes 49
+   :max-unbounded-wire-decodes 0
    :max-raw-signing-calls 238
    :max-pipe-signing-strings 59
    :max-legacy-adapter-bypass 10
