@@ -29,6 +29,7 @@
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as shell-infra]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node :as jvm-light]
             [bitecho.shell.mesh :as mesh]
             [bitecho.shell.server-shared :as server-shared]
@@ -495,60 +496,40 @@
                               :validators #{(:pubkey-hex id-a) (:pubkey-hex id-b) (:pubkey-hex id-c)}}
                     :transport :in-memory
                     :http {:enabled? false}}
-          node-a-cfg (assoc base-cfg :node/id :node-a :state-dir (str state-root "/a"))
-          node-b-cfg (assoc base-cfg :node/id :node-b :state-dir (str state-root "/b"))
-          node-c-cfg (assoc base-cfg :node/id :node-c :state-dir (str state-root "/c"))
-          node-a (mesh/start-mesh-node! node-a-cfg {:identity id-a})
-          node-b (mesh/start-mesh-node! node-b-cfg {:identity id-b})
-          node-c (mesh/start-mesh-node! node-c-cfg {:identity id-c})]
+          [node-a node-b node-c]
+          (mapv (fn [[k s id]]
+                  (mesh/start-mesh-node! (assoc base-cfg :node/id k :state-dir (str state-root "/" s)) {:identity id}))
+                [[:node-a "a" id-a] [:node-b "b" id-b] [:node-c "c" id-c]])]
       (try
-        (is (some? node-a))
-        (is (some? node-b))
-        (is (some? node-c))
+        (doseq [n [node-a node-b node-c]] (is (some? n)))
         ;; Inject ticks across 4 epochs so leaders propose, peers vote, and 3-epoch chain finalizes
         (doseq [_ (range 4)]
           (doseq [n [node-a node-b node-c]]
             (async/put! (:events-in (:shell-node n)) {:type :tick :rng (java.util.Random.)}))
-          (Thread/sleep 50))
+          (Thread/sleep 150))
         (let [deadline (+ (System/currentTimeMillis) 2000)
               [st-a st-b st-c] (loop []
-                                 (let [sa (mesh/query-node-state (:shell-node node-a) 500)
-                                       sb (mesh/query-node-state (:shell-node node-b) 500)
-                                       sc (mesh/query-node-state (:shell-node node-c) 500)]
-                                   (if (and sa sb sc
-                                            (seq (:finalized-blocks sa))
-                                            (seq (:finalized-blocks sb))
-                                            (seq (:finalized-blocks sc))
-                                            (pos? (long (or (:last-executed-finalized-epoch sa) 0)))
-                                            (= (sm/compute-burn-map-digest sa)
-                                               (sm/compute-burn-map-digest sb)
-                                               (sm/compute-burn-map-digest sc)))
-                                     [sa sb sc]
+                                 (let [ss (mapv #(mesh/query-node-state (:shell-node %) 500) [node-a node-b node-c])]
+                                   (if (and (every? #(and % (seq (:finalized-blocks %))) ss)
+                                            (pos? (long (or (:last-executed-finalized-epoch (first ss)) 0)))
+                                            (apply = (map sm/compute-burn-map-digest ss)))
+                                     ss
                                      (if (< (System/currentTimeMillis) deadline)
                                        (do (Thread/sleep 25) (recur))
-                                       [sa sb sc]))))]
-          (is (some? st-a))
-          (is (some? st-b))
-          (is (some? st-c))
+                                       ss))))
+              d (sm/compute-burn-map-digest st-a)]
+          (doseq [st [st-a st-b st-c]]
+            (is (some? st))
+            (is (seq (:notarized-blocks st)))
+            (is (seq (:finalized-blocks st))))
           (is (>= (:epoch st-a) 4))
           (is (seq (:blocks st-a)))
-          (is (seq (:notarized-blocks st-a)))
-          (is (seq (:notarized-blocks st-b)))
-          (is (seq (:notarized-blocks st-c)))
-          (is (seq (:finalized-blocks st-a)))
-          (is (seq (:finalized-blocks st-b)))
-          (is (seq (:finalized-blocks st-c)))
-          (is (= (sm/compute-burn-map-digest st-a)
-                 (sm/compute-burn-map-digest st-b)
-                 (sm/compute-burn-map-digest st-c)))
-          (is (string? (sm/compute-burn-map-digest st-a)))
-          (is (= 16 (count (sm/compute-burn-map-digest st-a)))))
+          (is (= d (sm/compute-burn-map-digest st-b) (sm/compute-burn-map-digest st-c)))
+          (is (string? d))
+          (is (= 16 (count d))))
         (finally
-          ((:stop! node-a))
-          ((:stop! node-b))
-          ((:stop! node-c))
-          (doseq [f (reverse (file-seq temp-dir))]
-            (.delete ^File f)))))))
+          (doseq [n [node-a node-b node-c]] ((:stop! n)))
+          (doseq [f (reverse (file-seq temp-dir))] (.delete ^File f)))))))
 
 (deftest test-agent-envelope-allowed-and-disallowed
   (let [kp (crypto/generate-keypair)
@@ -1810,100 +1791,52 @@
     (let [node (mesh/start-node (sm/init-state [] "node-pubkey-stub"))]
       (is (contains? node :network-in))
       (is (contains? node :app-out))
-      ;; Test allowed events
-      (async/put! (:network-in node) {:type :receive-gossip})
-      (async/put! (:network-in node) {:type :receive-summary})
-
-      ;; Test disallowed events (e.g. state injection)
-      (async/put! (:network-in node) {:type :tick})
-
-      ;; Wait for processing
+      (doseq [t [:receive-gossip :receive-summary :tick]]
+        (async/put! (:network-in node) {:type t}))
       (async/<!! (async/timeout 50))
-
       (mesh/stop-node node))))
 
 (deftest ^{:doc "valid-network-event? allows only explicitly whitelisted events"}
   valid-network-event-test
-  (is (core-mesh/valid-network-event? {:type :receive-push-view}))
-  (is (core-mesh/valid-network-event? {:type :receive-summary}))
-  (is (core-mesh/valid-network-event? {:type :receive-pull-request}))
-  (is (core-mesh/valid-network-event? {:type :receive-gossip}))
-  (is (core-mesh/valid-network-event? {:type :receive-propose}))
-  (is (core-mesh/valid-network-event? {:type :receive-vote}))
-  (is (core-mesh/valid-network-event? {:type :register-home-set}))
-  (is (core-mesh/valid-network-event? {:type :receive-offer-header}))
-  (is (core-mesh/valid-network-event? {:type :on-deliver}))
-  (is (core-mesh/valid-network-event? {:type :submit-vouchers}))
-  (is (core-mesh/valid-network-event? {:type :settle-intent}))
-  (is (core-mesh/valid-network-event? {:type :lock-intent}))
-  (is (core-mesh/valid-network-event? {:type :release-intent}))
-  (is (core-mesh/valid-network-event? {:type :refund-intent}))
-  (is (core-mesh/valid-network-event? {:type :query-chain-state}))
-  (is (core-mesh/valid-network-event? {:type :submit-transcript}))
+  (doseq [t [:receive-push-view :receive-summary :receive-pull-request :receive-gossip
+             :receive-propose :receive-vote :register-home-set :receive-offer-header
+             :on-deliver :submit-vouchers :settle-intent :lock-intent :release-intent
+             :refund-intent :query-chain-state :submit-transcript]]
+    (is (core-mesh/valid-network-event? {:type t})))
   (is (set/subset? mesh/allowed-agent-events mesh/allowed-network-events))
-  (is (not (core-mesh/valid-network-event? {:type :tick})))
-  (is (not (core-mesh/valid-network-event? {:type :some-malicious-event}))))
+  (doseq [t [:tick :some-malicious-event]]
+    (is (not (core-mesh/valid-network-event? {:type t})))))
 
 (deftest test-start-node-survives-exceptions-and-tracks-errors
   (testing "start-node survives throwing events in go-loop and tracks event-errors-count"
-    (let [initial (assoc (sm/init-state [] "test-pubkey") :test-val 42)
-          node (mesh/start-node initial "/tmp/test-snap-err.edn" {:persist? false})]
+    (let [node (mesh/start-node (assoc (sm/init-state [] "test-pubkey") :test-val 42) "/tmp/test-snap-err.edn" {:persist? false})
+          send! (fn [k ev] (async/put! (k node) ev) (Thread/sleep 50) (mesh/query-node-state node))]
       (try
-        ;; Hook into sm/handle-event dynamically to throw on a specific trigger
         (with-redefs [sm/handle-event (fn [st ev]
                                         (if (= (:type ev) :exploding-event)
                                           (throw (ex-info "BOOM: simulated crash" {:cause :test}))
-                                          {:state (assoc st :last-processed (:type ev))
-                                           :commands []}))]
-          ;; 1. Send an exploding event on events-in
-          (async/put! (:events-in node) {:type :exploding-event})
-          (Thread/sleep 50)
-          (let [st1 (mesh/query-node-state node)]
+                                          {:state (assoc st :last-processed (:type ev)) :commands []}))]
+          (let [st1 (send! :events-in {:type :exploding-event})
+                st2 (send! :events-in {:type :normal-event})
+                st3 (send! :network-in {:type :on-deliver})]
             (is (= 1 (:event-errors-count st1)))
-            (is (re-find #"BOOM: simulated crash" (str (:last-event-error st1)))))
-
-          ;; 2. Verify go-loop is still alive by processing a normal event on events-in
-          (async/put! (:events-in node) {:type :normal-event})
-          (Thread/sleep 50)
-          (let [st2 (mesh/query-node-state node)]
+            (is (re-find #"BOOM: simulated crash" (str (:last-event-error st1))))
             (is (= :normal-event (:last-processed st2)))
-            (is (= 1 (:event-errors-count st2))))
-
-          ;; 3. Send exploding event on network-in
-          (async/put! (:network-in node) {:type :on-deliver}) ; allowed network event, will call handle-event
-          (Thread/sleep 50)
-          (let [st3 (mesh/query-node-state node)]
+            (is (= 1 (:event-errors-count st2)))
             (is (= :on-deliver (:last-processed st3))))
-
-          ;; 4. Exploding allowed network event
-          (with-redefs [sm/handle-event (fn [_ _]
-                                          (throw (RuntimeException. "network crash")))]
-            (async/put! (:network-in node) {:type :settle-intent})
-            (Thread/sleep 50)
-            (let [st4 (mesh/query-node-state node)]
+          (with-redefs [sm/handle-event (fn [_ _] (throw (RuntimeException. "network crash")))]
+            (let [st4 (send! :network-in {:type :settle-intent})]
               (is (= 2 (:event-errors-count st4)))
               (is (re-find #"network crash" (str (:last-event-error st4))))))
-
-          ;; 5. Dropped network event increments :dropped-network-events-count
-          (async/put! (:network-in node) {:type :disallowed-network-event})
-          (Thread/sleep 50)
-          (let [st5 (mesh/query-node-state node)]
-            (is (= 1 (:dropped-network-events-count st5)))))
-        (finally
-          (mesh/stop-node node))))))
+          (is (= 1 (:dropped-network-events-count (send! :network-in {:type :disallowed-network-event})))))
+        (finally (mesh/stop-node node))))))
 
 (deftest test-state-atom-and-query-node-state
   (testing "start-node returns :state-atom and query-node-state reads it in O(1)"
-    (let [initial (sm/init-state [] "test-pubkey")
-          node (mesh/start-node initial "/tmp/test-snap.edn" {:persist? false})]
-      (is (some? (:state-atom node)))
+    (let [node (mesh/start-node (sm/init-state [] "test-pubkey") "/tmp/test-snap.edn" {:persist? false})]
       (is (instance? clojure.lang.IDeref (:state-atom node)))
       (is (= "test-pubkey" (:node-pubkey (mesh/query-node-state node))))
-
-      ;; Test channel fallback when :state-atom is absent
-      (let [node-no-atom (dissoc node :state-atom)]
-        (is (= "test-pubkey" (:node-pubkey (mesh/query-node-state node-no-atom :timeout-ms 500)))))
-
+      (is (= "test-pubkey" (:node-pubkey (mesh/query-node-state (dissoc node :state-atom) :timeout-ms 500))))
       (mesh/stop-node node))))
 
 (deftest test-consensus-transfer-deduplicates-across-direct-and-gossip-message-ids
@@ -1925,51 +1858,28 @@
       (is (= (str "transfer:" tx-hash) (:receipt-id (first (:pending-receipts s2))))))))
 
 (deftest test-gate-0b-r9-jvm-validator-persist-before-send-and-fail-closed
-  (testing "R9: events-in (:tick) persists state BEFORE dispatch-commands! sends outbound commands"
-    (let [events (atom [])
-          initial (sm/init-state [] "test-pubkey-r9-ev")
-          orig-dispatch @#'mesh/dispatch-commands!]
-      (with-redefs [sm/handle-event (fn [st _ev]
-                                      {:state (assoc st :r9-marker :ev-persisted)
-                                       :commands [{:type :send-gossip :targets ["p1"] :payload "hi"}]})
-                    mesh/save-state-to-disk (fn [_path st]
-                                              (swap! events conj [:persist (:r9-marker st)])
-                                              true)
-                    mesh/dispatch-commands! (fn [cmds app-out net-out events-in pk]
-                                              (swap! events conj [:dispatch (mapv :type cmds)])
-                                              (orig-dispatch cmds app-out net-out events-in pk))]
-        (let [node (mesh/start-node initial "/tmp/r9-ev-snap.bin" {:persist? true})]
-          (try
-            (async/>!! (:events-in node) {:type :tick})
-            (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
-              (is (= :send-gossip (:type cmd)))
-              (is (= [[:persist :ev-persisted] [:dispatch [:send-gossip]]]
-                     (take 2 @events))))
-            (finally
-              (mesh/stop-node node)))))))
-
-  (testing "R9: network-in (with :persist-every-event? true) persists state BEFORE dispatch-commands!"
-    (let [events (atom [])
-          initial (sm/init-state [] "test-pubkey-r9-net")
-          orig-dispatch @#'mesh/dispatch-commands!]
-      (with-redefs [sm/handle-event (fn [st _ev]
-                                      {:state (assoc st :r9-marker :net-persisted)
-                                       :commands [{:type :send-gossip :targets ["p1"] :payload "net"}]})
-                    mesh/save-state-to-disk (fn [_path st]
-                                              (swap! events conj [:persist (:r9-marker st)])
-                                              true)
-                    mesh/dispatch-commands! (fn [cmds app-out net-out events-in pk]
-                                              (swap! events conj [:dispatch (mapv :type cmds)])
-                                              (orig-dispatch cmds app-out net-out events-in pk))]
-        (let [node (mesh/start-node initial "/tmp/r9-net-snap.bin" {:persist? true :persist-every-event? true})]
-          (try
-            (async/>!! (:network-in node) {:type :receive-gossip :message {:payload "x"}})
-            (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
-              (is (= :send-gossip (:type cmd)))
-              (is (= [[:persist :net-persisted] [:dispatch [:send-gossip]]]
-                     (take 2 @events))))
-            (finally
-              (mesh/stop-node node)))))))
+  (let [orig-dispatch @#'mesh/dispatch-commands!
+        run-r9! (fn [pk snap opts ch-k ev marker]
+                  (let [events (atom [])]
+                    (with-redefs [sm/handle-event (fn [st _]
+                                                    {:state (assoc st :r9-marker marker)
+                                                     :commands [{:type :send-gossip :targets ["p1"] :payload "hi"}]})
+                                  mesh/save-state-to-disk (fn [_ st] (swap! events conj [:persist (:r9-marker st)]) true)
+                                  mesh/dispatch-commands! (fn [cmds a n e p]
+                                                            (swap! events conj [:dispatch (mapv :type cmds)])
+                                                            (orig-dispatch cmds a n e p))]
+                      (let [node (mesh/start-node (sm/init-state [] pk) snap opts)]
+                        (try
+                          (async/>!! (ch-k node) ev)
+                          (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 2000)])]
+                            (is (= :send-gossip (:type cmd)))
+                            (is (= [[:persist marker] [:dispatch [:send-gossip]]] (take 2 @events))))
+                          (finally (mesh/stop-node node)))))))]
+    (testing "R9: events-in (:tick) persists state BEFORE dispatch-commands! sends outbound commands"
+      (run-r9! "test-pubkey-r9-ev" "/tmp/r9-ev-snap.bin" {:persist? true} :events-in {:type :tick} :ev-persisted))
+    (testing "R9: network-in (with :persist-every-event? true) persists state BEFORE dispatch-commands!"
+      (run-r9! "test-pubkey-r9-net" "/tmp/r9-net-snap.bin" {:persist? true :persist-every-event? true}
+               :network-in {:type :receive-gossip :message {:payload "x"}} :net-persisted)))
 
   (testing "R9 + Rule 5: persistence failure blocks dispatch-commands! and records counted diagnostic"
     (let [dispatched? (atom false)
@@ -6092,3 +6002,50 @@
       (is (false? (:delivered? route-fail)))
       (is (= 1 (get-in (:state route-fail) [:diagnostics :control-plane-transports-exhausted])))
       (is (some #(= :control-plane-transports-exhausted (:reason %)) (:effects route-fail))))))
+
+(defspec ^{:doc "C1 (INC-2026-12-28): JVM persist-before-send barrier implies durable epoch snapshot + voted-floor on disk, never wedges writer, and fails closed on unrecognized snapshot effects."}
+  prop-jvm-persist-snapshot-barrier-implies-durable
+  10
+  (prop/for-all [ep1 (gen/choose 1 500)
+                 delta (gen/choose 1 50)
+                 n (gen/choose 1 99)]
+                (let [ep2 (+ ep1 delta)
+                      nid (keyword (str "jvm-val-" n))
+                      sid (snap/sanitize-node-id nid)
+                      dir (.toFile (Files/createTempDirectory "c1-durable" (make-array FileAttribute 0)))
+                      sdir (.getAbsolutePath dir)
+                      sfile (str (io/file dir (str "snapshot-" sid ".edn")))
+                      vfile (str (io/file dir (str "voted-floor-" sid ".fressian")))
+                      init (sm/init-state [] (str "pk-" sid))
+                      opts {:persist? true :node-id nid :state-dir sdir}
+                      step (atom 0)
+                      chk-ep (fn [node ep want-vf]
+                               (async/>!! (:events-in node) {:type :tick})
+                               (let [[c _] (async/alts!! [(:net-out node) (async/timeout 3000)])
+                                     f (io/file dir (snap/snapshot-filename nid ep))]
+                                 (and (= :send-vote (:type c))
+                                      (.exists f) (pos? (.length f))
+                                      (= ep (:last-executed-finalized-epoch (mesh/load-latest-epoch-snapshot sdir nid)))
+                                      (every? (:voted-epochs (jvm-shell/load-durable-state vfile)) want-vf))))]
+                  (try
+                    (and
+                     (with-redefs [sm/handle-event
+                                   (fn [st _]
+                                     (let [ep (if (= 1 (swap! step inc)) ep1 ep2)]
+                                       {:state (-> st (assoc :epoch ep :last-executed-finalized-epoch ep) (update :voted-epochs (fnil conj #{}) ep))
+                                        :commands [{:type :send-vote :vote {:epoch ep :block-hash (str "bh-" ep)}}]}))]
+                       (let [node (mesh/start-node init sfile opts)]
+                         (try (boolean (and (chk-ep node ep1 [ep1]) (chk-ep node ep2 [ep1 ep2])))
+                              (finally (mesh/stop-node node)))))
+                     (with-redefs [sm/handle-event (fn [st _] {:state (assoc st :epoch (inc ep2)) :commands [{:type :send-gossip :targets ["p1"] :payload "x"}]})
+                                   snap/transition-writer (fn [st _] [st [{:fx/type :fx/unknown :op :bogus}]])]
+                       (let [node (mesh/start-node init sfile opts)]
+                         (try
+                           (async/>!! (:events-in node) {:type :tick})
+                           (let [rch (async/chan 1)
+                                 _ (async/>!! (:events-in node) {:type :query-state :reply-chan rch})
+                                 [st _] (async/alts!! [rch (async/timeout 2000)])
+                                 [cmd _] (async/alts!! [(:net-out node) (async/timeout 150)])]
+                             (and (nil? cmd) (= 1 (:persist-errors-count st)) (= :no-snapshot-effect-executed (:last-persist-error st))))
+                           (finally (mesh/stop-node node))))))
+                    (finally (doseq [f (reverse (file-seq dir))] (.delete ^File f)))))))

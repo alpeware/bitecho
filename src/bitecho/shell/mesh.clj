@@ -21,6 +21,7 @@
             [bitecho.schema :as schema]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as blob-fs]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
@@ -39,8 +40,7 @@
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
            [java.io File]
-           [java.nio.file Files OpenOption StandardCopyOption StandardOpenOption]
-           [java.nio.file.attribute PosixFilePermissions]
+           [java.nio.file Files OpenOption StandardOpenOption]
            [java.security SecureRandom]
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
 
@@ -76,9 +76,9 @@
 (defn persistence-stats
   "Returns snapshot persistence metrics `{:saved-count <n> :skipped-clean <m>}` for `filepath` (`P-SOAK-5` / `B7`)."
   [filepath]
-  (let [entry (get-in @jvm-mesh-runtime-atom [:last-saved-snapshots (str filepath)])]
-    {:saved-count (long (or (:saved-count entry) 0))
-     :skipped-clean (long (or (:skipped-clean entry) 0))}))
+  (let [e (get-in @jvm-mesh-runtime-atom [:last-saved-snapshots (str filepath)])]
+    {:saved-count (schema/long0 (:saved-count e))
+     :skipped-clean (schema/long0 (:skipped-clean e))}))
 
 (defn strip-unserializable-state
   "Transforms the pure state map into a serializable format.
@@ -117,38 +117,14 @@
         (do
           (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] (fnil inc 0))
           true)
-        (let [encoded-bytes ^bytes (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state))
-              parent (or (.getParentFile file) (io/file "."))
-              _ (.mkdirs parent)
-              temp-file (java.io.File/createTempFile "snapshot-" ".tmp" parent)]
-          (try
-            (Files/write (.toPath temp-file)
-                         encoded-bytes
-                         (into-array java.nio.file.OpenOption []))
-            (try
-              (Files/setPosixFilePermissions (.toPath temp-file) (PosixFilePermissions/fromString "rw-------"))
-              (catch UnsupportedOperationException _ nil))
-            ;; Atomic rename using java.nio.file.Files/move
-            (try
-              (Files/move (.toPath temp-file)
-                          (.toPath file)
-                          (into-array java.nio.file.CopyOption
-                                      [StandardCopyOption/REPLACE_EXISTING
-                                       StandardCopyOption/ATOMIC_MOVE]))
-              (catch Exception _
-                (Files/move (.toPath temp-file)
-                            (.toPath file)
-                            (into-array java.nio.file.CopyOption
-                                        [StandardCopyOption/REPLACE_EXISTING]))))
-            (swap! jvm-mesh-runtime-atom
-                   (fn [m]
-                     (-> m
-                         (assoc-in [:last-saved-snapshots path-key :state] safe-state)
-                         (update-in [:last-saved-snapshots path-key :saved-count] (fnil inc 0)))))
-            true
-            (finally
-              (when (.exists temp-file)
-                (try (.delete temp-file) (catch Exception _ nil))))))))))
+        (let [encoded-bytes ^bytes (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state))]
+          (jvm-shell/write-atomic-fsync! (.getAbsolutePath file) encoded-bytes)
+          (swap! jvm-mesh-runtime-atom
+                 (fn [m]
+                   (-> m
+                       (assoc-in [:last-saved-snapshots path-key :state] safe-state)
+                       (update-in [:last-saved-snapshots path-key :saved-count] (fnil inc 0)))))
+          true)))))
 
 (defn load-state-from-disk
   "Reads a Fressian-serialized state map (standard or canonical) from the specified filepath and restores domain records and collection types.
@@ -160,8 +136,8 @@
       (let [raw-bytes (Files/readAllBytes (.toPath file))]
         (when (and (pos? (alength raw-bytes))
                    (not (fressian/nippy-payload? raw-bytes)))
-          (when-let [raw-state (or (try (fressian/decode raw-bytes) (catch Exception _ nil))
-                                   (try (fressian/decode-wire raw-bytes) (catch Exception _ nil)))]
+          (when-let [raw-state (some #(try (% raw-bytes) (catch Exception _ nil))
+                                     [fressian/decode fressian/decode-wire])]
             (restore-unserializable-state raw-state)))))))
 
 (defn prune-epoch-snapshots!
@@ -202,27 +178,14 @@
   ([state-dir node-id state]
    (save-epoch-snapshot! state-dir node-id state nil))
   ([state-dir node-id state opts]
-   (let [ep (long (or (:epoch opts)
-                      (:last-executed-finalized-epoch state)
-                      (:epoch state)
-                      0))
+   (let [ep (schema/long0 (or (:epoch opts) (:last-executed-finalized-epoch state) (:epoch state)))
          fname (snap/snapshot-filename node-id ep)
-         dir (io/file state-dir)
-         _ (.mkdirs dir)
-         dest (io/file dir fname)]
+         path (.getAbsolutePath (io/file state-dir fname))]
      (try
-       (save-state-to-disk (.getAbsolutePath dest) state)
-       (let [prune-res (prune-epoch-snapshots! state-dir node-id ep opts)]
-         {:ok? true
-          :epoch ep
-          :filename fname
-          :path (.getAbsolutePath dest)
-          :prune prune-res})
+       (save-state-to-disk path state)
+       {:ok? true :epoch ep :filename fname :path path :prune (prune-epoch-snapshots! state-dir node-id ep opts)}
        (catch Exception e
-         {:ok? false
-          :epoch ep
-          :filename fname
-          :error (.getMessage e)})))))
+         {:ok? false :epoch ep :filename fname :error (.getMessage e)})))))
 
 (defn load-latest-epoch-snapshot
   "Selects and loads the highest-epoch immutable snapshot for `node-id` in `state-dir`
@@ -233,9 +196,9 @@
   ([state-dir node-id legacy-filename]
    (let [dir (io/file state-dir)]
      (when (.isDirectory dir)
-       (let [filenames (mapv #(.getName ^File %) (or (.listFiles dir) []))]
-         (when-let [selected (snap/select-latest-snapshot node-id filenames legacy-filename)]
-           (load-state-from-disk (.getAbsolutePath (io/file dir selected)))))))))
+       (when-let [selected (snap/select-latest-snapshot
+                            node-id (mapv #(.getName ^File %) (or (.listFiles dir) [])) legacy-filename)]
+         (load-state-from-disk (.getAbsolutePath (io/file dir selected))))))))
 
 (def ^:private max-concurrent-mesh-chunk-reads 2)
 (defonce ^:private mesh-chunk-read-semaphore (Semaphore. max-concurrent-mesh-chunk-reads true))
@@ -581,42 +544,28 @@
           (into {}
                 (map (fn [[nid snap]]
                        (let [raw-st (:statusz snap)
-                             st-map (if (string? raw-st)
-                                      (parse-statusz-line raw-st)
-                                      (or raw-st {}))
-                             fin-epoch (long (or (:finalized_epoch st-map)
-                                                 (get-in snap [:burnsz :anchor-epoch])
-                                                 0))
+                             st-map (if (string? raw-st) (parse-statusz-line raw-st) (or raw-st {}))
+                             fin-epoch (schema/long0 (or (:finalized_epoch st-map) (get-in snap [:burnsz :anchor-epoch])))
                              streamlet-fin (schema/long0 (:finalized st-map) fin-epoch)
-                             curr-epoch (schema/long0 (:epoch st-map) fin-epoch)
-                             fin-lag (max 0 (- curr-epoch fin-epoch))
-                             exec-lag (max 0 (- streamlet-fin fin-epoch))
-                             minted (schema/long0 (:minted st-map))
-                             burn-digest (:burn_digest st-map)
-                             failed-rcpts (schema/long0 (:failed_receipts st-map))
-                             conn-drop (long (or (get-in snap [:connz :conn_dropped])
-                                                 (:conn_dropped st-map)
-                                                 0))
-                             conn-stale (long (or (get-in snap [:connz :conn_stale])
-                                                  (:conn_stale st-map)
-                                                  0))]
+                             curr-epoch (schema/long0 (:epoch st-map) fin-epoch)]
                          [nid {:statusz st-map
                                :burnsz (:burnsz snap)
                                :accountz (:accountz snap)
                                :connz (:connz snap)
                                :fin-epoch fin-epoch
-                               :fin-lag fin-lag
-                               :exec-lag exec-lag
-                               :minted minted
-                               :burn-digest burn-digest
-                               :failed-rcpts failed-rcpts
-                               :conn-drop conn-drop
-                               :conn-stale conn-stale}]))
+                               :fin-lag (max 0 (- curr-epoch fin-epoch))
+                               :exec-lag (max 0 (- streamlet-fin fin-epoch))
+                               :minted (schema/long0 (:minted st-map))
+                               :burn-digest (:burn_digest st-map)
+                               :failed-rcpts (schema/long0 (:failed_receipts st-map))
+                               :conn-drop (schema/long0 (or (get-in snap [:connz :conn_dropped]) (:conn_dropped st-map)))
+                               :conn-stale (schema/long0 (or (get-in snap [:connz :conn_stale]) (:conn_stale st-map)))}]))
                      node-snapshots))
-          fin-epochs (mapv :fin-epoch (vals parsed-snapshots))
-          common-fin-epoch (if (seq fin-epochs) (apply min fin-epochs) 0)
-          max-fin-epoch (if (seq fin-epochs) (apply max fin-epochs) 0)
-          fin-epoch-skew (- max-fin-epoch common-fin-epoch)
+          snaps (vals parsed-snapshots)
+          n-snaps (count parsed-snapshots)
+          fin-epochs (mapv :fin-epoch snaps)
+          common-fin-epoch (apply min fin-epochs)
+          fin-epoch-skew (- (apply max fin-epochs) common-fin-epoch)
 
           ;; Extract node windows and check per-epoch convergence for ep <= common-finalized-epoch
           node-ep-maps (into {}
@@ -626,100 +575,72 @@
                                                       [(long ep) [(schema/long0 b) (schema/long0 t)]]))
                                                (get-in snap [:burnsz :window]))])
                                   parsed-snapshots))
-          candidate-epochs (into (sorted-set)
-                                 (filter #(<= (long %) common-fin-epoch)
-                                         (mapcat keys (vals node-ep-maps))))
+          ep-vals (vals node-ep-maps)
+          candidate-epochs (into (sorted-set) (filter #(<= (long %) common-fin-epoch) (mapcat keys ep-vals)))
           epoch-mismatches (vec (sort (filter (fn [ep]
-                                                (let [vals (keep #(get % ep) (vals node-ep-maps))]
-                                                  (if (>= (count parsed-snapshots) 2)
-                                                    (or (< (count vals) (count parsed-snapshots))
-                                                        (not (apply = vals)))
-                                                    (and (>= (count vals) 2)
-                                                         (not (apply = vals))))))
+                                                (let [vs (keep #(get % ep) ep-vals)]
+                                                  (if (>= n-snaps 2)
+                                                    (or (< (count vs) n-snaps) (not (apply = vs)))
+                                                    (and (>= (count vs) 2) (not (apply = vs))))))
                                               candidate-epochs)))
           window-burns-converged? (empty? epoch-mismatches)
 
           minted-values (into {} (map (fn [[nid p]] [nid (:minted p)]) parsed-snapshots))
-          minted-skew (if (seq (vals minted-values))
-                        (- (apply max (vals minted-values)) (apply min (vals minted-values)))
-                        0)
+          minted-vals (vals minted-values)
+          minted-skew (- (apply max minted-vals) (apply min minted-vals))
 
           ;; Check burn digest convergence across nodes at the same finalized-epoch
-          nodes-by-fin-epoch (group-by :fin-epoch (vals parsed-snapshots))
-          burn-digest-converged? (every? (fn [[_ nodes]]
-                                           (let [digests (distinct (keep :burn-digest nodes))]
-                                             (<= (count digests) 1)))
-                                         nodes-by-fin-epoch)
+          burn-digest-converged? (every? #(<= (count (distinct (keep :burn-digest (val %)))) 1)
+                                         (group-by :fin-epoch snaps))
 
           ;; Check ledger /accountz parity across all nodes when fin-epoch-skew == 0
-          has-accountz? (boolean (some (fn [[_ snap]] (some? (:accountz snap))) parsed-snapshots))
+          has-accountz? (boolean (some :accountz snaps))
           accountz-maps (when has-accountz?
                           (into {}
                                 (keep (fn [[nid snap]]
                                         (let [raw-ac (:accountz snap)
                                               ac-map (cond
                                                        (string? raw-ac) (try (edn/read-string raw-ac) (catch Exception _ nil))
-                                                       (map? raw-ac) raw-ac
-                                                       :else nil)
-                                              accounts (when (map? ac-map)
-                                                         (or (:accounts ac-map) ac-map))]
+                                                       (map? raw-ac) raw-ac)
+                                              accounts (when (map? ac-map) (or (:accounts ac-map) ac-map))]
                                           (when (map? accounts)
-                                            [nid (into {}
-                                                       (map (fn [[k v]] [k (if (map? v) (into {} v) v)]))
-                                                       accounts)])))
+                                            [nid (into {} (map (fn [[k v]] [k (if (map? v) (into {} v) v)])) accounts)])))
                                       parsed-snapshots)))
           accountz-converged? (if has-accountz?
-                                (let [parse-failed? (< (count accountz-maps) (count parsed-snapshots))
-                                      empty-mismatch? (and (some empty? (vals accountz-maps))
-                                                           (some seq (vals accountz-maps)))]
+                                (let [ac-vals (vals accountz-maps)]
                                   (cond
-                                    parse-failed? false
-                                    empty-mismatch? false
-                                    (zero? fin-epoch-skew) (<= (count (distinct (vals accountz-maps))) 1)
+                                    (< (count accountz-maps) n-snaps) false
+                                    (and (some empty? ac-vals) (some seq ac-vals)) false
+                                    (zero? fin-epoch-skew) (<= (count (distinct ac-vals)) 1)
                                     :else true))
                                 true)
 
-          max-failed (if (seq (vals parsed-snapshots))
-                       (apply max (map :failed-rcpts (vals parsed-snapshots)))
-                       0)
-          max-fin-lag (if (seq (vals parsed-snapshots))
-                        (apply max (map :fin-lag (vals parsed-snapshots)))
-                        0)
-          max-exec-lag (if (seq (vals parsed-snapshots))
-                         (apply max (map :exec-lag (vals parsed-snapshots)))
-                         0)
-          max-allowed-lag (schema/long0 (:max-finalization-lag opts) 10)
-          max-allowed-exec-lag (schema/long0 (:max-execution-lag opts) 2)
-          total-dropped (reduce + 0 (map :conn-drop (vals parsed-snapshots)))
-          total-stale (reduce + 0 (map :conn-stale (vals parsed-snapshots)))
+          max-failed (apply max (map :failed-rcpts snaps))
+          max-fin-lag (apply max (map :fin-lag snaps))
+          max-exec-lag (apply max (map :exec-lag snaps))
+          total-dropped (reduce + 0 (map :conn-drop snaps))
+          total-stale (reduce + 0 (map :conn-stale snaps))
           finality-healthy? (and (<= fin-epoch-skew 2)
-                                 (<= max-fin-lag max-allowed-lag)
-                                 (<= max-exec-lag max-allowed-exec-lag))
+                                 (<= max-fin-lag (schema/long0 (:max-finalization-lag opts) 10))
+                                 (<= max-exec-lag (schema/long0 (:max-execution-lag opts) 2)))
 
           ;; Wire protocol version convergence check (rolling upgrade window <= 1)
-          wire-versions (vec (keep (fn [[_ snap]]
-                                     (or (get-in snap [:connz :protocol_version])
-                                         (get-in snap [:connz "protocol_version"])))
-                                   parsed-snapshots))
-          has-connz? (boolean (some (fn [[_ snap]] (some? (:connz snap))) parsed-snapshots))
-          require-wire-ver? (or has-connz? (true? (:require-wire-version? opts)))
-
+          wire-versions (vec (keep #(or (get-in % [:connz :protocol_version])
+                                        (get-in % [:connz "protocol_version"]))
+                                   snaps))
           [wire-version-status wire-version-converged?]
-          (if require-wire-ver?
-            (if (< (count wire-versions) (count parsed-snapshots))
+          (if (or (some :connz snaps) (true? (:require-wire-version? opts)))
+            (if (< (count wire-versions) n-snaps)
               [:unknown false]
-              (let [all-compatible? (every? true?
-                                            (for [v1 wire-versions
-                                                  v2 wire-versions]
-                                              (rolling-upgrade-compatible? v1 v2)))]
-                (if all-compatible?
-                  [:converged true]
-                  [:diverged false])))
+              (if (every? (fn [v1] (every? #(rolling-upgrade-compatible? v1 %) wire-versions)) wire-versions)
+                [:converged true]
+                [:diverged false]))
             [:unknown true])
 
           ;; Treasury SLA evaluation across validator snapshots
-          min-vals (schema/long0 (:min-validators opts) (min 3 (count parsed-snapshots)))
-          treasury-sla (treasury/evaluate-treasury-sla parsed-snapshots (assoc (or opts {}) :min-validators min-vals))
+          treasury-sla (treasury/evaluate-treasury-sla
+                        parsed-snapshots
+                        (assoc (or opts {}) :min-validators (schema/long0 (:min-validators opts) (min 3 n-snaps))))
 
           soak-summary {:max_failed_receipts max-failed
                         :total_conn_dropped total-dropped
@@ -779,74 +700,49 @@
 (defn make-http-handler
   "Creates an HttpHandler for healthz, statusz, connz, burnsz, and accountz endpoints."
   [ctx total-peers fallback-state]
-  (let [{:keys [shell-node peer-conns agent-conns transport in-mem-bus identity]} ctx]
+  (let [{:keys [shell-node peer-conns agent-conns transport in-mem-bus identity]} ctx
+        cur-st #(or (query-node-state shell-node 500) fallback-state)
+        cur-diag #(mesh-conn-diagnostics-summary (when peer-conns @peer-conns) (when agent-conns @agent-conns))
+        into-maps #(into {} (map (fn [[k v]] [k (into {} v)])) %)]
     (reify HttpHandler
       (handle [_ exchange]
-        (let [path (.getPath (.getRequestURI ^HttpExchange exchange))
-              [status body] (cond
-                              (= path "/healthz")
-                              [200 "ok\n"]
-
-                              (= path "/statusz")
-                              (let [st (or (query-node-state shell-node 500) fallback-state)
-                                    connected (if (= transport :in-memory)
-                                                (max 0 (dec (count (:in-memory-bus @in-mem-bus))))
-                                                (count (filter (fn [[_ c]] (some? (conn-channel-id c))) (when peer-conns @peer-conns))))
-                                    conn-diag (mesh-conn-diagnostics-summary (when peer-conns @peer-conns)
-                                                                             (when agent-conns @agent-conns))
-                                    jvm-mem (sample-jvm-memory-telemetry)
-                                    base-str (str/trim-newline (render-statusz st connected total-peers conn-diag))]
-                                [200 (str base-str
-                                          " jvm_heap_used=" (:heap-used-bytes jvm-mem)
-                                          " jvm_direct_buf_bytes=" (:direct-buffer-bytes jvm-mem)
-                                          " jvm_direct_buf_count=" (:direct-buffer-count jvm-mem)
-                                          "\n")])
-
-                              (= path "/connz")
-                              (let [conn-diag (mesh-conn-diagnostics-summary (when peer-conns @peer-conns)
-                                                                             (when agent-conns @agent-conns))]
-                                [200 (str (pr-str conn-diag) "\n")])
-
-                              (= path "/burnsz")
-                              (let [st (or (query-node-state shell-node 500) fallback-state)]
-                                [200 (str (pr-str (sm/extract-burn-window st)) "\n")])
-
-                              (= path "/accountz")
-                              (let [st (or (query-node-state shell-node 500) fallback-state)
-                                    query (.getQuery (.getRequestURI ^HttpExchange exchange))
-                                    pubkey (when query
-                                             (second (re-find #"(?:^|&)pubkey=([^&]+)" query)))
-                                    nonce (when query
-                                            (second (re-find #"(?:^|&)nonce=([^&]+)" query)))
-                                    include-escrows? (and query (str/includes? query "include-escrows=true"))
-                                    snap (when (and pubkey nonce identity (map? st))
-                                           (try
-                                             (build-validator-chain-state-snapshot st identity pubkey nonce)
-                                             (catch Exception _ nil)))
-                                    resp (cond
-                                           pubkey
-                                           (cond-> {:pubkey pubkey
-                                                    :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
-                                                    :spendable (sm/spendable-balance st pubkey)
-                                                    :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
-                                             snap (assoc :snapshot snap))
-
-                                           include-escrows?
-                                           {:accounts (into {} (map (fn [[k v]] [k (into {} v)]) (:ledger st)))
-                                            :escrows (into {} (map (fn [[k v]] [k (into {} v)])
-                                                                   (cell-shadow/all-escrows st)))
-                                            :failed-receipts-count (schema/long0 (:failed-receipts-count st))
-                                            :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                                            :epoch (schema/long0 (:epoch st))
-                                            :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))}
-
-                                           :else
-                                           {:accounts (into {} (map (fn [[k v]] [k (into {} v)]) (:ledger st)))
-                                            :finalized-epoch (schema/long0 (:last-executed-finalized-epoch st))})]
-                                [200 (str (pr-str resp) "\n")])
-
-                              :else
-                              [404 "not found\n"])
+        (let [uri (.getRequestURI ^HttpExchange exchange)
+              [status body]
+              (case (.getPath uri)
+                "/healthz" [200 "ok\n"]
+                "/statusz"
+                (let [st (cur-st)
+                      connected (if (= transport :in-memory)
+                                  (max 0 (dec (count (:in-memory-bus @in-mem-bus))))
+                                  (count (filter #(some? (conn-channel-id (val %))) (when peer-conns @peer-conns))))
+                      {:keys [heap-used-bytes direct-buffer-bytes direct-buffer-count]} (sample-jvm-memory-telemetry)]
+                  [200 (str (str/trim-newline (render-statusz st connected total-peers (cur-diag)))
+                            " jvm_heap_used=" heap-used-bytes
+                            " jvm_direct_buf_bytes=" direct-buffer-bytes
+                            " jvm_direct_buf_count=" direct-buffer-count "\n")])
+                "/connz" [200 (str (pr-str (cur-diag)) "\n")]
+                "/burnsz" [200 (str (pr-str (sm/extract-burn-window (cur-st))) "\n")]
+                "/accountz"
+                (let [st (cur-st)
+                      q (.getQuery uri)
+                      pubkey (when q (second (re-find #"(?:^|&)pubkey=([^&]+)" q)))
+                      nonce (when q (second (re-find #"(?:^|&)nonce=([^&]+)" q)))
+                      fin-ep (schema/long0 (:last-executed-finalized-epoch st))
+                      snap (when (and pubkey nonce identity (map? st))
+                             (try (build-validator-chain-state-snapshot st identity pubkey nonce) (catch Exception _ nil)))
+                      resp (cond
+                             pubkey
+                             (cond-> {:pubkey pubkey :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
+                                      :spendable (sm/spendable-balance st pubkey) :finalized-epoch fin-ep}
+                               snap (assoc :snapshot snap))
+                             (and q (str/includes? q "include-escrows=true"))
+                             {:accounts (into-maps (:ledger st)) :escrows (into-maps (cell-shadow/all-escrows st))
+                              :failed-receipts-count (schema/long0 (:failed-receipts-count st))
+                              :pending-receipts-count (long (count (or (:pending-receipts st) [])))
+                              :epoch (schema/long0 (:epoch st)) :finalized-epoch fin-ep}
+                             :else {:accounts (into-maps (:ledger st)) :finalized-epoch fin-ep})]
+                  [200 (str (pr-str resp) "\n")])
+                [404 "not found\n"])
               resp-bytes (.getBytes ^String body StandardCharsets/UTF_8)]
           (.set (.getResponseHeaders ^HttpExchange exchange) "Content-Type" "text/plain; charset=utf-8")
           (.sendResponseHeaders ^HttpExchange exchange status (alength resp-bytes))
@@ -886,29 +782,18 @@
                            :ice-pwd (:pwd local-ice)
                            :fingerprint local-fp
                            :setup setup}
+         dc-keys [:running :state-atom :channel :selector :loop-future :remote-addr :callbacks]
          dc-root-atom (server-shared/init-atom-cursor!
                        jvm-mesh-runtime-atom
                        [:dc-instances (java.util.UUID/randomUUID)]
-                       {:running false
-                        :state-atom nil
-                        :channel nil
-                        :selector nil
-                        :loop-future nil
-                        :remote-addr nil
-                        :callbacks nil})
-         cur #(server-shared/make-atom-cursor dc-root-atom [%])]
-     {:opts opts
-      :cert-data cert-data
-      :ice-creds local-ice
-      :local-sdp-params local-sdp-params
-      :running (cur :running)
-      :state-atom (cur :state-atom)
-      :channel (cur :channel)
-      :selector (cur :selector)
-      :loop-future (cur :loop-future)
-      :remote-addr (cur :remote-addr)
-      :shared-channel? false
-      :callbacks (cur :callbacks)})))
+                       (assoc (zipmap dc-keys (repeat nil)) :running false))]
+     (into {:opts opts
+            :cert-data cert-data
+            :ice-creds local-ice
+            :local-sdp-params local-sdp-params
+            :shared-channel? false}
+           (map (fn [k] [k (server-shared/make-atom-cursor dc-root-atom [k])]))
+           dc-keys))))
 
 (defn send-peer-keepalives!
   "Sends a keepalive frame to each connected peer DataChannel."
@@ -1234,39 +1119,27 @@
     pol))
 
 (defn- init-agent-listener!
-  "Starts agent ingress listener when enabled.
-   Sanitizes incoming agent messages using unwrap-authenticated-agent-event."
-  [config identity shell-node transport agent-conns peer-ice-pwds]
+  "Starts UDP or TCP (RFC 4571) agent ingress listener when enabled."
+  [config identity shell-node transport agent-conns peer-ice-pwds tcp?]
   (when (and (= transport :datachannel)
              (get-in config [:cluster :listen-agents?] false))
-    (ensure-jvm-defense-state! config)
-    (let [port (int (get-in config [:cluster :agent-port] 5010))
-          cookie-fn (server-shared/make-pre-auth-cookie-callback
-                     {:defense-atom jvm-mesh-runtime-atom
-                      :active-conns-fn #(if agent-conns (core-mesh/live-agent-conns-count @agent-conns) 0)
-                      :on-diagnose! #(log-mesh-error (str "pre-auth-cookie: " (pr-str %)) nil)})
-          listen-opts {:port port
-                       :cert-data (:cert-data identity)
-                       :ice-creds (:ice-creds identity)
-                       :peer-ice-pwds peer-ice-pwds
-                       :pre-auth-cookie-fn cookie-fn}]
-      (api/listen! listen-opts
-                   {:on-connection (make-agent-connection-handler shell-node agent-conns peer-ice-pwds identity)}))))
-
-(defn- init-agent-tcp-listener!
-  "Starts TCP agent ingress listener when enabled (RFC 4571 framing)."
-  [config identity shell-node transport agent-conns peer-ice-pwds]
-  (when (and (= transport :datachannel)
-             (get-in config [:cluster :listen-agents?] false))
-    (let [port (int (or (get-in config [:cluster :agent-tcp-port])
-                        (get-in config [:cluster :agent-port])
-                        5010))
-          listen-opts {:port port
-                       :cert-data (:cert-data identity)
-                       :ice-creds (:ice-creds identity)
-                       :peer-ice-pwds peer-ice-pwds}]
-      (api/listen-tcp! listen-opts
-                       {:on-connection (make-agent-connection-handler shell-node agent-conns peer-ice-pwds identity)}))))
+    (let [base {:port (int (or (when tcp? (get-in config [:cluster :agent-tcp-port]))
+                               (get-in config [:cluster :agent-port]) 5010))
+                :cert-data (:cert-data identity)
+                :ice-creds (:ice-creds identity)
+                :peer-ice-pwds peer-ice-pwds}
+          cb {:on-connection (make-agent-connection-handler shell-node agent-conns peer-ice-pwds identity)}]
+      (if tcp?
+        (api/listen-tcp! base cb)
+        (do
+          (ensure-jvm-defense-state! config)
+          (api/listen!
+           (assoc base :pre-auth-cookie-fn
+                  (server-shared/make-pre-auth-cookie-callback
+                   {:defense-atom jvm-mesh-runtime-atom
+                    :active-conns-fn #(if agent-conns (core-mesh/live-agent-conns-count @agent-conns) 0)
+                    :on-diagnose! #(log-mesh-error (str "pre-auth-cookie: " (pr-str %)) nil)}))
+           cb))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Transparent Go-Loop Shell Node (Inlined from bitecho.shell.core)
@@ -1285,26 +1158,62 @@
     :diagnose default-mesh-conn-diagnose!}
    {:default-handler #(async/put! (if (is-network-command? %) net-out events-in) %)}))
 
+(defn- voted-floor-path
+  [state-dir node-id]
+  (str (io/file state-dir (str "voted-floor-" (snap/sanitize-node-id node-id) ".fressian"))))
+
+(defn- persist-voted-floor!
+  [state-dir node-id floor-epochs new-state]
+  (try
+    (let [payload (merge {:epoch (long (reduce max 0 (conj floor-epochs (or (:epoch new-state) 0))))
+                          :voted-epochs floor-epochs}
+                         (select-keys new-state [:voted-epoch :locked-epoch]))
+          san (bip048-rt/sanitize-persist-durable payload)]
+      (cond
+        (not (:ok? san)) {:ok? false :error (or (:code san) :voted-floor-sanitize-failed)}
+        (false? (:ok? (jvm-shell/write-atomic-fsync! (voted-floor-path state-dir node-id)
+                                                     (fressian/encode-canonical (:durable san)))))
+        {:ok? false :error :parent-dir-fsync-failed}
+        :else {:ok? true}))
+    (catch Throwable t
+      {:ok? false :error (or (.getMessage ^Throwable t) (str (class t)))})))
+
 (defn- persist-snapshot-step!
   [writer-st state-to-save snapshot-filename {:keys [node-id state-dir keep-epochs min-keep]}]
   (try
     (if (and node-id state-dir)
-      (let [ep (long (or (:last-executed-finalized-epoch state-to-save) (:epoch state-to-save) 0))
-            [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload state-to-save :node-id node-id})]
-        (reduce (fn [[wst ok-res] {:keys [effect payload epoch generation]}]
-                  (if (= :write-snapshot effect)
-                    (let [wres (save-epoch-snapshot!
-                                state-dir node-id payload
-                                {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
-                                 :min-keep (or min-keep snap/default-min-keep)})
-                          ev (merge {:generation generation :epoch epoch}
-                                    (if (:ok? wres)
-                                      {:type :write-succeeded :filename (:filename wres)}
-                                      {:type :write-failed :error (:error wres)}))]
-                      [(first (snap/transition-writer wst ev))
-                       (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})])
-                    [wst ok-res]))
-                [st1 {:ok? true}] effs1))
+      (let [ep (schema/long0 (or (:last-executed-finalized-epoch state-to-save) (:epoch state-to-save)))
+            diag! #(default-mesh-conn-diagnose! (assoc % :fx/type :fx/diagnose))
+            [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload state-to-save :node-id node-id})
+            [wst res wrote?]
+            (reduce
+             (fn [[wst ok-res wrote?] eff]
+               (cond
+                 (and (= :fx/persist (:fx/type eff)) (= :write-snapshot (:op eff)))
+                 (let [{:keys [payload epoch generation]} eff
+                       wres (save-epoch-snapshot!
+                             state-dir node-id payload
+                             {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
+                              :min-keep (or min-keep snap/default-min-keep)})
+                       ev (assoc (if (:ok? wres)
+                                   {:type :write-succeeded :filename (:filename wres)}
+                                   {:type :write-failed :error (:error wres)})
+                                 :generation generation :epoch epoch)]
+                   (when-not (:ok? wres) (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
+                   [(first (snap/transition-writer wst ev))
+                    (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})
+                    (or wrote? (boolean (:ok? wres)))])
+                 (= :fx/diagnose (:fx/type eff))
+                 (do (default-mesh-conn-diagnose! eff) [wst ok-res wrote?])
+                 :else
+                 (do (diag! {:reason :unrecognized-snapshot-effect :effect-type (:fx/type eff) :effect-op (:op eff) :epoch ep :node-id node-id})
+                     [wst {:ok? false :error :no-snapshot-effect-executed} wrote?])))
+             [st1 {:ok? true} false]
+             effs1)]
+        (if (and (:ok? res) (not wrote?))
+          (do (diag! {:reason :no-snapshot-effect-executed :epoch ep :node-id node-id})
+              [wst {:ok? false :error :no-snapshot-effect-executed}])
+          [wst res]))
       (let [r (save-state-to-disk snapshot-filename state-to-save)]
         [writer-st (if (false? (:ok? r)) {:ok? false :error (or (:error r) :snapshot-write-failed)} {:ok? true})]))
     (catch Throwable t
@@ -1340,24 +1249,22 @@
    (let [persist? (get opts :persist? true)
          persist-every? (get opts :persist-every-event? false)
          state-atom (atom initial-state)
-         events-in (async/chan 8192)
-         network-in (async/chan 8192)
-         net-out (async/chan 8192)
-         app-out (async/chan 8192)
+         [events-in network-in net-out app-out] (repeatedly 4 #(async/chan 8192))
          persist-ch (when persist? (async/chan 2))
          persist-done-ch (when persist? (start-persistence-worker! persist-ch snapshot-filename opts))
          stop-ch (async/chan)
          set-st! #(do (reset! state-atom %) %)]
      (async/go-loop [state initial-state
-                     kst (kernel/init-kernel-state {:chain initial-state})]
+                     kst (kernel/init-kernel-state {:chain initial-state})
+                     voted-floor (set (or (:voted-epochs initial-state) #{}))]
        (let [[val port] (async/alts! [events-in network-in stop-ch])]
          (cond
            (= port stop-ch) nil
-           (nil? val) (recur state kst)
+           (nil? val) (recur state kst voted-floor)
            (and (= port network-in) (not (valid-network-event? val)))
-           (recur (set-st! (update state :dropped-network-events-count inc0)) kst)
+           (recur (set-st! (update state :dropped-network-events-count inc0)) kst voted-floor)
            (and (= port events-in) (= (:type val) :query-state))
-           (do (async/put! (:reply-chan val) state) (recur state kst))
+           (do (async/put! (:reply-chan val) state) (recur state kst voted-floor))
            :else
            (let [res (try
                        (kernel/step-chain-event (assoc-in kst [:durable :chain] state) val
@@ -1367,25 +1274,46 @@
              (if-let [t (:exception res)]
                (recur (set-st! (-> state (update :event-errors-count inc0)
                                    (assoc :last-event-error (or (.getMessage ^Throwable t) (str (class t))))))
-                      kst)
+                      kst voted-floor)
                (let [{new-state :state commands :commands kst' :kernel} res
-                     has-vote? (boolean (some bip048-rt/vote-shaped-command? commands))
-                     need-persist? (and persist? (or persist-every? has-vote? (and (= port events-in) (= (:type val) :tick))))
-                     [pres stopped?] (if need-persist?
+                     v-cmds (when persist? (filterv bip048-rt/vote-shaped-command? commands))
+                     v-eps (keep bip048-rt/vote-command-epoch v-cmds)
+                     has-vote? (boolean (seq v-cmds))
+                     unioned (into voted-floor (concat (or (:voted-epochs new-state) #{}) v-eps))
+                     next-floor (if (> (count unioned) 1024) (set (take-last 1024 (sort unioned))) unioned)
+                     floor-changed? (or has-vote?
+                                        (not= next-floor voted-floor)
+                                        (not= (:voted-epoch state) (:voted-epoch new-state))
+                                        (not= (:locked-epoch state) (:locked-epoch new-state)))
+                     has-vf? (boolean (and (:node-id opts) (:state-dir opts)))
+                     vf-res (if (and persist? floor-changed? has-vf?)
+                              (let [r (persist-voted-floor! (:state-dir opts) (:node-id opts) next-floor new-state)]
+                                (when-not (:ok? r)
+                                  (default-mesh-conn-diagnose!
+                                   {:fx/type :fx/diagnose :reason :sc4-vote-persist-failed :error (:error r)}))
+                                r)
+                              {:ok? true})
+                     need-persist? (and persist? (:ok? vf-res)
+                                        (or persist-every?
+                                            (and has-vote? (not has-vf?))
+                                            (and (= port events-in) (= (:type val) :tick))))
+                     [pres stopped?] (cond
+                                       (not (:ok? vf-res)) [vf-res false]
+                                       need-persist?
                                        (let [ack-ch (async/chan 1)
                                              _ (async/>! persist-ch {::persist-state new-state ::ack-ch ack-ch})
                                              [r p] (async/alts! [ack-ch stop-ch])]
                                          [r (= p stop-ch)])
-                                       [{:ok? true} false])]
+                                       :else [{:ok? true} false])]
                  (when-not stopped?
                    (if (:ok? pres)
                      (do (set-st! new-state)
                          (dispatch-commands! commands app-out net-out events-in (:node-pubkey new-state))
-                         (recur new-state (update kst' :durable dissoc :chain)))
+                         (recur new-state (update kst' :durable dissoc :chain) next-floor))
                      (let [err (or (:error pres) :persist-failed)]
                        (recur (set-st! (-> state (update :persist-errors-count inc0) (assoc :last-persist-error err)
                                            (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))
-                              kst))))))))))
+                              kst voted-floor))))))))))
      {:events-in events-in :network-in network-in :net-out net-out :app-out app-out
       :persist-ch persist-ch :persist-done-ch persist-done-ch :stop-ch stop-ch :state-atom state-atom})))
 
@@ -1393,7 +1321,7 @@
   "Gracefully stops a running shell node."
   [node]
   (async/put! (:stop-ch node) true)
-  (doseq [k [:events-in :network-in :net-out :app-out]] (async/close! (get node k)))
+  (doseq [k [:events-in :network-in :net-out :app-out]] (async/close! (k node)))
   (when-let [pch (:persist-ch node)]
     (when-let [st-atom (:state-atom node)]
       (async/put! pch @st-atom))
@@ -1406,13 +1334,11 @@
   [mesh-node]
   (when-let [^HttpServer srv (:http-server mesh-node)] (try (.stop srv 0) (catch Exception _ nil)))
   (when-let [^java.util.concurrent.ExecutorService exec (:ticker-executor mesh-node)] (try (.shutdownNow exec) (catch Exception _ nil)))
-  (doseq [k [:agent-listener :agent-tcp-listener]]
-    (when-let [l (get mesh-node k)] (safe-close-dc! l)))
+  (doseq [k [:agent-listener :agent-tcp-listener]] (when-let [l (k mesh-node)] (safe-close-dc! l)))
   (doseq [k [:peer-conns :agent-conns]]
-    (when-let [cs (get mesh-node k)]
-      (doseq [[ck _] @cs] (apply-mesh-conn-event! cs ck {:type :shutdown}))))
+    (when-let [cs (k mesh-node)] (doseq [ck (keys @cs)] (apply-mesh-conn-event! cs ck {:type :shutdown}))))
   (when-let [psw (:peer-snapshot-waiters mesh-node)]
-    (doseq [[_ p] @psw] (try (deliver p nil) (catch Exception _ nil)))
+    (doseq [p (vals @psw)] (try (deliver p nil) (catch Exception _ nil)))
     (reset! psw {}))
   (when-let [pwds (:peer-ice-pwds mesh-node)] (reset! pwds {:order []}))
   (swap! jvm-mesh-runtime-atom assoc :peer-mesh-chunk-handlers {})
@@ -1433,16 +1359,24 @@
          state-dir (or (:state-dir config) "data")
          identity (or (:identity opts) (identity/load-or-create-node-identity! state-dir node-id))
          transport (or (:transport opts) (:transport config) :datachannel)
+         persist? (get opts :persist? true)
          state-subdir (str (io/file state-dir "state"))
          legacy-snap-name (str "snapshot-" (snap/sanitize-node-id node-id) ".edn")
-         snapshot-file (str (io/file state-subdir legacy-snap-name))
+         loaded-floor (when persist?
+                        (try
+                          (jvm-shell/load-durable-state (voted-floor-path state-subdir node-id))
+                          (catch Throwable t
+                            (default-mesh-conn-diagnose!
+                             {:fx/type :fx/diagnose :reason :sc4-vote-floor-corrupt-halt :error (or (.getMessage t) (str t))})
+                            (throw t))))
          loaded-state (or (when-let [f (:snapshot-file opts)] (load-state-from-disk f))
                           (load-latest-epoch-snapshot state-subdir node-id legacy-snap-name))
-         initial-state (if loaded-state
-                         (rebind-restored-state loaded-state config identity)
-                         (build-initial-node-state config identity))
-         shell-node (start-node initial-state snapshot-file
-                                {:persist? (get opts :persist? true)
+         initial-state (cond-> (if loaded-state
+                                 (rebind-restored-state loaded-state config identity)
+                                 (build-initial-node-state config identity))
+                         loaded-floor (bip048-rt/merge-voted-floor-into-state loaded-floor))
+         shell-node (start-node initial-state (str (io/file state-subdir legacy-snap-name))
+                                {:persist? persist?
                                  :node-id node-id
                                  :state-dir state-subdir
                                  :keep-epochs (or (:snapshot-keep-epochs config) snap/default-keep-epochs)
@@ -1458,17 +1392,11 @@
                           :cas-retry (state-root/init-cas-retry-window)
                           :state-root nil})
          cur #(server-shared/make-atom-cursor mesh-root-atom [%])
-         peer-conns (cur :peer-conns)
-         agent-conns (cur :agent-conns)
-         peer-ice-pwds (cur :peer-ice-pwds)
-         peer-snapshot-waiters (cur :peer-snapshot-waiters)
-         ledger-sync-atom (cur :ledger-sync)
-         cas-retry-atom (cur :cas-retry)
+         [peer-conns agent-conns peer-ice-pwds peer-snapshot-waiters ledger-sync-atom cas-retry-atom]
+         (mapv cur [:peer-conns :agent-conns :peer-ice-pwds :peer-snapshot-waiters :ledger-sync :cas-retry])
          state-root-atom (server-shared/init-atom-cursor!
-                          mesh-root-atom
-                          [:state-root]
-                          (reduce (fn [r spec]
-                                    (first (state-root/register-resource-registry r spec)))
+                          mesh-root-atom [:state-root]
+                          (reduce #(first (state-root/register-resource-registry %1 %2))
                                   (state-root/register-persistence-sanitizer
                                    (state-root/init-state-root {:node-id node-id :runtime :jvm-mesh})
                                    strip-unserializable-state)
@@ -1477,61 +1405,39 @@
                                                :registry/reaper rp :registry/destroy! d})]
                                     [(reg :shell/mesh-agent-conns state-root/default-max-agent-conns :oldest-idle
                                           {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
-                                          (fn [conn] (when-let [n (:node conn)] (safe-close-dc! n))))
+                                          #(when-let [n (:node %)] (safe-close-dc! n)))
                                      (reg :shell/mesh-peer-ice-pwds 512 :fifo {:on-insert-evict true}
-                                          (fn [x]
-                                            (when-let [u (if (map? x) (:ufrag x) x)]
-                                              (record-mesh-cas-swap!
-                                               cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
-                                               #(server-shared/dissoc-peer-ice-pwd % u)))))
+                                          #(when-let [u (if (map? %) (:ufrag %) %)]
+                                             (record-mesh-cas-swap!
+                                              cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
+                                              (fn [m] (server-shared/dissoc-peer-ice-pwd m u)))))
                                      (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
-                                          (fn [p] (when p (try (deliver p nil) (catch Exception _ nil)))))
+                                          #(when % (try (deliver % nil) (catch Exception _ nil))))
                                      (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
-                                          (fn [k] (swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc k)))])))
-         cluster-cfg (get config :cluster {})
-         nodes-cfg (get cluster-cfg :nodes {})
-         sorted-ids (vec (sort-by name (keys nodes-cfg)))
-         node-idx (into {} (map-indexed (fn [i k] [k i]) sorted-ids))
-         ctx {:node-id node-id
-              :config config
-              :identity identity
-              :transport transport
-              :shell-node shell-node
-              :state-root-atom state-root-atom
-              :cas-retry-atom cas-retry-atom
-              :peer-conns peer-conns
-              :agent-conns agent-conns
-              :peer-ice-pwds peer-ice-pwds
-              :peer-snapshot-waiters peer-snapshot-waiters
-              :ledger-sync-atom ledger-sync-atom
-              :in-mem-bus jvm-mesh-runtime-atom
-              :node-idx node-idx
-              :nodes-cfg nodes-cfg}]
+                                          #(swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc %))])))
+         nodes-cfg (get-in config [:cluster :nodes] {})
+         node-idx (into {} (map-indexed (fn [i k] [k i]) (sort-by name (keys nodes-cfg))))
+         ctx {:node-id node-id :config config :identity identity :transport transport
+              :shell-node shell-node :state-root-atom state-root-atom :cas-retry-atom cas-retry-atom
+              :peer-conns peer-conns :agent-conns agent-conns :peer-ice-pwds peer-ice-pwds
+              :peer-snapshot-waiters peer-snapshot-waiters :ledger-sync-atom ledger-sync-atom
+              :in-mem-bus jvm-mesh-runtime-atom :node-idx node-idx :nodes-cfg nodes-cfg}]
      (if (= transport :in-memory)
        (swap! jvm-mesh-runtime-atom assoc-in [:in-memory-bus (:pubkey-hex identity)] {:node-id node-id :network-in (:network-in shell-node)})
        (doseq [[pid pcfg] nodes-cfg :when (not= pid node-id)]
-         (try
-           (init-datachannel-peer! ctx pid pcfg)
-           (catch Exception e
-             (log-mesh-error (str "Failed to initialize peer " pid) e)))))
+         (try (init-datachannel-peer! ctx pid pcfg)
+              (catch Exception e (log-mesh-error (str "Failed to initialize peer " pid) e)))))
      (start-net-out-loop! ctx)
-     (let [tick-interval (or (get-in config [:protocol :tick-interval-ms])
-                             (get-in initial-state [:config :tick-interval-ms])
-                             (:tick-interval-ms config/devnet-config)
-                             10000)
-           ticker (start-ticker! ctx tick-interval)
-           agent-listener (init-agent-listener! config identity shell-node transport agent-conns peer-ice-pwds)
-           agent-tcp-listener (init-agent-tcp-listener! config identity shell-node transport agent-conns peer-ice-pwds)
-           http-server (start-http-server! (get config :http {})
-                                           ctx
-                                           (count (disj (set (keys nodes-cfg)) node-id))
-                                           initial-state)
-           node-map (merge (dissoc ctx :ledger-sync-atom :in-mem-bus :node-idx :nodes-cfg)
+     (let [node-map (merge (dissoc ctx :ledger-sync-atom :in-mem-bus :node-idx :nodes-cfg)
                            {:state-atom (:state-atom shell-node)
-                            :http-server http-server
-                            :ticker-executor ticker
-                            :agent-listener agent-listener
-                            :agent-tcp-listener agent-tcp-listener})]
+                            :http-server (start-http-server! (get config :http {}) ctx
+                                                             (count (disj (set (keys nodes-cfg)) node-id))
+                                                             initial-state)
+                            :ticker-executor (start-ticker! ctx (or (get-in config [:protocol :tick-interval-ms])
+                                                                    (get-in initial-state [:config :tick-interval-ms])
+                                                                    (:tick-interval-ms config/devnet-config) 10000))
+                            :agent-listener (init-agent-listener! config identity shell-node transport agent-conns peer-ice-pwds false)
+                            :agent-tcp-listener (init-agent-listener! config identity shell-node transport agent-conns peer-ice-pwds true)})]
        (assoc node-map :stop! #(stop-mesh-node! node-map))))))
 
 ;; =============================================================================
@@ -1542,27 +1448,26 @@
 ;; Key Extraction Helpers (SPKI 44B / PKCS#8 48B -> Raw 32B)
 ;; =============================================================================
 
+(defn- extract-ed25519-key32
+  ^bytes [k der-len off label]
+  (let [bs (if (string? k) (fressian/hex->bytes k) k)
+        n (fressian/count-bytes bs)]
+    (cond
+      (= n 32) bs
+      (= n der-len) (mc/slice-bytes bs off 32)
+      :else (throw (ex-info (str "Unsupported Ed25519 " label " key length") {:length n})))))
+
 (defn extract-ed25519-seed32
   "Extracts the raw 32-byte Ed25519 seed from a 48-byte PKCS#8 DER private key
    (or returns a 32-byte raw seed directly)."
   ^bytes [priv-bytes]
-  (let [bs (if (string? priv-bytes) (fressian/hex->bytes priv-bytes) priv-bytes)
-        n (fressian/count-bytes bs)]
-    (cond
-      (= n 32) bs
-      (= n 48) (mc/slice-bytes bs 16 32)
-      :else (throw (ex-info "Unsupported Ed25519 private key length" {:length n})))))
+  (extract-ed25519-key32 priv-bytes 48 16 "private"))
 
 (defn extract-ed25519-pub32
   "Extracts the raw 32-byte Ed25519 public key from a 44-byte X.509 SPKI DER public key
    (or returns a 32-byte raw public key directly)."
   ^bytes [pub-bytes]
-  (let [bs (if (string? pub-bytes) (fressian/hex->bytes pub-bytes) pub-bytes)
-        n (fressian/count-bytes bs)]
-    (cond
-      (= n 32) bs
-      (= n 44) (mc/slice-bytes bs 12 32)
-      :else (throw (ex-info "Unsupported Ed25519 public key length" {:length n})))))
+  (extract-ed25519-key32 pub-bytes 44 12 "public"))
 
 ;; =============================================================================
 ;; BIP-A Rolodex Signing & Verification
@@ -1571,17 +1476,13 @@
 (defn sign-rolodex-entry
   "Signs a Rolodex entry under domain tag \"bitecho/rolodex/v1\", returning hex signature."
   [ed25519-priv entry]
-  (let [msg (rolodex/entry-signing-bytes entry)]
-    (fressian/bytes->hex (crypto/sign ed25519-priv msg))))
+  (fressian/bytes->hex (crypto/sign ed25519-priv (rolodex/entry-signing-bytes entry))))
 
 (defn verify-rolodex-entry
   "Verifies a Rolodex entry's Ed25519 signature under domain tag \"bitecho/rolodex/v1\"."
   [ed25519-pub entry sig-hex-or-bytes]
-  (let [msg (rolodex/entry-signing-bytes entry)
-        sig (if (string? sig-hex-or-bytes)
-              (fressian/hex->bytes sig-hex-or-bytes)
-              sig-hex-or-bytes)]
-    (boolean (crypto/verify ed25519-pub msg sig))))
+  (boolean (crypto/verify ed25519-pub (rolodex/entry-signing-bytes entry)
+                          (if (string? sig-hex-or-bytes) (fressian/hex->bytes sig-hex-or-bytes) sig-hex-or-bytes))))
 
 ;; =============================================================================
 ;; BIP-C Genesis Signature & HKDF-SHA-256 + AES-256-GCM Memory Chain
@@ -1591,68 +1492,47 @@
   "Produces the 64-byte RFC 8032 Ed25519 signature over
    \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
   ^bytes [ed25519-priv ed25519-pub]
-  (let [pub32 (extract-ed25519-pub32 ed25519-pub)
-        msg (memory-chain/genesis-message-bytes pub32)]
-    (crypto/sign ed25519-priv msg)))
+  (crypto/sign ed25519-priv (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub))))
 
 (defn verify-genesis-memory
   "Verifies the 64-byte RFC 8032 Ed25519 genesis signature over
    \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
   [ed25519-pub sig-bytes]
-  (let [pub32 (extract-ed25519-pub32 ed25519-pub)
-        sig (if (string? sig-bytes) (fressian/hex->bytes sig-bytes) sig-bytes)
-        msg (memory-chain/genesis-message-bytes pub32)]
+  (let [sig (if (string? sig-bytes) (fressian/hex->bytes sig-bytes) sig-bytes)]
     (boolean (and (= 64 (fressian/count-bytes sig))
-                  (crypto/verify ed25519-pub msg sig)))))
+                  (crypto/verify ed25519-pub (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub)) sig)))))
 
 (defn derive-aead-key
   "Derives 32-byte AES-256-GCM key via HKDF-SHA-256 over Ed25519 seed
    with info = \"bitecho/memento/aead/v1\"."
   ^bytes [ed25519-priv-or-seed]
-  (let [seed32 (extract-ed25519-seed32 ed25519-priv-or-seed)]
-    (sealed/hkdf-sha256 seed32 nil (memory-chain/aead-key-info) 32)))
+  (sealed/hkdf-sha256 (extract-ed25519-seed32 ed25519-priv-or-seed) nil (memory-chain/aead-key-info) 32))
 
 (defn derive-nonce
   "Derives 12-byte AES-256-GCM nonce via HKDF-SHA-256 over Ed25519 seed
    with info = \"bitecho/memento/nonce/v1\" || be64(seq)."
   ^bytes [ed25519-priv-or-seed seq-num]
-  (let [seed32 (extract-ed25519-seed32 ed25519-priv-or-seed)]
-    (sealed/hkdf-sha256 seed32 nil (memory-chain/nonce-info seq-num) 12)))
+  (sealed/hkdf-sha256 (extract-ed25519-seed32 ed25519-priv-or-seed) nil (memory-chain/nonce-info seq-num) 12))
 
 (defn seal-memory-frame
   "Encrypts plaintext-bytes with AES-256-GCM using HKDF-derived key & nonce and canonical AAD,
    frames as be64(seq) || raw32(prev-cid) || be32(len) || ciphertext, and computes CID.
    Never returns key or seed bytes."
   [ed25519-priv seq-num prev-cid-hex plaintext-bytes]
-  (let [k (derive-aead-key ed25519-priv)
-        nonce (derive-nonce ed25519-priv seq-num)
-        aad (memory-chain/aad-bytes seq-num prev-cid-hex)
-        ct (sealed/aes-gcm-seal k nonce plaintext-bytes aad)
-        frame (memory-chain/encode-frame seq-num prev-cid-hex ct)
-        cid (memory-chain/frame-cid frame)]
-    {:seq seq-num
-     :prev-cid prev-cid-hex
-     :cid cid
-     :frame-bytes frame
-     :ciphertext-len (fressian/count-bytes ct)}))
+  (let [ct (sealed/aes-gcm-seal (derive-aead-key ed25519-priv) (derive-nonce ed25519-priv seq-num)
+                                plaintext-bytes (memory-chain/aad-bytes seq-num prev-cid-hex))
+        frame (memory-chain/encode-frame seq-num prev-cid-hex ct)]
+    {:seq seq-num :prev-cid prev-cid-hex :cid (memory-chain/frame-cid frame)
+     :frame-bytes frame :ciphertext-len (fressian/count-bytes ct)}))
 
 (defn open-memory-frame
   "Decodes canonical frame (enforcing 256 KiB pre-decode ceiling) and decrypts with AES-256-GCM.
    Returns {:ok? true :seq :prev-cid :cid :plaintext} or {:ok? false :code ...}."
   [ed25519-priv frame-bytes]
-  (let [decoded (memory-chain/decode-frame frame-bytes)]
-    (if-not (:ok? decoded)
+  (let [{:keys [ok? seq prev-cid cid ciphertext] :as decoded} (memory-chain/decode-frame frame-bytes)]
+    (if-not ok?
       decoded
-      (let [seq-num (:seq decoded)
-            prev-cid (:prev-cid decoded)
-            k (derive-aead-key ed25519-priv)
-            nonce (derive-nonce ed25519-priv seq-num)
-            aad (memory-chain/aad-bytes seq-num prev-cid)
-            pt (sealed/aes-gcm-open k nonce (:ciphertext decoded) aad)]
-        (if (nil? pt)
-          {:ok? false :code :aead-tag-failure :cid (:cid decoded)}
-          {:ok? true
-           :seq seq-num
-           :prev-cid prev-cid
-           :cid (:cid decoded)
-           :plaintext pt})))))
+      (if-let [pt (sealed/aes-gcm-open (derive-aead-key ed25519-priv) (derive-nonce ed25519-priv seq)
+                                       ciphertext (memory-chain/aad-bytes seq prev-cid))]
+        {:ok? true :seq seq :prev-cid prev-cid :cid cid :plaintext pt}
+        {:ok? false :code :aead-tag-failure :cid cid}))))

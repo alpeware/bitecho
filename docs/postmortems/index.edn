@@ -1,5 +1,5 @@
 {:schema :bitecho/postmortem-index-v1
- :updated-at "2026-11-24"
+ :updated-at "2026-12-28"
  :incidents [{:incident-id "INC-2026-11-22-ns1"
               :severity :sev-2
               :bip-id "BIP-018"
@@ -17,4 +17,9 @@
               :bip-id "BIP-025"
               :edn-path "docs/postmortems/INC-2026-11-24-ns1-event-loop-wedge.edn"
               :md-path "docs/postmortems/INC-2026-11-24-ns1-event-loop-wedge.md"
-              :rendered-bip-cid "83984cf37d31b232dfad10429395a5a061aaadaa76c304509117a92524d936cc"}]}
+              :rendered-bip-cid "83984cf37d31b232dfad10429395a5a061aaadaa76c304509117a92524d936cc"}
+             {:incident-id "INC-2026-12-28-jvm-snapshot-barrier-noop"
+              :severity :sev-1
+              :bip-id "BIP-060"
+              :edn-path "docs/postmortems/INC-2026-12-28-jvm-snapshot-barrier-noop.edn"
+              :md-path "docs/postmortems/INC-2026-12-28-jvm-snapshot-barrier-noop.md"}]}

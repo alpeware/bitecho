@@ -1,0 +1,36 @@
+{:schema :bitecho/incident-postmortem-v1
+ :incident-id "INC-2026-12-28-jvm-snapshot-barrier-noop"
+ :severity :sev-1
+ :window-utc "2026-12-28T00:00:00Z/2026-12-28T23:59:59Z"
+ :introduced-commit "f2696019"
+ :discovered-by ["Gap Analysis #3" "Axiom (3450)" "Nexus (3057)" "Lumen (1011)" "Vector (2283)"]
+ :affected-nodes []
+ :healthy-nodes ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "node1" "node2" "node3"]
+ :slo-breakdown {:consensus-finality {:target-pct 99.9999
+                                      :finality-halt-sec 0.0
+                                      :six-nines-met? true}
+                 :live-devnet-fleet {:affected-validators 0
+                                     :total-validators 6
+                                     :runtime "nodejs-full-node"}}
+ :hypotheses [{:claim "BIP-060 Wave 2B (f2696019) migrated snapshot/core.cljc to {:fx/type :fx/persist :op :write-snapshot} without updating shell/mesh.clj's (= :write-snapshot effect) consumer"
+               :status :verified}
+              {:claim "Fail-open reduce in persist-snapshot-step! returned {:ok? true} without writing epoch snapshots and left writer-st wedged in :writing"
+               :status :verified}
+              {:claim "Ratchet v2 checked static literal spelling rather than end-to-end effect execution (barrier-implies-durable)"
+               :status :verified}
+              {:claim "Live devnet validators suffered snapshot or voted-floor durability loss"
+               :status :falsified
+               :falsifier "0/6 live devnet validators affected; ns1..ns3 and node1..node3 run Node.js bitecho-full-node.cjs and were verified writing fresh epoch snapshots and voted-floor-*.fressian on disk"}]
+ :action-items [{:bip-id "BIP-060"
+                 :track :hotfix-c1
+                 :summary "Match canonical {:fx/type :fx/persist :op :write-snapshot} in shell/mesh.clj persist-snapshot-step! and fail closed with {:ok? false :error :no-snapshot-effect-executed} + counted :diagnose when no snapshot effect executes"
+                 :invariant-test "bitecho.shell.mesh-test/prop-jvm-persist-snapshot-barrier-implies-durable"}
+                {:bip-id "BIP-060"
+                 :track :hotfix-c1-voted-floor
+                 :summary "Add atomic voted-floor-<node-id>.fressian persistence (FileChannel.force + ATOMIC_MOVE + parent-dir fsync) and fail-closed boot-load merge parity in shell/mesh.clj"
+                 :invariant-test "bitecho.shell.mesh-test/prop-jvm-persist-snapshot-barrier-implies-durable"}
+                {:bip-id "BIP-060"
+                 :track :ratchet-v3
+                 :summary "Adopt Ratchet v3 behavioral barrier-implies-durable verification alongside static effect-schema gates"
+                 :invariant-test "bitecho.shell.mesh-test/prop-jvm-persist-snapshot-barrier-implies-durable"}]
+ :evidence-cids []}
