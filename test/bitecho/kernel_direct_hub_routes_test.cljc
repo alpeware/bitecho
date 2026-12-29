@@ -9414,3 +9414,23 @@
                        (= snap (:value r-snap-std))
                        (true? (:ok? r-snap-lg))
                        (= snap (:value r-snap-lg))))))
+
+(defspec ^{:doc "BIP-062 Wave 3B: signed static bootstrap.txt Authority Principal Proof decodes cleanly in both bootstrap-codec and hub/federation."}
+  prop-bip062-wave3b-bootstrap-authority-principal-proof-decode 10
+  (prop/for-all [sig-a (gen/not-empty gen/string-alphanumeric)
+                 sig-b (gen/not-empty gen/string-alphanumeric)]
+                (let [proof {:principal-id "echp1test"
+                             :signer-alg :multisig-mldsa65
+                             :context :bootstrap
+                             :member-proofs [{:signer-alg :mldsa65 :principal-id "echp1m1" :sig sig-a}
+                                             {:signer-alg :mldsa65 :principal-id "echp1m2" :sig sig-b}]}
+                      pp-hex (fressian/bytes->hex (fressian/encode proof))
+                      pk "302a300506032b65700321007c2b695b77904a19a630b75ce53889a53963c0f85aa69e5276bb988a183b91b8"
+                      desc-txt (str "Network: devnet\nDomain: bitecho.org\n"
+                                    "Authority Pubkey: " pk "\nTreasury Public Key: " pk
+                                    "\nCustody Public Key: " pk "\nDirectory Authority Public Key: " pk
+                                    "\nAuthority Principal Proof: " pp-hex
+                                    "\nNode: node1 (local)\n  Cluster Address: 127.0.0.1:19999 (UDP DataChannel)\n  Agent Ingress: 127.0.0.1:19999 (UDP DataChannel)\n  Ed25519 Pubkey: " pk
+                                    "\n  DTLS Fingerprint: 95:09:40:3B:04:A0:B3:F5:88:26:51:CE:C9:A9:8E:0C:A1:15:92:8F:D5:7D:4A:11:A2:6C:3C:B0:0B:AB:0C:3B\n  ICE Credentials: ufrag=1ec0ae74 pwd=d928f1aac56a0d6e6fdda551\n")]
+                  (and (= proof (:principal-proof (boot-codec/parse-bootstrap-descriptor desc-txt)))
+                       (= proof (:principal-proof (hub-fed/parse-bootstrap-descriptor-pure desc-txt)))))))

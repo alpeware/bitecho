@@ -58,13 +58,13 @@
    :min-defspec-share 0.32869->0.32892; exact zero-slack ceilings for Wave 3). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 330961
+   :max-total-sexprs 330959
    :max-sexprs-per-cap 8072.3
-   :min-cljc-share 0.787823
+   :min-cljc-share 0.787822
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-062 Wave 3; zero slack)
-   :max-shell-total-sexprs 103288
+   ;; P4: Per-target shell s-exprs (BIP-062 Wave 3B; zero slack)
+   :max-shell-total-sexprs 103287
    :max-shell-browser-sexprs 23252
    :max-shell-node-light-sexprs 26362
    :max-shell-jvm-light-sexprs 7925
@@ -96,12 +96,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-062 Wave 3)
    :max-test-files 280
-   :max-test-sexprs 343283
-   :max-test-prod-sexpr-ratio 1.037231
+   :max-test-sexprs 343314
+   :max-test-prod-sexpr-ratio 1.037331
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.32892})
+   :min-defspec-share 0.32916})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
