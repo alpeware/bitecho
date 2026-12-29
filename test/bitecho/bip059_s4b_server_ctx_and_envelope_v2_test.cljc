@@ -61,6 +61,20 @@
          :seq vseq
          :nonce nonce))
 
+(defn- make-dl-payment
+  [{:keys [caller prov svc dac-id amt rid payload vseq]}]
+  (let [qb {:service-id gw/native-datalog-service-id :op :datalog-query
+            :manifest-cid (:manifest-cid svc) :descriptor-hash (:descriptor-hash svc)
+            :settlement-mode :burn :recipient-principal (:pub prov)
+            :pricing-model :fuel-ceiling :max-price-ech amt
+            :quoted-epoch 10 :quote-expires-epoch 50}
+        ca (gw/sign-caller-auth (:priv caller)
+                                {:channel-id dac-id :holder (:pub caller) :recipient-principal (:pub prov)
+                                 :settlement-mode :burn :max-price-ech amt
+                                 :quote-hash (gw/compute-quote-hash qb) :req-id rid
+                                 :payload-sha256 (gw/canonical-payload-sha256 payload) :seq vseq})]
+    {:dac-id dac-id :max-price-ech amt :quote-binding qb :caller-auth ca}))
+
 ;; =============================================================================
 ;; 1. Rule-1 Generative Cross-Stack Spend Conservation (Bug #9a + #9b)
 ;; =============================================================================
@@ -95,8 +109,7 @@
                                dac (make-signed-spend-dac issuer (:pub caller) dac-id raw-cap 500)
                                gw0 (init-test-datalog-pipeline (:pub prov))
                                svc (get-in gw0 [:registry :services gw/native-datalog-service-id])
-                               init {:v-st (transport-rpc/init-voucher-ledger-state)
-                                     :gw-st gw0
+                               init {:pl-st gw0
                                      :pending-storage []
                                      :next-seq 1
                                      :writes-committed 0
@@ -104,157 +117,115 @@
                                      :ok? true}
                                final
                                (reduce
-                                (fn [{:keys [v-st gw-st pending-storage next-seq writes-committed writes-billed ok?] :as acc} c]
+                                (fn [{:keys [pl-st pending-storage next-seq writes-committed writes-billed ok?] :as acc} c]
                                   (if-not ok?
                                     acc
                                     (let [assert-inv
-                                          (fn [vs gs wc wb]
-                                            (let [tot (server-ctx/effective-cross-stack-used vs gs dac-id core-spent)]
+                                          (fn [ps wc wb]
+                                            (let [tot (server-ctx/payment-ledger-used ps dac-id core-spent)]
                                               (and (<= tot raw-cap)
                                                    (>= tot core-spent)
                                                    (= wc wb))))]
                                       (case (:cmd c)
                                         :storage-write
                                         (let [v (make-voucher dac next-seq (str "s-" next-seq))
-                                              [v1 r1] (server-ctx/reserve-storage-voucher
-                                                       v-st gw-st
+                                              [p1 r1] (server-ctx/reserve-storage-voucher
+                                                       pl-st
                                                        {:op :blob-put :voucher v :req-id (str "r-" next-seq)
                                                         :charge-amount (:amount c) :core-spent core-spent}
                                                        {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
                                           (if-not (:ok? r1)
-                                            (assoc acc :v-st v1 :ok? (assert-inv v1 gw-st writes-committed writes-billed))
+                                            (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
                                 ;; Only attempt write AFTER reservation succeeds!
                                             (if (:write-ok? c)
-                                              (let [[v2 r2] (server-ctx/commit-storage-voucher v1 (:reserve-id r1)
+                                              (let [[p2 r2] (server-ctx/commit-storage-voucher p1 (:reserve-id r1)
                                                                                                {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
                                                 (if (:ok? r2)
                                                   (assoc acc
-                                                         :v-st v2
+                                                         :pl-st p2
                                                          :next-seq (inc next-seq)
                                                          :writes-committed (inc writes-committed)
                                                          :writes-billed (inc writes-billed)
-                                                         :ok? (assert-inv v2 gw-st (inc writes-committed) (inc writes-billed)))
-                                                  (assoc acc :v-st v2 :ok? false)))
+                                                         :ok? (assert-inv p2 (inc writes-committed) (inc writes-billed)))
+                                                  (assoc acc :pl-st p2 :ok? false)))
                                   ;; Write failed -> release reservation cleanly, 0 billed, 0 written!
-                                              (let [[v2 _] (server-ctx/release-storage-voucher v1 (:reserve-id r1))]
+                                              (let [[p2 _] (server-ctx/release-storage-voucher p1 (:reserve-id r1))]
                                                 (assoc acc
-                                                       :v-st v2
+                                                       :pl-st p2
                                                        :next-seq (inc next-seq)
-                                                       :ok? (assert-inv v2 gw-st writes-committed writes-billed))))))
+                                                       :ok? (assert-inv p2 writes-committed writes-billed))))))
 
                                         :storage-reserve-only
                                         (let [v (make-voucher dac next-seq (str "sr-" next-seq))
-                                              [v1 r1] (server-ctx/reserve-storage-voucher
-                                                       v-st gw-st
+                                              [p1 r1] (server-ctx/reserve-storage-voucher
+                                                       pl-st
                                                        {:op :blob-put :voucher v :req-id (str "rr-" next-seq)
                                                         :charge-amount (:amount c) :core-spent core-spent}
                                                        {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
                                           (if (:ok? r1)
                                             (assoc acc
-                                                   :v-st v1
+                                                   :pl-st p1
                                                    :pending-storage (conj pending-storage (:reserve-id r1))
                                                    :next-seq (inc next-seq)
-                                                   :ok? (assert-inv v1 gw-st writes-committed writes-billed))
-                                            (assoc acc :v-st v1 :ok? (assert-inv v1 gw-st writes-committed writes-billed))))
+                                                   :ok? (assert-inv p1 writes-committed writes-billed))
+                                            (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))))
 
                                         :storage-commit-oldest
                                         (if (empty? pending-storage)
                                           acc
                                           (let [rid (first pending-storage)
-                                                [v1 r1] (server-ctx/commit-storage-voucher v-st rid
+                                                [p1 r1] (server-ctx/commit-storage-voucher pl-st rid
                                                                                            {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{}})]
                                             (assoc acc
-                                                   :v-st v1
+                                                   :pl-st p1
                                                    :pending-storage (subvec pending-storage 1)
                                                    :writes-committed (if (:ok? r1) (inc writes-committed) writes-committed)
                                                    :writes-billed (if (:ok? r1) (inc writes-billed) writes-billed)
                                                    :ok? (and (:ok? r1)
-                                                             (assert-inv v1 gw-st (inc writes-committed) (inc writes-billed))))))
+                                                             (assert-inv p1 (inc writes-committed) (inc writes-billed))))))
 
                                         :storage-release-oldest
                                         (if (empty? pending-storage)
                                           acc
                                           (let [rid (first pending-storage)
-                                                [v1 _] (server-ctx/release-storage-voucher v-st rid)]
+                                                [p1 _] (server-ctx/release-storage-voucher pl-st rid)]
                                             (assoc acc
-                                                   :v-st v1
+                                                   :pl-st p1
                                                    :pending-storage (subvec pending-storage 1)
-                                                   :ok? (assert-inv v1 gw-st writes-committed writes-billed))))
+                                                   :ok? (assert-inv p1 writes-committed writes-billed))))
 
                                         :gw-call
                                         (let [amt (long (:amount c))
                                               rid (str "gw-" next-seq)
                                               payload {:q next-seq}
-                                              psha (gw/canonical-payload-sha256 payload)
-                                              q {:service-id gw/native-datalog-service-id
-                                                 :op :datalog-query
-                                                 :manifest-cid (:manifest-cid svc)
-                                                 :descriptor-hash (:descriptor-hash svc)
-                                                 :settlement-mode :burn
-                                                 :recipient-principal (:pub prov)
-                                                 :pricing-model :fuel-ceiling
-                                                 :max-price-ech amt
-                                                 :quoted-epoch 10
-                                                 :quote-expires-epoch 50}
-                                              qh (gw/compute-quote-hash q)
-                                              ca (gw/sign-caller-auth (:priv caller)
-                                                                      {:channel-id dac-id
-                                                                       :holder (:pub caller)
-                                                                       :recipient-principal (:pub prov)
-                                                                       :settlement-mode :burn
-                                                                       :max-price-ech amt
-                                                                       :quote-hash qh
-                                                                       :req-id rid
-                                                                       :payload-sha256 psha
-                                                                       :seq next-seq})
-                                              eff-meta (server-ctx/cross-stack-gateway-channel-meta
-                                                        v-st
-                                                        {:channel-id dac-id
-                                                         :channel-cap (max 0 (- raw-cap core-spent))
-                                                         :channel-raw-cap raw-cap
-                                                         :channel-spent core-spent
-                                                         :channel-expiry-epoch 500
-                                                         :faucet-dac? false})
-                                              seq-ok? (server-ctx/cross-stack-seq-fresh? v-st dac-id next-seq)]
-                                          (if-not seq-ok?
-                                            (assoc acc :ok? (assert-inv v-st gw-st writes-committed writes-billed))
-                                            (let [adm (admit-test-datalog-call
-                                                       gw-st
-                                                       {:sender (:pub caller)
-                                                        :req-id rid
-                                                        :payload payload
-                                                        :current-epoch 10
-                                                        :now-ms (* next-seq 100)
-                                                        :channel-id dac-id
-                                                        :channel-cap (:channel-cap eff-meta)
-                                                        :channel-raw-cap (:channel-raw-cap eff-meta)
-                                                        :channel-spent (:channel-spent eff-meta)
-                                                        :channel-expiry-epoch 500
-                                                        :faucet-dac? false
-                                                        :payment {:dac-id dac-id
-                                                                  :max-price-ech amt
-                                                                  :quote-binding q
-                                                                  :caller-auth ca}})
-                                                  gw1 (:gateway adm)]
-                                              (if-not (:ok? adm)
-                                                (assoc acc :gw-st gw1 :ok? (assert-inv v-st gw1 writes-committed writes-billed))
-                                                (let [comp (complete-test-datalog-call
-                                                            gw1
-                                                            {:lease-id (:lease-id adm)
-                                                             :lease-generation (:lease-generation adm)
-                                                             :service-generation (:service-generation adm)
-                                                             :ok? (:exec-ok? c)
-                                                             :result {:rows []}
-                                                             :error (when-not (:exec-ok? c) :boom)
-                                                             :actual-charge-ech amt
-                                                             :now-ms (+ (* next-seq 100) 10)
-                                                             :current-epoch 10
-                                                             :provider-privkey (:priv prov)})
-                                                      gw2 (:gateway comp)]
-                                                  (assoc acc
-                                                         :gw-st gw2
-                                                         :next-seq (inc next-seq)
-                                                         :ok? (assert-inv v-st gw2 writes-committed writes-billed)))))))))))
+                                              adm (admit-test-datalog-call
+                                                   pl-st
+                                                   {:sender (:pub caller) :req-id rid :payload payload
+                                                    :current-epoch 10 :now-ms (* next-seq 100) :channel-id dac-id
+                                                    :channel-cap (max 0 (- raw-cap core-spent)) :channel-raw-cap raw-cap
+                                                    :channel-spent core-spent :channel-expiry-epoch 500 :faucet-dac? false
+                                                    :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id
+                                                                               :amt amt :rid rid :payload payload :vseq next-seq})})
+                                              p1 (:gateway adm)]
+                                          (if-not (:ok? adm)
+                                            (assoc acc :pl-st p1 :ok? (assert-inv p1 writes-committed writes-billed))
+                                            (let [comp (complete-test-datalog-call
+                                                        p1
+                                                        {:lease-id (:lease-id adm)
+                                                         :lease-generation (:lease-generation adm)
+                                                         :service-generation (:service-generation adm)
+                                                         :ok? (:exec-ok? c)
+                                                         :result {:rows []}
+                                                         :error (when-not (:exec-ok? c) :boom)
+                                                         :actual-charge-ech amt
+                                                         :now-ms (+ (* next-seq 100) 10)
+                                                         :current-epoch 10
+                                                         :provider-privkey (:priv prov)})
+                                                  p2 (:gateway comp)]
+                                              (assoc acc
+                                                     :pl-st p2
+                                                     :next-seq (inc next-seq)
+                                                     :ok? (assert-inv p2 writes-committed writes-billed)))))))))
                                 init
                                 cmds)]
                            (:ok? final))))]
@@ -321,10 +292,8 @@
           prov (make-test-kp "ctx-prov")
           dac-id "dac-ctx-1"
           dac (make-signed-spend-dac issuer (:pub caller) dac-id 100 500)
-          voucher-atom (atom (transport-rpc/init-voucher-ledger-state))
           meter-atom (atom (transport-rpc/init-storage-metering-state))
-          gw0 (init-test-datalog-pipeline (:pub prov))
-          gw-atom (atom gw0)
+          pl-atom (atom (init-test-datalog-pipeline (:pub prov)))
           stored-blobs (atom {})
           fail-next-write? (atom false)
           public-cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "public-chunk-data")))
@@ -348,10 +317,8 @@
                 :now-ms-fn (fn [] 10000)
                 :meter-step-fn (fn [f] (let [box (volatile! nil)] (swap! meter-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
                 :meter-read-fn (fn [] @meter-atom)
-                :voucher-step-fn (fn [f] (let [box (volatile! nil)] (swap! voucher-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
-                :voucher-read-fn (fn [] @voucher-atom)
-                :gw-step-fn (fn [f] (let [box (volatile! nil)] (swap! gw-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
-                :gw-read-fn (fn [] @gw-atom)
+                :payment-ledger-step-fn (fn [f] (let [box (volatile! nil)] (swap! pl-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
+                :payment-ledger-read-fn (fn [] @pl-atom)
                 :gw-sign-fn (fn [payload] (crypto/sign (:priv prov) payload))
                 :resolve-cid-blob-fn (fn [cid]
                                        (if-let [b (get @stored-blobs cid)]
@@ -383,7 +350,7 @@
                     {:bytes (fressian/utf8->bytes "blob-fail-1")}
                     {:sender (:pub caller) :req-id "bp-fail" :voucher (make-voucher dac 1 "n-fail")})]
         (is (not (:ok? r-fail)))
-        (is (= 0 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0))))
+        (is (= 0 (server-ctx/payment-ledger-used @pl-atom dac-id 0))))
 
       ;; 4. Successful :blob-put bills 60 ECH in :enforce mode
       (reset! fail-next-write? false)
@@ -391,68 +358,24 @@
                    {:bytes (fressian/utf8->bytes "blob-ok-1")}
                    {:sender (:pub caller) :req-id "bp-ok" :voucher (make-voucher dac 2 "n-ok")})]
         (is (:ok? r-put))
-        (is (= 60 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0))))
+        (is (= 60 (server-ctx/payment-ledger-used @pl-atom dac-id 0))))
 
       ;; 5. Cross-stack :datalog-query for 50 ECH on SAME dac-id (only 40 ECH left!) MUST FAIL CLOSED (Bug #9a)!
-      (let [svc (get-in @gw-atom [:registry :services gw/native-datalog-service-id])
+      (let [svc (get-in @pl-atom [:registry :services gw/native-datalog-service-id])
             q-body {:where []}
-            psha (gw/canonical-payload-sha256 {:datalog q-body})
-            qb {:service-id gw/native-datalog-service-id
-                :op :datalog-query
-                :manifest-cid (:manifest-cid svc)
-                :descriptor-hash (:descriptor-hash svc)
-                :settlement-mode :burn
-                :recipient-principal (:pub prov)
-                :pricing-model :fuel-ceiling
-                :max-price-ech 50
-                :quoted-epoch 10
-                :quote-expires-epoch 50}
-            qh (gw/compute-quote-hash qb)
-            ca (gw/sign-caller-auth (:priv caller)
-                                    {:channel-id dac-id
-                                     :holder (:pub caller)
-                                     :recipient-principal (:pub prov)
-                                     :settlement-mode :burn
-                                     :max-price-ech 50
-                                     :quote-hash qh
-                                     :req-id "dl-over"
-                                     :payload-sha256 psha
-                                     :seq 3})
             r-dl ((:datalog-query handlers)
                   {:datalog q-body
-                   :payment {:dac-id dac-id :max-price-ech 50 :quote-binding qb :caller-auth ca}}
+                   :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id :amt 50 :rid "dl-over" :payload {:datalog q-body} :vseq 3})}
                   {:sender (:pub caller) :req-id "dl-over"})]
         (is (not (:ok? r-dl)))
         (is (= :rpc-insufficient-balance (:error r-dl))))
 
       ;; 6. Cross-stack :datalog-query with replayed seq 2 (already used by :blob-put!) MUST FAIL CLOSED!
-      (let [svc (get-in @gw-atom [:registry :services gw/native-datalog-service-id])
+      (let [svc (get-in @pl-atom [:registry :services gw/native-datalog-service-id])
             q-body {:where []}
-            psha (gw/canonical-payload-sha256 {:datalog q-body})
-            qb {:service-id gw/native-datalog-service-id
-                :op :datalog-query
-                :manifest-cid (:manifest-cid svc)
-                :descriptor-hash (:descriptor-hash svc)
-                :settlement-mode :burn
-                :recipient-principal (:pub prov)
-                :pricing-model :fuel-ceiling
-                :max-price-ech 30
-                :quoted-epoch 10
-                :quote-expires-epoch 50}
-            qh (gw/compute-quote-hash qb)
-            ca (gw/sign-caller-auth (:priv caller)
-                                    {:channel-id dac-id
-                                     :holder (:pub caller)
-                                     :recipient-principal (:pub prov)
-                                     :settlement-mode :burn
-                                     :max-price-ech 30
-                                     :quote-hash qh
-                                     :req-id "dl-replay"
-                                     :payload-sha256 psha
-                                     :seq 2})
             r-dl ((:datalog-query handlers)
                   {:datalog q-body
-                   :payment {:dac-id dac-id :max-price-ech 30 :quote-binding qb :caller-auth ca}}
+                   :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id :amt 30 :rid "dl-replay" :payload {:datalog q-body} :vseq 2})}
                   {:sender (:pub caller) :req-id "dl-replay"})]
         (is (not (:ok? r-dl)))
         (is (= :rpc-voucher-replay (:error r-dl)))))))
@@ -468,12 +391,9 @@
           prov (make-test-kp "r2-prov")
           dac-id "dac-r2-1"
           dac (make-signed-spend-dac issuer (:pub caller) dac-id 100 500)
-          voucher-atom (atom (transport-rpc/init-voucher-ledger-state))
           meter-atom (atom (transport-rpc/init-storage-metering-state))
-          gw0 (init-test-datalog-pipeline (:pub prov))
-          gw-atom (atom gw0)
-          svc (get-in @gw-atom [:registry :services gw/native-datalog-service-id])
-          lock-calls (atom 0)
+          pl-atom (atom (init-test-datalog-pipeline (:pub prov)))
+          svc (get-in @pl-atom [:registry :services gw/native-datalog-service-id])
           wal-mode (atom :ok)
           throw-write? (atom false)
           priv-cid (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes "r2-priv-blob")))
@@ -492,13 +412,10 @@
                      :subnet-read-fn (fn [] subnet-st)
                      :current-epoch-fn (fn [] 10)
                      :now-ms-fn (fn [] 20000)
-                     :cross-stack-lock-fn (fn [f] (swap! lock-calls inc) (f))
                      :meter-step-fn (fn [f] (let [box (volatile! nil)] (swap! meter-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
                      :meter-read-fn (fn [] @meter-atom)
-                     :voucher-step-fn (fn [f] (let [box (volatile! nil)] (swap! voucher-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
-                     :voucher-read-fn (fn [] @voucher-atom)
-                     :gw-step-fn (fn [f] (let [box (volatile! nil)] (swap! gw-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
-                     :gw-read-fn (fn [] @gw-atom)
+                     :payment-ledger-step-fn (fn [f] (let [box (volatile! nil)] (swap! pl-atom #(let [[s r] (f %)] (vreset! box r) s)) @box))
+                     :payment-ledger-read-fn (fn [] @pl-atom)
                      :gw-wal-fn (fn [effs]
                                   (let [kinds (set (keep #(get-in % [:record :kind]) effs))]
                                     (cond
@@ -518,45 +435,24 @@
                                         {:ok? true :applied? true})
                      :dl-run-fn (fn [_ _] {:ok? true :data {:results [] :fuel-used 10} :charged-ech 0})}))
           mk-dl-req (fn [rid amt vseq]
-                      (let [q-body {:where []}
-                            psha (gw/canonical-payload-sha256 {:datalog q-body})
-                            qb {:service-id gw/native-datalog-service-id
-                                :op :datalog-query
-                                :manifest-cid (:manifest-cid svc)
-                                :descriptor-hash (:descriptor-hash svc)
-                                :settlement-mode :burn
-                                :recipient-principal (:pub prov)
-                                :pricing-model :fuel-ceiling
-                                :max-price-ech amt
-                                :quoted-epoch 10
-                                :quote-expires-epoch 50}
-                            qh (gw/compute-quote-hash qb)
-                            ca (gw/sign-caller-auth (:priv caller)
-                                                    {:channel-id dac-id
-                                                     :holder (:pub caller)
-                                                     :recipient-principal (:pub prov)
-                                                     :settlement-mode :burn
-                                                     :max-price-ech amt
-                                                     :quote-hash qh
-                                                     :req-id rid
-                                                     :payload-sha256 psha
-                                                     :seq vseq})]
+                      (let [q-body {:where []}]
                         {:datalog q-body
-                         :payment {:dac-id dac-id :max-price-ech amt :quote-binding qb :caller-auth ca}}))]
+                         :payment (make-dl-payment {:caller caller :prov prov :svc svc :dac-id dac-id
+                                                    :amt amt :rid rid :payload {:datalog q-body} :vseq vseq})}))]
 
-      ;; 1. Vector H2: throwing inside submit-event-fn MUST release :active-storage-reserves cleanly!
+      ;; 1. Vector H2: throwing inside submit-event-fn MUST release :active-leases cleanly!
       (reset! throw-write? true)
       (is (thrown? #?(:clj Throwable :cljs js/Error)
                    ((:blob-put (:handlers (mk-ctx)))
                     {:bytes (fressian/utf8->bytes "throw-blob")}
                     {:sender (:pub caller) :req-id "bp-throw" :voucher (make-voucher dac 1 "n-throw")})))
-      (is (empty? (:active-storage-reserves @voucher-atom)))
-      (is (= 0 (server-ctx/effective-cross-stack-used @voucher-atom @gw-atom dac-id 0)))
+      (is (empty? (:active-leases @pl-atom)))
+      (is (= 0 (server-ctx/payment-ledger-used @pl-atom dac-id 0)))
       (reset! throw-write? false)
 
       ;; 2. Vector M1: in-flight gateway reserve with seq 5 blocks storage voucher with seq 5!
       (let [adm (admit-test-datalog-call
-                 @gw-atom
+                 @pl-atom
                  {:sender (:pub caller)
                   :req-id "dl-inflight-5"
                   :payload {:datalog {:where []}}
@@ -569,9 +465,9 @@
                   :channel-expiry-epoch 500
                   :faucet-dac? false
                   :payment (:payment (mk-dl-req "dl-inflight-5" 80 5))})
-            _ (reset! gw-atom (:gateway adm))
+            _ (reset! pl-atom (:gateway adm))
             vchk-same-seq (server-ctx/verify-cross-stack-voucher-balance
-                           (make-voucher dac 5 "n-seq5") @voucher-atom @gw-atom
+                           (make-voucher dac 5 "n-seq5") @pl-atom
                            {:current-epoch 10 :trusted-dac-anchors #{(:pub issuer)} :revoked-dacs #{} :op :blob-put :req-id "bp-5"})]
         (is (not (:ok? vchk-same-seq)))
         (is (= :voucher-replay (:reason vchk-same-seq)))
@@ -592,11 +488,11 @@
 
         ;; Release gateway in-flight lease before WAL tests
         (let [rel (complete-test-datalog-call
-                   @gw-atom {:lease-id (:lease-id adm)
+                   @pl-atom {:lease-id (:lease-id adm)
                              :lease-generation (:lease-generation adm)
                              :service-generation (:service-generation adm)
                              :ok? false :error :test-release :now-ms 20001 :current-epoch 10})]
-          (reset! gw-atom (:gateway rel))))
+          (reset! pl-atom (:gateway rel))))
 
       ;; 3c. Axiom L1: malformed non-numeric :offset / :length in :blob-get-chunk fails cleanly with :invalid-chunk-range (no ClassCastException)
       (let [r-bad-off ((:blob-get-chunk (:handlers (mk-ctx)))
@@ -617,7 +513,7 @@
                        {:sender (:pub caller) :req-id "dl-wal-r"})]
         (is (not (:ok? r-wal-res)))
         (is (= :rpc-wal-write-failed (:error r-wal-res)))
-        (is (empty? (:active-leases @gw-atom))))
+        (is (empty? (:active-leases @pl-atom))))
 
       ;; 5. Vector M2 (commit WAL failure): fails closed :rpc-wal-write-failed WITHOUT returning un-fsynced receipt!
       (reset! wal-mode :fail-commit)
@@ -626,10 +522,7 @@
                        {:sender (:pub caller) :req-id "dl-wal-c"})]
         (is (not (:ok? r-wal-com)))
         (is (= :rpc-wal-write-failed (:error r-wal-com)))
-        (is (nil? (:settlement-receipt r-wal-com))))
-
-      ;; 6. Prism M1: cross-stack lock invoked across both storage & gateway paths!
-      (is (pos? @lock-calls)))))
+        (is (nil? (:settlement-receipt r-wal-com)))))))
 
 ;; =============================================================================
 ;; 6. Static Purity & SCI-Free Ratchet Guards (JVM)

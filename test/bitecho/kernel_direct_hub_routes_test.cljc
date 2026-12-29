@@ -2671,6 +2671,21 @@
     (gen/fmap (fn [[amt ok?]] {:cmd :gw-call :amount amt :ok? ok?})
               (gen/tuple (gen/choose 1 35) gen/boolean))]))
 
+(defn- mk-dl-pm
+  [{:keys [caller prov svc ch-id smode amt sq rid payload nonce]}]
+  (let [sm (or smode :burn)
+        q {:service-id gw/native-datalog-service-id :op :datalog-query
+           :manifest-cid (:manifest-cid svc) :descriptor-hash (:descriptor-hash svc)
+           :settlement-mode sm :recipient-principal (:pub prov)
+           :pricing-model :fuel-ceiling :max-price-ech amt :quoted-epoch 10 :quote-expires-epoch 50}
+        ca (gw/sign-caller-auth
+            (:priv caller)
+            {:channel-id ch-id :holder (:pub caller) :recipient-principal (:pub prov)
+             :settlement-mode sm :max-price-ech amt :seq sq
+             :quote-hash (gw/compute-quote-hash q) :req-id rid
+             :payload-sha256 (gw/canonical-payload-sha256 payload)})]
+    {:dac-id ch-id :voucher-nonce (or nonce rid) :max-price-ech amt :quote-binding q :caller-auth ca}))
+
 (defspec ^{:fast true
            :doc "Unified [:payment-ledger] preserves exact algebraic conservation st_spent + st_reserved + max(core_spent, gw_spent) + gw_reserved <= cap across interleaved storage & gateway ops."}
   prop-unified-payment-ledger-conservation 40
@@ -2758,33 +2773,8 @@
                                  (let [amt (long (:amount c))
                                        req-id (str "gw-req-" next-seq)
                                        payload {:where '[[:e :a :v]] :subnet-id "global"}
-                                       q {:service-id gw/native-datalog-service-id
-                                          :op :datalog-query
-                                          :manifest-cid (:manifest-cid svc)
-                                          :descriptor-hash (:descriptor-hash svc)
-                                          :settlement-mode :burn
-                                          :recipient-principal (:pub prov)
-                                          :pricing-model :fuel-ceiling
-                                          :max-price-ech amt
-                                          :quoted-epoch 10
-                                          :quote-expires-epoch 50}
-                                       qh (gw/compute-quote-hash q)
-                                       ca (gw/sign-caller-auth
-                                           (:priv caller)
-                                           {:channel-id dac-id
-                                            :holder (:pub caller)
-                                            :recipient-principal (:pub prov)
-                                            :settlement-mode :burn
-                                            :max-price-ech amt
-                                            :seq next-seq
-                                            :quote-hash qh
-                                            :req-id req-id
-                                            :payload-sha256 (gw/canonical-payload-sha256 payload)})
-                                       norm-pm {:dac-id dac-id
-                                                :voucher-nonce (str "gw-n-" next-seq)
-                                                :max-price-ech amt
-                                                :quote-binding q
-                                                :caller-auth ca}
+                                       norm-pm (mk-dl-pm {:caller caller :prov prov :svc svc :ch-id dac-id
+                                                          :amt amt :sq next-seq :rid req-id :payload payload :nonce (str "gw-n-" next-seq)})
                                        [l1 adm] (server-ctx/step-payment-ledger
                                                  ledger
                                                  {:op :admit-gateway
@@ -2821,35 +2811,26 @@
                     (:ok? final)))))
 
 (defspec ^{:fast true
-           :doc "Payment-ledger :seq HWM via util.window/check-and-record-seq strictly accepts seq > hwm and rejects replays/regressions fail-closed."}
+           :doc "Single-authority pipeline :channel-hwm strictly accepts seq > hwm and rejects replays/regressions fail-closed."}
   prop-payment-ledger-seq-window-strict-monotonic 50
   (prop/for-all [deltas (gen/vector (gen/choose -5 50) 1 30)]
-                (let [dac-id "dac-seq-mono-1"
-                      init {:ledger (server-ctx/init-payment-ledger)
-                            :hwm 0
-                            :ok? true}
-                      final
-                      (reduce
-                       (fn [{:keys [ledger hwm ok?] :as acc} d]
-                         (if-not ok?
-                           acc
-                           (let [cand (+ hwm d)
-                                 [l' res] (server-ctx/check-and-record-payment-seq ledger dac-id cand)
-                                 new-hwm (server-ctx/payment-ledger-seq-hwm l' dac-id)]
-                             (if (and (pos? cand) (> cand hwm))
-                               (assoc acc
-                                      :ledger l'
-                                      :hwm cand
-                                      :ok? (and (true? (:ok? res))
-                                                (= cand new-hwm)))
-                               (assoc acc
-                                      :ledger l'
-                                      :ok? (and (false? (:ok? res))
-                                                (= hwm new-hwm)
-                                                (some #(= :fx/diagnose (:fx/type %)) (:effects res))))))))
-                       init
-                       deltas)]
-                  (:ok? final))))
+                (let [dac-id "dac-seq-mono-1"]
+                  (loop [[d & more] deltas l (server-ctx/init-payment-ledger) hwm 0 i 0]
+                    (if-not d
+                      true
+                      (let [cand (+ hwm d) n (inc i)]
+                        (if-not (pos? cand)
+                          (recur more l hwm n)
+                          (let [[l1 r1] (pipeline/reserve-storage-lease
+                                         l {:channel-id dac-id :op :blob-put :req-id (str "m" n)
+                                            :charge-amount 0 :channel-cap 1000 :core-spent 0
+                                            :seq cand :nonce (str "mn" n) :expiry-epoch 500 :current-epoch 10 :now-ms n})]
+                            (if (> cand hwm)
+                              (let [[l2 r2] (pipeline/commit-storage-lease l1 (:lease-id r1) {:current-epoch 10})]
+                                (and (:ok? r1) (:ok? r2) (= cand (server-ctx/payment-ledger-seq-hwm l2 dac-id))
+                                     (recur more l2 cand n)))
+                              (and (= :voucher-replay (:error r1)) (= hwm (server-ctx/payment-ledger-seq-hwm l1 dac-id))
+                                   (= :fx/diagnose (:fx/type (:diagnose r1))) (recur more l1 hwm n)))))))))))
 
 (defspec ^{:fast true
            :doc "peer_rpc on util.window + util.bucket is immune to ±1000s peer clock skew, rejects replays within TTL, and enforces bounded per-peer token-bucket rate limits."}
@@ -2921,26 +2902,8 @@
                              :require-verified-sender? true}
                        :opts v-opts})
           payload {:where '[[:e :a :v]] :subnet-id "global"}
-          q {:service-id gw/native-datalog-service-id
-             :op :datalog-query
-             :manifest-cid (:manifest-cid svc)
-             :descriptor-hash (:descriptor-hash svc)
-             :settlement-mode :burn
-             :recipient-principal (:pub prov)
-             :pricing-model :fuel-ceiling
-             :max-price-ech 10
-             :quoted-epoch 10
-             :quote-expires-epoch 50}
-          ca (gw/sign-caller-auth (:priv caller)
-                                  {:channel-id dac-id
-                                   :holder (:pub caller)
-                                   :recipient-principal (:pub prov)
-                                   :settlement-mode :burn
-                                   :max-price-ech 10
-                                   :seq 5
-                                   :quote-hash (gw/compute-quote-hash q)
-                                   :req-id "gw-replay-5"
-                                   :payload-sha256 (gw/canonical-payload-sha256 payload)})
+          norm-pm (mk-dl-pm {:caller caller :prov prov :svc svc :ch-id dac-id :amt 10 :sq 5
+                             :rid "gw-replay-5" :payload payload :nonce "gw-n-5"})
           [_ adm] (server-ctx/step-payment-ledger
                    l1 {:op :admit-gateway
                        :subnet-st {:epoch 10 :spend-dacs {dac-id {:dac-id dac-id :holder (:pub caller) :cap 100 :spent 0 :expiry-epoch 500}}}
@@ -2949,13 +2912,92 @@
                        :sender (:pub caller)
                        :req-id "gw-replay-5"
                        :payload payload
-                       :norm-pm {:dac-id dac-id :voucher-nonce "gw-n-5" :max-price-ech 10 :quote-binding q :caller-auth ca}
+                       :norm-pm norm-pm
                        :ch-id dac-id
                        :config {}})]
       (is (true? (:ok? r1)))
       (is (= 5 (server-ctx/payment-ledger-seq-hwm l1 dac-id)))
       (is (false? (:ok? adm)))
       (is (= :rpc-voucher-replay (:error adm))))))
+
+(defspec ^{:doc "BIP-063 Wave 3 (P7): Interleaved :storage writes and :escrow/:burn RPC calls on the SAME voucher channel share ONE strictly monotonic pipeline :channel-hwm (zero double-spend, zero HWM advance on failure/rollback)."}
+  prop-bip063-wave3-unified-storage-and-rpc-single-channel-hwm
+  {:num-tests 40}
+  (prop/for-all [raw-cap (gen/choose 30 120)
+                 smode (gen/elements [:burn :escrow])
+                 ops (gen/vector
+                      (gen/one-of
+                       [(gen/tuple (gen/return :storage) (gen/choose 1 25) gen/boolean)
+                        (gen/tuple (gen/return :rpc) (gen/choose 1 25) gen/boolean)
+                        (gen/return [:replay-storage 1 false])
+                        (gen/return [:replay-rpc 1 false])])
+                      1 18)]
+                (let [caller (make-test-kp "w3-c") prov (make-test-kp "w3-p") ch-id "dac-w3-hwm"
+                      [st0 _] (pipeline/register-service
+                               (pipeline/init-pipeline-state {:provider-principal (:pub prov) :signing-configured? true :role :relay})
+                               (assoc (gw/make-native-datalog-service-spec {:recipient-principal (:pub prov) :settlement-mode smode :price-ech 1})
+                                      :pricing-model :fuel-ceiling :executor-id :exec/datalog))
+                      svc (get-in st0 [:registry :services gw/native-datalog-service-id])
+                      mk-st (fn [sq amt rid]
+                              {:channel-id ch-id :op :blob-put :req-id rid :charge-amount amt
+                               :channel-cap raw-cap :core-spent 0 :seq sq :nonce (str "n" rid)
+                               :expiry-epoch 500 :current-epoch 10 :now-ms (* sq 100)})
+                      mk-rpc (fn [sq amt rid]
+                               (let [pl {:q sq}]
+                                 {:service-id gw/native-datalog-service-id :op :datalog-query :sender (:pub caller) :req-id rid
+                                  :payload pl :current-epoch 10 :now-ms (* sq 100) :channel-id ch-id
+                                  :channel-raw-cap raw-cap :channel-spent 0 :channel-cap raw-cap :channel-expiry-epoch 500 :faucet-dac? false
+                                  :payment (mk-dl-pm {:caller caller :prov prov :svc svc :ch-id ch-id :smode smode
+                                                      :amt amt :sq sq :rid rid :payload pl})}))]
+                  (loop [[[kind amt ok?] & more] ops st st0 sq 1 spent 0 hwm 0]
+                    (if-not kind
+                      (and (<= spent raw-cap) (empty? (:active-leases st))
+                           (= spent (long (get-in st [:channel-hwm ch-id :spent] 0)))
+                           (= hwm (long (get-in st [:channel-hwm ch-id :seq] 0)))
+                           (nil? (:seen-seq-hwm st)) (nil? (:active-storage-reserves st)))
+                      (let [hb (get-in st [:channel-hwm ch-id])]
+                        (case kind
+                          :storage
+                          (let [[s1 r1] (pipeline/reserve-storage-lease st (mk-st sq amt (str "s" sq)))]
+                            (cond
+                              (not (:ok? r1)) (and (> (+ spent amt) raw-cap) (= hb (get-in s1 [:channel-hwm ch-id])) (recur more s1 sq spent hwm))
+                              (not= hb (get-in s1 [:channel-hwm ch-id])) false
+                              ok? (let [[s2 r2] (pipeline/commit-storage-lease s1 (:lease-id r1) {:current-epoch 10})]
+                                    (and (:ok? r2) (= (+ spent amt) (get-in s2 [:channel-hwm ch-id :spent]))
+                                         (= sq (get-in s2 [:channel-hwm ch-id :seq])) (recur more s2 (inc sq) (+ spent amt) sq)))
+                              :else (let [[s2 r2] (pipeline/release-storage-lease s1 (:lease-id r1))]
+                                      (and (:ok? r2) (= hb (get-in s2 [:channel-hwm ch-id])) (empty? (:active-leases s2))
+                                           (recur more s2 (inc sq) spent hwm)))))
+
+                          :rpc
+                          (let [[s1 fx1] (pipeline/admit-call st (mk-rpc sq amt (str "r" sq)) {})
+                                wf (first (filter #(= :wal-append-fsync (:op %)) fx1))]
+                            (if-not wf
+                              (and (> (+ spent amt) raw-cap) (= hb (get-in s1 [:channel-hwm ch-id])) (recur more s1 sq spent hwm))
+                              (let [lid (:lease-id wf)
+                                    [s2 _] (pipeline/complete-wal-write s1 {:lease-id lid :kind :reserve :ok? true})
+                                    l (get-in s2 [:active-leases lid])
+                                    [s3 _] (pipeline/complete-execution
+                                            s2 {:lease-id lid :lease-generation (:lease-generation l) :service-generation (:service-generation l)
+                                                :ok? ok? :result {:rows []} :error (when-not ok? :err) :actual-charge-ech amt
+                                                :now-ms (+ (* sq 100) 10) :current-epoch 10 :provider-sign-fn #(crypto/sign (:priv prov) %)})]
+                                (if-not ok?
+                                  (and (= hb (get-in s3 [:channel-hwm ch-id])) (empty? (:active-leases s3)) (recur more s3 (inc sq) spent hwm))
+                                  (let [[s4 _] (pipeline/complete-wal-write s3 {:lease-id lid :kind :commit :ok? true})]
+                                    (and (= (+ spent amt) (get-in s4 [:channel-hwm ch-id :spent]))
+                                         (= sq (get-in s4 [:channel-hwm ch-id :seq])) (empty? (:active-leases s4))
+                                         (recur more s4 (inc sq) (+ spent amt) sq)))))))
+
+                          :replay-storage
+                          (if (zero? hwm) (recur more st sq spent hwm)
+                              (let [[s1 r1] (pipeline/reserve-storage-lease st (mk-st hwm 1 (str "rs" sq)))]
+                                (and (= :voucher-replay (:error r1)) (= hb (get-in s1 [:channel-hwm ch-id])) (recur more s1 sq spent hwm))))
+
+                          :replay-rpc
+                          (if (zero? hwm) (recur more st sq spent hwm)
+                              (let [[s1 fx1] (pipeline/admit-call st (mk-rpc hwm 1 (str "rr" sq)) {})]
+                                (and (some #(= :rpc-voucher-replay (:code %)) fx1) (= hb (get-in s1 [:channel-hwm ch-id]))
+                                     (recur more s1 sq spent hwm)))))))))))
 
 ;; Graduated from test/bitecho/p7b_datalog_call_pipeline_test.cljc (Wave 9B)
 
@@ -3134,12 +3176,12 @@
                          expected-spent 0
                          last-ok nil]
                     (if (empty? rem-steps)
-                      (let [gw-end (:gateway @pl-atom)]
+                      (let [gw-end @pl-atom]
                         (and (empty? (:active-leases gw-end))
                              (= expected-spent (long (or (get-in gw-end [:channel-hwm dac-id :spent]) 0)))))
                       (let [step (first rem-steps)
                             before-execs @exec-count
-                            before-gw (:gateway @pl-atom)]
+                            before-gw @pl-atom]
                         (case step
                           :ok
                           (let [_ (reset! wal-mode :ok)
@@ -3152,9 +3194,9 @@
                             (if (and (true? (:ok? res))
                                      (= (inc before-execs) @exec-count)
                                      (:ok? vrcpt)
-                                     (empty? (get-in @pl-atom [:gateway :active-leases]))
+                                     (empty? (:active-leases @pl-atom))
                                      (= (+ expected-spent price)
-                                        (long (or (get-in @pl-atom [:gateway :channel-hwm dac-id :spent]) 0))))
+                                        (long (or (get-in @pl-atom [:channel-hwm dac-id :spent]) 0))))
                               (recur (rest rem-steps) (inc next-seq) (+ expected-spent price) {:req req :rid rid :rcpt rcpt})
                               false))
 
@@ -3169,9 +3211,9 @@
                                      (map? (:diagnose res))
                          ;; H1 barrier: query MUST NEVER execute when :reserve WAL fsync fails!
                                      (= before-execs @exec-count)
-                                     (empty? (get-in @pl-atom [:gateway :active-leases]))
-                                     (= (:committed-receipts before-gw) (get-in @pl-atom [:gateway :committed-receipts]))
-                                     (= (:channel-hwm before-gw) (get-in @pl-atom [:gateway :channel-hwm])))
+                                     (empty? (:active-leases @pl-atom))
+                                     (= (:committed-receipts before-gw) (:committed-receipts @pl-atom))
+                                     (= (:channel-hwm before-gw) (:channel-hwm @pl-atom)))
                               (recur (rest rem-steps) (inc next-seq) expected-spent last-ok)
                               false))
 
@@ -3185,10 +3227,10 @@
                                      (= :rpc-wal-write-failed (:error res))
                                      (map? (:diagnose res))
                                      (nil? (:settlement-receipt res))
-                                     (empty? (get-in @pl-atom [:gateway :active-leases]))
+                                     (empty? (:active-leases @pl-atom))
                          ;; H1 barrier: RAM :committed-receipts & :channel-hwm stay 100% unmutated!
-                                     (= (:committed-receipts before-gw) (get-in @pl-atom [:gateway :committed-receipts]))
-                                     (= (:channel-hwm before-gw) (get-in @pl-atom [:gateway :channel-hwm])))
+                                     (= (:committed-receipts before-gw) (:committed-receipts @pl-atom))
+                                     (= (:channel-hwm before-gw) (:channel-hwm @pl-atom)))
                               (recur (rest rem-steps) (inc next-seq) expected-spent last-ok)
                               false))
 
@@ -6342,11 +6384,11 @@
                                    req1 {:op :datalog-query
                                          :req-id (str "req-a-" seq-a)
                                          :voucher (assoc dac :nonce (str "n-" seq-a))}
-                                   [st1 r1] (rpc/reduce-rpc-voucher-charge
+                                   [st1 r1] (server-ctx/reduce-rpc-voucher-charge
                                              (rpc/init-voucher-ledger-state)
                                              req1
                                              (assoc base-opts :current-epoch ep0))
-                                   [_st2 r2] (rpc/reduce-rpc-voucher-charge
+                                   [_st2 r2] (server-ctx/reduce-rpc-voucher-charge
                                               st1
                                               req1
                                               (assoc base-opts :current-epoch (+ ep0 ep-delta)))
@@ -6360,15 +6402,15 @@
                                    req-s-next {:op :datalog-query
                                                :req-id "req-seq-next"
                                                :voucher (assoc dac :nonce "sn-3" :seq (inc seq-a))}
-                                   [sts1 rs1] (rpc/reduce-rpc-voucher-charge
+                                   [sts1 rs1] (server-ctx/reduce-rpc-voucher-charge
                                                (rpc/init-voucher-ledger-state)
                                                req-s1
                                                (assoc base-opts :current-epoch ep0))
-                                   [_sts2 rs-replay] (rpc/reduce-rpc-voucher-charge
+                                   [_sts2 rs-replay] (server-ctx/reduce-rpc-voucher-charge
                                                       sts1
                                                       req-s-replay
                                                       (assoc base-opts :current-epoch (+ ep0 100)))
-                                   [sts3 rs-next] (rpc/reduce-rpc-voucher-charge
+                                   [sts3 rs-next] (server-ctx/reduce-rpc-voucher-charge
                                                    sts1
                                                    req-s-next
                                                    (assoc base-opts :current-epoch (+ ep0 100)))]
@@ -6379,7 +6421,7 @@
                                     (false? (:ok? rs-replay))
                                     (= :voucher-replay (:error rs-replay))
                                     (true? (:ok? rs-next))
-                                    (= (inc seq-a) (get-in sts3 [:seen-seq-hwm (:dac-id dac)]))))))]
+                                    (= (inc seq-a) (get-in sts3 [:channel-hwm (:dac-id dac) :seq]))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest enforce-rpc-voucher-policy-defer-commit-no-predebit-collision-test
@@ -6403,9 +6445,9 @@
           vp (rpc/enforce-rpc-voucher-policy :http req opts)]
       (is (true? (:ok? vp)))
       (is (false? (:charged? vp)))
-      (is (= 0 (get-in @ledger-atom [:spent (:dac-id dac)] 0)))
+      (is (= 0 (get-in @ledger-atom [:channel-hwm (:dac-id dac) :spent] 0)))
       ;; Now commit exact 100 ECH using the same req-id — must NOT hit :voucher-replay!
-      (let [[st' res] (rpc/reduce-rpc-voucher-charge
+      (let [[st' res] (server-ctx/reduce-rpc-voucher-charge
                        @ledger-atom
                        req
                        {:current-epoch 1000
@@ -6415,7 +6457,7 @@
         (is (true? (:ok? res)))
         (is (= 100 (:spent res)))
         (is (= 400 (:remaining res)))
-        (is (= 100 (get-in st' [:spent (:dac-id dac)])))))))
+        (is (= 100 (get-in st' [:channel-hwm (:dac-id dac) :spent])))))))
 
 (deftest verify-storage-rpc-voucher-balance-nil-sender-and-spki-norm-test
   (testing "BIP-057 Pre-Gate (Twin A L1): :require-verified-sender? true rejects nil sender; 88-hex SPKI matches raw 64-hex Ed25519 canonically"
@@ -6498,7 +6540,7 @@
                 :voucher (assoc dac :nonce "fixed-nonce" :seq 1)}]
       ;; 1. First request admitted under defer-commit, then committed at 100 ECH
       (is (true? (:ok? (rpc/enforce-rpc-voucher-policy :http req1 base-opts))))
-      (let [[st1 c1] (rpc/reduce-rpc-voucher-charge
+      (let [[st1 c1] (server-ctx/reduce-rpc-voucher-charge
                       @ledger-atom req1
                       (assoc base-opts :charge-amount 100))]
         (is (true? (:ok? c1)))
@@ -6523,7 +6565,7 @@
                        :req-id "r-bad-seq"
                        :voucher (assoc dac :nonce "fresh-n" :seq bad-seq)}
               vp-bad (rpc/enforce-rpc-voucher-policy :http bad-req base-opts)
-              [_ r-bad] (rpc/reduce-rpc-voucher-charge @ledger-atom bad-req (assoc base-opts :charge-amount 10))]
+              [_ r-bad] (server-ctx/reduce-rpc-voucher-charge @ledger-atom bad-req (assoc base-opts :charge-amount 10))]
           (is (false? (:ok? vp-bad)))
           (is (= :voucher-invalid-seq (:error vp-bad)))
           (is (false? (:ok? r-bad)))
@@ -6577,7 +6619,7 @@
       (doseq [big-seq huge-seqs]
         (let [bad-v (assoc dac :nonce "big-n" :seq big-seq)
               req {:op :datalog-query :req-id "r-big" :voucher bad-v}
-              [_ r-charge] (rpc/reduce-rpc-voucher-charge @ledger-atom req (assoc opts :charge-amount 10))
+              [_ r-charge] (server-ctx/reduce-rpc-voucher-charge @ledger-atom req (assoc opts :charge-amount 10))
               r-defer (rpc/enforce-rpc-voucher-policy :http req opts)
               r-bal (rpc/verify-storage-rpc-voucher-balance bad-v (assoc opts :op :blob-put-chunk :voucher-ledger-state @ledger-atom))]
           (is (false? (:ok? r-charge)))
@@ -6601,7 +6643,7 @@
                      :verified-sender holder-hex
                      :require-verified-sender? true}
           ;; Commit first write at 50 ECH
-          [st1 c1] (rpc/reduce-rpc-voucher-charge
+          [st1 c1] (server-ctx/reduce-rpc-voucher-charge
                     (rpc/init-voucher-ledger-state)
                     {:op :blob-put-chunk :req-id "put-1" :voucher v1}
                     (assoc base-opts :charge-amount 50))]

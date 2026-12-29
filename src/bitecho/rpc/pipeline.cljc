@@ -60,6 +60,10 @@
   "Maximum concurrent in-flight reserves per `[sender service-id]` for `:burn`."
   2)
 
+(def ^:const default-nullifier-retention-epochs
+  "Retention window in epochs for committed Spend-DAC storage voucher nullifiers."
+  64)
+
 (defn- send-fx
   [lease extra]
   (merge {:fx/type :fx/send} (select-keys lease [:sender :service-id :op :req-id]) extra))
@@ -110,6 +114,8 @@
     :window-cache {}
     :window-cache-order []
     :channel-hwm {}
+    :seen-nullifiers-by-epoch {}
+    :voucher-stats {:charged 0 :replayed 0 :cap-exceeded 0 :invalid-voucher 0}
     :replay-hits-count 0
     :wal-record-count 0}))
 
@@ -166,6 +172,197 @@
                 (some? (:seq l))
                 (= (long (:seq l)) (long vseq))))
          (:active-leases state))))
+
+(defn- active-nonce-in-flight?
+  [state ch-id nonce]
+  (boolean
+   (and (string? nonce) (not (str/blank? nonce))
+        (some (fn [[_ l]]
+                (and (= ch-id (:channel-id l))
+                     (= nonce (:nonce l))))
+              (:active-leases state)))))
+
+(defn- prune-nullifiers
+  [by-epoch cur-ep retention-epochs]
+  (let [min-keep-ep (- (long cur-ep) (long (or retention-epochs default-nullifier-retention-epochs)))]
+    (into {}
+          (filter (fn [[ep _]] (>= (long ep) min-keep-ep)))
+          (or by-epoch {}))))
+
+(defn channel-reserved
+  "Returns total ECH currently reserved in-flight across ALL modes (`:escrow`, `:burn`, `:storage`)
+   in `:active-leases` for `ch-id`."
+  [state ch-id]
+  (if (and (map? state) (string? ch-id))
+    (active-reserved-for-channel state ch-id)
+    0))
+
+(defn channel-used
+  "Exact algebraic spend+reserve total for `ch-id` against on-chain `core-spent`:
+   `max(core_spent, hwm_spent) + active_reserved`."
+  ([state ch-id] (channel-used state ch-id 0))
+  ([state ch-id core-spent]
+   (if-not (string? ch-id)
+     0
+     (let [hwm-spent (long (or (get-in state [:channel-hwm ch-id :spent]) 0))
+           base (if (schema/nat-int-val? core-spent) (long core-spent) 0)]
+       (+ (max base hwm-spent) (channel-reserved state ch-id))))))
+
+(defn channel-seq-hwm
+  "Returns the single-authority strictly monotonic `:seq` high-water mark for `ch-id`."
+  [state ch-id]
+  (if (and (map? state) (string? ch-id))
+    (long (or (get-in state [:channel-hwm ch-id :seq]) 0))
+    0))
+
+(defn storage-voucher-replayed?
+  "Checks whether `[ch-id vseq nonce]` violates the single-authority `:channel-hwm`,
+   in-flight `:active-leases`, or `:seen-nullifiers-by-epoch` window."
+  ([state ch-id vseq nonce cur-ep]
+   (storage-voucher-replayed? state ch-id vseq nonce cur-ep default-nullifier-retention-epochs))
+  ([state ch-id vseq nonce cur-ep retention-epochs]
+   (boolean
+    (and (map? state) (string? ch-id)
+         (or (and (schema/pos-int-val? vseq)
+                  (or (<= (long vseq) (channel-seq-hwm state ch-id))
+                      (active-seq-in-flight? state ch-id vseq)))
+             (active-nonce-in-flight? state ch-id nonce)
+             (and (string? nonce) (not (str/blank? nonce))
+                  (let [pruned (prune-nullifiers (:seen-nullifiers-by-epoch state)
+                                                 (if (schema/nat-int-val? cur-ep) (long cur-ep) 0)
+                                                 retention-epochs)]
+                    (boolean (some #(contains? % [ch-id nonce]) (vals pruned))))))))))
+
+(defn reserve-storage-lease
+  "Reserves a `:storage` voucher lease directly in `pipeline`'s single-authority `:active-leases`
+   against `:channel-hwm` (shared atomically with `:escrow` and `:burn`). Never advances `:channel-hwm`
+   until `commit-storage-lease` succeeds. Returns `[state' result]`."
+  [state {:keys [channel-id op req-id charge-amount channel-cap core-spent seq nonce
+                 expiry-epoch current-epoch now-ms ttl-ms]}]
+  (let [st (if (map? state) state (init-pipeline-state))
+        amt (if (schema/nat-int-val? charge-amount) (long charge-amount) -1)
+        cap (if (schema/nat-int-val? channel-cap) (long channel-cap) 0)
+        base-core (if (schema/nat-int-val? core-spent) (long core-spent) 0)
+        cur-ep (if (schema/nat-int-val? current-epoch) (long current-epoch) 0)
+        t (if (schema/safe-long-int? now-ms) (long now-ms) 0)
+        fail (fn [code detail extra]
+               [st (merge {:ok? false :error code :diagnose (fx/diag-fx code detail)} extra)])]
+    (cond
+      (neg? amt)
+      (fail :invalid-charge-amount {:op op :charge-amount charge-amount} nil)
+
+      (not (schema/non-blank-str? channel-id))
+      (fail :invalid-voucher {:op op} nil)
+
+      (storage-voucher-replayed? st channel-id seq nonce cur-ep)
+      (fail :voucher-replay {:op op :dac-id channel-id :seq seq} nil)
+
+      :else
+      (let [hwm-spent (long (or (get-in st [:channel-hwm channel-id :spent]) 0))
+            eff-spent (max base-core hwm-spent)
+            in-flight (active-reserved-for-channel st channel-id)
+            rem-bal (max 0 (- (- cap eff-spent) in-flight))]
+        (if (< rem-bal amt)
+          (fail :storage-voucher-insufficient
+                {:op op :dac-id channel-id :required amt :remaining rem-bal}
+                {:remaining rem-bal :required amt})
+          (let [next-lseq (inc (long (or (:lease-seq st) 0)))
+                gen-id (long (or (:generation st) 1))
+                lid (str "st-lease-" gen-id "-" next-lseq)
+                ch-exp (if (schema/nat-int-val? expiry-epoch) (long expiry-epoch) (+ cur-ep 1000))
+                lease {:lease-id lid
+                       :phase :executing
+                       :settlement-mode :storage
+                       :channel-id channel-id
+                       :channel-expiry-epoch ch-exp
+                       :op op
+                       :req-id req-id
+                       :reserved-ech amt
+                       :reserve-base-spent eff-spent
+                       :seq (when (schema/pos-int-val? seq) (long seq))
+                       :nonce (when (string? nonce) nonce)
+                       :expires-at-ms (+ t (if (schema/pos-int-val? ttl-ms) (long ttl-ms) registry/default-reserve-ttl-ms))}]
+            [(-> st
+                 (assoc :lease-seq next-lseq)
+                 (assoc-in [:active-leases lid] lease))
+             {:ok? true
+              :lease-id lid
+              :reserve-id lid
+              :dac-id channel-id
+              :charge-amount amt
+              :remaining (- rem-bal amt)}]))))))
+
+(defn commit-storage-lease
+  "Commits an in-flight `:storage` lease into the single-authority `:channel-hwm` via
+   `merge-commit-hwm` and records its nullifier. Returns `[state' result]`."
+  [state lease-id {:keys [current-epoch]}]
+  (let [st (if (map? state) state (init-pipeline-state))
+        lease (get-in st [:active-leases lease-id])]
+    (if-not (and (map? lease) (= :storage (:settlement-mode lease)))
+      [st {:ok? false :error :unknown-storage-reserve
+           :diagnose (fx/diag-fx :unknown-storage-reserve {:reserve-id lease-id})}]
+      (let [ch-id (:channel-id lease)
+            amt (long (or (:reserved-ech lease) 0))
+            cur-ep (if (schema/nat-int-val? current-epoch) (long current-epoch) 0)
+            nonce (str (or (:nonce lease) (:req-id lease) ""))
+            pruned (prune-nullifiers (:seen-nullifiers-by-epoch st) cur-ep default-nullifier-retention-epochs)
+            ep-seen (conj (set (or (get pruned cur-ep) #{})) [ch-id nonce])
+            hwm-delta {:seq (:seq lease)
+                       :actual-charge-ech amt
+                       :reserve-base-spent (:reserve-base-spent lease)
+                       :expiry-epoch (:channel-expiry-epoch lease)}
+            new-hwm (merge-commit-hwm (get-in st [:channel-hwm ch-id]) hwm-delta)
+            st' (-> st
+                    (update :active-leases dissoc lease-id)
+                    (assoc-in [:channel-hwm ch-id] new-hwm)
+                    (assoc :seen-nullifiers-by-epoch
+                           (if (str/blank? nonce) pruned (assoc pruned cur-ep ep-seen)))
+                    (update-in [:voucher-stats :charged] (fnil inc 0)))]
+        [st' {:ok? true
+              :dac-id ch-id
+              :epoch cur-ep
+              :charged-ech amt
+              :spent (:spent new-hwm)
+              :hwm new-hwm}]))))
+
+(defn release-storage-lease
+  "Releases an in-flight `:storage` lease cleanly on write failure, leaving `:channel-hwm`
+   and `:seen-nullifiers-by-epoch` 100% unadvanced. Returns `[state' result]`."
+  [state lease-id]
+  (let [st (if (map? state) state (init-pipeline-state))
+        lease (get-in st [:active-leases lease-id])]
+    (if (and (map? lease) (= :storage (:settlement-mode lease)))
+      [(update st :active-leases dissoc lease-id)
+       {:ok? true :released? true :reserve-id lease-id}]
+      [st {:ok? false :error :unknown-storage-reserve}])))
+
+(defn record-direct-voucher-charge
+  "Records a direct (non-reserved) Spend-DAC voucher charge into `:channel-hwm`,
+   `:seen-nullifiers-by-epoch`, and `:voucher-stats` (single HWM authority)."
+  [state {:keys [channel-id charge-amount vseq nonce cur-ep core-spent expiry-epoch retention-epochs]}]
+  (let [st (if (map? state) state (init-pipeline-state))
+        ep (if (schema/nat-int-val? cur-ep) (long cur-ep) 0)
+        amt (if (schema/nat-int-val? charge-amount) (long charge-amount) 0)
+        base (if (schema/nat-int-val? core-spent) (long core-spent) 0)
+        pruned (prune-nullifiers (:seen-nullifiers-by-epoch st) ep retention-epochs)
+        ep-seen (conj (set (or (get pruned ep) #{})) [channel-id (str (or nonce ""))])
+        new-hwm (merge-commit-hwm (get-in st [:channel-hwm channel-id])
+                                  {:seq vseq
+                                   :actual-charge-ech amt
+                                   :reserve-base-spent base
+                                   :expiry-epoch (or expiry-epoch (+ ep 1000))})]
+    (-> st
+        (assoc :seen-nullifiers-by-epoch (assoc pruned ep ep-seen))
+        (assoc-in [:channel-hwm channel-id] new-hwm)
+        (update-in [:voucher-stats :charged] (fnil inc 0)))))
+
+(defn record-voucher-stat
+  "Increments a voucher rejection/stat counter in `:voucher-stats` and optionally updates
+   pruned `:seen-nullifiers-by-epoch`."
+  [state stat-key pruned-buckets]
+  (let [st (if (map? state) state (init-pipeline-state))]
+    (cond-> (if stat-key (update-in st [:voucher-stats stat-key] (fnil inc 0)) st)
+      pruned-buckets (assoc :seen-nullifiers-by-epoch pruned-buckets))))
 
 (defn- release-lease-and-bucket
   [state lease-id]
@@ -801,7 +998,8 @@
                                (:active-leases state))
         [st1 fx1]
         (reduce (fn [[st fx] [lid lease]]
-                  (let [paid? (not= :free (:settlement-mode lease))
+                  (let [smode (:settlement-mode lease)
+                        paid? (and (not= :free smode) (not= :storage smode))
                         s' (release-lease-and-bucket st lid)]
                     [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
                      (cond-> (conj fx (fx/diag-fx :rpc-reserve-expired {:lease-id lid :service-id (:service-id lease)}))

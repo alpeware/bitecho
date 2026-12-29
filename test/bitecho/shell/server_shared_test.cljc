@@ -7148,8 +7148,8 @@
                        :now-ms-fn (constantly 1798061500000)
                        :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
                        :meter-read-fn #(deref meter-atom)
-                       :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
-                       :voucher-read-fn #(deref voucher-atom)
+                       :payment-ledger-step-fn #(server-shared/step-atom-pair! voucher-atom %)
+                       :payment-ledger-read-fn #(deref voucher-atom)
                        :pointer-get-fn server-shared/rpc-pointer-get
                        :resolve-cid-blob-fn (fn [c]
                                               (when (= c blob-cid)

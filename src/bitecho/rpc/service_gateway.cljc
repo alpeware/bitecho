@@ -21,7 +21,6 @@
    [bitecho.physics.receipt :as receipt]
    [bitecho.rpc.registry :as registry]
    [bitecho.storage.chunk-constants :as chunk-const]
-   [bitecho.transport.rpc :as rpc]
    [clojure.string :as str]
    [clojure.walk :as walk]))
 
@@ -97,13 +96,22 @@
 
 (def compute-quote-hash "Re-export of `bitecho.hub.common/compute-quote-hash`." hub-common/compute-quote-hash)
 
+(defn- gw-canonical-principal
+  [v]
+  (when (some? v)
+    (let [s (str/lower-case (str/trim (str v)))]
+      (when-not (str/blank? s)
+        (or (principal/canonical-raw32-hex s)
+            (principal/canonical-principal-id s {:allow-v0? true})
+            s)))))
+
 (defn canonical-caller-auth-payload
   "Canonical signing payload for `:caller-auth` binding `[req-id payload-sha256]` (`Axiom M1`)."
   [{:keys [channel-id holder recipient-principal settlement-mode max-price-ech seq quote-hash req-id payload-sha256]}]
   ["bitecho-rpc-caller-auth-v1"
    {:channel-id (str channel-id)
-    :holder (rpc/canonical-principal-str holder)
-    :recipient-principal (when recipient-principal (rpc/canonical-principal-str recipient-principal))
+    :holder (gw-canonical-principal holder)
+    :recipient-principal (when recipient-principal (gw-canonical-principal recipient-principal))
     :settlement-mode settlement-mode
     :max-price-ech (long (or max-price-ech 0))
     :seq (long (or seq 0))
@@ -121,7 +129,7 @@
     (and (nil? a) (nil? b)) true
     (or (nil? a) (nil? b)) false
     (principal/principal-equal? a b rotation-registry) true
-    :else (= (rpc/canonical-principal-str a) (rpc/canonical-principal-str b))))
+    :else (= (gw-canonical-principal a) (gw-canonical-principal b))))
 
 (defn hex-normalize-proof
   "Recursively converts raw byte arrays (`fressian/bytes?`) inside PQC proof/WAL
@@ -265,8 +273,8 @@
   (crypto/sha256-hex
    (fressian/encode-canonical
     ["bitecho-rpc-receipt-id-v1"
-     (rpc/canonical-principal-str provider-principal)
-     (rpc/canonical-principal-str sender)
+     (gw-canonical-principal provider-principal)
+     (gw-canonical-principal sender)
      (str service-id)
      (str op)
      (str req-id)

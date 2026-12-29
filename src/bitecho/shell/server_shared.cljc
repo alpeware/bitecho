@@ -236,7 +236,6 @@
             reg-diags (filterv fx/diagnose? reg-fx)
             gw-st (assoc st'
                          :services (get-in st' [:registry :services])
-                         :active-reserves {}
                          :diagnostics {}
                          :boot-diagnostics (into (vec (or diagnostics [])) reg-diags))]
         {:policy pol
@@ -550,16 +549,13 @@
                 {:ok? false :error :missing-blob :cid ncid}))))))))
 
 (defn payment-ledger-ctx-opts
-  "Builds unified `:payment-ledger-*` or legacy split `:voucher-*`/`:gw-*` adapter map for `build-server-rpc-ctx`."
-  [pl-atom voucher-atom gw-atom wrap-step-fn]
-  (let [step (or wrap-step-fn (fn [a] #(step-atom-pair! a %)))]
-    (if pl-atom
-      {:payment-ledger-step-fn (step pl-atom)
-       :payment-ledger-read-fn #(deref pl-atom)}
-      {:voucher-step-fn (step voucher-atom)
-       :voucher-read-fn #(deref voucher-atom)
-       :gw-step-fn (when gw-atom #(step-atom-pair! gw-atom %))
-       :gw-read-fn (when gw-atom #(deref gw-atom))})))
+  "Builds single-authority `:payment-ledger-step-fn` / `:payment-ledger-read-fn` adapter map
+   for `build-server-rpc-ctx` backed by ONE unified `rpc/pipeline` atom."
+  ([pl-atom] (payment-ledger-ctx-opts pl-atom nil))
+  ([pl-atom wrap-step-fn]
+   (let [step (or wrap-step-fn (fn [a] #(step-atom-pair! a %)))]
+     {:payment-ledger-step-fn (step pl-atom)
+      :payment-ledger-read-fn #(deref pl-atom)})))
 
 (defn maybe-init-native-datalog-service-gateway!
   "Cross-platform BIP-057 Phase 3 opt-in native `:datalog-query` service gateway initializer.

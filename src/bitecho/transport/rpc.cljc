@@ -361,16 +361,11 @@
              (spend-dac/verify-spend-dac-signature dac)))))))
 
 (defn init-voucher-ledger-state
-  "BIP-038 Gate 4 (L3) + BIP-057 Pre-Gate: Initializes pure server-side Spend-DAC spend,
-   multi-epoch nullifier, and monotonic `:seq` HWM ledger."
+  "BIP-063 Wave 3 (P7): Initializes empty voucher nullifier/stat map.
+   Authoritative `:channel-hwm` & `:active-leases` state is owned exclusively by `bitecho.rpc.pipeline`."
   []
-  {:spent {}
-   :seen-nullifiers-by-epoch {}
-   :seen-seq-hwm {}
-   :diagnostics {:charged 0
-                 :replayed 0
-                 :cap-exceeded 0
-                 :invalid-voucher 0}})
+  {:seen-nullifiers-by-epoch {}
+   :voucher-stats {:charged 0 :replayed 0 :cap-exceeded 0 :invalid-voucher 0}})
 
 (def ^:private nullifier-retention-epochs 16)
 
@@ -409,10 +404,51 @@
             (principal/canonical-principal-id s {:allow-v0? true})
             s)))))
 
-(defn- evaluate-rpc-voucher-check
-  "BIP-059 S0/S2: Single unified pure Sans-IO voucher validation helper (signature, holder binding,
-   monotonic `:seq` HWM, multi-epoch `[dac-id nonce]` nullifier window, and cap check).
-   Used identically by `reduce-rpc-voucher-charge` and `enforce-rpc-voucher-policy-pure`."
+(defn- read-channel-reserved
+  [st ch-id]
+  (if (and (map? st) (string? ch-id))
+    (reduce-kv (fn [acc _ l] (if (= ch-id (:channel-id l)) (+ acc (long (or (:reserved-ech l) 0))) acc))
+               0
+               (:active-leases st))
+    0))
+
+(defn- read-channel-used
+  [st ch-id core-spent]
+  (if-not (string? ch-id)
+    0
+    (+ (max (long (or core-spent 0))
+            (long (or (get-in st [:channel-hwm ch-id :spent]) 0)))
+       (read-channel-reserved st ch-id))))
+
+(defn- read-channel-seq-hwm
+  [st ch-id]
+  (if (and (map? st) (string? ch-id))
+    (long (or (get-in st [:channel-hwm ch-id :seq]) 0))
+    0))
+
+(defn- read-voucher-replayed?
+  [st ch-id vseq nonce cur-ep retention-epochs]
+  (boolean
+   (and (map? st) (string? ch-id)
+        (or (and (schema/pos-int-val? vseq)
+                 (or (<= (long vseq) (read-channel-seq-hwm st ch-id))
+                     (boolean (some (fn [[_ l]]
+                                      (and (= ch-id (:channel-id l))
+                                           (some? (:seq l))
+                                           (= (long (:seq l)) (long vseq))))
+                                    (:active-leases st)))))
+            (and (string? nonce) (not (str/blank? nonce))
+                 (or (boolean (some (fn [[_ l]] (and (= ch-id (:channel-id l)) (= nonce (:nonce l))))
+                                    (:active-leases st)))
+                     (let [min-keep (- (long (or cur-ep 0)) (long (or retention-epochs nullifier-retention-epochs)))]
+                       (boolean (some #(contains? (val %) [ch-id nonce])
+                                      (filter (fn [[ep _]] (>= (long ep) min-keep))
+                                              (or (:seen-nullifiers-by-epoch st) {})))))))))))
+
+(defn evaluate-rpc-voucher-check
+  "BIP-059 S0/S2 + BIP-063 Wave 3: Single unified pure read-only voucher validation helper
+   (signature, holder binding, monotonic `:channel-hwm` `:seq`, multi-epoch `[dac-id nonce]`
+   nullifier window, and cap check). Zero HWM writes."
   [ledger-state req {:keys [charge-amount current-epoch defer?] :as opts}]
   (let [st (or ledger-state (init-voucher-ledger-state))
         op (:op req)
@@ -456,16 +492,14 @@
             nonce (str (or (:nonce voucher) (get voucher "nonce") (:req-id req) ""))
             seq-info (parse-voucher-seq voucher req)
             vseq (when (:ok? seq-info) (:seq seq-info))
-            prior-hwm (long (get-in st [:seen-seq-hwm dac-id] 0))
+            prior-hwm (read-channel-seq-hwm st dac-id)
             nullifier [dac-id nonce]
             min-keep-ep (- cur-ep nullifier-retention-epochs)
             pruned-buckets (into {}
                                  (filter (fn [[ep _]] (>= (long ep) min-keep-ep)))
                                  (or (:seen-nullifiers-by-epoch st) {}))
-            epoch-seen (get pruned-buckets cur-ep #{})
             seen-in-window? (boolean (some #(contains? % nullifier) (vals pruned-buckets)))
-            prior-spent (long (max (long (or (:spent dac) 0))
-                                   (long (get-in st [:spent dac-id] 0))))
+            prior-spent (read-channel-used st dac-id (long (or (:spent dac) 0)))
             rem-bal (max 0 (- cap prior-spent))
             next-spent (+ prior-spent amt)]
         (cond
@@ -492,37 +526,21 @@
            :dac-id dac-id
            :cur-ep cur-ep
            :vseq vseq
-           :nullifier nullifier
+           :nonce nonce
+           :amt amt
+           :core-spent (long (or (:spent dac) 0))
+           :expiry-epoch (long (or (:expiry-epoch dac) (+ cur-ep 1000)))
            :pruned-buckets pruned-buckets
-           :epoch-seen epoch-seen
            :next-spent next-spent
            :remaining (- cap next-spent)
            :rem-bal rem-bal})))))
 
-(defn reduce-rpc-voucher-charge
-  "BIP-038 Gate 4 + BIP-057 Pre-Gate + BIP-059 S0: Pure Sans-IO server-side Spend-DAC spend &
-   multi-epoch nullifier / monotonic `:seq` HWM reducer.
-   Returns `[new-ledger-state result]`."
-  [ledger-state req opts]
-  (let [st (or ledger-state (init-voucher-ledger-state))
-        chk (evaluate-rpc-voucher-check st req (assoc opts :defer? false))]
-    (if-not (:ok? chk)
-      [(cond-> (bump-diag st (:diag-key chk))
-         (:pruned-buckets chk) (assoc :seen-nullifiers-by-epoch (:pruned-buckets chk)))
-       (:result chk)]
-      [(cond-> (-> st
-                   (assoc :seen-nullifiers-by-epoch
-                          (assoc (:pruned-buckets chk) (:cur-ep chk) (conj (:epoch-seen chk) (:nullifier chk))))
-                   (assoc-in [:spent (:dac-id chk)] (:next-spent chk))
-                   (bump-diag :charged))
-         (some? (:vseq chk)) (assoc-in [:seen-seq-hwm (:dac-id chk)] (:vseq chk)))
-       {:ok? true :dac-id (:dac-id chk) :epoch (:cur-ep chk) :spent (:next-spent chk) :remaining (:remaining chk)}])))
-
 (defn enforce-rpc-voucher-policy-pure
-  "BIP-059 S0: 100% pure Sans-IO RPC voucher policy evaluator returning `[new-ledger-state result]`.
-   Zero atoms, zero `swap!`, zero `deref` (Rule 2). Shares the exact same `evaluate-rpc-voucher-check`
-   nullifier/HWM/holder/cap logic across both immediate and deferred commit modes."
-  [_transport ledger-state req {:keys [paid-reads-enabled? defer-voucher-commit? defer-voucher-commit-ops gateway-paid-ops] :as opts}]
+  "BIP-059 S0 + BIP-063 Wave 3: 100% pure Sans-IO RPC voucher policy evaluator returning
+   `[new-ledger-state result]`. Delegates `:channel-hwm` writes via `:voucher-record-charge-fn`
+   (injected by `bitecho.rpc.server-ctx` using `bitecho.rpc.pipeline`)."
+  [_transport ledger-state req {:keys [paid-reads-enabled? defer-voucher-commit? defer-voucher-commit-ops
+                                       gateway-paid-ops voucher-record-charge-fn voucher-record-stat-fn] :as opts}]
   (let [st (or ledger-state (init-voucher-ledger-state))
         op (:op req)]
     (if-not (and (true? paid-reads-enabled?)
@@ -554,8 +572,31 @@
                    :remaining (:rem-bal chk)}]))
 
           :else
-          (let [[st' r] (reduce-rpc-voucher-charge st req opts)]
-            [st' (if (:ok? r) (assoc r :charged? true :op op) r)]))))))
+          (let [chk (evaluate-rpc-voucher-check st req (assoc opts :defer? false))]
+            (if-not (:ok? chk)
+              [(if (fn? voucher-record-stat-fn)
+                 (voucher-record-stat-fn st (:diag-key chk) (:pruned-buckets chk))
+                 (cond-> (update-in st [:voucher-stats (:diag-key chk)] (fnil inc 0))
+                   (:pruned-buckets chk) (assoc :seen-nullifiers-by-epoch (:pruned-buckets chk))))
+               (:result chk)]
+              [(if (fn? voucher-record-charge-fn)
+                 (voucher-record-charge-fn
+                  st {:channel-id (:dac-id chk)
+                      :charge-amount (:amt chk)
+                      :vseq (:vseq chk)
+                      :nonce (:nonce chk)
+                      :cur-ep (:cur-ep chk)
+                      :core-spent (:core-spent chk)
+                      :expiry-epoch (:expiry-epoch chk)
+                      :retention-epochs nullifier-retention-epochs})
+                 (let [ep (:cur-ep chk)
+                       pruned (:pruned-buckets chk)
+                       ep-seen (conj (set (or (get pruned ep) #{})) [(:dac-id chk) (str (or (:nonce chk) ""))])]
+                   (-> st
+                       (assoc :seen-nullifiers-by-epoch (assoc pruned ep ep-seen))
+                       (update-in [:voucher-stats :charged] (fnil inc 0)))))
+               {:ok? true :charged? true :op op :dac-id (:dac-id chk)
+                :epoch (:cur-ep chk) :spent (:next-spent chk) :remaining (:remaining chk)}])))))))
 
 (defn enforce-rpc-voucher-policy
   "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across
@@ -1349,31 +1390,20 @@
          (let [dac-id (str (:dac-id dac))
                cur-ep (long (or current-epoch 0))
                vseq (:seq seq-info)
-               prior-hwm (long (get-in voucher-ledger-state [:seen-seq-hwm dac-id] 0))
-               nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))
-               nullifier [dac-id nonce]
-               min-keep-ep (- cur-ep nullifier-retention-epochs)
-               seen-in-window? (and (map? voucher-ledger-state)
-                                    (not (str/blank? nonce))
-                                    (boolean
-                                     (some #(contains? (val %) nullifier)
-                                           (filter (fn [[ep _]] (>= (long ep) min-keep-ep))
-                                                   (or (:seen-nullifiers-by-epoch voucher-ledger-state) {})))))
-               seq-replayed? (and (map? voucher-ledger-state)
-                                  (some? vseq)
-                                  (<= vseq prior-hwm))]
-           (if (or seq-replayed? seen-in-window?)
+               nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))]
+           (if (read-voucher-replayed? voucher-ledger-state dac-id vseq nonce cur-ep nullifier-retention-epochs)
              {:ok? false
               :present? true
               :balance 0
               :reason :voucher-replay
               :dac-id dac-id}
-             (let [eff-ledger (long (max (long (or ledger-spent 0))
-                                         (long (get-in voucher-ledger-state [:spent dac-id] 0))))
+             (let [eff-ledger (read-channel-used voucher-ledger-state dac-id (long (or ledger-spent 0)))
                    bal (remaining-voucher-balance dac eff-ledger)]
                {:ok? true
                 :present? true
                 :balance bal
+                :cap (long (or (:cap dac) 0))
+                :expiry-epoch (long (or (:expiry-epoch dac) (+ cur-ep 1000)))
                 :dac-id dac-id}))))))))
 
 (defn maybe-attach-pointer-mldsa65-binding
@@ -1553,7 +1583,8 @@
   ([meter-state policy voucher-ledger-state]
    (let [st (when (map? meter-state) meter-state)
          diag (schema/safe-map-get st :diagnostics)
-         vdiag (schema/safe-map-get voucher-ledger-state :diagnostics)
+         vdiag (or (schema/safe-map-get voucher-ledger-state :voucher-stats)
+                   (schema/safe-map-get voucher-ledger-state :diagnostics))
          raw-mode (when (map? policy)
                     (or (when (true? (schema/safe-map-get policy :storage-rpc-enforce?)) :enforce)
                         (schema/safe-map-get policy :metering-mode)

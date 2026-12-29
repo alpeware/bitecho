@@ -25,6 +25,7 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.telemetry-archive :as archive]
+            [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
@@ -488,7 +489,7 @@
           norm-dac (spend-dac/issue-spend-dac (:spki-hex issuer) (:private issuer)
                                               {:dac-id "dac-norm" :holder (:spki-hex holder) :cap 1000 :issued-epoch 1 :expiry-epoch 100 :allowed-ops #{:blob-get-chunk}})
           req-neg (rpc/make-rpc-req "r-neg" :blob-get-chunk {:cid "x"} norm-dac)
-          [l' r-neg] (rpc/reduce-rpc-voucher-charge (rpc/init-voucher-ledger-state) req-neg {:current-epoch 10 :trusted-dac-anchors #{(:spki-hex issuer)} :charge-amount -50})
+          [l' r-neg] (server-ctx/reduce-rpc-voucher-charge (server-ctx/init-payment-ledger) req-neg {:current-epoch 10 :trusted-dac-anchors #{(:spki-hex issuer)} :charge-amount -50})
           ;; B. spend_dac: revoke-spend-dac rejects nil signer key
           sd-st {:epoch 10 :spend-dacs {"dac-norm" norm-dac} :diagnostics {}}
           rev-nil (spend-dac/revoke-spend-dac sd-st (:spki-hex issuer) nil "dac-norm" 10)

@@ -134,8 +134,6 @@
    (server-shared/make-atom-cursor root (if (vector? path-or-k) path-or-k [path-or-k]))))
 
 (def ^:private default-payment-ledger-atom (root-path-cursor [:payment-ledger]))
-(def ^:private default-voucher-ledger-atom (root-path-cursor [:payment-ledger :voucher]))
-(def ^:private default-service-gateway-atom (root-path-cursor [:payment-ledger :gateway]))
 
 (def ^:private inc0 (fnil inc 0))
 (defn- inc-diag!
@@ -1796,7 +1794,7 @@
       :tls-ab-bytes tls-ab-bytes
       :mem-acct mem-acct
       :storage-metering-state (if-let [ma (:storage-metering-atom rt)] @ma (:default-storage-metering rt-metrics))
-      :voucher-ledger-state (if-let [va (:voucher-ledger-atom rt)] @va (get-in rt-metrics [:payment-ledger :voucher]))
+      :voucher-ledger-state (if-let [pa (or (:payment-ledger-atom rt) (:voucher-ledger-atom rt))] @pa (:payment-ledger rt-metrics))
       :now-ms (.now js/Date)})))
 
 (defn- resolve-safe-content-root-async!
@@ -2839,13 +2837,12 @@
   (let [sa (or (:subnet-atom rt) state-atom)
         subnet-st-fn (fn [] (when sa @sa))
         meter-atom (or (:storage-metering-atom rt) (root-key-cursor :default-storage-metering))
-        voucher-atom (or (:voucher-ledger-atom rt) default-voucher-ledger-atom)
-        gw-atom (or (:service-gateway-atom rt) (get-in rt [:config :service-gateway-atom]))
         pl-atom (or (:payment-ledger-atom rt)
                     (get-in rt [:config :payment-ledger-atom])
-                    (when (and (identical? voucher-atom default-voucher-ledger-atom)
-                               (or (nil? gw-atom) (identical? gw-atom default-service-gateway-atom)))
-                      default-payment-ledger-atom))
+                    (:service-gateway-atom rt)
+                    (get-in rt [:config :service-gateway-atom])
+                    (:voucher-ledger-atom rt)
+                    default-payment-ledger-atom)
         def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
         dl-atom (or (:datalog-conn-atom rt) (root-key-cursor :datalog-conn))
         base-cfg (or (:config rt) {})
@@ -3014,8 +3011,8 @@
                           (log-diag! :datalog-query-eval-failed :detail (if e (.-message e) "unknown"))
                           {:ok? false :error :invalid-datalog-query})))
        :capability-invoke-fn server-shared/rpc-capability-invoke
-       :extra-ctx {:voucher-ledger-atom voucher-atom}}
-      (server-shared/payment-ledger-ctx-opts pl-atom voucher-atom gw-atom step-diag!)))))
+       :extra-ctx {:voucher-ledger-atom pl-atom}}
+      (server-shared/payment-ledger-ctx-opts pl-atom step-diag!)))))
 
 (defn- resolve-faucet-validator-urls
   "Resolves upstream validator HTTPS URLs for standalone faucet epoch sync and Spend-DAC
@@ -5794,8 +5791,8 @@
                        :default-state-dir ".bitecho-node-infra"
                        :load-wal-lines-fn node-read-service-gateway-wal-lines!
                        :make-atom-fn (fn [gw-st]
-                                       (reset! default-service-gateway-atom gw-st)
-                                       default-service-gateway-atom)
+                                       (reset! default-payment-ledger-atom gw-st)
+                                       default-payment-ledger-atom)
                        :append-wal-fn node-append-service-gateway-wal!
                        :now-ms (.now js/Date)}))
             eff-config (cond-> config

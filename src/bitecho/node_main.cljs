@@ -4692,20 +4692,19 @@
                                  [(cond-> (-> rt (assoc-in [:plugin-rpc :registry] reg') (assoc :service-gateway gw'))
                                     res-accepted? (update-in [:plugin-rpc :reply-routes] dissoc rkey))
                                   [cfx rinfo gcfx]])))
-                            com-wal-fx (let [w (first-fx gcfx :wal-append-fsync)] (when (= :commit (get-in w [:record :kind])) w))
                             wal-comp-res (if (seq gcfx) (flush-gateway-wal-effects! runtime-atom state-dir gcfx) {:ok? true})
-                            com-ack-fx (when com-wal-fx (ack-wal! (:lease-id rt-info) :commit wal-comp-res))
+                            com-ack-fx (when (= :commit (get-in (first-fx gcfx :wal-append-fsync) [:record :kind]))
+                                         (ack-wal! (:lease-id rt-info) :commit wal-comp-res))
                             gw-send-fx (or (first-t com-ack-fx :fx/send) (first-t gcfx :fx/send))
-                            gw-late-fx (some #(= :rpc-late-commit-dropped (:code %)) gcfx)
                             resp (:response (first-fx cfx :send-peer-rpc-res))
                             target-sid (or (:session-id rt-info) (when initial? sid-wire))]
-                        (when (and resp (not gw-late-fx))
-                          (if target-sid
-                            (if-not (:ok? wal-comp-res)
-                              (reply-for! target-sid e-req (or (:op-str rt-info) op-str) false nil :rpc-wal-write-failed nil)
-                              (reply-for! target-sid e-req (or (:op-str rt-info) op-str)
-                                          (boolean (:ok? resp)) (:data resp) (:error resp) (:settlement-receipt gw-send-fx)))
-                            (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] inc0)))
+                        (when (and resp (not-any? #(= :rpc-late-commit-dropped (:code %)) gcfx))
+                          (if-not target-sid
+                            (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] inc0)
+                            (apply reply-for! target-sid e-req (or (:op-str rt-info) op-str)
+                                   (if (and (:ok? wal-comp-res) (not= false (:ok? gw-send-fx)))
+                                     [(boolean (:ok? resp)) (:data resp) (:error resp) (:settlement-receipt gw-send-fx)]
+                                     [false nil (or (:error gw-send-fx) :rpc-wal-write-failed) nil]))))
                         (recur (first-fx cfx :execute-plugin-invoke) false))))
 
                   diag-fx

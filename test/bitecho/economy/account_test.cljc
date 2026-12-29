@@ -22,6 +22,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.rpc.server-ctx :as server-ctx]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -1094,15 +1095,15 @@
                             :revoked-dacs #{}
                             :charge-amount charge1}
                       req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
-                      l0 (rpc/init-voucher-ledger-state)
-                      [l1 r1] (rpc/reduce-rpc-voucher-charge l0 req1 opts)
+                      l0 (server-ctx/init-payment-ledger)
+                      [l1 r1] (server-ctx/reduce-rpc-voucher-charge l0 req1 opts)
                       ;; Replaying the exact same req-id / nullifier MUST fail closed
-                      [l2 r-replay] (rpc/reduce-rpc-voucher-charge l1 req1 opts)
+                      [l2 r-replay] (server-ctx/reduce-rpc-voucher-charge l1 req1 opts)
                       ;; Spending more than remaining cap MUST fail closed
                       req-over (rpc/make-rpc-req "req-over" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
-                      [_ r-over] (rpc/reduce-rpc-voucher-charge l2 req-over (assoc opts :charge-amount (inc (- cap charge1))))]
+                      [_ r-over] (server-ctx/reduce-rpc-voucher-charge l2 req-over (assoc opts :charge-amount (inc (- cap charge1))))]
                   (and (true? (:ok? r1))
-                       (= charge1 (get-in l1 [:spent (:dac-id dac)]))
+                       (= charge1 (get-in l1 [:channel-hwm (:dac-id dac) :spent]))
                        (false? (:ok? r-replay))
                        (= :voucher-replay (:error r-replay))
                        (= :fx/diagnose (get-in r-replay [:diagnose :fx/type]))

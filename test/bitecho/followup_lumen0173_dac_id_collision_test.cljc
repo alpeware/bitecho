@@ -9,6 +9,7 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -70,7 +71,7 @@
 
         (testing "Server reduce-rpc-voucher-charge isolates [:spent dac-id] and [:seen-seq-hwm dac-id] between Alice and Bob"
           (let [anchors #{(:spki-hex alice) (:spki-hex bob)}
-                [st1 charge-a1] (rpc/reduce-rpc-voucher-charge
+                [st1 charge-a1] (server-ctx/reduce-rpc-voucher-charge
                                  (rpc/init-voucher-ledger-state)
                                  {:op :blob-get-chunk
                                   :req-id "a-1"
@@ -78,7 +79,7 @@
                                  {:current-epoch ep
                                   :trusted-dac-anchors anchors
                                   :charge-amount 120})
-                [st2 charge-b1] (rpc/reduce-rpc-voucher-charge
+                [st2 charge-b1] (server-ctx/reduce-rpc-voucher-charge
                                  st1
                                  {:op :blob-get-chunk
                                   :req-id "b-1"
@@ -88,10 +89,10 @@
                                   :charge-amount 45})]
             (is (true? (:ok? charge-a1)))
             (is (true? (:ok? charge-b1)) (pr-str charge-b1))
-            (is (= 120 (get-in st2 [:spent (:dac-id r-alice)])))
-            (is (= 45 (get-in st2 [:spent (:dac-id r-bob)])))
-            (is (= 5 (get-in st2 [:seen-seq-hwm (:dac-id r-alice)])))
-            (is (= 1 (get-in st2 [:seen-seq-hwm (:dac-id r-bob)])))))))))
+            (is (= 120 (get-in st2 [:channel-hwm (:dac-id r-alice) :spent])))
+            (is (= 45 (get-in st2 [:channel-hwm (:dac-id r-bob) :spent])))
+            (is (= 5 (get-in st2 [:channel-hwm (:dac-id r-alice) :seq])))
+            (is (= 1 (get-in st2 [:channel-hwm (:dac-id r-bob) :seq])))))))))
 
 (deftest prop-circle-auto-dac-ids-never-collide-test
   (testing "Property: Distinct issuer suffixes never collide on auto-provisioned dac-ids or shared ledger charges"
@@ -111,19 +112,19 @@
                                            {:epoch ep}
                                            {:op :blob-get-chunk :pubkey-hex (:spki-hex u-b) :privkey-bytes (:priv u-b) :cap 1000})
                                        anchors #{(:spki-hex u-a) (:spki-hex u-b)}
-                                       [l1 ca] (rpc/reduce-rpc-voucher-charge
+                                       [l1 ca] (server-ctx/reduce-rpc-voucher-charge
                                                 (rpc/init-voucher-ledger-state)
                                                 {:op :blob-get-chunk :req-id "r1" :voucher (assoc (:voucher ra) :nonce "n-a" :seq 3)}
                                                 {:current-epoch ep :trusted-dac-anchors anchors :charge-amount amt-a})
-                                       [l2 cb] (rpc/reduce-rpc-voucher-charge
+                                       [l2 cb] (server-ctx/reduce-rpc-voucher-charge
                                                 l1
                                                 {:op :blob-get-chunk :req-id "r2" :voucher (assoc (:voucher rb) :nonce "n-b" :seq 1)}
                                                 {:current-epoch ep :trusted-dac-anchors anchors :charge-amount amt-b})]
                                    (and (not= (:dac-id ra) (:dac-id rb))
                                         (true? (:ok? ca))
                                         (true? (:ok? cb))
-                                        (= amt-a (get-in l2 [:spent (:dac-id ra)]))
-                                        (= amt-b (get-in l2 [:spent (:dac-id rb)])))))))]
+                                        (= amt-a (get-in l2 [:channel-hwm (:dac-id ra) :spent]))
+                                        (= amt-b (get-in l2 [:channel-hwm (:dac-id rb) :spent])))))))]
       (is (:pass? (tc/quick-check 20 prop))))))
 
 #?(:cljs

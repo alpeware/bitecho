@@ -50,26 +50,29 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-063 Wave 2 re-baseline:
-   deleted duplicate `service_gateway` reducer/WAL replay & `server_ctx/ensure-pipeline-gw`;
-   tightened :max-total-sexprs 330950->329330 (-1620), :max-sexprs-per-cap 8072.0->8032.5,
-   :max-diag-update-ins 304->300; re-baselined :min-cljc-share, :max-test-sexprs, and
-   :max-test-prod-sexpr-ratio for pure .cljc deletion + Ratchet v3 P7 scanners;
-   exact zero-slack ceilings for Wave 2). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-063 Wave 3 re-baseline:
+   unified storage vouchers into rpc/pipeline :channel-hwm + :active-leases, deleted
+   :seen-seq-hwm, :active-storage-reserves, :seq-window & dual-atom fallback;
+   tightened :max-total-sexprs 329330->329309, :max-sexprs-per-cap 8032.5->8032.0,
+   :min-cljc-share 0.786785->0.78685, :max-shell-total-sexprs 103283->103242,
+   :max-shell-node-full-sexprs 21457->21429, :max-shell-jvm-full-sexprs 11435->11422,
+   :min-defspec-share 0.32939->0.32986; re-baselined :max-test-sexprs &
+   :max-test-prod-sexpr-ratio for Ratchet v3 :max-payment-hwm-writers scanner +
+   Wave 3 interleaved HWM defspec). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329330
-   :max-sexprs-per-cap 8032.5
-   :min-cljc-share 0.786785
+   :max-total-sexprs 329309
+   :max-sexprs-per-cap 8032.0
+   :min-cljc-share 0.78685
    :max-ns-sexprs 14900
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-063 Wave 1; zero slack)
-   :max-shell-total-sexprs 103283
+   ;; P4: Per-target shell s-exprs (BIP-063 Wave 3; zero slack)
+   :max-shell-total-sexprs 103242
    :max-shell-browser-sexprs 23252
    :max-shell-node-light-sexprs 26358
    :max-shell-jvm-light-sexprs 7925
-   :max-shell-node-full-sexprs 21457
-   :max-shell-jvm-full-sexprs 11435
+   :max-shell-node-full-sexprs 21429
+   :max-shell-jvm-full-sexprs 11422
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 5
@@ -94,14 +97,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-063 Wave 2)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-063 Wave 3)
    :max-test-files 280
-   :max-test-sexprs 343911
-   :max-test-prod-sexpr-ratio 1.044275
+   :max-test-sexprs 344173
+   :max-test-prod-sexpr-ratio 1.04515
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.32939})
+   :min-defspec-share 0.32986})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

@@ -271,7 +271,7 @@
       (is (true? (:ok? @result-box)) (pr-str @result-box))
       (is (= 2 (count @seen-nonces)))
       (is (= 2 (count (set @seen-nonces))) "Every chunk RPC must carry a distinct :nonce to avoid :voucher-replay")
-      (is (= 2 (get-in @ledger-atom [:diagnostics :charged]))))))
+      (is (= 2 (get-in @ledger-atom [:voucher-stats :charged]))))))
 
 (deftest m1-browser-light-state-unwrap-and-l1-holder-binding-and-l2-anchor-filter-test
   (testing "M1: select-storage-rpc-voucher unwraps browser {:light-state ...} wrapper; L1: verify-storage-rpc-voucher-balance enforces :holder == :verified-sender; L2: skips untrusted/blank-issuer vouchers when :trusted-dac-anchors is provided"
@@ -1004,8 +1004,8 @@
                         :now-ms-fn (constantly 1798312500000)
                         :meter-step-fn #(server-shared/step-atom-pair! meter-atom %)
                         :meter-read-fn #(deref meter-atom)
-                        :voucher-step-fn #(server-shared/step-atom-pair! voucher-atom %)
-                        :voucher-read-fn #(deref voucher-atom)
+                        :payment-ledger-step-fn #(server-shared/step-atom-pair! voucher-atom %)
+                        :payment-ledger-read-fn #(deref voucher-atom)
                         :pointer-get-fn server-shared/rpc-pointer-get
                         :resolve-cid-blob-fn (fn [cid]
                                                (if-let [entry (get-in @subnet-atom [:data :blobs :entries cid])]

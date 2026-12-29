@@ -1078,8 +1078,6 @@
           res)))))
 
 (def ^:private default-payment-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger]))
-(def ^:private default-voucher-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger :voucher]))
-(def ^:private default-service-gateway-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger :gateway]))
 (def ^:private default-storage-metering-atom (server-shared/make-atom-cursor default-http-runtime-atom [:storage-metering]))
 (def ^:private default-faucet-atom (server-shared/make-atom-cursor default-http-runtime-atom [:default-faucet]))
 
@@ -1124,13 +1122,12 @@
         meter-atom (or (:storage-metering-atom config)
                        (:storage-metering-atom subnet-runtime)
                        default-storage-metering-atom)
-        voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
-        gw-atom (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
         pl-atom (or (:payment-ledger-atom config)
                     (:payment-ledger-atom subnet-runtime)
-                    (when (and (identical? voucher-atom default-voucher-ledger-atom)
-                               (or (nil? gw-atom) (identical? gw-atom default-service-gateway-atom)))
-                      default-payment-ledger-atom))
+                    (:service-gateway-atom config)
+                    (:service-gateway-atom subnet-runtime)
+                    (:voucher-ledger-atom config)
+                    default-payment-ledger-atom)
         def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
         dl-atom (or (:datalog-conn-atom config) relay-atom)
         eff-config (server-shared/build-effective-rpc-config config subnet-runtime nil false)]
@@ -1232,8 +1229,8 @@
                     (locking dl-atom
                       (server-shared/run-mode-b-datalog-step!
                        dl-atom def-atom dl-req {:dl-key :datalog-conn})))
-       :extra-ctx {:voucher-ledger-atom voucher-atom}}
-      (server-shared/payment-ledger-ctx-opts pl-atom voucher-atom gw-atom nil)))))
+       :extra-ctx {:voucher-ledger-atom pl-atom}}
+      (server-shared/payment-ledger-ctx-opts pl-atom)))))
 
 (defonce ^:private upstream-validator-http-client
   (delay
@@ -1974,9 +1971,9 @@
                   direct-bytes (long (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0))
                   direct-count (long (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0))
                   meter-atom (or (:storage-metering-atom config) (:storage-metering-atom subnet-runtime) default-storage-metering-atom)
-                  voucher-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
+                  pl-atom (or (:payment-ledger-atom config) (:voucher-ledger-atom config) default-payment-ledger-atom)
                   m-sum (transport-rpc/storage-metering-status-summary
-                         @meter-atom (transport-rpc/resolve-storage-metering-policy config) @voucher-atom)
+                         @meter-atom (transport-rpc/resolve-storage-metering-policy config) @pl-atom)
                   accept-hdr (str/lower-case (str (or (first (get (:request/headers req) :header/accept)) "")))
                   q-str (str (or (get-in req [:request/uri :query]) ""))
                   wants-json? (or (str/includes? accept-hdr "application/json") (str/includes? q-str "format=json"))
@@ -2565,7 +2562,7 @@
     :default-state-dir "data/infra"
     :load-wal-lines-fn load-service-gateway-wal-lines!
     :make-atom-fn (fn [gw-st]
-                    (reset! default-service-gateway-atom gw-st)
-                    default-service-gateway-atom)
+                    (reset! default-payment-ledger-atom gw-st)
+                    default-payment-ledger-atom)
     :append-wal-fn append-service-gateway-wal-effects!
     :now-ms (System/currentTimeMillis)}))

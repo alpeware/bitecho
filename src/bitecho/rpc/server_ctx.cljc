@@ -23,12 +23,11 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.transport.rpc :as transport-rpc]
-            [bitecho.util.window :as window]
             [clojure.string :as str]
             [datalog.query :as dq]))
 
 ;; =============================================================================
-;; 1. Pure Cross-Stack Spend/Reserve Ledger (`voucher-atom` <-> `gw-atom`)
+;; 1. Unified Single-Authority Payment Ledger (`bitecho.rpc.pipeline` only)
 ;; =============================================================================
 
 (defn- diag-fx
@@ -36,86 +35,9 @@
   (merge {:fx/type :fx/diagnose :reason code :code code :severity :error}
          detail))
 
-(defn- sum-reserves
-  [st map-k id-k amt-k dac-id]
-  (if-not (and (map? st) (string? dac-id))
-    0
-    (reduce-kv (fn [acc _ e] (if (= dac-id (get e id-k)) (+ acc (long (or (get e amt-k) 0))) acc))
-               0
-               (get st map-k))))
-
-(defn active-storage-reserved
-  "Returns total ECH currently reserved in-flight by `:enforce` storage RPC writes on `dac-id`."
-  [voucher-st dac-id]
-  (sum-reserves voucher-st :active-storage-reserves :dac-id :charge-amount dac-id))
-
-(defn active-gw-reserved
-  "Returns total ECH currently reserved in-flight by `rpc/pipeline` on `dac-id`."
-  [gw-st dac-id]
-  (sum-reserves gw-st :active-leases :channel-id :reserved-ech dac-id))
-
-(defn effective-cross-stack-used
-  "Exact algebraic spend+reserve total across storage (`voucher-st`) and gateway (`gw-st`)
-   for `dac-id` with on-chain `core-spent`:
-   `st_spent + st_reserved + max(core_spent, gw_spent) + gw_reserved`."
-  ([voucher-st gw-st dac-id]
-   (effective-cross-stack-used voucher-st gw-st dac-id 0))
-  ([voucher-st gw-st dac-id core-spent]
-   (if-not (string? dac-id)
-     0
-     (+ (long (or (get-in voucher-st [:spent dac-id]) 0))
-        (active-storage-reserved voucher-st dac-id)
-        (max (if (schema/nat-int-val? core-spent) (long core-spent) 0)
-             (long (or (get-in gw-st [:channel-hwm dac-id :spent]) 0)))
-        (active-gw-reserved gw-st dac-id)))))
-
-(defn- effective-cross-stack-seq-hwm
-  [voucher-st gw-st dac-id]
-  (max (long (or (get-in voucher-st [:seen-seq-hwm dac-id]) 0))
-       (long (or (get-in gw-st [:channel-hwm dac-id :seq]) 0))))
-
-(defn- reserve-in-flight?
-  [m id-k dac-id pred]
-  (boolean (some (fn [[_ e]] (and (= dac-id (get e id-k)) (pred e))) m)))
-
-(defn- seq-in-flight?
-  [m id-k dac-id vseq]
-  (and (some? vseq)
-       (reserve-in-flight? m id-k dac-id #(and (some? (:seq %)) (= (long (:seq %)) (long vseq))))))
-
-(defn cross-stack-seq-fresh?
-  "Returns true iff `vseq` is strictly above `voucher-st`'s `:seen-seq-hwm` and not held
-   by any in-flight storage reserve for `dac-id`."
-  [voucher-st dac-id vseq]
-  (boolean
-   (and (string? dac-id) (schema/pos-int-val? vseq)
-        (> (long vseq) (long (or (get-in voucher-st [:seen-seq-hwm dac-id]) 0)))
-        (not (seq-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id (long vseq))))))
-
-(defn cross-stack-gateway-channel-meta
-  "Adjusts `service-gateway/resolve-local-channel-meta` by deducting storage `st_spent + st_reserved`
-   from `:channel-raw-cap` while keeping `:channel-spent = core_spent`, guaranteeing
-   `gw_rem_bal == raw_cap - (st_spent + st_reserved + max(core_spent, gw_spent) + gw_reserved)`."
-  [voucher-st ch-meta]
-  (if-not (map? ch-meta)
-    ch-meta
-    (let [ch-id (:channel-id ch-meta)
-          raw-cap (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
-          core-spent (long (or (:channel-spent ch-meta) 0))
-          st-used (if (string? ch-id)
-                    (+ (long (or (get-in voucher-st [:spent ch-id]) 0))
-                       (active-storage-reserved voucher-st ch-id))
-                    0)
-          adj-raw (max 0 (- raw-cap st-used))
-          adj-eff (max 0 (- adj-raw core-spent))]
-      (assoc ch-meta
-             :channel-raw-cap adj-raw
-             :channel-spent core-spent
-             :channel-cap adj-eff))))
-
-(defn- ensure-voucher-st
+(defn- ensure-pipeline-st
   [st]
-  (or st (transport-rpc/init-voucher-ledger-state)))
+  (if (map? st) st (pipeline/init-pipeline-state)))
 
 (defn- extract-voucher-dac-id
   [voucher]
@@ -132,183 +54,105 @@
       (when (schema/pos-int-val? raw)
         (long raw)))))
 
+(defn init-payment-ledger
+  "Initializes the single-authority unified payment/pipeline state via `rpc/pipeline`
+   (sole owner of `:channel-hwm` and `:active-leases` across `:escrow`, `:burn`, and `:storage`)."
+  ([] (pipeline/init-pipeline-state))
+  ([_ gw-st] (ensure-pipeline-st gw-st)))
+
+(defn payment-ledger-used
+  "Exact algebraic spend+reserve total on unified `ledger`:
+   `max(core_spent, hwm_spent) + active_reserved`."
+  ([ledger dac-id]
+   (pipeline/channel-used ledger dac-id 0))
+  ([ledger dac-id core-spent]
+   (pipeline/channel-used ledger dac-id core-spent)))
+
+(defn payment-ledger-seq-hwm
+  "Returns the single-authority strictly monotonic `:seq` high-water mark for `dac-id`."
+  [ledger dac-id]
+  (pipeline/channel-seq-hwm ledger dac-id))
+
 (defn verify-cross-stack-voucher-balance
-  "Verifies a storage RPC `:spend-dac` voucher against BOTH `voucher-st` (spent + active reserves)
-   AND `gw-st` (`:channel-hwm` + `:active-reserves`), plus cross-stack `:seen-seq-hwm`."
-  [voucher voucher-st gw-st {:keys [core-spent] :as opts}]
-  (let [dac-id (extract-voucher-dac-id voucher)
-        eff-used (if dac-id (effective-cross-stack-used voucher-st gw-st dac-id (or core-spent 0)) 0)
-        eff-hwm (if dac-id (effective-cross-stack-seq-hwm voucher-st gw-st dac-id) 0)
-        v-view (cond-> (ensure-voucher-st voucher-st)
-                 dac-id (assoc-in [:seen-seq-hwm dac-id] eff-hwm))
-        vchk (transport-rpc/verify-storage-rpc-voucher-balance
-              voucher
-              (assoc opts
-                     :ledger-spent eff-used
-                     :voucher-ledger-state v-view))]
-    (if-not (:ok? vchk)
-      vchk
-      (let [vseq (extract-voucher-seq voucher)
-            nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce")))
-                           (:req-id opts) ""))]
-        (if (or (seq-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id vseq)
-                (seq-in-flight? (:active-leases gw-st) :channel-id dac-id vseq)
-                (seq-in-flight? (:active-reserves gw-st) :channel-id dac-id vseq)
-                (and (string? nonce) (not (str/blank? nonce))
-                     (reserve-in-flight? (:active-storage-reserves voucher-st) :dac-id dac-id #(= nonce (:nonce %)))))
-          {:ok? false :present? true :balance 0 :reason :voucher-replay :dac-id dac-id}
-          vchk)))))
+  "Verifies a storage RPC `:spend-dac` voucher against the single-authority `pipeline` state
+   (`:channel-hwm` + `:active-leases` + `:seen-nullifiers-by-epoch`)."
+  [voucher ledger-st {:keys [core-spent] :as opts}]
+  (let [st (ensure-pipeline-st ledger-st)
+        dac-id (extract-voucher-dac-id voucher)
+        eff-used (if dac-id (pipeline/channel-used st dac-id (or core-spent 0)) 0)]
+    (transport-rpc/verify-storage-rpc-voucher-balance
+     voucher
+     (assoc opts
+            :ledger-spent eff-used
+            :voucher-ledger-state st))))
 
 (defn reserve-storage-voucher
-  "Atomically verifies and reserves `:charge-amount` ECH on `voucher-st` BEFORE an `:enforce`
-   storage write mutates durable storage (`Bug #9b`), enforcing cross-stack spend conservation
-   with `gw-st` (`Bug #9a`). Returns `[voucher-st' result]`."
-  [voucher-st gw-st {:keys [op voucher req-id charge-amount core-spent verified-sender require-verified-sender?]} opts]
-  (let [st (ensure-voucher-st voucher-st)
+  "Atomically verifies and reserves `:charge-amount` ECH in `pipeline`'s `:active-leases`
+   BEFORE an `:enforce` storage write mutates durable storage (`Bug #9b`), sharing
+   `:channel-hwm` and `:active-leases` with `:escrow`/`:burn` RPC calls (`Bug #9a`)."
+  [ledger-st {:keys [op voucher req-id charge-amount core-spent verified-sender require-verified-sender? now-ms]} opts]
+  (let [st (ensure-pipeline-st ledger-st)
         amt (if (schema/nat-int-val? charge-amount) (long charge-amount) -1)
         fail (fn [code detail extra]
                [st (merge {:ok? false :error code :diagnose (diag-fx code detail)} extra)])]
     (if (neg? amt)
       (fail :invalid-charge-amount {:op op :charge-amount charge-amount} nil)
       (let [vchk (verify-cross-stack-voucher-balance
-                  voucher st gw-st
+                  voucher st
                   (assoc opts :op op :req-id req-id :core-spent (or core-spent 0)
                          :verified-sender verified-sender :require-verified-sender? require-verified-sender?))]
-        (cond
-          (not (:ok? vchk))
+        (if-not (:ok? vchk)
           (let [c (or (:reason vchk) :invalid-voucher)]
             (fail c {:op op :dac-id (:dac-id vchk)} nil))
-
-          (< (long (:balance vchk)) amt)
-          (fail :storage-voucher-insufficient
-                {:op op :dac-id (:dac-id vchk) :required amt :remaining (:balance vchk)}
-                {:remaining (long (:balance vchk)) :required amt})
-
-          :else
-          (let [dac-id (:dac-id vchk)
-                next-rseq (inc (long (or (:reserve-seq st) 0)))
-                rid (str "st-res-" next-rseq)
-                entry {:reserve-id rid :dac-id dac-id :op op :req-id req-id :voucher voucher
-                       :charge-amount amt :seq (extract-voucher-seq voucher)
-                       :nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))}]
-            [(-> st (assoc :reserve-seq next-rseq) (assoc-in [:active-storage-reserves rid] entry))
-             {:ok? true :reserve-id rid :dac-id dac-id :charge-amount amt
-              :remaining (- (long (:balance vchk)) amt)}]))))))
-
-(def ^:const default-nullifier-retention-epochs
-  "Retention window in epochs for committed Spend-DAC voucher nullifiers."
-  64)
+          (pipeline/reserve-storage-lease
+           st {:channel-id (:dac-id vchk)
+               :op op
+               :req-id req-id
+               :charge-amount amt
+               :channel-cap (:cap vchk)
+               :core-spent (or core-spent 0)
+               :seq (extract-voucher-seq voucher)
+               :nonce (str (or (when (map? voucher) (or (:nonce voucher) (get voucher "nonce"))) req-id ""))
+               :expiry-epoch (:expiry-epoch vchk)
+               :current-epoch (:current-epoch opts)
+               :now-ms now-ms}))))))
 
 (defn commit-storage-voucher
-  "Converts an in-flight storage reservation into a permanent `voucher-st` spend & monotonic
-   nullifier/HWM commit after the storage write succeeds. Safe under out-of-order concurrent
-   commits because cryptographic verification, cap, and replay checks already passed atomically
-   at `reserve-storage-voucher` time. Returns `[voucher-st' result]`."
-  [voucher-st reserve-id {:keys [current-epoch]}]
-  (let [st (ensure-voucher-st voucher-st)
-        entry (get-in st [:active-storage-reserves reserve-id])]
-    (if-not (map? entry)
-      [st {:ok? false :error :unknown-storage-reserve
-           :diagnose (diag-fx :unknown-storage-reserve {:reserve-id reserve-id})}]
-      (let [dac-id (:dac-id entry)
-            amt (long (or (:charge-amount entry) 0))
-            vseq (:seq entry)
-            nonce (str (or (:nonce entry) (:req-id entry) ""))
-            cur-ep (if (schema/nat-int-val? current-epoch) (long current-epoch) 0)
-            min-keep-ep (- cur-ep default-nullifier-retention-epochs)
-            pruned (into {}
-                         (filter (fn [[ep _]] (>= (long ep) min-keep-ep)))
-                         (or (:seen-nullifiers-by-epoch st) {}))
-            ep-seen (conj (set (or (get pruned cur-ep) #{})) [dac-id nonce])
-            prior-spent (long (or (get-in st [:spent dac-id]) 0))
-            next-spent (+ prior-spent amt)
-            prior-hwm (long (or (get-in st [:seen-seq-hwm dac-id]) 0))
-            next-hwm (if (schema/pos-int-val? vseq) (max prior-hwm (long vseq)) prior-hwm)
-            st' (cond-> (-> st
-                            (update :active-storage-reserves dissoc reserve-id)
-                            (assoc :seen-nullifiers-by-epoch
-                                   (if (str/blank? nonce) pruned (assoc pruned cur-ep ep-seen)))
-                            (assoc-in [:spent dac-id] next-spent))
-                  (pos? next-hwm) (assoc-in [:seen-seq-hwm dac-id] next-hwm))]
-        [st' {:ok? true
-              :dac-id dac-id
-              :epoch cur-ep
-              :charged-ech amt
-              :spent next-spent}]))))
+  "Commits an in-flight `:storage` lease into `pipeline`'s single-authority `:channel-hwm`."
+  [ledger-st reserve-id opts]
+  (pipeline/commit-storage-lease (ensure-pipeline-st ledger-st) reserve-id opts))
 
 (defn release-storage-voucher
-  "Releases an in-flight storage reservation cleanly when a storage write fails (0 leaked ECH,
-   0 nullifier burned so caller can retry). Returns `[voucher-st' result]`."
-  [voucher-st reserve-id]
-  (let [st (ensure-voucher-st voucher-st)]
-    (if (contains? (:active-storage-reserves st) reserve-id)
-      [(update st :active-storage-reserves dissoc reserve-id)
-       {:ok? true :released? true :reserve-id reserve-id}]
-      [st {:ok? false :error :unknown-storage-reserve}])))
+  "Releases an in-flight `:storage` lease cleanly when a storage write fails (0 leaked ECH,
+   0 HWM advance, 0 nullifier burned so caller can retry)."
+  [ledger-st reserve-id]
+  (pipeline/release-storage-lease (ensure-pipeline-st ledger-st) reserve-id))
 
-;; =============================================================================
-;; 1b. Slice P7-A: Unified `[:payment-ledger]` Authority (`:voucher` + `:gateway` + `:seq-window`)
-;; =============================================================================
+(defn reduce-rpc-voucher-charge
+  "BIP-063 Wave 3 (P7): Pure Sans-IO Spend-DAC voucher charge delegating all `:channel-hwm`
+   and nullifier writes exclusively to `bitecho.rpc.pipeline`.
+   Returns `[new-ledger-state result]`."
+  [ledger-state req opts]
+  (let [st (ensure-pipeline-st ledger-state)
+        chk (transport-rpc/evaluate-rpc-voucher-check st req (assoc opts :defer? false))]
+    (if-not (:ok? chk)
+      [(pipeline/record-voucher-stat st (:diag-key chk) (:pruned-buckets chk))
+       (:result chk)]
+      [(pipeline/record-direct-voucher-charge
+        st {:channel-id (:dac-id chk)
+            :charge-amount (:amt chk)
+            :vseq (:vseq chk)
+            :nonce (:nonce chk)
+            :cur-ep (:cur-ep chk)
+            :core-spent (:core-spent chk)
+            :expiry-epoch (:expiry-epoch chk)
+            :retention-epochs 16})
+       {:ok? true :dac-id (:dac-id chk) :epoch (:cur-ep chk) :spent (:next-spent chk) :remaining (:remaining chk)}])))
 
 (defn- fail-with-diag
   [res fallback]
   (cond-> {:ok? false :error (or (:error res) fallback)}
     (:diagnose res) (assoc :diagnose (:diagnose res))))
-
-(def ^:const payment-seq-gap-window
-  "Safe integer gap window for strictly monotonic cross-stack Spend-DAC `:seq` HWM."
-  9007199254740991)
-
-(defn- init-seq-window
-  []
-  (window/init-window {:gap-window payment-seq-gap-window :accept-out-of-order? false :max-streams 4096}))
-
-(defn init-payment-ledger
-  "Initializes the single-authority unified `[:payment-ledger]` state map combining
-   storage voucher state (`:voucher`), native service gateway state (`:gateway`), and
-   the shared strictly monotonic `:seq` HWM window (`:seq-window`)."
-  ([] (init-payment-ledger nil nil))
-  ([voucher-st gw-st]
-   {:voucher (ensure-voucher-st voucher-st)
-    :gateway gw-st
-    :seq-window (init-seq-window)}))
-
-(defn payment-ledger-used
-  "Exact algebraic spend+reserve total on unified `ledger`:
-   `st_spent + st_reserved + max(core_spent, gw_spent) + gw_reserved`."
-  ([ledger dac-id]
-   (payment-ledger-used ledger dac-id 0))
-  ([ledger dac-id core-spent]
-   (effective-cross-stack-used (:voucher ledger) (:gateway ledger) dac-id core-spent)))
-
-(defn payment-ledger-seq-hwm
-  "Returns the authoritative cross-stack `:seq` high-water mark for `dac-id`."
-  [ledger dac-id]
-  (max (long (or (get-in ledger [:seq-window :streams dac-id :hwm]) 0))
-       (effective-cross-stack-seq-hwm (:voucher ledger) (:gateway ledger) dac-id)))
-
-(defn- sync-seq-window
-  [ledger dac-id]
-  (let [win0 (or (:seq-window ledger) (init-seq-window))
-        w-hwm (long (or (get-in win0 [:streams dac-id :hwm]) 0))
-        eff-hwm (if (string? dac-id) (payment-ledger-seq-hwm ledger dac-id) w-hwm)]
-    (if (and (string? dac-id) (> eff-hwm w-hwm))
-      (assoc-in win0 [:streams dac-id] {:hwm eff-hwm :seen #{}})
-      win0)))
-
-(defn check-and-record-payment-seq
-  "Checks and records strictly monotonic `vseq` for `dac-id` via `bitecho.util.window/check-and-record-seq`
-   (`:accept-out-of-order? false`). Returns `[ledger' win-res]`."
-  [ledger dac-id vseq]
-  (let [l0 (if (map? ledger) ledger (init-payment-ledger))
-        res (window/check-and-record-seq (sync-seq-window l0 dac-id) dac-id vseq)]
-    [(if (:ok? res) (assoc l0 :seq-window (:window res)) l0) res]))
-
-(defn- advance-seq-window-on-commit
-  [ledger dac-id vseq]
-  (if (and (string? dac-id) (schema/pos-int-val? vseq))
-    (first (check-and-record-payment-seq ledger dac-id (long vseq)))
-    ledger))
 
 (defn- cfg-or-sub
   [config subnet-st k default]
@@ -319,53 +163,37 @@
 (defn- fx-wal [fx] (fx-by fx #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %)))))
 
 (defn step-payment-ledger
-  "Pure single-authority atomic reducer for unified `[:payment-ledger]` state:
+  "Pure single-authority atomic reducer over unified `pipeline` payment state:
    `(step-payment-ledger ledger event) -> [ledger' result]`."
-  [ledger {:keys [op req opts reserve-id dac-id seq node-role
+  [ledger {:keys [op req opts reserve-id node-role
                   subnet-st cur-ep now-ms sender req-id payload norm-pm ch-id rot-reg config
                   grant parent-chain grant-policy trusted-dac-anchors require-grant? subnet]}]
-  (let [l0 (if (map? ledger) ledger (init-payment-ledger))
-        vst (ensure-voucher-st (:voucher l0))
-        gst (:gateway l0)]
+  (let [l0 (ensure-pipeline-st ledger)]
     (case op
       :reserve-storage
-      (let [d-id (extract-voucher-dac-id (:voucher req))
-            eff-hwm (if d-id (payment-ledger-seq-hwm l0 d-id) 0)
-            v-in (cond-> vst (and d-id (pos? eff-hwm)) (assoc-in [:seen-seq-hwm d-id] eff-hwm))
-            [vst' res] (reserve-storage-voucher v-in gst req opts)]
-        [(assoc l0 :voucher vst') res])
+      (reserve-storage-voucher l0 req opts)
 
       :commit-storage
-      (let [entry (get-in vst [:active-storage-reserves reserve-id])
-            [vst' res] (commit-storage-voucher vst reserve-id opts)
-            l1 (assoc l0 :voucher vst')]
-        [(if (:ok? res) (advance-seq-window-on-commit l1 (:dac-id entry) (:seq entry)) l1) res])
+      (commit-storage-voucher l0 reserve-id opts)
 
       :release-storage
-      (let [[vst' res] (release-storage-voucher vst reserve-id)]
-        [(assoc l0 :voucher vst') res])
+      (release-storage-voucher l0 reserve-id)
 
       :reserve-and-commit-storage
-      (let [[l1 r1] (step-payment-ledger l0 {:op :reserve-storage :req req :opts opts})]
-        (if-not (:ok? r1) [l1 r1] (step-payment-ledger l1 {:op :commit-storage :reserve-id (:reserve-id r1) :opts opts})))
+      (let [[l1 r1] (reserve-storage-voucher l0 req opts)]
+        (if-not (:ok? r1) [l1 r1] (commit-storage-voucher l1 (:reserve-id r1) opts)))
 
       :admit-gateway
-      (let [pgw (if (map? gst)
-                  (assoc-in gst [:registry :role] (or node-role (get-in gst [:registry :role]) :relay))
-                  (pipeline/init-pipeline-state {:role (or node-role :relay)}))
+      (let [pgw (assoc-in l0 [:registry :role] (or node-role (get-in l0 [:registry :role]) :relay))
             sid service-gw/native-datalog-service-id
             svc (registry/lookup-service (:registry pgw) sid)
             eff-req-id (or req-id (str "dl-" now-ms))
-            raw-meta (service-gw/resolve-local-channel-meta
-                      subnet-st ch-id cur-ep
-                      (cond-> {:sender sender :settlement-mode (:settlement-mode svc) :require-explicit-holder? true}
-                        (map? rot-reg) (assoc :rotation-registry rot-reg)))
-            ch-meta (cross-stack-gateway-channel-meta vst raw-meta)
-            pay-seq (get-in norm-pm [:caller-auth :seq])
-            prior-gw (long (or (get-in pgw [:channel-hwm ch-id :spent]) 0))
-            rem-bal (max 0 (- (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
-                                 (max (long (or (:channel-spent ch-meta) 0)) prior-gw))
-                              (active-gw-reserved pgw ch-id)))
+            ch-meta (service-gw/resolve-local-channel-meta
+                     subnet-st ch-id cur-ep
+                     (cond-> {:sender sender :settlement-mode (:settlement-mode svc) :require-explicit-holder? true}
+                       (map? rot-reg) (assoc :rotation-registry rot-reg)))
+            rem-bal (max 0 (- (long (or (:channel-raw-cap ch-meta) (:channel-cap ch-meta) 0))
+                              (pipeline/channel-used pgw ch-id (long (or (:channel-spent ch-meta) 0)))))
             call-req (cond-> {:service-id sid :op :datalog-query :sender sender :req-id eff-req-id
                               :payload (dissoc payload :payment "payment" :grant "grant" :parent-chain "parent-chain")
                               :current-epoch cur-ep :now-ms now-ms :channel-id ch-id
@@ -387,37 +215,29 @@
             exec-fx (fx-type fx :fx/exec)
             dfx (fx-type fx :fx/diagnose)
             lid (or (:lease-id pers-fx) (:lease-id exec-fx))
-            lease (when lid (get-in pgw' [:active-leases lid]))
-            win-chk (when (and (or pers-fx exec-fx) (string? ch-id) (schema/pos-int-val? pay-seq))
-                      (window/check-and-record-seq (sync-seq-window l0 ch-id) ch-id (long pay-seq)))]
+            lease (when lid (get-in pgw' [:active-leases lid]))]
         (cond
           (:idempotent-replay? send-fx)
-          [(assoc l0 :gateway pgw')
+          [pgw'
            {:ok? true :cached? true :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx) :effects fx}]
 
-          (and (or pers-fx exec-fx) (string? ch-id) (schema/pos-int-val? pay-seq)
-               (or (and win-chk (not (:ok? win-chk))) (not (cross-stack-seq-fresh? vst ch-id pay-seq))))
-          [l0 {:ok? false :error :rpc-voucher-replay :diagnose (diag-fx :rpc-voucher-replay {:channel-id ch-id :seq pay-seq})}]
-
           (or pers-fx exec-fx)
-          [(assoc l0 :gateway pgw')
+          [pgw'
            {:ok? true :cached? false :free? (boolean (:free? exec-fx)) :wal-reserve-pending? (boolean pers-fx)
             :lease-id lid :generation (:lease-generation lease) :lease-generation (:lease-generation lease)
             :service-generation (:service-generation lease) :channel-meta ch-meta :remaining-balance rem-bal :effects fx}]
 
           :else
-          [(assoc l0 :gateway pgw')
+          [pgw'
            {:ok? false :error (or (:code dfx) :rpc-payment-rejected)
             :diagnose (or dfx (diag-fx :rpc-payment-rejected {})) :effects fx}]))
 
       :complete-wal-write
-      (let [lease (get-in gst [:active-leases (:lease-id req)])
-            [pgw' fx] (pipeline/complete-wal-write gst req)
+      (let [[pgw' fx] (pipeline/complete-wal-write l0 req)
             send-fx (fx-type fx :fx/send)
             dfx (fx-type fx :fx/diagnose)
-            ok? (boolean (or (fx-type fx :fx/exec) (:ok? send-fx)))
-            l1 (assoc l0 :gateway pgw')]
-        [(if (and ok? (= :commit (:kind req))) (advance-seq-window-on-commit l1 (:channel-id lease) (:seq lease)) l1)
+            ok? (boolean (or (fx-type fx :fx/exec) (:ok? send-fx)))]
+        [pgw'
          (cond-> {:ok? ok? :effects fx}
            send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
            (not ok?) (assoc :error (or (:error send-fx) (:code dfx) :wal-write-failed)
@@ -426,9 +246,9 @@
       :complete-gateway
       (let [lid (:lease-id req)
             legacy? (and (nil? (:lease-generation req)) (some? (:generation req)))
-            [gst0 _] (if (and legacy? (= :wal-reserve-pending (get-in gst [:active-leases lid :phase])))
-                       (pipeline/complete-wal-write gst {:lease-id lid :kind :reserve :ok? true})
-                       [gst []])
+            [gst0 _] (if (and legacy? (= :wal-reserve-pending (get-in l0 [:active-leases lid :phase])))
+                       (pipeline/complete-wal-write l0 {:lease-id lid :kind :reserve :ok? true})
+                       [l0 []])
             lease (get-in gst0 [:active-leases lid])
             [pgw' fx] (pipeline/complete-execution
                        gst0 (if legacy?
@@ -439,15 +259,12 @@
             dfx (fx-type fx :fx/diagnose)
             commit-pending? (= :commit (get-in (fx-wal fx) [:record :kind]))]
         (if (and legacy? commit-pending?)
-          (step-payment-ledger (assoc l0 :gateway pgw') {:op :complete-wal-write :req {:lease-id lid :kind :commit :ok? true}})
-          [(assoc l0 :gateway pgw')
+          (step-payment-ledger pgw' {:op :complete-wal-write :req {:lease-id lid :kind :commit :ok? true}})
+          [pgw'
            (cond-> {:ok? (boolean (or commit-pending? (:ok? send-fx))) :wal-commit-pending? commit-pending? :effects fx}
              send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
              (and (not commit-pending?) (not (:ok? send-fx)))
              (assoc :error (or (:error send-fx) (:code dfx) :datalog-query-failed) :diagnose (or dfx (diag-fx :datalog-query-failed {}))))]))
-
-      :check-seq
-      (check-and-record-payment-seq l0 dac-id seq)
 
       [l0 {:ok? false :error :unknown-payment-ledger-op :diagnose (diag-fx :unknown-payment-ledger-op {:op op})}])))
 
@@ -518,14 +335,12 @@
 (defn build-server-rpc-ctx
   "Builds the canonical server RPC handler context shared across JVM (`shell/http.clj`)
    and Node.js (`full_node_main.cljs`). Designed to be constructed per-request so `subnet-st`
-   and `cur-ep` reflect fresh state (do not cache across epochs). Prefers single-authority
-   `:payment-ledger-step-fn` / `:payment-ledger-read-fn` (Slice P7-A), with full backward
-   compatibility for split `:voucher-step-fn` / `:gw-step-fn` test fixtures."
+   and `cur-ep` reflect fresh state (do not cache across epochs). Uses the single-authority
+   `:payment-ledger-step-fn` / `:payment-ledger-read-fn` backed exclusively by `rpc/pipeline`."
   [{:keys [runtime-name config subnet-read-fn rotation-registry-fn current-epoch-fn now-ms-fn
            meter-step-fn meter-read-fn
            payment-ledger-step-fn payment-ledger-read-fn
-           voucher-step-fn voucher-read-fn
-           gw-step-fn gw-read-fn gw-wal-fn gw-sign-fn cross-stack-lock-fn
+           gw-wal-fn gw-sign-fn
            relay-step-fn chain-state-fn statusz-fn
            resolve-cid-blob-fn submit-event-fn hydrate-pointer-fn
            public-blob-cids-fn directory-lookup-fn directory-register-fn
@@ -534,8 +349,7 @@
            blob-get-chunk-extra-fn pointer-get-fn pointer-list-fn
            blob-put-success-fn pointer-put-success-fn capability-invoke-fn
            extra-ctx]}]
-  (let [with-lock (or cross-stack-lock-fn (fn [f] (f)))
-        unified-pl? (and (fn? payment-ledger-step-fn) (fn? payment-ledger-read-fn))
+  (let [unified-pl? (and (fn? payment-ledger-step-fn) (fn? payment-ledger-read-fn))
         subnet-st (when (fn? subnet-read-fn) (subnet-read-fn))
         rot-reg (or (when (fn? rotation-registry-fn) (rotation-registry-fn))
                     (when (map? subnet-st) (:rotation-registry subnet-st)))
@@ -556,31 +370,17 @@
                         :revoked-ids revoked-dacs
                         :require-verified-sender? paid-reads?}
                  (map? rot-reg) (assoc :rotation-registry rot-reg))
-        read-v #(ensure-voucher-st (or (when unified-pl? (:voucher (payment-ledger-read-fn)))
-                                       (when (fn? voucher-read-fn) (voucher-read-fn))))
-        read-g #(if unified-pl? (:gateway (payment-ledger-read-fn)) (when (fn? gw-read-fn) (gw-read-fn)))
+        read-pl #(ensure-pipeline-st (when unified-pl? (payment-ledger-read-fn)))
         read-m #(or (when (fn? meter-read-fn) (meter-read-fn)) (transport-rpc/init-storage-metering-state))
-        step-ledger! (if unified-pl?
-                       (fn [ev] (payment-ledger-step-fn #(step-payment-ledger % ev)))
-                       (fn [{:keys [op] :as ev}]
-                         (with-lock
-                           #(let [gw? (#{:admit-gateway :complete-gateway :complete-wal-write} op)
-                                  step-fn (if gw? gw-step-fn voucher-step-fn)
-                                  other (if gw? (read-v) (read-g))
-                                  k (if gw? :gateway :voucher)]
-                              (when (fn? step-fn)
-                                (step-fn (fn [x]
-                                           (let [[l' r] (step-payment-ledger (if gw? {:voucher other :gateway x} {:voucher x :gateway other}) ev)]
-                                             [(get l' k) r]))))))))
+        step-ledger! (fn [ev]
+                       (when unified-pl?
+                         (payment-ledger-step-fn #(step-payment-ledger % ev))))
         now-fn (or now-ms-fn (fn [] 0))
         check-voucher (fn [op auth-ctx]
                         (let [v (:voucher auth-ctx)
-                              dac-id (extract-voucher-dac-id v)
-                              pl (when unified-pl? (payment-ledger-read-fn))
-                              hwm (when (and pl dac-id) (payment-ledger-seq-hwm pl dac-id))
-                              vst (cond-> (read-v) (and hwm (pos? hwm)) (assoc-in [:seen-seq-hwm dac-id] hwm))]
+                              dac-id (extract-voucher-dac-id v)]
                           (verify-cross-stack-voucher-balance
-                           v vst (read-g)
+                           v (read-pl)
                            (assoc v-opts :op op :req-id (:req-id auth-ctx)
                                   :core-spent (or (resolve-channel-pre-spent subnet-st dac-id) 0)
                                   :verified-sender (:sender auth-ctx)))))
@@ -589,20 +389,21 @@
                                             (:voucher-verified? mres)
                                             (pos? (long (or (:charged-ech mres) 0)))
                                             (map? (:voucher auth-ctx))
-                                            (or unified-pl? (fn? voucher-step-fn)))
+                                            unified-pl?)
                                    (let [v (:voucher auth-ctx)
                                          r (step-ledger!
                                             {:op :reserve-and-commit-storage
                                              :req {:op op :voucher v :req-id (:req-id auth-ctx)
                                                    :charge-amount (long (:charged-ech mres))
                                                    :core-spent (or (resolve-channel-pre-spent subnet-st (extract-voucher-dac-id v)) 0)
-                                                   :verified-sender (:sender auth-ctx) :require-verified-sender? paid-reads?}
+                                                   :verified-sender (:sender auth-ctx) :require-verified-sender? paid-reads?
+                                                   :now-ms (now-fn)}
                                              :opts v-opts})]
                                      (if (and (map? r) (not (:ok? r)))
                                        (assoc r :diagnose (or (:diagnose r) (diag-fx :voucher-commit-failed {:op op :error (:error r)})))
                                        r))))
-        has-gw? (and (or unified-pl? (and (fn? gw-step-fn) (fn? gw-read-fn)))
-                     (some? (read-g)))
+        has-gw? (and unified-pl?
+                     (some? (registry/lookup-service (:registry (read-pl)) service-gw/native-datalog-service-id)))
         mk-mev (fn [op sender cid sz sub vchk extra]
                  (merge {:op op :sender sender :cid cid :bytes-count sz :subnet sub
                          :voucher-balance (:balance vchk) :voucher-present? (:present? vchk) :voucher-verified? (:ok? vchk)}
@@ -634,7 +435,7 @@
 
           :statusz
           (fn [_]
-            (let [m-sum (transport-rpc/storage-metering-status-summary (read-m) meter-policy (read-v))
+            (let [m-sum (transport-rpc/storage-metering-status-summary (read-m) meter-policy (read-pl))
                   base-payload (if (fn? statusz-fn)
                                  (statusz-fn m-sum cur-ep)
                                  {:role (name (or node-role :relay))
@@ -1010,15 +811,13 @@
                     :trusted-dac-anchors trusted-anchors
                     :revoked-dacs revoked-dacs
                     :revoked-ids revoked-dacs
-                    :voucher-ledger-read-fn read-v
-                    :voucher-charge-fn (or (when (fn? voucher-step-fn) voucher-step-fn)
-                                           (when unified-pl?
-                                             (fn [rf]
-                                               (payment-ledger-step-fn
-                                                (fn [l]
-                                                  (let [l0 (or l (init-payment-ledger))
-                                                        [v' r] (rf (ensure-voucher-st (:voucher l0)))]
-                                                    [(assoc l0 :voucher v') r]))))))
+                    :voucher-ledger-read-fn read-pl
+                    :voucher-record-charge-fn pipeline/record-direct-voucher-charge
+                    :voucher-record-stat-fn pipeline/record-voucher-stat
+                    :voucher-charge-fn (when unified-pl?
+                                         (fn [rf]
+                                           (payment-ledger-step-fn
+                                            (fn [l] (rf (ensure-pipeline-st l))))))
                     :handlers handlers}
              (map? rot-reg) (assoc :rotation-registry rot-reg))
            extra-ctx)))

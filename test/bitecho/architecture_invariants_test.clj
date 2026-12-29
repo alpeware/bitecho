@@ -42,11 +42,10 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-063 Wave 2: wal-replay-implementations 2->1,
-   gateway-reducers 3->0, effect-executors-broad 73->72, legacy-effect-shapes 434->426,
-   fx-op-pairs 136->131, dup-names-ge2 253->242, diag-writes 744->738)."
+   (zero slack, monotonic — tightened in BIP-063 Wave 3: payment-hwm-writers 11->1,
+   mutable-cells 247->243, diag-writes 738->736)."
   {:max-zero-caller-primitives 6
-   :max-mutable-cells 247
+   :max-mutable-cells 243
    :max-effect-executors-broad 72
    :max-legacy-effect-shapes 426
    :max-fx-op-pairs 131
@@ -54,7 +53,7 @@
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 242
    :max-re-export-aliases 366
-   :max-diag-writes 738
+   :max-diag-writes 736
    :max-dropped-effect-calls 16
    :max-underscore-state-keys 7
    :max-pointer-table-writers 69
@@ -72,7 +71,8 @@
    :max-verb-registry-any-fields 0
    :max-wire-ingress-decoders 1
    :max-wal-replay-implementations 1
-   :max-gateway-reducers 0})
+   :max-gateway-reducers 0
+   :max-payment-hwm-writers 1})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -531,6 +531,44 @@
                      (vswap! hits conj [path fn-name hd-name])))))))))
       (vec (sort @hits)))))
 
+(def ^:private payment-hwm-keys
+  #{:channel-hwm :seen-seq-hwm :active-reserves :active-storage-reserves})
+
+(def ^:private legacy-payment-hwm-keys
+  #{:seen-seq-hwm :active-reserves :active-storage-reserves})
+
+(defn scan-payment-hwm-writer-bypasses
+  "BIP-063 Wave 3 (P7): Pure AST scanner returning distinct `[path def-name key]` triples
+   for any prod code outside `src/bitecho/rpc/pipeline.cljc` that writes to
+   `:channel-hwm`, `:seen-seq-hwm`, `:active-reserves`, or `:active-storage-reserves`
+   (or constructs map literals with legacy HWM/reserve keys)."
+  [path forms]
+  (if (or (not (str/starts-with? path "src/bitecho/"))
+          (= path "src/bitecho/rpc/pipeline.cljc"))
+    []
+    (let [top-defs (expand-top-level-defs forms)
+          hits (volatile! #{})]
+      (doseq [d top-defs]
+        (let [def-name (name (second d))]
+          (walk-code
+           d
+           (fn [x]
+             (when (map? x)
+               (doseq [k (keys x)]
+                 (when (contains? legacy-payment-hwm-keys k)
+                   (vswap! hits conj [path def-name k]))))
+             (when (and (seq? x) (write-ops (first x)))
+               (doseq [arg (rest x)]
+                 (cond
+                   (contains? payment-hwm-keys arg)
+                   (vswap! hits conj [path def-name arg])
+
+                   (vector? arg)
+                   (doseq [el arg]
+                     (when (contains? payment-hwm-keys el)
+                       (vswap! hits conj [path def-name el]))))))))))
+      (vec (sort @hits)))))
+
 (defn- analyze-v3-file
   "Single-pass Ratchet v3 AST analyzer over a single file's parsed `forms`."
   [path forms]
@@ -568,6 +606,7 @@
                              (mapv #(vector path (name (second %)))))
                         [])
         wire-bypasses (scan-wire-ingress-decoder-bypasses path forms)
+        payment-hwm-bypasses (scan-payment-hwm-writer-bypasses path forms)
         fx-op-pairs (volatile! #{})
         fx-unreg (volatile! #{})
         diag-updates (volatile! 0)
@@ -713,7 +752,8 @@
      :legacy-adapter-bypass @leg-bypass
      :revocation-stores @rev-stores
      :domain-fns-in-config domain-in-cfg
-     :wire-ingress-decoder-bypasses wire-bypasses}))
+     :wire-ingress-decoder-bypasses wire-bypasses
+     :payment-hwm-writer-bypasses payment-hwm-bypasses}))
 
 ;; =============================================================================
 ;; Core-to-Shell Snapshot Effect Coverage (Prism 369)
@@ -810,6 +850,7 @@
          rev-stores (reduce into #{} (map :revocation-stores file-metrics))
          domain-in-cfg (vec (mapcat :domain-fns-in-config file-metrics))
          wire-bypasses (vec (sort (mapcat :wire-ingress-decoder-bypasses file-metrics)))
+         payment-hwm-bypasses (vec (sort (mapcat :payment-hwm-writer-bypasses file-metrics)))
          wal-replay-impls (->> file-metrics
                                (filter #(and (str/starts-with? (:path %) "src/bitecho/")
                                              (contains? (:fn-names %) "replay-wal-lines")))
@@ -872,7 +913,9 @@
       :wal-replay-implementations wal-replay-impls
       :wal-replay-implementations-count (count wal-replay-impls)
       :gateway-reducers gateway-reducers
-      :gateway-reducers-count (count gateway-reducers)})))
+      :gateway-reducers-count (count gateway-reducers)
+      :payment-hwm-writer-bypasses payment-hwm-bypasses
+      :payment-hwm-writers (+ 1 (count payment-hwm-bypasses))})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
@@ -992,6 +1035,21 @@
                   (and (not-any? #(= :any %) (vals (:req spec)))
                        (not-any? #(= :any %) (vals (:opt spec)))))))
 
+(defspec ^{:fast true
+           :doc "BIP-063 Wave 3 (P7): payment-hwm-writer-bypasses catches writes to :channel-hwm, :seen-seq-hwm, :active-reserves, :active-storage-reserves outside rpc/pipeline.cljc."}
+  prop-payment-hwm-writers-catches-bypasses 40
+  (prop/for-all [k (gen/elements [:channel-hwm :seen-seq-hwm :active-reserves :active-storage-reserves])
+                 op (gen/elements ["assoc" "assoc-in" "update" "update-in" "dissoc"])]
+                (let [expr (if (#{"assoc-in" "update-in"} op)
+                             (str "(" op " st [" k " :ch] 1)")
+                             (str "(" op " st " k " {})"))
+                      src (str "(defn mutate [st] " expr ")")
+                      forms (e/parse-string-all src ratchet/parse-opts)
+                      bypass-hits (scan-payment-hwm-writer-bypasses "src/bitecho/transport/rpc.cljc" forms)
+                      pipeline-hits (scan-payment-hwm-writer-bypasses "src/bitecho/rpc/pipeline.cljc" forms)]
+                  (and (= [["src/bitecho/transport/rpc.cljc" "mutate" k]] bypass-hits)
+                       (empty? pipeline-hits)))))
+
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)
 ;; =============================================================================
@@ -1035,7 +1093,9 @@
                                          :wal-replay-implementations-count
                                          :wal-replay-implementations
                                          :gateway-reducers-count
-                                         :gateway-reducers])]
+                                         :gateway-reducers
+                                         :payment-hwm-writers
+                                         :payment-hwm-writer-bypasses])]
     (println "RATCHET-V3 SNAPSHOT:"
              (pr-str (assoc snapshot-summary
                             :snapshot-emitted (:emitted snap-cov)
@@ -1139,4 +1199,9 @@
                (pr-str (:wal-replay-implementations m))))
       (is (<= (:gateway-reducers-count m) (:max-gateway-reducers ratchets-v3))
           (str "Legacy gateway reducer defs found: "
-               (pr-str (:gateway-reducers m)))))))
+               (pr-str (:gateway-reducers m)))))
+
+    (testing "BIP-063 Wave 3 (P7): Single Payment HWM Authority (rpc/pipeline.cljc only)"
+      (is (<= (:payment-hwm-writers m) (:max-payment-hwm-writers ratchets-v3))
+          (str "Payment HWM / reserve writers found outside src/bitecho/rpc/pipeline.cljc: "
+               (pr-str (:payment-hwm-writer-bypasses m)))))))
