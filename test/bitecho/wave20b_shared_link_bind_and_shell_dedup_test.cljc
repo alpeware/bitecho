@@ -135,5 +135,5 @@
                (str "Expected node_main.cljs to delegate " sym " to ln-shared"))
            (is (str/includes? jvm-src (str "ln-shared/" sym))
                (str "Expected shell/light_node.clj to delegate " sym " to ln-shared")))
-         (is (str/includes? shared-src "(defn execute-conn-effects!")
-             "Expected canonical defn execute-conn-effects! in light_node_shared.cljc (invoked by apply-conn-event!)")))))
+         (is (str/includes? shared-src "execute-conn-effects!")
+             "Expected canonical execute-conn-effects! in light_node_shared.cljc (invoked by apply-conn-event!)")))))

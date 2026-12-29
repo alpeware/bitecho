@@ -24,7 +24,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.schema :as schema]
-            [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.kernel-exec :as kernel-exec]
@@ -49,6 +48,148 @@
            [java.util.concurrent.atomic AtomicBoolean AtomicLong]
            [javax.crypto Cipher]
            [javax.crypto.spec GCMParameterSpec SecretKeySpec]))
+
+;; =============================================================================
+;; 0. Disk CAS Blob Storage (Merged from bitecho.shell.blob-fs in BIP-060 W8-B)
+;; =============================================================================
+
+(defn- atomic-move!
+  [^File tmp ^File dest]
+  (try
+    (Files/move (.toPath tmp) (.toPath dest)
+                (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
+                                        StandardCopyOption/REPLACE_EXISTING]))
+    (catch Exception _
+      (Files/move (.toPath tmp) (.toPath dest)
+                  (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING])))))
+
+(defn blob-file
+  "Returns the `^java.io.File` path `<store-dir>/blobs/<2-char>/<cid>` for `cid` (or `nil` if `cid` is malformed)."
+  ^File [store-dir cid]
+  (let [ncid (schema/normalize-cid cid)]
+    (when (schema/normalize-cid64 ncid)
+      (io/file store-dir "blobs" (subs ncid 0 2) ncid))))
+
+(defn- meta-file
+  ^File [store-dir cid]
+  (let [ncid (schema/normalize-cid cid)]
+    (when (schema/normalize-cid64 ncid)
+      (io/file store-dir "blobs" (subs ncid 0 2) (str ncid ".meta.edn")))))
+
+(defn write-blob!
+  "Verifies `sha256(:blob/bytes) == :blob/cid` and atomically persists raw bytes + media-type metadata to disk.
+   Idempotent if already present on disk. Returns `{:ok? boolean :file File :cid cid :effects [...]}`."
+  [store-dir blob]
+  (let [ncid (schema/normalize-cid (:blob/cid blob))
+        bs (:blob/bytes blob)
+        media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
+    (if-not (and (schema/normalize-cid64 ncid) (fressian/bytes? bs))
+      {:ok? false
+       :error :malformed-blob
+       :effects [{:fx/type :fx/diagnose :reason :blob-fs-malformed-write :cid ncid}]}
+      (let [actual (data/compute-cid bs)]
+        (if (not= ncid actual)
+          {:ok? false
+           :error :blob-cid-mismatch
+           :effects [{:fx/type :fx/diagnose :reason :blob-cid-mismatch :expected ncid :actual actual}]}
+          (let [^File dest (blob-file store-dir ncid)
+                ^File mdest (meta-file store-dir ncid)
+                parent (.getParentFile dest)]
+            (.mkdirs parent)
+            (when-not (.exists dest)
+              (let [tmp (File/createTempFile "blob-" ".tmp" parent)]
+                (try
+                  (Files/write (.toPath tmp) ^bytes bs (into-array OpenOption []))
+                  (atomic-move! tmp dest)
+                  (finally
+                    (when (.exists tmp) (.delete tmp))))))
+            (let [existing-meta (when (.exists mdest)
+                                  (try (edn/read-string (slurp mdest)) (catch Exception _ nil)))
+                  existing-mt (when (map? existing-meta) (:media-type existing-meta))
+                  should-write-meta? (or (not (.exists mdest))
+                                         (not (map? existing-meta))
+                                         (str/blank? existing-mt)
+                                         (and (= existing-mt "application/octet-stream")
+                                              (not= media-type "application/octet-stream")))]
+              (when should-write-meta?
+                (let [mtmp (File/createTempFile "meta-" ".tmp" parent)]
+                  (try
+                    (spit mtmp (pr-str {:media-type media-type :size (alength ^bytes bs)}))
+                    (atomic-move! mtmp mdest)
+                    (finally
+                      (when (.exists mtmp) (.delete mtmp)))))))
+            {:ok? true :cid ncid :file dest :effects []}))))))
+
+(defn read-blob-meta
+  "Reads sidecar metadata (`{:media-type ... :size ...}`) for `cid` without loading content bytes into heap."
+  [store-dir cid]
+  (let [^File f (blob-file store-dir cid)
+        ^File mf (meta-file store-dir cid)]
+    (when (and f (.exists f))
+      (let [meta-map (when (and mf (.exists mf))
+                       (try (edn/read-string (slurp mf)) (catch Exception _ nil)))]
+        {:cid (schema/normalize-cid cid)
+         :file f
+         :size (.length f)
+         :media-type (or (:media-type meta-map) "application/octet-stream")}))))
+
+(defn read-blob!
+  "Reads `<store-dir>/blobs/<2-char>/<cid>` from disk and verifies its SHA-256 CID before returning.
+   Fails closed with counted `:diagnose` effect if missing, unreadable, or tampered on disk."
+  [store-dir cid]
+  (let [ncid (schema/normalize-cid cid)
+        ^File f (blob-file store-dir ncid)]
+    (if-not (and f (.exists f))
+      {:ok? false
+       :error :blob-not-found
+       :effects [{:fx/type :fx/diagnose :reason :blob-fs-miss :cid ncid}]}
+      (try
+        (let [bs (Files/readAllBytes (.toPath f))
+              actual (data/compute-cid bs)]
+          (if (not= ncid actual)
+            {:ok? false
+             :error :blob-cid-mismatch
+             :effects [{:fx/type :fx/diagnose :reason :blob-fs-corrupt :expected ncid :actual actual}]}
+            (let [m (read-blob-meta store-dir ncid)]
+              {:ok? true
+               :blob {:blob/cid ncid
+                      :blob/media-type (or (:media-type m) "application/octet-stream")
+                      :blob/bytes bs}
+               :file f
+               :effects []})))
+        (catch Exception e
+          {:ok? false
+           :error :blob-io-error
+           :effects [{:fx/type :fx/diagnose :reason :blob-fs-io-error :cid ncid :message (.getMessage e)}]})))))
+
+(defn delete-blob!
+  "Deletes `<cid>` and `<cid>.meta.edn` from disk if present."
+  [store-dir cid]
+  (let [^File f (blob-file store-dir cid)
+        ^File mf (meta-file store-dir cid)
+        existed? (boolean (and f (.exists f)))]
+    (when f (try (.delete f) (catch Exception _ nil)))
+    (when mf (try (.delete mf) (catch Exception _ nil)))
+    {:deleted? existed? :cid (schema/normalize-cid cid)}))
+
+(defn gc-unpinned-blobs!
+  "Deletes any Blob on disk under `<store-dir>/blobs/` whose CID is not in `keep-cids`."
+  [store-dir keep-cids]
+  (let [keep-set (set (keep schema/normalize-cid keep-cids))
+        blobs-root (io/file store-dir "blobs")]
+    (if-not (.exists blobs-root)
+      {:deleted-count 0 :deleted []}
+      (let [deleted (vec
+                     (for [^File shard (or (.listFiles blobs-root) [])
+                           :when (.isDirectory shard)
+                           ^File f (or (.listFiles shard) [])
+                           :let [nm (.getName f)]
+                           :when (and (.isFile f) (schema/normalize-cid64 nm) (not (contains? keep-set nm)))]
+                       (do
+                         (delete-blob! store-dir nm)
+                         nm)))]
+        {:deleted-count (count deleted)
+         :deleted deleted}))))
 
 ;; =============================================================================
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
@@ -455,7 +596,7 @@
   (when-let [state-dir (:state-dir rt)]
     (submit-async-disk-io!
      rt :blob-fs-async-write-failed
-     #(let [w (blob-fs/write-blob! state-dir blob)]
+     #(let [w (write-blob! state-dir blob)]
         (when-not (:ok? w) (doseq [d (:effects w)] (diag! d)))))))
 
 (defn- subnet-effect-handlers
@@ -470,7 +611,7 @@
 
      :fetch-blob
      (fn [eff]
-       (let [disk-res (when state-dir (blob-fs/read-blob! state-dir (:cid eff)))]
+       (let [disk-res (when state-dir (read-blob! state-dir (:cid eff)))]
          (if (:ok? disk-res)
            (swap! subnet-atom
                   #(assoc % :data (:state (data/put-data-blob (:data %) (:blob disk-res) (System/currentTimeMillis)))))
@@ -609,7 +750,7 @@
 
       :peer-fetch-blob
       (let [cid (:cid msg)
-            disk-res (when (:state-dir rt) (blob-fs/read-blob! (:state-dir rt) cid))
+            disk-res (when (:state-dir rt) (read-blob! (:state-dir rt) cid))
             send-fn (active-peer-sender rt)]
         (when (and (:ok? disk-res) (fn? send-fn))
           (send-fn {:type :peer-put-blob
@@ -732,10 +873,10 @@
                         (if (:hit? r2)
                           {:ok? true
                            :blob (:blob r2)
-                           :file (when (:state-dir r) (blob-fs/blob-file (:state-dir r) ncid))}
+                           :file (when (:state-dir r) (blob-file (:state-dir r) ncid))}
                           {:ok? false})))
      :file-entry-fn (fn [r ncid]
-                      {:file (when (:state-dir r) (blob-fs/blob-file (:state-dir r) ncid))})})))
+                      {:file (when (:state-dir r) (blob-file (:state-dir r) ncid))})})))
 
 (defn resolve-path-blob!
   "Resolves `(subnet, path)` in `rt`, hydrating from `blob-fs` via `:fetch-blob` if cold-evicted from RAM.
@@ -1028,7 +1169,7 @@
         ptrs (vals (get-in inst [:data :pointers] {}))]
     (doseq [ptr ptrs]
       (when-let [cid (:pointer/target ptr)]
-        (let [disk-res (when (:state-dir rt) (blob-fs/read-blob! (:state-dir rt) cid))]
+        (let [disk-res (when (:state-dir rt) (read-blob! (:state-dir rt) cid))]
           (when (:ok? disk-res)
             (send-one! {:type :peer-put-blob
                         :subnet sid

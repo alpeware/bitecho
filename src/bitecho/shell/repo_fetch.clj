@@ -11,7 +11,7 @@
   (:require [bitecho.core.bip043 :as bip043]
             [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
-            [bitecho.shell.blob-fs :as blob-fs]
+            [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.light-node :as ln-jvm]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.data.json :as json]

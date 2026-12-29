@@ -7,7 +7,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.observability.telemetry-archive :as tarchive]
-            [bitecho.shell.identity-shared :as id-shared]
+            [bitecho.shell.runtime-adapter :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.edn :as edn]
             [clojure.java.io :as io]

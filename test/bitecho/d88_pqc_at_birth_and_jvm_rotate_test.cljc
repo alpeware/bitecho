@@ -161,6 +161,6 @@
 
      (testing "Node.js node_main.cljs delegates fresh encrypted keystore creation (kp/generate-fresh-mldsa65-metadata) via shell/identity_shared.cljc"
        (let [node-src (slurp "src/bitecho/node_main.cljs")
-             id-shared-src (slurp "src/bitecho/shell/identity_shared.cljc")]
-         (is (str/includes? node-src "id-shared/load-or-create-keystore-identity!"))
+             id-shared-src (slurp "src/bitecho/shell/runtime_adapter.cljc")]
+         (is (str/includes? node-src "rt-adapter/load-or-create-keystore-identity!"))
          (is (str/includes? id-shared-src "kp/generate-fresh-mldsa65-metadata"))))))

@@ -50,28 +50,28 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (baseline `main@a12a8ad7`).
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (Wave 8B tightened).
    Tighten monotonically at the entry/exit of every BIP-060 simplification wave."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 171
-   :max-total-sexprs 332214
-   :max-sexprs-per-cap 8305.4
-   :min-cljc-share 0.78809
+   :max-namespaces 166
+   :max-total-sexprs 332179
+   :max-sexprs-per-cap 8304.5
+   :min-cljc-share 0.78814
    :max-ns-sexprs 14900
    :min-live-capabilities 40
-   ;; P4: Per-target shell s-exprs
-   :max-shell-total-sexprs 103503
-   :max-shell-browser-sexprs 23458
-   :max-shell-node-light-sexprs 26494
-   :max-shell-jvm-light-sexprs 8046
-   :max-shell-node-full-sexprs 20135
-   :max-shell-jvm-full-sexprs 12044
+   ;; P4: Per-target shell s-exprs (mesh_shared.cljc merged into server_shared.cljc; total & jvm-full both tightened)
+   :max-shell-total-sexprs 103436
+   :max-shell-browser-sexprs 23456
+   :max-shell-node-light-sexprs 26461
+   :max-shell-jvm-light-sexprs 8040
+   :max-shell-node-full-sexprs 21439
+   :max-shell-jvm-full-sexprs 11415
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
-   :max-effect-executors 10
-   :max-total-atoms 104
+   :max-effect-executors 6
+   :max-total-atoms 98
    :max-crypto-atoms 71
-   :max-shell-atoms 33
+   :max-shell-atoms 27
    :max-economy-atoms 0
    :max-volatiles 30
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
@@ -82,9 +82,9 @@
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
    :max-reachable-browser 103
-   :max-reachable-node-light 104
-   :max-reachable-node-full 112
-   :max-reachable-jvm-light 121
+   :max-reachable-node-light 103
+   :max-reachable-node-full 110
+   :max-reachable-jvm-light 120
    :max-forbidden-browser 0
    :max-forbidden-node-light 1
    :max-forbidden-node-full 0
@@ -92,12 +92,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor
    :max-test-files 430
-   :max-test-sexprs 364507
+   :max-test-sexprs 364470
    :max-test-prod-sexpr-ratio 1.09721
    :max-historical-test-files 316
    :max-test-slurp-calls 775
    :max-test-private-var-pokes 123
-   :min-defspec-share 0.2838})
+   :min-defspec-share 0.2841})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
@@ -165,8 +165,7 @@
                 "src/bitecho/shell/server_shared.cljc"}
    :jvm-full #{"src/bitecho/shell/http.clj"
                "src/bitecho/shell/infra.clj"
-               "src/bitecho/shell/mesh.clj"
-               "src/bitecho/shell/mesh_shared.cljc"}})
+               "src/bitecho/shell/mesh.clj"}})
 
 (def ^:private light-forbidden-nses
   "B2: Server/consensus/economy namespaces forbidden in `browser-main` and `node-main`."

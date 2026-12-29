@@ -12,7 +12,6 @@
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.shell.mesh :as mesh]
-            [bitecho.shell.persistence :as persistence]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.stress.e2e-workload :as workload])
@@ -556,8 +555,8 @@
         n1-state (get states n1-hex)
         tmp-file (File/createTempFile "bitecho-d15-e2e-" ".fressian")
         _ (.deleteOnExit tmp-file)
-        _ (persistence/save-state-to-disk (.getAbsolutePath tmp-file) n1-state)
-        restored-n1 (persistence/load-state-from-disk (.getAbsolutePath tmp-file))
+        _ (mesh/save-state-to-disk (.getAbsolutePath tmp-file) n1-state)
+        restored-n1 (mesh/load-state-from-disk (.getAbsolutePath tmp-file))
         _ (.delete tmp-file)
         fressian-roundtrip-ok? (and (some? restored-n1)
                                     (= (into {} (map (fn [[k v]] [k (:balance v)]) (:ledger n1-state)))
@@ -589,8 +588,8 @@
         n1-state (get states n1-hex)
         tmp-file (File/createTempFile "bitecho-d15-wire-e2e-" ".fressian")
         _ (.deleteOnExit tmp-file)
-        _ (persistence/save-state-to-disk (.getAbsolutePath tmp-file) n1-state)
-        restored-n1 (persistence/load-state-from-disk (.getAbsolutePath tmp-file))
+        _ (mesh/save-state-to-disk (.getAbsolutePath tmp-file) n1-state)
+        restored-n1 (mesh/load-state-from-disk (.getAbsolutePath tmp-file))
         _ (.delete tmp-file)
         fressian-roundtrip-ok? (and (some? restored-n1)
                                     (= (into {} (map (fn [[k v]] [k (:balance v)]) (:ledger n1-state)))

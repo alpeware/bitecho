@@ -496,19 +496,28 @@
 (defn detect-relay-broadcast-gap
   "Delegated to `bitecho.hub.messaging/detect-relay-broadcast-gap`."
   [state relay-info]
-  (hub-msg/detect-relay-broadcast-gap state relay-info enqueue-actionable-events))
+  (hub-msg/detect-relay-broadcast-gap
+   state relay-info
+   (fn [st evts] (enqueue-actionable-events st evts (:now-ms relay-info)))))
 
 (defn retransmit-unacked-outbox
   "Delegated to `bitecho.hub.session/retransmit-unacked-outbox`."
   ([state sid] (retransmit-unacked-outbox state sid 0 0 nil))
   ([state sid now-ms rto-ms] (retransmit-unacked-outbox state sid now-ms rto-ms nil))
   ([state sid now-ms rto-ms privkey-bytes]
-   (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes {:enqueue-actionable-events-fn enqueue-actionable-events})))
+   (hub-session/retransmit-unacked-outbox
+    state sid now-ms rto-ms privkey-bytes
+    {:enqueue-actionable-events-fn
+     (fn [st evts]
+       (enqueue-actionable-events st evts (when (and (number? now-ms) (pos? (long now-ms))) now-ms)))})))
 
 (defn commit-delivery-outcome
   "Delegated to `bitecho.hub.session/commit-delivery-outcome`."
   [state intent outcome]
-  (hub-session/commit-delivery-outcome state intent outcome {:enqueue-actionable-events-fn enqueue-actionable-events}))
+  (hub-session/commit-delivery-outcome
+   state intent outcome
+   {:enqueue-actionable-events-fn
+    (fn [st evts] (enqueue-actionable-events st evts (:now-ms outcome)))}))
 
 (defn prepare-storage-put
   "Delegates to `bitecho.hub.storage/prepare-storage-put` (injecting logical `:now-ms` when omitted)."
@@ -605,11 +614,15 @@
                                    (= cmd-name "broadcast") (or (hub-common/parse-long-safe burn-arg nil)
                                                                 (hub-msg/effective-broadcast-burn-floor state (or sub-id-str "global") false))
                                    :else (or (hub-common/parse-long-safe (or burn-arg (cmd-get effective-map "price" :price)) nil)
-                                             (hub-common/effective-signaling-burn-floor state))))]
+                                             (hub-common/effective-signaling-burn-floor state))))
+             eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
+                               (:now-ms opts)
+                               (:now-ms state)
+                               (state-default-now-ms state)))]
          (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
            (let [ev {"event" "budget-floor-reached" "spendable" spendable
                      "required_burn" required-burn "min_balance" (long min-balance)}]
-             {:state (enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev])
+             {:state (enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
               :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
               :net-envelopes [] :stdout-events [ev]})
            (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
@@ -619,10 +632,6 @@
                                                           (:genesis-anchor-cid state)
                                                           (:scope opts)
                                                           (:generation opts))
-                             eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
-                                               (:now-ms opts)
-                                               (:now-ms state)
-                                               (state-default-now-ms state)))
                              light-st-in (dissoc state :kernel)
                              [k1 kfx] (kernel/step-one
                                        k0
@@ -683,7 +692,7 @@
                                 res)
                         legacy-diag (update :effects (fnil conj []) legacy-diag))]
              (if (seq (:stdout-events res'))
-               (update res' :state enqueue-actionable-events (:stdout-events res'))
+               (update res' :state enqueue-actionable-events (:stdout-events res') eff-now)
                res'))))))))
 
 ;; -----------------------------------------------------------------------------
@@ -706,7 +715,10 @@
 (defn commit-keybox-bundle-fetch-outcome
   "Delegated to `bitecho.hub.messaging/commit-keybox-bundle-fetch-outcome`."
   [state eff outcome]
-  (hub-msg/commit-keybox-bundle-fetch-outcome state eff outcome {:enqueue-events-fn enqueue-actionable-events}))
+  (hub-msg/commit-keybox-bundle-fetch-outcome
+   state eff outcome
+   {:enqueue-events-fn
+    (fn [st evts] (enqueue-actionable-events st evts (or (:now-ms outcome) (:now-ms eff))))}))
 
 (defn handle-wire-payload
   "Delegated to `bitecho.hub.wire-ingress/handle-wire-payload` with shell callback hooks."
@@ -719,7 +731,7 @@
      :check-wire-format-fn hub-pers/check-wire-format-compatibility
      :effective-subscribed-subnets-fn effective-subscribed-subnets
      :effective-skew-limit-fn hub-pers/effective-wire-epoch-skew-limit
-     :enqueue-events-fn enqueue-actionable-events
+     :enqueue-events-fn (fn [st evts] (enqueue-actionable-events st evts (:now-ms transport-opts)))
      :handle-peer-rpc-frame-fn handle-peer-rpc-frame-in-session
      :bump-peer-rpc-generation-fn bump-peer-rpc-generation
      :retransmit-fn retransmit-unacked-outbox

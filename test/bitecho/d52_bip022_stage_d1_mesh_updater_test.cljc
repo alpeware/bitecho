@@ -27,7 +27,6 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             #?@(:clj [[bitecho.core.data :as data]
-                      [bitecho.shell.blob-fs :as blob-fs]
                       [bitecho.shell.http :as http-shell]
                       [bitecho.shell.infra :as infra]
                       [bitecho.shell.mesh :as mesh-shell]
@@ -686,7 +685,7 @@
              blob (data/make-blob payload {:mime "application/octet-stream"})
              cid (:blob/cid blob)]
          (try
-           (let [wres (blob-fs/write-blob! (str tmp-dir) blob)]
+           (let [wres (infra/write-blob! (str tmp-dir) blob)]
              (is (:ok? wres))
              (let [sres (mesh-shell/read-disk-blob-chunk-positional (str tmp-dir) cid 1024 512)]
                (is (true? (:ok? sres)))

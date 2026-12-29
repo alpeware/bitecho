@@ -11,7 +11,6 @@
             [clojure.test.check.properties :as prop]
             #?(:clj [bitecho.shell.light-node :as jvm-light])
             #?(:clj [bitecho.shell.mesh :as jvm-mesh])
-            #?(:clj [bitecho.shell.persistence :as jvm-persistence])
             #?(:clj [clojure.java.io :as io])
             #?(:cljs [bitecho.full-node-main :as full-node-main])))
 
@@ -33,9 +32,7 @@
       "src/bitecho/shell/light_node.clj"
       #{"jvm-light-runtime-atom"}
       "src/bitecho/shell/mesh.clj"
-      #{"jvm-mesh-runtime-atom"}
-      "src/bitecho/shell/persistence.clj"
-      #{"last-saved-snapshots"}}))
+      #{"jvm-mesh-runtime-atom"}}))
 
 (deftest prop-cas-retry-60s-window-invariants
   (testing "60s CAS-retry sliding window maintains monotonic totals, prunes stale >60s samples, and emits :cas-retry-high-contention"
@@ -179,7 +176,7 @@
              "JVM shell/mesh.clj must expose Layer 2 JVM direct-buffer telemetry")))
 
      (testing "shell/persistence.clj routes save-state-to-disk through state-root/sanitize-state-root-for-persistence"
-       (let [src (slurp (io/file "src/bitecho/shell/persistence.clj"))]
+       (let [src (slurp (io/file "src/bitecho/shell/mesh.clj"))]
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))
 
      (testing "shell/http.clj migrates to Registered State Root, uses admit-bounded-waiter, cleans up on stop, and exposes JVM direct-buffer telemetry"
@@ -272,7 +269,7 @@
          (is (vector? (:jvm-buffer-pools m)))))
 
      (testing "Persistence sanitizer: persistence/strip-unserializable-state strips :shell/* runtime keys"
-       (let [cleaned (jvm-persistence/strip-unserializable-state
+       (let [cleaned (jvm-mesh/strip-unserializable-state
                       {:epoch 42
                        :shell/http-waiters {:x 1}
                        :shell/registries {:r 2}})]

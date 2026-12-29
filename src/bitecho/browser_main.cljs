@@ -84,6 +84,13 @@
 (def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
 (def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
 
+(def ^:private default-home-set-cmd
+  {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]})
+
+(defn- handle-cmd
+  [st cmd priv & [opts]]
+  (hub-dispatch/handle-command st cmd priv (assoc (or opts {}) :now-ms (.now js/Date))))
+
 (defn- persist-node-state!
   "Sanitizes `state` and persists it to browser storage."
   [state]
@@ -111,15 +118,19 @@
   [opts-clj]
   (or (browser/kget opts-clj :node-atom "nodeAtom") @active-node-atom))
 
-(defn- node-not-initialized-promise
-  "Returns a resolved Promise with the canonical `node-not-initialized` JS payload,
-   merging optional extra string-keyed fields from `extra`."
-  ([] (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"}))
-  ([extra]
-   (let [obj #js {"ok" false "error" "node-not-initialized"}]
+(defn- err-promise
+  ([err] (js/Promise.resolve #js {"ok" false "error" err}))
+  ([err extra]
+   (let [obj #js {"ok" false "error" err}]
      (doseq [[k v] extra]
        (gobj/set obj k v))
      (js/Promise.resolve obj))))
+
+(defn- node-not-initialized-promise
+  "Returns a resolved Promise with the canonical `node-not-initialized` JS payload,
+   merging optional extra string-keyed fields from `extra`."
+  ([] (err-promise "node-not-initialized"))
+  ([extra] (err-promise "node-not-initialized" extra)))
 
 (def ^:private inc0 (fnil inc 0))
 (defn- derefable-arg? [x] (and (some? x) (fn? (.-deref x))))
@@ -426,9 +437,7 @@
             (let [channels (:active-channels @na)
                   open-dcs (keep (fn [[_id dc]] (when (and dc (= (.-readyState dc) "open")) dc)) channels)]
               (when (seq open-dcs)
-                (let [reg-res (hub-dispatch/handle-command (ls-of na)
-                                                           {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
-                                                           eff-priv)]
+                (let [reg-res (handle-cmd (ls-of na) default-home-set-cmd eff-priv)]
                   (swap! na assoc :light-state (:state reg-res))
                   (doseq [env (:net-envelopes reg-res)]
                     (send-to-all-channels! na env)))
@@ -2418,9 +2427,7 @@
   (swap! node-atom assoc-in [:active-channels nid] dc)
   ;; Register home set with devnet nodes when signing key is unlocked
   (if-let [privkey (:private-key (:keypair @node-atom))]
-    (let [reg-res (hub-dispatch/handle-command (ls-of node-atom)
-                                               {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
-                                               privkey)
+    (let [reg-res (handle-cmd (ls-of node-atom) default-home-set-cmd privkey)
           envs (:net-envelopes reg-res)]
       (swap! node-atom assoc :light-state (:state reg-res))
       (if (seq envs)
@@ -2720,12 +2727,12 @@
                            :sessionId existing-sid
                            :envelopesSent 0
                            :response {"ok" true "session_id" existing-sid "state" "open" "reused" true}})
-                 (let [cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                            {"cmd" "offer"
-                                                             "callee" target-pub
-                                                             "price" (or price 10)
-                                                             "burn" (or burn 500)}
-                                                            privkey)
+                 (let [cmd-res (handle-cmd (:light-state node)
+                                           {"cmd" "offer"
+                                            "callee" target-pub
+                                            "price" (or price 10)
+                                            "burn" (or burn 500)}
+                                           privkey)
                        {:keys [ok? resp out-envs]} (commit-hub-cmd-res! na cmd-res {:route-fn send-to-all-channels!})
                        cmd-ok? ok?]
                    (clj->js (cond-> {:ok cmd-ok?
@@ -2745,9 +2752,9 @@
          privkey (node-privkey node)]
      (if-not privkey
        (simple-js-error "hardware-unlock-required")
-       (let [cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                  {"cmd" "accept" "session_id" session-id}
-                                                  privkey)
+       (let [cmd-res (handle-cmd (:light-state node)
+                                 {"cmd" "accept" "session_id" session-id}
+                                 privkey)
              {:keys [ok? resp]} (commit-hub-cmd-res! na cmd-res)
              cmd-ok? ok?]
          (clj->js (cond-> {:ok cmd-ok?
@@ -2813,9 +2820,9 @@
                               "text" (str text)
                               "message" (str text)}
                        resolved-sid (assoc "session_id" resolved-sid))
-             cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                  cmd-map
-                                                  privkey)
+             cmd-res (handle-cmd (:light-state node)
+                                 cmd-map
+                                 privkey)
              new-st (:state cmd-res)
              out-envs (:net-envelopes cmd-res)
              resp (:response cmd-res)
@@ -3548,11 +3555,11 @@
             candidates (or (:candidates opts-map) [])]
         (if-not privkey
           (simple-js-error "hardware-unlock-required")
-          (let [cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                     (cond-> {"cmd" cmd
-                                                              "session_id" (str session-id)}
-                                                       (seq candidates) (assoc "candidates" candidates))
-                                                     privkey)
+          (let [cmd-res (handle-cmd (:light-state node)
+                                    (cond-> {"cmd" cmd
+                                             "session_id" (str session-id)}
+                                      (seq candidates) (assoc "candidates" candidates))
+                                    privkey)
                 {:keys [ok? resp out-envs]} (commit-hub-cmd-res! na cmd-res)]
             (clj->js (cond-> {:ok ok?
                               :sessionId (str session-id)
@@ -3604,7 +3611,7 @@
                        transport (assoc "transport" (str transport))
                        err-val (assoc "error" (str err-val))
                        (some? gen-val) (assoc "generation" (long gen-val)))
-             cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
+             cmd-res (handle-cmd (:light-state node) cmd-map privkey)
              {:keys [ok? resp]} (commit-hub-cmd-res! na cmd-res)
              cmd-ok? ok?]
          (clj->js (cond-> {:ok cmd-ok?
@@ -3667,13 +3674,13 @@
                      :error (:error pqc-fail)})
 
            :else
-           (let [cmd-res (hub-dispatch/handle-command (ls-of na)
-                                                      {"cmd" "broadcast"
-                                                       "text" (str text)
-                                                       "message" (str text)
-                                                       "subnet_id" (str eff-subnet)}
-                                                      privkey
-                                                      pqc-opts)
+           (let [cmd-res (handle-cmd (ls-of na)
+                                     {"cmd" "broadcast"
+                                      "text" (str text)
+                                      "message" (str text)
+                                      "subnet_id" (str eff-subnet)}
+                                     privkey
+                                     (assoc pqc-opts :now-ms (.now js/Date)))
                  {:keys [ok? resp out-envs]}
                  (commit-hub-cmd-res!
                   na cmd-res
@@ -4326,16 +4333,16 @@
      (js/Promise.resolve #js {"ok" true "loaded" true})
 
      (or (not (exists? js/document)) (nil? (.-head js/document)))
-     (js/Promise.resolve #js {"ok" false "error" "sci-runtime-not-loaded"})
+     (err-promise "sci-runtime-not-loaded")
 
      :else
      (let [raw-sri (read-meta-content "bitecho-sci-sri")]
        (cond
          (or (nil? raw-sri) (str/blank? raw-sri))
-         (js/Promise.resolve #js {"ok" false "error" "missing-sci-sri"})
+         (err-promise "missing-sci-sri")
 
          (not (re-matches #"^sha(?:256|384|512)-[A-Za-z0-9+/=]+$" raw-sri))
-         (js/Promise.resolve #js {"ok" false "error" "invalid-sci-sri"})
+         (err-promise "invalid-sci-sri")
 
          :else
          (or (:sci-load-promise @browser-runtime-atom)
@@ -4566,7 +4573,7 @@
             privkey (active-privkey node)]
         (if-not privkey
           (simple-js-error "hardware-unlock-required")
-          (let [cmd-res (hub-dispatch/handle-command (:light-state node) cmd-map privkey)
+          (let [cmd-res (handle-cmd (:light-state node) cmd-map privkey)
                 new-st (:state cmd-res)
                 out-envs (:net-envelopes cmd-res)
                 resp (:response cmd-res)]
@@ -4652,12 +4659,11 @@
        (simple-js-error "no-active-node")
        (let [node @na
              privkey (get-in node [:keypair :private-key])
-             cmd-res (hub-dispatch/handle-command
-                      (:light-state node)
-                      {"cmd" "bip-status"
-                       "bip_id" (str (or bip-id "BIP-006"))
-                       "subnet_id" (effective-dev-subnet subnet-id)}
-                      privkey)]
+             cmd-res (handle-cmd (:light-state node)
+                                 {"cmd" "bip-status"
+                                  "bip_id" (str (or bip-id "BIP-006"))
+                                  "subnet_id" (effective-dev-subnet subnet-id)}
+                                 privkey)]
          (clj->js (:response cmd-res)))))))
 
 (defn claim-hardware-key-faucet!
@@ -5245,7 +5251,7 @@
              res (browser-cli/merge-petname-entry @na pubkey meta-clj)]
          (if-not (:ok? res)
            (do (when-let [diag (:diagnose res)] (emit-diagnose-event! na diag))
-               (js/Promise.resolve #js {"ok" false "error" (name (:error res))}))
+               (err-promise (name (:error res))))
            (let [entry (:entry res)]
              (reset! na (:state res))
              (persist-na! na)
@@ -5300,9 +5306,9 @@
                        (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
                        (array? raw-subs) (vec (remove str/blank? (map (comp str/trim str) (array-seq raw-subs))))
                        :else [])
-             cmd-res (hub-dispatch/handle-command (:light-state node)
-                                                  {"cmd" "subscribe-subnets" "subnets" sub-vec}
-                                                  (node-privkey node))
+             cmd-res (handle-cmd (:light-state node)
+                                 {"cmd" "subscribe-subnets" "subnets" sub-vec}
+                                 (node-privkey node))
              new-st (:state cmd-res)]
          (swap! na assoc :light-state new-st)
          (persist-na! na)
@@ -5857,24 +5863,13 @@
       (do
         (when-let [diag (:diagnose plan)]
           (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
-        (js/Promise.resolve #js {"ok" false
-                                 "cid" nil
-                                 "bytes" nil
-                                 "contentType" nil
-                                 "error" (name (:error plan))
-                                 "reason" (:reason plan)}))
+        (err-promise (name (:error plan)) {"cid" nil "bytes" nil "contentType" nil "reason" (:reason plan)}))
 
       (not (exists? js/fetch))
       (do
-        (emit-browser-event! na {:type "diagnose"
-                                 :kind :fetch-unavailable
-                                 :reason "global-fetch-unavailable"
-                                 :timestamp-ms (.now js/Date)})
-        (js/Promise.resolve #js {"ok" false
-                                 "cid" (:cid plan)
-                                 "bytes" nil
-                                 "contentType" nil
-                                 "error" "fetch-unavailable"}))
+        (emit-browser-event! na {:type "diagnose" :kind :fetch-unavailable
+                                 :reason "global-fetch-unavailable" :timestamp-ms (.now js/Date)})
+        (err-promise "fetch-unavailable" {"cid" (:cid plan) "bytes" nil "contentType" nil}))
 
       :else
       (js/Promise.
@@ -6344,7 +6339,7 @@
      (if-not valid-cid?
        (do
          (emit-diag! {:kind :invalid-cid :reason (str "invalid-manifest-cid:" raw-cid)})
-         (js/Promise.resolve #js {"ok" false "error" "invalid-cid" "manifestCid" raw-cid}))
+         (err-promise "invalid-cid" {"manifestCid" raw-cid}))
        (let [load-manifest-promise
              (if (some? pre-manifest)
                (js/Promise.resolve {:ok? true :manifest (if (map? pre-manifest) pre-manifest (js->clj pre-manifest))})
@@ -6370,7 +6365,7 @@
           load-manifest-promise
           (fn [mres]
             (if-not (:ok? mres)
-              (js/Promise.resolve #js {"ok" false "error" (str (:error mres)) "manifestCid" raw-cid})
+              (err-promise (str (:error mres)) {"manifestCid" raw-cid})
               (let [v-res (browser/validate-chunked-artifact-manifest
                            {:raw-cid raw-cid
                             :manifest (:manifest mres)

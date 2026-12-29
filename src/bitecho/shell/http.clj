@@ -297,6 +297,13 @@
       (reset! (:ssl-context-atom tls-manager) (build-ssl-context (:bundle-atom tls-manager)))
       tls-manager)))
 
+(defonce ^:private default-http-runtime-atom
+  (atom {:payment-ledger (rpc-server-ctx/init-payment-ledger)
+         :storage-metering (transport-rpc/init-storage-metering-state)
+         :default-faucet (faucet/init-faucet-state {})
+         :tls-managers {}
+         :servers {}}))
+
 (defn init-tls-manager!
   "Initializes hot-reloadable TLS manager (with `:reload-fn` hook for `bitecho.shell.infra`)."
   [config]
@@ -307,7 +314,10 @@
         bundle (if (and disk-bundle (> (:expires-at disk-bundle) now))
                  disk-bundle
                  (generate-self-signed-cert domain 30))
-        tls-root-atom (atom {:bundle bundle :ssl-context nil})
+        tls-root-atom (server-shared/init-atom-cursor!
+                       default-http-runtime-atom
+                       [:tls-managers (java.util.UUID/randomUUID)]
+                       {:bundle bundle :ssl-context nil})
         bundle-atom (server-shared/make-atom-cursor tls-root-atom [:bundle])
         ssl-ctx-atom (server-shared/init-atom-cursor! tls-root-atom [:ssl-context] (build-ssl-context bundle-atom))
         mgr-base {:ssl-context-atom ssl-ctx-atom
@@ -1065,11 +1075,6 @@
                               (catch Exception _ nil)))
                           eligible-peers)]
           res)))))
-
-(defonce ^:private default-http-runtime-atom
-  (atom {:payment-ledger (rpc-server-ctx/init-payment-ledger)
-         :storage-metering (transport-rpc/init-storage-metering-state)
-         :default-faucet (faucet/init-faucet-state {})}))
 
 (def ^:private default-payment-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger]))
 (def ^:private default-voucher-ledger-atom (server-shared/make-atom-cursor default-http-runtime-atom [:payment-ledger :voucher]))
@@ -2248,19 +2253,22 @@
                          merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
                      (cond-> base
                        (seq merged-pols) (assoc :subnet-policies merged-pols)))
-        server-root-atom (atom {:shell (infra/init-shell-state :http-shell)
-                                :forwarded-ips {}
-                                :relay (when-not (:relay-atom config) (relay/init-relay-state relay-opts))
-                                :relay-waiters {}
-                                :cas-retry (state-root/init-cas-retry-window)
-                                :state-root nil
-                                :bridge-conn nil
-                                :relay-chain-state-cache {}
-                                :faucet (when-not (:faucet-atom config) (faucet/init-faucet-state (or (:faucet config) {})))
-                                :limiter (dns-proto/init-limiter
-                                          {:capacity 100.0
-                                           :refill-per-sec 20.0
-                                           :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)})})
+        server-root-atom (server-shared/init-atom-cursor!
+                          default-http-runtime-atom
+                          [:servers (java.util.UUID/randomUUID)]
+                          {:shell (infra/init-shell-state :http-shell)
+                           :forwarded-ips {}
+                           :relay (when-not (:relay-atom config) (relay/init-relay-state relay-opts))
+                           :relay-waiters {}
+                           :cas-retry (state-root/init-cas-retry-window)
+                           :state-root nil
+                           :bridge-conn nil
+                           :relay-chain-state-cache {}
+                           :faucet (when-not (:faucet-atom config) (faucet/init-faucet-state (or (:faucet config) {})))
+                           :limiter (dns-proto/init-limiter
+                                     {:capacity 100.0
+                                      :refill-per-sec 20.0
+                                      :monthly-egress-limit-bytes (get-in config [:http :monthly-egress-limit-bytes] 900000000)})})
         shell-atom (server-shared/make-atom-cursor server-root-atom [:shell])
         _ (infra/apply-shell-event! shell-atom {:type :start})
         gen (:generation @shell-atom)

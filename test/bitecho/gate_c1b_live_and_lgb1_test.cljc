@@ -24,8 +24,8 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.runtime-adapter :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
             #?(:clj [bitecho.shell.identity :as shell-identity])
@@ -227,9 +227,9 @@
      (testing "L-GB-1 Node.js light-node and full-node :ephemeral-memory branches delegate via id-shared/load-or-create-keystore-identity! -> generate-ephemeral-pqc-and-kem"
        (let [ln-src (slurp "src/bitecho/node_main.cljs")
              fn-src (slurp "src/bitecho/full_node_main.cljs")
-             id-shared-src (slurp "src/bitecho/shell/identity_shared.cljc")
+             id-shared-src (slurp "src/bitecho/shell/runtime_adapter.cljc")
              id-src (slurp "src/bitecho/shell/identity.clj")]
-         (is (str/includes? ln-src "id-shared/load-or-create-keystore-identity!"))
+         (is (str/includes? ln-src "rt-adapter/load-or-create-keystore-identity!"))
          (is (str/includes? fn-src "id-shared/load-or-create-keystore-identity!"))
          (is (str/includes? id-shared-src "generate-ephemeral-pqc-and-kem"))
          (is (str/includes? id-src "id-shared/generate-ephemeral-pqc-and-kem"))))))

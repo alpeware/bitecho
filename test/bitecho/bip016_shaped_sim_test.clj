@@ -8,7 +8,7 @@
             [bitecho.memento.constants :as mc]
             [bitecho.memento.memory-chain :as memory-chain]
             [bitecho.memento.rolodex :as rolodex]
-            [bitecho.shell.memento-crypto :as mcrypto]
+            [bitecho.shell.mesh :as mcrypto]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]

@@ -7,7 +7,7 @@
             [bitecho.core.bip043 :as bip043]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.shell.blob-fs :as blob-fs]
+            [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.repo-fetch :as repo-fetch]
             [clojure.edn :as edn]
             [clojure.java.io :as io]

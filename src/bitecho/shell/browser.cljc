@@ -5024,7 +5024,8 @@
   "Pure projection of `hub-dispatch/commit-keybox-bundle-fetch-outcome` onto a browser node map,
    returning `{:node next-node :commit-result c :browser-events [...] :diagnose-event diag-or-nil}`."
   [curr eff outcome sub iso-ts now-ms default-petnames]
-  (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)
+  (let [c (hub-dispatch/commit-keybox-bundle-fetch-outcome
+           (:light-state curr) eff (assoc (or outcome {}) :now-ms (or (:now-ms outcome) now-ms)))
         replayed-bcasts (filterv #(= "broadcast-received" (get % "event")) (:stdout-events c))
         pnames (or (:petnames curr) (get-in curr [:light-state :petnames]) default-petnames)
         base-hist (vec (or (:chat-history curr) []))

@@ -12,7 +12,7 @@
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.shell.persistence :as persistence]
+            [bitecho.shell.mesh :as persistence]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.stress.e2e-workload :as workload]

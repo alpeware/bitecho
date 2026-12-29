@@ -10,7 +10,6 @@
       `upnp.clj` 2->1) and removal of 3 thin single-use wrappers in `full_node_main.cljs`."
   (:require [bitecho.fressian :as fressian]
             [bitecho.shell.mesh :as mesh]
-            [bitecho.shell.persistence :as pers]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -104,7 +103,7 @@
         (.mkdirs tmp)
         (doseq [ep [1 2 3 400 401]]
           (spit (io/file tmp (format "snapshot-n1-epoch-%012d.fressian" ep)) "x"))
-        (let [res (pers/prune-epoch-snapshots! (.getAbsolutePath tmp) "n1" 401 {:keep-epochs 10 :min-keep 2})]
+        (let [res (mesh/prune-epoch-snapshots! (.getAbsolutePath tmp) "n1" 401 {:keep-epochs 10 :min-keep 2})]
           (is (:ok? res))
           (is (= 3 (:deleted res)))
           (is (= 2 (:kept res)))
@@ -122,7 +121,7 @@
       (is (<= (count-atoms "src/bitecho/shell/updater.clj") 1))
       (is (<= (count-atoms "src/bitecho/shell/smtp.clj") 1))
       (is (<= (count-atoms "src/bitecho/shell/dns.clj") 1))
-      (is (<= (count-atoms "src/bitecho/shell/persistence.clj") 1))
+      (is (<= (count-atoms "src/bitecho/shell/mesh.clj") 4))
       (is (<= (count-atoms "src/bitecho/shell/upnp.clj") 1)))
     (testing "full_node_main.cljs & shell/mesh.clj share dispatch-relay-agent-forward! and drop thin wrappers"
       (is (str/includes? fn-src "server-shared/dispatch-relay-agent-forward!"))

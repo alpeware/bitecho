@@ -9,7 +9,6 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.mesh :as mesh]
-            [bitecho.shell.persistence :as persistence]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.test-env2-helpers :as env2-h]
@@ -667,11 +666,11 @@
                              :head-hash "h7"
                              :notarized-blocks #{"h7"})]
     (try
-      (is (true? (persistence/save-state-to-disk (.getAbsolutePath snap-file) state-to-save)))
+      (is (true? (mesh/save-state-to-disk (.getAbsolutePath snap-file) state-to-save)))
       (is (.exists snap-file))
       (let [perms (Files/getPosixFilePermissions (.toPath snap-file) (into-array java.nio.file.LinkOption []))]
         (is (= "rw-------" (PosixFilePermissions/toString perms))))
-      (let [loaded (persistence/load-state-from-disk (.getAbsolutePath snap-file))]
+      (let [loaded (mesh/load-state-from-disk (.getAbsolutePath snap-file))]
         (is (= 7 (:epoch loaded)))
         (is (nil? (:keypair loaded)))
         (is (nil? (:node-private-key loaded)))
@@ -1903,9 +1902,9 @@
       (with-redefs [sm/handle-event (fn [st _ev]
                                       {:state (assoc st :r9-marker :ev-persisted)
                                        :commands [{:type :send-gossip :targets ["p1"] :payload "hi"}]})
-                    persistence/save-state-to-disk (fn [_path st]
-                                                     (swap! events conj [:persist (:r9-marker st)])
-                                                     true)
+                    mesh/save-state-to-disk (fn [_path st]
+                                              (swap! events conj [:persist (:r9-marker st)])
+                                              true)
                     mesh/dispatch-commands! (fn [cmds app-out net-out events-in pk]
                                               (swap! events conj [:dispatch (mapv :type cmds)])
                                               (orig-dispatch cmds app-out net-out events-in pk))]
@@ -1926,9 +1925,9 @@
       (with-redefs [sm/handle-event (fn [st _ev]
                                       {:state (assoc st :r9-marker :net-persisted)
                                        :commands [{:type :send-gossip :targets ["p1"] :payload "net"}]})
-                    persistence/save-state-to-disk (fn [_path st]
-                                                     (swap! events conj [:persist (:r9-marker st)])
-                                                     true)
+                    mesh/save-state-to-disk (fn [_path st]
+                                              (swap! events conj [:persist (:r9-marker st)])
+                                              true)
                     mesh/dispatch-commands! (fn [cmds app-out net-out events-in pk]
                                               (swap! events conj [:dispatch (mapv :type cmds)])
                                               (orig-dispatch cmds app-out net-out events-in pk))]
@@ -1948,8 +1947,8 @@
       (with-redefs [sm/handle-event (fn [st _ev]
                                       {:state (assoc st :r9-marker :should-not-commit)
                                        :commands [{:type :send-gossip :targets ["p1"] :payload "blocked"}]})
-                    persistence/save-state-to-disk (fn [_path _st]
-                                                     (throw (ex-info "disk full" {:reason :enospc})))
+                    mesh/save-state-to-disk (fn [_path _st]
+                                              (throw (ex-info "disk full" {:reason :enospc})))
                     mesh/dispatch-commands! (fn [& _]
                                               (reset! dispatched? true))]
         (let [node (mesh/start-node initial "/tmp/r9-fail-snap.bin" {:persist? true :persist-every-event? true})]

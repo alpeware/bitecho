@@ -18,7 +18,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell.mesh-shared :as mesh-shared]
+            [bitecho.shell.server-shared :as mesh-shared]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [clojure.edn :as edn]

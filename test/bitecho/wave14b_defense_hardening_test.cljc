@@ -329,9 +329,9 @@
    (deftest wave14b-shell-wiring-and-spec-test
      (testing "full_node_main.cljs triggers record-dtls-auth-verified ONLY on established sender rebind (never ephemeral RPCs) and logs HTTP defense effects"
        (let [fn-src (slurp "src/bitecho/full_node_main.cljs")
-             mesh-sh-src (slurp "src/bitecho/shell/mesh_shared.cljc")
+             mesh-sh-src (slurp "src/bitecho/shell/server_shared.cljc")
              rebind-in-fn (str/index-of fn-src "(when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))")
-             rebind-in-sh (and (str/includes? fn-src "mesh-shared/make-shared-agent-connection-handler")
+             rebind-in-sh (and (str/includes? fn-src "server-shared/make-shared-agent-connection-handler")
                                (str/includes? fn-src ":on-auth-rebound!")
                                (str/index-of mesh-sh-src "(when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))")
                                (str/index-of mesh-sh-src "(on-auth-rebound!"))

@@ -1141,7 +1141,8 @@
                                   st0
                                   (assoc write-spec
                                          :parsed parsed
-                                         :min-remote-seq min-remote-seq)
+                                         :min-remote-seq min-remote-seq
+                                         :now-ms (long (or (:now-ms write-spec) (:now-ms cmd-map) (get cmd-map "now_ms") (rt-now-ms))))
                                   (:privkey-bytes identity)
                                   sub-id)]
                         (if-not (:ok? prep)

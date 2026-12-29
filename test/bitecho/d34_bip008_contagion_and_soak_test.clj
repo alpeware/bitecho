@@ -43,7 +43,6 @@
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
-            [bitecho.shell.persistence :as persistence]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.test-env2-helpers :as env2-h]
@@ -511,17 +510,17 @@
                               :set #{"m1" "m2"}}}
           st2 (assoc st1 :epoch 16)]
       (try
-        (is (true? (persistence/save-state-to-disk filepath st1)))
+        (is (true? (mesh/save-state-to-disk filepath st1)))
         (let [mtime1 (.lastModified tmp-file)]
           ;; Sleep briefly and re-save identical state -> dirty gate skips disk rewrite
           (Thread/sleep 20)
-          (is (true? (persistence/save-state-to-disk filepath st1)))
-          (is (= (:skipped-clean (persistence/persistence-stats filepath)) 1)
+          (is (true? (mesh/save-state-to-disk filepath st1)))
+          (is (= (:skipped-clean (mesh/persistence-stats filepath)) 1)
               "Redundant save of identical state must increment :skipped-clean")
           (is (= mtime1 (.lastModified tmp-file)))
           ;; Save mutated state -> writes to disk and updates snapshot
-          (is (true? (persistence/save-state-to-disk filepath st2)))
-          (let [loaded (persistence/load-state-from-disk filepath)]
+          (is (true? (mesh/save-state-to-disk filepath st2)))
+          (let [loaded (mesh/load-state-from-disk filepath)]
             (is (= 16 (:epoch loaded)))
             (is (= acct (get-in loaded [:ledger "alice"])))
             (is (= #{"m1" "m2"} (:contagion-known-ids loaded)))))

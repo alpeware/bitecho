@@ -910,17 +910,6 @@
    #(ln-shared/post-directory-register!
      eff relay-url {:post-json! post-jvm-json-15s! :parse-json json/read-str} %)))
 
-(defn execute-planned-effects!
-  "BIP-037 Wave 2 #1/#2 (JVM): Delegates to `ln-shared/execute-planned-effects!`."
-  [state-atom eff-domain-verb cmd-map res relay-url]
-  (call-sync-cb!
-   #(ln-shared/execute-planned-effects!
-     state-atom eff-domain-verb cmd-map res relay-url
-     {:replicate-pointer! (fn [sa v r ru done] (done (replicate-published-pointer! sa v r ru)))
-      :post-directory! (fn [eff ru done] (done (post-directory-register! eff ru)))
-      :merge-and-commit? true}
-     %)))
-
 (defn load-or-rebuild-cache-index!
   "BIP-025 §2.2 (Axiom A2): Loads `<state-dir>/cache/index.fressian` or, if missing/corrupt,
    scans `<state-dir>/cache/blobs/<2>/<cid>`, invokes pure `cache/rebuild-index-from-disk`,
@@ -2697,7 +2686,13 @@
    :post-artifact-fire-and-forget! #(post-artifact-to-relay! %1 %2 %3 {:state-atom (:state-atom (get-ctx-fn))})
    :execute-cache-effects! run-cache-effects-for-file!
    :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
-   :execute-planned-effects! (fn [sa verb m res rurl on-done] (on-done (execute-planned-effects! sa verb m res rurl)))})
+   :execute-planned-effects! (fn [sa verb m res rurl on-done]
+                               (ln-shared/execute-planned-effects!
+                                sa verb m res rurl
+                                {:replicate-pointer! (fn [sa' v r ru done] (done (replicate-published-pointer! sa' v r ru)))
+                                 :post-directory! (fn [eff ru done] (done (post-directory-register! eff ru)))
+                                 :merge-and-commit? true}
+                                on-done))})
 
 (defn- cps [f] (fn [& args] ((last args) (apply f (butlast args)))))
 (defn- err-cps [f] (fn [& args] (binding [*out* *err*] ((last args) (apply f (butlast args))))))
@@ -3265,17 +3260,20 @@
             bootstrap (discovery/load-bootstrap-descriptor!
                        (:bootstrap opts)
                        (ln-shared/bootstrap-load-opts opts))
-            serve-root-atom (atom {:load-diags []
-                                   :state nil
-                                   :conn (init-conn-state)
-                                   :sync nil
-                                   :mdns nil
-                                   :p2p-peers {}
-                                   :ingress-peers {}
-                                   :peer-ice-pwds {:order []}
-                                   :cas-retry (state-root/init-cas-retry-window)
-                                   :state-root nil
-                                   :daemon-running? true})
+            serve-root-atom (server-shared/init-atom-cursor!
+                             jvm-light-runtime-atom
+                             [:serve]
+                             {:load-diags []
+                              :state nil
+                              :conn (init-conn-state)
+                              :sync nil
+                              :mdns nil
+                              :p2p-peers {}
+                              :ingress-peers {}
+                              :peer-ice-pwds {:order []}
+                              :cas-retry (state-root/init-cas-retry-window)
+                              :state-root nil
+                              :daemon-running? true})
             load-diags-atom (server-shared/make-atom-cursor serve-root-atom [:load-diags])
             loaded-state (load-light-state! state-file
                                             (cond-> {:diagnostics-atom load-diags-atom}

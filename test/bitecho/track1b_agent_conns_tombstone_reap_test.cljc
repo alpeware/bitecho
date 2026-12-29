@@ -15,7 +15,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.shell.mesh-shared :as mesh-shared]
+            [bitecho.shell.server-shared :as mesh-shared]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]

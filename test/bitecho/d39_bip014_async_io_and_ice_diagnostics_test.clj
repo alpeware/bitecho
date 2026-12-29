@@ -8,7 +8,7 @@
             [bitecho.economy.account :as account]
             [bitecho.observability.core :as obs]
             [bitecho.shell.browser :as browser]
-            [bitecho.shell.persistence :as persistence]
+            [bitecho.shell.mesh :as persistence]
             [bitecho.snapshot.core :as snap]
             [bitecho.streamlet.core :as streamlet]
             [clojure.edn :as edn]

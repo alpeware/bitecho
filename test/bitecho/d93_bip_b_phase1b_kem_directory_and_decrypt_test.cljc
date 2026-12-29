@@ -36,7 +36,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.mesh-shared :as mesh-shared]
+            [bitecho.shell.server-shared :as mesh-shared]
             [bitecho.status.core :as status-core]
             [bitecho.test-env2-helpers :as env2-h]
             [clojure.string :as str]
@@ -1752,8 +1752,8 @@
          (is (some? set-pols!))
          (is (str/includes? fnm "(merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))"))
          (is (or (str/includes? mesh-clj "relay/check-gossip-wire-confidentiality")
-                 (and (str/includes? mesh-clj "mesh-shared/make-shared-agent-connection-handler")
-                      (str/includes? (slurp "src/bitecho/shell/mesh_shared.cljc")
+                 (and (str/includes? mesh-clj "server-shared/make-shared-agent-connection-handler")
+                      (str/includes? (slurp "src/bitecho/shell/server_shared.cljc")
                                      "relay/check-gossip-wire-confidentiality"))))
          (when set-pols!
            (try

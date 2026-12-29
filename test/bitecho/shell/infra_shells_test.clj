@@ -21,7 +21,6 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.main :as main]
             [bitecho.shell.acme :as acme-shell]
-            [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.dns :as dns-shell]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.identity :as identity]
@@ -154,12 +153,12 @@
           b1 (data/make-blob (fressian/utf8->bytes "hello-cas-world") "text/plain; charset=utf-8")
           b2 (data/make-blob (fressian/utf8->bytes "ephemeral-unpinned") "application/octet-stream")]
       (try
-        (let [w1 (blob-fs/write-blob! tmp-dir b1)
-              w2 (blob-fs/write-blob! tmp-dir b2)
-              f1 (blob-fs/blob-file tmp-dir (:blob/cid b1))
-              r1 (blob-fs/read-blob! tmp-dir (:blob/cid b1))
-              gc-res (blob-fs/gc-unpinned-blobs! tmp-dir #{(:blob/cid b1)})
-              r2-after-gc (blob-fs/read-blob! tmp-dir (:blob/cid b2))]
+        (let [w1 (infra/write-blob! tmp-dir b1)
+              w2 (infra/write-blob! tmp-dir b2)
+              f1 (infra/blob-file tmp-dir (:blob/cid b1))
+              r1 (infra/read-blob! tmp-dir (:blob/cid b1))
+              gc-res (infra/gc-unpinned-blobs! tmp-dir #{(:blob/cid b1)})
+              r2-after-gc (infra/read-blob! tmp-dir (:blob/cid b2))]
           (is (:ok? w1))
           (is (:ok? w2))
           (is (.exists f1))
@@ -171,7 +170,7 @@
           (is (false? (:ok? r2-after-gc)))
           ;; Corrupt f1 on disk -> read-blob! MUST fail closed with counted :diagnose!
           (spit f1 "corrupted-bytes-on-disk")
-          (let [corrupt-res (blob-fs/read-blob! tmp-dir (:blob/cid b1))]
+          (let [corrupt-res (infra/read-blob! tmp-dir (:blob/cid b1))]
             (is (false? (:ok? corrupt-res)))
             (is (= :blob-cid-mismatch (:error corrupt-res)))
             (is (= :fx/diagnose (:fx/type (first (:effects corrupt-res)))))))

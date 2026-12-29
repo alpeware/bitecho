@@ -142,7 +142,7 @@
 
      (testing "full_node_main.cljs closes Axiom Phase 1 carry-forward flags (save sanitizer, real :destroy! fns, counted :established drops, UTF-8 SMTP guard, gobj/get statfs)"
        (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))
-             mesh-shared-src (slurp (io/file "src/bitecho/shell/mesh_shared.cljc"))]
+             mesh-shared-src (slurp (io/file "src/bitecho/shell/server_shared.cljc"))]
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence")
              "full_node_main.cljs must invoke state-root sanitizer on validator snapshot save paths")
          (is (not (str/includes? src ":registry/destroy! :clear-timeout-and-end-res"))

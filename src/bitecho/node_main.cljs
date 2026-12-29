@@ -38,7 +38,6 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.shell.bootstrap-codec :as boot-codec]
-            [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.kernel-exec :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
@@ -1796,7 +1795,7 @@
 
 (def load-or-create-light-identity!
   "Loads or creates persistent light-node identity in `<state-dir>/identity/` with `0600` permissions,
-   delegating all 4 `kp/resolve-keystore-load-mode` branches to `id-shared/load-or-create-keystore-identity!`."
+   delegating all 4 `kp/resolve-keystore-load-mode` branches to `rt-adapter/load-or-create-keystore-identity!`."
   (fn
     ([state-dir]
      (load-or-create-light-identity! state-dir {}))
@@ -1809,7 +1808,7 @@
            has-enc? (.existsSync node-fs enc-file)
            has-leg? (.existsSync node-fs identity-file)
            read-edn (fn [p] (try (edn/read-string (.readFileSync node-fs p "utf8")) (catch :default _ nil)))
-           res (id-shared/load-or-create-keystore-identity!
+           res (rt-adapter/load-or-create-keystore-identity!
                 {:has-encrypted? has-enc?
                  :has-legacy-plaintext? has-leg?
                  :passphrase passphrase
@@ -5072,9 +5071,9 @@
                                       :plugin-rpc (load-plugin-pins-node! state-dir opts)
                                       :service-gateway (load-service-gateway-node! state-dir
                                                                                    (or (:principal-id identity) (:pubkey-hex identity))
-                                                                                   (or (id-shared/identity->server-mldsa65-signer identity)
+                                                                                   (or (rt-adapter/identity->server-mldsa65-signer identity)
                                                                                        (:privkey-bytes identity)))
-                                      :service-gateway-proof-fn (when-let [ps (id-shared/identity->server-mldsa65-signer identity)]
+                                      :service-gateway-proof-fn (when-let [ps (rt-adapter/identity->server-mldsa65-signer identity)]
                                                                   (let [s (assoc ps :context :tx)]
                                                                     #(some-> (principal/sign-principal-proof s %) :proof service-gw/hex-normalize-proof)))
                                       :service-gateway-sign-fn (when-let [sk (:privkey-bytes identity)]

@@ -22,16 +22,11 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(def ^:private alice-seed (crypto/sha256 (fressian/utf8->bytes "wave8a-wire-ingress-alice-seed")))
-(def ^:private bob-seed (crypto/sha256 (fressian/utf8->bytes "wave8a-wire-ingress-bob-seed")))
-(def ^:private val1-seed (crypto/sha256 (fressian/utf8->bytes "wave8a-wire-ingress-val1-seed")))
-(def ^:private val2-seed (crypto/sha256 (fressian/utf8->bytes "wave8a-wire-ingress-val2-seed")))
-
-(def ^:private alice-kp (crypto/pure-ed25519-keypair alice-seed))
-(def ^:private bob-kp (crypto/pure-ed25519-keypair bob-seed))
-(def ^:private val1-kp (crypto/pure-ed25519-keypair val1-seed))
-(def ^:private val2-kp (crypto/pure-ed25519-keypair val2-seed))
-
+(defn- mk-kp [label] (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes label))))
+(def ^:private alice-kp (mk-kp "wave8a-wire-ingress-alice-seed"))
+(def ^:private bob-kp (mk-kp "wave8a-wire-ingress-bob-seed"))
+(def ^:private val1-kp (mk-kp "wave8a-wire-ingress-val1-seed"))
+(def ^:private val2-kp (mk-kp "wave8a-wire-ingress-val2-seed"))
 (def ^:private alice-pub-hex (basalt/bytes->hex (:public alice-kp)))
 (def ^:private bob-pub-hex (basalt/bytes->hex (:public bob-kp)))
 (def ^:private val1-pub-hex (basalt/bytes->hex (:public val1-kp)))
@@ -105,12 +100,9 @@
                    :gossip-bytes (cond-> {:type :receive-gossip
                                           :payload (fressian/encode-wire inner)}
                                    (some? outer-sub) (assoc :subnet-id outer-sub)))
-         u-hub (hub-wire/unwrap-wire-message payload)
-         u-core (hub-wire/unwrap-wire-message payload)
          r-hub (strip-volatile-event-ts (hub-wire/handle-wire-payload st payload (:private alice-kp)))
          r-core (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st payload (:private alice-kp)))]
-     (and (= u-hub u-core)
-          (= r-hub r-core)))))
+     (= r-hub r-core))))
 
 (defspec ^{:doc "Generative fail-closed parity: replication-pointer-verify-ctx and cross-subnet/PQC-pin rejection match light-core across mixed-case subnets and replication types."}
   prop-replication-pin-and-subnet-mismatch-fail-closed 25
@@ -128,20 +120,13 @@
          st (base-state (cond-> {}
                           req-pqc? (assoc :require-pqc-identity? true)
                           pin-present? (assoc :trusted-mldsa65-pubkeys {bob-pub-hex "deadbeef"})))
-         ctx-hub (hub-wire/replication-pointer-verify-ctx st outer-sub pointer)
-         ctx-core (hub-wire/replication-pointer-verify-ctx st outer-sub pointer)
-         msg {:type rep-type
-              :subnet-id outer-sub
-              :path path
-              :blob blob
-              :pointer pointer}
+         msg {:type rep-type :subnet-id outer-sub :path path :blob blob :pointer pointer}
          r-hub (strip-volatile-event-ts (hub-wire/handle-wire-payload st msg nil))
          r-core (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st msg nil))
          mismatch? (not= (.toLowerCase (.trim ^String outer-sub))
                          (.toLowerCase (.trim ^String inner-sub)))
          should-reject? (or mismatch? req-pqc? pin-present?)]
-     (and (= ctx-hub ctx-core)
-          (= r-hub r-core)
+     (and (= r-hub r-core)
           (if should-reject?
             (and (= 1 (get-in r-hub [:state :diagnostics :replication-rejected]))
                  (= 1 (get-in r-hub [:state :diagnostics :replication-pin-rejected])))
@@ -150,28 +135,22 @@
 (deftest wire-ingress-replication-sync-pointer-and-tombstone-parity-test
   (testing "storage, artifact (+ tombstone & duplicate), capability, and :sync-pointer dispatch match light-core identically"
     (let [st0 (base-state)
-          s1 (make-signed-blob-and-ptr bob-kp "bitecho.org/dev" "storage/k1" 1 "v1")
-          a1 (make-signed-blob-and-ptr bob-kp "bitecho.org/dev" "docs/readme.md" 1 "doc1")
-          a2-tomb (make-signed-blob-and-ptr bob-kp "bitecho.org/dev" "docs/readme.md" 2 nil {:tombstone? true})
-          c1 (make-signed-blob-and-ptr bob-kp "bitecho.org/dev" "capability/cap1" 1 "{:cap 1}")
-          msgs [{:type :sync-pointer :subnet-id "bitecho.org/dev" :path "storage/k1" :blob (:blob s1) :pointer (:pointer s1)}
-                {:type :sync-pointer :subnet-id "bitecho.org/dev" :path "docs/readme.md" :blob (:blob a1) :pointer (:pointer a1)}
-                ;; Duplicate idempotent delivery
-                {:type :artifact-replicate :subnet-id "bitecho.org/dev" :path "docs/readme.md" :blob (:blob a1) :pointer (:pointer a1)}
-                ;; Tombstone revocation
-                {:type :artifact-replicate :subnet-id "bitecho.org/dev" :path "docs/readme.md" :pointer (:pointer a2-tomb)}
-                ;; Capability publish
-                {:type :sync-pointer :subnet-id "bitecho.org/dev" :path "capability/cap1" :blob (:blob c1) :pointer (:pointer c1)}]
-          [st-h evs-h] (reduce (fn [[st evs] m]
-                                 (let [r (strip-volatile-event-ts (hub-wire/handle-wire-payload st m nil))]
-                                   [(:state r) (into evs (:stdout-events r))]))
-                               [st0 []]
-                               msgs)
-          [st-c evs-c] (reduce (fn [[st evs] m]
-                                 (let [r (strip-volatile-event-ts (hub-dispatch/handle-wire-payload st m nil))]
-                                   [(:state r) (into evs (:stdout-events r))]))
-                               [st0 []]
-                               msgs)]
+          mk #(assoc (make-signed-blob-and-ptr bob-kp "bitecho.org/dev" %2 %3 %4 %5)
+                     :type %1 :subnet-id "bitecho.org/dev" :path %2)
+          a1 (mk :sync-pointer "docs/readme.md" 1 "doc1" nil)
+          msgs [(mk :sync-pointer "storage/k1" 1 "v1" nil)
+                a1
+                (assoc a1 :type :artifact-replicate)
+                (dissoc (mk :artifact-replicate "docs/readme.md" 2 nil {:tombstone? true}) :blob)
+                (mk :sync-pointer "capability/cap1" 1 "{:cap 1}" nil)]
+          run-all (fn [f]
+                    (reduce (fn [[st evs] m]
+                              (let [r (strip-volatile-event-ts (f st m nil))]
+                                [(:state r) (into evs (:stdout-events r))]))
+                            [st0 []]
+                            msgs))
+          [st-h evs-h] (run-all hub-wire/handle-wire-payload)
+          [st-c evs-c] (run-all hub-dispatch/handle-wire-payload)]
       (is (= st-h st-c))
       (is (= evs-h evs-c))
       (is (= ["storage-replicated" "artifact-replicated" "artifact-revoked" "capability-published"]
@@ -217,18 +196,12 @@
                       :network-generation 2
                       :validator-pubkey pub-hex}
                      (:private kp)))
-          s1 (mk-snap val1-kp val1-pub-hex)
-          s2 (mk-snap val2-kp val2-pub-hex)
-          r1-h (hub-wire/handle-wire-chain-state-snapshot st0 s1)
-          r1-c (hub-wire/handle-wire-chain-state-snapshot st0 s1)
-          r2-h (hub-wire/handle-wire-chain-state-snapshot (:state r1-h) s2)
-          r2-c (hub-wire/handle-wire-chain-state-snapshot (:state r1-c) s2)]
-      (is (= r1-h r1-c))
-      (is (empty? (:stdout-events r1-h)))
-      (is (= r2-h r2-c))
-      (is (= 42000 (get-in r2-h [:state :account :balance])))
+          r1 (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex))
+          r2 (hub-wire/handle-wire-chain-state-snapshot (:state r1) (mk-snap val2-kp val2-pub-hex))]
+      (is (empty? (:stdout-events r1)))
+      (is (= 42000 (get-in r2 [:state :account :balance])))
       (is (= ["chain-state-synced" "network-generation-resynced"]
-             (mapv #(get % "event") (:stdout-events r2-h)))))))
+             (mapv #(get % "event") (:stdout-events r2)))))))
 
 (deftest wire-ingress-jsonl-and-purity-gate-test
   (testing "process-jsonl-line handles empty, malformed, and valid commands identically"
@@ -250,3 +223,29 @@
              "0 circular/shell/mesh/rpc-server requires")
          (is (nil? (re-find #"update-in\s+[^\n]*\[:diagnostics" src))
              "0 inline update-in [:diagnostics ...] (use hub-common/bump-diag)")))))
+
+(defspec ^{:doc "Lumen 1003 / BIP-060 W8-B: wall-clock :now-ms propagates into handle-wire-payload event-queue and handle-command storage-put/artifact-put/broadcast timestamps."}
+  prop-now-ms-propagation-wire-and-command 20
+  (prop/for-all
+   [wall-ts (gen/choose 1700000000000 1850000000000)]
+   (let [acct {:balance 100000 :spendable 100000 :seq 1}
+         st0 (base-state {:account acct})
+         opts {:now-ms wall-ts}
+         s1 (make-signed-blob-and-ptr bob-kp "bitecho.org/dev" "storage/k-ts" 1 "v-ts")
+         r-wire (hub-dispatch/handle-wire-payload
+                 st0 {:type :sync-pointer :subnet-id "bitecho.org/dev" :path "storage/k-ts"
+                      :blob (:blob s1) :pointer (:pointer s1)} nil opts)
+         put-ts #(get-in (hub-dispatch/handle-command st0 % (:private alice-kp) opts)
+                         [:net-envelopes 0 :timestamp])
+         bcast-out (hub-dispatch/handle-command
+                    (base-state {:pubkey bob-pub-hex :account acct})
+                    {"cmd" "broadcast" "text" "hi-wall" "subnet_id" "devnet.bitecho.org"}
+                    (:private bob-kp) opts)
+         bcast-ev (last (get-in (hub-dispatch/handle-wire-payload
+                                 st0 (:event (first (:net-envelopes bcast-out))) (:private alice-kp) opts)
+                                [:state :event-queue]))]
+     (and (= wall-ts (:timestamp-ms (last (get-in r-wire [:state :event-queue]))))
+          (= wall-ts (put-ts {"cmd" "storage-put" "key" "k-put" "data" "hello" "subnet_id" "devnet.bitecho.org" "local_only" true}))
+          (= wall-ts (put-ts {"cmd" "artifact-put" "path" "docs/ts.txt" "data" "hello" "subnet_id" "devnet.bitecho.org" "local_only" true}))
+          (= "broadcast-received" (get bcast-ev "event"))
+          (= wall-ts (:timestamp-ms bcast-ev))))))

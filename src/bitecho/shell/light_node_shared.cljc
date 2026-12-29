@@ -378,8 +378,14 @@
              (integer? ep) (assoc :epoch (long ep)))
            (keep #(when-let [v (opt %)] [% v]) [:net-uri :subnet-min-version :to])))))
 
+(defn- with-now-ms [m]
+  (cond-> m (and (map? m) (not-any? m [:now-ms "now_ms" :timestamp "timestamp"])) (assoc :now-ms (now-ms))))
+
+(defn- handle-cmd-now [st cmd priv]
+  (hub-dispatch/handle-command st cmd priv {:now-ms (now-ms)}))
+
 (defn- with-storage-nonce [m]
-  (cond-> m (not-any? m ["nonce" :nonce]) (assoc :nonce (crypto/random-bytes 24))))
+  (cond-> (with-now-ms m) (not-any? m ["nonce" :nonce]) (assoc :nonce (crypto/random-bytes 24))))
 
 (defn build-cmd-opts
   "Builds merged PQC + Envelope v2 command opts for `hub-dispatch/handle-command`."
@@ -543,7 +549,7 @@
             direct-send (or (:send-fn p2p-entry) ingress-send)
             mark-disconnected! (fn [err-str]
                                  (when (and state-atom p2p-sid)
-                                   (let [cmd-res (hub-dispatch/handle-command
+                                   (let [cmd-res (handle-cmd-now
                                                   @state-atom
                                                   (light-rt/build-p2p-channel-state-cmd
                                                    p2p-sid false {:error err-str})
@@ -651,7 +657,7 @@
                                      {:relay-url (schema/kget conn-opts :relay-url :http-url)})
                           hs-res (hub-dispatch/handle-command
                                   @state-atom {"cmd" "register-home-set" "price" price} privkey
-                                  (merge (light-rt/identity->pqc-cmd-opts identity) env2-opts))
+                                  (merge {:now-ms (now-fn)} (light-rt/identity->pqc-cmd-opts identity) env2-opts))
                           raw-replays (hub-session/build-unacked-replay-envelopes @state-atom privkey nil env2-opts)
                           upgraded-replays (hub-dispatch/maybe-upgrade-command-envelopes
                                             (:state hs-res) raw-replays privkey env2-opts)
@@ -700,6 +706,33 @@
 ;; 3. Shared Serve-Line Command & Delivery Orchestrator (`handle-serve-line!`)
 ;; =============================================================================
 
+(defn- execute-storage-put-net!
+  "Shared network `storage-put` helper: hydrates read-chain blobs when needed,
+   prepares the storage-put intent with explicit wall-clock `:now-ms`, posts to
+   relay, and commits the outcome."
+  [state-atom cmd-map identity art-relay state-file io on-done]
+  (let [st0 @state-atom
+        hyd? (and state-file
+                  (:hydrate-state-for-read! io)
+                  (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map)))
+        prune #(cond-> % (and hyd? (:state %)) (update :state cache/prune-inline-hot-blobs 0))
+        run-prep!
+        (fn [st-for-prep]
+          (let [prep (hub-dispatch/prepare-storage-put
+                      st-for-prep (with-now-ms (with-storage-nonce cmd-map)) (:privkey-bytes identity)
+                      (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global")))]
+            (if-not (:ok? prep)
+              (on-done (prune (dissoc prep :ok?)))
+              ((:post-artifact! io)
+               art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map)
+               (fn [net-receipt]
+                 (on-done (finalize-publish-commit
+                           (prune (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt))
+                           net-receipt prep)))))))]
+    (if hyd?
+      ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map (if (str/blank? art-relay) [] [art-relay]) run-prep!)
+      (run-prep! st0))))
+
 (defn- execute-artifact-put-net!
   "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1: Executes the network `artifact-put`
    lifecycle with optional asynchronous pre-flight remote pointer seq lookup via
@@ -712,14 +745,11 @@
                     (let [p (str/replace (str/trim (str raw-path)) #"^/+" "")]
                       (when-not (str/blank? p) p)))
         explicit-seq (schema/kget cmd-map "seq" :seq)
-        local-only? (boolean (or (true? (get cmd-map "local_only"))
-                                 (true? (get cmd-map "local-only"))
-                                 (true? (:local-only cmd-map))
-                                 (true? (:local-only? cmd-map))))
+        local-only? (true? (schema/kget cmd-map "local_only" "local-only" :local-only :local-only?))
         fetch-seq-fn (:fetch-remote-pointer-seq! io)
         run-prep-and-post!
         (fn [eff-cmd]
-          (let [prep (hub-dispatch/prepare-artifact-put @state-atom eff-cmd (:privkey-bytes identity) sub-str)]
+          (let [prep (hub-dispatch/prepare-artifact-put @state-atom (with-now-ms eff-cmd) (:privkey-bytes identity) sub-str)]
             (if-not (:ok? prep)
               (on-done (dissoc prep :ok?))
               (let [finish-art! (fn [net-receipt]
@@ -1050,27 +1080,10 @@
                             ((:handle-vcs! io) effective-map-with-now state-atom identity state-file relay-url after-cmd!)
 
                             (:storage-put-net? cls2)
-                            (let [st0 @state-atom
-                                  art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
-                                  hyd? (and state-file
-                                            (seq (cache/resolve-read-chain-cids st0 "storage-put" effective-map-with-now)))
-                                  prune #(cond-> % (and hyd? (:state %)) (update :state cache/prune-inline-hot-blobs 0))
-                                  run-prep!
-                                  (fn [st-for-prep]
-                                    (let [prep (hub-dispatch/prepare-storage-put
-                                                st-for-prep (with-storage-nonce effective-map-with-now) (:privkey-bytes identity)
-                                                (str (or (get effective-map-with-now "subnet_id") (:subnet-id st-for-prep) "global")))]
-                                      (if-not (:ok? prep)
-                                        (after-cmd! (prune (dissoc prep :ok?)))
-                                        ((:post-artifact! io)
-                                         art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now)
-                                         (fn [net-receipt]
-                                           (after-cmd! (finalize-publish-commit
-                                                        (prune (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt))
-                                                        net-receipt prep)))))))]
-                              (if hyd?
-                                ((:hydrate-state-for-read! io) state-file state-atom "storage-put" effective-map-with-now (if (str/blank? art-relay) [] [art-relay]) run-prep!)
-                                (run-prep! st0)))
+                            (execute-storage-put-net!
+                             state-atom effective-map-with-now identity
+                             (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
+                             state-file io after-cmd!)
 
                             (:artifact-put-net? cls2)
                             (execute-artifact-put-net!
@@ -1235,7 +1248,7 @@
    and `state-file` are provided, and emits stdout events."
   [state-atom privkey-bytes emit-event! sid connected? opts state-file save-state!]
   (when state-atom
-    (let [cmd-res (hub-dispatch/handle-command
+    (let [cmd-res (handle-cmd-now
                    @state-atom
                    (light-rt/build-p2p-channel-state-cmd sid connected? opts)
                    privkey-bytes)]
@@ -1547,31 +1560,11 @@
                                   (h cmd-map state-atom identity state-file effective-relay-url done-one!)
                                   (done-one! (hub-dispatch/handle-command
                                               @state-atom cmd-map (:privkey-bytes identity)
-                                              (light-rt/identity->pqc-cmd-opts identity))))
+                                              (assoc (light-rt/identity->pqc-cmd-opts identity) :now-ms (now-ms)))))
 
                                 (:storage-put-net? cls)
-                                (if-let [post-fn (:post-artifact! io)]
-                                  (let [st0 @state-atom
-                                        hyd-read? (and state-file
-                                                       (:hydrate-state-for-read! io)
-                                                       (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map)))
-                                        prune #(cond-> % (and hyd-read? (:state %)) (update :state cache/prune-inline-hot-blobs 0))
-                                        run-prep!
-                                        (fn [st-for-prep]
-                                          (let [prep (hub-dispatch/prepare-storage-put
-                                                      st-for-prep (with-storage-nonce cmd-map) (:privkey-bytes identity)
-                                                      (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global")))]
-                                            (if-not (:ok? prep)
-                                              (done-one! (prune (dissoc prep :ok?)))
-                                              (post-fn
-                                               art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map)
-                                               (fn [net-receipt]
-                                                 (done-one! (finalize-publish-commit
-                                                             (prune (hub-storage/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt))
-                                                             net-receipt prep)))))))]
-                                    (if hyd-read?
-                                      ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map (if (str/blank? art-relay) [] [art-relay]) run-prep!)
-                                      (run-prep! st0)))
+                                (if (:post-artifact! io)
+                                  (execute-storage-put-net! state-atom cmd-map identity art-relay state-file io done-one!)
                                   (unsupported-verb! done-one! verb))
 
                                 (:artifact-put-net? cls)
@@ -2440,7 +2433,7 @@
                                 "seq" (get-in resp [:account :seq] 0)
                                 "deps" (vec (get-in resp [:account :deps] []))
                                 "finalized_epoch" (:finalized-epoch resp 0)}
-                           res (hub-dispatch/handle-command @state-atom cmd privkey-bytes)]
+                           res (handle-cmd-now @state-atom cmd privkey-bytes)]
                        (reset! state-atom (:state res))
                        (on-done {:ok? true :state @state-atom :accountz resp}))
                      (on-done {:ok? false :error "no-account-in-accountz"}))
@@ -4386,11 +4379,9 @@
          :diagnose #(when (and state-atom (:reason %))
                       (swap! state-atom update-in [:diagnostics (:reason %)] inc0))})))))
 
-(defn execute-conn-effects!
-  "Canonical Rule 4/5 boundary side-effect executor for connection transitions."
-  ([effects] (execute-conn-effects! effects nil))
-  ([effects opts]
-   (kernel-exec/exec-conn-effects! effects opts)))
+(def execute-conn-effects!
+  "Canonical Rule 4/5 boundary side-effect executor for connection transitions (re-exported from `bitecho.shell.kernel-exec`)."
+  kernel-exec/exec-conn-effects!)
 
 (defn record-conn-diagnostic!
   "Records a connection-level diagnostic failure into `state-atom` under `:diagnostics`."
@@ -4964,7 +4955,8 @@
   "Atomically commits a `:http/fetch-keybox-bundle` fetch outcome into `state-atom`."
   [state-atom eff outcome event-out state-file save-state-async!]
   (when-let [c (kernel-exec/swap-transition!
-                state-atom #(let [r (hub-dispatch/commit-keybox-bundle-fetch-outcome % eff outcome)] [(:state r) r]))]
+                state-atom #(let [r (hub-dispatch/commit-keybox-bundle-fetch-outcome % eff (with-now-ms (or outcome {})))]
+                              [(:state r) r]))]
     (when event-out (run! event-out (:stdout-events c)))
     (when (and state-file save-state-async!) (try-nil #(save-state-async! state-file @state-atom)))
     c))

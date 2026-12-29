@@ -58,10 +58,9 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
-            [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.kernel-exec :as kernel-exec]
-            [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.shell.node :as node-shell]
+            [bitecho.shell.runtime-adapter :as id-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
@@ -4156,9 +4155,9 @@
 (def ^:private apply-mesh-conn-event!
   (fn
     ([conns-atom k event]
-     (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
+     (server-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
     ([conns-atom k event opts]
-     (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects! opts))))
+     (server-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects! opts))))
 
 (def ^:private reap-idle-anon-agent-conns!
   (fn
@@ -4167,7 +4166,7 @@
     ([agent-conns max-age-ms]
      (let [now-ms (.now js/Date)
            anon-hashes-snapshot (:anon-source-hashes @runtime-metrics-atom)]
-       (mesh-shared/reap-idle-anon-agent-conns!
+       (server-shared/reap-idle-anon-agent-conns!
         agent-conns max-age-ms core-infra/default-auth-agent-idle-ms now-ms
         {:apply-event! (fn [a k ev]
                          (apply-mesh-conn-event! a k ev {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
@@ -4198,7 +4197,7 @@
 
 (def ^:private forward-gossip-to-agents!
   (fn [agent-conns frozen-evt exclude-sender]
-    (mesh-shared/forward-gossip-to-agents!
+    (server-shared/forward-gossip-to-agents!
      agent-conns frozen-evt exclude-sender
      {:apply-event! apply-mesh-conn-event!
       :require-established? true
@@ -4207,7 +4206,7 @@
 
 (def ^:private replay-cached-gossip-to-agent!
   (fn [state-atom agent-conns conn-key]
-    (mesh-shared/replay-cached-gossip-to-agent!
+    (server-shared/replay-cached-gossip-to-agent!
      (when state-atom @state-atom) agent-conns conn-key
      {:apply-event! apply-mesh-conn-event!
       :subnet-policies (:active-subnet-policies @runtime-metrics-atom)
@@ -4220,7 +4219,7 @@
           targets (core-mesh/extract-command-target-hexes cmd)
           evt (core-mesh/command->network-event cmd (:pubkey-hex identity))
           frozen (fressian/encode-wire evt)]
-      (mesh-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!)
+      (server-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!)
       (when (and (or (= (:type cmd) :send-gossip)
                      (= (:type evt) :receive-gossip))
                  agent-conns)
@@ -4290,7 +4289,7 @@
 (defn- init-node-datachannel-peer!
   [ctx pid peer-cfg]
   (let [{:keys [state-atom]} ctx]
-    (mesh-shared/init-datachannel-peer!
+    (server-shared/init-datachannel-peer!
      ctx pid peer-cfg
      {:apply-event! apply-mesh-conn-event!
       :create-peer-node! (fn [lp setup cd li _lfp tc]
@@ -4363,7 +4362,7 @@
                     (let [[dec effs] (server-shared/step-atom-in! runtime-metrics-atom [:defense-state] f)]
                       (doseq [eff effs] (log-diagnostic! eff))
                       dec))]
-    (mesh-shared/make-shared-agent-connection-handler
+    (server-shared/make-shared-agent-connection-handler
      {:agent-conns agent-conns
       :peer-ice-pwds peer-ice-pwds
       :max-pwds core-infra/default-max-peer-ice-pwds
@@ -4391,7 +4390,7 @@
       :on-anon-source-hash! #(swap! runtime-metrics-atom assoc-in [:anon-source-hashes %1] %2)
       :apply-event! apply-mesh-conn-event!
       :rebind-sender! (fn [ac old-k sender cid now-ms]
-                        (mesh-shared/apply-agent-sender-rebind!
+                        (server-shared/apply-agent-sender-rebind!
                          ac old-k sender cid now-ms execute-mesh-conn-effects!
                          {:max-tombstones core-mesh/default-max-agent-conn-tombstones}))
       :replay-gossip! #(replay-cached-gossip-to-agent! state-atom agent-conns %)
@@ -5266,8 +5265,8 @@
                     (try
                       (step-validator-event! ctx {:type :tick :now-ms (.now js/Date) :rng (crypto/make-random)} false)
                       (when (= transport :datachannel)
-                        (mesh-shared/send-peer-keepalives! peer-conns {:apply-event! apply-mesh-conn-event!})
-                        (mesh-shared/check-and-reconnect-peers!
+                        (server-shared/send-peer-keepalives! peer-conns {:apply-event! apply-mesh-conn-event!})
+                        (server-shared/check-and-reconnect-peers!
                          ctx (when-let [sa (:state-atom ctx)] (:peers-map @sa))
                          timeout-ms (.now js/Date)
                          {:apply-event! apply-mesh-conn-event!

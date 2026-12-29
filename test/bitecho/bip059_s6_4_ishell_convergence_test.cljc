@@ -18,7 +18,6 @@
             [bitecho.fx :as fx]
             [bitecho.runtime :as runtime]
             [bitecho.shell.bootstrap-codec :as boot-codec]
-            [bitecho.shell.identity-shared :as id-shared]
             [bitecho.shell.runtime-adapter :as rt-adapter]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -211,9 +210,9 @@
                                                    :key-pem "KEY"
                                                    :fingerprint sample-fp
                                                    :ice-creds {:ufrag "u1" :pwd "abcdefghijklmnopqrstuvwx"}}})
-          r-missing (id-shared/unlock-encrypted-keystore-map sealed nil)
-          r-wrong (id-shared/unlock-encrypted-keystore-map sealed "wrong-pass")
-          r-ok (id-shared/unlock-encrypted-keystore-map sealed "s6-4-test-pass")]
+          r-missing (rt-adapter/unlock-encrypted-keystore-map sealed nil)
+          r-wrong (rt-adapter/unlock-encrypted-keystore-map sealed "wrong-pass")
+          r-ok (rt-adapter/unlock-encrypted-keystore-map sealed "s6-4-test-pass")]
       (is (false? (:ok? r-missing)))
       (is (= :keystore-unlock-failed (:error r-missing)))
       (is (false? (:ok? r-wrong)))
@@ -228,7 +227,7 @@
      (testing "BIP-059-S6-4 static ratchet: 0 atoms/wall-clock in pure shared modules, §5.7 bootstrap acyclicity, strict atom reduction <= 300"
        (doseq [p ["src/bitecho/shell/runtime_adapter.cljc"
                   "src/bitecho/shell/bootstrap_codec.cljc"
-                  "src/bitecho/shell/identity_shared.cljc"]]
+                  "src/bitecho/shell/runtime_adapter.cljc"]]
          (let [src (slurp (io/file p))]
            (is (nil? (re-find #"\(atom\s" src)) (str p " must have 0 atoms"))
            (is (nil? (re-find #"System/currentTimeMillis|js/Date" src)) (str p " must have 0 wall-clock calls"))))
@@ -259,7 +258,7 @@
             diags (atom [])]
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Keystore load failed"
-                              (id-shared/load-or-create-keystore-identity!
+                              (rt-adapter/load-or-create-keystore-identity!
                                {:has-encrypted? true :passphrase nil :now-ms 1000}
                                (base-io disk diags))))
         (is (seq @diags))))
@@ -267,7 +266,7 @@
     (testing "Branch 1: :ephemeral-memory generates Ed25519 + ML-DSA-65 + KEM with zero disk writes"
       (let [disk (atom nil)
             diags (atom [])
-            res (id-shared/load-or-create-keystore-identity!
+            res (rt-adapter/load-or-create-keystore-identity!
                  {:has-encrypted? false :ephemeral-keystore? true :now-ms 1000}
                  (base-io disk diags))]
         (is (nil? @disk) "Ephemeral memory must perform zero disk writes")
@@ -282,14 +281,14 @@
     (testing "Branch 2 & 4: :create-encrypted seals keystore and :unlock-encrypted unlocks or fails closed"
       (let [disk (atom nil)
             diags (atom [])
-            created (id-shared/load-or-create-keystore-identity!
+            created (rt-adapter/load-or-create-keystore-identity!
                      {:has-encrypted? false
                       :passphrase "g-d1a-pass-1"
                       :kdf-iterations kp/min-kdf-iterations
                       :generate-pqc-on-create? true
                       :now-ms 2000}
                      (base-io disk diags))
-            unlocked (id-shared/load-or-create-keystore-identity!
+            unlocked (rt-adapter/load-or-create-keystore-identity!
                       {:has-encrypted? true
                        :passphrase "g-d1a-pass-1"
                        :now-ms 2001}
@@ -303,7 +302,7 @@
                (get-in unlocked [:pqc-live :principal-id])))
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Keystore unlock failed"
-                              (id-shared/load-or-create-keystore-identity!
+                              (rt-adapter/load-or-create-keystore-identity!
                                {:has-encrypted? true
                                 :passphrase "wrong-pass"
                                 :now-ms 2002}
@@ -321,7 +320,7 @@
                     :ice-creds {:ufrag "legufrag" :pwd "legacy-pwd-12345678901234"}}
             disk (atom nil)
             diags (atom [])
-            migrated (id-shared/load-or-create-keystore-identity!
+            migrated (rt-adapter/load-or-create-keystore-identity!
                       {:has-encrypted? false
                        :has-legacy-plaintext? true
                        :passphrase "g-d1a-migrate-pass"
@@ -338,7 +337,7 @@
         (is (true? (:ok? (kp/open-keystore-edn @disk "g-d1a-migrate-pass"))))
         (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                               #"Corrupt node-identity.edn"
-                              (id-shared/load-or-create-keystore-identity!
+                              (rt-adapter/load-or-create-keystore-identity!
                                {:has-encrypted? false
                                 :has-legacy-plaintext? true
                                 :passphrase "g-d1a-migrate-pass"

@@ -9,7 +9,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.service-gateway :as service-gw]
-            [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -416,11 +415,11 @@
         :send-ok! (fn [_ _] (vreset! out [:ok]))
         :send-not-found! (fn [] (vreset! out [:not-found]))})
       (is (= [:not-found] @out))))
-  (testing "mesh-shared/make-shared-agent-connection-handler enforces connection cap"
+  (testing "server-shared/make-shared-agent-connection-handler enforces connection cap"
     (let [closed (volatile! false)
           cap-logged (volatile! false)
           conns (server-shared/make-io-cell (into {} (map (fn [i] [(str "pk" i) {:phase :open :node i}]) (range 256))))
-          handler (mesh-shared/make-shared-agent-connection-handler
+          handler (server-shared/make-shared-agent-connection-handler
                    {:agent-conns conns
                     :max-agent-conns 256
                     :safe-close-dc! (fn [_] (vreset! closed true))

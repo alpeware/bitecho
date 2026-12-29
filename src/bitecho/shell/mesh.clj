@@ -6,19 +6,22 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
+            [bitecho.memento.constants :as mc]
+            [bitecho.memento.memory-chain :as memory-chain]
+            [bitecho.memento.rolodex :as rolodex]
             [bitecho.runtime :as bip048-rt]
             [bitecho.schema :as schema]
-            [bitecho.shell.blob-fs :as blob-fs]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.kernel-exec :as kernel-exec]
-            [bitecho.shell.mesh-shared :as mesh-shared]
-            [bitecho.shell.persistence :as persistence]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
@@ -35,7 +38,9 @@
            [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file OpenOption StandardOpenOption]
+           [java.io File]
+           [java.nio.file Files OpenOption StandardCopyOption StandardOpenOption]
+           [java.nio.file.attribute PosixFilePermissions]
            [java.security SecureRandom]
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
 
@@ -55,7 +60,182 @@
 (defonce ^:private jvm-mesh-runtime-atom
   (atom {:in-memory-bus {}
          :peer-mesh-chunk-handlers {}
-         :active-subnet-policies {}}))
+         :active-subnet-policies {}
+         :last-saved-snapshots {}}))
+
+;; ---------------------------------------------------------------------------
+;; Snapshot Persistence (Merged from bitecho.shell.persistence in BIP-060 W8-B)
+;; ---------------------------------------------------------------------------
+
+(def default-snapshot-filename
+  "The default filename used for saving and loading the state snapshot."
+  "snapshot.bin")
+
+(defonce ^:private snapshot-save-lock (Object.))
+
+(defn persistence-stats
+  "Returns snapshot persistence metrics `{:saved-count <n> :skipped-clean <m>}` for `filepath` (`P-SOAK-5` / `B7`)."
+  [filepath]
+  (let [entry (get-in @jvm-mesh-runtime-atom [:last-saved-snapshots (str filepath)])]
+    {:saved-count (long (or (:saved-count entry) 0))
+     :skipped-clean (long (or (:skipped-clean entry) 0))}))
+
+(defn strip-unserializable-state
+  "Transforms the pure state map into a serializable format.
+   Routes through `state-root/sanitize-state-root-for-persistence` (BIP-028 Phase 3)
+   so `:shell/*` runtime keys are never persisted alongside core state,
+   and strips raw java.util.Random instances, clojure.core.async channels,
+   private key material, and converts the :murmur-cache :queue into a standard vector."
+  [state]
+  (-> state
+      state-root/sanitize-state-root-for-persistence
+      core-mesh/strip-unserializable-state))
+
+(defn restore-unserializable-state
+  "Reconstitutes a Fressian-serialized state map back into its fully functional form.
+   Restores domain defrecords (AccountState, Block, Vote, DeliveryAck, Peer),
+   set-typed state fields, and converts the :murmur-cache :queue vector back into a PersistentQueue."
+  [state]
+  (core-mesh/restore-unserializable-state state))
+
+(defn save-state-to-disk
+  "Serializes the provided state map using non-canonical fast Fressian (`P-SOAK-5` / `B7`)
+   and atomically writes it to the specified filepath using a temporary file rename to prevent corruption.
+   Skips redundant disk writes when the stripped state is identical to the last saved snapshot for `filepath`.
+   Sets 0600 (rw-------) POSIX file permissions.
+   Returns true if successful, or throws an exception on failure."
+  [filepath state]
+  (locking snapshot-save-lock
+    (let [path-key (str filepath)
+          file (io/file filepath)
+          safe-state (strip-unserializable-state state)
+          prev-state (get-in @jvm-mesh-runtime-atom [:last-saved-snapshots path-key :state])]
+      (if (and (.exists file)
+               (pos? (.length file))
+               (some? prev-state)
+               (= safe-state prev-state))
+        (do
+          (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key :skipped-clean] (fnil inc 0))
+          true)
+        (let [encoded-bytes ^bytes (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state))
+              parent (or (.getParentFile file) (io/file "."))
+              _ (.mkdirs parent)
+              temp-file (java.io.File/createTempFile "snapshot-" ".tmp" parent)]
+          (try
+            (Files/write (.toPath temp-file)
+                         encoded-bytes
+                         (into-array java.nio.file.OpenOption []))
+            (try
+              (Files/setPosixFilePermissions (.toPath temp-file) (PosixFilePermissions/fromString "rw-------"))
+              (catch UnsupportedOperationException _ nil))
+            ;; Atomic rename using java.nio.file.Files/move
+            (try
+              (Files/move (.toPath temp-file)
+                          (.toPath file)
+                          (into-array java.nio.file.CopyOption
+                                      [StandardCopyOption/REPLACE_EXISTING
+                                       StandardCopyOption/ATOMIC_MOVE]))
+              (catch Exception _
+                (Files/move (.toPath temp-file)
+                            (.toPath file)
+                            (into-array java.nio.file.CopyOption
+                                        [StandardCopyOption/REPLACE_EXISTING]))))
+            (swap! jvm-mesh-runtime-atom
+                   (fn [m]
+                     (-> m
+                         (assoc-in [:last-saved-snapshots path-key :state] safe-state)
+                         (update-in [:last-saved-snapshots path-key :saved-count] (fnil inc 0)))))
+            true
+            (finally
+              (when (.exists temp-file)
+                (try (.delete temp-file) (catch Exception _ nil))))))))))
+
+(defn load-state-from-disk
+  "Reads a Fressian-serialized state map (standard or canonical) from the specified filepath and restores domain records and collection types.
+   Rejects legacy Nippy ('NPY') payloads fail-closed (returns nil).
+   Returns the reconstituted state map, or nil if the file does not exist or fails decoding."
+  [filepath]
+  (let [file (io/file filepath)]
+    (when (.exists file)
+      (let [raw-bytes (Files/readAllBytes (.toPath file))]
+        (when (and (pos? (alength raw-bytes))
+                   (not (fressian/nippy-payload? raw-bytes)))
+          (when-let [raw-state (or (try (fressian/decode raw-bytes) (catch Exception _ nil))
+                                   (try (fressian/decode-wire raw-bytes) (catch Exception _ nil)))]
+            (restore-unserializable-state raw-state)))))))
+
+(defn prune-epoch-snapshots!
+  "Prunes old immutable epoch snapshots in `state-dir` for `node-id` according to
+   `bitecho.snapshot.core/plan-snapshot-retention` (`keep-epochs` default 360, `min-keep >= 2`).
+   Never deletes foreign snapshots, `.tmp` files, or legacy `snapshot-<node>.edn`."
+  ([state-dir node-id current-epoch]
+   (prune-epoch-snapshots! state-dir node-id current-epoch nil))
+  ([state-dir node-id current-epoch opts]
+   (let [dir (io/file state-dir)]
+     (if-not (.isDirectory dir)
+       {:ok? true :kept 0 :deleted 0 :errors []}
+       (let [filenames (mapv #(.getName ^File %) (or (.listFiles dir) []))
+             {:keys [keep delete]} (snap/plan-snapshot-retention node-id filenames current-epoch opts)
+             {:keys [deleted errors]}
+             (reduce
+              (fn [acc fname]
+                (try
+                  (let [f (io/file dir fname)]
+                    (if (.exists f)
+                      (if (.delete f)
+                        (update acc :deleted inc)
+                        (update acc :errors conj {:file fname :error :delete-returned-false}))
+                      acc))
+                  (catch Exception e
+                    (update acc :errors conj {:file fname :error (.getMessage e)}))))
+              {:deleted 0 :errors []}
+              delete)]
+         {:ok? (empty? errors)
+          :kept (count keep)
+          :deleted deleted
+          :errors errors})))))
+
+(defn save-epoch-snapshot!
+  "Saves `state` to an immutable epoch-addressed snapshot file
+   `snapshot-<sanitized>-epoch-<012d>.fressian` inside `state-dir` via atomic temp-file move,
+   and prunes expired epoch snapshots ONLY after the write succeeds (BIP-014 / P-ASYNC-3)."
+  ([state-dir node-id state]
+   (save-epoch-snapshot! state-dir node-id state nil))
+  ([state-dir node-id state opts]
+   (let [ep (long (or (:epoch opts)
+                      (:last-executed-finalized-epoch state)
+                      (:epoch state)
+                      0))
+         fname (snap/snapshot-filename node-id ep)
+         dir (io/file state-dir)
+         _ (.mkdirs dir)
+         dest (io/file dir fname)]
+     (try
+       (save-state-to-disk (.getAbsolutePath dest) state)
+       (let [prune-res (prune-epoch-snapshots! state-dir node-id ep opts)]
+         {:ok? true
+          :epoch ep
+          :filename fname
+          :path (.getAbsolutePath dest)
+          :prune prune-res})
+       (catch Exception e
+         {:ok? false
+          :epoch ep
+          :filename fname
+          :error (.getMessage e)})))))
+
+(defn load-latest-epoch-snapshot
+  "Selects and loads the highest-epoch immutable snapshot for `node-id` in `state-dir`
+   via `bitecho.snapshot.core/select-latest-snapshot`, falling back seamlessly to
+   `legacy-filename` (e.g. `snapshot-<node>.edn`) when present and no epoch snapshots exist."
+  ([state-dir node-id]
+   (load-latest-epoch-snapshot state-dir node-id (str "snapshot-" (snap/sanitize-node-id node-id) ".edn")))
+  ([state-dir node-id legacy-filename]
+   (let [dir (io/file state-dir)]
+     (when (.isDirectory dir)
+       (let [filenames (mapv #(.getName ^File %) (or (.listFiles dir) []))]
+         (when-let [selected (snap/select-latest-snapshot node-id filenames legacy-filename)]
+           (load-state-from-disk (.getAbsolutePath (io/file dir selected)))))))))
 
 (def ^:private max-concurrent-mesh-chunk-reads 2)
 (defonce ^:private mesh-chunk-read-semaphore (Semaphore. max-concurrent-mesh-chunk-reads true))
@@ -261,25 +441,25 @@
   []
   (vec (get-in @jvm-mesh-runtime-atom [:conn-diagnostics :diagnostics] [])))
 
-(defn execute-mesh-conn-effects!
-  "Executes boundary side-effects resulting from mesh connection state transitions.
-   Handles :close-node, :diagnose, and :ignore-stale effects.
-   Defaults `:on-diagnose!` to `default-mesh-conn-diagnose!` so diagnostics are never dropped silently (Rule 5)."
-  ([effects]
-   (execute-mesh-conn-effects! effects nil))
-  ([effects opts]
-   (server-shared/execute-mesh-conn-effects!
-    effects
-    {:close-node! (fn [n]
-                    (when (and (map? n)
-                               (instance? clojure.lang.IAtom (:loop-future n))
-                               (nil? @(:loop-future n))
-                               (instance? clojure.lang.IAtom (:selector n)))
-                      (reset! (:selector n) nil))
-                    (api/close! n))
-     :on-diagnose! (or (:diagnose-fn opts) (:on-diagnose! opts) default-mesh-conn-diagnose!)
-     :diagnostics-atom (when (instance? clojure.lang.IAtom (:diagnostics-atom opts))
-                         (:diagnostics-atom opts))})))
+(defn- jvm-mesh-conn-exec-opts
+  [opts]
+  {:close-node! (fn [n]
+                  (when (and (map? n)
+                             (instance? clojure.lang.IAtom (:loop-future n))
+                             (nil? @(:loop-future n))
+                             (instance? clojure.lang.IAtom (:selector n)))
+                    (reset! (:selector n) nil))
+                  (api/close! n))
+   :on-diagnose! (or (:diagnose-fn opts) (:on-diagnose! opts) default-mesh-conn-diagnose!)
+   :diagnostics-atom (when (instance? clojure.lang.IAtom (:diagnostics-atom opts))
+                       (:diagnostics-atom opts))})
+
+(def execute-mesh-conn-effects!
+  "Executes boundary side-effects resulting from mesh connection state transitions via
+   `kernel-exec/exec-conn-effects!`, defaulting `:on-diagnose!` to `default-mesh-conn-diagnose!` (Rule 5)."
+  (fn
+    ([effects] (kernel-exec/exec-conn-effects! effects (jvm-mesh-conn-exec-opts nil)))
+    ([effects opts] (kernel-exec/exec-conn-effects! effects (jvm-mesh-conn-exec-opts opts)))))
 
 (def prune-closed-conn-tombstones "Alias for `core-mesh/prune-closed-conn-tombstones`." core-mesh/prune-closed-conn-tombstones)
 
@@ -289,7 +469,7 @@
   ([conns-atom key event]
    (apply-mesh-conn-event! conns-atom key event nil))
   ([conns-atom key event opts]
-   (mesh-shared/apply-mesh-conn-event! conns-atom key event execute-mesh-conn-effects! opts)))
+   (server-shared/apply-mesh-conn-event! conns-atom key event execute-mesh-conn-effects! opts)))
 
 (defn sample-jvm-memory-telemetry
   "BIP-028 Phase 3 (Layer 2 Telemetry): Samples JVM heap usage and `BufferPoolMXBean`
@@ -339,7 +519,7 @@
   ([agent-conns anon-max-age-ms]
    (reap-idle-anon-agent-conns! agent-conns anon-max-age-ms 300000))
   ([agent-conns anon-max-age-ms auth-max-age-ms]
-   (mesh-shared/reap-idle-anon-agent-conns!
+   (server-shared/reap-idle-anon-agent-conns!
     agent-conns anon-max-age-ms auth-max-age-ms (System/currentTimeMillis)
     {:apply-event! apply-mesh-conn-event!
      :on-diagnostics! (fn [diags]
@@ -354,7 +534,7 @@
   ([agent-conns anon-key sender-hex cid now-ms]
    (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms nil))
   ([agent-conns anon-key sender-hex cid now-ms opts]
-   (mesh-shared/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects! opts)))
+   (server-shared/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects! opts)))
 
 (defn- node-dtls-info
   "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
@@ -706,13 +886,16 @@
                            :ice-pwd (:pwd local-ice)
                            :fingerprint local-fp
                            :setup setup}
-         dc-root-atom (atom {:running false
-                             :state-atom nil
-                             :channel nil
-                             :selector nil
-                             :loop-future nil
-                             :remote-addr nil
-                             :callbacks nil})
+         dc-root-atom (server-shared/init-atom-cursor!
+                       jvm-mesh-runtime-atom
+                       [:dc-instances (java.util.UUID/randomUUID)]
+                       {:running false
+                        :state-atom nil
+                        :channel nil
+                        :selector nil
+                        :loop-future nil
+                        :remote-addr nil
+                        :callbacks nil})
          cur #(server-shared/make-atom-cursor dc-root-atom [%])]
      {:opts opts
       :cert-data cert-data
@@ -730,7 +913,7 @@
 (defn send-peer-keepalives!
   "Sends a keepalive frame to each connected peer DataChannel."
   [peer-conns]
-  (mesh-shared/send-peer-keepalives!
+  (server-shared/send-peer-keepalives!
    peer-conns
    {:apply-event! apply-mesh-conn-event!
     :on-send-error! (fn [_peer-hex e] (log-mesh-error "Failed to send keepalive" e))}))
@@ -747,7 +930,7 @@
   ([ctx timeout-ms now-ms]
    (let [active-peers-map (when-let [sa (get-in ctx [:shell-node :state-atom])]
                             (:peers-map @sa))]
-     (mesh-shared/check-and-reconnect-peers!
+     (server-shared/check-and-reconnect-peers!
       ctx active-peers-map timeout-ms now-ms
       {:apply-event! apply-mesh-conn-event!
        :init-peer! init-datachannel-peer!
@@ -792,7 +975,7 @@
    Deduplicates messages per agent connection using :sent-msg-ids, enforces Fressian wire encoding and
    BIP B Flip #3 confidentiality policies (`jvm-mesh-runtime-atom`), and drops malformed bytes loudly."
   [agent-conns frozen-evt exclude-sender]
-  (mesh-shared/forward-gossip-to-agents!
+  (server-shared/forward-gossip-to-agents!
    agent-conns frozen-evt exclude-sender
    {:apply-event! apply-mesh-conn-event!
     :require-established? false
@@ -851,7 +1034,7 @@
                                       :sender-pubkey-bytes (get-in identity [:keypair :public])
                                       :rng (java.util.Random.))]
                     (async/put! (:network-in peer-entry) thawed))))
-              (mesh-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!))
+              (server-shared/deliver-net-out-targets! ctx targets evt frozen apply-mesh-conn-event!))
             (when (and (or (= (:type cmd) :send-gossip)
                            (= (:type evt) :receive-gossip))
                        agent-conns)
@@ -864,7 +1047,7 @@
   "Establishes a single peer DataChannel connection using single-authority lifecycle state machine."
   [ctx pid peer-cfg]
   (let [{:keys [shell-node]} ctx]
-    (mesh-shared/init-datachannel-peer!
+    (server-shared/init-datachannel-peer!
      ctx pid peer-cfg
      {:apply-event! apply-mesh-conn-event!
       :create-peer-node! create-peer-datachannel-node
@@ -909,7 +1092,7 @@
   "Replays all cached epoch gossip messages to a newly connected or identified agent DataChannel,
    deduplicating per agent connection via :sent-msg-ids."
   [shell-node agent-conns conn-key]
-  (mesh-shared/replay-cached-gossip-to-agent!
+  (server-shared/replay-cached-gossip-to-agent!
    (query-node-state shell-node 200) agent-conns conn-key
    {:apply-event! apply-mesh-conn-event!
     :subnet-policies (:active-subnet-policies @jvm-mesh-runtime-atom)}))
@@ -952,7 +1135,7 @@
   ([shell-node agent-conns peer-ice-pwds]
    (make-agent-connection-handler shell-node agent-conns peer-ice-pwds nil))
   ([shell-node agent-conns peer-ice-pwds validator-identity]
-   (mesh-shared/make-shared-agent-connection-handler
+   (server-shared/make-shared-agent-connection-handler
     {:agent-conns agent-conns
      :peer-ice-pwds peer-ice-pwds
      :max-pwds 512
@@ -1110,7 +1293,7 @@
             [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload state-to-save :node-id node-id})]
         (reduce (fn [[wst ok-res] {:keys [effect payload epoch generation]}]
                   (if (= :write-snapshot effect)
-                    (let [wres (persistence/save-epoch-snapshot!
+                    (let [wres (save-epoch-snapshot!
                                 state-dir node-id payload
                                 {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
                                  :min-keep (or min-keep snap/default-min-keep)})
@@ -1122,7 +1305,7 @@
                        (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})])
                     [wst ok-res]))
                 [st1 {:ok? true}] effs1))
-      (let [r (persistence/save-state-to-disk snapshot-filename state-to-save)]
+      (let [r (save-state-to-disk snapshot-filename state-to-save)]
         [writer-st (if (false? (:ok? r)) {:ok? false :error (or (:error r) :snapshot-write-failed)} {:ok? true})]))
     (catch Throwable t
       [writer-st {:ok? false :error (or (.getMessage ^Throwable t) (str (class t)))}])))
@@ -1130,7 +1313,7 @@
 (defn- start-persistence-worker!
   "Spawns a dedicated thread draining persist-ch to immutable epoch-addressed snapshots
    via `bitecho.snapshot.core` (when `:node-id` and `:state-dir` are supplied) or
-   `persistence/save-state-to-disk` for explicit single-file test paths.
+   `save-state-to-disk` for explicit single-file test paths.
    Supports acked persist-before-send envelopes `{::persist-state st ::ack-ch ch}` (R9)."
   [persist-ch snapshot-filename {:keys [node-id keep-epochs min-keep] :as opts}]
   (let [init-writer (snap/init-writer-state {:node-id (or node-id "node") :keep-epochs keep-epochs :min-keep min-keep})]
@@ -1150,7 +1333,7 @@
      :persist?  — when false, disables persistence entirely (default true)
      :persist-every-event? — when true, persists on every event rather than throttling to :tick"
   ([initial-state]
-   (start-node initial-state persistence/default-snapshot-filename))
+   (start-node initial-state default-snapshot-filename))
   ([initial-state snapshot-filename]
    (start-node initial-state snapshot-filename {}))
   ([initial-state snapshot-filename opts]
@@ -1253,8 +1436,8 @@
          state-subdir (str (io/file state-dir "state"))
          legacy-snap-name (str "snapshot-" (snap/sanitize-node-id node-id) ".edn")
          snapshot-file (str (io/file state-subdir legacy-snap-name))
-         loaded-state (or (when-let [f (:snapshot-file opts)] (persistence/load-state-from-disk f))
-                          (persistence/load-latest-epoch-snapshot state-subdir node-id legacy-snap-name))
+         loaded-state (or (when-let [f (:snapshot-file opts)] (load-state-from-disk f))
+                          (load-latest-epoch-snapshot state-subdir node-id legacy-snap-name))
          initial-state (if loaded-state
                          (rebind-restored-state loaded-state config identity)
                          (build-initial-node-state config identity))
@@ -1264,13 +1447,16 @@
                                  :state-dir state-subdir
                                  :keep-epochs (or (:snapshot-keep-epochs config) snap/default-keep-epochs)
                                  :min-keep (or (:snapshot-min-keep config) snap/default-min-keep)})
-         mesh-root-atom (atom {:peer-conns {}
-                               :agent-conns {}
-                               :peer-ice-pwds {:order []}
-                               :peer-snapshot-waiters {}
-                               :ledger-sync (core-mesh/init-ledger-sync-state)
-                               :cas-retry (state-root/init-cas-retry-window)
-                               :state-root nil})
+         mesh-root-atom (server-shared/init-atom-cursor!
+                         jvm-mesh-runtime-atom
+                         [:mesh-instances (java.util.UUID/randomUUID)]
+                         {:peer-conns {}
+                          :agent-conns {}
+                          :peer-ice-pwds {:order []}
+                          :peer-snapshot-waiters {}
+                          :ledger-sync (core-mesh/init-ledger-sync-state)
+                          :cas-retry (state-root/init-cas-retry-window)
+                          :state-root nil})
          cur #(server-shared/make-atom-cursor mesh-root-atom [%])
          peer-conns (cur :peer-conns)
          agent-conns (cur :agent-conns)
@@ -1285,7 +1471,7 @@
                                     (first (state-root/register-resource-registry r spec)))
                                   (state-root/register-persistence-sanitizer
                                    (state-root/init-state-root {:node-id node-id :runtime :jvm-mesh})
-                                   persistence/strip-unserializable-state)
+                                   strip-unserializable-state)
                                   (let [reg (fn [nm mx ev rp d]
                                               {:registry/name nm :registry/bound {:max-entries mx :max-bytes nil :eviction ev}
                                                :registry/reaper rp :registry/destroy! d})]
@@ -1347,3 +1533,126 @@
                             :agent-listener agent-listener
                             :agent-tcp-listener agent-tcp-listener})]
        (assoc node-map :stop! #(stop-mesh-node! node-map))))))
+
+;; =============================================================================
+;; Memento Agent Continuity Crypto (Merged from bitecho.shell.memento-crypto in BIP-060 W8-B)
+;; =============================================================================
+
+;; =============================================================================
+;; Key Extraction Helpers (SPKI 44B / PKCS#8 48B -> Raw 32B)
+;; =============================================================================
+
+(defn extract-ed25519-seed32
+  "Extracts the raw 32-byte Ed25519 seed from a 48-byte PKCS#8 DER private key
+   (or returns a 32-byte raw seed directly)."
+  ^bytes [priv-bytes]
+  (let [bs (if (string? priv-bytes) (fressian/hex->bytes priv-bytes) priv-bytes)
+        n (fressian/count-bytes bs)]
+    (cond
+      (= n 32) bs
+      (= n 48) (mc/slice-bytes bs 16 32)
+      :else (throw (ex-info "Unsupported Ed25519 private key length" {:length n})))))
+
+(defn extract-ed25519-pub32
+  "Extracts the raw 32-byte Ed25519 public key from a 44-byte X.509 SPKI DER public key
+   (or returns a 32-byte raw public key directly)."
+  ^bytes [pub-bytes]
+  (let [bs (if (string? pub-bytes) (fressian/hex->bytes pub-bytes) pub-bytes)
+        n (fressian/count-bytes bs)]
+    (cond
+      (= n 32) bs
+      (= n 44) (mc/slice-bytes bs 12 32)
+      :else (throw (ex-info "Unsupported Ed25519 public key length" {:length n})))))
+
+;; =============================================================================
+;; BIP-A Rolodex Signing & Verification
+;; =============================================================================
+
+(defn sign-rolodex-entry
+  "Signs a Rolodex entry under domain tag \"bitecho/rolodex/v1\", returning hex signature."
+  [ed25519-priv entry]
+  (let [msg (rolodex/entry-signing-bytes entry)]
+    (fressian/bytes->hex (crypto/sign ed25519-priv msg))))
+
+(defn verify-rolodex-entry
+  "Verifies a Rolodex entry's Ed25519 signature under domain tag \"bitecho/rolodex/v1\"."
+  [ed25519-pub entry sig-hex-or-bytes]
+  (let [msg (rolodex/entry-signing-bytes entry)
+        sig (if (string? sig-hex-or-bytes)
+              (fressian/hex->bytes sig-hex-or-bytes)
+              sig-hex-or-bytes)]
+    (boolean (crypto/verify ed25519-pub msg sig))))
+
+;; =============================================================================
+;; BIP-C Genesis Signature & HKDF-SHA-256 + AES-256-GCM Memory Chain
+;; =============================================================================
+
+(defn sign-genesis-memory
+  "Produces the 64-byte RFC 8032 Ed25519 signature over
+   \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
+  ^bytes [ed25519-priv ed25519-pub]
+  (let [pub32 (extract-ed25519-pub32 ed25519-pub)
+        msg (memory-chain/genesis-message-bytes pub32)]
+    (crypto/sign ed25519-priv msg)))
+
+(defn verify-genesis-memory
+  "Verifies the 64-byte RFC 8032 Ed25519 genesis signature over
+   \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
+  [ed25519-pub sig-bytes]
+  (let [pub32 (extract-ed25519-pub32 ed25519-pub)
+        sig (if (string? sig-bytes) (fressian/hex->bytes sig-bytes) sig-bytes)
+        msg (memory-chain/genesis-message-bytes pub32)]
+    (boolean (and (= 64 (fressian/count-bytes sig))
+                  (crypto/verify ed25519-pub msg sig)))))
+
+(defn derive-aead-key
+  "Derives 32-byte AES-256-GCM key via HKDF-SHA-256 over Ed25519 seed
+   with info = \"bitecho/memento/aead/v1\"."
+  ^bytes [ed25519-priv-or-seed]
+  (let [seed32 (extract-ed25519-seed32 ed25519-priv-or-seed)]
+    (sealed/hkdf-sha256 seed32 nil (memory-chain/aead-key-info) 32)))
+
+(defn derive-nonce
+  "Derives 12-byte AES-256-GCM nonce via HKDF-SHA-256 over Ed25519 seed
+   with info = \"bitecho/memento/nonce/v1\" || be64(seq)."
+  ^bytes [ed25519-priv-or-seed seq-num]
+  (let [seed32 (extract-ed25519-seed32 ed25519-priv-or-seed)]
+    (sealed/hkdf-sha256 seed32 nil (memory-chain/nonce-info seq-num) 12)))
+
+(defn seal-memory-frame
+  "Encrypts plaintext-bytes with AES-256-GCM using HKDF-derived key & nonce and canonical AAD,
+   frames as be64(seq) || raw32(prev-cid) || be32(len) || ciphertext, and computes CID.
+   Never returns key or seed bytes."
+  [ed25519-priv seq-num prev-cid-hex plaintext-bytes]
+  (let [k (derive-aead-key ed25519-priv)
+        nonce (derive-nonce ed25519-priv seq-num)
+        aad (memory-chain/aad-bytes seq-num prev-cid-hex)
+        ct (sealed/aes-gcm-seal k nonce plaintext-bytes aad)
+        frame (memory-chain/encode-frame seq-num prev-cid-hex ct)
+        cid (memory-chain/frame-cid frame)]
+    {:seq seq-num
+     :prev-cid prev-cid-hex
+     :cid cid
+     :frame-bytes frame
+     :ciphertext-len (fressian/count-bytes ct)}))
+
+(defn open-memory-frame
+  "Decodes canonical frame (enforcing 256 KiB pre-decode ceiling) and decrypts with AES-256-GCM.
+   Returns {:ok? true :seq :prev-cid :cid :plaintext} or {:ok? false :code ...}."
+  [ed25519-priv frame-bytes]
+  (let [decoded (memory-chain/decode-frame frame-bytes)]
+    (if-not (:ok? decoded)
+      decoded
+      (let [seq-num (:seq decoded)
+            prev-cid (:prev-cid decoded)
+            k (derive-aead-key ed25519-priv)
+            nonce (derive-nonce ed25519-priv seq-num)
+            aad (memory-chain/aad-bytes seq-num prev-cid)
+            pt (sealed/aes-gcm-open k nonce (:ciphertext decoded) aad)]
+        (if (nil? pt)
+          {:ok? false :code :aead-tag-failure :cid (:cid decoded)}
+          {:ok? true
+           :seq seq-num
+           :prev-cid prev-cid
+           :cid (:cid decoded)
+           :plaintext pt})))))
