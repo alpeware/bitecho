@@ -36,6 +36,7 @@
     :ephemeral {:kernel/generations {}
                 :conns {}
                 :pending-sends []
+                :crypto-pending {}
                 :crypto-results {}}
     :diagnostics {:dropped 0
                   :causes {}
@@ -355,20 +356,123 @@
            :seq (or (:seq event) 0)
            :durable durable-data}]]))))
 
+(def ^:private supported-crypto-sign-ops
+  #{:sign-envelope-v2 :sign-ed25519 :sign-mldsa65})
+
+(defmethod apply-verb :crypto/sign
+  [state event]
+  (let [req-id (:req-id event)
+        crypto-op (:crypto-op event)
+        scope (or (:scope event) :crypto)
+        cur-gen (long (or (get-in state [:ephemeral :kernel/generations [(:genesis-cid event) scope]]) 0))
+        eff-gen (if (integer? (:generation event)) (long (:generation event)) (max 1 cur-gen))]
+    (cond
+      (contains? #{:wire :rpc :mcp} (:ingress event))
+      [state [{:fx/type :fx/diagnose
+               :code :crypto-sign-untrusted-ingress
+               :op :crypto/sign
+               :ingress (:ingress event)}]]
+
+      (not (contains? supported-crypto-sign-ops crypto-op))
+      [state [{:fx/type :fx/diagnose
+               :code :crypto-unsupported-op
+               :req-id req-id
+               :crypto-op crypto-op}]]
+
+      (contains? (get-in state [:ephemeral :crypto-pending]) req-id)
+      [state [{:fx/type :fx/diagnose
+               :code :crypto-duplicate-req-id
+               :req-id req-id}]]
+
+      :else
+      (let [entry (cond-> {:req-id req-id
+                           :generation eff-gen
+                           :scope scope
+                           :crypto-op crypto-op}
+                    (:alg event) (assoc :alg (:alg event))
+                    (:envelope event) (assoc :envelope (:envelope event))
+                    (:event event) (assoc :event (:event event))
+                    (:on-done event) (assoc :on-done (:on-done event)))
+            fx-item (cond-> {:fx/type :fx/crypto
+                             :op crypto-op
+                             :req-id req-id
+                             :genesis-cid (:genesis-cid event)
+                             :scope scope
+                             :generation eff-gen}
+                      (:envelope event) (assoc :envelope (:envelope event))
+                      (:event event) (assoc :event (:event event))
+                      (:payload event) (assoc :payload (:payload event))
+                      (:alg event) (assoc :alg (:alg event))
+                      (:opts event) (assoc :opts (:opts event)))]
+        [(assoc-in state [:ephemeral :crypto-pending req-id] entry)
+         [fx-item]]))))
+
 (defmethod apply-verb :crypto/done
   [state event]
-  [(assoc-in state [:ephemeral :crypto-results (:req-id event)] (:result event))
-   [{:fx/type :fx/telemetry
-     :op :emit-event
-     :event {:type :crypto/done
-             :req-id (:req-id event)}}]])
+  (let [req-id (:req-id event)
+        pending (get-in state [:ephemeral :crypto-pending req-id])
+        ev-gen (long (:generation event))]
+    (cond
+      (nil? pending)
+      [state [{:fx/type :fx/diagnose
+               :code :crypto-unknown-req-id
+               :req-id req-id}]]
+
+      (< ev-gen (long (:generation pending 0)))
+      [state [{:fx/type :fx/diagnose
+               :code :stale-generation-ignored
+               :req-id req-id
+               :ev-gen ev-gen
+               :cur-gen (long (:generation pending 0))}]]
+
+      :else
+      (let [res-map (cond-> (if (map? (:result event)) (:result event) {})
+                      (:signed-envelope event) (assoc :signed-envelope (:signed-envelope event))
+                      (:signature event) (assoc :signature (:signature event)))
+            signed-env (:signed-envelope res-map)
+            next-st (-> state
+                        (update-in [:ephemeral :crypto-pending] dissoc req-id)
+                        (assoc-in [:ephemeral :crypto-results req-id] res-map))
+            fx (cond-> []
+                 (map? signed-env)
+                 (conj {:fx/type :fx/send
+                        :op :net-envelope
+                        :req-id req-id
+                        :envelope signed-env})
+                 true
+                 (conj {:fx/type :fx/telemetry
+                        :op :emit-event
+                        :event {:type :crypto/done
+                                :req-id req-id}}))]
+        [next-st fx]))))
 
 (defmethod apply-verb :crypto/failed
   [state event]
-  [state [{:fx/type :fx/diagnose
-           :code :crypto-failed
-           :req-id (:req-id event)
-           :error (:error event)}]])
+  (let [req-id (:req-id event)
+        pending (get-in state [:ephemeral :crypto-pending req-id])
+        ev-gen (long (:generation event))
+        reason (or (:reason event) (:error event) :crypto-sign-failed)]
+    (cond
+      (nil? pending)
+      [state [{:fx/type :fx/diagnose
+               :code :crypto-unknown-req-id
+               :req-id req-id}]]
+
+      (< ev-gen (long (:generation pending 0)))
+      [state [{:fx/type :fx/diagnose
+               :code :stale-generation-ignored
+               :req-id req-id
+               :ev-gen ev-gen
+               :cur-gen (long (:generation pending 0))}]]
+
+      :else
+      [(update-in state [:ephemeral :crypto-pending] dissoc req-id)
+       [(cond-> {:fx/type :fx/diagnose
+                 :code :crypto-sign-failed
+                 :reason reason
+                 :req-id req-id
+                 :error reason}
+          (some? (:detail event)) (assoc :detail (:detail event)))]])))
 
 (defn bridge-principal-authorized?
   "Enforces authenticated principal binding (`Axiom M1`) whenever `:authenticated-principal`
@@ -618,7 +722,7 @@
     (case action
       :hub.storage/exec-storage-put (hub-storage/exec-storage-put light-st cmd-with-ts privkey-bytes sub)
       :hub.storage/exec-artifact-put (hub-storage/exec-artifact-put light-st cmd-with-ts privkey-bytes sub)
-      :hub.msg/exec-p2p-channel-state (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (or (:retransmit-fn opts) hub-session/retransmit-unacked-outbox))
+      :hub.msg/exec-p2p-channel-state (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes hub-session/retransmit-unacked-outbox)
       :hub.msg/exec-broadcast
       (let [prep (hub-msg/prepare-broadcast light-st cmd-map privkey-bytes opts)]
         (if-not (:ok? prep)
@@ -688,10 +792,38 @@
             [_ lifted-fx] (fx/lift-result
                            new-light-st
                            {:state new-light-st
-                            :net-envelopes safe-envs
+                            :net-envelopes (if (true? (get-in event [:opts :defer-crypto?])) [] safe-envs)
                             :stdout-events safe-stdout
                             :effects safe-raw-fx})
             safe-lifted-fx (hub-common/strip-secret-keys (vec lifted-fx) privkey-bytes)
+            defer-crypto? (true? (get-in event [:opts :defer-crypto?]))
+            eff-gen (long (or (:generation event) 1))
+            [state-with-pending deferred-crypto-fx]
+            (if-not defer-crypto?
+              [state []]
+              (reduce-kv
+               (fn [[st acc-fx] idx env]
+                 (if (and (map? env) (map? (:event env)) (or (map? (:crypto-effect env)) (not= 2 (:v env))))
+                   (let [rid (str "crypto-" eff-gen "-" idx "-" (name (or (:type (:event env)) :env)))
+                         entry {:req-id rid
+                                :generation eff-gen
+                                :scope :crypto
+                                :crypto-op :sign-envelope-v2
+                                :event (:event env)
+                                :on-done {:action :send}}
+                         cfx {:fx/type :fx/crypto
+                              :op :sign-envelope-v2
+                              :req-id rid
+                              :genesis-cid (:genesis-cid event)
+                              :scope :crypto
+                              :generation eff-gen
+                              :event (:event env)
+                              :opts (select-keys eff-opts [:net :network-uri :subnet-id :allow-v0?])}]
+                     [(assoc-in st [:ephemeral :crypto-pending rid] entry)
+                      (conj acc-fx cfx)])
+                   [st acc-fx]))
+               [state []]
+               safe-envs))
             reply-fx {:fx/type :fx/emit
                       :channel :reply
                       :op :light/command-result
@@ -701,8 +833,8 @@
                                         :effects safe-raw-fx}
                                  (seq safe-extras)
                                  (assoc :extra safe-extras))}]
-        [(assoc-in state [:durable :light] new-light-st)
-         (into [reply-fx] safe-lifted-fx)]))))
+        [(assoc-in state-with-pending [:durable :light] new-light-st)
+         (into [reply-fx] (concat safe-lifted-fx deferred-crypto-fx))]))))
 
 ;; ---------------------------------------------------------------------------
 ;; BIP-061 Wave 1: Unified Single-Authority `:conn/*` Kernel Verbs
@@ -905,16 +1037,62 @@
     (or (vector? x) (set? x) (sequential? x)) (boolean (some contains-fn? x))
     :else false))
 
+(def secret-event-key-names
+  "Closed set of secret key names forbidden anywhere inside non-legacy `kernel/step-one` events (BIP-061 Wave 2B)."
+  (into hub-common/secret-key-names
+        #{:seed-bytes :seed_bytes "seed-bytes" "seed_bytes"
+          :mldsa65-signer :mldsa65_signer "mldsa65-signer" "mldsa65_signer"
+          :signer-sk :signer_sk "signer-sk" "signer_sk"
+          :mldsa65-sk :mldsa65_sk "mldsa65-sk" "mldsa65_sk"
+          :cold-privkey :cold_privkey "cold-privkey" "cold_privkey"}))
+
+(def ^:private legacy-sync-privkey-ops
+  "Wave 3 migration target ops still permitted to carry `:privkey-bytes` synchronously."
+  #{:hub.storage/exec :hub.economy/exec :hub.msg/exec :hub.sync/exec
+    :hub.identity/exec :hub.ops/exec :hub.airgap/exec :hub.session/exec})
+
+(defn contains-secret-key?
+  "Pure recursive predicate returning true iff `x` contains any key in `secret-event-key-names`
+   inside nested maps, vectors, sets, or lists (CLJS `sorted-map`-safe)."
+  [x]
+  (cond
+    (map? x)
+    (boolean (some (fn [[k v]]
+                     (or (contains? secret-event-key-names k)
+                         (contains-secret-key? k)
+                         (contains-secret-key? v)))
+                   x))
+
+    (or (vector? x) (set? x) (sequential? x))
+    (boolean (some contains-secret-key? x))
+
+    :else false))
+
+(defn- reject-secret-keys-for-event?
+  [raw-event op]
+  (and (not (contains? legacy-sync-privkey-ops op))
+       (or (not= :light/command op)
+           (true? (get-in raw-event [:opts :defer-crypto?])))
+       (contains-secret-key? raw-event)))
+
 (defn step-one
-  "Pure single-event transition enforcing pure-data event hygiene (0 `fn?`),
-   central generation fencing (`SC-3`), declarative schema conformance (`SC-2`),
-   and diagnostic conservation (`SC-3`). Returns `[state' effects]`."
+  "Pure single-event transition enforcing pure-data event hygiene (0 `fn?`, 0 secret keys on
+   non-legacy / deferred-crypto events), central generation fencing (`SC-3`), declarative
+   schema conformance (`SC-2`), and diagnostic conservation (`SC-3`). Returns `[state' effects]`."
   [state raw-event]
   (let [op (when (map? raw-event) (:op raw-event))]
-    (if (contains-fn? raw-event)
+    (cond
+      (contains-fn? raw-event)
       (fold-diagnostics state [{:fx/type :fx/diagnose
                                 :code :impure-event-fn-rejected
                                 :op op}])
+
+      (reject-secret-keys-for-event? raw-event op)
+      (fold-diagnostics state [{:fx/type :fx/diagnose
+                                :code :secret-event-rejected
+                                :op op}])
+
+      :else
       (let [scope [(:genesis-cid raw-event) (:scope raw-event)]
             ev-gen (:generation raw-event)
             cur-gen (long (or (get-in state [:ephemeral :kernel/generations scope]) 0))]
@@ -995,6 +1173,35 @@
     [k0 gcid eff-scope (if (integer? gen-opt)
                          (long gen-opt)
                          (max 1 cur-gen))]))
+
+(defn dispatch-light-command-deferred
+  "BIP-061 Wave 2B: Dispatches a `:light/command` through `step-one` with `:defer-crypto? true`
+   and ZERO secret key bytes in the event, recording any outbound signing intents in
+   `[:ephemeral :crypto-pending]` and emitting `{:fx/type :fx/crypto :op :sign-envelope-v2 ...}`
+   for `IShell` `KeyProvider` execution."
+  ([root cmd-map]
+   (dispatch-light-command-deferred root cmd-map {}))
+  ([root cmd-map opts]
+   (let [o (if (map? opts) opts {})
+         light-st (light-state root)
+         [k0 gcid eff-scope eff-gen] (resolve-kernel-root
+                                      root
+                                      (or (:genesis-cid o) (:genesis-anchor-cid light-st))
+                                      (or (:scope o) :light/command)
+                                      (:generation o))
+         clean-opts (-> (apply dissoc o secret-event-key-names)
+                        (assoc :defer-crypto? true))]
+     (step-one
+      k0
+      (cond-> {:op :light/command
+               :ingress (or (:ingress o) :cli)
+               :scope eff-scope
+               :generation eff-gen
+               :genesis-cid gcid
+               :cmd-map cmd-map
+               :opts clean-opts}
+        (integer? (:now-ms o)) (assoc :now-ms (long (:now-ms o)))
+        (string? (:subnet-id o)) (assoc :subnet-id (:subnet-id o)))))))
 
 (defn step-chain-event
   "Slice P1-C: Steps a live validator `state-machine` event through `kernel/step-one` (`:chain/event`)."

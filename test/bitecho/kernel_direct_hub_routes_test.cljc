@@ -5043,7 +5043,7 @@
       (is (= 1 (get-in r-miss [:state :diagnostics :causes :missing-generation]))))))
 
 (deftest w1-fx-persist-secret-redaction-and-crypto-event-test
-  (testing ":w1/fx-persist-secret-redaction-and-crypto-event (SC-4a): rejects secret keys on :fx/persist fail-closed and dispatches typed :crypto/done / :crypto/failed events"
+  (testing ":w1/fx-persist-secret-redaction-and-crypto-event (SC-4a): rejects secret keys on :fx/persist fail-closed and dispatches typed :crypto/sign -> :crypto/done / :crypto/failed events"
     (let [st0 (kernel/init-kernel-state)
           bad-persist {:op :persist/save
                        :ingress :shell
@@ -5063,32 +5063,50 @@
                       :scope :persist
                       :generation 0
                       :payload {:durable {:epoch 100 :keybox-known-epochs {"chat/a" {:key-epoch 2}}}}}
+          sign-1 {:op :crypto/sign
+                  :ingress :internal
+                  :genesis-cid sample-genesis-cid
+                  :scope :crypto
+                  :generation 1
+                  :req-id "req-1"
+                  :crypto-op :sign-ed25519
+                  :payload "hello"}
+          sign-2 {:op :crypto/sign
+                  :ingress :internal
+                  :genesis-cid sample-genesis-cid
+                  :scope :crypto
+                  :generation 1
+                  :req-id "req-2"
+                  :crypto-op :sign-ed25519
+                  :payload "hello"}
           crypto-ok {:op :crypto/done
                      :ingress :shell
                      :genesis-cid sample-genesis-cid
                      :scope :crypto
-                     :generation 0
+                     :generation 1
                      :req-id "req-1"
                      :result {:sig-hex "abcd"}}
           crypto-fail {:op :crypto/failed
                        :ingress :shell
                        :genesis-cid sample-genesis-cid
                        :scope :crypto
-                       :generation 0
+                       :generation 1
                        :req-id "req-2"
                        :error :hardware-locked}
           r-bad (kernel/step st0 [bad-persist])
           r-nested (kernel/step st0 [bad-nested])
           r-ok (kernel/step st0 [ok-persist])
-          r-cok (kernel/step st0 [crypto-ok])
-          r-cfail (kernel/step st0 [crypto-fail])]
+          r-cok (kernel/step st0 [sign-1 crypto-ok])
+          r-cfail (kernel/step st0 [sign-2 crypto-fail])]
       (is (= :secret-persist-rejected (:code (first (:effects r-bad)))))
       (is (= 1 (get-in r-bad [:state :diagnostics :dropped])))
       (is (= :secret-persist-rejected (:code (first (:effects r-nested)))))
       (is (some #(= :fx/persist (:fx/type %)) (:effects r-ok)))
       (is (= 0 (get-in r-ok [:state :diagnostics :dropped])))
       (is (= {:sig-hex "abcd"} (get-in r-cok [:state :ephemeral :crypto-results "req-1"])))
-      (is (= :crypto-failed (:code (first (:effects r-cfail)))))
+      (is (nil? (get-in r-cok [:state :ephemeral :crypto-pending "req-1"])))
+      (is (= :crypto-sign-failed (:code (last (:effects r-cfail)))))
+      (is (nil? (get-in r-cfail [:state :ephemeral :crypto-pending "req-2"])))
       (is (= 1 (get-in r-cfail [:state :diagnostics :dropped]))))))
 
 (deftest w1-diagnose-conservation-generative-prop-test
@@ -8789,3 +8807,286 @@
                   (and (map? (:response res))
                        (not= "impure-event-fn-rejected" (get-in res [:response "error"]))
                        (zero? (long (or (get-in k1 [:diagnostics :causes :impure-event-fn-rejected]) 0)))))))
+
+;; =============================================================================
+;; BIP-061 Wave 2B: :fx/crypto Shell Signing Boundary, Continuation Table & Zero Secret Keys Guard
+;; =============================================================================
+
+(defn- make-deterministic-mldsa65-provider
+  "Deterministic FIPS 204 IPqcDsa provider for differential byte-identical signing proofs."
+  []
+  (let [base (pqc/default-mldsa65-provider)]
+    (reify pqc/IPqcDsa
+      (mldsa65-keygen [_] (pqc/mldsa65-keygen base))
+      (mldsa65-sign [_ sk-bytes msg-bytes] (pqc/mldsa65-sign-deterministic sk-bytes msg-bytes))
+      (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes] (pqc/mldsa65-verify base pk-bytes msg-bytes sig-bytes)))))
+
+(defn- bytes-equal?
+  [a b]
+  (and (fressian/bytes? a)
+       (fressian/bytes? b)
+       (= (fressian/bytes->hex a) (fressian/bytes->hex b))))
+
+(defn- run-fx-crypto-on-shell
+  [shell fx]
+  (let [captured (volatile! [])]
+    (fx/exec-effects! shell [fx] #(vswap! captured into %))
+    (first @captured)))
+
+(defspec ^{:doc "BIP-061 Wave 2B: Differential proof that SimShell + JvmShell (CLJ) / NodeShell + BrowserShell (CLJS) executing {:fx/type :fx/crypto :op :sign-envelope-v2 ...} produce byte-identical canonical-envelope-v2-bytes to direct env2/sign-envelope-v2 and env2/wrap-agent-event-detailed."}
+  prop-fx-crypto-shell-signing-byte-identical-v2-envelope 25
+  (prop/for-all [seed-tag (gen/not-empty gen/string-alphanumeric)
+                 family (gen/elements [:rpc/call :tx/intent :gossip/msg :record/put])
+                 msg-text gen/string-alphanumeric]
+                (let [seed32 (env2-h/det-bytes-32 (str "w2b-ed-" seed-tag))
+                      dsa-seed32 (env2-h/det-bytes-32 (str "w2b-dsa-" seed-tag))
+                      ed-kp (kp/make-memory-key-provider seed32)
+                      ed-pkcs8 (fressian/concat-bytes (fressian/hex->bytes pqc/ed25519-pkcs8-prefix-hex) seed32)
+                      ed-signer {:signer-alg :ed25519
+                                 :signer-pk (kp/public-key-bytes ed-kp)
+                                 :signer-sk ed-pkcs8}
+                      unsigned-env (dissoc (env2/sample-envelope-v2 family) :from :proof)
+                      direct-ed (:envelope (env2/sign-envelope-v2 unsigned-env ed-signer))
+                      direct-ed-bytes (env2/canonical-envelope-v2-bytes direct-ed)
+                      fx-ed {:fx/type :fx/crypto
+                             :op :sign-envelope-v2
+                             :req-id (str "req-ed-" seed-tag)
+                             :genesis-cid p1a-genesis-cid
+                             :scope :crypto
+                             :generation 1
+                             :alg :ed25519
+                             :envelope unsigned-env}
+                      sim-ed-ev (run-fx-crypto-on-shell (sim/create-sim-shell {:key-provider ed-kp}) fx-ed)
+                      sim-ed-bytes (when (= :crypto/done (:op sim-ed-ev))
+                                     (env2/canonical-envelope-v2-bytes (:signed-envelope sim-ed-ev)))
+                      platform-ed-ok?
+                      #?(:clj
+                         (let [jvm-ev (run-fx-crypto-on-shell (jvm-shell/create-jvm-shell {:key-provider ed-kp :allow-memory-only? true}) fx-ed)]
+                           (and (= :crypto/done (:op jvm-ev))
+                                (bytes-equal? direct-ed-bytes (env2/canonical-envelope-v2-bytes (:signed-envelope jvm-ev)))))
+                         :cljs
+                         (let [node-ev (run-fx-crypto-on-shell (node-shell/create-node-shell {:key-provider ed-kp :allow-memory-only? true}) fx-ed)
+                               br-ev (run-fx-crypto-on-shell (browser-shell/create-browser-shell {:key-provider ed-kp :allow-memory-only? true}) fx-ed)]
+                           (and (= :crypto/done (:op node-ev))
+                                (= :crypto/done (:op br-ev))
+                                (bytes-equal? direct-ed-bytes (env2/canonical-envelope-v2-bytes (:signed-envelope node-ev)))
+                                (bytes-equal? direct-ed-bytes (env2/canonical-envelope-v2-bytes (:signed-envelope br-ev))))))
+                      ;; Also verify ML-DSA-65 agent event signing byte-for-byte against wrap-agent-event-detailed
+                      det-dsa (make-deterministic-mldsa65-provider)
+                      dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed32)
+                      dsa-signer {:signer-alg :mldsa65
+                                  :signer-pk (:public-key dsa-kp)
+                                  :signer-sk (:private-key dsa-kp)}
+                      agent-ev {:type :register-home-set
+                                :relays ["https://ns1.bitecho.org"]
+                                :subnet-id "devnet.bitecho.org"
+                                :nonce (str "n-" seed-tag "-" msg-text)}
+                      direct-v2 (:envelope (env2/wrap-agent-event-detailed agent-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa}))
+                      direct-v2-bytes (env2/canonical-envelope-v2-bytes direct-v2)
+                      fx-dsa {:fx/type :fx/crypto
+                              :op :sign-envelope-v2
+                              :req-id (str "req-dsa-" seed-tag)
+                              :genesis-cid p1a-genesis-cid
+                              :scope :crypto
+                              :generation 1
+                              :alg :mldsa65
+                              :event agent-ev}
+                      sim-dsa-ev (run-fx-crypto-on-shell (sim/create-sim-shell {:key-provider dsa-signer :dsa-provider det-dsa}) fx-dsa)
+                      sim-dsa-env (:signed-envelope sim-dsa-ev)
+                      ;; End-to-end kernel/dispatch-light-command-deferred -> SimShell -> :crypto/done -> :fx/send
+                      light-st0 (assoc (:state (p1a-fresh-light-state)) :genesis-anchor-cid p1a-genesis-cid)
+                      root0 (kernel/with-light-state (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid}) light-st0)
+                      [root1 fx1] (kernel/dispatch-light-command-deferred
+                                   root0
+                                   {"cmd" "register-home-set" "relays" ["https://ns1.bitecho.org"]}
+                                   {:genesis-cid p1a-genesis-cid :generation 1 :now-ms 1700000000000})
+                      crypto-fxs (filterv #(= :fx/crypto (:fx/type %)) fx1)
+                      dsa-sim-shell (sim/create-sim-shell {:key-provider dsa-signer :dsa-provider det-dsa})
+                      done-evs (mapv #(run-fx-crypto-on-shell dsa-sim-shell %) crypto-fxs)
+                      {:keys [state effects]} (kernel/step root1 done-evs)
+                      root2 state
+                      send-fxs (filterv #(= :fx/send (:fx/type %)) effects)]
+                  (and (= :crypto/done (:op sim-ed-ev))
+                       (bytes-equal? direct-ed-bytes sim-ed-bytes)
+                       platform-ed-ok?
+                       (= :crypto/done (:op sim-dsa-ev))
+                       (bytes-equal? direct-v2-bytes (env2/canonical-envelope-v2-bytes sim-dsa-env))
+                       (true? (:ok? (env2/verify-envelope-v2 sim-dsa-env {:dsa-provider det-dsa})))
+                       (seq crypto-fxs)
+                       (every? #(= :sign-envelope-v2 (:op %)) crypto-fxs)
+                       (every? #(= :crypto/done (:op %)) done-evs)
+                       (empty? (get-in root2 [:ephemeral :crypto-pending]))
+                       (= (count crypto-fxs) (count send-fxs))
+                       (every? #(true? (:ok? (env2/verify-envelope-v2 (:envelope %) {:dsa-provider det-dsa}))) send-fxs)))))
+
+(defspec ^{:doc "BIP-061 Wave 2B: Model-based command-sequence test for [:ephemeral :crypto-pending] continuation table covering :submit, :done-cur, :done-stale, :fail-locked, and :unknown-req-id with strict generation fencing, diagnostic conservation, zero leaked pending entries, and SC-4a non-persistence."}
+  prop-fx-crypto-continuation-stale-gen-and-locked-keystore-model 60
+  (prop/for-all [cmds (gen/vector
+                       (gen/elements [:submit :done-cur :done-stale :fail-locked :unknown-req-id])
+                       1 30)]
+                (let [gcid p1a-genesis-cid
+                      locked-kp (kp/make-locked-key-provider (str (apply str (repeat 64 "a"))))
+                      locked-shell (sim/create-sim-shell {:key-provider locked-kp})
+                      init-k (kernel/init-kernel-state {:genesis-cid gcid})
+                      init-model {:next-id 1 :gen 1 :pending {}}]
+                  (loop [k init-k
+                         m init-model
+                         xs cmds]
+                    (if (empty? xs)
+                      (let [d (:diagnostics k)
+                            san (bip048-rt/strip-ephemeral-for-disk k)]
+                        (and (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d))))
+                             (= (set (keys (:pending m)))
+                                (set (keys (get-in k [:ephemeral :crypto-pending]))))
+                             (true? (:ok? san))
+                             (not (contains? (:durable san) :crypto-pending))
+                             (not (contains? (:durable san) :crypto-results))))
+                      (let [cmd (first xs)
+                            cur-gen (:gen m)
+                            active-id (first (sort (keys (:pending m))))]
+                        (case cmd
+                          :submit
+                          (let [rid (str "r-" (:next-id m))
+                                next-gen (inc cur-gen)
+                                [k' fx] (kernel/step-one k {:op :crypto/sign
+                                                            :ingress :internal
+                                                            :genesis-cid gcid
+                                                            :scope :crypto
+                                                            :generation next-gen
+                                                            :req-id rid
+                                                            :crypto-op :sign-envelope-v2
+                                                            :envelope (dissoc (env2/sample-envelope-v2 :rpc/call) :from :proof)
+                                                            :on-done {:action :send}})
+                                d' (:diagnostics k')]
+                            (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                                     (some #(= :fx/crypto (:fx/type %)) fx)
+                                     (contains? (get-in k' [:ephemeral :crypto-pending]) rid))
+                              (recur k'
+                                     (-> m
+                                         (update :next-id inc)
+                                         (assoc :gen next-gen)
+                                         (assoc-in [:pending rid] next-gen))
+                                     (rest xs))
+                              false))
+
+                          :done-cur
+                          (if-not active-id
+                            (recur k m (rest xs))
+                            (let [req-gen (get-in m [:pending active-id])
+                                  eff-gen (max cur-gen req-gen)
+                                  signed-env (env2/sample-envelope-v2 :rpc/call)
+                                  [k' fx] (kernel/step-one k {:op :crypto/done
+                                                              :ingress :shell
+                                                              :genesis-cid gcid
+                                                              :scope :crypto
+                                                              :generation eff-gen
+                                                              :req-id active-id
+                                                              :result {:ok? true :signed-envelope signed-env}
+                                                              :signed-envelope signed-env})
+                                  d' (:diagnostics k')]
+                              (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                                       (not (contains? (get-in k' [:ephemeral :crypto-pending]) active-id))
+                                       (some #(= :fx/send (:fx/type %)) fx))
+                                (recur k' (update m :pending dissoc active-id) (rest xs))
+                                false)))
+
+                          :done-stale
+                          (if-not active-id
+                            (recur k m (rest xs))
+                            (let [req-gen (get-in m [:pending active-id])
+                                  stale-gen (max 0 (dec (min cur-gen req-gen)))
+                                  [k' fx] (kernel/step-one k {:op :crypto/done
+                                                              :ingress :shell
+                                                              :genesis-cid gcid
+                                                              :scope :crypto
+                                                              :generation stale-gen
+                                                              :req-id active-id
+                                                              :result {:ok? true}})
+                                  d' (:diagnostics k')]
+                              (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                                       (= (:durable k) (:durable k'))
+                                       (= (get-in k [:ephemeral :crypto-pending])
+                                          (get-in k' [:ephemeral :crypto-pending]))
+                                       (some #(and (= :fx/diagnose (:fx/type %))
+                                                   (= :stale-generation-ignored (:code %)))
+                                             fx))
+                                (recur k' m (rest xs))
+                                false)))
+
+                          :fail-locked
+                          (if-not active-id
+                            (recur k m (rest xs))
+                            (let [req-gen (get-in m [:pending active-id])
+                                  eff-gen (max cur-gen req-gen)
+                                  fail-ev (run-fx-crypto-on-shell
+                                           locked-shell
+                                           {:fx/type :fx/crypto
+                                            :op :sign-envelope-v2
+                                            :req-id active-id
+                                            :genesis-cid gcid
+                                            :scope :crypto
+                                            :generation eff-gen
+                                            :envelope (dissoc (env2/sample-envelope-v2 :rpc/call) :from :proof)})
+                                  [k' fx] (kernel/step-one k fail-ev)
+                                  d' (:diagnostics k')]
+                              (if (and (= :crypto/failed (:op fail-ev))
+                                       (= :keystore-locked (:reason fail-ev))
+                                       (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                                       (= (:durable k) (:durable k'))
+                                       (not (contains? (get-in k' [:ephemeral :crypto-pending]) active-id))
+                                       (some #(and (= :fx/diagnose (:fx/type %))
+                                                   (= :crypto-sign-failed (:code %)))
+                                             fx))
+                                (recur k' (update m :pending dissoc active-id) (rest xs))
+                                false)))
+
+                          :unknown-req-id
+                          (let [[k' fx] (kernel/step-one k {:op :crypto/done
+                                                            :ingress :shell
+                                                            :genesis-cid gcid
+                                                            :scope :crypto
+                                                            :generation cur-gen
+                                                            :req-id "nonexistent-req-id"
+                                                            :result {:ok? true}})
+                                d' (:diagnostics k')]
+                            (if (and (= (long (:dropped d' 0)) (reduce + 0 (vals (:causes d'))))
+                                     (= (:durable k) (:durable k'))
+                                     (some #(and (= :fx/diagnose (:fx/type %))
+                                                 (= :crypto-unknown-req-id (:code %)))
+                                           fx))
+                              (recur k' m (rest xs))
+                              false)))))))))
+
+(def ^:private gen-nested-secret-container
+  (let [sec-k-gen (gen/elements [:privkey-bytes :mldsa65-privkey-bytes :seed-bytes :private-key
+                                 :mldsa65-signer :signer-sk "privkey-bytes" "seed-bytes"])]
+    (gen/one-of
+     [(gen/fmap (fn [k] {k "TOP-SECRET"}) sec-k-gen)
+      (gen/fmap (fn [k] {:nested {:deep {k "NESTED-SECRET"}}}) sec-k-gen)
+      (gen/fmap (fn [k] [{:ok 1} {k "VEC-SECRET"}]) sec-k-gen)])))
+
+(defspec ^{:doc "BIP-061 Wave 2B (Rule 2 & Rule 5): Arbitrary nested secret keys in non-legacy events or :light/command with :defer-crypto? true are ALWAYS rejected fail-closed by kernel/step-one with :secret-event-rejected and zero state mutation."}
+  prop-step-one-rejects-secret-keys-fail-closed 60
+  (prop/for-all [bad-container gen-nested-secret-container
+                 target-ev (gen/elements
+                            [{:op :crypto/sign :genesis-cid p1a-genesis-cid :ingress :internal :req-id "r1" :crypto-op :sign-ed25519}
+                             {:op :crypto/done :genesis-cid p1a-genesis-cid :ingress :shell :generation 1 :req-id "r1" :result {}}
+                             {:op :crypto/failed :genesis-cid p1a-genesis-cid :ingress :shell :generation 1 :req-id "r1" :error :keystore-locked}
+                             {:op :conn/dial :genesis-cid p1a-genesis-cid :ingress :internal :peer-id "p1"}
+                             {:op :chain/tick :genesis-cid p1a-genesis-cid :ingress :internal}
+                             {:op :stream/open :genesis-cid p1a-genesis-cid :ingress :internal :stream-id "s1" :transport :wire}
+                             {:op :node/status :genesis-cid p1a-genesis-cid :ingress :cli}
+                             {:op :persist/save :genesis-cid p1a-genesis-cid :ingress :shell :generation 1 :payload {}}
+                             {:op :light/command :genesis-cid p1a-genesis-cid :ingress :cli :cmd-map {"cmd" "status"} :opts {:defer-crypto? true}}])]
+                (let [k0 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid})
+                      ev (if (map? bad-container)
+                           (merge target-ev bad-container)
+                           (assoc target-ev :extra-sec bad-container))
+                      [k1 fx] (kernel/step-one k0 ev)
+                      diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
+                  (and (= (:durable k0) (:durable k1))
+                       (= (:ephemeral k0) (:ephemeral k1))
+                       (some? diag)
+                       (= :secret-event-rejected (:code diag))
+                       (= 1 (get-in k1 [:diagnostics :dropped]))
+                       (= 1 (get-in k1 [:diagnostics :causes :secret-event-rejected]))))))

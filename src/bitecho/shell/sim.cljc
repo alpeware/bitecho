@@ -8,6 +8,7 @@
      and failure-injection testing."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]))
 
 (defn- try-encode-durable
@@ -55,7 +56,12 @@
         (swap! sim-atom update :pending-persists conj fx)))
 
     :fx/crypto
-    (swap! sim-atom update :crypto-requests conj fx)
+    (do
+      (swap! sim-atom update :crypto-requests conj fx)
+      (let [st @sim-atom
+            ev (env2/execute-crypto-effect (:key-provider st) fx {:dsa-provider (:dsa-provider st)})]
+        (when (fn? enqueue-events!)
+          (enqueue-events! [ev]))))
 
     :fx/timer
     (swap! sim-atom update :timers conj fx)
@@ -82,6 +88,8 @@
   ([opts]
    (->SimShell
     (atom {:persist-mode (or (:persist-mode opts) :auto)
+           :key-provider (:key-provider opts)
+           :dsa-provider (:dsa-provider opts)
            :disk-bytes nil
            :last-persist-meta nil
            :pending-persists []

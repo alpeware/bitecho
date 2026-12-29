@@ -420,23 +420,39 @@
           :payload :map}
     :opt {:seq :nat-int}}
 
+   :crypto/sign
+   {:doc "Submit a pure data signing intent into `[:ephemeral :crypto-pending]` and emit `:fx/crypto` for shell `IKeyProvider`."
+    :strict-cli? true
+    :req {:op [:= :crypto/sign]
+          :genesis-cid :genesis-cid
+          :req-id :string
+          :crypto-op :keyword}
+    :opt {:envelope :map
+          :event :map
+          :payload :payload-data
+          :alg :keyword
+          :on-done :map
+          :opts :map}}
+
    :crypto/done
    {:doc "Typed async completion event from `IKeyProvider` / PQC shell boundary."
     :strict-cli? true
     :req {:op [:= :crypto/done]
           :genesis-cid :genesis-cid
-          :req-id :string
-          :result :map}
-    :opt {}}
+          :req-id :string}
+    :opt {:result :map
+          :signed-envelope :map
+          :signature :payload-data}}
 
    :crypto/failed
    {:doc "Typed async failure event from `IKeyProvider` / PQC shell boundary."
     :strict-cli? true
     :req {:op [:= :crypto/failed]
           :genesis-cid :genesis-cid
-          :req-id :string
-          :error :keyword}
-    :opt {:detail :detail-data}}
+          :req-id :string}
+    :opt {:error :keyword
+          :reason :keyword
+          :detail :detail-data}}
 
    :bridge/escrow-lock
    {:doc "Lock maker bridge escrow backing permissionless `:bridge/quote` offers (BIP-051 Wave 2)."

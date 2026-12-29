@@ -13,7 +13,7 @@
 (def ^:private ephemeral-only-keys
   "Keys that MUST never be serialized to disk (`SC-4a`)."
   #{:ephemeral :diagnostics :connected? :connection-error :conns :kernel
-    :kernel/generations :persist :pending-sends :crypto-results :pending-queue})
+    :kernel/generations :persist :pending-sends :crypto-pending :crypto-results :pending-queue})
 
 (defn init-runtime-state
   "Returns a clean `{:durable ... :ephemeral ... :diagnostics ...}` runtime root state."
@@ -27,6 +27,7 @@
      {:durable d'
       :ephemeral {:kernel/generations {}
                   :persist (kernel/init-persist-conn d')
+                  :crypto-pending {}
                   :crypto-results {}}
       :diagnostics {:dropped 0
                     :causes {}

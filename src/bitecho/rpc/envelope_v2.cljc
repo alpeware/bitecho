@@ -11,6 +11,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
@@ -2463,3 +2464,166 @@
    Returns sanitized event with bound `:sender` and `:envelope-version 2` if valid, or `nil`."
   [raw-msg & [opts]]
   (:event (unwrap-authenticated-agent-event-detailed raw-msg opts)))
+
+;; =============================================================================
+;; 7. BIP-061 Wave 2B: Shared Shell `:fx/crypto` Signing Boundary (`IShell` + `IKeyProvider`)
+;; =============================================================================
+
+(defn- crypto-payload->bytes
+  [payload]
+  (cond
+    (fressian/bytes? payload) payload
+    (string? payload) (fressian/utf8->bytes payload)
+    (map? payload) (fressian/encode-canonical payload)
+    :else nil))
+
+(defn- sign-envelope-v2-via-key-provider
+  "Signs unsigned Envelope v2 `unsigned` using an `IKeyProvider` / `IHybridKeyProvider`
+   or PQC signer map, producing byte-identical `canonical-envelope-v2-bytes` to `sign-envelope-v2`."
+  [unsigned key-provider alg dsa-provider]
+  (let [v (validate-envelope-v2 unsigned {:from-wire? false})]
+    (cond
+      (not (:ok? v)) v
+      (= :chain/consensus (:t unsigned)) {:ok? false :error :env2-consensus-uses-dtls-attestation}
+      (and (map? key-provider) (some? (:signer-sk key-provider)))
+      (sign-envelope-v2 unsigned key-provider {:dsa-provider dsa-provider})
+      :else
+      (let [hybrid? (and (satisfies? kp/IHybridKeyProvider key-provider)
+                         (or (= :hybrid-ed25519-mldsa65 alg) (nil? alg)))
+            eff-alg (if hybrid? :hybrid-ed25519-mldsa65 (or alg :ed25519))]
+        (cond
+          (not (satisfies? kp/IKeyProvider key-provider))
+          {:ok? false :error :keystore-locked}
+
+          (= :webauthn-locked (kp/security-tier key-provider))
+          {:ok? false :error :keystore-locked}
+
+          (not (contains? #{:ed25519 :hybrid-ed25519-mldsa65} eff-alg))
+          {:ok? false :error :unsupported-signing-alg}
+
+          :else
+          (let [signer-pk (if hybrid? (kp/hybrid-public-key key-provider) (kp/public-key-bytes key-provider))
+                pid-res (principal/derive-principal-id eff-alg signer-pk)]
+            (if-not (:ok? pid-res)
+              {:ok? false :error (:error pid-res)}
+              (let [derived-pid (:principal-id pid-res)
+                    existing-from (when (and (string? (:from unsigned)) (not (str/blank? (:from unsigned))))
+                                    (str/lower-case (str/trim (:from unsigned))))]
+                (if (and existing-from (not= existing-from (str/lower-case derived-pid)))
+                  {:ok? false :error :env2-signer-from-mismatch}
+                  (let [env-with-from (assoc (strip-wire-only-fields unsigned) :from derived-pid)
+                        sb (envelope-v2-signing-bytes env-with-from)
+                        ctx-res (when (:ok? sb) (principal/wrap-context-bytes (:context sb) (:bytes sb)))]
+                    (cond
+                      (not (:ok? sb)) sb
+                      (not (:ok? ctx-res)) ctx-res
+                      hybrid?
+                      (let [sres (kp/sign-hybrid key-provider (:bytes ctx-res))]
+                        (if-not (:ok? sres)
+                          {:ok? false :error (if (= :hardware-unlock-required (:error sres)) :keystore-locked (or (:error sres) :crypto-sign-failed))}
+                          {:ok? true
+                           :alg :hybrid-ed25519-mldsa65
+                           :envelope (assoc env-with-from
+                                            :proof (normalize-proof-hex
+                                                    (cond-> {:principal-id derived-pid
+                                                             :signer-alg :hybrid-ed25519-mldsa65
+                                                             :signer-pk signer-pk
+                                                             :sig (select-keys sres [:sig-alg :ed25519-sig :mldsa65-sig])}
+                                                      (:context sb) (assoc :context (:context sb)))))}))
+                      :else
+                      (let [sig (kp/sign key-provider (:bytes ctx-res))]
+                        (cond
+                          (and (map? sig) (false? (:ok? sig)))
+                          {:ok? false :error (if (= :hardware-unlock-required (:error sig)) :keystore-locked (or (:error sig) :crypto-sign-failed))}
+                          (fressian/bytes? sig)
+                          {:ok? true
+                           :alg :ed25519
+                           :envelope (assoc env-with-from
+                                            :proof (normalize-proof-hex
+                                                    (cond-> {:principal-id derived-pid
+                                                             :signer-alg :ed25519
+                                                             :signer-pk signer-pk
+                                                             :sig sig}
+                                                      (:context sb) (assoc :context (:context sb)))))}
+                          :else
+                          {:ok? false :error :crypto-sign-failed})))))))))))))
+
+(defn execute-crypto-effect
+  "BIP-061 Wave 2B shared `.cljc` `:fx/crypto` shell executor for `JvmShell`, `NodeShell`,
+   `BrowserShell`, and `SimShell`. Executes `:sign-envelope-v2`, `:sign-ed25519`, or `:sign-mldsa65`
+   against `key-provider` and returns a typed `:crypto/done` or fail-closed `:crypto/failed` event."
+  ([key-provider fx] (execute-crypto-effect key-provider fx {}))
+  ([key-provider fx opts]
+   (let [req-id (str (or (:req-id fx) ""))
+         gcid (or (:genesis-cid fx) "0000000000000000000000000000000000000000000000000000000000000000")
+         scope (or (:scope fx) :crypto)
+         gen-num (long (or (:generation fx) 1))
+         base {:ingress :shell :genesis-cid gcid :scope scope :req-id req-id :generation gen-num}
+         fail-ev (fn [reason & [detail]]
+                   (cond-> (assoc base :op :crypto/failed :reason reason :error reason)
+                     (some? detail) (assoc :detail detail)))
+         dsa-prov (or (:dsa-provider opts) (get-in fx [:opts :dsa-provider]) (pqc/default-mldsa65-provider))]
+     (if (nil? key-provider)
+       (fail-ev :keystore-locked)
+       (try
+         (case (:op fx)
+           :sign-envelope-v2
+           (let [unsigned-res (cond
+                                (and (map? (:envelope fx)) (= 2 (:v (:envelope fx))))
+                                {:ok? true :envelope (:envelope fx)}
+                                (map? (:event fx))
+                                (v1-event->envelope-v2 (:event fx) (:opts fx))
+                                :else
+                                {:ok? false :error :env2-malformed})]
+             (if-not (:ok? unsigned-res)
+               (fail-ev (or (:error unsigned-res) :env2-malformed))
+               (let [sres (sign-envelope-v2-via-key-provider (:envelope unsigned-res) key-provider (:alg fx) dsa-prov)]
+                 (if (:ok? sres)
+                   (assoc base
+                          :op :crypto/done
+                          :signed-envelope (:envelope sres)
+                          :result {:ok? true
+                                   :alg (or (:alg sres) (:alg fx) :ed25519)
+                                   :signed-envelope (:envelope sres)})
+                   (fail-ev (or (:error sres) :crypto-sign-failed))))))
+
+           :sign-ed25519
+           (let [bs (crypto-payload->bytes (:payload fx))]
+             (cond
+               (not bs) (fail-ev :invalid-signing-payload)
+               (not (satisfies? kp/IKeyProvider key-provider)) (fail-ev :keystore-locked)
+               (= :webauthn-locked (kp/security-tier key-provider)) (fail-ev :keystore-locked)
+               :else
+               (let [sig (kp/sign key-provider bs)]
+                 (if (fressian/bytes? sig)
+                   (assoc base
+                          :op :crypto/done
+                          :signature sig
+                          :result {:ok? true :alg :ed25519 :signature sig :sig-hex (bytes->lc-hex sig)})
+                   (fail-ev (if (= :hardware-unlock-required (:error sig)) :keystore-locked (or (:error sig) :crypto-sign-failed)))))))
+
+           :sign-mldsa65
+           (let [bs (crypto-payload->bytes (:payload fx))]
+             (cond
+               (not bs) (fail-ev :invalid-signing-payload)
+               (and (map? key-provider) (fressian/bytes? (or (:signer-sk key-provider) (:mldsa65-sk key-provider))))
+               (let [sres (pqc/mldsa65-sign dsa-prov (or (:signer-sk key-provider) (:mldsa65-sk key-provider)) bs)]
+                 (if (:ok? sres)
+                   (assoc base
+                          :op :crypto/done
+                          :signature (:signature sres)
+                          :result {:ok? true :alg :mldsa65 :signature (:signature sres) :sig-hex (bytes->lc-hex (:signature sres))})
+                   (fail-ev (or (:error sres) :crypto-sign-failed))))
+               (satisfies? kp/IHybridKeyProvider key-provider)
+               (let [sres (kp/sign-hybrid key-provider bs)]
+                 (if (:ok? sres)
+                   (assoc base
+                          :op :crypto/done
+                          :signature (:mldsa65-sig sres)
+                          :result {:ok? true :alg :mldsa65 :signature (:mldsa65-sig sres) :sig-hex (bytes->lc-hex (:mldsa65-sig sres))})
+                   (fail-ev (or (:error sres) :crypto-sign-failed))))
+               :else (fail-ev :keystore-locked)))
+
+           (fail-ev :crypto-unsupported-op (str (:op fx))))
+         (catch #?(:clj Throwable :cljs :default) e
+           (fail-ev :crypto-provider-error (schema/err-msg e))))))))

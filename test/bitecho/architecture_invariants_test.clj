@@ -47,7 +47,7 @@
    :max-mutable-cells 308
    :max-effect-executors-broad 76
    :max-legacy-effect-shapes 2009
-   :max-fx-op-pairs 137
+   :max-fx-op-pairs 139
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 256

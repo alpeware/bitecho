@@ -10,6 +10,7 @@
      directory (`M2`) before delivering `:persist/saved`."
   (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             [clojure.java.io :as io]
@@ -160,7 +161,12 @@
                                :error :persist-io-failed}])))))
 
     :fx/crypto
-    (swap! jvm-atom update :crypto-requests schema/conj-bounded fx)
+    (do
+      (swap! jvm-atom update :crypto-requests schema/conj-bounded fx)
+      (let [st @jvm-atom
+            ev (env2/execute-crypto-effect (:key-provider st) fx {:dsa-provider (:dsa-provider st)})]
+        (when (fn? enqueue-events!)
+          (enqueue-events! [ev]))))
 
     :fx/timer
     (swap! jvm-atom update :timers schema/conj-bounded fx)
@@ -194,6 +200,8 @@
     (atom {:state-file (:state-file opts)
            :allow-memory-only? (boolean (:allow-memory-only? opts))
            :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))
+           :key-provider (:key-provider opts)
+           :dsa-provider (:dsa-provider opts)
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
            :last-persist-meta nil
