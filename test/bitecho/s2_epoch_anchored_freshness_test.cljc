@@ -137,7 +137,7 @@
                state {"session_id" "s1" "op" "peer-diag"} nil
                {:send-fn send-fn :correlate-ops correlate-ops})
           decoded (peer-rpc/decode-peer-rpc-v2-bytes (fressian/hex->bytes @sent-wire))]
-      (is (true? (get-in out [:response "ok"])))
+      (is (true? (get (:payload (first (second out))) "ok")))
       (is (= 12345 (:epoch decoded))))
     ;; Inbound handle-peer-rpc-frame-in-session passes :req-epoch so -600s wall-clock skew PASSES
     (let [now-ms 1798400000000

@@ -16,6 +16,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
@@ -156,11 +157,12 @@
                            "text" (:text op)
                            "now_ms" now-ms}
                           (:privkey-bytes alice-id)))
+                  intent (hub-common/fx-fanout-intent (:effects prep))
                   ;; Pre-commit MUST NOT claim ok:true or mesh_submitted:true
                   prep-honest? (and (false? (get-in prep [:response "ok"]))
                                     (false? (get-in prep [:response "mesh_submitted"]))
                                     (true? (get-in prep [:response "pending"]))
-                                    (map? (:fanout-intent prep))
+                                    (map? intent)
                                     (= 1 (count (:net-envelopes prep))))
                   outcome {:mesh-submitted? (:mesh-ok? op)
                            :p2p-direct? (:p2p-ok? op)
@@ -168,7 +170,7 @@
                            :p2p-peers-targeted (if (:p2p-ok? op) (max 1 (:p2p-peers op)) 0)
                            :now-ms (+ now-ms 50)
                            :error (when-not (or (:mesh-ok? op) (:p2p-ok? op)) "all-transports-down")}
-                  committed (hub-dispatch/commit-delivery-outcome (:state prep) (:fanout-intent prep) outcome)
+                  committed (hub-dispatch/commit-delivery-outcome (:state prep) intent outcome)
                   expected-ok? (or (:mesh-ok? op) (:p2p-ok? op))
                   expected-peers (+ (:mesh-peers-targeted outcome) (:p2p-peers-targeted outcome))
                   commit-honest? (and (= expected-ok? (get-in committed [:response "ok"]))
@@ -257,8 +259,7 @@
           st-with-conn (assoc st-evicted
                               :conn-diagnostics {:phase :open :generation 3 :dropped 1}
                               :diagnostics (assoc (:diagnostics st-evicted) :subnet-mismatch-dropped 2))
-          status (hub-ops/exec-status st-with-conn)
-          resp (:response status)
+          resp (:payload (first (second (hub-ops/exec-status st-with-conn))))
           ev-map (get-in resp ["delivery_telemetry" "evicted_by_reason"])]
       (is (= 1 (get ev-map "retries_exhausted")))
       (is (= 1 (get ev-map "epoch_skew")))
@@ -564,17 +565,19 @@
                 {"event" "broadcast-received" "subnet_id" "other-sub" "seq" 11 "broadcast_seq" 11 "text" "b2"}
                 {"event" "broadcast-received" "subnet_id" "bitecho.org/dev" "seq" 12 "broadcast_seq" 12 "text" "b3"}])
           ;; Watcher 1 reads with cursor 0 and subnet_id "bitecho.org/dev"
-          w1 (hub-ops/exec-wait st1 {"cursor" 0 "subnet_id" "bitecho.org/dev"})
+          [w1-st w1-fx] (hub-ops/exec-wait st1 {"cursor" 0 "subnet_id" "bitecho.org/dev"})
+          w1-resp (:payload (first w1-fx))
           ;; Watcher 2 reads concurrently from cursor 0 without losing events
-          w2 (hub-ops/exec-wait (:state w1) {"cursor" 0 "subnet_id" "other-sub"})]
-      (is (= 2 (count (get-in w1 [:response "events"]))))
-      (is (= [1 3] (mapv #(get % "event_id") (get-in w1 [:response "events"]))))
-      (is (= 3 (get-in w1 [:response "cursor"])))
+          [_w2-st w2-fx] (hub-ops/exec-wait w1-st {"cursor" 0 "subnet_id" "other-sub"})
+          w2-resp (:payload (first w2-fx))]
+      (is (= 2 (count (get w1-resp "events"))))
+      (is (= [1 3] (mapv #(get % "event_id") (get w1-resp "events"))))
+      (is (= 3 (get w1-resp "cursor")))
       ;; Event queue preserved non-destructively for Watcher 2
-      (is (= 1 (count (get-in w2 [:response "events"]))))
-      (is (= [2] (mapv #(get % "event_id") (get-in w2 [:response "events"]))))
+      (is (= 1 (count (get w2-resp "events"))))
+      (is (= [2] (mapv #(get % "event_id") (get w2-resp "events"))))
       ;; Suppressed events counted in received_but_not_emitted
-      (is (= 1 (get-in (:state w1) [:delivery-telemetry :received-but-not-emitted :subnet-mismatch])))))
+      (is (= 1 (get-in w1-st [:delivery-telemetry :received-but-not-emitted :subnet-mismatch])))))
 
   (testing "Foreign unicast drop in handle-wire-payload increments received_but_not_emitted :foreign-unicast"
     (let [{:keys [alice-state bob-id]} (make-open-session-state "bip020-foreign-unicast")
@@ -665,8 +668,7 @@
                         :mesh-peers-targeted 1
                         :p2p-peers-targeted 0
                         :now-ms 1795000001050})
-          status (hub-ops/exec-status (:state s-committed) 1795000002000)
-          dt (get-in status [:response "delivery_telemetry"])]
+          dt (get (:payload (first (second (hub-ops/exec-status (:state s-committed) 1795000002000)))) "delivery_telemetry")]
       (is (true? (get-in b-committed [:response "ok"])))
       (is (true? (get-in b-committed [:response "mesh_submitted"])))
       (is (true? (get-in b-committed [:response "p2p_direct"])))

@@ -316,9 +316,9 @@
   (testing "Wave A L3: exec-status surfaces :runtime-root summary when supplied in runtime-ctx"
     (let [id (make-id "d79-l3-status")
           st0 (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
-          res (hub-ops/exec-status st0 1000 {:runtime-root {:atom-count 2 :phase :open :generation 3}})]
+          resp (:payload (first (second (hub-ops/exec-status st0 1000 {:runtime-root {:atom-count 2 :phase :open :generation 3}}))))]
       (is (= {:atom-count 2 :phase :open :generation 3}
-             (get-in res [:response "runtime_root"])))))
+             (get resp "runtime_root")))))
 
   (testing "Wave B M4: browser CLI counts and accumulates :legacy-verb-used across consecutive legacy calls while canonical get does not"
     (let [id (make-id "d79-m4-browser")

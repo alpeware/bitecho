@@ -1488,8 +1488,8 @@
         (doseq [p [(get-in draw-mldsa [:payload :principal-proof])
                    (get-in draw-hyb [:payload :principal-proof])
                    (get-in draw-ms [:payload :principal-proof])
-                   (get-in (first (:net-envelopes iss-res)) [:event :principal-proof])
-                   (get-in (first (:net-envelopes rev-res)) [:event :principal-proof])]]
+                   (get-in (some :envelope (second iss-res)) [:event :principal-proof])
+                   (get-in (some :envelope (second rev-res)) [:event :principal-proof])]]
           (is (map? p))
           (is (not (str/includes? (pr-str p) "#object")) (str "Hex-normalized proof must not have #object: " (pr-str p))))))
 

@@ -131,7 +131,7 @@
                                     :trusted-dac-anchors-provenance :default
                                     :pin-version pin-ver
                                     :auto-update-pointer ptr-url))
-                      resp (:response (hub-ops/exec-status st))
+                      resp (:payload (first (second (hub-ops/exec-status st))))
                       sf (get resp "security_flags")
                       expected-sub (if (= sub "global") "devnet.bitecho.org" sub)]
                   (and (map? sf)

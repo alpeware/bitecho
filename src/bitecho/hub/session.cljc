@@ -1164,7 +1164,7 @@
                             "burn" (long burn-amt)}
                  :net-envelopes [env]
                  :stdout-events []
-                 :p2p-dial p2p-dial}))))))))
+                 :effects (if p2p-dial [(common/stream-dial-fx p2p-dial)] [])}))))))))
 
 (def eviction-reasons
   "Closed enum of Pillar 2 outbox eviction reasons."
@@ -1579,7 +1579,7 @@
                              pname (assoc :peer-petname pname))]
                 {:ok? true
                  :state new-state
-                 :fanout-intent intent
+                 :effects [(common/fanout-intent-fx intent)]
                  :response (cond-> {"ok" false
                                     "pending" true
                                     "status" "prepared"
@@ -1703,7 +1703,7 @@
              :response (assoc (:response prep)
                               "ok" true
                               "pending_delivery" true
-                              "p2p" (boolean (get-in prep [:fanout-intent :p2p-open?])))))))
+                              "p2p" (boolean (:p2p-open? (common/fx-fanout-intent (:effects prep)))))))))
 
 (defn- parse-optional-nonneg-seq
   "Pure parser for optional `since_seq` inbox filter. Returns `{:ok? true :value nil}` when absent,
@@ -2891,7 +2891,22 @@
       (lift-hub-result st (exec-rendezvous-accept st cmd sk) sk)
 
       :exec-offer
-      (lift-hub-result st (exec-offer st cmd sk opts) sk)
+      (let [raw-act (or (get cmd "action") (:action cmd))
+            offer-action (when (some? raw-act) (str/lower-case (str/trim (str raw-act))))]
+        (cond
+          (or (nil? offer-action) (#{"" "offer" "create"} offer-action))
+          (lift-hub-result st (exec-offer st cmd sk opts) sk)
+
+          (= "accept" offer-action)
+          (lift-hub-result st (exec-accept st cmd sk) sk)
+
+          :else
+          (lift-hub-result st
+                           {:state (common/bump-diag st :invalid-offer-action)
+                            :response {"ok" false "error" "invalid-offer-action" "action" offer-action}
+                            :net-envelopes []
+                            :stdout-events []}
+                           sk)))
 
       :exec-accept
       (lift-hub-result st (exec-accept st cmd sk) sk)

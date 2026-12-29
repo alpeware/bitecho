@@ -512,7 +512,10 @@
                :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
                :net-envelopes [] :stdout-events [ev]})
             (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
-                        (hub-econ/keystore-locked-result state cmd-name)
+                        (let [[st1 fx1] (hub-econ/keystore-locked-result state cmd-name)]
+                          (plain-res st1
+                                     (some #(when (= :reply (:channel %)) (:payload %)) fx1)
+                                     (filterv #(not= :reply (:channel %)) fx1)))
                         (let [[k0 gcid eff-scope eff-gen] (kernel/resolve-kernel-root
                                                            (or orig-root (:kernel opts) (:kernel state))
                                                            (:genesis-anchor-cid state)
@@ -541,14 +544,14 @@
                               k1-meta (update k1 :durable dissoc :light)
                               reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)]
                           (if (some? reply)
-                            (merge
-                             (when (map? (:extra reply)) (:extra reply))
+                            (hub-common/project-canonical-fx-extras
                              (cond-> {:state (if root-in? new-light (assoc new-light :kernel k1-meta))
                                       :kernel (if root-in? k1 k1-meta)
                                       :response (:response reply)
                                       :net-envelopes (vec (or (:net-envelopes reply) []))
                                       :stdout-events (vec (or (:stdout-events reply) []))}
-                               (seq (:effects reply)) (assoc :effects (:effects reply))))
+                               (seq (:effects reply)) (assoc :effects (:effects reply)))
+                             kfx)
                             (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)
                                   c (name (or (:code (first diags)) :kernel-rejected))]
                               (assoc (plain-res (if root-in? light-st-in (assoc light-st-in :kernel k1-meta)) {"ok" false "error" c "code" c} diags)
@@ -600,9 +603,10 @@
 (defn handle-wire-payload
   "Delegated to `bitecho.hub.wire-ingress/handle-wire-payload`."
   ([state raw-payload-or-event privkey-bytes]
-   (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes nil))
+   (handle-wire-payload state raw-payload-or-event privkey-bytes nil))
   ([state raw-payload-or-event privkey-bytes transport-opts]
-   (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts)))
+   (let [res (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts)]
+     (hub-common/project-canonical-fx-extras res (:effects res)))))
 
 (defn process-jsonl-line
   "Delegated to `bitecho.hub.wire-ingress/process-jsonl-line`."

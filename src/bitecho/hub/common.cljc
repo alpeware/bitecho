@@ -765,6 +765,133 @@
      d1)))
 
 ;; =============================================================================
+;; BIP-061 Wave 3B: Canonical Native `:fx/*` Constructors & Shell Projections
+;; =============================================================================
+
+(defn reply-fx
+  "Builds a canonical `:fx/emit` reply effect."
+  [payload]
+  {:fx/type :fx/emit
+   :channel :reply
+   :op :response
+   :payload payload})
+
+(defn send-fx
+  "Builds a canonical `:fx/send` outbound net-envelope effect."
+  [envelope]
+  {:fx/type :fx/send
+   :op :net-envelope
+   :envelope envelope})
+
+(defn stdout-fx
+  "Builds a canonical `:fx/emit` stdout-event effect."
+  [event]
+  {:fx/type :fx/emit
+   :channel :stdout
+   :op :stdout-event
+   :event event})
+
+(defn cas-fx
+  "Builds a canonical `:fx/cas` effect."
+  [m]
+  (assoc m :fx/type :fx/cas :op (or (:op m) :cache-put)))
+
+(defn stream-dial-fx
+  "Builds a canonical `:fx/stream` P2P dial effect."
+  [dial-info]
+  {:fx/type :fx/stream
+   :op :p2p-dial
+   :dial dial-info})
+
+(defn stream-close-fx
+  "Builds a canonical `:fx/stream` P2P peer close effect."
+  [{:keys [peer session-id generation reason]}]
+  (cond-> {:fx/type :fx/stream
+           :op :close
+           :stream-id peer
+           :session-id session-id}
+    reason (assoc :reason reason)
+    generation (assoc :generation generation)))
+
+(defn fanout-intent-fx
+  "Builds a canonical `:fx/send` fanout-intent effect."
+  [intent]
+  {:fx/type :fx/send
+   :op :fanout-intent
+   :intent intent})
+
+(defn hub-ok
+  "Builds a native `[state fx]` tuple with a canonical reply effect and optional extra effects."
+  ([state payload]
+   [state [(reply-fx payload)]])
+  ([state payload extra-fx]
+   [state (into [(reply-fx payload)] (remove nil?) extra-fx)]))
+
+(defn fx-cas-effects
+  "Extracts canonical `:fx/cas` effects from `fx`."
+  [fx]
+  (filterv #(= :fx/cas (:fx/type %)) (or fx [])))
+
+(defn fx-p2p-dials
+  "Extracts P2P dial payloads from canonical `{:fx/type :fx/stream :op :p2p-dial}` effects."
+  [fx]
+  (into []
+        (keep #(when (and (= :fx/stream (:fx/type %)) (= :p2p-dial (:op %)))
+                 (:dial %)))
+        (or fx [])))
+
+(defn fx-p2p-close-peer
+  "Extracts a P2P peer-close map from canonical `{:fx/type :fx/stream :op :close}` effects."
+  [fx]
+  (some (fn [f]
+          (when (and (= :fx/stream (:fx/type f))
+                     (= :close (:op f))
+                     (some? (:stream-id f))
+                     (some? (:session-id f)))
+            (cond-> {:peer (:stream-id f)
+                     :session-id (:session-id f)
+                     :reason (or (:reason f) "closed")}
+              (:generation f) (assoc :generation (:generation f)))))
+        (or fx [])))
+
+(defn fx-fanout-intent
+  "Extracts a fanout intent from canonical `{:fx/type :fx/send :op :fanout-intent}` effects."
+  [fx]
+  (some #(when (and (= :fx/send (:fx/type %)) (= :fanout-intent (:op %)))
+           (:intent %))
+        (or fx [])))
+
+(defn project-canonical-fx-extras
+  "Projects canonical `:fx/cas`, `:fx/stream` (`:p2p-dial`/`:close`), and `:fx/send`
+   (`:fanout-intent`) effects onto legacy shell compat keys for pre-Wave-4 shells."
+  [res fx]
+  (let [cas (fx-cas-effects fx)
+        dials (fx-p2p-dials fx)
+        close-peer (fx-p2p-close-peer fx)
+        intent (fx-fanout-intent fx)]
+    (cond-> res
+      (and (seq cas) (not (seq (:cache-effects res))))
+      (assoc :cache-effects cas)
+
+      (and (seq dials) (nil? (:p2p-dial res)))
+      (assoc :p2p-dial (last dials)
+             :p2p-dials dials)
+
+      (and close-peer (nil? (:p2p-close-peer res)))
+      (assoc :p2p-close-peer close-peer)
+
+      (and intent (nil? (:fanout-intent res)))
+      (assoc :fanout-intent intent))))
+
+(defn finalize-native-hub-step
+  "Finalizes a native `[st1 fx]` hub step: appends diagnostic delta effects and recursively
+   scrubs secret keys from all emitted effects."
+  [st0 [st1 raw-fx] priv op-or-opts]
+  (let [fx-vec (vec (or raw-fx []))
+        delta-fx (diag-delta-effects st0 st1 fx-vec op-or-opts)]
+    [st1 (mapv #(strip-secret-keys % priv) (into fx-vec delta-fx))]))
+
+;; =============================================================================
 ;; Remote RPC Service Discovery & Dry-Run Quote Helpers
 ;; (Extracted from `bitecho.rpc.service-gateway` in BIP-060 Wave 1B)
 ;; =============================================================================

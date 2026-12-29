@@ -252,25 +252,25 @@
                          :subnet-policies {sub {:confidentiality/mode :encrypted-members
                                                 :confidentiality/min-key-epoch 2}}))
           ;; 1. First subscribe to encrypted subnet with missing key -> emits :http/fetch-keybox-bundle
-          r1 (hub-identity/exec-subscribe-subnets st0 {"subnets" [sub] "now_ms" 1000000})
-          fx1 (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r1))
+          [st1 f1] (hub-identity/exec-subscribe-subnets st0 {"subnets" [sub] "now_ms" 1000000})
+          fx1 (filter #(= :http/fetch-keybox-bundle (:op %)) f1)
           ;; 2. Rapid re-subscribes exhausting 3-per-60s burst cap -> 4th MUST be rate-limited!
-          r2 (hub-identity/exec-subscribe-subnets (:state r1) {"subnets" [sub] "now_ms" 1001000})
-          r3 (hub-identity/exec-subscribe-subnets (:state r2) {"subnets" [sub] "now_ms" 1002000})
-          r4 (hub-identity/exec-subscribe-subnets (:state r3) {"subnets" [sub] "now_ms" 1003000})
-          fx4 (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects r4))
+          [st2 _] (hub-identity/exec-subscribe-subnets st1 {"subnets" [sub] "now_ms" 1001000})
+          [st3 _] (hub-identity/exec-subscribe-subnets st2 {"subnets" [sub] "now_ms" 1002000})
+          [st4 f4] (hub-identity/exec-subscribe-subnets st3 {"subnets" [sub] "now_ms" 1003000})
+          fx4 (filter #(= :http/fetch-keybox-bundle (:op %)) f4)
           ;; 3. exec-status surfaces BOTH subnet_keybox_status and p2p_legs cleanly
-          st-resp (:response (hub-ops/exec-status (:state r4) 1004000 {:p2p-ring-peers ["axiom"]
-                                                                       :kem-keys-present? true}))]
-      (is (true? (get-in r1 [:response "ok"])))
+          st-resp (:payload (first (second (hub-ops/exec-status st4 1004000 {:p2p-ring-peers ["axiom"]
+                                                                             :kem-keys-present? true}))))]
+      (is (true? (get (:payload (first f1)) "ok")))
       (is (= 1 (count fx1)))
       (is (= sub (:subnet-id (first fx1))))
       (is (= 2 (:key-epoch (first fx1))))
-      (is (= 1 (get-in r1 [:response "keybox_hydration_queued"])))
+      (is (= 1 (get (:payload (first f1)) "keybox_hydration_queued")))
       ;; Burst cap / cooldown enforced on rapid re-subscribes (Lumen 507 check #1)
       (is (empty? fx4))
-      (is (= 0 (get-in r4 [:response "keybox_hydration_queued"])))
-      (is (= 1 (get-in r4 [:state :diagnostics :keybox-fetch-rate-limited])))
+      (is (= 0 (get (:payload (first f4)) "keybox_hydration_queued")))
+      (is (= 1 (get-in st4 [:diagnostics :keybox-fetch-rate-limited])))
       ;; Status surfacing
       (is (= "missing-key" (get-in st-resp ["subnet_keybox_status" sub "status"])))
       (is (false? (get-in st-resp ["subnet_keybox_status" sub "has_key"])))

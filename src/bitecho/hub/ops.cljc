@@ -236,8 +236,6 @@
                          (:runtime-ctx state)
                          runtime-ctx)
          canonical (status-core/render-status state eff-rctx)
-         stalled? (boolean (get canonical "stalled"))
-         stall-duration-ms (long (or (get canonical "stall_duration_ms") 0))
          combined-diags (merge merged-diags (get canonical "diagnostics"))
          resp (cond-> (merge canonical
                              {"delivery_telemetry" delivery-telemetry-resp
@@ -288,13 +286,7 @@
                 (:lan-ip state) (assoc "lan_ip" (:lan-ip state))
                 (seq (:default-p2p-candidates state)) (assoc "default_p2p_candidates" (:default-p2p-candidates state))
                 (:runtime-root eff-rctx) (assoc "runtime_root" (:runtime-root eff-rctx)))]
-     (merge resp
-            {:state state
-             :stalled? stalled?
-             :stall-duration-ms stall-duration-ms
-             :response resp
-             :net-envelopes []
-             :stdout-events []}))))
+     (common/hub-ok state resp))))
 
 (defn exec-wait
   "Pure reducer for 'wait' command (BIP-020 Catch 4).
@@ -350,8 +342,7 @@
         st-counted (reduce (fn [s r] (hub-msg/record-suppression s r 1)) state drop-reasons)
         cursor (long (or (:event-ack-cursor st-counted) 0))]
     (if peek?
-      (let [resp {"ok" true "events" eligible-evs "cursor" cursor "peek" true}]
-        (merge resp {:state st-counted :response resp :net-envelopes [] :stdout-events []}))
+      (common/hub-ok st-counted {"ok" true "events" eligible-evs "cursor" cursor "peek" true})
       (if (seq eligible-evs)
         (let [norm-evs (mapv (fn [ev]
                                (let [eid (or (get ev "event_id") (:event-id ev) (get ev "eid") (:eid ev))]
@@ -366,13 +357,12 @@
                           (let [matched-set (set eligible-evs)
                                 remaining (filterv (fn [ev] (not (contains? matched-set ev)))
                                                    (vec (or (:event-queue st-counted) [])))]
-                            (assoc st-counted :event-queue remaining :event-ack-cursor new-cursor)))
-              resp {"ok" true "events" norm-evs "cursor" new-cursor}]
-          (merge resp {:state new-state :response resp :net-envelopes [] :stdout-events []}))
-        (let [resp (cond-> {"ok" true "events" [] "cursor" cursor}
-                     block? (assoc "timeout" true)
-                     (not block?) (assoc "park" true))]
-          (merge resp {:state st-counted :response resp :net-envelopes [] :stdout-events []}))))))
+                            (assoc st-counted :event-queue remaining :event-ack-cursor new-cursor)))]
+          (common/hub-ok new-state {"ok" true "events" norm-evs "cursor" new-cursor}))
+        (common/hub-ok st-counted
+                       (cond-> {"ok" true "events" [] "cursor" cursor}
+                         block? (assoc "timeout" true)
+                         (not block?) (assoc "park" true)))))))
 
 ;; =============================================================================
 ;; 2. Puzzle Hash & Isolated Fuel-Bounded Eval
@@ -385,21 +375,16 @@
                 (:puzzle_source cmd-map) (:puzzle-source cmd-map))]
     (cond
       (or (nil? src) (and (string? src) (str/blank? src)))
-      {:state state :response {"ok" false "error" "missing-puzzle-source"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "missing-puzzle-source"})
 
       (not (puzzle/sci-loaded?))
-      {:state state :response {"ok" false "error" "sci-runtime-not-loaded"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "sci-runtime-not-loaded"})
 
       :else
       (let [src-str (str src)
             cid (puzzle/puzzle-cid src-str)
             size-bytes (fressian/count-bytes (fressian/utf8->bytes src-str))]
-        {:state state
-         :response {"ok" true
-                    "puzzle_hash" cid
-                    "size_bytes" size-bytes}
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok state {"ok" true "puzzle_hash" cid "size_bytes" size-bytes})))))
 
 (defn exec-puzzle-eval
   "Evaluates an SCI puzzle behind the `#9` isolated fuel-bounded executor boundary."
@@ -407,10 +392,10 @@
   (let [src (common/kget cmd-map "puzzle_source" "puzzle-source" :puzzle_source :puzzle-source)]
     (cond
       (or (nil? src) (and (string? src) (str/blank? src)))
-      {:state state :response {"ok" false "error" "missing-puzzle-source"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "missing-puzzle-source"})
 
       (not (puzzle/sci-loaded?))
-      {:state state :response {"ok" false "error" "sci-runtime-not-loaded"} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "sci-runtime-not-loaded"})
 
       :else
       (let [raw-sol (common/kget cmd-map "solution" :solution)
@@ -449,22 +434,20 @@
             committed (executor/commit-executor-outcome state outcome)
             valid? (true? (:committed? committed))
             conds (get-in committed [:proposal :conditions])]
-        {:state (:state committed)
-         :response (cond-> {"ok" true
-                            "valid" valid?
-                            "puzzle_hash" puzzle-hash
-                            "behavior_cid" (:behavior-cid outcome)
-                            "fuel_budget" (:fuel-budget outcome)
-                            "fuel_used" (:fuel-used outcome)
-                            "conditions" (mapv (fn [c] (cond-> {"type" (name (:type c))}
-                                                         (:receiver c) (assoc "receiver" (:receiver c))
-                                                         (:amount c) (assoc "amount" (:amount c))
-                                                         (:epoch c) (assoc "epoch" (:epoch c))))
-                                               conds)
-                            "error" (some-> (:error outcome) name)}
-                     (:failure-type outcome) (assoc "failure_type" (name (:failure-type outcome))))
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok (:state committed)
+                       (cond-> {"ok" true
+                                "valid" valid?
+                                "puzzle_hash" puzzle-hash
+                                "behavior_cid" (:behavior-cid outcome)
+                                "fuel_budget" (:fuel-budget outcome)
+                                "fuel_used" (:fuel-used outcome)
+                                "conditions" (mapv (fn [c] (cond-> {"type" (name (:type c))}
+                                                             (:receiver c) (assoc "receiver" (:receiver c))
+                                                             (:amount c) (assoc "amount" (:amount c))
+                                                             (:epoch c) (assoc "epoch" (:epoch c))))
+                                                   conds)
+                                "error" (some-> (:error outcome) name)}
+                         (:failure-type outcome) (assoc "failure_type" (name (:failure-type outcome)))))))))
 
 ;; =============================================================================
 ;; 3. Statusz Planning, Effect Planner, State Schema & Protocols Introspection
@@ -617,20 +600,18 @@
                   (executor/compute-behavior-cid {:runtime-role :light-node
                                                   :version config/version
                                                   :verbs schema/supported-cli-verbs}))]
-    {:state state
-     :response {"ok" true
-                "schema_version" "bitecho.protocols/v1"
-                "behavior_cid" b-cid
-                "executor_contract" executor/executor-contract-version
-                "verbs" schema/supported-cli-verbs
-                "command_specs" (vec (sort (keys (schema/supported-command-specs))))
-                "wire_versions" {"min" common/min-supported-wire-version
-                                 "max" common/max-supported-wire-version
-                                 "current" common/current-wire-version}
-                "capabilities_count" (count caps)
-                "capabilities" (vec caps)}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok state
+                   {"ok" true
+                    "schema_version" "bitecho.protocols/v1"
+                    "behavior_cid" b-cid
+                    "executor_contract" executor/executor-contract-version
+                    "verbs" schema/supported-cli-verbs
+                    "command_specs" (vec (sort (keys (schema/supported-command-specs))))
+                    "wire_versions" {"min" common/min-supported-wire-version
+                                     "max" common/max-supported-wire-version
+                                     "current" common/current-wire-version}
+                    "capabilities_count" (count caps)
+                    "capabilities" (vec caps)})))
 
 ;; =============================================================================
 ;; 4. Datalog Query, Mode-B Verification & Archival Telemetry Reconstruction
@@ -712,27 +693,19 @@
                          {:ok? true :q (or raw-q {})})]
         (if-not (:ok? parsed-raw)
           (let [err-k (:error parsed-raw)]
-            {:state (common/bump-diag state err-k)
-             :response {"ok" false
-                        "error" (name err-k)}
-             :effects [{:fx/type :fx/diagnose
-                        :reason err-k}]
-             :net-envelopes []
-             :stdout-events []})
+            (common/hub-ok (common/bump-diag state err-k)
+                           {"ok" false "error" (name err-k)}
+                           [{:fx/type :fx/diagnose :code err-k :reason err-k}]))
           (let [v-opts (or (get cmd-map "mode_b_verify_opts")
                            (:mode-b-verify-opts cmd-map)
                            {})
                 r (apply-mode-b-query-result state (:q parsed-raw) mode-b-resp v-opts)]
-            (dissoc r :ok? :error))))
+            (fx/lift-result state (dissoc r :ok? :error)))))
 
       (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
-        {:state (common/bump-diag state :missing-datalog-query)
-         :response {"ok" false
-                    "error" "missing-datalog-query"}
-         :effects [{:fx/type :fx/diagnose
-                    :reason :missing-datalog-query}]
-         :net-envelopes []
-         :stdout-events []}
+        (common/hub-ok (common/bump-diag state :missing-datalog-query)
+                       {"ok" false "error" "missing-datalog-query"}
+                       [{:fx/type :fx/diagnose :code :missing-datalog-query :reason :missing-datalog-query}])
         (let [parsed (if (string? raw-q)
                        (try
                          {:ok? true :q (edn/read-string raw-q)}
@@ -740,15 +713,14 @@
                            {:ok? false :detail #?(:clj (.getMessage e) :cljs (.-message e))}))
                        {:ok? true :q raw-q})]
           (if-not (:ok? parsed)
-            {:state (common/bump-diag state :invalid-datalog-query)
-             :response {"ok" false
-                        "error" "invalid-datalog-query"
-                        "detail" (or (:detail parsed) "edn-parse-failed")}
-             :effects [{:fx/type :fx/diagnose
-                        :reason :invalid-datalog-query
-                        :detail (or (:detail parsed) "edn-parse-failed")}]
-             :net-envelopes []
-             :stdout-events []}
+            (common/hub-ok (common/bump-diag state :invalid-datalog-query)
+                           {"ok" false
+                            "error" "invalid-datalog-query"
+                            "detail" (or (:detail parsed) "edn-parse-failed")}
+                           [{:fx/type :fx/diagnose
+                             :code :invalid-datalog-query
+                             :reason :invalid-datalog-query
+                             :detail (or (:detail parsed) "edn-parse-failed")}])
             (let [{:keys [ri res]} (try
                                      (common/exec-datalog-query-for state (:q parsed))
                                      (catch #?(:clj Exception :cljs :default) e
@@ -762,26 +734,22 @@
                   qres res]
               (if (:ok? qres)
                 (let [rows (datalog-val->json (:results qres))]
-                  {:state st-with-ri
-                   :response {"ok" true
-                              "results" rows
-                              "count" (count rows)
-                              "basis" (datalog-val->json (:basis qres))}
-                   :net-envelopes []
-                   :stdout-events []})
+                  (common/hub-ok st-with-ri
+                                 {"ok" true
+                                  "results" rows
+                                  "count" (count rows)
+                                  "basis" (datalog-val->json (:basis qres))}))
                 (let [err-str (if (keyword? (:error qres))
                                 (name (:error qres))
                                 (str (or (:error qres) "datalog-query-failed")))]
-                  {:state (common/bump-diag st-with-ri :datalog-query-failed)
-                   :response (cond-> {"ok" false
-                                      "error" err-str}
-                               (:detail qres) (assoc "detail" (:detail qres))
-                               (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
-                   :effects [{:fx/type :fx/diagnose
-                              :reason :datalog-query-failed
-                              :error err-str}]
-                   :net-envelopes []
-                   :stdout-events []})))))))))
+                  (common/hub-ok (common/bump-diag st-with-ri :datalog-query-failed)
+                                 (cond-> {"ok" false "error" err-str}
+                                   (:detail qres) (assoc "detail" (:detail qres))
+                                   (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
+                                 [{:fx/type :fx/diagnose
+                                   :code :datalog-query-failed
+                                   :reason :datalog-query-failed
+                                   :error err-str}]))))))))))
 
 (defn hydrate-telemetry-into-read-index
   "Wave 11C (`BIP-050-DATALOG-TELEMETRY-HYDRATION`): Purely projects reconstructed archival
@@ -845,15 +813,11 @@
         qc (:chain-state-qc state)
         anchors (:trusted-root-anchors state)
         fail-res (fn [err-k detail]
-                   {:state (common/bump-diag state err-k)
-                    :response (cond-> {"ok" false
-                                       "error" (name err-k)}
-                                (some? detail) (assoc "detail" (if (keyword? detail) (name detail) (str detail))))
-                    :effects [(cond-> {:fx/type :fx/diagnose
-                                       :reason err-k}
-                                (some? detail) (assoc :detail detail))]
-                    :net-envelopes []
-                    :stdout-events []})]
+                   (common/hub-ok (common/bump-diag state err-k)
+                                  (cond-> {"ok" false "error" (name err-k)}
+                                    (some? detail) (assoc "detail" (if (keyword? detail) (name detail) (str detail))))
+                                  [(cond-> {:fx/type :fx/diagnose :code err-k :reason err-k}
+                                     (some? detail) (assoc :detail detail))]))]
     (cond
       (nil? norm-sub)
       (fail-res :invalid-subnet-id nil)
@@ -902,18 +866,16 @@
                                    "unsealed_bytes" (long (or (:unsealed-bytes s) 0))
                                    "digest" (datalog-val->json (:digest s))})
                                 (:snapshots rec))]
-                {:state (:state hydrated)
-                 :response {"ok" true
-                            "cmd" "telemetry-reconstruct"
-                            "subnet_id" norm-sub
-                            "head_cid" head-cid
-                            "key_epoch" ep
-                            "count" (count snaps)
-                            "indexed_telemetry_count" (:indexed-count hydrated)
-                            "total_unsealed_bytes" (long (or (:total-unsealed-bytes rec) 0))
-                            "snapshots" snaps}
-                 :net-envelopes []
-                 :stdout-events []}))))))))
+                (common/hub-ok (:state hydrated)
+                               {"ok" true
+                                "cmd" "telemetry-reconstruct"
+                                "subnet_id" norm-sub
+                                "head_cid" head-cid
+                                "key_epoch" ep
+                                "count" (count snaps)
+                                "indexed_telemetry_count" (:indexed-count hydrated)
+                                "total_unsealed_bytes" (long (or (:total-unsealed-bytes rec) 0))
+                                "snapshots" snaps})))))))))
 
 ;; =============================================================================
 ;; 5. VCS Pure Sans-IO Reducer (Checkout / Export-Git / Fetch / Apply / Write)
@@ -1168,7 +1130,6 @@
          :state next-state
          :response resp
          :effects cache-effs
-         :cache-effects cache-effs
          :net-envelopes (if commit-ptr? net-envelopes [])
          :stdout-events []}))))
 
@@ -1179,7 +1140,7 @@
   ([state cmd-map privkey-bytes default-sub]
    (let [tokens (vcs-cmd-tokens cmd-map)
          fail! (fn [err-k detail]
-                 (dissoc (vcs-fail-response state err-k detail) :ok?))
+                 (fx/lift-result state (dissoc (vcs-fail-response state err-k detail) :ok?)))
          parsed (vcs-checkout/parse-vcs-ctl-command tokens)
          now-ms (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil)]
      (if-not (:ok? parsed)
@@ -1203,38 +1164,34 @@
                        (let [plan (vcs-checkout/plan-checkout tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
                          (if-not (:ok? plan)
                            (fail! (or (:error plan) :vcs-checkout-failed) (:detail plan))
-                           {:state state
-                            :response {"ok" true
-                                       "cmd" "vcs"
-                                       "op" "checkout"
-                                       "tree_cid" (:tree-cid plan)
-                                       "out_dir" out-dir
-                                       "files_count" (count (:files plan))
-                                       "total_bytes" (:total-bytes plan)
-                                       "_vcs_plan" plan}
-                            :effects [{:fx/type :fx/exec :op :vcs-materialize-checkout
-                                       :plan plan
-                                       :dest-dir out-dir}]
-                            :net-envelopes []
-                            :stdout-events []}))
+                           (common/hub-ok state
+                                          {"ok" true
+                                           "cmd" "vcs"
+                                           "op" "checkout"
+                                           "tree_cid" (:tree-cid plan)
+                                           "out_dir" out-dir
+                                           "files_count" (count (:files plan))
+                                           "total_bytes" (:total-bytes plan)
+                                           "_vcs_plan" plan}
+                                          [{:fx/type :fx/exec :op :vcs-materialize-checkout
+                                            :plan plan
+                                            :dest-dir out-dir}])))
 
                        :vcs/export-git
                        (let [exp (vcs-checkout/plan-export-git tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
                          (if-not (:ok? exp)
                            (fail! (or (:error exp) :vcs-export-git-failed) (:detail exp))
-                           {:state state
-                            :response {"ok" true
-                                       "cmd" "vcs"
-                                       "op" "export-git"
-                                       "tree_cid" (:tree-cid exp)
-                                       "out" out
-                                       "total_bytes" (:total-bytes exp)
-                                       "stream" (:stream exp)}
-                            :effects [{:fx/type :fx/exec :op :vcs-export-git
-                                       :out out
-                                       :stream (:stream exp)}]
-                            :net-envelopes []
-                            :stdout-events []}))
+                           (common/hub-ok state
+                                          {"ok" true
+                                           "cmd" "vcs"
+                                           "op" "export-git"
+                                           "tree_cid" (:tree-cid exp)
+                                           "out" out
+                                           "total_bytes" (:total-bytes exp)
+                                           "stream" (:stream exp)}
+                                          [{:fx/type :fx/exec :op :vcs-export-git
+                                            :out out
+                                            :stream (:stream exp)}])))
 
                        :vcs/fetch
                        (let [entries (:entries tree)
@@ -1261,17 +1218,14 @@
                                                     (+ total (fressian/count-bytes bs)))))))))]
                          (if-not (:ok? chk)
                            (fail! (:error chk) (:detail chk))
-                           {:state state
-                            :response {"ok" true
-                                       "cmd" "vcs"
-                                       "op" "fetch"
-                                       "tree_cid" (:tree-cid tree-res)
-                                       "requested_tree_cid" tree-cid
-                                       "files_count" (count entries)
-                                       "total_bytes" (:total-bytes chk)}
-                            :effects []
-                            :net-envelopes []
-                            :stdout-events []}))))))))
+                           (common/hub-ok state
+                                          {"ok" true
+                                           "cmd" "vcs"
+                                           "op" "fetch"
+                                           "tree_cid" (:tree-cid tree-res)
+                                           "requested_tree_cid" tree-cid
+                                           "files_count" (count entries)
+                                           "total_bytes" (:total-bytes chk)})))))))))
 
            :vcs/apply
            (let [{:keys [base-tree-cid patch expected-result-tree-cid]} parsed
@@ -1315,12 +1269,13 @@
                                        privkey-bytes
                                        default-sub)]
                              (if-not (:ok? prep)
-                               (dissoc prep :ok?)
-                               (dissoc (commit-vcs-write-outcome
-                                        state
-                                        (:write-intent prep)
-                                        {:ok? true :uploaded-count 0})
-                                       :ok?)))))))))))
+                               (fx/lift-result state (dissoc prep :ok?))
+                               (fx/lift-result state
+                                               (dissoc (commit-vcs-write-outcome
+                                                        state
+                                                        (:write-intent prep)
+                                                        {:ok? true :uploaded-count 0})
+                                                       :ok?))))))))))))
 
            :vcs/import
            (fail! :vcs-shell-io-required {:op "import"})
@@ -1444,13 +1399,11 @@
   (let [req-id (or (get effective-map "req_id") (get effective-map "req-id") (:req-id effective-map))
         entry (when (and (string? req-id) (not (str/blank? req-id)))
                 (get-in state [:peer-rpc-responses (str/trim req-id)]))]
-    {:state state
-     :response (if (some? entry)
-                 {"ok" true "found" true "req_id" (str/trim req-id)
-                  "response" (peer-rpc/sanitize-repl-snapshot entry)}
-                 {"ok" true "found" false "req_id" req-id})
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok state
+                   (if (some? entry)
+                     {"ok" true "found" true "req_id" (str/trim req-id)
+                      "response" (peer-rpc/sanitize-repl-snapshot entry)}
+                     {"ok" true "found" false "req_id" req-id}))))
 
 (defn- format-peer-rpc-op-str
   [op]
@@ -1467,8 +1420,8 @@
             0)))
 
 (defn- peer-rpc-res
-  [state resp]
-  {:state state :response resp :net-envelopes [] :stdout-events []})
+  ([state resp] (common/hub-ok state resp))
+  ([state resp extra-fx] (common/hub-ok state resp extra-fx)))
 
 (defn- peer-rpc-err
   ([state err] (peer-rpc-err state err nil))
@@ -1518,8 +1471,9 @@
        (peer-rpc-err state "missing-sci-expr")
 
        (not (and (fn? send-fn) (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn)))
-       (assoc (peer-rpc-err (common/bump-diag state :peer-rpc-missing-runtime-hooks) "peer-rpc-missing-runtime-hooks")
-              :effects [{:fx/type :fx/diagnose :reason :peer-rpc-missing-runtime-hooks}])
+       (peer-rpc-res (common/bump-diag state :peer-rpc-missing-runtime-hooks)
+                     {"ok" false "error" "peer-rpc-missing-runtime-hooks"}
+                     [{:fx/type :fx/diagnose :code :peer-rpc-missing-runtime-hooks :reason :peer-rpc-missing-runtime-hooks}])
 
        :else
        (let [pay (gv "payment" :payment)
@@ -1551,23 +1505,31 @@
                  corr-diag (first diags)
                  corr-diag-evts (mapv (fn [d] {"event" "diagnostic" "reason" (name (:code d)) "session_id" session-id "req_id" req-id}) diags)]
              (if-not (some #(= :fx/send (:fx/type %)) corr-fx)
-               {:state (sync-fn (:state swept) corr1)
-                :response {"ok" false "error" (if (:code corr-diag) (name (:code corr-diag)) "rpc-correlate-rejected")
-                           "session_id" session-id "req_id" req-id}
-                :net-envelopes [] :stdout-events (into (vec (:events swept)) corr-diag-evts)}
-               (let [send-res (send-fn (:state swept)
-                                       (assoc (dissoc cmd-map "text" "message" :text :message)
-                                              "cmd" "send" "session_id" session-id
-                                              "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
-                                       privkey-bytes)]
-                 (if-not (true? (get-in send-res [:response "ok"]))
-                   (update send-res :stdout-events #(into (vec (:events swept)) %))
-                   (assoc send-res
-                          :state (assoc (sync-fn (:state send-res) corr1) :peer-rpc-req-seq next-seq)
-                          :stdout-events (into (into (vec (:events swept)) (:stdout-events send-res)) corr-diag-evts)
-                          :response (assoc (:response send-res)
-                                           "req_id" req-id "timeout_ms" timeout-ms
-                                           "generation" (:generation corr1) "op" (format-peer-rpc-op-str op)))))))))))))
+               (peer-rpc-res (sync-fn (:state swept) corr1)
+                             {"ok" false "error" (if (:code corr-diag) (name (:code corr-diag)) "rpc-correlate-rejected")
+                              "session_id" session-id "req_id" req-id}
+                             (mapv common/stdout-fx (into (vec (:events swept)) corr-diag-evts)))
+               (let [[s-st s-fx] (fx/lift-result
+                                  (:state swept)
+                                  (send-fn (:state swept)
+                                           (assoc (dissoc cmd-map "text" "message" :text :message)
+                                                  "cmd" "send" "session_id" session-id
+                                                  "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
+                                           privkey-bytes))
+                     s-resp (some #(when (= :reply (:channel %)) (:payload %)) s-fx)
+                     swept-fx (mapv common/stdout-fx (:events swept))]
+                 (if-not (true? (get s-resp "ok"))
+                   [s-st (into swept-fx s-fx)]
+                   (let [new-resp (assoc s-resp
+                                         "req_id" req-id "timeout_ms" timeout-ms
+                                         "generation" (:generation corr1) "op" (format-peer-rpc-op-str op))
+                         updated-fx (mapv (fn [f]
+                                            (if (and (= :fx/emit (:fx/type f)) (= :reply (:channel f)))
+                                              (assoc f :payload new-resp)
+                                              f))
+                                          s-fx)]
+                     [(assoc (sync-fn s-st corr1) :peer-rpc-req-seq next-seq)
+                      (into (into swept-fx updated-fx) (map common/stdout-fx corr-diag-evts))])))))))))))
 
 (defn exec-peer-rpc-respond
   "Pure Sans-IO E2EE peer-RPC response encoder & devops idempotency recorder."
@@ -1589,8 +1551,9 @@
        (peer-rpc-err state "invalid-rpc-respond-args")
 
        (not (fn? send-fn))
-       (assoc (peer-rpc-err (common/bump-diag state :peer-rpc-missing-runtime-hooks) "peer-rpc-missing-runtime-hooks")
-              :effects [{:fx/type :fx/diagnose :reason :peer-rpc-missing-runtime-hooks}])
+       (peer-rpc-res (common/bump-diag state :peer-rpc-missing-runtime-hooks)
+                     {"ok" false "error" "peer-rpc-missing-runtime-hooks"}
+                     [{:fx/type :fx/diagnose :code :peer-rpc-missing-runtime-hooks :reason :peer-rpc-missing-runtime-hooks}])
 
        :else
        (let [is-devops? (peer-rpc/devops-op? op)
@@ -1625,13 +1588,15 @@
                         (filter fx/diagnose? rec-fx))])
                [state []])]
          (if-not wire-bytes
-           {:state state1 :response {"ok" false "error" "peer-rpc-response-too-large"} :net-envelopes [] :stdout-events devops-diag-evts}
-           (update (send-fn state1
-                            (assoc (dissoc cmd-map "text" "message" :text :message)
-                                   "cmd" "send" "session_id" session-id
-                                   "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
-                            privkey-bytes)
-                   :stdout-events #(into (vec devops-diag-evts) %))))))))
+           (peer-rpc-res state1 {"ok" false "error" "peer-rpc-response-too-large"} (mapv common/stdout-fx devops-diag-evts))
+           (let [[s-st s-fx] (fx/lift-result
+                              state1
+                              (send-fn state1
+                                       (assoc (dissoc cmd-map "text" "message" :text :message)
+                                              "cmd" "send" "session_id" session-id
+                                              "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
+                                       privkey-bytes))]
+             [s-st (into (mapv common/stdout-fx devops-diag-evts) s-fx)])))))))
 
 (defn exec-peer-rpc-policy
   "Pure Sans-IO peer-RPC allowlist grant/revoke/show command."
@@ -1829,9 +1794,11 @@
              ack-v (if ack-env [ack-env] [])
              base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
              respond (fn [m]
-                       (exec-peer-rpc-respond
-                        state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m)
-                        privkey-bytes opts))]
+                       (let [[st-r fx-r] (exec-peer-rpc-respond
+                                          state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m)
+                                          privkey-bytes opts)]
+                         {:state st-r
+                          :net-envelopes (into [] (keep #(when (= :net-envelope (:op %)) (:envelope %))) fx-r)}))]
          (cond
            cached-fx
            (let [cached (:cached-response cached-fx)
@@ -1953,15 +1920,15 @@
   [state]
   (let [bs (:bootstrap state)
         opt-ks [[:agent-tcp-port "agent_tcp_port"] [:pubkey "pubkey"] [:ingress-host "ingress_host"] [:ingress-port "ingress_port"]]]
-    {:state state
-     :response {"ok" true "network" (name (or (:network bs) :devnet))
-                "treasury_pubkey" (:treasury-pubkey bs) "custody_pubkey" (:custody-pubkey bs)
-                "validators" (mapv (fn [[k v]]
-                                     (reduce (fn [m [src dst]] (if-let [x (get v src)] (assoc m dst x) m))
-                                             {"node_id" (name k) "ip" (:ip v) "port" (:port v)
-                                              "agent_port" (:agent-port v) "fingerprint" (:fingerprint v)}
-                                             opt-ks))
-                                   (:nodes bs))}}))
+    (common/hub-ok state
+                   {"ok" true "network" (name (or (:network bs) :devnet))
+                    "treasury_pubkey" (:treasury-pubkey bs) "custody_pubkey" (:custody-pubkey bs)
+                    "validators" (mapv (fn [[k v]]
+                                         (reduce (fn [m [src dst]] (if-let [x (get v src)] (assoc m dst x) m))
+                                                 {"node_id" (name k) "ip" (:ip v) "port" (:port v)
+                                                  "agent_port" (:agent-port v) "fingerprint" (:fingerprint v)}
+                                                 opt-ks))
+                                       (:nodes bs))})))
 
 (defn exec-service
   "Handles `service list` and `service quote` remote-RPC discovery commands."
@@ -1971,29 +1938,29 @@
         peer (g "peer" :peer)
         sid (g "service_id" "service" :service-id)
         sub-filter (g "subnet_id" "subnet-id" :subnet-id)]
-    {:state state
-     :response (case sub
-                 "list" (let [svcs (common/resolve-remote-rpc-services state {:peer peer :subnet-id sub-filter})]
-                          {"ok" true "count" (count svcs)
-                           "services" (mapv #(common/format-service-wire % {:advertise-override true}) svcs)})
-                 "quote" (common/format-quote-response-wire
-                          (common/dry-run-quote-remote-service
-                           state {:peer peer :service-id sid :op (g "op" :op) :subnet-id sub-filter
-                                  :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
-                                  :ttl-epochs common/max-quote-ttl-epochs})
-                          sid)
-                 {"ok" false "error" "unknown-service-subcommand" "subcommand" sub})}))
+    (common/hub-ok state
+                   (case sub
+                     "list" (let [svcs (common/resolve-remote-rpc-services state {:peer peer :subnet-id sub-filter})]
+                              {"ok" true "count" (count svcs)
+                               "services" (mapv #(common/format-service-wire % {:advertise-override true}) svcs)})
+                     "quote" (common/format-quote-response-wire
+                              (common/dry-run-quote-remote-service
+                               state {:peer peer :service-id sid :op (g "op" :op) :subnet-id sub-filter
+                                      :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+                                      :ttl-epochs common/max-quote-ttl-epochs})
+                              sid)
+                     {"ok" false "error" "unknown-service-subcommand" "subcommand" sub}))))
 
 (defn exec-unsupported-cli-flag
   "Fails closed with counted `:unsupported-cli-flag` diagnose effect (Rule 5)."
   [state cmd-map]
   (let [v (or (get cmd-map "canonical_cmd") "get")
         fl (or (get cmd-map "unsupported_flag") "--domain")]
-    {:state (common/bump-diag state :unsupported-cli-flag)
-     :response {"ok" false "error" "unsupported-cli-flag" "verb" v "flag" fl
-                "hint" (or (get cmd-map "hint")
-                           "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
-     :effects [{:fx/type :fx/diagnose :reason :unsupported-cli-flag :verb v :flag fl}]}))
+    (common/hub-ok (common/bump-diag state :unsupported-cli-flag)
+                   {"ok" false "error" "unsupported-cli-flag" "verb" v "flag" fl
+                    "hint" (or (get cmd-map "hint")
+                               "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
+                   [{:fx/type :fx/diagnose :code :unsupported-cli-flag :reason :unsupported-cli-flag :verb v :flag fl}])))
 
 (def ^:private canonical-help-verbs
   ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"])
@@ -2008,23 +1975,22 @@
                                   (or (not (contains? all-reg-set f))
                                       (contains? active-set f))))
                            schema/known-command-flags)]
-    {:state state
-     :response (if-let [f (:public-help-fn opts)]
-                 (f)
-                 {"ok" true
-                  "help" true
-                  "usage" "bitecho-light-node <verb> [flags]  (run 'help <verb>' for per-verb usage, flags, and examples)"
-                  "verbs" canonical-help-verbs
-                  "onboarding_verbs" ["faucet-claim"]
-                  "modes" ["one-shot" "serve" "ctl" "wait" "mcp"]
-                  "flags" pub-flags})}))
+    (common/hub-ok state
+                   (if-let [f (:public-help-fn opts)]
+                     (f)
+                     {"ok" true
+                      "help" true
+                      "usage" "bitecho-light-node <verb> [flags]  (run 'help <verb>' for per-verb usage, flags, and examples)"
+                      "verbs" canonical-help-verbs
+                      "onboarding_verbs" ["faucet-claim"]
+                      "modes" ["one-shot" "serve" "ctl" "wait" "mcp"]
+                      "flags" pub-flags}))))
 
 (defn step-ops-hub
   "Pure canonical hub step reducer `(step-ops-hub slice event) -> [slice' canonical-fx]`.
-   Routes `:hub.ops/*` ops (or `:action` keywords via `:hub.ops/exec`) onto the extracted
-   ops/status/wait/protocols/puzzle/datalog/telemetry/vcs/peer-rpc hub functions and lifts
-   outcomes into the 10-family `:fx/*` algebra (`bitecho.fx/lift-result`), strictly scrubbing
-   secret keys via single-source `common/strip-secret-keys`."
+   Routes `:hub.ops/*` ops (or `:action` keywords via `:hub.ops/exec`) onto native `[state' fx]`
+   ops/status/wait/protocols/puzzle/datalog/telemetry/vcs/peer-rpc hub functions, strictly
+   scrubbing secret keys via single-source `common/strip-secret-keys`."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -2038,10 +2004,15 @@
         now-ms (:now-ms event)
         eff-opts (cond-> (or opts {})
                    (integer? now-ms) (assoc :now-ms (long now-ms)))
-        raw-res
+        res
         (case op
           :hub.ops/exec-status
           (exec-status st0 now-ms (:runtime-ctx eff-opts))
+
+          :hub.ops/exec-statusz
+          (common/hub-ok st0
+                         {"ok" true "cmd" "statusz" "prepared" true
+                          "http_url" (:http-url (prepare-statusz-query st0 cmd {}))})
 
           :hub.ops/exec-wait
           (exec-wait st0 cmd)
@@ -2065,7 +2036,7 @@
           (exec-vcs st0 cmd priv sub-id)
 
           :hub.ops/commit-vcs-write
-          (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event))
+          (fx/lift-result st0 (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event)))
 
           :hub.ops/exec-peer-rpc-send
           (exec-peer-rpc-send st0 cmd priv eff-opts)
@@ -2091,14 +2062,10 @@
           :hub.ops/exec-help
           (exec-help st0 eff-opts)
 
-          {:state st0
-           :effects [{:fx/type :fx/diagnose
-                      :code :unknown-ops-hub-op
-                      :op op}]})
-        safe-res (common/sanitize-hub-result raw-res priv)
-        [st1 lifted-fx] (fx/lift-result st0 safe-res)
-        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
+          [st0 [{:fx/type :fx/diagnose
+                 :code :unknown-ops-hub-op
+                 :op op}]])]
+    (common/finalize-native-hub-step st0 res priv op)))
 
 (def mount-ops-hub
   "Mounted ops/status/wait/protocols/puzzle/datalog/telemetry/vcs/peer-rpc hub reducer

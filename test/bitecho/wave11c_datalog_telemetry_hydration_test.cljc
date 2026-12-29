@@ -508,26 +508,28 @@
                    :archival-keyboxes {subnet-id {1 {:epoch-master-key mk1}}}
                    :telemetry-snapshot-store store
                    :diagnostics {}}
-          rec-res (ops/exec-telemetry-reconstruct
-                   base-st
-                   {"cmd" "telemetry-reconstruct"
-                    "subnet_id" subnet-id
-                    "head_cid" (:snapshot-cid snap)
-                    "reader_pubkey" (:pub-hex (:ed reader))
-                    "reader" reader
-                    "reader_entitlement" ent
-                    "archival_proof" arch-proof
-                    "skip_witness_verify" true
-                    "key_epoch" 1
-                    "max_snapshots" 10})
-          dl-res (ops/exec-datalog-query
-                  (:state rec-res)
-                  {"query" (pr-str {:find ['?n '?day '?obs '?stall]
-                                    :where [['?e :telemetry/kind :daily-rollup]
-                                            ['?e :telemetry/node-id '?n]
-                                            ['?e :telemetry/day-utc '?day]
-                                            ['?e :telemetry/observed-ms '?obs]
-                                            ['?e :telemetry/stall-ms '?stall]]})})
+          [rec-st rec-fx] (ops/exec-telemetry-reconstruct
+                           base-st
+                           {"cmd" "telemetry-reconstruct"
+                            "subnet_id" subnet-id
+                            "head_cid" (:snapshot-cid snap)
+                            "reader_pubkey" (:pub-hex (:ed reader))
+                            "reader" reader
+                            "reader_entitlement" ent
+                            "archival_proof" arch-proof
+                            "skip_witness_verify" true
+                            "key_epoch" 1
+                            "max_snapshots" 10})
+          rec-resp (:payload (first rec-fx))
+          [_ dl-fx] (ops/exec-datalog-query
+                     rec-st
+                     {"query" (pr-str {:find ['?n '?day '?obs '?stall]
+                                       :where [['?e :telemetry/kind :daily-rollup]
+                                               ['?e :telemetry/node-id '?n]
+                                               ['?e :telemetry/day-utc '?day]
+                                               ['?e :telemetry/observed-ms '?obs]
+                                               ['?e :telemetry/stall-ms '?stall]]})})
+          dl-resp (:payload (first dl-fx))
           ephem-h (ops/hydrate-telemetry-into-read-index
                    (assoc base-st :ephemeral-node? true)
                    subnet-id
@@ -535,13 +537,13 @@
                      :epoch-finalized 313214
                      :witness-epoch 313215
                      :digest digest}])
-          sla (read-index/query-telemetry-sla (get-in rec-res [:state :read-index])
+          sla (read-index/query-telemetry-sla (:read-index rec-st)
                                               {:node-id "ns1" :window-ms day-ms})
-          ri-str (pr-str (read-index/db->mode-b-datoms (get-in rec-res [:state :read-index :db]) 512))]
-      (is (true? (get-in rec-res [:response "ok"])) (pr-str (:response rec-res)))
-      (is (= 3 (get-in rec-res [:response "indexed_telemetry_count"])))
-      (is (true? (get-in dl-res [:response "ok"])) (pr-str (:response dl-res)))
-      (is (= [["ns1" "2026-12-21" 86400000 62000]] (get-in dl-res [:response "results"])))
+          ri-str (pr-str (read-index/db->mode-b-datoms (get-in rec-st [:read-index :db]) 512))]
+      (is (true? (get rec-resp "ok")) (pr-str rec-resp))
+      (is (= 3 (get rec-resp "indexed_telemetry_count")))
+      (is (true? (get dl-resp "ok")) (pr-str dl-resp))
+      (is (= [["ns1" "2026-12-21" 86400000 62000]] (get dl-resp "results")))
       (is (= 1 (:indexed-count (ops/hydrate-telemetry-into-read-index base-st subnet-id [{:snapshot-cid (:snapshot-cid snap) :epoch-finalized 313214 :witness-epoch 313215 :digest {:node-id "ns-extra"}}]))))
       (is (= 0 (:indexed-count ephem-h)))
       (is (nil? (:read-index (:state ephem-h))))

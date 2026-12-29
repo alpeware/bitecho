@@ -5325,7 +5325,7 @@
 (defn- route-and-commit-delivery!
   "Routes `out-envs`, commits delivery outcome via `hub-dispatch/commit-delivery-outcome`,
    updates `:light-state`/`:sessions`/`:chat-history`, emits diagnostics, persists, and notifies UI."
-  [na prep-res intent out-envs make-history-entry]
+  [na prep-res out-envs make-history-entry]
   (let [route-outcomes (mapv #(route-browser-envelope! na %) out-envs)
         mesh-ok? (boolean (some :mesh-submitted? route-outcomes))
         p2p-ok? (boolean (some :p2p-direct? route-outcomes))
@@ -5334,7 +5334,7 @@
         first-err (some :error route-outcomes)
         committed (hub-dispatch/commit-delivery-outcome
                    (:state prep-res)
-                   intent
+                   (hub-common/fx-fanout-intent (:effects prep-res))
                    {:mesh-submitted? mesh-ok?
                     :p2p-direct? p2p-ok?
                     :mesh-peers-targeted mesh-peers
@@ -5404,8 +5404,7 @@
                                   "now_ms" now-ms}
                            resolved-sid (assoc "session_id" resolved-sid))
                  prep-res (hub-session/prepare-send (:light-state node) cmd-map privkey)
-                 out-envs (:net-envelopes prep-res)
-                 intent (:fanout-intent prep-res)]
+                 out-envs (:net-envelopes prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
                  (swap! na assoc :light-state (:state prep-res))
@@ -5413,7 +5412,7 @@
                  (send-error-promise "sessionId" (or resolved-sid sid) (or (get-in prep-res [:response "error"]) "no-open-session-for-peer") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
-                      na prep-res intent out-envs
+                      na prep-res out-envs
                       (fn [curr cmd-ok? r]
                         {:timestamp (.toISOString (js/Date.))
                          :direction :outgoing
@@ -5528,15 +5527,14 @@
                                                       "now_ms" now-ms}
                                                      privkey
                                                      pqc-opts)
-                 out-envs (:net-envelopes prep-res)
-                 intent (:fanout-intent prep-res)]
+                 out-envs (:net-envelopes prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
                (do
                  (swap! na assoc :light-state (:state prep-res)) (persist-na! na) (notify-ui-listeners!)
                  (send-error-promise "subnetId" sub-id (or (get-in prep-res [:response "error"]) "broadcast-prepare-failed") true))
                (let [{:keys [ok? resp mesh-ok? p2p-ok? peers-targeted]}
                      (route-and-commit-delivery!
-                      na prep-res intent out-envs
+                      na prep-res out-envs
                       (fn [_ cmd-ok? r]
                         (let [out-sub (or (get r "subnet_id") sub-id)
                               out-msg-id (get r "msg_id")

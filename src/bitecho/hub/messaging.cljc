@@ -735,7 +735,7 @@
                              "session_id" session-id
                              "connected" false
                              "phase" "closed"}
-                  :p2p-close-peer close-peer
+                  :effects [(common/stream-close-fx close-peer)]
                   :net-envelopes []
                   :stdout-events [evt]})))))))))
 
@@ -1199,7 +1199,7 @@
                                                                         :ts-ms now-ms}))]
                          {:ok? true
                           :state new-state
-                          :fanout-intent intent
+                          :effects [(common/fanout-intent-fx intent)]
                           :response (cond-> {"ok" false
                                              "pending" true
                                              "status" "prepared"
@@ -1286,7 +1286,7 @@
                                                                     :ts-ms now-ms}))]
                      {:ok? true
                       :state new-state
-                      :fanout-intent intent
+                      :effects [(common/fanout-intent-fx intent)]
                       :response {"ok" false
                                  "pending" true
                                  "status" "prepared"
@@ -1550,7 +1550,7 @@
                            (cond-> {:state new-state
                                     :net-envelopes (if env [env] [])
                                     :stdout-events (if already-connected? [ans-evt] [evt ans-evt])}
-                             dial-effect (assoc :p2p-dial dial-effect)))
+                             dial-effect (assoc :effects [(common/stream-dial-fx dial-effect)])))
                          (let [p2p-entry (merge p2p-base
                                                 {:phase :offer-received
                                                  :connected? false
@@ -1670,8 +1670,7 @@
                                             (common/bump-diag :p2p-signal-deduped))]
                           {:state new-state
                            :net-envelopes []
-                           :stdout-events []
-                           :p2p-dial nil})
+                           :stdout-events []})
 
                         has-candidates?
                         (let [p2p-entry (merge p2p-base
@@ -1702,7 +1701,7 @@
                           {:state new-state
                            :net-envelopes []
                            :stdout-events [evt]
-                           :p2p-dial p2p-dial})
+                           :effects [(common/stream-dial-fx p2p-dial)]})
 
                         already-open?
                         (let [p2p-entry (assoc p2p-base
@@ -1724,8 +1723,7 @@
                                             (common/bump-diag :p2p-signal-deduped))]
                           {:state new-state
                            :net-envelopes []
-                           :stdout-events []
-                           :p2p-dial nil})
+                           :stdout-events []})
 
                         has-local-candidates?
                         (let [p2p-entry (merge p2p-base
@@ -1744,8 +1742,7 @@
                                             (common/bump-diag :p2p-answer-empty-candidates))]
                           {:state new-state
                            :net-envelopes []
-                           :stdout-events [evt]
-                           :p2p-dial nil})
+                           :stdout-events [evt]})
 
                         :else
                         (let [p2p-entry (merge p2p-base
@@ -1769,8 +1766,7 @@
                                            "reason" "p2p-dial-failed"}]
                           {:state new-state
                            :net-envelopes []
-                           :stdout-events [evt disconn-evt]
-                           :p2p-dial nil})))))))))))
+                           :stdout-events [evt disconn-evt]})))))))))))
     (catch #?(:clj Exception :cljs :default) _
       (let [diag-evt {"event" "p2p-signaling-rejected"
                       "type" (name (or (:type msg) :unknown))
@@ -2634,6 +2630,13 @@
             (cond-> (assoc clean :state (or (:state clean) st0))
               (not (contains? clean :response))
               (assoc :response (dissoc clean :state :effects :net-envelopes :stdout-events))))
+
+          :hub.msg/exec-broadcast
+          (let [prep (prepare-broadcast st0 cmd priv opts)]
+            (if-not (:ok? prep)
+              (dissoc prep :ok?)
+              (assoc (dissoc prep :ok?)
+                     :response (assoc (:response prep) "ok" true "pending_delivery" true))))
 
           :hub.msg/handle-wire-broadcast
           (handle-wire-broadcast st0 msg)

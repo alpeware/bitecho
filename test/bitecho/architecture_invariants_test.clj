@@ -46,8 +46,8 @@
   {:max-zero-caller-primitives 9
    :max-mutable-cells 308
    :max-effect-executors-broad 76
-   :max-legacy-effect-shapes 1518
-   :max-fx-op-pairs 139
+   :max-legacy-effect-shapes 1136
+   :max-fx-op-pairs 141
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 256

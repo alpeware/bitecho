@@ -125,7 +125,7 @@
          mismatch? (not= (.toLowerCase (.trim ^String outer-sub))
                          (.toLowerCase (.trim ^String inner-sub)))
          should-reject? (or mismatch? req-pqc? pin-present?)]
-     (and (= r-hub r-core)
+     (and (= r-hub (dissoc r-core :cache-effects))
           (if should-reject?
             (and (= 1 (get-in r-hub [:state :diagnostics :replication-rejected]))
                  (= 1 (get-in r-hub [:state :diagnostics :replication-pin-rejected])))

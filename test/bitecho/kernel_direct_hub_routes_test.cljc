@@ -251,7 +251,7 @@
                    :subnet-id "devnet.bitecho.org"
                    :now-ms 1797999999999})
           reply (first (filter #(= :light/command-result (:op %)) fx))
-          intent (get-in reply [:payload :extra :fanout-intent])]
+          intent (hub-common/fx-fanout-intent fx)]
       (is (true? (get-in reply [:payload :response "ok"])))
       (is (true? (get-in reply [:payload :response "pending_delivery"])))
       (is (= 0 (:ts-ms intent))
@@ -770,7 +770,7 @@
                       peer-pub (fressian/bytes->hex (:public peer-kp))
                       cmd {"name" alias-name "pubkey" peer-pub}
                       legacy-res (hub-dispatch/handle-command st0 (assoc cmd "cmd" "petname-set") priv)
-                      hub-res (hub-identity/exec-petname-set st0 cmd)
+                      hub-res (env2-h/native->compat (hub-identity/exec-petname-set st0 cmd))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/identity] st0)
                       k-res (kernel/step k0 [{:op :hub.identity/exec
                                               :genesis-cid test-genesis-cid
@@ -778,7 +778,7 @@
                                               :cmd cmd}])
                       k-state (get-in k-res [:state :durable :hub/identity])
                       k-diag (get-in k-res [:state :diagnostics])
-                      k-lookup (hub-identity/exec-petname-resolve k-state {"name" alias-name})]
+                      k-lookup (env2-h/native->compat (hub-identity/exec-petname-resolve k-state {"name" alias-name}))]
                   (and (= (:response legacy-res) (:response hub-res))
                        (= (:petnames (:state legacy-res)) (:petnames (:state hub-res)))
                        (= (:petnames (:state hub-res)) (:petnames k-state))
@@ -814,11 +814,11 @@
     (let [{st0 :state} (make-id-light-state)
           peer-kp (crypto/generate-keypair)
           peer-pub (fressian/bytes->hex (:public peer-kp))
-          st1 (:state (hub-identity/exec-petname-set st0 {"name" "alice" "pubkey" peer-pub}))
-          exp (hub-identity/exec-export-state st1)
+          st1 (first (hub-identity/exec-petname-set st0 {"name" "alice" "pubkey" peer-pub}))
+          exp (env2-h/native->compat (hub-identity/exec-export-state st1))
           resp (:response exp)
-          imp (hub-identity/exec-import-state st0 {"state_hex" (get resp "state_hex")
-                                                   "sha256" (get resp "sha256")})]
+          imp (env2-h/native->compat (hub-identity/exec-import-state st0 {"state_hex" (get resp "state_hex")
+                                                                          "sha256" (get resp "sha256")}))]
       (is (true? (get resp "ok")))
       (is (true? (get-in imp [:response "ok"])))
       (is (= (:petnames st1) (get-in imp [:state :petnames]))))))
@@ -977,11 +977,11 @@
          h-cmd {"cmd" "puzzle-hash" "puzzle_source" expr}
          s-cmd {"cmd" "status"}
          p-cmd {"cmd" "protocols"}
-         h-hub (hub-ops/exec-puzzle-hash st h-cmd)
+         h-hub (env2-h/native->compat (hub-ops/exec-puzzle-hash st h-cmd))
          h-core (hub-dispatch/handle-command st h-cmd nil)
-         s-hub (hub-ops/exec-status st)
+         s-hub (env2-h/native->compat (hub-ops/exec-status st))
          s-core (hub-dispatch/handle-command st s-cmd nil)
-         p-hub (hub-ops/exec-protocols st p-cmd)
+         p-hub (env2-h/native->compat (hub-ops/exec-protocols st p-cmd))
          p-core (hub-dispatch/handle-command st p-cmd nil)]
      (and (= (:response h-hub) (:response h-core))
           (= (strip-legacy-diag (:response s-hub)) (strip-legacy-diag (:response s-core)))
@@ -1144,7 +1144,7 @@
 
   (testing "exec-verify-subnet-anchor fails closed when anchor is missing"
     (let [{st0 :state} (make-airgap-light-state)
-          res (hub-airgap/exec-verify-subnet-anchor st0 {"subnet_id" "bitecho.org/child"} "bitecho.org/child")]
+          res (env2-h/native->compat (hub-airgap/exec-verify-subnet-anchor st0 {"subnet_id" "bitecho.org/child"} "bitecho.org/child"))]
       (is (false? (get-in res [:response "ok"])))
       (is (= "anchor-not-found" (get-in res [:response "error"]))))))
 
@@ -1223,15 +1223,16 @@
 
 (deftest ^:fast hub-airgap-exec-export-send-nil-env-guard-test
   (testing "Prism 160 L2: exec-export-send tolerates empty :net-envelopes without throwing"
-    (let [res (hub-airgap/exec-export-send
-               {}
-               {"cmd" "export-send"}
-               nil
-               {:exec-send (fn [st _ _]
-                             {:state st
-                              :response {"ok" true}
-                              :net-envelopes []
-                              :stdout-events []})})]
+    (let [res (env2-h/native->compat
+               (hub-airgap/exec-export-send
+                {}
+                {"cmd" "export-send"}
+                nil
+                {:exec-send (fn [st _ _]
+                              {:state st
+                               :response {"ok" true}
+                               :net-envelopes []
+                               :stdout-events []})}))]
       (is (true? (get-in res [:response "ok"])))
       (is (not (contains? (:response res) "envelope_hex"))))))
 
@@ -1677,7 +1678,7 @@
                       a-st (make-econ-light-state alice {:balance 50000 :epoch 60})
                       b-st (make-econ-light-state bob {:balance 1000 :epoch 60})
                       cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" amount}
-                      hub-tx (hub-econ/exec-transfer a-st cmd (:privkey alice))
+                      hub-tx (env2-h/native->compat (hub-econ/exec-transfer a-st cmd (:privkey alice)))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] a-st)
                       k-tx (kernel/step k0 [{:op :hub.economy/exec
                                              :genesis-cid test-genesis-cid
@@ -1725,11 +1726,11 @@
     (let [alice (env2-h/make-spki-identity "s6-5b-read-a")
           st0 (make-econ-light-state alice)
           vs-leg (hub-dispatch/handle-command st0 {"cmd" "vault-status"} (:privkey alice))
-          vs-hub (hub-econ/exec-vault-status st0 {"cmd" "vault-status"})
+          vs-hub (env2-h/native->compat (hub-econ/exec-vault-status st0 {"cmd" "vault-status"}))
           es-leg (hub-dispatch/handle-command st0 {"cmd" "escrows"} (:privkey alice))
-          es-hub (hub-econ/exec-escrows st0 {"cmd" "escrows"})
+          es-hub (env2-h/native->compat (hub-econ/exec-escrows st0 {"cmd" "escrows"}))
           sd-leg (hub-dispatch/handle-command st0 {"cmd" "spend-dac-list"} (:privkey alice))
-          sd-hub (hub-econ/exec-spend-dac-list st0 {"cmd" "spend-dac-list"})]
+          sd-hub (env2-h/native->compat (hub-econ/exec-spend-dac-list st0 {"cmd" "spend-dac-list"}))]
       (is (= (:response vs-leg) (:response vs-hub)))
       (is (= (:response es-leg) (:response es-hub)))
       (is (= (:response sd-leg) (:response sd-hub))))))
@@ -9120,3 +9121,96 @@
                        (= pk1 (:sender vote-net))
                        (not (contains? vote-net :fx/type))
                        (not (contains? vote-net :op))))))
+
+(defspec ^{:doc "BIP-061 Wave 3B (Strict TDD): All 11 previously bypassed hub verbs route through kernel/step-one with canonical :fx/* effects (:fx/cas, :fx/stream, :fx/send), zero :extra keys on :light/command-result, zero :unknown-effect-kind, and the 5 migrated hubs (economy, identity, ops, airgap, sync) return native [state fx]."}
+  prop-wave3b-all-11-verbs-canonical-fx-and-5-hubs-native 30
+  (prop/for-all [text (gen/not-empty gen/string-alphanumeric)
+                 verb (gen/elements ["storage-put" "artifact-put" "p2p-channel-state" "broadcast"
+                                     "faucet-claim" "statusz" "offer" "offer-accept" "offer-invalid"
+                                     "send" "p2p-answer" "import-poll" "import"])]
+                (let [{:keys [state privkey]} (fresh-light-state)
+                      peer (fresh-light-state)
+                      sid "sid-wave3b-1"
+                      st-with-sess (-> state
+                                       (assoc-in [:sessions sid]
+                                                 {:session-id sid
+                                                  :peer (:pubkey peer)
+                                                  :state "open"
+                                                  :phase :open
+                                                  :send-seq 0
+                                                  :recv-seq 0
+                                                  :shared-key (crypto/sha256 (fressian/utf8->bytes "k3b"))
+                                                  :tx-key (crypto/sha256 (fressian/utf8->bytes "tx3b"))
+                                                  :rx-key (crypto/sha256 (fressian/utf8->bytes "rx3b"))
+                                                  :p2p {:phase :open
+                                                        :connected? true
+                                                        :generation 1
+                                                        :transport "tcp"
+                                                        :local-candidates ["tcp://127.0.0.1:9001"]
+                                                        :remote-candidates ["tcp://127.0.0.1:9002"]}})
+                                       (assoc-in [:pending-offers sid]
+                                                 {:session-id sid
+                                                  :peer (:pubkey peer)
+                                                  :subnet-id "devnet.bitecho.org"}))
+                      k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
+                      cmd (case verb
+                            "storage-put" {"cmd" "storage-put" "path" (str "notes/" text) "text" text "local_only" true "burn" 0}
+                            "artifact-put" {"cmd" "artifact-put" "path" (str "art/" text) "text" text "burn" 0}
+                            "p2p-channel-state" {"cmd" "p2p-channel-state" "session_id" sid "connected" false "error" "closed"}
+                            "broadcast" {"cmd" "broadcast" "text" text "burn" 100}
+                            "faucet-claim" {"cmd" "faucet-claim" "bootstrap" "https://ns1.bitecho.org"}
+                            "statusz" {"cmd" "statusz" "bootstrap" "https://ns1.bitecho.org"}
+                            "offer" {"cmd" "offer" "to" (:pubkey peer) "burn" 0}
+                            "offer-accept" {"cmd" "offer" "action" "accept" "session_id" "missing-sid"}
+                            "offer-invalid" {"cmd" "offer" "action" "bogus-3b" "to" (:pubkey peer)}
+                            "send" {"cmd" "send" "session_id" sid "text" text "burn" 0}
+                            "p2p-answer" {"cmd" "p2p-answer" "session_id" sid "transport" "tcp"
+                                          "candidates" ["tcp://127.0.0.1:9001"]
+                                          "force_dial" true "burn" 0}
+                            "import-poll" {"cmd" "import-poll" "data" "[]"}
+                            "import" {"cmd" "import" "hex" ""})
+                      [_k1 kfx] (kernel-light-cmd k0 st-with-sess cmd privkey {})
+                      reply-fx (first (filter #(and (= :fx/emit (:fx/type %))
+                                                    (= :light/command-result (:op %)))
+                                              kfx))
+                      payload (:payload reply-fx)
+                      expected-fx?
+                      (case verb
+                        ("storage-put" "artifact-put")
+                        (boolean (some #(= :fx/cas (:fx/type %)) kfx))
+                        "p2p-channel-state"
+                        (boolean (some #(and (= :fx/stream (:fx/type %))
+                                             (= :close (:op %))
+                                             (= sid (:session-id %)))
+                                       kfx))
+                        ("broadcast" "send")
+                        (boolean (some #(and (= :fx/send (:fx/type %))
+                                             (= :fanout-intent (:op %))
+                                             (map? (:intent %)))
+                                       kfx))
+                        "p2p-answer"
+                        (boolean (some #(and (= :fx/stream (:fx/type %))
+                                             (= :p2p-dial (:op %))
+                                             (map? (:dial %)))
+                                       kfx))
+                        true)
+                      native-checks?
+                      (every? (fn [r]
+                                (and (vector? r)
+                                     (= 2 (count r))
+                                     (map? (first r))
+                                     (vector? (second r))
+                                     (every? #(contains? fx/effect-families (:fx/type %)) (second r))))
+                              [(hub-econ/exec-vault-status state {})
+                               (hub-identity/exec-identity state)
+                               (hub-ops/exec-discover state)
+                               (hub-airgap/exec-export-poll state {} privkey nil)
+                               (hub-sync/exec-sync-account state {})])]
+                  (and (some? reply-fx)
+                       (not (contains? payload :extra))
+                       (every? #(contains? fx/effect-families (:fx/type %)) kfx)
+                       (not-any? #(and (= :fx/diagnose (:fx/type %))
+                                       (= :unknown-effect-kind (:code %)))
+                                 kfx)
+                       expected-fx?
+                       native-checks?))))

@@ -142,6 +142,11 @@
              "signature" sig-hex}
       (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))))
 
+(defn- extract-wire-dials
+  [w-res]
+  (or (seq (common/fx-p2p-dials (:effects w-res)))
+      (when-let [d (:p2p-dial w-res)] [d])))
+
 (defn exec-import-poll
   "Pure reducer for import-poll. Ingests raw poll JSON, chunked lines, or hex envelopes.
    Passes each envelope through handle-wire-payload, updates :last-relay-seq and :last-broadcast-seq,
@@ -157,20 +162,16 @@
          payloads (parse-poll-payloads raw-data)]
      (cond
        (and (map? payloads) (false? (:ok? payloads)))
-       {:state (common/bump-diag state :chunk-checksum-mismatch)
-        :response {"ok" false "error" (:error payloads) "expected" (:expected payloads) "actual" (:actual payloads) "line" (:line payloads)}
-        :net-envelopes []
-        :stdout-events [{"event" "chunk-checksum-mismatch" "error" (:error payloads) "expected" (:expected payloads) "actual" (:actual payloads)}]}
+       (common/hub-ok (common/bump-diag state :chunk-checksum-mismatch)
+                      {"ok" false "error" (:error payloads) "expected" (:expected payloads) "actual" (:actual payloads) "line" (:line payloads)}
+                      [(common/stdout-fx {"event" "chunk-checksum-mismatch" "error" (:error payloads) "expected" (:expected payloads) "actual" (:actual payloads)})])
 
        (empty? payloads)
-       {:state state
-        :response {"ok" false "error" "empty-or-invalid-poll-data"}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "empty-or-invalid-poll-data"})
 
        :else
-       (let [init-res {:state state :stdout-events [] :net-envelopes []
-                       :p2p-dials []
+       (let [init-res {:state state :events [] :envelopes []
+                       :dials []
                        :max-relay-seq (long (or (:last-relay-seq state) 0))
                        :max-bseq (long (or (:last-broadcast-seq state) 0))
                        :count 0}
@@ -179,16 +180,17 @@
                                      bs (try (basalt/hex->bytes h) (catch #?(:clj Exception :cljs :default) _ nil))]
                                  (if-not bs
                                    acc
-                                   (let [w-res (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) {:state (:state acc) :stdout-events [] :net-envelopes []})]
+                                   (let [w-res (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) {:state (:state acc)})
+                                         w-dials (extract-wire-dials w-res)]
                                      (cond-> (-> acc
                                                  (assoc :state (:state w-res))
-                                                 (update :stdout-events into (:stdout-events w-res))
-                                                 (update :net-envelopes into (:net-envelopes w-res))
+                                                 (update :events into (:stdout-events w-res))
+                                                 (update :envelopes into (:net-envelopes w-res))
                                                  (update :max-relay-seq max (:relay-seq item))
                                                  (update :max-bseq max (:broadcast-seq item))
                                                  (update :count inc))
-                                       (:p2p-dial w-res)
-                                       (update :p2p-dials conj (:p2p-dial w-res)))))))
+                                       (seq w-dials)
+                                       (update :dials into w-dials))))))
                              init-res
                              payloads)
              max-relay-seq (:max-relay-seq reduced)
@@ -202,27 +204,28 @@
                        (build-ack-request-map (:pubkey state) privkey-bytes
                                               max-relay-seq
                                               (:max-bseq reduced)
-                                              nil))]
-         (cond-> {:state new-st
-                  :response (cond-> {"ok" true
-                                     "imported_count" (:count reduced)
-                                     "last_relay_seq" max-relay-seq
-                                     "last_broadcast_seq" (:max-bseq reduced)
-                                     "events" (:stdout-events reduced)}
-                              ack-req (assoc "ack_request" ack-req))
-                  :net-envelopes (:net-envelopes reduced)
-                  :stdout-events (:stdout-events reduced)}
-           ack-skipped?
-           (assoc :effects [{:fx/type :fx/diagnose
-                             :reason :keystore-locked-ack-skipped
-                             :max-relay-seq max-relay-seq}])
-           (seq (:p2p-dials reduced))
-           (assoc :p2p-dial (last (:p2p-dials reduced))
-                  :p2p-dials (:p2p-dials reduced))))))))
+                                              nil))
+             extra-fx (cond-> (into (mapv common/send-fx (:envelopes reduced))
+                                    (map common/stdout-fx (:events reduced)))
+                        ack-skipped?
+                        (conj {:fx/type :fx/diagnose
+                               :code :keystore-locked-ack-skipped
+                               :reason :keystore-locked-ack-skipped
+                               :max-relay-seq max-relay-seq})
+                        (seq (:dials reduced))
+                        (into (map common/stream-dial-fx (:dials reduced))))]
+         (common/hub-ok new-st
+                        (cond-> {"ok" true
+                                 "imported_count" (:count reduced)
+                                 "last_relay_seq" max-relay-seq
+                                 "last_broadcast_seq" (:max-bseq reduced)
+                                 "events" (:events reduced)}
+                          ack-req (assoc "ack_request" ack-req))
+                        extra-fx))))))
 
 (defn exec-import
   "Pure reducer for import. Ingests a hex envelope string (or chunked lines),
-   passes it through handle-wire-payload, and returns resulting state and events."
+   passes it through handle-wire-payload, and returns native `[state fx]`."
   ([state cmd-map privkey-bytes]
    (exec-import state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
@@ -232,28 +235,25 @@
                      (get cmd-map "text") (:text cmd-map))
          v-res (verify-and-strip-chunk-prefixes raw-hex)]
      (if-not (:ok? v-res)
-       {:state (common/bump-diag state :chunk-checksum-mismatch)
-        :response {"ok" false "error" (:error v-res) "expected" (:expected v-res) "actual" (:actual v-res) "line" (:line v-res)}
-        :net-envelopes []
-        :stdout-events [{"event" "chunk-checksum-mismatch" "error" (:error v-res) "expected" (:expected v-res) "actual" (:actual v-res)}]}
+       (common/hub-ok (common/bump-diag state :chunk-checksum-mismatch)
+                      {"ok" false "error" (:error v-res) "expected" (:expected v-res) "actual" (:actual v-res) "line" (:line v-res)}
+                      [(common/stdout-fx {"event" "chunk-checksum-mismatch" "error" (:error v-res) "expected" (:expected v-res) "actual" (:actual v-res)})])
        (let [clean-hex (:hex v-res)
              bs (try (basalt/hex->bytes clean-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
          (if (or (nil? bs) (zero? (fressian/count-bytes bs)))
-           {:state state
-            :response {"ok" false "error" "invalid-hex-envelope"}
-            :net-envelopes []
-            :stdout-events []}
-           (let [w-res (if (fn? wire-fn) (wire-fn state bs privkey-bytes) {:state state :stdout-events [] :net-envelopes []})
-                 events (:stdout-events w-res)]
-             (cond-> {:state (:state w-res)
-                      :response {"ok" true
-                                 "envelope_processed" true
-                                 "events" events}
-                      :net-envelopes (:net-envelopes w-res)
-                      :stdout-events events}
-               (:p2p-dial w-res)
-               (assoc :p2p-dial (:p2p-dial w-res)
-                      :p2p-dials [(:p2p-dial w-res)])))))))))
+           (common/hub-ok state {"ok" false "error" "invalid-hex-envelope"})
+           (let [w-res (if (fn? wire-fn) (wire-fn state bs privkey-bytes) {:state state})
+                 events (vec (or (:stdout-events w-res) []))
+                 w-dials (extract-wire-dials w-res)
+                 extra-fx (cond-> (into (mapv common/send-fx (or (:net-envelopes w-res) []))
+                                        (map common/stdout-fx events))
+                            (seq w-dials)
+                            (into (map common/stream-dial-fx w-dials)))]
+             (common/hub-ok (:state w-res)
+                            {"ok" true
+                             "envelope_processed" true
+                             "events" events}
+                            extra-fx))))))))
 
 (defn exec-export-poll
   "Pure helper for export-poll. Generates a signed Proof-of-Possession poll request map."
@@ -284,11 +284,7 @@
               "timestamp_ms" ts
               "nonce" nonce
               "signature" sig-hex}]
-     {:state state
-      :response {"ok" true
-                 "poll_request" req}
-      :net-envelopes []
-      :stdout-events []})))
+     (common/hub-ok state {"ok" true "poll_request" req}))))
 
 (defn exec-ack
   "Pure helper for ack. If session target is provided, emits a session-ack envelope for that session.
@@ -307,33 +303,23 @@
        (let [resolved-sid (when (fn? resolve-fn) (resolve-fn state cmd-map :open))]
          (cond
            (and (map? resolved-sid) (false? (:ok? resolved-sid)))
-           {:state state
-            :response {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)}
-            :net-envelopes []
-            :stdout-events []}
+           (common/hub-ok state {"ok" false "error" (:error resolved-sid) "matches" (:matches resolved-sid)})
 
            (nil? resolved-sid)
-           {:state state
-            :response {"ok" false "error" "session-not-open"}
-            :net-envelopes []
-            :stdout-events []}
+           (common/hub-ok state {"ok" false "error" "session-not-open"})
 
            :else
            (let [sid resolved-sid
                  session (get-in state [:sessions sid])]
              (if-not (and session (= "open" (:state session)))
-               {:state state
-                :response {"ok" false "error" "session-not-open"}
-                :net-envelopes []
-                :stdout-events []}
+               (common/hub-ok state {"ok" false "error" "session-not-open"})
                (let [contig (long (or (:contiguous-rx-seq session) 0))
                      msg-seq (long (or (get cmd-map "seq") (:seq cmd-map) contig))
                      seen-seqs (vec (sort (or (:seen (:replay-window session)) [])))
                      env (when (fn? ack-env-fn) (ack-env-fn state sid (:peer session) contig msg-seq seen-seqs privkey-bytes))]
-                 {:state state
-                  :response {"ok" true "session_id" sid "ack_seq" contig "acked_seq" msg-seq}
-                  :net-envelopes (if env [env] [])
-                  :stdout-events []})))))
+                 (common/hub-ok state
+                                {"ok" true "session_id" sid "ack_seq" contig "acked_seq" msg-seq}
+                                (when env [(common/send-fx env)])))))))
        (let [up-to-seq (long (or (get cmd-map "up_to_seq") (get cmd-map "up-to-seq")
                                  (get cmd-map "seq") (:seq cmd-map)
                                  (:up_to_seq cmd-map) (:up-to-seq cmd-map) 0))
@@ -344,30 +330,32 @@
                               (get cmd-map "timestamp_ms") (get cmd-map "timestamp-ms")
                               (:epoch state 0)))
              ack-req (build-ack-request-map (:pubkey state) privkey-bytes up-to-seq up-to-bseq now-ms)]
-         {:state state
-          :response {"ok" true
-                     "ack_request" ack-req}
-          :net-envelopes []
-          :stdout-events []})))))
+         (common/hub-ok state {"ok" true "ack_request" ack-req}))))))
 
 (defn- attach-env-hex
-  [res pick-fn include-all?]
-  (if-not (get-in res [:response "ok"])
-    res
-    (let [envs (:net-envelopes res)
-          env (pick-fn envs)
-          env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))
-          hexes (when include-all? (mapv #(basalt/bytes->hex (fressian/encode-canonical %)) envs))]
-      (assoc res :response (cond-> (:response res)
-                             env-hex (assoc "envelope_hex" env-hex)
-                             (seq hexes) (assoc "envelopes_hex" hexes))))))
+  [[st fx] pick-fn include-all?]
+  (let [reply-payload (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) fx)]
+    (if-not (get reply-payload "ok")
+      [st fx]
+      (let [envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) fx)
+            env (pick-fn envs)
+            env-hex (when env (basalt/bytes->hex (fressian/encode-canonical env)))
+            hexes (when include-all? (mapv #(basalt/bytes->hex (fressian/encode-canonical %)) envs))
+            new-payload (cond-> reply-payload
+                          env-hex (assoc "envelope_hex" env-hex)
+                          (seq hexes) (assoc "envelopes_hex" hexes))]
+        [st (mapv (fn [f]
+                    (if (and (= :fx/emit (:fx/type f)) (= :reply (:channel f)))
+                      (assoc f :payload new-payload)
+                      f))
+                  fx)]))))
 
 (defn- delegate-export
   [state cmd-map privkey-bytes opts fn-key missing-err pick-fn include-all?]
   (let [f (get opts fn-key)
         res (if (fn? f)
-              (f state cmd-map privkey-bytes)
-              {:state state :response {"ok" false "error" missing-err} :net-envelopes [] :stdout-events []})]
+              (fx/lift-result state (f state cmd-map privkey-bytes))
+              (common/hub-ok state {"ok" false "error" missing-err}))]
     (attach-env-hex res pick-fn include-all?)))
 
 (defn exec-export-ack
@@ -524,31 +512,32 @@
        (contains? (:subnets state) sub-id)
        (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
                        (:dac state) (assoc :dac (:dac state)))
-             res (if (fn? mux-fn) (mux-fn state sub-id anc-cmd privkey-bytes) {:mux state :response {"ok" false "error" "missing-multiplex-fn"} :effects [] :net-envelopes [] :stdout-events []})
+             res (when (fn? mux-fn) (mux-fn state sub-id anc-cmd privkey-bytes))
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))
-             next-mux (store-anchor-in-parent-subnet (:mux res) (:effects res) (get-in res [:response "anchor"]))]
-         {:state next-mux
-          :response (:response res)
-          :effects (or (:effects res) [])
-          :net-envelopes (into (vec (or (:net-envelopes res) [])) anchor-envs)
-          :stdout-events (or (:stdout-events res) [])})
+             next-mux (if res
+                        (store-anchor-in-parent-subnet (:mux res) (:effects res) (get-in res [:response "anchor"]))
+                        state)
+             resp (if res (:response res) {"ok" false "error" "missing-multiplex-fn"})
+             extra-fx (into (into (mapv common/send-fx (concat (:net-envelopes res) anchor-envs))
+                                  (map common/stdout-fx (or (:stdout-events res) [])))
+                            (fx/normalize-effects (:effects res)))]
+         (common/hub-ok next-mux resp extra-fx))
 
        (:bitecho.subnet/unified? state)
        (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
                        (:dac state) (assoc :dac (:dac state)))
              res (core-subnet/reduce-subnet state anc-cmd)
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))]
-         {:state (:state res)
-          :response (if (:applied? res)
-                      (cond-> {"ok" true "subnet" (:subnet/id (:policy state))}
-                        (:anchor res) (assoc "anchor" (:anchor res)))
-                      {"ok" false "error" (str (:error res))})
-          :effects (or (:effects res) [])
-          :net-envelopes anchor-envs
-          :stdout-events []})
+         (common/hub-ok (:state res)
+                        (if (:applied? res)
+                          (cond-> {"ok" true "subnet" (:subnet/id (:policy state))}
+                            (:anchor res) (assoc "anchor" (:anchor res)))
+                          {"ok" false "error" (str (:error res))})
+                        (into (mapv common/send-fx anchor-envs)
+                              (fx/normalize-effects (:effects res)))))
 
        :else
-       {:state state :response {"ok" false "error" "subnet-not-found" "subnet" sub-id} :net-envelopes [] :stdout-events []}))))
+       (common/hub-ok state {"ok" false "error" "subnet-not-found" "subnet" sub-id})))))
 
 (defn exec-epoch-tick
   "Advances epoch governance upgrades and optional subnet anchoring ticks."
@@ -566,32 +555,29 @@
                    (ensure-light-node-subnet-mux sub-id privkey-bytes))]
      (cond
        (contains? (:subnets state) sub-id)
-       (let [res (if (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) privkey-bytes) {:mux state :response {"ok" true "epoch" target-ep "unchanged" true} :effects [] :net-envelopes [] :stdout-events []})
+       (let [res (when (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) privkey-bytes))
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))
-             mux-st (assoc (:mux res) :governance gov-st)]
-         {:state (if explicit-ep (assoc mux-st :epoch target-ep) mux-st)
-          :response (:response res)
-          :effects (or (:effects res) [])
-          :net-envelopes (into (vec (or (:net-envelopes res) [])) anchor-envs)
-          :stdout-events (or (:stdout-events res) [])})
+             mux-st (assoc (if res (:mux res) state) :governance gov-st)
+             resp (if res (:response res) {"ok" true "epoch" target-ep "unchanged" true})
+             extra-fx (into (into (mapv common/send-fx (concat (:net-envelopes res) anchor-envs))
+                                  (map common/stdout-fx (or (:stdout-events res) [])))
+                            (fx/normalize-effects (:effects res)))]
+         (common/hub-ok (if explicit-ep (assoc mux-st :epoch target-ep) mux-st) resp extra-fx))
 
        (:bitecho.subnet/unified? state)
        (let [res (core-subnet/reduce-subnet state (assoc effective-map :type :epoch-tick))
              anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))]
-         {:state (assoc (:state res) :governance gov-st)
-          :response (if (:applied? res)
-                      (cond-> {"ok" true "subnet" (:subnet/id (:policy state))}
-                        (:anchor res) (assoc "anchor" (:anchor res)))
-                      {"ok" true "subnet" (:subnet/id (:policy state)) "unchanged" true})
-          :effects (or (:effects res) [])
-          :net-envelopes anchor-envs
-          :stdout-events []})
+         (common/hub-ok (assoc (:state res) :governance gov-st)
+                        (if (:applied? res)
+                          (cond-> {"ok" true "subnet" (:subnet/id (:policy state))}
+                            (:anchor res) (assoc "anchor" (:anchor res)))
+                          {"ok" true "subnet" (:subnet/id (:policy state)) "unchanged" true})
+                        (into (mapv common/send-fx anchor-envs)
+                              (fx/normalize-effects (:effects res)))))
 
        :else
-       {:state (assoc state :epoch target-ep :governance gov-st)
-        :response {"ok" true "epoch" target-ep}
-        :net-envelopes []
-        :stdout-events []}))))
+       (common/hub-ok (assoc state :epoch target-ep :governance gov-st)
+                      {"ok" true "epoch" target-ep})))))
 
 (defn exec-verify-subnet-anchor
   "Verifies a child subnet anchor pointer and blob against parent subnet context."
@@ -639,20 +625,15 @@
                                         :principal {:type :pubkey :pubkey (:pointer/authority ptr)}}]})
                          {}))]
     (if (and (nil? explicit-ptr) (nil? ptr))
-      {:state state
-       :response {"ok" false
-                  "error" "anchor-not-found"
-                  "child_subnet" child-sid
-                  "parent_subnet" parent-sid}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false
+                            "error" "anchor-not-found"
+                            "child_subnet" child-sid
+                            "parent_subnet" parent-sid})
       (let [res (core-subnet/verify-subnet-anchor ptr blob parent-ctx prev-anchor)]
-        {:state state
-         :response (if (:ok? res)
-                     {"ok" true "verified" true "child_subnet" (:child-subnet res) "merkle_root" (:merkle-root res) "child_epoch" (:child-epoch res) "anchor_seq" (:anchor-seq res)}
-                     {"ok" false "error" (str (:error res))})
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok state
+                       (if (:ok? res)
+                         {"ok" true "verified" true "child_subnet" (:child-subnet res) "merkle_root" (:merkle-root res) "child_epoch" (:child-epoch res) "anchor_seq" (:anchor-seq res)}
+                         {"ok" false "error" (str (:error res))}))))))
 
 ;; =============================================================================
 ;; BIP-059-S6-5f: Canonical Hub Step Reducer & `fx/mount`
@@ -660,9 +641,8 @@
 
 (defn step-airgap-hub
   "Pure canonical hub step reducer `(step-airgap-hub slice event) -> [slice' canonical-fx]`.
-   Routes `:hub.airgap/*` ops (or `:action` keywords via `:hub.airgap/exec`) onto the
-   extracted air-gap/chunk/poll/ack/subnet-anchor hub functions and lifts outcomes into
-   the 10-family `:fx/*` algebra (`bitecho.fx/lift-result`), recursively scrubbing secret keys."
+   Routes `:hub.airgap/*` ops (or `:action` keywords via `:hub.airgap/exec`) onto native
+   `[state' fx]` air-gap/chunk/poll/ack/subnet-anchor hub functions, recursively scrubbing secret keys."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -673,7 +653,7 @@
         priv (:privkey-bytes event)
         opts (:opts event)
         sub-id (or (:subnet-id event) (:subnet-id st0))
-        raw-res
+        res
         (case op
           :hub.airgap/exec-import-poll
           (exec-import-poll st0 cmd priv opts)
@@ -714,14 +694,10 @@
           :hub.airgap/exec-verify-subnet-anchor
           (exec-verify-subnet-anchor st0 cmd sub-id)
 
-          {:state st0
-           :effects [{:fx/type :fx/diagnose
-                      :code :unknown-airgap-hub-op
-                      :op op}]})
-        safe-res (common/sanitize-hub-result raw-res priv)
-        [st1 lifted-fx] (fx/lift-result st0 safe-res)
-        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
+          [st0 [{:fx/type :fx/diagnose
+                 :code :unknown-airgap-hub-op
+                 :op op}]])]
+    (common/finalize-native-hub-step st0 res priv op)))
 
 (def mount-airgap-hub
   "Mounted air-gap transport & subnet-anchor hub reducer at `[:durable :hub/airgap]` via `bitecho.fx/mount`."

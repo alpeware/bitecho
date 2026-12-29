@@ -55,13 +55,14 @@
   (long (or (common/parse-long-safe (some #(get m %) ks) nil) default)))
 
 (defn- ok-reply
-  ([state resp] {:state state :response resp :net-envelopes [] :stdout-events []})
-  ([state resp envs] {:state state :response resp :net-envelopes envs :stdout-events []}))
+  ([state resp] (common/hub-ok state resp))
+  ([state resp envs] (common/hub-ok state resp (map common/send-fx envs))))
 
 (defn- diag-err-reply
   [state diag-k err-str resp-extra diag-extra]
-  (assoc (ok-reply (common/bump-diag state diag-k) (merge {"ok" false "error" err-str} resp-extra))
-         :effects [(merge {:fx/type :fx/diagnose :reason diag-k} diag-extra)]))
+  (common/hub-ok (common/bump-diag state diag-k)
+                 (merge {"ok" false "error" err-str} resp-extra)
+                 [(merge {:fx/type :fx/diagnose :code diag-k :reason diag-k} diag-extra)]))
 
 (defn- err-reply
   ([state err] (ok-reply state {"ok" false "error" err}))
@@ -873,10 +874,12 @@
                              [s]))
          sync-fn (or (:sync-account-fn opts) hub-sync/exec-sync-account)]
      (if (and raw-snapshots (fn? sync-fn))
-       (let [sync-res (sync-fn state cmd-map)]
-         (if (get-in sync-res [:response "ok"])
-           (exec-escrows (:state sync-res) (dissoc cmd-map "snapshots" :snapshots "snapshot" :snapshot) opts)
-           sync-res))
+       (let [sync-res (sync-fn state cmd-map)
+             [sync-st sync-fx] (if (vector? sync-res) sync-res [(:state sync-res) (second (fx/lift-result state sync-res))])
+             sync-resp (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) sync-fx)]
+         (if (get sync-resp "ok")
+           (exec-escrows sync-st (dissoc cmd-map "snapshots" :snapshots "snapshot" :snapshot) opts)
+           [sync-st sync-fx]))
        (let [enriched (mapv (fn [[eid esc]]
                               (let [payer (:payer esc)
                                     receiver (:receiver esc)
@@ -1411,8 +1414,8 @@
                 st' (cond-> (assoc st-d :grant-revocations rev-st
                                    :revoked-dacs (conj (set (:revoked-dacs state)) gid))
                       (= aid gid) (assoc :dac nil))]
-            (assoc (ok-reply st' {"ok" true "revoked" true "status" (name status) "grant_id" gid}) :effects fxs))
-          (assoc (err-reply st-d (name (or error :invalid-grant-revocation))) :effects fxs)))
+            (common/hub-ok st' {"ok" true "revoked" true "status" (name status) "grant_id" gid} fxs))
+          (common/hub-ok st-d {"ok" false "error" (name (or error :invalid-grant-revocation))} fxs)))
       (let [{:keys [anchor-pubkey dac-id]} (normalize-wire-map raw-rev)
             aid (cmd-get attached :dac-id "dac_id" "dac-id")
             a-anc (cmd-get attached :anchor-pubkey "anchor_pubkey" "anchor-pubkey")
@@ -1469,36 +1472,33 @@
                         (catch #?(:clj Exception :cljs :default) _ false))))]
     (cond
       replay?
-      {:state (common/bump-diag state :network-replay-rejected)
-       :net-envelopes []
-       :stdout-events [{"event" "diagnostic" "reason" "network-replay-rejected"
-                        "expected_network_uri" expected-net-uri "actual_network_uri" tf-nu}]}
+      [(common/bump-diag state :network-replay-rejected)
+       [(common/stdout-fx {"event" "diagnostic" "reason" "network-replay-rejected"
+                           "expected_network_uri" expected-net-uri "actual_network_uri" tf-nu})]]
 
       (not for-me?)
-      {:state state :net-envelopes [] :stdout-events []}
+      [state []]
 
       (not valid-sig?)
-      {:state (common/bump-diag state :invalid-transfer-dropped)
-       :net-envelopes []
-       :stdout-events [{"event" "diagnostic" "reason" "invalid-transfer-signature"}]}
+      [(common/bump-diag state :invalid-transfer-dropped)
+       [(common/stdout-fx {"event" "diagnostic" "reason" "invalid-transfer-signature"})]]
 
       :else
       (let [tx-id (account/transfer-hash tf)]
         (if (contains? (set (:credited-tx-ids state)) tx-id)
-          {:state state :net-envelopes [] :stdout-events []}
+          [state []]
           (let [amt (:amount tf)
                 evt {"event" "transfer-received" "tx_id" tx-id "from" (:sender tf)
                      "to" (:receiver tf) "amount" amt "seq" (:seq tf)}
                 inbox-entry {:type "transfer-received" :tx-id tx-id :from (:sender tf)
                              :amount amt :seq (:seq tf)
                              :message (str "Received " amt " ECH transfer from " (:sender tf))}]
-            {:state (-> state
-                        (update :credited-tx-ids #(conj (set %) tx-id))
-                        (update-in [:account :balance] #(+ (long0 %) amt))
-                        (update-in [:account :spendable] #(+ (long0 %) amt))
-                        (update :inbox #(conj (vec %) inbox-entry)))
-             :net-envelopes []
-             :stdout-events [evt]}))))))
+            [(-> state
+                 (update :credited-tx-ids #(conj (set %) tx-id))
+                 (update-in [:account :balance] #(+ (long0 %) amt))
+                 (update-in [:account :spendable] #(+ (long0 %) amt))
+                 (update :inbox #(conj (vec %) inbox-entry)))
+             [(common/stdout-fx evt)]]))))))
 
 (defn revoke-agent-dac
   "Emergency revocation of a supervised agent's DAC.
@@ -1540,15 +1540,6 @@
 ;; Mounted Kernel Adapter (`[:durable :hub/economy]`)
 ;; =============================================================================
 
-(defn- lift-hub-result
-  ([prev-slice res]
-   (lift-hub-result prev-slice res nil))
-  ([prev-slice res privkey-bytes]
-   (let [next-slice (or (:state res) prev-slice)
-         [_ lifted-fx] (fx/lift-light-result (common/sanitize-hub-result res privkey-bytes))
-         extra-diag (common/diag-delta-effects prev-slice next-slice lifted-fx {:source :hub/economy})]
-     [next-slice (mapv #(common/strip-secret-keys % privkey-bytes) (into (vec lifted-fx) extra-diag))])))
-
 (defn- dispatch-economy-hub
   [slice event]
   (let [st (or slice {})
@@ -1579,7 +1570,7 @@
               ::unknown)]
     (if (= res ::unknown)
       [st [{:fx/type :fx/diagnose :code :unknown-economy-hub-op :action action}]]
-      (lift-hub-result st res sk))))
+      (common/finalize-native-hub-step st res sk {:source :hub/economy}))))
 
 (def mount-economy-hub
   "Kernel-mounted pure Economy Hub lens over `[:durable :hub/economy]`."

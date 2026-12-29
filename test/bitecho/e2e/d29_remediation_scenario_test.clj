@@ -196,8 +196,8 @@
         (is (= 9000 (get-in st2 [:ledger m-pk :balance])) "Maintainer remains at 9000")
 
         ;; Query via exec-bounties
-        (let [q-res (hub-sync/exec-bounties {:bounty-escrows (:bounty-escrows st2)}
-                                            {"subnet_id" "devnet.bitecho.org"})]
+        (let [q-res (:payload (first (second (hub-sync/exec-bounties {:bounty-escrows (:bounty-escrows st2)}
+                                                                     {"subnet_id" "devnet.bitecho.org"}))))]
           (is (true? (get q-res "ok")))
           (is (= 1 (get q-res "count")))
           (is (= "bounty-1" (get-in (first (get q-res "bounties")) ["bounty-id"]))))))))
@@ -474,7 +474,7 @@
                                 {:type :broadcast :subnet-id "sub-a" :text "b1"}
                                 {:type :broadcast :subnet-id "sub-a" :text "b2"}
                                 {:type :broadcast :subnet-id "sub-b" :text "b3"}]))
-          res (hub-ops/exec-status st)]
+          res (:payload (first (second (hub-ops/exec-status st))))]
       (is (= 4 (get res "inbox_count")))
       (is (= 1 (get res "inbox_direct_count")))
       (is (= 3 (get res "inbox_broadcast_count")))
@@ -492,16 +492,17 @@
                   {:eid 3 :event "e3"}]
           st {:event-queue events}
           ;; Query with cursor = 1
-          res (hub-ops/exec-wait st {"cursor" 1})]
+          [st' fx] (hub-ops/exec-wait st {"cursor" 1})
+          res (:payload (first fx))]
       (is (true? (get res "ok")))
       (is (= [2 3] (mapv #(get % "eid") (get res "events"))))
       (is (= 3 (get res "cursor")))
       ;; Cursor-based wait is non-destructive (BIP-020 Catch 4) so concurrent watchers don't lose events
-      (is (= events (get-in res [:state :event-queue])))))
+      (is (= events (:event-queue st')))))
 
   (testing "exec-wait on empty queue returns timeout true within deadline"
     (let [st {:event-queue []}
-          res (hub-ops/exec-wait st {"block" true "timeout_ms" 100})]
+          res (:payload (first (second (hub-ops/exec-wait st {"block" true "timeout_ms" 100}))))]
       (is (true? (get res "ok")))
       (is (empty? (get res "events")))
       (is (true? (get res "timeout"))))))

@@ -673,76 +673,44 @@
    hub-fx))
 
 (defn- dispatch-mounted-hub-light-command
-  "Routes `:light/command` through the 8 mounted native `[s fx]` hub reducers (Slice P1-A),
-   preserving non-lifted extra keys (`:fanout-intent`, `:p2p-dial`, `:p2p-dials`, `:p2p-close-peer`, `:cache-effects`)."
+  "Routes `:light/command` directly through the 8 mounted native `[s fx]` hub reducers
+   with zero special-case bypasses (BIP-061 Wave 3B)."
   [action light-st cmd-map privkey-bytes sub-id opts now-ms]
   (let [hub-ns (namespace action)
         cmd-with-ts (if (and (integer? now-ms) (map? cmd-map)
                              (nil? (get cmd-map "now_ms")) (nil? (:now-ms cmd-map)))
                       (assoc cmd-map :now-ms (long now-ms))
                       cmd-map)
+        omit-ts? (or (#{"hub.session" "hub.airgap"} hub-ns)
+                     (#{:hub.storage/exec-capability-list :hub.msg/exec-broadcast} action))
         eff-opts (cond-> (if (map? opts) opts {})
-                   (integer? now-ms) (assoc :now-ms (long now-ms)))
+                   (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
         sub (or sub-id (:subnet-id light-st))
-        run-mounted (fn [eff-action]
-                      (let [[slice-k mount-fn] (get hub-ns->mount hub-ns)
-                            hub-action (if (#{"hub.economy" "hub.session"} hub-ns) (keyword (name eff-action)) eff-action)
-                            hub-opts (if (= "hub.airgap" hub-ns)
-                                       (merge {:exec-offer hub-session/exec-offer
-                                               :exec-rendezvous-accept hub-session/exec-rendezvous-accept
-                                               :exec-p2p-offer hub-session/exec-p2p-offer
-                                               :exec-p2p-answer hub-session/exec-p2p-answer
-                                               :exec-send hub-session/exec-send
-                                               :resolve-session-id hub-msg/resolve-session-id
-                                               :build-session-ack-envelope hub-msg/build-session-ack-envelope}
-                                              eff-opts)
-                                       eff-opts)
-                            hub-sub (if (= "hub.airgap" hub-ns) (or sub "global") sub)
-                            omit-ts? (or (#{"hub.session" "hub.airgap"} hub-ns)
-                                         (= :hub.storage/exec-capability-list eff-action))
-                            hub-ev (cond-> {:action hub-action
-                                            :cmd (if omit-ts? cmd-map cmd-with-ts)
-                                            :privkey-bytes privkey-bytes
-                                            :opts hub-opts}
-                                     (some? hub-sub) (assoc :subnet-id hub-sub)
-                                     (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
-                            [mounted-st hub-fx] (mount-fn {:durable {slice-k light-st}} hub-ev)]
-                        (mounted-fx->raw-res (get-in mounted-st [:durable slice-k]) hub-fx)))]
-    (case action
-      :hub.storage/exec-storage-put (hub-storage/exec-storage-put light-st cmd-with-ts privkey-bytes sub)
-      :hub.storage/exec-artifact-put (hub-storage/exec-artifact-put light-st cmd-with-ts privkey-bytes sub)
-      :hub.msg/exec-p2p-channel-state (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes hub-session/retransmit-unacked-outbox)
-      :hub.msg/exec-broadcast
-      (let [prep (hub-msg/prepare-broadcast light-st cmd-map privkey-bytes opts)]
-        (if-not (:ok? prep)
-          (dissoc prep :ok?)
-          (assoc (dissoc prep :ok?)
-                 :response (assoc (:response prep) "ok" true "pending_delivery" true))))
-
-      :hub.sync/exec-faucet-claim
-      (dissoc (hub-sync/prepare-faucet-claim light-st cmd-with-ts) :ok?)
-
-      :hub.ops/exec-statusz
-      {:state light-st
-       :response {"ok" true "cmd" "statusz" "prepared" true
-                  "http_url" (:http-url (hub-ops/prepare-statusz-query light-st cmd-with-ts {}))}
-       :net-envelopes [] :stdout-events []}
-
-      :hub.session/exec-offer
-      (let [raw-act (or (get cmd-map "action") (:action cmd-map))
-            offer-action (when (some? raw-act) (str/lower-case (str/trim (str raw-act))))]
-        (cond
-          (or (nil? offer-action) (#{"" "offer" "create"} offer-action)) (run-mounted :hub.session/exec-offer)
-          (= "accept" offer-action) (run-mounted :hub.session/exec-accept)
-          :else {:state (hub-common/bump-diag light-st :invalid-offer-action)
-                 :response {"ok" false "error" "invalid-offer-action" "action" offer-action}
-                 :net-envelopes [] :stdout-events []}))
-
-      :hub.session/exec-send (hub-session/exec-send light-st cmd-map privkey-bytes)
-      :hub.session/exec-p2p-answer (hub-session/exec-p2p-answer light-st cmd-map privkey-bytes)
-      :hub.airgap/exec-import-poll (hub-airgap/exec-import-poll light-st cmd-map privkey-bytes (select-keys eff-opts [:handle-wire-payload]))
-      :hub.airgap/exec-import (hub-airgap/exec-import light-st cmd-map privkey-bytes (select-keys eff-opts [:handle-wire-payload]))
-      (run-mounted action))))
+        [slice-k mount-fn] (get hub-ns->mount hub-ns)
+        hub-action (if (#{"hub.economy" "hub.session"} hub-ns) (keyword (name action)) action)
+        hub-opts (case hub-ns
+                   "hub.airgap"
+                   (merge {:exec-offer hub-session/exec-offer
+                           :exec-rendezvous-accept hub-session/exec-rendezvous-accept
+                           :exec-p2p-offer hub-session/exec-p2p-offer
+                           :exec-p2p-answer hub-session/exec-p2p-answer
+                           :exec-send hub-session/exec-send
+                           :resolve-session-id hub-msg/resolve-session-id
+                           :build-session-ack-envelope hub-msg/build-session-ack-envelope}
+                          eff-opts)
+                   "hub.msg"
+                   (merge {:retransmit-fn hub-session/retransmit-unacked-outbox}
+                          eff-opts)
+                   eff-opts)
+        hub-sub (if (= "hub.airgap" hub-ns) (or sub "global") sub)
+        hub-ev (cond-> {:action hub-action
+                        :cmd (if omit-ts? cmd-map cmd-with-ts)
+                        :privkey-bytes privkey-bytes
+                        :opts hub-opts}
+                 (some? hub-sub) (assoc :subnet-id hub-sub)
+                 (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
+        [mounted-st hub-fx] (mount-fn {:durable {slice-k light-st}} hub-ev)]
+    (mounted-fx->raw-res (get-in mounted-st [:durable slice-k]) hub-fx)))
 
 (defmethod apply-verb :light/command
   [state event]
@@ -774,10 +742,6 @@
             safe-envs (hub-common/strip-secret-keys (vec (or (:net-envelopes raw-res) [])) privkey-bytes)
             safe-stdout (hub-common/strip-secret-keys (vec (or (:stdout-events raw-res) [])) privkey-bytes)
             safe-raw-fx (hub-common/strip-secret-keys (vec (or (:effects raw-res) [])) privkey-bytes)
-            safe-extras (when (map? raw-res)
-                          (hub-common/strip-secret-keys
-                           (dissoc raw-res :state :response :net-envelopes :stdout-events :effects)
-                           privkey-bytes))
             [_ lifted-fx] (fx/lift-result
                            new-light-st
                            {:state new-light-st
@@ -816,12 +780,10 @@
             reply-fx {:fx/type :fx/emit
                       :channel :reply
                       :op :light/command-result
-                      :payload (cond-> {:response safe-resp
-                                        :net-envelopes safe-envs
-                                        :stdout-events safe-stdout
-                                        :effects safe-raw-fx}
-                                 (seq safe-extras)
-                                 (assoc :extra safe-extras))}]
+                      :payload {:response safe-resp
+                                :net-envelopes safe-envs
+                                :stdout-events safe-stdout
+                                :effects safe-raw-fx}}]
         [(assoc-in state-with-pending [:durable :light] new-light-st)
          (into [reply-fx] (concat safe-lifted-fx deferred-crypto-fx))]))))
 

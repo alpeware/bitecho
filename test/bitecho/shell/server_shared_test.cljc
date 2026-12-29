@@ -4779,7 +4779,7 @@
             st2 (:state (hub-wire/handle-wire-payload st1 (make-v2-wire seat-b 2) 1798196003000))
             v1-b (make-v1-wire seat-b 3)
             st3 (:state (hub-wire/handle-wire-payload st2 (:bytes v1-b) 1798196004000))
-            e2-status (get-in (hub-ops/exec-status st3 1798196005000) [:response "envelope_v2"])]
+            e2-status (get (:payload (first (second (hub-ops/exec-status st3 1798196005000)))) "envelope_v2")]
         (is (= 1 (long (get-in st1 [:diagnostics :env2-rejected-count] 0))))
         (is (= 1 (long (get-in st1 [:diagnostics :env2-v1-wire-retired] 0))))
         (is (= 1 (long (get-in st2 [:diagnostics :env2-rx-count] 0))))
@@ -4812,7 +4812,7 @@
                                     :exp-ret (inc exp-ret) :exp-rx exp-rx :ts (+ ts 100)}))
                          {:st init-st :exp-ret 0 :exp-rx 0 :ts 1798196100000}
                          ops)
-                        e2 (get-in (hub-ops/exec-status st 1798196200000) [:response "envelope_v2"])]
+                        e2 (get (:payload (first (second (hub-ops/exec-status st 1798196200000)))) "envelope_v2")]
                     (and (= exp-rx (get e2 "env2_rx_count"))
                          (= exp-ret (get e2 "env2_rejected_count"))
                          (= exp-ret (get e2 "env2_v1_wire_retired_count")))))))
@@ -5503,22 +5503,25 @@
     (let [st0 (-> (hub-pers/init-light-state {:pubkey-hex self-pk :subnet-id "devnet.bitecho.org"} {})
                   (assoc :subnet-id "devnet.bitecho.org"
                          :subscribed-subnets #{"devnet.bitecho.org"}))
-          r-blank (hub-identity/exec-subscribe-subnets st0 {"subnets" " , "})
-          r-global (hub-identity/exec-subscribe-subnets st0 {"subnets" "global"})
-          r-cross (hub-identity/exec-subscribe-subnets st0 {"subnets" "bitecho.org/welcome-01,global"})]
-      (is (= false (get-in r-blank [:response "ok"])))
-      (is (= "subscribe-subnets-invalid" (get-in r-blank [:response "error"])))
-      (is (= 1 (get-in r-blank [:state :diagnostics :subscribe-subnets-invalid])))
-      (is (= false (get-in r-global [:response "ok"])))
-      (is (= "legacy-global-subnet-retired" (get-in r-global [:response "error"])))
-      (is (= ["global"] (get-in r-global [:response "rejected_subnets"])))
-      (is (= 1 (get-in r-global [:state :diagnostics :legacy-global-subnet-rejected])))
-      (is (= true (get-in r-cross [:response "ok"])))
-      (is (= ["bitecho.org/welcome-01"] (get-in r-cross [:response "added_subnets"])))
-      (is (= ["global"] (get-in r-cross [:response "rejected_subnets"])))
-      (is (= true (get-in r-cross [:response "cross_subnet_warning"])))
-      (is (= ["bitecho.org/welcome-01"] (get-in r-cross [:response "cross_subnet_added"])))
-      (is (= "cleartext" (get-in r-cross [:response "subnet_keybox_status" "bitecho.org/welcome-01" "status"]))))))
+          [st-blank fx-blank] (hub-identity/exec-subscribe-subnets st0 {"subnets" " , "})
+          [st-global fx-global] (hub-identity/exec-subscribe-subnets st0 {"subnets" "global"})
+          [_ fx-cross] (hub-identity/exec-subscribe-subnets st0 {"subnets" "bitecho.org/welcome-01,global"})
+          rb (:payload (first fx-blank))
+          rg (:payload (first fx-global))
+          rc (:payload (first fx-cross))]
+      (is (= false (get rb "ok")))
+      (is (= "subscribe-subnets-invalid" (get rb "error")))
+      (is (= 1 (get-in st-blank [:diagnostics :subscribe-subnets-invalid])))
+      (is (= false (get rg "ok")))
+      (is (= "legacy-global-subnet-retired" (get rg "error")))
+      (is (= ["global"] (get rg "rejected_subnets")))
+      (is (= 1 (get-in st-global [:diagnostics :legacy-global-subnet-rejected])))
+      (is (= true (get rc "ok")))
+      (is (= ["bitecho.org/welcome-01"] (get rc "added_subnets")))
+      (is (= ["global"] (get rc "rejected_subnets")))
+      (is (= true (get rc "cross_subnet_warning")))
+      (is (= ["bitecho.org/welcome-01"] (get rc "cross_subnet_added")))
+      (is (= "cleartext" (get-in rc ["subnet_keybox_status" "bitecho.org/welcome-01" "status"]))))))
 
 ;; Graduated from test/bitecho/wave14b_defense_hardening_test.cljc (Wave 9B)
 
@@ -7632,7 +7635,7 @@
     (is (not= :legacy-file-0600 (:keystore-security-tier (flags/build-security-flags-echo {}))))
     (is (not= "legacy-file-0600" (get (flags/security-flags->wire {}) "keystore_security_tier")))
     (is (not= :legacy-file-0600 (:keystore-security-tier (hub-pers/init-light-state {:pubkey-hex "aa"} {}))))
-    (is (not= "legacy-file-0600" (get-in (hub-identity/exec-backup-status {}) [:response "keystore_security_tier"])))
+    (is (not= "legacy-file-0600" (get (:payload (first (second (hub-identity/exec-backup-status {})))) "keystore_security_tier")))
     (let [thrown (try
                    (kp/make-memory-key-provider (apply str (repeat 64 "a")) :legacy-file-0600)
                    nil
@@ -8025,9 +8028,9 @@
                                         :env2-rx-count rx
                                         :env2-rejected-count rej}}
                       canon (status-core/render-status st {})
-                      ctl (hub-ops/exec-status st nil {})
+                      ctl (:payload (first (second (hub-ops/exec-status st nil {}))))
                       sf-canon (get canon "security_flags")
-                      e2-ctl (get-in ctl [:response "envelope_v2"])
+                      e2-ctl (get ctl "envelope_v2")
                       srv-sz (server-shared/server-env2-metrics->statusz-map
                               {:env2-tx-count tx :env2-rx-count rx :env2-rejected-count rej})
                       br-cnt (browser/build-browser-env2-counters st)]
@@ -10111,22 +10114,22 @@
     (let [ed (env2-h/make-ed-id "kem-status-ed")
           st-empty (hub-pers/init-light-state {:pubkey (:pubkey-hex ed)} {:subnet-id "devnet.bitecho.org"})
           r-empty (status-core/render-status st-empty {:runtime :nodejs})
-          e-empty (hub-ops/exec-status st-empty 1000)
+          e-empty (:payload (first (second (hub-ops/exec-status st-empty 1000))))
           fresh (kp/generate-fresh-kem-keys-metadata)
           _ (is (true? (:ok? fresh)))
           st-with-kem (assoc st-empty
                              :kem-keys (:kem-keys fresh)
                              :kem-member-keys (:member-keys fresh))
           r-with-kem (status-core/render-status st-with-kem {:runtime :nodejs})
-          e-with-kem (hub-ops/exec-status st-with-kem 1000)
+          e-with-kem (:payload (first (second (hub-ops/exec-status st-with-kem 1000))))
           b-with-kem (status-core/project-browser-status r-with-kem {})
           wire-kem (sb/kem-keys->wire-map (:kem-keys fresh))]
       (is (contains? r-empty "kem_keys"))
       (is (nil? (get r-empty "kem_keys")))
-      (is (contains? (:response e-empty) "kem_keys"))
-      (is (nil? (get-in e-empty [:response "kem_keys"])))
+      (is (contains? e-empty "kem_keys"))
+      (is (nil? (get e-empty "kem_keys")))
       (is (= wire-kem (get r-with-kem "kem_keys")))
-      (is (= wire-kem (get-in e-with-kem [:response "kem_keys"])))
+      (is (= wire-kem (get e-with-kem "kem_keys")))
       (is (= wire-kem (get b-with-kem "kem_keys")))
       (is (= wire-kem (get b-with-kem "kemKeys")))
       (is (not (contains? (set (keys (get r-with-kem "kem_keys"))) "x25519_priv")))

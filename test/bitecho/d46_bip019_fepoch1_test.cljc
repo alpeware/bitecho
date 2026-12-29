@@ -364,11 +364,11 @@
                       ;; Observation at/beyond threshold with same frozen-epoch -> STALLED!
                       t-stalled (+ t0 threshold-ms extra-stall-ms)
                       r3 (hub-sync/evaluate-auto-sync-stall (:state r2) frozen-epoch t-stalled {:stall-threshold-ms threshold-ms})
-                      status-stalled (hub-ops/exec-status (:state r3))
+                      status-stalled (:payload (first (second (hub-ops/exec-status (:state r3)))))
                       ;; Finalized epoch advances -> stall clears!
                       t-rec (+ t-stalled 6000)
                       r4 (hub-sync/evaluate-auto-sync-stall (:state r3) (inc frozen-epoch) t-rec {:stall-threshold-ms threshold-ms})
-                      status-recovered (hub-ops/exec-status (:state r4))]
+                      status-recovered (:payload (first (second (hub-ops/exec-status (:state r4)))))]
                   (and (true? (:ok? r1)) (true? (:synced? r1)) (false? (:stalled? r1)) (nil? (:diagnose r1))
                        (true? (:ok? r2)) (true? (:synced? r2)) (false? (:stalled? r2)) (nil? (:diagnose r2))
                        (false? (:ok? r3))
@@ -380,12 +380,10 @@
                        (= (+ threshold-ms extra-stall-ms) (get-in r3 [:diagnose :stall-duration-ms]))
                        (= 1 (get-in r3 [:state :diagnostics :finalized-epoch-stalled]))
                        (true? (get status-stalled "stalled"))
-                       (true? (:stalled? status-stalled))
                        (true? (:ok? r4))
                        (true? (:synced? r4))
                        (false? (:stalled? r4))
-                       (false? (get status-recovered "stalled"))
-                       (false? (:stalled? status-recovered))))))
+                       (false? (get status-recovered "stalled"))))))
 
 ;; =============================================================================
 ;; Postmortem #2 (INC-2026-11-22-fepoch1) & Shell Wiring Verification

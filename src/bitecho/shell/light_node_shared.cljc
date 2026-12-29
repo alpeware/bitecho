@@ -782,6 +782,12 @@
            (run-prep-and-post! (:cmd-map merged)))))
       (run-prep-and-post! cmd-map))))
 
+(defn- apply-cas-cache!
+  [io state-file res state-atom]
+  (when-let [f (and state-file (:execute-cache-effects! io))]
+    (when-let [cfx (seq (hub-common/fx-cas-effects (:effects res)))]
+      (f state-file cfx state-atom))))
+
 (defn handle-serve-line!
   "Shared cross-platform CPS-capable command processor for `serve` mode (STDIN,
    `--cmd-file`, and control-socket). Eliminates ~350-450L of duplicated logic
@@ -827,8 +833,7 @@
                               (fn [res0]
                                 (when (:state res0)
                                   (reset! state-atom (:state res0)))
-                                (when (and state-file (seq (:cache-effects res0)))
-                                  ((:execute-cache-effects! io) state-file (:cache-effects res0) state-atom))
+                                (apply-cas-cache! io state-file res0 state-atom)
                                 (let [out-write-res ((:maybe-write-artifact-out-file! io)
                                                      eff-domain-verb effective-map (:response res0) state-atom)
                                       res1 (if (:applied? out-write-res)
@@ -1524,8 +1529,7 @@
                             (let [prev-state @state-atom
                                   done-one! (fn [res0]
                                               (when (:state res0) (reset! state-atom (:state res0)))
-                                              (when (and state-file (seq (:cache-effects res0)) (:execute-cache-effects! io))
-                                                ((:execute-cache-effects! io) state-file (:cache-effects res0) state-atom))
+                                              (apply-cas-cache! io state-file res0 state-atom)
                                               (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
                                                                     (mw eff-domain-verb cmd-map (:response res0) state-atom)
                                                                     {:applied? false})

@@ -461,12 +461,12 @@
                     (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr))
                     (assoc-in [:storage-chains [subnet path]] next-chain)
                     (hub-common/sync-read-index-pointer state subnet path :storage ptr))
-         :cache-effects [{:fx/type :fx/cas :op :cache-put
-                          :cid cid
-                          :blob blob
-                          :size-bytes sz
-                          :media-type (:blob/media-type blob)
-                          :tier :active-pointer}]
+         :effects [{:fx/type :fx/cas :op :cache-put
+                    :cid cid
+                    :blob blob
+                    :size-bytes sz
+                    :media-type (:blob/media-type blob)
+                    :tier :active-pointer}]
          :net-envelopes []
          :stdout-events [evt]}))))
 
@@ -506,14 +506,14 @@
       (:idempotent? rec-res)
       {:state (cond-> state
                 valid-blob? (assoc-in [:blobs (:blob/cid blob)] blob))
-       :cache-effects (if valid-blob?
-                        [{:fx/type :fx/cas :op :cache-put
-                          :cid (:blob/cid blob)
-                          :blob blob
-                          :size-bytes (fressian/count-bytes (:blob/bytes blob))
-                          :media-type (:blob/media-type blob)
-                          :tier :active-pointer}]
-                        [])
+       :effects (if valid-blob?
+                  [{:fx/type :fx/cas :op :cache-put
+                    :cid (:blob/cid blob)
+                    :blob blob
+                    :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                    :media-type (:blob/media-type blob)
+                    :tier :active-pointer}]
+                  [])
        :net-envelopes []
        :stdout-events []}
 
@@ -552,14 +552,14 @@
                     (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [subnet path]))
                     (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
                     (hub-common/sync-read-index-pointer state subnet path :artifact ptr))
-         :cache-effects (if valid-blob?
-                          [{:fx/type :fx/cas :op :cache-put
-                            :cid (:blob/cid blob)
-                            :blob blob
-                            :size-bytes (fressian/count-bytes (:blob/bytes blob))
-                            :media-type (:blob/media-type blob)
-                            :tier :active-pointer}]
-                          [])
+         :effects (if valid-blob?
+                    [{:fx/type :fx/cas :op :cache-put
+                      :cid (:blob/cid blob)
+                      :blob blob
+                      :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                      :media-type (:blob/media-type blob)
+                      :tier :active-pointer}]
+                    [])
          :net-envelopes []
          :stdout-events [evt]}))))
 
@@ -1064,7 +1064,10 @@
                                      :replicate-pointer (handle-wire-artifact-replicate state msg)
                                      :capability-replicate (handle-wire-capability-replicate state msg)
                                      :governance-replicate (handle-wire-governance-replicate state msg)
-                                     :transfer (hub-econ/handle-wire-transfer state msg)
+                                     :transfer (let [[st1 fx1] (hub-econ/handle-wire-transfer state msg)]
+                                                 {:state st1
+                                                  :net-envelopes []
+                                                  :stdout-events (into [] (keep #(when (= :stdout (:channel %)) (:event %))) fx1)})
                                      {:state state :net-envelopes [] :stdout-events []})
                                res' (if (and (not= msg-type :chain-state-snapshot)
                                              msg-epoch

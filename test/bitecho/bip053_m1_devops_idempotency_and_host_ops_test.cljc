@@ -741,7 +741,7 @@
           rs (mapv #(hub-ops/exec-peer-rpc-send st (assoc base "req_id" %1 %2 dummy-grant) nil opts)
                    ["req-w1-1" "req-w1-2"] ["grant" "grant_v1"])
           fs (mapv #(peer-rpc/decode-peer-rpc-v2-bytes (fressian/hex->bytes %)) @captured)]
-      (is (every? #(true? (get-in % [:response "ok"])) rs))
+      (is (every? #(true? (get (:payload (first (second %))) "ok")) rs))
       (is (= [dummy-grant dummy-grant] (mapv :grant fs))))))
 
 (deftest gate-hh4b-w2-rotated-ed25519-session-pqc-grant-test

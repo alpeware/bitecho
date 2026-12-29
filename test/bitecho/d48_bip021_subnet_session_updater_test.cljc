@@ -345,7 +345,7 @@
       (is (contains? hub-common/actionable-event-types "session-seq-mismatch"))
 
       ;; Status exposes diagnostics
-      (let [st-resp (:response (hub-ops/exec-status (:state r-dac-missing)))]
+      (let [st-resp (:payload (first (second (hub-ops/exec-status (:state r-dac-missing)))))]
         (is (= 1 (get-in st-resp ["diagnostics" :broadcast-dac-missing]))))))
 
   (testing "Unauthenticated broadcast-sig-invalid flood cannot evict real messages from 256-entry :event-queue"
@@ -465,8 +465,8 @@
           degraded-relay (browser/project-light-state-liveness state {:mesh-open-peers 0
                                                                       :relay-fallback-active? true
                                                                       :connection-error "webrtc-ice-failed"})
-          st-mesh (:response (hub-ops/exec-status live-mesh))
-          st-relay (:response (hub-ops/exec-status degraded-relay))]
+          st-mesh (:payload (first (second (hub-ops/exec-status live-mesh))))
+          st-relay (:payload (first (second (hub-ops/exec-status degraded-relay))))]
       (is (true? (get st-mesh "connected")))
       (is (true? (get st-mesh "transport_healthy")))
       (is (= 2 (get st-mesh "mesh_open_peers")))

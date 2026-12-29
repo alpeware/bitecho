@@ -98,18 +98,17 @@
                :webauthn-locked
                "Hardware-backed keystore is locked. Tap your YubiKey/WebAuthn authenticator (recoverFromYubiKey) to unlock signing."
                "Private signing key is unavailable or locked. Unlock keystore before invoking signing verbs.")]
-    {:state (common/bump-diag state :keystore-locked-write-rejected)
-     :response {"ok" false
-                "error" "keystore-locked"
-                "verb" (str verb)
-                "keystore_security_tier" tier-str
-                "hint" hint}
-     :effects [{:fx/type :fx/diagnose
-                :reason :keystore-locked-write-rejected
-                :keystore-security-tier tier
-                :verb (str verb)}]
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok (common/bump-diag state :keystore-locked-write-rejected)
+                   {"ok" false
+                    "error" "keystore-locked"
+                    "verb" (str verb)
+                    "keystore_security_tier" tier-str
+                    "hint" hint}
+                   [{:fx/type :fx/diagnose
+                     :code :keystore-locked-write-rejected
+                     :reason :keystore-locked-write-rejected
+                     :keystore-security-tier tier
+                     :verb (str verb)}])))
 
 (defn- attach-event-principal-proof
   "Attaches an ML-DSA-65 `:principal-proof` (`:context :tx`) to an unsigned event map
@@ -791,7 +790,7 @@
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
-      {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
             spec-map (or (parse-edn-safe (common/kget effective-map "spec_edn" "spec-edn" :spec-edn)) {})
@@ -833,14 +832,12 @@
             gov-st (or (:governance st-after-burn) (gov/init-governance-state))
             res (gov/submit-bip gov-st bip-payload eff-priv)]
         (if-not (:ok? res)
-          {:state (-> st-after-burn
-                      (assoc :governance (:state res))
-                      (common/bump-diag :bip-admission-rejected))
-           :response {"ok" false
-                      "error" "bip-admission-rejected"
-                      "missing_gates" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:missing-gates res))}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok (-> st-after-burn
+                             (assoc :governance (:state res))
+                             (common/bump-diag :bip-admission-rejected))
+                         {"ok" false
+                          "error" "bip-admission-rejected"
+                          "missing_gates" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:missing-gates res))})
           (let [bip-rec (gov/get-bip (:state res) subnet bip-id)
                 rep-env (build-governance-replicate-envelope
                          st-after-burn
@@ -854,15 +851,14 @@
                           :blob (:blob res)
                           :pointer (:pointer res)}
                          burn-amt)]
-            {:state (assoc st-after-burn :governance (:state res))
-             :response {"ok" true
-                        "subnet_id" subnet
-                        "bip_id" bip-id
-                        "cid" (:cid res)
-                        "status" "under-review"
-                        "burn" burn-amt}
-             :net-envelopes (if rep-env [rep-env] [])
-             :stdout-events []}))))))
+            (common/hub-ok (assoc st-after-burn :governance (:state res))
+                           {"ok" true
+                            "subnet_id" subnet
+                            "bip_id" bip-id
+                            "cid" (:cid res)
+                            "status" "under-review"
+                            "burn" burn-amt}
+                           (when rep-env [(common/send-fx rep-env)]))))))))
 
 (defn normalize-circle-kw
   "Normalizes a governance circle keyword or string."
@@ -897,7 +893,7 @@
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
-      {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
             bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) ""))
@@ -921,17 +917,16 @@
                       :weight member-weight
                       :response {:stance :consent :subnet-id subnet}}
                      burn-amt)]
-        {:state (assoc st-after-burn :governance (:state eval-res))
-         :response {"ok" (boolean (:ok? resp-res))
-                    "subnet_id" subnet
-                    "bip_id" bip-id
-                    "circle" (name circle-kw)
-                    "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
-                    "ratified" (boolean (:ratified? eval-res))
-                    "status" (name (or (:status eval-res) :under-review))
-                    "burn" burn-amt}
-         :net-envelopes (if rep-env [rep-env] [])
-         :stdout-events []}))))
+        (common/hub-ok (assoc st-after-burn :governance (:state eval-res))
+                       {"ok" (boolean (:ok? resp-res))
+                        "subnet_id" subnet
+                        "bip_id" bip-id
+                        "circle" (name circle-kw)
+                        "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
+                        "ratified" (boolean (:ratified? eval-res))
+                        "status" (name (or (:status eval-res) :under-review))
+                        "burn" burn-amt}
+                       (when rep-env [(common/send-fx rep-env)]))))))
 
 (defn exec-bip-object
   "Records a circle objection on a BIP and builds its replication envelope."
@@ -939,7 +934,7 @@
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
-      {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error burn-chk)})
       (let [st-after-burn (:state burn-chk)
             subnet (str (or (common/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
             bip-id (str (or (common/kget effective-map "bip_id" "bip-id" :bip-id) ""))
@@ -965,18 +960,17 @@
                       :weight member-weight
                       :response response-map}
                      burn-amt)]
-        {:state (assoc st-after-burn :governance (:state eval-res))
-         :response {"ok" (boolean (:ok? resp-res))
-                    "subnet_id" subnet
-                    "bip_id" bip-id
-                    "circle" (name circle-kw)
-                    "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
-                    "ignored_objection" (boolean (:ignored-objection? resp-res))
-                    "ratified" (boolean (:ratified? eval-res))
-                    "status" (name (or (:status eval-res) :under-review))
-                    "burn" burn-amt}
-         :net-envelopes (if rep-env [rep-env] [])
-         :stdout-events []}))))
+        (common/hub-ok (assoc st-after-burn :governance (:state eval-res))
+                       {"ok" (boolean (:ok? resp-res))
+                        "subnet_id" subnet
+                        "bip_id" bip-id
+                        "circle" (name circle-kw)
+                        "recorded_stance" (name (or (:recorded-stance resp-res) :consent))
+                        "ignored_objection" (boolean (:ignored-objection? resp-res))
+                        "ratified" (boolean (:ratified? eval-res))
+                        "status" (name (or (:status eval-res) :under-review))
+                        "burn" burn-amt}
+                       (when rep-env [(common/send-fx rep-env)]))))))
 
 (defn exec-bip-status
   "Queries governance BIP status, hydrating from local artifacts when needed."
@@ -993,20 +987,18 @@
         bip (or (gov/get-bip gov-st' subnet bip-id) (:bip hydrated))
         status-kw (or (:status bip) (:status eval-res) :unknown-bip)
         reg-vecs (gov/get-subnet-regression-vectors gov-st' subnet)]
-    {:state (assoc state :governance gov-st')
-     :response {"ok" (some? bip)
-                "subnet_id" subnet
-                "bip_id" bip-id
-                "cid" (:cid bip)
-                "title" (:title bip)
-                "status" (name status-kw)
-                "ratified" (= :ratified status-kw)
-                "circle_quorums" (into {} (map (fn [[k v]] [(name k) v]) (:circle-quorums eval-res)))
-                "regression_vectors" reg-vecs
-                "regression_vectors_count" (count reg-vecs)
-                "active_policy" (get-in gov-st' [:subnet-policies subnet])}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok (assoc state :governance gov-st')
+                   {"ok" (some? bip)
+                    "subnet_id" subnet
+                    "bip_id" bip-id
+                    "cid" (:cid bip)
+                    "title" (:title bip)
+                    "status" (name status-kw)
+                    "ratified" (= :ratified status-kw)
+                    "circle_quorums" (into {} (map (fn [[k v]] [(name k) v]) (:circle-quorums eval-res)))
+                    "regression_vectors" reg-vecs
+                    "regression_vectors_count" (count reg-vecs)
+                    "active_policy" (get-in gov-st' [:subnet-policies subnet])})))
 
 (defn exec-bounty-create
   "Creates a classic or generalized bounty escrow."
@@ -1024,23 +1016,21 @@
          burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))]
      (cond
        (str/blank? bounty-id)
-       {:state state :response {"ok" false "error" "missing-bounty-id"} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "missing-bounty-id"})
 
        (<= gross 0)
-       {:state state :response {"ok" false "error" "invalid-bounty-amount"} :net-envelopes [] :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "invalid-bounty-amount"})
 
        (and rotated? (not has-mldsa?))
-       {:state (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
-        :response {"ok" false "error" "missing-mldsa65-keypair"}
-        :effects [{:fx/type :fx/diagnose :reason :bounty-create-missing-mldsa65-keypair}]
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
+                      {"ok" false "error" "missing-mldsa65-keypair"}
+                      [{:fx/type :fx/diagnose :code :bounty-create-missing-mldsa65-keypair :reason :bounty-create-missing-mldsa65-keypair}])
 
        :else
        (let [total-deduct (+ gross burn-amt)
              deduct-chk (common/check-and-deduct-burn state total-deduct)]
          (if-not (:ok? deduct-chk)
-           {:state state :response {"ok" false "error" (:error deduct-chk)} :net-envelopes [] :stdout-events []}
+           (common/hub-ok state {"ok" false "error" (:error deduct-chk)})
            (let [st-after-deduct (:state deduct-chk)
                  m-pub (or (get effective-map "maintainer_pubkey") (get effective-map "maintainer-pubkey") (:maintainer-pubkey effective-map)
                            (if rotated? principal-id (:pubkey state)))
@@ -1105,28 +1095,27 @@
                            :capability-blob cap-blob
                            :capability-pointer cap-ptr}
                           burn-amt)]
-             {:state (-> st-after-deduct
-                         (assoc :governance (:state res))
-                         (assoc-in [:bounty-escrows bounty-id] b-escrow)
-                         (assoc-in [:capabilities [subnet cap-path]] cap-ptr)
-                         (assoc-in [:capability-blobs cap-cid] cap-blob))
-              :response {"ok" true
-                         "subnet_id" subnet
-                         "bounty_id" bounty-id
-                         "target_bip_cid" target-cid
-                         "gross_amount" (:gross-amount bounty)
-                         "protocol_take" (:protocol-take bounty)
-                         "builder_net" (:builder-net bounty)
-                         "auditor_net" (:auditor-net bounty)
-                         "capability_cid" cap-cid
-                         "capability_path" cap-path
-                         "path" cap-path
-                         "status" "locked"
-                         "burn" burn-amt}
-              :net-envelopes (cond-> []
-                               rep-env (conj rep-env)
-                               rcpt-env (conj rcpt-env))
-              :stdout-events []})))))))
+             (common/hub-ok (-> st-after-deduct
+                                (assoc :governance (:state res))
+                                (assoc-in [:bounty-escrows bounty-id] b-escrow)
+                                (assoc-in [:capabilities [subnet cap-path]] cap-ptr)
+                                (assoc-in [:capability-blobs cap-cid] cap-blob))
+                            {"ok" true
+                             "subnet_id" subnet
+                             "bounty_id" bounty-id
+                             "target_bip_cid" target-cid
+                             "gross_amount" (:gross-amount bounty)
+                             "protocol_take" (:protocol-take bounty)
+                             "builder_net" (:builder-net bounty)
+                             "auditor_net" (:auditor-net bounty)
+                             "capability_cid" cap-cid
+                             "capability_path" cap-path
+                             "path" cap-path
+                             "status" "locked"
+                             "burn" burn-amt}
+                            (cond-> []
+                              rep-env (conj (common/send-fx rep-env))
+                              rcpt-env (conj (common/send-fx rcpt-env)))))))))))
 
 (defn valid-patch-cid?
   "BIP-026 S5.2 (B10): Patch CID must be a non-blank 64-char lowercase hex string and not all-zero 0{64}."
@@ -1152,23 +1141,18 @@
                            (when (map? explicit-claim) (:patch-bundle-cid explicit-claim)))]
      (cond
        (not (valid-patch-cid? raw-patch-cid))
-       {:state state
-        :response {"ok" false "error" "invalid-patch-cid" "bounty_id" bounty-id}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok state {"ok" false "error" "invalid-patch-cid" "bounty_id" bounty-id})
 
        (and rotated? (not has-mldsa?))
-       {:state (common/bump-diag state :bounty-settle-missing-mldsa65-keypair)
-        :response {"ok" false "error" "missing-mldsa65-keypair"}
-        :effects [{:fx/type :fx/diagnose :reason :bounty-settle-missing-mldsa65-keypair}]
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok (common/bump-diag state :bounty-settle-missing-mldsa65-keypair)
+                      {"ok" false "error" "missing-mldsa65-keypair"}
+                      [{:fx/type :fx/diagnose :code :bounty-settle-missing-mldsa65-keypair :reason :bounty-settle-missing-mldsa65-keypair}])
 
        :else
        (let [burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
              burn-chk (common/check-and-deduct-burn state burn-amt)]
          (if-not (:ok? burn-chk)
-           {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+           (common/hub-ok state {"ok" false "error" (:error burn-chk)})
            (let [st-after-burn (:state burn-chk)
                  raw-builder (or (get effective-map "builder") (:builder effective-map))
                  raw-auditor (or (get effective-map "auditor") (:auditor effective-map))
@@ -1206,13 +1190,11 @@
                  gov-st (or (:governance st-after-burn) (gov/init-governance-state))
                  res (gov/settle-bounty-escrow gov-st subnet bounty-id claim)]
              (if-not (:ok? res)
-               {:state (assoc st-after-burn :governance (:state res))
-                :response {"ok" false
-                           "error" (name (or (:error res) :bounty-quorum-invalid))
-                           "subnet_id" subnet
-                           "bounty_id" bounty-id}
-                :net-envelopes []
-                :stdout-events []}
+               (common/hub-ok (assoc st-after-burn :governance (:state res))
+                              {"ok" false
+                               "error" (name (or (:error res) :bounty-quorum-invalid))
+                               "subnet_id" subnet
+                               "bounty_id" bounty-id})
                (let [settled-bounty (:bounty res)
                      b-net (long (or (:builder-net settled-bounty) 0))
                      a-net (long (or (:auditor-net settled-bounty) 0))
@@ -1243,22 +1225,21 @@
                                :claim claim
                                :bounty settled-bounty}
                               burn-amt)]
-                 {:state (-> st-after-burn
-                             (assoc :governance (:state res))
-                             (assoc-in [:bounty-escrows bounty-id :status] :settled))
-                  :response {"ok" true
-                             "subnet_id" subnet
-                             "bounty_id" bounty-id
-                             "status" "settled"
-                             "payouts" (:payouts res)
-                             "builder_net" b-net
-                             "auditor_net" a-net
-                             "protocol_take" (:protocol-take res)
-                             "burn" burn-amt}
-                  :net-envelopes (cond-> []
-                                   rep-env (conj rep-env)
-                                   rcpt-env (conj rcpt-env))
-                  :stdout-events []})))))))))
+                 (common/hub-ok (-> st-after-burn
+                                    (assoc :governance (:state res))
+                                    (assoc-in [:bounty-escrows bounty-id :status] :settled))
+                                {"ok" true
+                                 "subnet_id" subnet
+                                 "bounty_id" bounty-id
+                                 "status" "settled"
+                                 "payouts" (:payouts res)
+                                 "builder_net" b-net
+                                 "auditor_net" a-net
+                                 "protocol_take" (:protocol-take res)
+                                 "burn" burn-amt}
+                                (cond-> []
+                                  rep-env (conj (common/send-fx rep-env))
+                                  rcpt-env (conj (common/send-fx rcpt-env)))))))))))))
 
 (defn parse-generalized-required-keys
   "Parses required keys for generalized bounty predicates."
@@ -1365,22 +1346,18 @@
           bounty-cap-type (when (some? raw-bounty-cap-type) (common/normalize-bounty-cap-type raw-bounty-cap-type))
           burn-amt (max 0 (long (or (common/parse-long-safe (common/kget effective-map "burn" :burn) 0) 0)))
           fail-gen (fn [err-str & [extra-diag]]
-                     {:state (-> state
-                                 (common/bump-diag :bounty-predicate-create-rejected)
-                                 (common/bump-diag (keyword err-str)))
-                      :response (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
-                                  extra-diag (assoc "detail" extra-diag))
-                      :effects [(merge {:fx/type :fx/diagnose :reason (keyword err-str) :bounty-id bounty-id}
-                                       (when extra-diag {:detail extra-diag}))]
-                      :net-envelopes []
-                      :stdout-events []})]
+                     (common/hub-ok (-> state
+                                        (common/bump-diag :bounty-predicate-create-rejected)
+                                        (common/bump-diag (keyword err-str)))
+                                    (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
+                                      extra-diag (assoc "detail" extra-diag))
+                                    [(merge {:fx/type :fx/diagnose :code (keyword err-str) :reason (keyword err-str) :bounty-id bounty-id}
+                                            (when extra-diag {:detail extra-diag}))]))]
       (cond
         (and rotated? (not has-mldsa?))
-        {:state (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
-         :response {"ok" false "error" "missing-mldsa65-keypair"}
-         :effects [{:fx/type :fx/diagnose :reason :bounty-create-missing-mldsa65-keypair}]
-         :net-envelopes []
-         :stdout-events []}
+        (common/hub-ok (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
+                       {"ok" false "error" "missing-mldsa65-keypair"}
+                       [{:fx/type :fx/diagnose :code :bounty-create-missing-mldsa65-keypair :reason :bounty-create-missing-mldsa65-keypair}])
 
         (or (str/blank? bounty-id) (boolean (re-find #"[/\|\s\r\n\x00-\x1f]" bounty-id)))
         (fail-gen "invalid-bounty-id")
@@ -1567,38 +1544,37 @@
                                               (assoc-in [:governance :bounties bounty-id] bounty-entry)
                                               (assoc-in [:bounty-escrows bounty-id] bounty-entry)
                                               (sync-read-index-bounty state subnet bounty-id bounty-entry cap-path cap-ptr cap-blob))]
-                              {:state next-st
-                               :response (cond-> {"ok" true
-                                                  "generalized" true
-                                                  "subnet_id" subnet
-                                                  "bounty_id" bounty-id
-                                                  "escrow_id" escrow-id
-                                                  "claimant_pubkey" claimant-pub
-                                                  "gross_amount" (long amount)
-                                                  "amount" (long amount)
-                                                  "take_bps" (long take-bps)
-                                                  "expires_epoch" (long expires-ep)
-                                                  "puzzle_cid" puzzle-cid
-                                                  "predicate_sha256" pred-sha
-                                                  "scope" (name bounty-scope)
-                                                  "capability_cid" cap-cid
-                                                  "capability_path" cap-path
-                                                  "path" cap-path
-                                                  "status" "locked"
-                                                  "burn" burn-amt}
-                                           (some? bounty-cap-type)
-                                           (assoc "capability_type"
-                                                  (if (namespace bounty-cap-type)
-                                                    (str (namespace bounty-cap-type) "/" (name bounty-cap-type))
-                                                    (name bounty-cap-type))))
-                               :effects [{:fx/type :fx/send :op :http/replicate-pointer
-                                          :verb (or (get effective-map "cmd") "bounty-create")
-                                          :subnet-id subnet
-                                          :path cap-path
-                                          :cid cap-cid}]
-                               :net-envelopes (cond-> [lock-env]
-                                                cap-rep-env (conj cap-rep-env))
-                               :stdout-events []})))))))))))))))
+                              (common/hub-ok next-st
+                                             (cond-> {"ok" true
+                                                      "generalized" true
+                                                      "subnet_id" subnet
+                                                      "bounty_id" bounty-id
+                                                      "escrow_id" escrow-id
+                                                      "claimant_pubkey" claimant-pub
+                                                      "gross_amount" (long amount)
+                                                      "amount" (long amount)
+                                                      "take_bps" (long take-bps)
+                                                      "expires_epoch" (long expires-ep)
+                                                      "puzzle_cid" puzzle-cid
+                                                      "predicate_sha256" pred-sha
+                                                      "scope" (name bounty-scope)
+                                                      "capability_cid" cap-cid
+                                                      "capability_path" cap-path
+                                                      "path" cap-path
+                                                      "status" "locked"
+                                                      "burn" burn-amt}
+                                               (some? bounty-cap-type)
+                                               (assoc "capability_type"
+                                                      (if (namespace bounty-cap-type)
+                                                        (str (namespace bounty-cap-type) "/" (name bounty-cap-type))
+                                                        (name bounty-cap-type))))
+                                             (cond-> [(common/send-fx lock-env)
+                                                      {:fx/type :fx/send :op :http/replicate-pointer
+                                                       :verb (or (get effective-map "cmd") "bounty-create")
+                                                       :subnet-id subnet
+                                                       :path cap-path
+                                                       :cid cap-cid}]
+                                               cap-rep-env (conj (common/send-fx cap-rep-env)))))))))))))))))))
 
 (defn exec-generalized-bounty-settle
   "Settles a predicate-based generalized bounty escrow."
@@ -1663,15 +1639,13 @@
                                 (not= (escrow/normalize-hex (str explicit-eid))
                                       (escrow/normalize-hex (str (:escrow-id stored)))))
           fail-settle (fn [err-str & [detail]]
-                        {:state (-> state
-                                    (common/bump-diag :bounty-predicate-settle-rejected)
-                                    (common/bump-diag (keyword err-str)))
-                         :response (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
-                                     detail (assoc "detail" detail))
-                         :effects [(merge {:fx/type :fx/diagnose :reason (keyword err-str) :bounty-id bounty-id}
-                                          (when detail {:detail detail}))]
-                         :net-envelopes []
-                         :stdout-events []})]
+                        (common/hub-ok (-> state
+                                           (common/bump-diag :bounty-predicate-settle-rejected)
+                                           (common/bump-diag (keyword err-str)))
+                                       (cond-> {"ok" false "error" err-str "bounty_id" bounty-id "subnet_id" subnet}
+                                         detail (assoc "detail" detail))
+                                       [(merge {:fx/type :fx/diagnose :code (keyword err-str) :reason (keyword err-str) :bounty-id bounty-id}
+                                               (when detail {:detail detail}))]))]
       (cond
         (or (str/blank? bounty-id) (boolean (re-find #"[\|\r\n]" bounty-id)))
         (fail-settle "invalid-bounty-id")
@@ -1686,11 +1660,9 @@
         (fail-settle "bounty-not-locked")
 
         (and rotated? (not has-mldsa?))
-        {:state (common/bump-diag state :release-intent-missing-mldsa65-keypair)
-         :response {"ok" false "error" "missing-mldsa65-keypair"}
-         :effects [{:fx/type :fx/diagnose :reason :release-intent-missing-mldsa65-keypair}]
-         :net-envelopes []
-         :stdout-events []}
+        (common/hub-ok (common/bump-diag state :release-intent-missing-mldsa65-keypair)
+                       {"ok" false "error" "missing-mldsa65-keypair"}
+                       [{:fx/type :fx/diagnose :code :release-intent-missing-mldsa65-keypair :reason :release-intent-missing-mldsa65-keypair}])
 
         :else
         (let [burn-chk (common/check-and-deduct-burn state burn-amt)]
@@ -1820,35 +1792,32 @@
                                                             (when refreshed-cap cap-path)
                                                             ref-cap-ptr
                                                             ref-cap-blob)))]
-                  {:state next-st
-                   :response (cond-> {"ok" true
-                                      "generalized" true
-                                      "subnet_id" subnet
-                                      "bounty_id" bounty-id
-                                      "escrow_id" escrow-id
-                                      "claimant_pubkey" claimant-pub
-                                      "gross_amount" (long amount)
-                                      "payout_ech" consensus-payout
-                                      "protocol_take" consensus-take
-                                      "take_bps" (long (:take-bps eval-res))
-                                      "puzzle_cid" (:puzzle-cid eval-res)
-                                      "predicate_sha256" (:predicate-sha256 eval-res)
-                                      "status" "settled"
-                                      "burn" burn-amt}
-                               refreshed-cap
-                               (assoc "capability_cid" ref-cap-cid
-                                      "capability_path" cap-path
-                                      "capability_seq" (:pointer/seq ref-cap-ptr)))
-                   :effects (if refreshed-cap
-                              [{:fx/type :fx/send :op :http/replicate-pointer
-                                :verb "bounty-settle"
-                                :subnet-id subnet
-                                :path cap-path
-                                :cid ref-cap-cid}]
-                              [])
-                   :net-envelopes (cond-> [rel-env]
-                                    ref-cap-rep-env (conj ref-cap-rep-env))
-                   :stdout-events []})))))))))
+                  (common/hub-ok next-st
+                                 (cond-> {"ok" true
+                                          "generalized" true
+                                          "subnet_id" subnet
+                                          "bounty_id" bounty-id
+                                          "escrow_id" escrow-id
+                                          "claimant_pubkey" claimant-pub
+                                          "gross_amount" (long amount)
+                                          "payout_ech" consensus-payout
+                                          "protocol_take" consensus-take
+                                          "take_bps" (long (:take-bps eval-res))
+                                          "puzzle_cid" (:puzzle-cid eval-res)
+                                          "predicate_sha256" (:predicate-sha256 eval-res)
+                                          "status" "settled"
+                                          "burn" burn-amt}
+                                   refreshed-cap
+                                   (assoc "capability_cid" ref-cap-cid
+                                          "capability_path" cap-path
+                                          "capability_seq" (:pointer/seq ref-cap-ptr)))
+                                 (cond-> [(common/send-fx rel-env)]
+                                   ref-cap-rep-env (conj (common/send-fx ref-cap-rep-env))
+                                   refreshed-cap (conj {:fx/type :fx/send :op :http/replicate-pointer
+                                                        :verb "bounty-settle"
+                                                        :subnet-id subnet
+                                                        :path cap-path
+                                                        :cid ref-cap-cid}))))))))))))
 
 (defn exec-bounties
   "Returns list of on-chain / replicated bounty escrows.
@@ -1879,13 +1848,9 @@
      (if use-indexed?
        (let [scope-f (when (some? raw-scope) (common/normalize-bounty-scope raw-scope))]
          (if (and (some? raw-scope) (nil? scope-f))
-           (let [resp {"ok" false "error" "invalid-bounty-scope" "scope" (str raw-scope)}]
-             (merge resp
-                    {:state (common/bump-diag state :invalid-bounty-scope)
-                     :response resp
-                     :effects [{:fx/type :fx/diagnose :reason :invalid-bounty-scope :scope raw-scope}]
-                     :net-envelopes []
-                     :stdout-events []}))
+           (common/hub-ok (common/bump-diag state :invalid-bounty-scope)
+                          {"ok" false "error" "invalid-bounty-scope" "scope" (str raw-scope)}
+                          [{:fx/type :fx/diagnose :code :invalid-bounty-scope :reason :invalid-bounty-scope :scope raw-scope}])
            (let [sub-set (into (set (or (:subscribed-subnets state) #{}))
                                (when caller-sub [caller-sub]))
                  {:keys [rows]} (common/query-bounties-for
@@ -1912,15 +1877,8 @@
                                                               (name ct)))
                                           (integer? (:bounty/capability-seq r))
                                           (assoc "capability_seq" (:bounty/capability-seq r)))))
-                                    rows)
-                 resp {"ok" true
-                       "count" (count bounties-out)
-                       "bounties" bounties-out}]
-             (merge resp
-                    {:state state
-                     :response resp
-                     :net-envelopes []
-                     :stdout-events []}))))
+                                    rows)]
+             (common/hub-ok state {"ok" true "count" (count bounties-out) "bounties" bounties-out}))))
        (let [gov-bounties (vals (or (get-in state [:governance :bounties]) {}))
              escrow-map (merge (into {} (map (fn [b] [(:bounty-id b) b]) gov-bounties))
                                (or (:bounty-escrows state) {}))
@@ -1930,15 +1888,8 @@
                         escrows)
              bounties-out (mapv (fn [b]
                                   (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) b)))
-                                filtered)
-             resp {"ok" true
-                   "count" (count bounties-out)
-                   "bounties" bounties-out}]
-         (merge resp
-                {:state state
-                 :response resp
-                 :net-envelopes []
-                 :stdout-events []}))))))
+                                filtered)]
+         (common/hub-ok state {"ok" true "count" (count bounties-out) "bounties" bounties-out}))))))
 
 ;; =============================================================================
 ;; BIP-059-S6-3: Canonical Hub Step Reducer & `fx/mount`
@@ -1959,15 +1910,15 @@
                     :min-finalized-epoch (get-in state [:account :finalized-epoch] 0)})]
         (if (:ok? q-res)
           (let [snap (:snapshot q-res)]
-            {:state (assoc-in (apply-verified-chain-state-snapshot state snap)
-                              [:chain-state-snapshots (:validator-pubkey snap)] snap)
-             :response {"ok" true "synced" true "pubkey" (:pubkey state)
-                        "balance" (:balance snap) "spendable" (:spendable snap)
-                        "seq" (:seq snap) "deps" (vec (:deps snap))
-                        "finalized_epoch" (:finalized-epoch snap)
-                        "escrows_count" (count (:escrows snap))
-                        "quorum_count" (:quorum-count q-res) "validators" (:validators q-res)}})
-          {:state state :response {"ok" false "error" (:error q-res)}}))
+            (common/hub-ok (assoc-in (apply-verified-chain-state-snapshot state snap)
+                                     [:chain-state-snapshots (:validator-pubkey snap)] snap)
+                           {"ok" true "synced" true "pubkey" (:pubkey state)
+                            "balance" (:balance snap) "spendable" (:spendable snap)
+                            "seq" (:seq snap) "deps" (vec (:deps snap))
+                            "finalized_epoch" (:finalized-epoch snap)
+                            "escrows_count" (count (:escrows snap))
+                            "quorum_count" (:quorum-count q-res) "validators" (:validators q-res)}))
+          (common/hub-ok state {"ok" false "error" (:error q-res)})))
       (if (or (some #(contains? cmd-map %) ["balance" :balance "seq" :seq "spendable" :spendable])
               (map? (g cmd-map "account" :account)))
         (let [acct (or (when-let [a (g cmd-map "account" :account)] (when (map? a) a)) cmd-map)
@@ -1976,29 +1927,28 @@
               seq-num (long (or (g acct "seq" :seq) (:transfer-seq state) 0))
               deps (mapv str (or (g acct "deps" :deps) (when-let [h (:last-transfer-hash state)] [h]) []))
               fin-ep (long (or (g cmd-map "finalized_epoch" :finalized-epoch) (get acct "finalized_epoch") (:epoch state) 0))]
-          {:state (cond-> (-> state
-                              (assoc :account {:balance bal :spendable spendable :seq seq-num :deps deps :finalized-epoch fin-ep}
-                                     :transfer-seq seq-num :last-transfer-hash (last deps)
-                                     :epoch (max (long (or (:epoch state) 0)) fin-ep))
-                              (update :credited-tx-ids #(into (or % #{}) (map str deps))))
-                    (pos? fin-ep) (assoc :epoch-initialized? true))
-           :response {"ok" true "pubkey" (:pubkey state) "balance" bal "spendable" spendable
-                      "seq" seq-num "deps" deps "finalized_epoch" fin-ep "synced" true}})
+          (common/hub-ok (cond-> (-> state
+                                     (assoc :account {:balance bal :spendable spendable :seq seq-num :deps deps :finalized-epoch fin-ep}
+                                            :transfer-seq seq-num :last-transfer-hash (last deps)
+                                            :epoch (max (long (or (:epoch state) 0)) fin-ep))
+                                     (update :credited-tx-ids #(into (or % #{}) (map str deps))))
+                           (pos? fin-ep) (assoc :epoch-initialized? true))
+                         {"ok" true "pubkey" (:pubkey state) "balance" bal "spendable" spendable
+                          "seq" seq-num "deps" deps "finalized_epoch" fin-ep "synced" true}))
         (let [acct (:account state)
               bal (long (or (:balance acct) 0))]
-          {:state state
-           :response {"ok" true "pubkey" (:pubkey state) "balance" bal
-                      "spendable" (long (or (:spendable acct) bal))
-                      "seq" (long (or (:seq acct) (:transfer-seq state 0)))
-                      "deps" (vec (or (:deps acct) (when-let [h (:last-transfer-hash state)] [h]) []))
-                      "finalized_epoch" (long (or (:finalized-epoch acct) (:epoch state 0)))
-                      "synced" (some? acct)}})))))
+          (common/hub-ok state
+                         {"ok" true "pubkey" (:pubkey state) "balance" bal
+                          "spendable" (long (or (:spendable acct) bal))
+                          "seq" (long (or (:seq acct) (:transfer-seq state 0)))
+                          "deps" (vec (or (:deps acct) (when-let [h (:last-transfer-hash state)] [h]) []))
+                          "finalized_epoch" (long (or (:finalized-epoch acct) (:epoch state 0)))
+                          "synced" (some? acct)}))))))
 
 (defn step-sync-hub
   "Pure canonical hub step reducer `(step-sync-hub slice event) -> [slice' canonical-fx]`.
-   Routes `:hub.sync/*` ops (or `:action` keywords via `:hub.sync/exec`) onto the extracted
-   sync/faucet/governance/bounty hub functions and lifts outcomes into the 10-family `:fx/*`
-   algebra (`bitecho.fx/lift-result`), preserving `:effects`/`:net-envelopes`/`:stdout-events`."
+   Routes `:hub.sync/*` ops (or `:action` keywords via `:hub.sync/exec`) onto native `[state' fx]`
+   sync/faucet/governance/bounty hub functions."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -2013,7 +1963,7 @@
         priv (:privkey-bytes event)
         sub-id (or (:subnet-uri event) (:subnet-id event) (:subnet-id st0) "devnet.bitecho.org")
         opts (:opts event)
-        raw-res
+        res
         (case op
           :hub.sync/evaluate-auto-sync-stall
           (let [fin (long (or (:finalized-epoch event)
@@ -2022,29 +1972,27 @@
                               (:epoch st0)
                               0))
                 now (long (or (:now-ms event) (resolve-now-ms cmd-with-ts)))
-                r (evaluate-auto-sync-stall st0 fin now (or opts {}))
-                clean (dissoc r :privkey-bytes)]
-            (cond-> (assoc clean :state (or (:state clean) st0))
-              (not (contains? clean :response))
-              (assoc :response (dissoc clean :state :effects :net-envelopes :stdout-events))))
+                r (dissoc (evaluate-auto-sync-stall st0 fin now (or opts {})) :privkey-bytes)
+                st1 (or (:state r) st0)
+                resp (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))]
+            (common/hub-ok st1 resp (fx/normalize-effects (:effects r))))
 
           :hub.sync/apply-chain-state-snapshot
           (let [r (apply-verified-chain-state-snapshot st0 (:snapshot event))]
             (if (map? r)
-              (cond-> (assoc r :state (or (:state r) st0))
-                (not (contains? r :response))
-                (assoc :response (dissoc r :state :effects :net-envelopes :stdout-events)))
-              {:state st0 :response r}))
+              (common/hub-ok (or (:state r) st0)
+                             (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))
+                             (fx/normalize-effects (:effects r)))
+              (common/hub-ok st0 r)))
 
           :hub.sync/prepare-faucet-claim
-          (let [r (prepare-faucet-claim st0 cmd-with-ts)
-                clean (dissoc r :privkey-bytes)]
-            (cond-> (assoc clean :state (or (:state clean) st0))
-              (not (contains? clean :response))
-              (assoc :response (dissoc clean :state :effects :net-envelopes :stdout-events))))
+          (let [r (dissoc (prepare-faucet-claim st0 cmd-with-ts) :privkey-bytes)]
+            (common/hub-ok (or (:state r) st0)
+                           (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))
+                           (fx/normalize-effects (:effects r))))
 
           :hub.sync/commit-faucet-claim
-          (commit-faucet-claim-outcome st0 (:prep event) (:outcome event))
+          (fx/lift-result st0 (commit-faucet-claim-outcome st0 (:prep event) (:outcome event)))
 
           :hub.sync/exec-bip-submit
           (exec-bip-submit st0 cmd-with-ts priv sub-id)
@@ -2077,20 +2025,17 @@
           (exec-sync-account st0 cmd-with-ts)
 
           :hub.sync/exec-query-chain-state
-          {:state st0
-           :response {"ok" true "query_sent" true}
-           :net-envelopes [(build-chain-state-query-envelope (:pubkey st0) priv cmd-with-ts)]}
+          (common/hub-ok st0
+                         {"ok" true "query_sent" true}
+                         [(common/send-fx (build-chain-state-query-envelope (:pubkey st0) priv cmd-with-ts))])
 
           :hub.sync/exec-faucet-claim
-          (dissoc (prepare-faucet-claim st0 cmd-with-ts) :ok?)
+          (fx/lift-result st0 (dissoc (prepare-faucet-claim st0 cmd-with-ts) :ok?))
 
-          {:state st0
-           :effects [{:fx/type :fx/diagnose
-                      :code :unknown-sync-hub-op
-                      :op op}]})
-        [st1 lifted-fx] (fx/lift-result st0 raw-res)
-        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (into lifted-fx diag-fx)]))
+          [st0 [{:fx/type :fx/diagnose
+                 :code :unknown-sync-hub-op
+                 :op op}]])]
+    (common/finalize-native-hub-step st0 res priv op)))
 
 (def mount-sync-hub
   "Mounted sync/faucet/governance/bounty hub reducer at `[:durable :hub/sync]` via `bitecho.fx/mount`."

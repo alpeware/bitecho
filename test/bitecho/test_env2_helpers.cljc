@@ -335,3 +335,18 @@
      :public (:public kp)
      :private (:private kp)
      :pub-hex (fressian/bytes->hex (:public kp))}))
+
+(defn native->compat
+  "Projects a native `[state fx]` hub result onto `{:state :response :net-envelopes :stdout-events :effects}`."
+  [res]
+  (if (and (vector? res) (= 2 (count res)))
+    (let [[st fx] res
+          resp (some #(when (and (= :fx/emit (:fx/type %)) (= :reply (:channel %))) (:payload %)) fx)
+          envs (into [] (keep #(when (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %))) (:envelope %))) fx)
+          evts (into [] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %)) (= :stdout-event (:op %))) (:event %))) fx)
+          effs (filterv #(not (or (and (= :fx/emit (:fx/type %)) (#{:reply :stdout} (:channel %)))
+                                  (and (= :fx/send (:fx/type %)) (= :net-envelope (:op %)))))
+                        fx)]
+      (cond-> {:state st :response resp :net-envelopes envs :stdout-events evts}
+        (seq effs) (assoc :effects effs)))
+    res))

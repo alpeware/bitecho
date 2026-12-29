@@ -673,16 +673,10 @@
                                 (and (string? ov) (= "true" (str/lower-case (str/trim ov))))))]
     (cond
       (nil? pname)
-      {:state state
-       :response {"ok" false "error" "invalid-petname" "reason" petname-validation-reason}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "invalid-petname" "reason" petname-validation-reason})
 
       (nil? pub)
-      {:state state
-       :response {"ok" false "error" "invalid-pubkey"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "invalid-pubkey"})
 
       :else
       (let [existing-pub (get-in state [:petnames pname])
@@ -690,19 +684,13 @@
         (cond
           ;; Idempotent: already bound to the same pubkey
           (= existing-pub pub)
-          {:state state
-           :response {"ok" true "petname" pname "pubkey" pub}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state {"ok" true "petname" pname "pubkey" pub})
 
           ;; Conflict without overwrite
           (and (not overwrite?) (or (some? existing-pub) (some? existing-pname)))
-          {:state state
-           :response (cond-> {"ok" false "error" "petname-conflict"}
-                       existing-pub (assoc "existing_pubkey" existing-pub)
-                       existing-pname (assoc "existing_petname" existing-pname))
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state (cond-> {"ok" false "error" "petname-conflict"}
+                                 existing-pub (assoc "existing_pubkey" existing-pub)
+                                 existing-pname (assoc "existing_petname" existing-pname)))
 
           ;; Valid set or overwrite: clean old bindings and set new 1:1 binding
           :else
@@ -710,20 +698,14 @@
                                  existing-pname (dissoc existing-pname))
                 new-petnames (assoc clean-petnames pname pub)
                 new-state (assoc state :petnames new-petnames)]
-            {:state new-state
-             :response {"ok" true "petname" pname "pubkey" pub}
-             :net-envelopes []
-             :stdout-events []}))))))
+            (common/hub-ok new-state {"ok" true "petname" pname "pubkey" pub})))))))
 
 (defn exec-petname-list
   "Lists all petname mappings in state."
   [state]
-  {:state state
-   :response {"ok" true
-              "petnames" (into (sorted-map) (:petnames state {}))
-              "count" (count (:petnames state {}))}
-   :net-envelopes []
-   :stdout-events []})
+  (common/hub-ok state {"ok" true
+                        "petnames" (into (sorted-map) (:petnames state {}))
+                        "count" (count (:petnames state {}))}))
 
 (defn exec-petname-remove
   "Removes a petname mapping from state."
@@ -748,14 +730,8 @@
                                     {:deleted-ms now-ms
                                      :seq (inc prev-seq)
                                      :petname pname}))]
-        {:state new-state
-         :response {"ok" true "removed" true "petname" pname "pubkey" pub}
-         :net-envelopes []
-         :stdout-events []})
-      {:state state
-       :response {"ok" false "error" "petname-not-found"}
-       :net-envelopes []
-       :stdout-events []})))
+        (common/hub-ok new-state {"ok" true "removed" true "petname" pname "pubkey" pub}))
+      (common/hub-ok state {"ok" false "error" "petname-not-found"}))))
 
 (defn exec-petname-resolve
   "Resolves a petname or pubkey via the local address book."
@@ -782,14 +758,8 @@
 
                    :else nil)]
     (if resolved
-      {:state state
-       :response {"ok" true "petname" (:petname resolved) "pubkey" (:pubkey resolved)}
-       :net-envelopes []
-       :stdout-events []}
-      {:state state
-       :response {"ok" false "error" "petname-not-found"}
-       :net-envelopes []
-       :stdout-events []})))
+      (common/hub-ok state {"ok" true "petname" (:petname resolved) "pubkey" (:pubkey resolved)})
+      (common/hub-ok state {"ok" false "error" "petname-not-found"}))))
 
 ;; =============================================================================
 ;; 3. Directory Lookup, Verify, Register & Outcome Commit Reducers
@@ -850,10 +820,7 @@
         cur-ep (when (:epoch-initialized? state) (:epoch state))
         res (verify-directory-descriptor raw-desc dir-pub cur-ep)]
     (if-not (:ok? res)
-      {:state state
-       :response {"ok" false "error" (:error res)}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" (:error res)})
       (let [desc-map (:descriptor res)
             nick (:nickname desc-map)
             pub (:pubkey desc-map)
@@ -867,21 +834,16 @@
                  (not= norm-existing norm-pub)
                  (or (nil? norm-prev)
                      (not= norm-existing norm-prev)))
-          {:state state
-           :response {"ok" false "error" "broken-key-continuity"}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state {"ok" false "error" "broken-key-continuity"})
           (let [new-state (assoc-in state [:directory-cache nick] desc-map)]
-            {:state new-state
-             :response {"ok" true
-                        "nickname" nick
-                        "uri" (or (:uri desc-map) (str "bitecho.org/" nick))
-                        "pubkey" pub
-                        "home_set" (or (:home-set desc-map) [])
-                        "directory_pubkey" (:directory-pubkey desc-map)
-                        "expires_epoch" (:expires-epoch desc-map)}
-             :net-envelopes []
-             :stdout-events []}))))))
+            (common/hub-ok new-state
+                           {"ok" true
+                            "nickname" nick
+                            "uri" (or (:uri desc-map) (str "bitecho.org/" nick))
+                            "pubkey" pub
+                            "home_set" (or (:home-set desc-map) [])
+                            "directory_pubkey" (:directory-pubkey desc-map)
+                            "expires_epoch" (:expires-epoch desc-map)})))))))
 
 (defn exec-directory-register
   "Prepares a signed directory registration request."
@@ -906,16 +868,11 @@
                           (catch #?(:clj Exception :cljs :default) _ nil)))]
     (cond
       (not (valid-directory-path? nick))
-      {:state state
-       :response {"ok" false "error" "invalid-nickname"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "invalid-nickname"})
 
       (and (some? raw-kem) (not (:ok? kem-res)))
-      {:state (common/bump-diag state :invalid-kem-keys)
-       :response {"ok" false "error" "invalid-kem-keys"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok (common/bump-diag state :invalid-kem-keys)
+                     {"ok" false "error" "invalid-kem-keys"})
 
       :else
       (let [norm-nick (normalize-directory-path nick)
@@ -936,10 +893,7 @@
                                       :prev-privkey-bytes prev-sk-bytes))
             pop (create-directory-pop privkey-bytes pop-opts)]
         (if-not pop
-          {:state state
-           :response {"ok" false "error" "invalid-pop-parameters"}
-           :net-envelopes []
-           :stdout-events []}
+          (common/hub-ok state {"ok" false "error" "invalid-pop-parameters"})
           (let [wire-kem (when norm-kem (sb/kem-keys->wire-map norm-kem))
                 pop-str-map (cond-> {"domain" (:domain pop)
                                      "nickname" (:nickname pop)
@@ -952,20 +906,18 @@
                               (:prev-pubkey pop)
                               (assoc "prev_pubkey" (:prev-pubkey pop)
                                      "rotation_signature" (:rotation-signature pop)))]
-            {:state state
-             :response {"ok" true
-                        "nickname" norm-nick
-                        "domain" norm-domain
-                        "uri" (str norm-domain "/" norm-nick)
-                        "pop" pop-str-map}
-             :effects [{:fx/type :fx/send :op :http/post-directory
-                        :domain norm-domain
-                        :nickname norm-nick
-                        :uri (str norm-domain "/" norm-nick)
-                        :path (str "/directory/v1/" norm-domain "/" norm-nick)
-                        :pop pop-str-map}]
-             :net-envelopes []
-             :stdout-events []}))))))
+            (common/hub-ok state
+                           {"ok" true
+                            "nickname" norm-nick
+                            "domain" norm-domain
+                            "uri" (str norm-domain "/" norm-nick)
+                            "pop" pop-str-map}
+                           [{:fx/type :fx/send :op :http/post-directory
+                             :domain norm-domain
+                             :nickname norm-nick
+                             :uri (str norm-domain "/" norm-nick)
+                             :path (str "/directory/v1/" norm-domain "/" norm-nick)
+                             :pop pop-str-map}])))))))
 
 (defn exec-directory-lookup
   "Looks up a directory descriptor in local state."
@@ -976,44 +928,27 @@
         [_ nick] (split-qualified-directory-name raw-nick raw-domain)
         raw-desc (or (get cmd-map "descriptor") (:descriptor cmd-map))]
     (if-not (valid-directory-path? nick)
-      {:state state
-       :response {"ok" false "error" "invalid-nickname"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "invalid-nickname"})
       (let [norm-nick (normalize-directory-path nick)
             trusted-pub (resolve-trusted-directory-pubkeys state cmd-map)]
         (if (some? raw-desc)
           (let [verify-map (cond-> (assoc cmd-map "nickname" norm-nick)
                              (string? trusted-pub) (assoc "directory_pubkey" trusted-pub))
-                v-res (exec-directory-verify state verify-map)]
-            (if-not (get-in v-res [:response "ok"])
-              v-res
-              (let [desc (get-in (:state v-res) [:directory-cache norm-nick])]
-                {:state (:state v-res)
-                 :response {"ok" true "descriptor" desc}
-                 :net-envelopes []
-                 :stdout-events []})))
+                [v-st v-fx] (exec-directory-verify state verify-map)
+                v-resp (some #(when (= :reply (:channel %)) (:payload %)) v-fx)]
+            (if-not (get v-resp "ok")
+              [v-st v-fx]
+              (let [desc (get-in v-st [:directory-cache norm-nick])]
+                (common/hub-ok v-st {"ok" true "descriptor" desc}))))
           (let [cached (get-in state [:directory-cache norm-nick])]
             (if-not cached
-              {:state state
-               :response {"ok" false "error" "directory-entry-not-found"}
-               :net-envelopes []
-               :stdout-events []}
+              (common/hub-ok state {"ok" false "error" "directory-entry-not-found"})
               (if trusted-pub
                 (let [v-res (verify-directory-descriptor cached trusted-pub (common/effective-chain-epoch state))]
                   (if (:ok? v-res)
-                    {:state state
-                     :response {"ok" true "descriptor" cached}
-                     :net-envelopes []
-                     :stdout-events []}
-                    {:state state
-                     :response {"ok" false "error" "directory-entry-not-found"}
-                     :net-envelopes []
-                     :stdout-events []}))
-                {:state state
-                 :response {"ok" true "descriptor" cached}
-                 :net-envelopes []
-                 :stdout-events []}))))))))
+                    (common/hub-ok state {"ok" true "descriptor" cached})
+                    (common/hub-ok state {"ok" false "error" "directory-entry-not-found"})))
+                (common/hub-ok state {"ok" true "descriptor" cached})))))))))
 
 (defn commit-directory-register-outcome
   "Pure shell-outcome commit reducer (`BIP-037` Wave 2 #1 & Wave 3 F4; Axiom M1).
@@ -1040,9 +975,10 @@
                     :status status}]})
       (if (some? raw-desc)
         (let [nick (or (get resp "nickname") (:nickname outcome))
-              v-res (exec-directory-verify state {"nickname" nick "descriptor" raw-desc})]
-          (if (true? (get-in v-res [:response "ok"]))
-            {:state (:state v-res)
+              [v-st v-fx] (exec-directory-verify state {"nickname" nick "descriptor" raw-desc})
+              v-resp (some #(when (= :reply (:channel %)) (:payload %)) v-fx)]
+          (if (true? (get v-resp "ok"))
+            {:state v-st
              :response (assoc resp
                               "ok" true
                               "registered" true
@@ -1055,7 +991,7 @@
              :response (assoc resp
                               "ok" false
                               "registered" false
-                              "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
+                              "error" (or (get v-resp "error") "directory-descriptor-invalid")
                               "failure_type" "protocol-mismatch")
              :effects [{:fx/type :fx/diagnose
                         :reason :protocol-mismatch
@@ -1101,15 +1037,12 @@
       (let [err-kw (if (seq rejected) :legacy-global-subnet-rejected :subscribe-subnets-invalid)
             err-str (if (seq rejected) "legacy-global-subnet-retired" "subscribe-subnets-invalid")
             st-err (common/bump-diag state err-kw)]
-        {:state st-err
-         :response (cond-> {"ok" false
-                            "error" err-str
-                            "subnet_id" node-sub
-                            "subscribed_subnets" (vec (sort (or (:subscribed-subnets state) #{})))}
-                     (seq rejected) (assoc "rejected_subnets" rejected))
-         :effects []
-         :net-envelopes []
-         :stdout-events []})
+        (common/hub-ok st-err
+                       (cond-> {"ok" false
+                                "error" err-str
+                                "subnet_id" node-sub
+                                "subscribed_subnets" (vec (sort (or (:subscribed-subnets state) #{})))}
+                         (seq rejected) (assoc "rejected_subnets" rejected))))
 
       :else
       (let [cur-subs (set (or (:subscribed-subnets state) #{}))
@@ -1131,19 +1064,17 @@
             st2 (:state hyd)
             hyd-effects (vec (or (:effects hyd) []))
             kb-status (p2p-ring/project-subnet-keybox-status st2 (:runtime-ctx st2))]
-        {:state st2
-         :response (cond-> {"ok" true
-                            "subnet_id" (or (:subnet-id st2) "global")
-                            "subscribed_subnets" (vec (sort new-subs))
-                            "added_subnets" added
-                            "keybox_hydration_queued" (count hyd-effects)
-                            "subnet_keybox_status" kb-status}
-                     (seq rejected) (assoc "rejected_subnets" rejected)
-                     (seq cross-subs) (assoc "cross_subnet_warning" true
-                                             "cross_subnet_added" cross-subs))
-         :effects hyd-effects
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok st2
+                       (cond-> {"ok" true
+                                "subnet_id" (or (:subnet-id st2) "global")
+                                "subscribed_subnets" (vec (sort new-subs))
+                                "added_subnets" added
+                                "keybox_hydration_queued" (count hyd-effects)
+                                "subnet_keybox_status" kb-status}
+                         (seq rejected) (assoc "rejected_subnets" rejected)
+                         (seq cross-subs) (assoc "cross_subnet_warning" true
+                                                 "cross_subnet_added" cross-subs))
+                       hyd-effects)))))
 
 (defn exec-unsubscribe-subnets
   "BIP-039 Wave B (Lumen seq 91): Removes specified subnets from `:subscribed-subnets`."
@@ -1157,15 +1088,13 @@
         remove-set (into #{} (remove str/blank? (map (comp str/trim str) items)))
         cur-subs (set (or (:subscribed-subnets state) #{}))
         new-subs (reduce disj cur-subs remove-set)]
-    {:state (-> state
-                (assoc :subscribed-subnets new-subs)
-                (sync-read-index-subnets state))
-     :response {"ok" true
-                "subnet_id" (or (:subnet-id state) "global")
-                "removed" (vec (sort remove-set))
-                "subscribed_subnets" (vec (sort new-subs))}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok (-> state
+                       (assoc :subscribed-subnets new-subs)
+                       (sync-read-index-subnets state))
+                   {"ok" true
+                    "subnet_id" (or (:subnet-id state) "global")
+                    "removed" (vec (sort remove-set))
+                    "subscribed_subnets" (vec (sort new-subs))})))
 
 (defn sanitize-rolodex-snapshot
   "Builds a deterministic, secret-free BIP-016 Rolodex snapshot from light-node state."
@@ -1207,42 +1136,35 @@
                      :node-role (str node-role)
                      :snapshot snap}
         new-state (assoc state :rolodex rolodex-rec)]
-    {:state new-state
-     :response {"ok" true
-                "seq" next-seq
-                "cid" snap-cid
-                "petnames" (count (:petnames snap))
-                "subnets" (count (:subscribed-subnets snap))
-                "sessions" (count (:sessions snap))
-                "snapshot" snap}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok new-state
+                   {"ok" true
+                    "seq" next-seq
+                    "cid" snap-cid
+                    "petnames" (count (:petnames snap))
+                    "subnets" (count (:subscribed-subnets snap))
+                    "sessions" (count (:sessions snap))
+                    "snapshot" snap})))
 
 (defn exec-rolodex-status
   "Reports rolodex snapshot status."
   [state]
   (let [rec (:rolodex state)
         snap (:snapshot rec)]
-    {:state state
-     :response {"ok" true
-                "seq" (long (or (:seq rec) 0))
-                "cid" (:cid rec)
-                "petnames" (count (or (:petnames state) {}))
-                "subnets" (count (or (:subscribed-subnets state) []))
-                "sessions" (count (or (:sessions state) {}))
-                "has_snapshot" (some? snap)}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok state
+                   {"ok" true
+                    "seq" (long (or (:seq rec) 0))
+                    "cid" (:cid rec)
+                    "petnames" (count (or (:petnames state) {}))
+                    "subnets" (count (or (:subscribed-subnets state) []))
+                    "sessions" (count (or (:sessions state) {}))
+                    "has_snapshot" (some? snap)})))
 
 (defn exec-rolodex-restore
   "Restores petnames/directory state from a rolodex snapshot."
   [state cmd-map]
   (let [raw-snap (or (get cmd-map "snapshot") (:snapshot cmd-map) (get-in state [:rolodex :snapshot]))]
     (if-not (map? raw-snap)
-      {:state state
-       :response {"ok" false "error" "missing-rolodex-snapshot"}
-       :net-envelopes []
-       :stdout-events []}
+      (common/hub-ok state {"ok" false "error" "missing-rolodex-snapshot"})
       (let [pnames (or (:petnames raw-snap) (get raw-snap "petnames") {})
             pmeta (or (:petname-meta raw-snap) (get raw-snap "petname-meta") (get raw-snap "petname_meta") {})
             ptomb (or (:petname-tombstones raw-snap) (get raw-snap "petname-tombstones") (get raw-snap "petname_tombstones") {})
@@ -1262,36 +1184,32 @@
                      :sessions sessions}
                     (or (:observed-hwm cmd-map) (get cmd-map "observed_hwm")))
             new-state (assoc (:state merged) :rolodex {:seq restored-seq :cid snap-cid :snapshot clean-snap})]
-        {:state new-state
-         :response {"ok" true
-                    "restored" true
-                    "seq" restored-seq
-                    "cid" snap-cid
-                    "petnames" (count (:petnames new-state))
-                    "subnets" (count (:subscribed-subnets new-state))
-                    "quarantined_sessions" (get-in merged [:summary :quarantined-sessions] 0)}
-         :effects (:effects merged)
-         :net-envelopes []
-         :stdout-events []}))))
+        (common/hub-ok new-state
+                       {"ok" true
+                        "restored" true
+                        "seq" restored-seq
+                        "cid" snap-cid
+                        "petnames" (count (:petnames new-state))
+                        "subnets" (count (:subscribed-subnets new-state))
+                        "quarantined_sessions" (get-in merged [:summary :quarantined-sessions] 0)}
+                       (fx/normalize-effects (:effects merged)))))))
 
 (defn exec-backup-status
   "Reports local backup status."
   [state]
   (let [pk (kp/normalize-pubkey-hex (:pubkey state))
         q-ids (vec (sort (keep (fn [[sid s]] (when (:quarantined? s) (str sid))) (:sessions state))))]
-    {:state state
-     :response {"ok" true
-                "schema" backup/backup-schema-version
-                "path" (when pk (backup/backup-pointer-path pk))
-                "backup_seq" (long (or (:backup-seq state) 0))
-                "last_cid" (:backup-last-cid state)
-                "petnames" (count (or (:petnames state) {}))
-                "petname_tombstones" (count (or (:petname-tombstones state) {}))
-                "quarantined_sessions" (count q-ids)
-                "quarantined_session_ids" q-ids
-                "keystore_security_tier" (name (or (:keystore-security-tier state) :ephemeral-memory))}
-     :net-envelopes []
-     :stdout-events []}))
+    (common/hub-ok state
+                   {"ok" true
+                    "schema" backup/backup-schema-version
+                    "path" (when pk (backup/backup-pointer-path pk))
+                    "backup_seq" (long (or (:backup-seq state) 0))
+                    "last_cid" (:backup-last-cid state)
+                    "petnames" (count (or (:petnames state) {}))
+                    "petname_tombstones" (count (or (:petname-tombstones state) {}))
+                    "quarantined_sessions" (count q-ids)
+                    "quarantined_session_ids" q-ids
+                    "keystore_security_tier" (name (or (:keystore-security-tier state) :ephemeral-memory))})))
 
 (defn exec-export-state
   "Batch 2 (#21): Pure Sans-IO full light-node state export via `encode-light-state`
@@ -1303,15 +1221,13 @@
          bs (enc-fn state)
          hex (str/lower-case (basalt/bytes->hex bs))
          sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))]
-     {:state state
-      :response {"ok" true
-                 "state_hex" hex
-                 "sha256" sha
-                 "size_bytes" (fressian/count-bytes bs)
-                 "pubkey" (:pubkey state)
-                 "epoch" (long (or (:epoch state) 0))}
-      :net-envelopes []
-      :stdout-events []})))
+     (common/hub-ok state
+                    {"ok" true
+                     "state_hex" hex
+                     "sha256" sha
+                     "size_bytes" (fressian/count-bytes bs)
+                     "pubkey" (:pubkey state)
+                     "epoch" (long (or (:epoch state) 0))}))))
 
 (defn exec-import-state
   "Batch 2 (#21): Pure Sans-IO full light-node state import with fail-closed SHA-256
@@ -1331,31 +1247,23 @@
                    (catch #?(:clj Exception :cljs :default) _ nil)))]
      (cond
        (nil? bs)
-       {:state (common/bump-diag state :state-import-rejected)
-        :response {"ok" false "error" "malformed-state-export"}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok (common/bump-diag state :state-import-rejected)
+                      {"ok" false "error" "malformed-state-export"})
 
        (nil? expected-sha)
-       {:state (common/bump-diag state :state-import-rejected)
-        :response {"ok" false "error" "missing-state-checksum"}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok (common/bump-diag state :state-import-rejected)
+                      {"ok" false "error" "missing-state-checksum"})
 
        (not= expected-sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs))))
-       {:state (common/bump-diag state :state-import-rejected)
-        :response {"ok" false "error" "invalid-state-checksum"}
-        :net-envelopes []
-        :stdout-events []}
+       (common/hub-ok (common/bump-diag state :state-import-rejected)
+                      {"ok" false "error" "invalid-state-checksum"})
 
        :else
        (let [decoded (try (dec-fn bs)
                           (catch #?(:clj Exception :cljs :default) _ nil))]
          (if-not (map? decoded)
-           {:state (common/bump-diag state :state-import-rejected)
-            :response {"ok" false "error" "malformed-state-export"}
-            :net-envelopes []
-            :stdout-events []}
+           (common/hub-ok (common/bump-diag state :state-import-rejected)
+                          {"ok" false "error" "malformed-state-export"})
            (let [restored (-> state
                               (assoc :epoch (long (or (:epoch decoded) (:epoch state) 0)))
                               (update :petnames merge (or (:petnames decoded) {}))
@@ -1366,13 +1274,11 @@
                               (cond-> (:governance decoded) (assoc :governance (:governance decoded))
                                       (:dac decoded) (assoc :dac (:dac decoded))
                                       (:spend-dacs decoded) (update :spend-dacs merge (:spend-dacs decoded))))]
-             {:state restored
-              :response {"ok" true
-                         "epoch" (:epoch restored)
-                         "petnames" (count (or (:petnames restored) {}))
-                         "sha256" (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))}
-              :net-envelopes []
-              :stdout-events []})))))))
+             (common/hub-ok restored
+                            {"ok" true
+                             "epoch" (:epoch restored)
+                             "petnames" (count (or (:petnames restored) {}))
+                             "sha256" (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))}))))))))
 
 ;; =============================================================================
 ;; BIP-059-S6-5c: Canonical Hub Step Reducer & `fx/mount`
@@ -1381,22 +1287,19 @@
 (defn exec-identity
   "Pure identity query returning local pubkey, fingerprint, ICE credentials, and optional DAC summary."
   [state]
-  {:state state
-   :response (cond-> {"ok" true
-                      "pubkey" (:pubkey state)
-                      "fingerprint" (:fingerprint state)
-                      "ice_ufrag" (get-in state [:ice-creds :ufrag])
-                      "ice_pwd" (get-in state [:ice-creds :pwd])}
-               (:dac state) (assoc "dac" (common/dac-summary (:dac state))))
-   :net-envelopes []
-   :stdout-events []})
+  (common/hub-ok state
+                 (cond-> {"ok" true
+                          "pubkey" (:pubkey state)
+                          "fingerprint" (:fingerprint state)
+                          "ice_ufrag" (get-in state [:ice-creds :ufrag])
+                          "ice_pwd" (get-in state [:ice-creds :pwd])}
+                   (:dac state) (assoc "dac" (common/dac-summary (:dac state))))))
 
 (defn step-identity-hub
   "Pure canonical hub step reducer `(step-identity-hub slice event) -> [slice' canonical-fx]`.
-   Routes `:hub.identity/*` ops (or `:action` keywords via `:hub.identity/exec`) onto the
-   extracted identity/petname/directory/rolodex/backup/export/import hub functions and lifts
-   outcomes into the 10-family `:fx/*` algebra (`bitecho.fx/lift-result`), strictly stripping
-   secret keys via single-source `common/strip-secret-keys` (`Axiom 2895 L1` / `Lumen 464 L1`)."
+   Routes `:hub.identity/*` ops (or `:action` keywords via `:hub.identity/exec`) onto native
+   `[state' fx]` identity/petname/directory/rolodex/backup/export/import hub functions,
+   strictly stripping secret keys via single-source `common/strip-secret-keys`."
   [slice event]
   (let [st0 (if (map? slice) slice {})
         raw-op (or (:action event) (:op event))
@@ -1405,7 +1308,7 @@
              raw-op)
         cmd (or (:cmd event) {})
         priv (:privkey-bytes event)
-        raw-res
+        res
         (case op
           :hub.identity/exec-identity
           (exec-identity st0)
@@ -1432,7 +1335,7 @@
           (exec-directory-lookup st0 cmd)
 
           :hub.identity/commit-directory-register
-          (commit-directory-register-outcome st0 (:res event) (:outcome event))
+          (fx/lift-result st0 (commit-directory-register-outcome st0 (:res event) (:outcome event)))
 
           :hub.identity/exec-subscribe-subnets
           (exec-subscribe-subnets st0 cmd)
@@ -1458,14 +1361,10 @@
           :hub.identity/exec-import-state
           (exec-import-state st0 cmd (:opts event))
 
-          {:state st0
-           :effects [{:fx/type :fx/diagnose
-                      :code :unknown-identity-hub-op
-                      :op op}]})
-        safe-res (common/sanitize-hub-result raw-res priv)
-        [st1 lifted-fx] (fx/lift-result st0 safe-res)
-        diag-fx (common/diag-delta-effects st0 st1 lifted-fx op)]
-    [st1 (mapv #(common/strip-secret-keys % priv) (into lifted-fx diag-fx))]))
+          [st0 [{:fx/type :fx/diagnose
+                 :code :unknown-identity-hub-op
+                 :op op}]])]
+    (common/finalize-native-hub-step st0 res priv op)))
 
 (def mount-identity-hub
   "Mounted identity/petnames/directory/rolodex/backup hub reducer at `[:durable :hub/identity]` via `bitecho.fx/mount`."

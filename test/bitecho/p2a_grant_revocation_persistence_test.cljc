@@ -213,22 +213,22 @@
                                                :network-genesis-cid gen-cid})
                 (assoc :epoch 30 :dac g))]
     (testing "exec-dac-revoke routes :grant-revocation-v1, mirrors :revoked-dacs, clears matching :dac, bumps diagnostics"
-      (let [res1 (hub-econ/exec-dac-revoke st0 {"revocation" r20})
-            st1 (:state res1)
-            res-stale (hub-econ/exec-dac-revoke st1 {"revocation" r10})
-            st2 (:state res-stale)
-            res-forged (hub-econ/exec-dac-revoke st2 {"revocation" r-forged})
-            st3 (:state res-forged)]
+      (let [[st1 fx1] (hub-econ/exec-dac-revoke st0 {"revocation" r20})
+            [st2 fx-stale] (hub-econ/exec-dac-revoke st1 {"revocation" r10})
+            [st3 fx-forged] (hub-econ/exec-dac-revoke st2 {"revocation" r-forged})
+            resp1 (:payload (first fx1))
+            resp-stale (:payload (first fx-stale))
+            resp-forged (:payload (first fx-forged))]
         (is (= {"ok" true "revoked" true "status" "revoked" "grant_id" gid}
-               (select-keys (:response res1) ["ok" "revoked" "status" "grant_id"])))
+               (select-keys resp1 ["ok" "revoked" "status" "grant_id"])))
         (is (nil? (:dac st1)))
         (is (contains? (get-in st1 [:grant-revocations :revoked-ids]) gid))
         (is (contains? (:revoked-dacs st1) gid))
-        (is (= "ignored-stale" (get-in res-stale [:response "status"])))
+        (is (= "ignored-stale" (get resp-stale "status")))
         (is (= 1 (get-in st2 [:diagnostics :grant-revocation-ignored-stale])))
-        (is (false? (get-in res-forged [:response "ok"])))
+        (is (false? (get resp-forged "ok")))
         (is (= 1 (get-in st3 [:diagnostics :grant-revocation-unauthorized-issuer])))
-        (is (= 1 (get (hub-ops/exec-status st2 1000) "grant_revocations_count")))))
+        (is (= 1 (get (:payload (first (second (hub-ops/exec-status st2 1000)))) "grant_revocations_count")))))
 
     (testing "exec-dac-revoke preserves legacy bitecho-dac-revoke-v1 compatibility"
       (let [leg-dac (hub-econ/create-dac (:private issuer)
@@ -244,11 +244,12 @@
                                                      :agent-pubkey (:spki-hex holder)
                                                      :revoked-epoch 10})
             st-leg (assoc st0 :dac leg-dac)
-            res (hub-econ/exec-dac-revoke st-leg {"revocation" leg-rev})]
-        (is (true? (get-in res [:response "ok"])))
-        (is (= (:dac-id leg-dac) (get-in res [:response "dac_id"])))
-        (is (nil? (get-in res [:state :dac])))
-        (is (contains? (get-in res [:state :revoked-dacs]) (:dac-id leg-dac)))))
+            [st-out fx-out] (hub-econ/exec-dac-revoke st-leg {"revocation" leg-rev})
+            resp (:payload (first fx-out))]
+        (is (true? (get resp "ok")))
+        (is (= (:dac-id leg-dac) (get resp "dac_id")))
+        (is (nil? (:dac st-out)))
+        (is (contains? (:revoked-dacs st-out) (:dac-id leg-dac)))))
 
     (let [svc (assoc (service-gw/make-native-datalog-service-spec {:price-ech 0 :settlement-mode :free :advertise? false})
                      :executor-id :exec/datalog :require-grant? true)

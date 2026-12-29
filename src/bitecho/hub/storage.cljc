@@ -245,8 +245,7 @@
                                 "local_only" true
                                 "blob" blob
                                 "pointer" ptr}
-                     :effects [diag]
-                     :cache-effects (if cache-eff [cache-eff] [])
+                     :effects (cond-> [diag] cache-eff (conj cache-eff))
                      :net-envelopes (if rep-envelope [rep-envelope] [])
                      :stdout-events []})
                   {:ok? true
@@ -341,8 +340,7 @@
                     "endpoints" endpoints
                     "blob" blob
                     "pointer" pointer}
-         :effects []
-         :cache-effects (if cache-eff [cache-eff] [])
+         :effects (if cache-eff [cache-eff] [])
          :net-envelopes []
          :stdout-events []})
       (let [detail (cond-> {:cid cid
@@ -758,7 +756,7 @@
                                      "total_sha256" cid
                                      "manifest_cid" (:manifest-cid net-receipt)
                                      "chunks_count" (:chunks-count net-receipt)))
-         :cache-effects cache-effs
+         :effects (vec (or cache-effs []))
          :net-envelopes []
          :stdout-events []}))))
 
@@ -901,12 +899,12 @@
                                     (update :artifact-tombstones dissoc [subnet path])
                                     (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
                                     (common/sync-read-index-pointer st-after-burn subnet path :artifact ptr))
-                         :cache-effects [{:fx/type :fx/cas :op :cache-put
-                                          :cid cid
-                                          :blob blob
-                                          :size-bytes (fressian/count-bytes bs)
-                                          :media-type (:blob/media-type blob)
-                                          :tier :active-pointer}]
+                         :effects [{:fx/type :fx/cas :op :cache-put
+                                    :cid cid
+                                    :blob blob
+                                    :size-bytes (fressian/count-bytes bs)
+                                    :media-type (:blob/media-type blob)
+                                    :tier :active-pointer}]
                          :response (cond-> {"ok" true
                                             "subnet_id" subnet
                                             "path" path

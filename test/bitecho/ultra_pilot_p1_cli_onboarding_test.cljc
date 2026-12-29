@@ -143,30 +143,32 @@
                st3
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 5 "text" "live-match"}]
                (+ base-ts 300))
-          res (hub-ops/exec-wait st4 {"cmd" "wait"
-                                      "block" true
-                                      "after_ts" base-ts
-                                      "until_event" "broadcast-received"
-                                      "min_broadcast_seq" 5
-                                      "cursor" 1})
-          evs (get-in res [:response "events"])]
-      (is (true? (get-in res [:response "ok"])))
+          [_ fx1] (hub-ops/exec-wait st4 {"cmd" "wait"
+                                          "block" true
+                                          "after_ts" base-ts
+                                          "until_event" "broadcast-received"
+                                          "min_broadcast_seq" 5
+                                          "cursor" 1})
+          resp1 (:payload (first fx1))
+          evs (get resp1 "events")]
+      (is (true? (get resp1 "ok")))
       (is (= 1 (count evs)))
       (is (= "live-match" (get (first evs) "text")))
       (is (= 5 (get (first evs) "broadcast_seq")))
       (is (= (+ base-ts 300) (get (first evs) "timestamp_ms")))
-      (is (= 4 (get-in res [:response "cursor"])))
+      (is (= 4 (get resp1 "cursor")))
       ;; Live event was NOT dropped into after-ts-filter; only the old event was skipped by cursor (eid 1 <= cursor 1).
       ;; Verify live wait with cursor 0 drops old event into after-ts-filter and still matches Event 4.
-      (let [res2 (hub-ops/exec-wait st4 {"cmd" "wait"
-                                         "block" true
-                                         "after_ts" base-ts
-                                         "until_event" "broadcast-received"
-                                         "min_broadcast_seq" 5
-                                         "cursor" 0})
-            sup (get-in res2 [:state :delivery-telemetry :received-but-not-emitted])]
-        (is (= 1 (count (get-in res2 [:response "events"]))))
-        (is (= "live-match" (get (first (get-in res2 [:response "events"])) "text")))
+      (let [[st2 fx2] (hub-ops/exec-wait st4 {"cmd" "wait"
+                                              "block" true
+                                              "after_ts" base-ts
+                                              "until_event" "broadcast-received"
+                                              "min_broadcast_seq" 5
+                                              "cursor" 0})
+            resp2 (:payload (first fx2))
+            sup (get-in st2 [:delivery-telemetry :received-but-not-emitted])]
+        (is (= 1 (count (get resp2 "events"))))
+        (is (= "live-match" (get (first (get resp2 "events")) "text")))
         (is (= 1 (:after-ts-filter sup)))
         (is (= 1 (:event-type-mismatch sup)))
         (is (= 1 (:min-broadcast-seq-filter sup)))))))
