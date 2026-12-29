@@ -271,38 +271,34 @@
 
 (defn- store-new-vault
   [state vault-id entry]
-  (if (cell-shadow/active-cutover? state)
-    (let [lres (cell-shadow/direct-lock-cell
-                state {:origin-kind :vault
-                       :origin-id vault-id
-                       :owner (or (:owner-principal-id entry) (:payer entry) (:entity-uri entry) "")
-                       :amount (long (:balance entry))
-                       :asset-id :ECHO
-                       :custody-bucket (:custody-bucket entry)
-                       :seq (long (or (:vault-seq entry) 1))
-                       :epoch (long (or (:created-epoch entry) 0))
-                       :chartered? (contains? (or (:chartered-vaults state) #{}) vault-id)
-                       :puzzle-cid (:puzzle-hash entry)
-                       :owner-multisig (:owner-multisig entry)
-                       :meta {:entity-uri (:entity-uri entry)
-                              :custody-bucket (:custody-bucket entry)
-                              :payer (:payer entry)}})]
-      (if (:ok? lres) lres {:ok? false :error (or (:error lres) :vault-cell-lock-failed)}))
-    {:ok? true :state (assoc-in state [:vaults vault-id] entry)}))
+  (let [lres (cell-shadow/direct-lock-cell
+              state {:origin-kind :vault
+                     :origin-id vault-id
+                     :owner (or (:owner-principal-id entry) (:payer entry) (:entity-uri entry) "")
+                     :amount (long (:balance entry))
+                     :asset-id :ECHO
+                     :custody-bucket (:custody-bucket entry)
+                     :seq (long (or (:vault-seq entry) 1))
+                     :epoch (long (or (:created-epoch entry) 0))
+                     :chartered? (contains? (or (:chartered-vaults state) #{}) vault-id)
+                     :puzzle-cid (:puzzle-hash entry)
+                     :owner-multisig (:owner-multisig entry)
+                     :meta {:entity-uri (:entity-uri entry)
+                            :custody-bucket (:custody-bucket entry)
+                            :payer (:payer entry)}})]
+    (if (:ok? lres) lres {:ok? false :error (or (:error lres) :vault-cell-lock-failed)})))
 
 (defn create-vault
-  "Creates a new persistent vault (`:cells` in `:active-cutover`, else `[:vaults vault-id]`).
+  "Creates a new persistent vault in canonical `:cells`.
    Enforces `:max-vaults` cap, `:min-vault-balance-ech` dust floor, cryptographic Ed25519 / Root
    multisig authorization, and atomic funding debit from `[:ledger payer]` or `:root-unallocated`
    (BIP-026 §1.1 P1.4, B1)."
   [state {:keys [vault-id entity-uri custody-bucket puzzle-hash balance created-epoch
                  payer signature principal-proof funding-source root-signatures signatures owner-signatures]}]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        bal (long0 balance)
+  (let [bal (long0 balance)
         max-v (long0 state :max-vaults default-max-vaults)
         min-bal (long0 state :min-vault-balance-ech default-min-vault-balance-ech)
-        active-count (if cutover? (cell-shadow/live-origin-count state :vault)
-                         (count (filter #(= :active (:status (val %))) (:vaults state))))
+        active-count (cell-shadow/live-origin-count state :vault)
         twin-set (or (:advisory-twin-pubkeys state) #{})
         norm-payer (circle/normalize-spki-pubkey payer)
         root-funding? (or (= :root-unallocated funding-source)
@@ -481,8 +477,7 @@
    - Enforces advisory-twin isolation, canonical SLA oracle attestation verification, and relock
      puzzle-hash binding (BIP-026 §1.4 P4.1, B6)."
   [state {:keys [vault-id vault-seq puzzle-source solution epoch oracle-attestations]}]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        v (cell-shadow/get-vault state vault-id)
+  (let [v (cell-shadow/get-vault state vault-id)
         take-bps (long (or (:settlement-take-bps state) default-settlement-take-bps))
         min-bal (long (or (:min-vault-balance-ech state) default-min-vault-balance-ech))
         chartered (or (:chartered-vaults state) #{})
@@ -556,13 +551,11 @@
                         ;; Apply chartered 0-take :allocate outputs preserving exact :custody-bucket
                         alloc-res (reduce (fn [acc a]
                                             (let [tid (:target-vault-id a)
-                                                  amt (long (:amount a))]
-                                              (if cutover?
-                                                (let [cr (cell-shadow/direct-credit-cell acc {:origin-kind :vault :origin-id tid :delta amt :epoch ep})]
-                                                  (if (:ok? cr)
-                                                    (:state cr)
-                                                    (reduced {:alloc-error (or (:error cr) :vault-cell-credit-failed) :target-vault-id tid})))
-                                                (update-in acc [:vaults tid :balance] (fnil + 0) amt))))
+                                                  amt (long (:amount a))
+                                                  cr (cell-shadow/direct-credit-cell acc {:origin-kind :vault :origin-id tid :delta amt :epoch ep})]
+                                              (if (:ok? cr)
+                                                (:state cr)
+                                                (reduced {:alloc-error (or (:error cr) :vault-cell-credit-failed) :target-vault-id tid}))))
                                           rel-applied
                                           allocs)]
                     (if (:alloc-error alloc-res)
@@ -573,13 +566,11 @@
                                              :vault-seq (inc (long (:vault-seq v)))
                                              :puzzle-hash next-puzzle-hash
                                              :status (if (zero? relock-amt) :closed :active))
-                            rr (if cutover?
-                                 (cell-shadow/direct-relock-cell
-                                  alloc-res
-                                  {:origin-kind :vault :origin-id vault-id :spend-kind :spend
-                                   :new-amount relock-amt :seq (:vault-seq updated-v)
-                                   :next-puzzle-cid next-puzzle-hash :epoch ep})
-                                 {:ok? true :state (assoc-in alloc-res [:vaults vault-id] updated-v)})]
+                            rr (cell-shadow/direct-relock-cell
+                                alloc-res
+                                {:origin-kind :vault :origin-id vault-id :spend-kind :spend
+                                 :new-amount relock-amt :seq (:vault-seq updated-v)
+                                 :next-puzzle-cid next-puzzle-hash :epoch ep})]
                         (if-not (:ok? rr)
                           (diag-fail state (or (:error rr) :vault-cell-relock-failed) {:vault-id vault-id})
                           {:ok? true
@@ -692,8 +683,7 @@
    or `:principal-proof` is active, guards & prunes `:used-nonces` across epochs, fails closed on
    `:active-cutover` cell relock errors, and isolates custody burns from `:epoch-settlement-takes`."
   [state {:keys [dac-id receiver amount epoch nonce signature principal-proof]}]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        dac (get-in state [:vault-spend-dacs dac-id])
+  (let [dac (get-in state [:vault-spend-dacs dac-id])
         v (when dac (cell-shadow/get-vault state (:vault-id dac)))
         ep (long0 epoch)
         amt (long0 amount)
@@ -758,11 +748,9 @@
       g-err (fail g-err dd)
       (> amt (long (:balance v))) (diag-fail state :insufficient-vault-balance)
       :else
-      (let [rr (if cutover?
-                 (cell-shadow/direct-relock-cell
-                  state {:origin-kind :vault :origin-id (:vault-id dac) :spend-kind :spend
-                         :new-amount (- (long (:balance v)) amt) :epoch ep})
-                 {:ok? true :state (update-in state [:vaults (:vault-id dac) :balance] - amt)})]
+      (let [rr (cell-shadow/direct-relock-cell
+                state {:origin-kind :vault :origin-id (:vault-id dac) :spend-kind :spend
+                       :new-amount (- (long (:balance v)) amt) :epoch ep})]
         (if-not (:ok? rr)
           (fail (or (:error rr) :vault-cell-relock-failed) (assoc dd :vault-id (:vault-id dac)))
           (let [take-amt (escrow/calculate-escrow-settlement-take amt take-bps)
@@ -786,31 +774,14 @@
         sunset-ep (treasury/effective-bootstrap-sunset-epoch st0)]
     (if (< (long current-epoch) sunset-ep)
       {:ok? true :burned 0 :state st0 :effects []}
-      (if (cell-shadow/active-cutover? st0)
-        (let [sr (cell-shadow/direct-sunset-bootstrap-cells st0 current-epoch)]
-          (if (:ok? sr)
-            {:ok? true
-             :burned (:burned sr)
-             :state (update (:state sr) :sunset-custody-burned (fnil + 0) (:burned sr))
-             :effects (vec (or (:effects sr) []))}
-            (assoc (diag-fail st0 :cell-consume-failed {:stage :bootstrap-sunset :error (:error sr)})
-                   :burned 0 :effects (vec (or (:effects sr) [])))))
-        (let [[vaults' burned]
-              (reduce (fn [[vm acc-burned] [vid v]]
-                        (if (and (= :bootstrap (:custody-bucket v))
-                                 (pos? (long (or (:balance v) 0))))
-                          (let [b (long (:balance v))]
-                            [(assoc vm vid (assoc v :balance 0 :status :sunset-burned))
-                             (+ acc-burned b)])
-                          [(assoc vm vid v) acc-burned]))
-                      [{} 0]
-                      (:vaults st0))]
+      (let [sr (cell-shadow/direct-sunset-bootstrap-cells st0 current-epoch)]
+        (if (:ok? sr)
           {:ok? true
-           :burned burned
-           :state (-> st0
-                      (assoc :vaults vaults')
-                      (update :sunset-custody-burned (fnil + 0) burned))
-           :effects []})))))
+           :burned (:burned sr)
+           :state (update (:state sr) :sunset-custody-burned (fnil + 0) (:burned sr))
+           :effects (vec (or (:effects sr) []))}
+          (assoc (diag-fail st0 :cell-consume-failed {:stage :bootstrap-sunset :error (:error sr)})
+                 :burned 0 :effects (vec (or (:effects sr) []))))))))
 
 (def ^:private sum-vault-buckets account/sum-vault-buckets)
 

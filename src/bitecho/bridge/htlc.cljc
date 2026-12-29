@@ -325,8 +325,7 @@
 
 (defn- run-consensus-htlc
   [state acct-id asset-id op-fn params post-ledger-fn cell-mut-fn]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        dur (or (get-in state [:durable :bridge/htlc]) {})
+  (let [dur (or (get-in state [:durable :bridge/htlc]) {})
         asset (schema/normalize-asset-id (or asset-id :ECHO))
         nid (schema/normalize-hex acct-id)
         echo? (= :ECHO asset)
@@ -341,10 +340,8 @@
     (if-not (:ok? res)
       res
       (let [l' (if post-ledger-fn (post-ledger-fn (:ledger res)) (:ledger res))
-            dur' (cond-> (if cutover?
-                           (-> (dissoc dur :htlcs)
-                               (merge (select-keys l' [:used-hashlocks :used-hashlock-expiries])))
-                           (merge dur (select-keys l' [:htlcs :used-hashlocks :used-hashlock-expiries])))
+            dur' (cond-> (-> (dissoc dur :htlcs)
+                             (merge (select-keys l' [:used-hashlocks :used-hashlock-expiries])))
                    (not echo?) (assoc :balances (:balances l')))
             st0 (if echo?
                   (let [acct (or (get-in state [:ledger nid])
@@ -353,7 +350,7 @@
                         (assoc-in [:ledger nid] (assoc acct :balance (long (get-in l' [:balances [nid :ECHO]] 0))))
                         (assoc-in [:durable :bridge/htlc] dur')))
                   (assoc-in state [:durable :bridge/htlc] dur'))]
-        (if (and cutover? cell-mut-fn)
+        (if cell-mut-fn
           (let [cm (cell-mut-fn st0 res)]
             (if (:ok? cm)
               (cond-> (assoc res :state (:state cm))
@@ -368,8 +365,8 @@
           (assoc res :state st0))))))
 
 (defn apply-consensus-htlc-lock
-  "Pure consensus adapter delegating `:htlc-lock` to `lock-htlc` into `:cells` (in `:active-cutover`)
-   or `[:durable :bridge/htlc]` + `:ledger`. Atomic: Cell failure preserves pre-debit state."
+  "Pure consensus adapter delegating `:htlc-lock` to `lock-htlc` into canonical `:cells`
+   + `[:durable :bridge/htlc]` + `:ledger`. Atomic: Cell failure preserves pre-debit state."
   [state {:keys [htlc-id sender asset-id current-epoch] :as params}]
   (let [eff-asset (or asset-id :ECHO)]
     (run-consensus-htlc

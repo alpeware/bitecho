@@ -1989,7 +1989,7 @@
                   cs-pol (server-shared/resolve-server-cell-shadow-policy config)
                   cs-mode (if (map? vst)
                             (cell-shadow/resolve-cell-mode vst)
-                            (if (:ok? cs-pol) (:cell-shadow-mode cs-pol) :disabled))
+                            (if (:ok? cs-pol) (:cell-shadow-mode cs-pol) :active-cutover))
                   cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode (:cells vst))]
               (if wants-json?
                 (let [payload (status-core/merge-full-node-statusz-contract

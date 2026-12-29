@@ -464,12 +464,7 @@
    equality (`(= (:custody-bucket p-vault) (:custody-bucket c-vault))`) and 0 take."
   [state {:keys [circle-path parent-vault-id consent-round]} ctx]
   (let [c-res (verify-consent-round consent-round ctx)
-        cutover? (cell-shadow/active-cutover? state)
-        read-v (fn [vid]
-                 (when vid
-                   (if cutover?
-                     (some-> (cell-shadow/cell-by-origin state :vault vid) cell-shadow/project-vault-from-cell)
-                     (get-in state [:vaults vid]))))
+        read-v (fn [vid] (when vid (cell-shadow/get-vault state vid)))
         circle-desc (get-in state [:entity-descriptors circle-path])
         c-vault-id (:vault-id circle-desc)
         c-vault (read-v c-vault-id)
@@ -498,7 +493,7 @@
                         revoked-leases)
             st2 (assoc-in st1 [:entity-descriptors circle-path :status] :dissolved)
             ep (long (or (:epoch state) 0))]
-        (if (and has-principal? cutover?)
+        (if has-principal?
           (let [fail (fn [code r vid]
                        {:ok? false :error (or (:error r) code) :state state
                         :effects (conj (vec (:effects r))
@@ -512,17 +507,11 @@
                   (fail :cell-credit-failed r2 parent-vault-id)
                   {:ok? true :state (:state r2) :returned-principal principal
                    :revoked-leases revoked-leases :effects (vec (concat (:effects r1) (:effects r2)))}))))
-          (let [st3 (if has-principal?
-                      (-> st2
-                          (assoc-in [:vaults c-vault-id :balance] 0)
-                          (assoc-in [:vaults c-vault-id :status] :dissolved)
-                          (update-in [:vaults parent-vault-id :balance] (fnil + 0) principal))
-                      st2)]
-            {:ok? true
-             :state st3
-             :returned-principal principal
-             :revoked-leases revoked-leases
-             :effects []}))))))
+          {:ok? true
+           :state st2
+           :returned-principal principal
+           :revoked-leases revoked-leases
+           :effects []})))))
 
 (defn initiate-recovery
   "Initiates timelocked lost-key recovery (`timelock-epochs >= 168`) with guardian quorum."

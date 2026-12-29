@@ -596,7 +596,7 @@
           explicit-mode? (or (contains? (set (:explicit-cli-keys cfg)) :cell-shadow-mode)
                              (some? (get-in cfg [:cell-shadow :cell-shadow-mode]))
                              (some? (get-in cfg [:domains :cell-shadow :cell-shadow-mode]))
-                             (and (some? cm) (or (not= :disabled cm) (not (or (contains? cfg :explicit-cli-keys) (contains? cfg :envelope-v2-read?))))))
+                             (and (some? cm) (or (not= :active-cutover cm) (not (or (contains? cfg :explicit-cli-keys) (contains? cfg :envelope-v2-read?))))))
           schema-ver (long (or (:snapshot-schema-version scfg) (:snapshot-schema-version state) 1))]
       (when (and consensus-req? explicit-mode? (not= :active-cutover pol-mode))
         (let [d {:requested-mode pol-mode :required-mode :active-cutover :snapshot-schema-version schema-ver}]
@@ -615,14 +615,16 @@
         (if (= :disabled mode)
           (dissoc st0 :cell-shadow)
           (do
-            (when (and (#{:genesis-reserved :active-cutover} mode) (< schema-ver 2))
+            (when (and explicit-mode? (#{:genesis-reserved :active-cutover} mode) (< schema-ver 2))
               (throw (ex-info (str "Cell-shadow " mode " requires Snapshot Schema v2")
                               {:error (if cut? :active-cutover-requires-schema-v2 :genesis-reserved-requires-schema-v2)
                                :snapshot-schema-version schema-ver})))
-            (when (and cut? (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
+            (when (and explicit-mode? cut? (not (and (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))))
               (throw (ex-info "Cell-shadow :active-cutover requires valid 64-hex :network-genesis-cid"
                               {:error :active-cutover-requires-genesis-cid :network-genesis-cid gen-cid})))
-            (let [norm-cid (if cut? (str/lower-case (str/trim gen-cid)) gen-cid)
+            (let [norm-cid (if (and cut? (string? gen-cid) (re-matches #"(?i)[0-9a-f]{64}" (str/trim gen-cid)))
+                             (str/lower-case (str/trim gen-cid))
+                             gen-cid)
                   has-cons? (and cut? (or (seq (:cells st0)) (seq (:rev-by-origin st0)) (seq (:cell-nullifiers st0))))
                   opts {:mode mode :network-uri net-uri :network-genesis-cid norm-cid}
                   [sh fx] (if has-cons?

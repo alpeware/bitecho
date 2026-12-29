@@ -1951,8 +1951,8 @@
       :cookie-secret cookie-secret})))
 
 (def resolve-server-cell-shadow-policy
-  "Wave 50: Resolves effective full-node `--cell-shadow-mode` policy from `config`
-   (`CLI > :domains :cell-shadow / :cell-shadow > :disabled`), failing closed on held modes."
+  "Wave 50 / BIP-065 Wave 2A: Resolves effective full-node `--cell-shadow-mode` policy from `config`
+   (`CLI > :domains :cell-shadow / :cell-shadow > :active-cutover`), failing closed on held modes."
   flags/resolve-config-cell-shadow-policy)
 
 (defn apply-pre-auth-cookie-policy-to-defense-state

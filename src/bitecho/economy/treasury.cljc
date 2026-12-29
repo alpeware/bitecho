@@ -5,7 +5,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
-            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [clojure.string :as string]))
@@ -211,37 +210,17 @@
 
 (defn total-supply-ech
   "Computes total live ECHO supply (clamped >= 0; returns explicit `:total-supply-ech` when provided):
-   - In `:active-cutover` (`:cell-shadow-mode`), sums `:ledger` + live non-chartered `:ECHO` `:cells`
-     + `:root-unallocated` (never double-counting legacy ledgers, surviving G-C2b 5-ledger deletion).
-   - Otherwise sums `:ledger` + locked `:escrows` + open/locked `:bounty-escrows` + active non-chartered
-     `:vaults` + unspent `:ECHO` `[:rollup-ledger :escrows]` + locked `:ECHO` `[:durable :bridge/htlc :htlcs]`
-     + `:root-unallocated`."
+   sums `:ledger` + live non-chartered `:ECHO` `:cells` + `:root-unallocated`
+   (canonical single-authority `:cells` accounting; BIP-065 Wave 2A)."
   [state-or-ctx]
   (cond
     (integer? state-or-ctx) (max 0 (long state-or-ctx))
     (map? state-or-ctx)
     (if (integer? (:total-supply-ech state-or-ctx))
       (max 0 (long (:total-supply-ech state-or-ctx)))
-      (let [active-cells? (cell-shadow/active-cutover? state-or-ctx)
-            chartered (or (:chartered-vaults state-or-ctx) #{})
-            locked (if active-cells?
-                     (sum-map-kv (:cells state-or-ctx)
-                                 #(when (and (= :live (:status %2)) (not (:chartered? %2)) (echo-asset? %2))
-                                    (:amount %2)))
-                     (+ (sum-map-kv (:escrows state-or-ctx) #(when (= :locked (:status %2)) (:amount %2)))
-                        (sum-map-kv (:bounty-escrows state-or-ctx)
-                                    #(when (#{:open :locked} (:status %2))
-                                       (or (:gross-amount %2) (:reward-amount %2) (:amount %2))))
-                        (sum-map-kv (:vaults state-or-ctx)
-                                    #(when (and (not= :dissolved (:status %2))
-                                                (not (:chartered? %2)) (not (contains? chartered %1)))
-                                       (or (:balance %2) (:amount %2))))
-                        (sum-map-kv (get-in state-or-ctx [:rollup-ledger :escrows])
-                                    #(when (and (not (:refunded? %2)) (echo-asset? %2))
-                                       (- (long (or (:cap %2) 0)) (long (or (:spent %2) 0)))))
-                        (sum-map-kv (get-in state-or-ctx [:durable :bridge/htlc :htlcs])
-                                    #(when (and (= :locked (:status %2)) (echo-asset? %2))
-                                       (:amount %2)))))]
+      (let [locked (sum-map-kv (:cells state-or-ctx)
+                               #(when (and (= :live (:status %2)) (not (:chartered? %2)) (echo-asset? %2))
+                                  (:amount %2)))]
         (+ (ledger-balance-sum (:ledger state-or-ctx))
            locked
            (max 0 (long (or (:root-unallocated state-or-ctx) 0))))))

@@ -965,6 +965,17 @@
   [state _cmd-map]
   (let [vst (or (:vault-state state) (account/init-vaults-state {}))
         cons-chk (account/verify-7-bucket-conservation vst)
+        cell-vaults (into {}
+                          (keep (fn [[_ c]]
+                                  (when (and (map? c) (= :live (:status c)) (= :vault (:origin-kind c)))
+                                    [(:origin-id c)
+                                     {:vault-id (:origin-id c)
+                                      :entity-uri (get-in c [:meta :entity-uri])
+                                      :custody-bucket (or (:custody-bucket c) (get-in c [:meta :custody-bucket]))
+                                      :balance (long0 c :amount)
+                                      :status :active
+                                      :created-epoch (long0 c :created-epoch)}])))
+                          (or (:cells vst) {}))
         vaults-map (into {}
                          (map (fn [[vid v]]
                                 [(str vid)
@@ -974,7 +985,7 @@
                                   "balance" (long0 v :balance)
                                   "status" (when-let [s (:status v)] (name s))
                                   "created_epoch" (long0 v :created-epoch)}]))
-                         (or (:vaults vst) {}))
+                         (or (seq cell-vaults) (:vaults vst) {}))
         vdacs-map (into {}
                         (map (fn [[did d]]
                                [(str did)

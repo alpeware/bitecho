@@ -1552,7 +1552,7 @@
     (not (map? state))
     {:ok? false :error :upgrade-v3-invalid-state}
 
-    (not (cell-shadow/active-cutover? state))
+    (not= :active-cutover (cell-shadow/resolve-cell-mode state))
     {:ok? false :error :upgrade-v3-requires-active-cutover}
 
     (not (map? (:cells state)))
@@ -1700,6 +1700,32 @@
       {:ok? false :error :gen1-cell-lift-failed :effects errs}
       {:ok? true :cells (or (:cells s') {}) :rev-by-origin (or (:rev-by-origin s') {})})))
 
+(defn- gen1-legacy-supply-ech
+  "Computes total ECHO supply for a legacy Gen-1 snapshot (before `:cells` exist) during Option B migration."
+  [st]
+  (if (or (integer? (:total-supply-ech st)) (seq (:cells st)))
+    (treasury/total-supply-ech st)
+    (let [chartered (or (:chartered-vaults st) #{})
+          sum-kv (fn [m f]
+                   (if (map? m)
+                     (reduce-kv (fn [acc k v] (+ acc (max 0 (long (or (when (map? v) (f k v)) 0))))) 0 m)
+                     0))
+          echo? #(= :ECHO (or (:asset-id %) :ECHO))
+          locked (+ (sum-kv (:escrows st) #(when (= :locked (:status %2)) (:amount %2)))
+                    (sum-kv (:bounty-escrows st)
+                            #(when (#{:open :locked} (:status %2))
+                               (or (:gross-amount %2) (:reward-amount %2) (:amount %2))))
+                    (sum-kv (:vaults st)
+                            #(when (and (not= :dissolved (:status %2))
+                                        (not (:chartered? %2)) (not (contains? chartered %1)))
+                               (or (:balance %2) (:amount %2))))
+                    (sum-kv (get-in st [:rollup-ledger :escrows])
+                            #(when (and (not (:refunded? %2)) (echo? %2))
+                               (- (long (or (:cap %2) 0)) (long (or (:spent %2) 0)))))
+                    (sum-kv (get-in st [:durable :bridge/htlc :htlcs])
+                            #(when (and (= :locked (:status %2)) (echo? %2)) (:amount %2))))]
+      (+ (treasury/total-supply-ech st) locked))))
+
 (defn apply-option-b-genesis-reset-snapshot
   "Pure Gate G-C2a / G-C2b-2 Option B storage-preserving genesis reset snapshot transform:
    1. Enforces fail-closed transient-status guard across all 5 legacy ledgers.
@@ -1717,7 +1743,7 @@
    (let [target-mode (or (:target-mode opts) :active-cutover)
          preserve-live? (if (contains? opts :preserve-live-cells?) (boolean (:preserve-live-cells? opts)) true)
          pre-ep (long (or (:pre-reset-epoch opts) (:epoch gen1-state) (:last-executed-finalized-epoch gen1-state) 0))
-         pre-supply (treasury/total-supply-ech gen1-state)
+         pre-supply (gen1-legacy-supply-ech gen1-state)
          net-uri (or (:network-uri opts) (:network-uri gen1-state) (get-in gen1-state [:config :network-uri]) "devnet.bitecho.org")
          gen2-cid (normalize-hex (:network-genesis-cid reset-pointer))
          transients (scan-transient-legacy-statuses gen1-state)

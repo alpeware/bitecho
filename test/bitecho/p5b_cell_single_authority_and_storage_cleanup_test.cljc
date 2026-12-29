@@ -12,14 +12,21 @@
       `get-htlc` + `all-escrows`/`all-htlcs` return identical projected shapes in `:active-cutover`
       vs `:disabled`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bridge.htlc :as htlc]
+            [bitecho.circles.vault :as vault]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.economy.treasury :as treasury]
+            [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.physics.storage :as phys-storage]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -263,15 +270,119 @@
                                                     :expires-epoch (+ ep 20)
                                                     :meta {:receiver "erin" :hashlock hl :pair-role :initiator}})
                             :state)]
-             (and (= (cell/get-escrow st-disabled "esc-1") (cell/get-escrow st-cut "esc-1"))
-                  (= (cell/get-vault st-disabled "vlt-1") (cell/get-vault st-cut "vlt-1"))
-                  (= (cell/get-bounty st-disabled "bnt-1") (cell/get-bounty st-cut "bnt-1"))
-                  (= (cell/get-htlc st-disabled "htlc-1") (cell/get-htlc st-cut "htlc-1"))
-                  (= (cell/all-escrows st-disabled) (cell/all-escrows st-cut))
-                  (= (cell/all-htlcs st-disabled) (cell/all-htlcs st-cut))
+             (and (= leg-escrow (cell/get-escrow st-cut "esc-1"))
+                  (= leg-vault (cell/get-vault st-cut "vlt-1"))
+                  (= leg-bounty (cell/get-bounty st-cut "bnt-1"))
+                  (= leg-htlc (cell/get-htlc st-cut "htlc-1"))
+                  (= {"esc-1" leg-escrow} (cell/all-escrows st-cut))
+                  (= {"vlt-1" leg-vault} (cell/all-vaults st-cut))
+                  (= {"htlc-1" leg-htlc} (cell/all-htlcs st-cut))
+                  (nil? (cell/get-escrow st-disabled "esc-1"))
                   (nil? (cell/get-escrow st-cut "missing"))
                   (nil? (cell/get-vault st-cut "missing"))
                   (nil? (cell/get-bounty st-cut "missing"))
                   (nil? (cell/get-htlc st-cut "missing")))))
           res (tc/quick-check 30 prop-fn)]
       (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; BIP-065 Wave 2A: Default :active-cutover & Exclusive :cells Write Invariants
+;; =============================================================================
+
+(def ^:private w2a-kp (crypto/generate-keypair))
+(def ^:private w2a-pk (fressian/bytes->hex (:public w2a-kp)))
+(def ^:private w2a-puzzle-hash (apply str (repeat 64 "b")))
+
+(defspec ^{:doc "BIP-065 Wave 2A: Fresh states, CLI flags, config policy, and security-flags echo default to :active-cutover."}
+  prop-wave2a-fresh-state-defaults-to-active-cutover 50
+  (prop/for-all [ep (gen/choose 0 500)
+                 bal (gen/choose 0 1000000)]
+                (let [st {:epoch ep :ledger {w2a-pk {:balance bal :seq 0 :deps []}}}
+                      cli (flags/parse-cell-shadow-flags [])
+                      pol (flags/resolve-config-cell-shadow-policy {})
+                      echo (flags/build-security-flags-echo {})]
+                  (and (= :active-cutover (flags/resolve-cell-mode st))
+                       (true? (:ok? cli))
+                       (= :active-cutover (:cell-shadow-mode cli))
+                       (true? (:ok? pol))
+                       (= :active-cutover (:cell-shadow-mode pol))
+                       (= :active-cutover (:cell-shadow-mode echo))))))
+
+(defspec ^{:doc "BIP-065 Wave 2A: Vault, HTLC, and circle dissolution transitions write exclusively to :cells with zero legacy dual writes and exact supply conservation."}
+  prop-wave2a-vault-htlc-circle-write-exclusively-to-cells 20
+  (prop/for-all [v-amt (gen/choose 1000 50000)
+                 h-amt (gen/choose 100 5000)
+                 suffix (gen/choose 1 99999)]
+                (let [st0 {:epoch 1
+                           :network-uri "devnet.bitecho.org"
+                           :network-genesis-cid sample-genesis
+                           :require-pqc-identity? false
+                           :min-vault-balance-ech 100
+                           :ledger {w2a-pk {:balance 1000000 :seq 0 :deps []}}}
+                      vid (str "vault-w2a-" suffix)
+                      tuple (vault/vault-create-signing-tuple
+                             {:network-uri "devnet.bitecho.org"
+                              :network-genesis-cid sample-genesis
+                              :vault-id vid
+                              :entity-uri "circle://devnet.bitecho.org/w2a"
+                              :custody-bucket :ecosystem
+                              :puzzle-hash w2a-puzzle-hash
+                              :payer w2a-pk
+                              :balance v-amt
+                              :created-epoch 1})
+                      sig (fressian/bytes->hex (crypto/sign-canonical (:private w2a-kp) tuple))
+                      vres (vault/create-vault st0 {:vault-id vid
+                                                    :entity-uri "circle://devnet.bitecho.org/w2a"
+                                                    :custody-bucket :ecosystem
+                                                    :puzzle-hash w2a-puzzle-hash
+                                                    :balance v-amt
+                                                    :created-epoch 1
+                                                    :payer w2a-pk
+                                                    :signature sig})
+                      st1 (:state vres)
+                      hid (str "htlc-w2a-" suffix)
+                      hlock (apply str (repeat 64 "c"))
+                      hres (htlc/apply-consensus-htlc-lock
+                            st1 {:htlc-id hid
+                                 :sender w2a-pk
+                                 :receiver (apply str (repeat 64 "e"))
+                                 :asset-id :ECHO
+                                 :amount h-amt
+                                 :hashlock hlock
+                                 :timelock-epoch 50
+                                 :current-epoch 1})
+                      st2 (:state hres)
+          ;; Circle dissolution moves principal strictly via :cells
+                      st-c0 (assoc st2 :entity-descriptors
+                                   {"circle://devnet.bitecho.org/root" {:entity-kind :sovereign-id :vault-id "v-parent"}
+                                    "circle://devnet.bitecho.org/root/sub" {:entity-kind :circle :vault-id vid}})
+                      st-c1 (:state (cell/direct-lock-cell st-c0 {:origin-kind :vault :origin-id "v-parent"
+                                                                  :owner w2a-pk :amount 5000 :asset-id :ECHO
+                                                                  :custody-bucket :ecosystem :epoch 1}))
+                      prop-cid (apply str (repeat 64 "d"))
+                      ballot-sig (fressian/bytes->hex
+                                  (crypto/sign (:private w2a-kp)
+                                               (fressian/encode-canonical
+                                                (circle/consent-ballot-signing-tuple prop-cid w2a-pk :consent))))
+                      dres (circle/dissolve-circle st-c1 {:circle-path "circle://devnet.bitecho.org/root/sub"
+                                                          :parent-vault-id "v-parent"
+                                                          :consent-round {:proposal-cid prop-cid
+                                                                          :lead-link-pubkey w2a-pk
+                                                                          :quorum-size 1
+                                                                          :ballots {w2a-pk {:vote :consent :signature ballot-sig}}}}
+                                                   {:advisory-twin-pubkeys #{} :require-pqc-identity? false})]
+                  (and (true? (:ok? vres))
+                       (some? (cell/get-vault st1 vid))
+                       (empty? (:vaults st1))
+                       (= v-amt (:balance (cell/get-vault st1 vid)))
+                       (= (treasury/total-supply-ech st0) (treasury/total-supply-ech st1))
+                       (true? (:ok? hres))
+                       (some? (cell/get-htlc st2 hid))
+                       (empty? (get-in st2 [:durable :bridge/htlc :htlcs]))
+                       (= h-amt (:amount (cell/get-htlc st2 hid)))
+                       (= (treasury/total-supply-ech st0) (treasury/total-supply-ech st2))
+                       (true? (:ok? dres))
+                       (= v-amt (:returned-principal dres))
+                       (empty? (:vaults (:state dres)))
+                       (nil? (cell/get-vault (:state dres) vid))
+                       (= (+ 5000 v-amt) (:balance (cell/get-vault (:state dres) "v-parent")))))))

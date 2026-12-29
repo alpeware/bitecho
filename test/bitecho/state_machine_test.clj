@@ -3767,7 +3767,7 @@
                                                                     :expires-epoch exp-ep
                                                                     :sender alice-pub})
                                            new-st (:state res)]
-                                       (if (= :locked (get-in new-st [:escrows eid :status]))
+                                       (if (= :locked (:status (cell/get-escrow new-st eid)))
                                          [new-st (assoc active-eids idx eid)]
                                          [new-st active-eids]))
 
@@ -3836,11 +3836,12 @@
                       final-alice (or (:balance (get-in final-st [:ledger alice-pub])) 0)
                       final-bob (or (:balance (get-in final-st [:ledger bob-pub])) 0)
                       final-takes (reduce + 0 (vals (:epoch-settlement-takes final-st)))
-                      locked-sum (reduce + 0 (map :amount (filter #(= :locked (:status %)) (vals (:escrows final-st)))))]
+                      live-escs (cell/all-escrows final-st)
+                      locked-sum (reduce + 0 (map :amount (filter #(= :locked (:status %)) (vals live-escs))))]
                   (and
                    (= initial-alice-bal (+ final-alice final-bob final-takes locked-sum))
-                   (every? (fn [[_ esc]] (contains? #{:locked :released :refunded} (:status esc)))
-                           (:escrows final-st))))))
+                   (every? (fn [[_ esc]] (= :locked (:status esc)))
+                           live-escs)))))
 
 (deftest test-escrow-unit-fail-closed-guards
   (testing "Escrow fail-closed guards on sender spoofing, self-dealing, invalid hashes, amounts, and dates"
@@ -3910,7 +3911,7 @@
                                                    :escrow-id eid
                                                    :sender bob-pub
                                                    :epoch 2})]
-        (is (= :refunded (get-in (:state refund-res) [:escrows eid :status])))
+        (is (nil? (cell/get-escrow (:state refund-res) eid)))
         (is (= 1000 (:balance (get-in (:state refund-res) [:ledger alice-pub])))))
 
       ;; 7. Payer outcome signature release succeeds
@@ -3929,7 +3930,7 @@
                                                     :payer-signature payer-sig
                                                     :sender bob-pub
                                                     :epoch 2})]
-        (is (= :released (get-in (:state release-res) [:escrows eid :status])))
+        (is (nil? (cell/get-escrow (:state release-res) eid)))
         (is (pos? (:balance (get-in (:state release-res) [:ledger bob-pub]))))))))
 
 (deftest test-consensus-escrow-streamlet-finalization-and-spendable-balance
@@ -3973,7 +3974,7 @@
                                                               :blocks {(streamlet/hash-block block) block}
                                                               :head-hash (streamlet/hash-block block)))]
         (is (= 600 (:balance (get-in s-after-block [:ledger pub]))))
-        (is (= :locked (get-in s-after-block [:escrows eid :status])))
+        (is (= :locked (:status (cell/get-escrow s-after-block eid))))
         ;; 4. Execute block with release receipt
         (let [payer-sig (escrow/sign-escrow-release (:private kp) eid d-hash)
               release-receipt {:receipt-id (str "release:" eid)
@@ -3988,7 +3989,7 @@
                                                               :blocks {(streamlet/hash-block block) block
                                                                        (streamlet/hash-block block2) block2}
                                                               :head-hash (streamlet/hash-block block2)))]
-          (is (= :released (get-in s-after-rel [:escrows eid :status])))
+          (is (nil? (cell/get-escrow s-after-rel eid)))
           (is (= 398 (:balance (get-in s-after-rel [:ledger bob-pub])))) ;; 400 - 2 (50 bps take) = 398
           (is (= 2 (get-in s-after-rel [:epoch-settlement-takes 2]))))))))
 
@@ -4061,9 +4062,9 @@
             s2 (:state (sm/handle-event s1 {:type :lock-intent :escrow-id eid2 :payer alice-pub :receiver bob-pub :amount 300 :deliverable-hash d-hash :created-epoch 200 :expires-epoch 350 :sender alice-pub}))
             payer-sig (escrow/sign-escrow-release (:private alice-kp) eid1 d-hash)
             s3 (:state (sm/handle-event s2 {:type :release-intent :escrow-id eid1 :payer-signature payer-sig :sender bob-pub :epoch 201}))]
-        (is (= :released (get-in s3 [:escrows eid1 :status])))
-        (is (= 201 (get-in s3 [:escrows eid1 :settled-epoch])))
-        (is (= :locked (get-in s3 [:escrows eid2 :status])))
+        (is (nil? (cell/get-escrow s3 eid1)))
+        (is (= 1 (count (:cell-nullifiers s3))))
+        (is (= :locked (:status (cell/get-escrow s3 eid2))))
         (is (contains? (:settled-escrow-ids s3) eid1))
 
         ;; 4. Verify timeout refund authorization (Note 3):
@@ -4075,15 +4076,15 @@
           (is (= s-timeout (:state charlie-res)))
           ;; Payer can trigger timeout refund
           (let [payer-res (sm/handle-event s-timeout {:type :refund-intent :escrow-id eid2 :sender alice-pub :epoch 360})]
-            (is (= :refunded (get-in (:state payer-res) [:escrows eid2 :status])))))
+            (is (nil? (cell/get-escrow (:state payer-res) eid2)))))
 
         ;; 5. Test pruning: advance tick to epoch 400 (escrow-cutoff = 400 - 168 = 232).
-        ;; Settled eid1 (settled at 201 <= 232) is pruned from :escrows!
+        ;; Settled eid1 nullifier (settled at 201 <= 232) is pruned!
         ;; Active eid2 (unsettled) remains!
         (let [s-pruned (#'sm/prune-expired-tick-state s3 400 168)]
-          (is (nil? (get-in s-pruned [:escrows eid1])))
-          (is (some? (get-in s-pruned [:escrows eid2])))
-          (is (= :locked (get-in s-pruned [:escrows eid2 :status]))))))))
+          (is (nil? (cell/get-escrow s-pruned eid1)))
+          (is (some? (cell/get-escrow s-pruned eid2)))
+          (is (= :locked (:status (cell/get-escrow s-pruned eid2)))))))))
 
 (deftest test-consensus-lock-intent-rejects-stale-created-epoch
   (testing "In consensus mode (with :peers-map), lock-intent with created-epoch < current-epoch - 168 is rejected without clamping"
@@ -4168,10 +4169,10 @@
           s2-final (nth states-ep7 2)]
       ;; All 3 nodes converged to identical ledger, escrows, and settlement takes
       (is (= (:ledger s0-final) (:ledger s1-final) (:ledger s2-final)))
-      (is (= (:escrows s0-final) (:escrows s1-final) (:escrows s2-final)))
+      (is (= (:cells s0-final) (:cells s1-final) (:cells s2-final)))
       (is (= (:epoch-settlement-takes s0-final) (:epoch-settlement-takes s1-final) (:epoch-settlement-takes s2-final)))
-      (is (= :released (get-in s0-final [:escrows eid1 :status])))
-      (is (= :refunded (get-in s0-final [:escrows eid2 :status])))
+      (is (nil? (cell/get-escrow s0-final eid1)))
+      (is (nil? (cell/get-escrow s0-final eid2)))
       ;; Take on 400 at 50 bps (0.5%) = 2
       ;; Receiver net = 398
       (is (= 398 (:balance (get-in s0-final [:ledger receiver-pub]))))
@@ -4372,7 +4373,7 @@
                                  {:cell-shadow-mode :disabled}
                                  {:explicit-cli-keys #{}
                                   :config-pointer-override {:cell-shadow-mode :bogus-mode}})]
-                  (and (true? (:ok? p-def)) (= :disabled (:cell-shadow-mode p-def))
+                  (and (true? (:ok? p-def)) (= :active-cutover (:cell-shadow-mode p-def))
                        (true? (:ok? p-dis)) (= :disabled (:cell-shadow-mode p-dis))
                        (true? (:ok? p-ro)) (= :shadow-read-only (:cell-shadow-mode p-ro))
                        (true? (:ok? p-cut)) (= (keyword cutover-mode) (:cell-shadow-mode p-cut))

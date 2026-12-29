@@ -627,11 +627,11 @@
                                          :carol (:pubkey carol)
                                          :extra-escrow-exp (- pre-ep 10)
                                          :future-escrow-exp (+ pre-ep 50)})
-        pre-supply (treasury/total-supply-ech gen1-st)
         preserved-blob (deploy/make-preserved-accounts-blob (:ledger gen1-st))
         ;; First run without :lifted-cells-cid to verify determinism & get canonical lifted-cells-cid
         ptr-base (sign-option-b-pointer preserved-blob {})
         res-a (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
+        pre-supply (get-in res-a [:summary :total-supply-pre])
         res-b (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
         lifted-cid (:lifted-cells-cid res-a)
         ;; GC2A-3: Quorum-signed pointer committing to :lifted-cells-cid
@@ -929,7 +929,7 @@
                                            :puzzle-cid fx-puzzle-1 :created-epoch (- pre-ep 10) :expires-epoch (+ pre-ep future-delta) :status :active}}
                             :chartered-vaults #{}
                             :durable {:bridge/htlc (bridge-htlc/init-htlc-ledger)}}
-                      pre-sup (treasury/total-supply-ech gen1)
+                      pre-sup (+ bal-a 2000 (* 2 esc-amt) vlt-amt)
                       blob (deploy/make-preserved-accounts-blob ledger)
                       ptr (sign-option-b-pointer blob {})
                       res (deploy/apply-option-b-genesis-reset-snapshot gen1 ptr blob {:target-mode :active-cutover})
@@ -1402,12 +1402,11 @@
                              :bounty-escrows {}
                              :vaults {}
                              :rollup-ledger {:escrows {} :channels {}})
-          ;; Fallback state in :shadow-read-only with :cells cleared and legacy maps populated
+          ;; Shadow state with canonical :cells intact (BIP-065 Wave 2A: read projections unconditionally use :cells)
           st-shadow (assoc st-full
                            :cell-shadow-mode :shadow-read-only
                            :config (assoc (:config st-full) :cell-shadow-mode :shadow-read-only)
                            :cell-shadow (assoc (:cell-shadow st-full) :mode :shadow-read-only)
-                           :cells {}
                            :escrows {"esc-rd-1" (cell/project-escrow-from-cell (cell/cell-by-origin st-full :escrow "esc-rd-1"))}
                            :bounty-escrows {"bnt-rd-1" (cell/project-bounty-escrow-from-cell (cell/cell-by-origin st-full :bounty-escrow "bnt-rd-1"))}
                            :vaults {"vlt-rd-1" (cell/project-vault-from-cell (cell/cell-by-origin st-full :vault "vlt-rd-1"))}

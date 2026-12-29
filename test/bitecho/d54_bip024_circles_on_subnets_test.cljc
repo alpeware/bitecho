@@ -11,6 +11,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -299,9 +300,9 @@
                   (and (:ok? c-root)
                        (:ok? c-child)
                        (:ok? spend-res)
-                       (= 2 (get-in st2 [:vaults "vault:devnet.bitecho.org/root" :vault-seq]))
-                       (= relock-amt (get-in st2 [:vaults "vault:devnet.bitecho.org/root" :balance]))
-                       (= (+ 2000 alloc-amt) (get-in st2 [:vaults "vault:devnet.bitecho.org/root/protocol" :balance]))
+                       (= 2 (:vault-seq (cell-shadow/get-vault st2 "vault:devnet.bitecho.org/root")))
+                       (= relock-amt (:balance (cell-shadow/get-vault st2 "vault:devnet.bitecho.org/root")))
+                       (= (+ 2000 alloc-amt) (:balance (cell-shadow/get-vault st2 "vault:devnet.bitecho.org/root/protocol")))
                        (false? (:ok? race-res))
                        (= :vault-seq-mismatch (:error race-res))
                        (seq (:effects race-res))
@@ -426,8 +427,8 @@
       (is (= :vault-dac-epoch-cap-exceeded (:error dac-spend-over)))
       (is (false? (:ok? dac-spend-after-rev)))
       (is (= :vault-dac-revoked (:error dac-spend-after-rev)))
-      (is (= 0 (get-in (:state sunset-res) [:vaults "vault:root" :balance])))
-      (is (= 50000 (get-in (:state sunset-res) [:vaults "vault:leaf" :balance])))
+      (is (nil? (cell-shadow/get-vault (:state sunset-res) "vault:root")))
+      (is (= 50000 (:balance (cell-shadow/get-vault (:state sunset-res) "vault:leaf"))))
       (is (:ok? (vault/verify-7-bucket-conservation (:state sunset-res)))))))
 
 ;; =============================================================================

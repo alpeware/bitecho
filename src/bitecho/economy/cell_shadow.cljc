@@ -752,40 +752,43 @@
   (project-all-kind st :htlc project-htlc-from-cell))
 
 (defn- get-projected
-  [st ok id proj leg-path]
-  (if (active-cutover? st)
-    (some-> (cell-by-origin st ok id) proj)
-    (get-in st (conj leg-path id))))
+  [st ok id proj]
+  (some-> (cell-by-origin st ok id) proj))
 
 (defn get-escrow
   "P5-B canonical read projection for `:escrow`."
   [st eid]
-  (get-projected st :escrow eid project-escrow-from-cell [:escrows]))
+  (get-projected st :escrow eid project-escrow-from-cell))
 
 (defn get-vault
   "P5-B canonical read projection for `:vault`."
   [st vid]
-  (get-projected st :vault vid project-vault-from-cell [:vaults]))
+  (get-projected st :vault vid project-vault-from-cell))
 
 (defn get-bounty
   "P5-B canonical read projection for `:bounty-escrow`."
   [st bid]
-  (get-projected st :bounty-escrow bid project-bounty-escrow-from-cell [:bounty-escrows]))
+  (get-projected st :bounty-escrow bid project-bounty-escrow-from-cell))
 
 (defn get-htlc
   "P5-B canonical read projection for `:bridge/htlc`."
   [st hid]
-  (get-projected st :htlc hid project-htlc-from-cell [:durable :bridge/htlc :htlcs]))
+  (get-projected st :htlc hid project-htlc-from-cell))
 
 (defn all-escrows
   "P5-B canonical read projection: returns `{escrow-id escrow}`."
   [st]
-  (if (active-cutover? st) (project-escrows-from-cells st) (or (:escrows st) {})))
+  (project-escrows-from-cells st))
+
+(defn all-vaults
+  "BIP-065 Wave 2A canonical read projection: returns `{vault-id vault}`."
+  [st]
+  (project-all-kind st :vault project-vault-from-cell))
 
 (defn all-htlcs
   "P5-B canonical read projection: returns `{htlc-id htlc}`."
   [st]
-  (if (active-cutover? st) (project-htlcs-from-cells st) (or (get-in st [:durable :bridge/htlc :htlcs]) {})))
+  (project-htlcs-from-cells st))
 
 (defn- st->sh
   [st]
