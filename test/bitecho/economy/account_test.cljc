@@ -9,7 +9,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
-            #?(:clj [bitecho.economy.cell-shadow :as cell-shadow])
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle]
             [bitecho.economy.puzzle-ops :as puzzle]
@@ -646,14 +646,16 @@
 
 (defn- make-faucet-vault-st
   [holder ledger cfg]
-  {:epoch 100
-   :config (merge {:network-uri "devnet.bitecho.org"} cfg)
-   :vaults {"vault-faucet-01" {:vault-id "vault-faucet-01"
-                               :owner-principal-id (str principal/ed25519-spki-prefix-hex (apply str (repeat 64 "1")))
-                               :status :active :balance 1000000 :custody-bucket :bootstrap}}
-   :vault-spend-dacs {"vdac-faucet-test-1" {:dac-id "vdac-faucet-test-1" :vault-id "vault-faucet-01"
-                                            :holder-pubkey holder :max-per-epoch-bps 5000 :expires-epoch 500}}
-   :ledger ledger})
+  (:state
+   (cell-shadow/direct-lock-cell
+    {:epoch 100
+     :config (merge {:network-uri "devnet.bitecho.org"} cfg)
+     :vault-spend-dacs {"vdac-faucet-test-1" {:dac-id "vdac-faucet-test-1" :vault-id "vault-faucet-01"
+                                              :holder-pubkey holder :max-per-epoch-bps 5000 :expires-epoch 500}}
+     :ledger ledger}
+    {:origin-kind :vault :origin-id "vault-faucet-01"
+     :owner (str principal/ed25519-spki-prefix-hex (apply str (repeat 64 "1")))
+     :amount 1000000 :asset-id :ECHO :custody-bucket :bootstrap :epoch 1})))
 
 (deftest h1-gross-up-vault-dac-draw-and-real-vault-spend-test
   (testing "gross-up-vault-dac-draw guarantees (- gross take) >= shortfall for all positive shortfalls"
@@ -941,15 +943,14 @@
           st-root (hub-pers/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
           st-holder (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
           ;; Build a real active custody vault in vault.cljc state matching st-root's network-uri
-          v-st0 {:network-uri (str (or (:network-uri st-root) ""))
-                 :network-genesis-cid (str (or (:network-genesis-cid st-root) ""))
-                 :vaults {vid {:vault-id vid
-                               :payer (:pubkey-hex root)
-                               :owner-pubkey (:pubkey-hex root)
-                               :balance 100000
-                               :status :active}}
-                 :vault-spend-dacs {}
-                 :ledger {}}
+          v-st0 (:state (cell-shadow/direct-lock-cell
+                         {:network-uri (str (or (:network-uri st-root) ""))
+                          :network-genesis-cid (str (or (:network-genesis-cid st-root) ""))
+                          :vault-spend-dacs {}
+                          :ledger {}}
+                         {:origin-kind :vault :origin-id vid :owner (:pubkey-hex root)
+                          :meta {:payer (:pubkey-hex root)}
+                          :amount 100000 :asset-id :ECHO :epoch 1}))
           ;; 1. Issue vault-spend-dac
           r-iss (hub-dispatch/handle-command st-root
                                              {"cmd" "spend-dac-issue"
@@ -1013,8 +1014,8 @@
             sm-backdated (:state (sm/handle-event (assoc sm1 :epoch 60) spd-inner))
             sm3 (:state (sm/handle-event sm2 rev-inner))]
         (is (some? (get-in sm1 [:vault-spend-dacs "vdac-1"])))
-        (is (< (get-in sm2 [:vaults vid :balance]) 100000))
-        (is (= 100000 (get-in sm-backdated [:vaults vid :balance])))
+        (is (< (:balance (cell-shadow/get-vault sm2 vid)) 100000))
+        (is (= 100000 (:balance (cell-shadow/get-vault sm-backdated vid))))
         (is (pos? (get-in sm-backdated [:diagnostics :vault-dac-expired-at-admission] 0)))
         (is (true? (get-in sm3 [:vault-spend-dacs "vdac-1" :revoked?]))))
       ;; Lumen H3 + L1 + L2: [:bootstrap :network-uri] fallback + auto-incrementing default nonce avoids receipt-id collisions
@@ -1155,9 +1156,9 @@
             sm1 (:state (sm/handle-event sm0 create-env))
             ;; Bounded epoch skew check: created-epoch 100 rejected at validator epoch 120
             sm-skew (:state (sm/handle-event (assoc sm0 :epoch 120) create-env))]
-        (is (= 10000 (get-in sm1 [:vaults "v-gate3" :balance])))
+        (is (= 10000 (:balance (cell-shadow/get-vault sm1 "v-gate3"))))
         (is (= 40000 (get-in sm1 [:ledger (:pubkey-hex owner) :balance])))
-        (is (nil? (get-in sm-skew [:vaults "v-gate3"])))
+        (is (nil? (cell-shadow/get-vault sm-skew "v-gate3")))
         (is (pos? (long (or (get-in sm-skew [:diagnostics :vault-create-epoch-skew-rejected]) 0))))))))
 
 (deftest bip038-gate3-snapshot-sync-vault-spend-dacs-test
@@ -1287,7 +1288,7 @@
           blk-v {:epoch 104 :parent-hash bh-s :payload (:pending-receipts sm-v)}
           bh-v (streamlet/hash-block blk-v)
           sm-after-v (-> sm-v (assoc :epoch 104) (assoc-in [:blocks bh-v] blk-v) (assoc :latest-finalized-block-hash bh-v :finalized-blocks #{bh-c bh-i bh-s bh-v}) sm/execute-finalized-blocks)]
-      (is (= 9800 (get-in sm-after-v [:vaults "v-fres" :balance])))
+      (is (= 9800 (:balance (cell-shadow/get-vault sm-after-v "v-fres"))))
       (is (= 199 (get-in sm-after-v [:ledger (:pubkey-hex recip) :balance])))
       (is (true? (get-in sm-after-v [:vault-spend-dacs "vd-fres" :revoked?]))))))
 
@@ -1335,7 +1336,7 @@
                      :vaults {}
                      :vault-spend-dacs {}}
           res (sm/handle-event legacy-sm c-env)]
-      (is (= 10000 (get-in (:state res) [:vaults "v-legacy-snap" :balance])) (pr-str (:commands res)))
+      (is (= 10000 (:balance (cell-shadow/get-vault (:state res) "v-legacy-snap"))) (pr-str (:commands res)))
       (is (= 40000 (get-in (:state res) [:ledger (:pubkey-hex owner) :balance]))))))
 
 (deftest gate-hh2a-vault-dac-pre-unlock-hardening-test

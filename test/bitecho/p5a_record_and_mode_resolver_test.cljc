@@ -340,23 +340,23 @@
         recip-pk (spki recip)
         net-uri "devnet.bitecho.org"
         gen-cid (apply str (repeat 64 "a"))
-        st {:network-uri net-uri
-            :network-genesis-cid gen-cid
-            :epoch 10
-            :vaults {"v-ms" {:vault-id "v-ms"
-                             :entity-uri "bitecho.org/dev"
-                             :status :active
-                             :balance 10000
-                             :owner-multisig {:threshold 2 :pubkeys [s1-pk s2-pk s3-pk]}}}
-            :vault-spend-dacs {"vd-ms" {:dac-id "vd-ms"
-                                        :vault-id "v-ms"
-                                        :holder-pubkey s1-pk
-                                        :max-per-epoch-bps 1000
-                                        :issued-epoch 10
-                                        :expires-epoch 50
-                                        :epoch-spent {}
-                                        :used-nonces {}
-                                        :revoked? false}}}
+        st (:state (cell-shadow/direct-lock-cell
+                    {:network-uri net-uri
+                     :network-genesis-cid gen-cid
+                     :epoch 10
+                     :vault-spend-dacs {"vd-ms" {:dac-id "vd-ms"
+                                                 :vault-id "v-ms"
+                                                 :holder-pubkey s1-pk
+                                                 :max-per-epoch-bps 1000
+                                                 :issued-epoch 10
+                                                 :expires-epoch 50
+                                                 :epoch-spent {}
+                                                 :used-nonces {}
+                                                 :revoked? false}}}
+                    {:origin-kind :vault :origin-id "v-ms" :owner s1-pk
+                     :owner-multisig {:threshold 2 :pubkeys [s1-pk s2-pk s3-pk]}
+                     :amount 10000 :asset-id :ECHO :epoch 1
+                     :meta {:entity-uri "bitecho.org/dev"}}))
         tuple (vault/dac-spend-signing-tuple
                {:network-uri net-uri :network-genesis-cid gen-cid
                 :dac-id "vd-ms" :vault-id "v-ms" :receiver recip-pk
@@ -409,7 +409,9 @@
                   (let [st {:network-uri net-uri
                             :network-genesis-cid gen-cid
                             :epoch ep
-                            :vaults {"v-orphan" {:vault-id "v-orphan" :entity-uri "bitecho.org/dev" :status :active :balance 10000}}
+                            :cells {"c-orphan" {:cell-id "c-orphan" :origin-kind :vault :origin-id "v-orphan"
+                                                :status :live :asset-id :ECHO :amount 10000
+                                                :meta {:entity-uri "bitecho.org/dev"}}}
                             :vault-spend-dacs {"vd-orphan" {:dac-id "vd-orphan" :vault-id "v-orphan" :holder-pubkey h-pk
                                                             :max-per-epoch-bps 1000 :issued-epoch 0 :expires-epoch 50
                                                             :epoch-spent {} :used-nonces {} :revoked? false}}}

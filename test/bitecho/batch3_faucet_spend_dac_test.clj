@@ -11,6 +11,7 @@
   (:require [bitecho.circles.vault :as vault]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.shell.http :as http-shell]
@@ -151,13 +152,12 @@
                              :epoch cur-ep}
                             (+ now-ms 500))
           ;; Consensus vault acceptance test (zero consensus changes required!)
-                      vault-state {:network-uri net-uri
-                                   :network-genesis-cid gen-cid
-                                   :vaults {vault-id {:vault-id vault-id
-                                                      :payer faucet-pk
-                                                      :status :active
-                                                      :balance 1000000
-                                                      :created-epoch 0}}}
+                      vault-state (:state (cell-shadow/direct-lock-cell
+                                           {:network-uri net-uri
+                                            :network-genesis-cid gen-cid}
+                                           {:origin-kind :vault :origin-id vault-id :owner faucet-pk
+                                            :meta {:payer faucet-pk}
+                                            :amount 1000000 :asset-id :ECHO :epoch 0}))
                       v-res (when (:ok? res1)
                               (vault/issue-vault-spend-dac vault-state (:vault-spend-dac-issue-payload res1)))
           ;; Signing key MUST NEVER appear in response or effects

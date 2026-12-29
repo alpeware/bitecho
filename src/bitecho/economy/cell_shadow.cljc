@@ -572,11 +572,6 @@
 
 (def resolve-cell-mode "Re-export of `bitecho.config.flags/resolve-cell-mode`." flags/resolve-cell-mode)
 
-(defn active-cutover?
-  "Returns true iff `state` is operating in `:active-cutover` mode."
-  [state]
-  (= :active-cutover (resolve-cell-mode state)))
-
 (defn rehydrate-shadow-from-consensus-cells
   "Gate G-C2a / G-C2b-2 / P5-B: Purely reconstructs `:cell-shadow` ephemeral working indexes
    (`:by-origin`, `:totals-by-origin`, `:totals-by-custody`, `:burn-totals`, `:nullifiers`,

@@ -24,6 +24,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.treasury :as treasury]
@@ -1731,17 +1732,15 @@
     (let [escrow-id "esc-1"
           payer "payer-pub-1"
           receiver "receiver-pub-1"
-          st0 {:peers-map {"p1" {:ip "127.0.0.1"}}
-               :known-receipt-ids #{}
-               :pending-receipts []
-               :escrows {escrow-id {:status :locked
-                                    :payer payer
-                                    :receiver receiver
-                                    :amount 100
-                                    :deliverable-hash "abc"
-                                    :expires-epoch 100}}
-               :ledger {payer {:balance 1000}}
-               :diagnostics {}}
+          st0 (:state (cell-shadow/direct-lock-cell
+                       {:peers-map {"p1" {:ip "127.0.0.1"}}
+                        :known-receipt-ids #{}
+                        :pending-receipts []
+                        :ledger {payer {:balance 1000}}
+                        :diagnostics {}}
+                       {:origin-kind :escrow :origin-id escrow-id :owner payer
+                        :amount 100 :asset-id :ECHO :epoch 0 :expires-epoch 100
+                        :meta {:receiver receiver :deliverable-hash "abc"}}))
           release-ev {:type :release-intent :escrow-id escrow-id :sender payer}
           refund-ev {:type :refund-intent :escrow-id escrow-id :sender receiver}
           scenario-11
@@ -2564,7 +2563,7 @@
                                      (not (str/includes? blob1-str "axiom")))
 
         ;; 2. Browser Node 2 restores exact decrypted state
-        resolved-ptr2 (get-in sub-inst2 [:data :pointers [subnet-id (:pointer/path ptr2)]])
+        resolved-ptr2 (data/resolve-pointer sub-inst2 subnet-id (:pointer/path ptr2))
         resolved-blob2 (:blob (data/get-blob (get-in sub-inst2 [:data :blobs]) (:pointer/target resolved-ptr2)))
         unpack2-res (storage/unpack-encrypted-state {:privkey user-priv
                                                      :pubkey user-pub
@@ -2615,7 +2614,7 @@
                       (:state)
                       (subnet/reduce-subnet {:type :publish-pointer :sender user-pub :pointer (:pointer cap-packed) :now-ms 1600})
                       (:state))
-        resolved-cap-ptr (get-in sub-inst3 [:data :pointers [subnet-id (:pointer/path (:pointer cap-packed))]])
+        resolved-cap-ptr (data/resolve-pointer sub-inst3 subnet-id (:pointer/path (:pointer cap-packed)))
         resolved-cap-blob (:blob (data/get-blob (get-in sub-inst3 [:data :blobs]) (:pointer/target resolved-cap-ptr)))
         unpack-cap-res (storage/unpack-capability-descriptor {:blob resolved-cap-blob
                                                               :pointer resolved-cap-ptr})
@@ -2692,9 +2691,10 @@
                   :sender client-pub}
         lock-res (sm/handle-event init-st lock-evt)
         st-locked (:state lock-res)
+        esc-locked (cell-shadow/get-escrow st-locked escrow-id)
         lock-ok? (and (= 1000 (get-in st-locked [:ledger client-pub :balance]))
-                      (= :locked (get-in st-locked [:escrows escrow-id :status]))
-                      (= puzzle-hash (get-in st-locked [:escrows escrow-id :puzzle-hash])))
+                      (= :locked (:status esc-locked))
+                      (= puzzle-hash (:puzzle-hash esc-locked)))
 
         release-evt {:type :release-intent
                      :escrow-id escrow-id
@@ -2708,10 +2708,11 @@
         author-bal (get-in st-released [:ledger author-pub :balance] 0)
         oracle-bal (get-in st-released [:ledger oracle-pub :balance] 0)
         settled-take (get-in st-released [:epoch-settlement-takes 2] 0)
-        escrow-status (get-in st-released [:escrows escrow-id :status])
+        escrow-released? (and (nil? (cell-shadow/get-escrow st-released escrow-id))
+                              (contains? (:settled-escrow-ids st-released) escrow-id))
 
         scenario-1-valid? (and lock-ok?
-                               (= :released escrow-status)
+                               escrow-released?
                                (= 895 author-bal)
                                (= 100 oracle-bal)
                                (= 5 settled-take)
@@ -2725,7 +2726,7 @@
                                            :solution {:uop-kernel-source "float relu(float x) { return 0.0f; }"
                                                       :oracle-sig oracle-sig}
                                            :epoch 2})
-        tampered-source-rejected? (= :locked (get-in (:state adv-tampered-res) [:escrows escrow-id :status]))
+        tampered-source-rejected? (= :locked (:status (cell-shadow/get-escrow (:state adv-tampered-res) escrow-id)))
 
         forged-sig (basalt/bytes->hex (byte-array 64))
         adv-forged-res (sm/handle-event st-locked
@@ -2735,7 +2736,7 @@
                                          :solution {:uop-kernel-source kernel-src
                                                     :oracle-sig forged-sig}
                                          :epoch 2})
-        forged-sig-rejected? (= :locked (get-in (:state adv-forged-res) [:escrows escrow-id :status]))
+        forged-sig-rejected? (= :locked (:status (cell-shadow/get-escrow (:state adv-forged-res) escrow-id)))
 
         overspend-code (str "[{:type :release :receiver \"" author-pub "\" :amount 900}\n"
                             " {:type :release :receiver \"" oracle-pub "\" :amount 200}]")
@@ -2758,7 +2759,7 @@
                                             :puzzle-source overspend-code
                                             :solution {}
                                             :epoch 2})
-        overspend-rejected? (and (= :locked (get-in (:state adv-overspend-res) [:escrows os-escrow-id :status]))
+        overspend-rejected? (and (= :locked (:status (cell-shadow/get-escrow (:state adv-overspend-res) os-escrow-id)))
                                  (= :puzzle-overspend-violation
                                     (get-in (:state adv-overspend-res) [:diagnostics :last-puzzle-error])))
 
@@ -2782,7 +2783,7 @@
                                        :puzzle-source fuel-dos-code
                                        :solution {}
                                        :epoch 2})
-        fuel-exhaustion-rejected? (and (= :locked (get-in (:state adv-fuel-res) [:escrows fuel-escrow-id :status]))
+        fuel-exhaustion-rejected? (and (= :locked (:status (cell-shadow/get-escrow (:state adv-fuel-res) fuel-escrow-id)))
                                        (= :puzzle-budget-exceeded
                                           (get-in (:state adv-fuel-res) [:diagnostics :last-puzzle-error])))
 
@@ -2792,7 +2793,7 @@
                                                   :preimage kernel-src
                                                   :sender author-pub
                                                   :epoch 2})
-        preimage-bypass-rejected? (= :locked (get-in (:state adv-preimage-bypass-res) [:escrows escrow-id :status]))
+        preimage-bypass-rejected? (= :locked (:status (cell-shadow/get-escrow (:state adv-preimage-bypass-res) escrow-id)))
 
         scenario-2-valid? (and tampered-source-rejected?
                                forged-sig-rejected?

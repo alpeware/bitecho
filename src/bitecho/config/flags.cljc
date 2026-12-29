@@ -642,11 +642,9 @@
       (if (live? hit) hit (some #(when (live? %) %) (vals cs))))))
 
 (defn resolve-voucher-channel
-  "Resolves a rollup escrow channel entry from `:cells` when `:active-cutover`, else legacy maps."
+  "Resolves a rollup escrow channel entry from single-authority `:cells` (falling back to `:escrow-channels` or legacy `[:rollup-ledger :escrows]` for read-only compatibility)."
   [st ch-id]
   (when (and (map? st) (string? ch-id) (not (str/blank? ch-id)))
-    (if (= :active-cutover (resolve-cell-mode st))
-      (or (some-> (cell-by-origin st :voucher-channel ch-id) project-voucher-channel-from-cell)
-          (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id)))
-      (let [m (or (:escrow-channels st) (get-in st [:rollup-ledger :escrows]))]
-        (when (map? m) (get m ch-id))))))
+    (or (some-> (cell-by-origin st :voucher-channel ch-id) project-voucher-channel-from-cell)
+        (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id))
+        (when (map? (get-in st [:rollup-ledger :escrows])) (get-in st [:rollup-ledger :escrows ch-id])))))

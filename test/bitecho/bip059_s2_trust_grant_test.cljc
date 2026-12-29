@@ -19,6 +19,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -455,7 +456,7 @@
           v-iss (vault/issue-vault-spend-dac
                  v-st
                  {:dac-id "vd-s2" :vault-id "v-s2" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 200 :signer-pubkey (:spki-hex issuer) :signature v-iss-sig})
-          g-vdac (grant/vault-dac->grant (get-in v-iss [:state :vaults "v-s2"])
+          g-vdac (grant/vault-dac->grant (cell-shadow/get-vault (:state v-iss) "v-s2")
                                          (get-in v-iss [:state :vault-spend-dacs "vd-s2"])
                                          v-st)
           ;; 4. Caretaker adapter
@@ -501,9 +502,10 @@
           bad-rev (hub-econ/create-dac-revocation (:private attacker) {:anchor-pubkey (:spki-hex attacker) :agent-pubkey (:spki-hex holder) :dac-id "dac-target" :revoked-epoch 10})
           rev-att (hub-dispatch/handle-command st-ln {"cmd" "dac-revoke" "revocation" bad-rev} (:private holder))
           ;; D. circles/vault: re-issuing existing or revoked dac-id fails closed (:vault-dac-already-exists)
-          vst0 (assoc-in {:network-uri "devnet.bitecho.org" :vaults {} :vault-spend-dacs {} :ledger {(:spki-hex issuer) {:balance 500000 :seq 0 :deps []}} :diagnostics {}}
-                         [:vaults "v1"]
-                         {:vault-id "v1" :status :active :payer (:spki-hex issuer) :balance 100000 :created-epoch 1})
+          vst0 (:state (cell-shadow/direct-lock-cell
+                        {:network-uri "devnet.bitecho.org" :vault-spend-dacs {} :ledger {(:spki-hex issuer) {:balance 500000 :seq 0 :deps []}} :diagnostics {}}
+                        {:origin-kind :vault :origin-id "v1" :owner (:spki-hex issuer)
+                         :meta {:payer (:spki-hex issuer)} :amount 100000 :asset-id :ECHO :epoch 1}))
           v-iss1-sig (basalt/bytes->hex (crypto/sign-canonical (:private issuer)
                                                                (vault/dac-issue-signing-tuple {:network-uri "devnet.bitecho.org" :network-genesis-cid "" :dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50})))
           v-iss1 (vault/issue-vault-spend-dac vst0 {:dac-id "vd-1" :vault-id "v1" :holder-pubkey (:spki-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 50 :signer-pubkey (:spki-hex issuer) :signature v-iss1-sig})

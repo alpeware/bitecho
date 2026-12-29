@@ -375,10 +375,10 @@
                       lifted (cell/lift-shadow-to-genesis-cells sh2 {:network-uri "testnet.bitecho.org"
                                                                      :network-genesis-cid (hex64 "new-gen")})
                       st-v2 (-> (:state lock-res)
-                                (assoc :cells (:cells lifted)
-                                       :cell-nullifiers (:nullifiers lifted)
-                                       :rev-by-origin (:rev-by-origin lifted)
-                                       :fee-scale-bps fee-scale
+                                (update :cells merge (:cells lifted))
+                                (update :cell-nullifiers merge (:nullifiers lifted))
+                                (update :rev-by-origin merge (:rev-by-origin lifted))
+                                (assoc :fee-scale-bps fee-scale
                                        :treasury {:fee-scale-bps fee-scale
                                                   :last-k-bps 7450
                                                   :last-fee-controller-epoch 12
@@ -417,7 +417,7 @@
                        (= (:treasury st-v2) (:treasury restored))
                        (= d-orig (sm/compute-checkpoint-state-digest restored))
                        (true? (:ok? claim-res))
-                       (= :claimed (get-in (:state claim-res) [:durable :bridge/htlc :htlcs "htlc-rt-1" :status]))
+                       (nil? (cell/get-htlc (:state claim-res) "htlc-rt-1"))
                        (= (+ 1000 lock-amt) (get-in (:state claim-res) [:ledger bob :balance]))))))
 
 ;; ---------------------------------------------------------------------------
@@ -525,8 +525,8 @@
                                      "c4" {:status :live :asset-id [(hex64 "cid") :USDC] :amount 999 :chartered? false}}
                              :root-unallocated 700}
             st-active-post-g2b (dissoc st-active-cells :escrows :vaults)]
-        ;; Legacy mode: 1000 + 200 + 300 + 400 + 500 + 600 + 700 = 3700 (excludes chartered/dissolved/non-ECHO/shadow cells)
-        (is (= 3700 (treasury/total-supply-ech st-buckets)))
+        ;; Unconditional single-authority :cells mode: 1000 + 5555 + 700 = 7255 (ignores legacy ledgers)
+        (is (= 7255 (treasury/total-supply-ech st-buckets)))
         ;; Active-cutover mode: 1000 + 2000 + 700 = 3700 (excludes legacy ledgers, chartered/spent/non-ECHO cells)
         (is (= 3700 (treasury/total-supply-ech st-active-cells)))
         ;; G-C2b survival: deleting legacy ledgers preserves exact total-supply-ech
@@ -557,7 +557,8 @@
             st-near-cap (-> (sm/init-state [] v0 atomic-cfg)
                             (assoc :ledger {cust (account/map->AccountState {:balance 1890000000000000 :seq 0 :deps []})
                                             v0 (account/map->AccountState {:balance 2309999999999000 :seq 0 :deps []})}
-                                   :vaults {"v-lock" {:balance 500 :status :active}}
+                                   :cells {"c-v-lock" {:cell-id "c-v-lock" :origin-kind :vault :origin-id "v-lock"
+                                                       :status :live :asset-id :ECHO :amount 500}}
                                    :epoch-burns {1 10000000}))
             st-near-cap1 (sm/apply-epoch-treasury-boundary st-near-cap 2)]
         (is (= 4200000000000000 (treasury/effective-hard-cap atomic-cfg)))

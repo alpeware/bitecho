@@ -24,6 +24,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.physics.storage :as phys-storage]
+            [bitecho.state-machine :as sm]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -386,3 +387,94 @@
                        (empty? (:vaults (:state dres)))
                        (nil? (cell/get-vault (:state dres) vid))
                        (= (+ 5000 v-amt) (:balance (cell/get-vault (:state dres) "v-parent")))))))
+
+;; =============================================================================
+;; BIP-065 Wave 2B: state_machine escrow/bounty/rollup-escrow cells-only
+;; =============================================================================
+
+(defspec ^{:doc "BIP-065 Wave 2B: state_machine escrow, bounty, and rollup-escrow transitions write exclusively to :cells with zero legacy :escrows/:bounty-escrows/[:rollup-ledger :escrows] dual-writes."}
+  prop-wave2b-state-machine-escrow-bounty-rollup-cells-only 20
+  (prop/for-all [esc-amt (gen/choose 1000 50000)
+                 bnt-amt (gen/choose 1000 50000)
+                 vc-cap (gen/choose 1000 50000)
+                 suffix (gen/choose 1 99999)]
+                (let [alice (:pubkey-hex (make-identity (str "w2b-a-" suffix)))
+                      bob (:pubkey-hex (make-identity (str "w2b-b-" suffix)))
+                      carol (:pubkey-hex (make-identity (str "w2b-c-" suffix)))
+                      st0 {:epoch 1
+                           :network-uri "devnet.bitecho.org"
+                           :network-genesis-cid sample-genesis
+                           :require-pqc-identity? false
+                           :cell-shadow-mode :disabled
+                           :config {:cell-shadow-mode :disabled}
+                           :ledger {alice {:balance 500000 :seq 0 :deps []}
+                                    bob {:balance 0 :seq 0 :deps []}
+                                    carol {:balance 0 :seq 0 :deps []}}}
+                      eid (str "esc-w2b-" suffix)
+                      bid (str "bnt-w2b-" suffix)
+                      dac (str "vc-w2b-" suffix)
+                      dhash (apply str (repeat 64 "a"))
+                      ;; 1. Escrow lock -> :cells only, zero :escrows
+                      st1 (:state (sm/handle-event st0 {:type :lock-intent
+                                                        :escrow-id eid
+                                                        :payer alice
+                                                        :sender alice
+                                                        :receiver bob
+                                                        :amount esc-amt
+                                                        :deliverable-hash dhash
+                                                        :created-epoch 1
+                                                        :expires-epoch 30
+                                                        :epoch 1}))
+                      esc-locked (cell/get-escrow st1 eid)
+                      ;; 2. Escrow release -> consumes cell, zero :escrows
+                      st2 (:state (sm/handle-event st1 {:type :release-intent
+                                                        :escrow-id eid
+                                                        :sender alice
+                                                        :epoch 1}))
+                      ;; 3. Bounty create -> :cells only, zero :bounty-escrows
+                      st3 (:state (sm/handle-event st2 {:type :bounty-create
+                                                        :bounty-id bid
+                                                        :maintainer-pubkey alice
+                                                        :gross-amount bnt-amt
+                                                        :epoch 1}))
+                      bnt-locked (cell/get-bounty st3 bid)
+                      ;; 4. Bounty settle -> consumes cell, zero :bounty-escrows
+                      st4 (:state (sm/handle-event st3 {:type :bounty-settle
+                                                        :bounty-id bid
+                                                        :maintainer-pubkey alice
+                                                        :builder-pubkey bob
+                                                        :auditor-pubkey carol
+                                                        :claim {}
+                                                        :sender alice
+                                                        :epoch 1}))
+                      ;; 5. Rollup escrow lock -> :cells only, zero [:rollup-ledger :escrows]
+                      st5 (:state (sm/handle-event st4 {:type :lock-rollup-escrow
+                                                        :dac-id dac
+                                                        :payer alice
+                                                        :operator bob
+                                                        :subnet-id "devnet.bitecho.org"
+                                                        :genesis-cid sample-genesis
+                                                        :asset-id :ECHO
+                                                        :cap vc-cap
+                                                        :expiry-epoch 15
+                                                        :settlement-grace-epochs 2}))
+                      vc-locked (cell/resolve-voucher-channel st5 dac)
+                      ;; 6. Rollup escrow refund after expiry -> consumes cell, zero [:rollup-ledger :escrows]
+                      st6 (:state (sm/handle-event (assoc st5 :epoch 25)
+                                                   {:type :refund-rollup-escrow
+                                                    :dac-id dac}))]
+                  (and (some? esc-locked)
+                       (= esc-amt (:amount esc-locked))
+                       (empty? (:escrows st1))
+                       (nil? (cell/get-escrow st2 eid))
+                       (empty? (:escrows st2))
+                       (some? bnt-locked)
+                       (= bnt-amt (:gross-amount bnt-locked))
+                       (empty? (:bounty-escrows st3))
+                       (nil? (cell/get-bounty st4 bid))
+                       (empty? (:bounty-escrows st4))
+                       (some? vc-locked)
+                       (= vc-cap (:cap vc-locked))
+                       (empty? (get-in st5 [:rollup-ledger :escrows]))
+                       (nil? (cell/resolve-voucher-channel st6 dac))
+                       (empty? (get-in st6 [:rollup-ledger :escrows]))))))

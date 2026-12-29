@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # scripts/ops/option-b-genesis-reset.sh
-# GATE-C2A: Offline Option B Storage-Preserving Genesis Reset & <60s Rollback Tool.
+# GATE-C2A / BIP-065 Wave 2B: Offline Option B Storage-Preserving Genesis Reset & <60s Rollback Tool.
+# Note (BIP-065 Wave 2B): `:active-cutover` single-authority `:cells` is now the unconditional
+# default across all consensus and ledger paths; legacy 5-ledger write branches are retired.
 #
 # Preconditions enforced loudly (AGENTS.md Rule 6, Lumen 842/847, Vector 2070 H2):
 #   - `umask 077` enforced globally so every temp, backup, and output state file is private (`0600`/`0700`).

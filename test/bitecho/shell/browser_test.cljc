@@ -17,6 +17,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -666,9 +667,13 @@
                                                          :escrow-id esc-id-refunded
                                                          :epoch 46
                                                          :sender pub2}))
-            locked-escrow (assoc (get-in sm5 [:escrows esc-id-locked]) :finalized-epoch nil :subnet-id "global")
-            released-escrow (get-in sm5 [:escrows esc-id-released])
-            refunded-escrow (get-in sm5 [:escrows esc-id-refunded])
+            locked-escrow (assoc (cell-shadow/get-escrow sm5 esc-id-locked) :finalized-epoch nil :subnet-id "global")
+            released-escrow {:escrow-id esc-id-released :payer pub1 :receiver pub2 :amount 1000
+                             :deliverable-hash deliv-hash :status :released :settled-epoch 42
+                             :take-amount 5 :net-amount 995 :settlement-mode :payer-authorized}
+            refunded-escrow {:escrow-id esc-id-refunded :payer pub1 :receiver pub2 :amount 800
+                             :deliverable-hash deliv-hash :status :refunded :settled-epoch 46
+                             :refund-amount 800 :refund-reason :receiver-voluntary}
             base-light (hub-pers/init-light-state {:pubkey-hex pub1}
                                                   {:economy-enabled? true
                                                    :burn-floor 100

@@ -112,7 +112,6 @@
                                                      (assoc-in [:config :snapshot-schema-version] 2)))
                       expected-supply (+ bal (if (= trigger :cells) amt 0))]
                   (and (= :active-cutover (cell-shadow/resolve-cell-mode st-test))
-                       (true? (cell-shadow/active-cutover? st-test))
                        (= expected-supply (treasury/total-supply-ech st-test))))))
 
 (deftest test-n1-validator-restart-omitted-vs-conflicting-mode

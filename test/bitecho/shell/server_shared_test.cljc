@@ -8088,12 +8088,13 @@
                    (< (get-in sm1 [:ledger p-pid :balance]) 50000)
                    (> (get-in sm1 [:ledger b-pid :balance]) 1000)
                    ;; lock-intent committed
-                   (= :locked (get-in sm2 [:escrows (str "esc-" suffix "-" ep) :status]))
+                   (= :locked (:status (cell-shadow/get-escrow sm2 (str "esc-" suffix "-" ep))))
                    ;; bounty-create committed
-                   (= :locked (get-in sm3 [:bounty-escrows bid :status]))
+                   (= :locked (:status (cell-shadow/get-bounty sm3 bid)))
                    ;; bounty-settle verified & committed
                    (zero? (long (or (get-in sm4 [:diagnostics :non-proof-preserving-pqc-receipt]) 0)))
-                   (= :settled (get-in sm4 [:bounty-escrows bid :status]))))))
+                   (nil? (cell-shadow/get-bounty sm4 bid))
+                   (> (get-in sm4 [:ledger b-pid :balance]) (get-in sm3 [:ledger b-pid :balance]))))))
 
 (deftest gate-a-sgc1-vault-create-v2-pqc-and-cell-shadow-roundtrip-test
   (testing "S-GC-1 Root Cause B: Envelope-v2 exec-vault-create with rotated echp1 principal and bootstrap :genesis-cid commits cleanly on validator with :network-genesis-cid \"\" and mirrors into cell_shadow"

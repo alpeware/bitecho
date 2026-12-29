@@ -12,6 +12,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.main :as main]
@@ -390,7 +391,7 @@
           e9 (finalize-epoch! (:nodes e8) (subvec rot-vals 0 4) 9 (:block-hash e8) [])
           maj-st (get (:nodes e8) (first majority-pks))
           ;; Verify vault race: exactly 1 spend committed (90,000 relocked, vault-seq = 2), 2nd rejected with counted :diagnose
-          v-final (get-in maj-st [:vaults "vault:devnet.bitecho.org/root"])
+          v-final (cell-shadow/get-vault maj-st "vault:devnet.bitecho.org/root")
           ;; Verify 7-bucket INV-C1 conservation on finalized majority state
           cons-res (vault/verify-7-bucket-conservation maj-st)
           ;; Partition heal: lagging minority follower catches up using epoch-indexed :validator-set-history

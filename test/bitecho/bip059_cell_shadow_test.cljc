@@ -184,13 +184,13 @@
             (let [rlp-rem (- rlp-cap rlp-spent)
                   total (+ liq esc bnt vlt rlp-rem unalloc burned sunset)
                   st {:ledger {"a" {:balance liq}}
-                      :escrows {"e1" {:status :locked :amount esc}
-                                "e2" {:status :released :amount 99999}}
-                      :bounty-escrows {"b1" {:status :open :gross-amount bnt}}
-                      :vaults {"v1" {:balance vlt :status :active}}
-                      :rollup-ledger {:escrows {"dac-1" {:asset-id :ECHO :cap rlp-cap :spent rlp-spent :refunded? false}
-                                                "dac-2" {:asset-id :ECHO :cap 777 :spent 0 :refunded? true}
-                                                "dac-3" {:asset-id [(apply str (repeat 64 "a")) :sub] :cap 888 :spent 0 :refunded? false}}}
+                      :cells {"c-esc" {:cell-id "c-esc" :origin-kind :escrow :origin-id "e1" :status :live :asset-id :ECHO :amount esc}
+                              "c-esc-spent" {:cell-id "c-esc-spent" :origin-kind :escrow :origin-id "e2" :status :spent :asset-id :ECHO :amount 99999}
+                              "c-bnt" {:cell-id "c-bnt" :origin-kind :bounty-escrow :origin-id "b1" :status :live :asset-id :ECHO :amount bnt}
+                              "c-vlt" {:cell-id "c-vlt" :origin-kind :vault :origin-id "v1" :status :live :asset-id :ECHO :amount vlt}
+                              "c-rlp" {:cell-id "c-rlp" :origin-kind :voucher-channel :origin-id "dac-1" :status :live :asset-id :ECHO :amount rlp-rem}
+                              "c-rlp-ref" {:cell-id "c-rlp-ref" :origin-kind :voucher-channel :origin-id "dac-2" :status :spent :asset-id :ECHO :amount 777}
+                              "c-rlp-sub" {:cell-id "c-rlp-sub" :origin-kind :voucher-channel :origin-id "dac-3" :status :live :asset-id [(apply str (repeat 64 "a")) :sub] :amount 888}}
                       :root-unallocated unalloc
                       :total-burned burned
                       :sunset-custody-burned sunset
@@ -205,7 +205,7 @@
     ;; Under :burn-and-recycle, cumulative genesis + minted > 42B is VALID iff live_supply <= 42B!
     (let [cap vault/max-supply-cap-ech
           st-rec {:ledger {"a" {:balance 10000000000}}
-                  :vaults {"v1" {:balance 10000000000 :status :active}}
+                  :cells {"c-v1" {:cell-id "c-v1" :origin-kind :vault :origin-id "v1" :status :live :asset-id :ECHO :amount 10000000000}}
                   :total-burned 30000000000
                   :sunset-custody-burned 0
                   :genesis-custody-supply 20000000000

@@ -1313,17 +1313,6 @@
                   kept-ord (filterv #(contains? kept-set %) filtered-ord)]
               [kept-set kept-ord])
             [filtered-set filtered-ord]))
-        cutover? (cell-shadow/active-cutover? state)
-        escrow-horizon (long (or (:max-escrow-horizon cfg) 168))
-        escrow-cutoff (- new-epoch escrow-horizon)
-        pruned-escrows (when-not cutover?
-                         (reduce-kv (fn [m eid v]
-                                      (if (and (contains? #{:released :refunded} (:status v))
-                                               (<= (long (or (:settled-epoch v) (:expires-epoch v) 0)) escrow-cutoff))
-                                        m
-                                        (assoc m eid v)))
-                                    {}
-                                    (or (:escrows state) {})))
         [pruned-tracked-settled-escrows pruned-settled-escrows-ord]
         (let [s (or (:settled-escrow-ids state) #{})
               ord (or (:settled-escrow-order state) [])]
@@ -1397,8 +1386,7 @@
                :settled-escrow-ids pruned-tracked-settled-escrows
                :settled-escrow-order pruned-settled-escrows-ord
                :murmur-cache pruned-murmur-cache)
-        (cond-> (not cutover?) (assoc :escrows pruned-escrows)
-                cutover? (cell-shadow/prune-cell-nullifiers new-epoch))
+        (cell-shadow/prune-cell-nullifiers new-epoch)
         (streamlet/prune-executed-root-depths protected-depth-hashes max-exec-root-depths)
         (prune-rendezvous-retention-state rdv-cutoff)
         (prune-treasury-epoch-state new-epoch cfg))))
@@ -2622,8 +2610,7 @@
 
 (defn- apply-bounty-create-state
   [s r default-ep]
-  (let [cutover? (cell-shadow/active-cutover? s)
-        bounty-id (:bounty-id r)
+  (let [bounty-id (:bounty-id r)
         m-pub (or (:maintainer-pubkey r) (:payer r))
         m-pub-hex (canonical-bounty-party-id s m-pub)
         gross (long (or (:gross-amount r) (:amount r) 0))
@@ -2632,36 +2619,24 @@
         take-bps (long (or (:take-bps r) 50))
         builder-bps (long (or (:builder-bps r) 8450))
         bps-valid? (and (>= take-bps 0) (>= builder-bps 0) (<= (+ take-bps builder-bps) 10000))
-        proto-take (quot (* gross take-bps) 10000)
-        b-net (quot (* gross builder-bps) 10000)
-        a-net (- gross (+ proto-take b-net))
         existing (cell-shadow/get-bounty s bounty-id)
         created-ep (long (or (:epoch r) default-ep 0))
         subnet-id (or (:subnet-id r) "global")
         target-bip (or (:target-bip-cid r) (:bip-cid r))]
     (if (and (string? bounty-id) (not (string/blank? bounty-id))
              m-pub-hex (pos? gross) bps-valid? m-acct (>= m-bal gross) (nil? existing))
-      (let [s-deb (assoc-in s [:ledger m-pub-hex] (assoc m-acct :balance (- m-bal gross)))]
-        (if cutover?
-          (let [lr (cell-shadow/direct-lock-cell
-                    s-deb {:origin-kind :bounty-escrow :origin-id bounty-id :owner m-pub-hex
-                           :amount gross :asset-id :ECHO :epoch created-ep
-                           :meta {:gross-amount gross :subnet-id subnet-id :target-bip-cid target-bip
-                                  :take-bps take-bps :builder-bps builder-bps}})]
-            (if (:ok? lr) {:ok? true :state (:state lr)} {:ok? false}))
-          {:ok? true
-           :state (assoc-in s-deb [:bounty-escrows bounty-id]
-                            {:bounty-id bounty-id :maintainer-pubkey m-pub-hex
-                             :subnet-id subnet-id :target-bip-cid target-bip
-                             :gross-amount gross :take-bps take-bps :builder-bps builder-bps
-                             :protocol-take proto-take :builder-net b-net :auditor-net a-net
-                             :created-epoch created-ep :status :locked})}))
+      (let [s-deb (assoc-in s [:ledger m-pub-hex] (assoc m-acct :balance (- m-bal gross)))
+            lr (cell-shadow/direct-lock-cell
+                s-deb {:origin-kind :bounty-escrow :origin-id bounty-id :owner m-pub-hex
+                       :amount gross :asset-id :ECHO :epoch created-ep
+                       :meta {:gross-amount gross :subnet-id subnet-id :target-bip-cid target-bip
+                              :take-bps take-bps :builder-bps builder-bps}})]
+        (if (:ok? lr) {:ok? true :state (:state lr)} {:ok? false}))
       {:ok? false})))
 
 (defn- apply-bounty-settle-state
   [s r settle-ep allow-same-ba?]
-  (let [cutover? (cell-shadow/active-cutover? s)
-        bounty-id (:bounty-id r)
+  (let [bounty-id (:bounty-id r)
         b-escrow (cell-shadow/get-bounty s bounty-id)
         m-id (canonical-bounty-party-id s (:maintainer-pubkey r))
         builder-hex (canonical-bounty-party-id s (:builder-pubkey r))
@@ -2689,15 +2664,10 @@
             s-paid (-> s
                        (assoc :ledger ledger-2)
                        (update :total-burned (fnil + 0) proto-take)
-                       (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take))]
-        (if cutover?
-          (let [cr (cell-shadow/direct-consume-cell
-                    s-paid {:origin-kind :bounty-escrow :origin-id bounty-id :spend-kind :release :epoch settle-ep})]
-            (if (:ok? cr) {:ok? true :state (:state cr)} {:ok? false}))
-          {:ok? true
-           :state (assoc-in s-paid [:bounty-escrows bounty-id]
-                            (assoc b-escrow :status :settled :builder-pubkey builder-hex
-                                   :auditor-pubkey auditor-hex :settled-epoch settle-ep :claim claim))}))
+                       (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take))
+            cr (cell-shadow/direct-consume-cell
+                s-paid {:origin-kind :bounty-escrow :origin-id bounty-id :spend-kind :release :epoch settle-ep})]
+        (if (:ok? cr) {:ok? true :state (:state cr)} {:ok? false}))
       {:ok? false})))
 
 (defn- diag-cmd
@@ -2714,9 +2684,8 @@
   "Safety Gate 0A (N3): Lightweight 9-bucket conservation check in `:active-cutover`.
    Emits counted `:cell-conservation-mismatch` if ever violated."
   [st]
-  (if (and (cell-shadow/active-cutover? st)
-           (or (integer? (:genesis-custody-supply st))
-               (pos? (long (or (:total-minted st) 0)))))
+  (if (or (integer? (:genesis-custody-supply st))
+          (pos? (long (or (:total-minted st) 0))))
     (let [chk (vault/verify-8-bucket-conservation st)]
       (if (:ok? chk)
         {:ok? true :state st :commands []}
@@ -2768,20 +2737,13 @@
         s-deb (assoc-in s [:ledger payer-hex] (assoc payer-acct :balance (- (or (:balance payer-acct) 0) amount)))
         norm-d (escrow/normalize-hex eff-d-hash)
         norm-p (when puzzle-hash (escrow/normalize-hex puzzle-hash))]
-    (if (cell-shadow/active-cutover? s)
-      (cell-shadow/direct-lock-cell
-       s-deb {:origin-kind :escrow :origin-id escrow-id :owner payer-hex
-              :amount (long amount) :asset-id :ECHO :puzzle-cid norm-p
-              :epoch (long (or created-ep 0)) :expires-epoch (long (or expires-ep 0))
-              :meta (cond-> {:receiver receiver-hex :deliverable-hash norm-d}
-                      (contains? bounty-opts :bounty-id) (assoc :bounty-id (:bounty-id bounty-opts))
-                      (contains? bounty-opts :take-bps) (assoc :take-bps (:take-bps bounty-opts)))})
-      (let [entry (cond-> {:escrow-id escrow-id :payer payer-hex :receiver receiver-hex :amount amount
-                           :deliverable-hash norm-d :puzzle-hash norm-p
-                           :created-epoch created-ep :expires-epoch expires-ep :status :locked}
+    (cell-shadow/direct-lock-cell
+     s-deb {:origin-kind :escrow :origin-id escrow-id :owner payer-hex
+            :amount (long amount) :asset-id :ECHO :puzzle-cid norm-p
+            :epoch (long (or created-ep 0)) :expires-epoch (long (or expires-ep 0))
+            :meta (cond-> {:receiver receiver-hex :deliverable-hash norm-d}
                     (contains? bounty-opts :bounty-id) (assoc :bounty-id (:bounty-id bounty-opts))
-                    (contains? bounty-opts :take-bps) (assoc :take-bps (:take-bps bounty-opts)))]
-        {:ok? true :state (assoc-in s-deb [:escrows escrow-id] entry)}))))
+                    (contains? bounty-opts :take-bps) (assoc :take-bps (:take-bps bounty-opts)))})))
 
 (defn- find-live-or-pending-escrow
   [state escrow-id]
@@ -2842,52 +2804,40 @@
      :solution sol :sender-hex sender-hex}))
 
 (defn- apply-escrow-release-state
-  [s escrow escrow-id amount eff-take-bps cur-ep max-tracked puzzle-auth? puzzle-res payer-auth?]
-  (let [cutover? (cell-shadow/active-cutover? s)
-        commit (fn [ledger take-amt legacy-patch]
+  [s escrow escrow-id amount eff-take-bps cur-ep max-tracked puzzle-auth? puzzle-res]
+  (let [commit (fn [ledger take-amt]
                  (let [[ns-ids ns-ord] (fifo-track (:settled-escrow-ids s) (:settled-escrow-order s) escrow-id max-tracked)
                        s-paid (-> s
                                   (assoc :ledger ledger :settled-escrow-ids ns-ids :settled-escrow-order ns-ord)
                                   (update :total-burned (fnil + 0) take-amt)
-                                  (update-in [:epoch-settlement-takes cur-ep] (fnil + 0) take-amt))]
-                   (if cutover?
-                     (let [cr (cell-shadow/direct-consume-cell s-paid {:origin-kind :escrow :origin-id escrow-id :spend-kind :release :epoch cur-ep})]
-                       (if (:ok? cr) {:ok? true :state (:state cr)} {:ok? false :error (:error cr)}))
-                     {:ok? true :state (assoc-in s-paid [:escrows escrow-id] (merge escrow {:status :released :settled-epoch cur-ep} legacy-patch))})))]
+                                  (update-in [:epoch-settlement-takes cur-ep] (fnil + 0) take-amt))
+                       cr (cell-shadow/direct-consume-cell s-paid {:origin-kind :escrow :origin-id escrow-id :spend-kind :release :epoch cur-ep})]
+                   (if (:ok? cr) {:ok? true :state (:state cr)} {:ok? false :error (:error cr)})))]
     (if puzzle-auth?
       (let [conditions (:conditions puzzle-res)
             settled-res (apply-escrow-puzzle-conditions (:ledger s) conditions eff-take-bps)]
         (if-not (:ok? settled-res)
           {:ok? false :error (or (:error settled-res) :escrow-vault-condition-forbidden)}
-          (commit (:ledger settled-res) (:total-take settled-res)
-                  {:take-amount (:total-take settled-res) :net-amount (:total-net settled-res)
-                   :conditions conditions :settlement-mode :puzzle-verified})))
+          (commit (:ledger settled-res) (:total-take settled-res))))
       (let [take-amt (escrow/calculate-escrow-settlement-take amount eff-take-bps)
             net-amt (- amount take-amt)
             receiver-id (resolve-ledger-id s (:receiver escrow))
             r-acct (get-in s [:ledger receiver-id] (account/map->AccountState {:balance 0 :seq 0 :deps []}))]
         (commit (assoc (:ledger s) receiver-id (assoc r-acct :balance (+ (or (:balance r-acct) 0) net-amt)))
-                take-amt
-                {:take-amount take-amt :net-amount net-amt
-                 :settlement-mode (if payer-auth? :payer-authorized :preimage-verified)})))))
+                take-amt)))))
 
 (defn- apply-escrow-refund-state
-  [s escrow escrow-id payer amount cur-ep max-tracked receiver-voluntary?]
+  [s escrow-id payer amount cur-ep max-tracked]
   (let [payer-id (resolve-ledger-id s payer)
         p-acct (get-in s [:ledger payer-id] (account/map->AccountState {:balance 0 :seq 0 :deps []}))
         [ns-ids ns-ord] (fifo-track (:settled-escrow-ids s) (:settled-escrow-order s) escrow-id max-tracked)
         s-ref (-> s
                   (assoc-in [:ledger payer-id] (assoc p-acct :balance (+ (or (:balance p-acct) 0) amount)))
-                  (assoc :settled-escrow-ids ns-ids :settled-escrow-order ns-ord))]
-    (if (cell-shadow/active-cutover? s)
-      (let [cr (cell-shadow/direct-consume-cell s-ref {:origin-kind :escrow :origin-id escrow-id :spend-kind :refund :epoch cur-ep})]
-        (if (:ok? cr)
-          {:ok? true :state (:state cr)}
-          {:ok? false :error (:error cr) :diag-code :cell-consume-failed :state s}))
-      {:ok? true
-       :state (assoc-in s-ref [:escrows escrow-id]
-                        (assoc escrow :status :refunded :settled-epoch cur-ep :refund-amount amount
-                               :refund-reason (if receiver-voluntary? :receiver-voluntary :timeout)))})))
+                  (assoc :settled-escrow-ids ns-ids :settled-escrow-order ns-ord))
+        cr (cell-shadow/direct-consume-cell s-ref {:origin-kind :escrow :origin-id escrow-id :spend-kind :refund :epoch cur-ep})]
+    (if (:ok? cr)
+      {:ok? true :state (:state cr)}
+      {:ok? false :error (:error cr) :diag-code :cell-consume-failed :state s})))
 
 (defn- derive-active-peers-map
   [base-peers extra-peers active-set]
@@ -3057,7 +3007,7 @@
                                            (let [{:keys [amount eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth?]}
                                                  (eval-escrow-release-auth s escrow escrow-id r closing-ep :block nil)]
                                              (if (or payer-auth? preimage-auth? puzzle-auth?)
-                                               (let [rel (apply-escrow-release-state s escrow escrow-id amount eff-take-bps closing-ep max-tracked puzzle-auth? puzzle-res payer-auth?)]
+                                               (let [rel (apply-escrow-release-state s escrow escrow-id amount eff-take-bps closing-ep max-tracked puzzle-auth? puzzle-res)]
                                                  (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))))
                                                (cond-> (fail-rcpt s)
                                                  (and puzzle-res (not (:valid? puzzle-res)))
@@ -3088,7 +3038,7 @@
                                                                  (or (nil? sender-hex) (contains? #{payer-id receiver-id} sender-id)))
                                                    receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id))]
                                                (if (or timeout? receiver-voluntary?)
-                                                 (let [rr (apply-escrow-refund-state s escrow escrow-id payer amount closing-ep max-tracked receiver-voluntary?)]
+                                                 (let [rr (apply-escrow-refund-state s escrow-id payer amount closing-ep max-tracked)]
                                                    (if (:ok? rr) (:state rr) (fail-rcpt s (or (:diag-code rr) :cell-consume-failed))))
                                                  (fail-rcpt s)))
                                              (fail-rcpt s))))
@@ -4192,7 +4142,7 @@
 
             :else
             (let [max-tracked (long (or (get-in state [:config :max-tracked-receipts]) 10000))
-                  rel (apply-escrow-release-state state escrow escrow-id amount eff-take-bps current-epoch max-tracked puzzle-auth? puzzle-res payer-auth?)]
+                  rel (apply-escrow-release-state state escrow escrow-id amount eff-take-bps current-epoch max-tracked puzzle-auth? puzzle-res)]
               (if (:ok? rel)
                 {:state (:state rel) :commands []}
                 {:state (fail-rcpt state (:error rel))
@@ -4250,9 +4200,8 @@
                              (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
                       (reject-non-proof-pqc state :refund-intent :sender (:sender rcpt))
                       (stage-and-gossip state rcpt)))))
-              (let [rr (apply-escrow-refund-state state escrow escrow-id payer amount current-epoch
-                                                  (long (or (get-in state [:config :max-tracked-receipts]) 10000))
-                                                  receiver-voluntary?)]
+              (let [rr (apply-escrow-refund-state state escrow-id payer amount current-epoch
+                                                  (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
                 (if (:ok? rr)
                   {:state (:state rr) :commands []}
                   (diag-reject state (or (:diag-code rr) :cell-consume-failed) {:escrow-id escrow-id :error (:error rr)}))))))))))
@@ -5289,33 +5238,28 @@
     state))
 
 (defn- rollup-ledger-view
-  [state cutover? dac-id]
+  [state dac-id]
   (let [rl (or (:rollup-ledger state) (rollup/init-rollup-ledger))]
-    (if cutover?
-      (assoc rl :escrows (if-let [e (cell-shadow/resolve-voucher-channel state dac-id)] {dac-id e} {}))
-      rl)))
+    (assoc rl :escrows (if-let [e (cell-shadow/resolve-voucher-channel state dac-id)] {dac-id e} {}))))
 
 (defn- apply-lock-rollup-escrow
   [state event]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        dac-id (:dac-id event)
-        res (rollup/lock-dac-escrow (rollup-ledger-view state cutover? dac-id) event)]
+  (let [dac-id (:dac-id event)
+        res (rollup/lock-dac-escrow (rollup-ledger-view state dac-id) event)]
     (if-not (:ok? res)
       (diag-reject state (:error res) {:dac-id dac-id})
       (let [cap (long (:cap event))
             commit-fn (fn [st]
-                        (if cutover?
-                          (let [esc (get-in (:ledger res) [:escrows dac-id])
-                                lr (cell-shadow/direct-lock-cell
-                                    (assoc st :rollup-ledger (dissoc (:ledger res) :escrows))
-                                    {:origin-kind :voucher-channel :origin-id dac-id :owner (:payer esc)
-                                     :amount cap :asset-id (:asset-id esc) :epoch (long (or (:epoch state) 0))
-                                     :expires-epoch (:expiry-epoch esc)
-                                     :meta (assoc (select-keys esc [:operator :subnet-id :genesis-cid :settlement-grace-epochs]) :cap cap)})]
-                            (if (:ok? lr)
-                              {:state (:state lr) :commands []}
-                              (diag-reject state :cell-lock-failed {:dac-id dac-id :error (:error lr)})))
-                          {:state (assoc st :rollup-ledger (:ledger res)) :commands []}))]
+                        (let [esc (get-in (:ledger res) [:escrows dac-id])
+                              lr (cell-shadow/direct-lock-cell
+                                  (assoc st :rollup-ledger (dissoc (:ledger res) :escrows))
+                                  {:origin-kind :voucher-channel :origin-id dac-id :owner (:payer esc)
+                                   :amount cap :asset-id (:asset-id esc) :epoch (long (or (:epoch state) 0))
+                                   :expires-epoch (:expiry-epoch esc)
+                                   :meta (assoc (select-keys esc [:operator :subnet-id :genesis-cid :settlement-grace-epochs]) :cap cap)})]
+                          (if (:ok? lr)
+                            {:state (:state lr) :commands []}
+                            (diag-reject state :cell-lock-failed {:dac-id dac-id :error (:error lr)}))))]
         (if (= :ECHO (:asset-id event))
           (let [pid (resolve-ledger-id state (:payer event))
                 acct (get-in state [:ledger pid])
@@ -5327,8 +5271,7 @@
 
 (defn- apply-rollup-subnet-charges
   [state event]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        vouchers (vec (or (:vouchers event) (when-let [v (:voucher event)] [v]) []))
+  (let [vouchers (vec (or (:vouchers event) (when-let [v (:voucher event)] [v]) []))
         split-policy (or (get-in state [:config :default-split-policy]) receipt/default-split-policy)
         min-amt (or (get-in state [:config :min-rollup-amt]) 1)
         closeout? (boolean (:closeout? event))
@@ -5336,21 +5279,19 @@
     (reduce
      (fn [{:keys [state commands]} v]
        (let [dac-id (:dac-id v)
-             view-l (rollup-ledger-view state cutover? dac-id)
+             view-l (rollup-ledger-view state dac-id)
              res (rollup/settle-rollup-voucher view-l v {:split-policy split-policy :min-rollup-amt min-amt
                                                          :closeout? closeout? :current-epoch cur-ep})]
          (if-not (:ok? res)
            (let [rej (diag-reject state (:error res) {:dac-id dac-id})]
              {:state (:state rej) :commands (into commands (:commands rej))})
            (let [{:keys [ledger asset-id operator-credit subnet-credit echo-burn-for-mint delta-amt]} res
-                 cell-res (if cutover?
-                            (let [esc (get-in view-l [:escrows dac-id])
-                                  rem-after (max 0 (- (long (:cap esc)) (+ (long (:spent esc)) (long delta-amt))))
-                                  st-rl (assoc state :rollup-ledger (dissoc ledger :escrows))]
-                              (cell-shadow/direct-relock-cell
-                               st-rl {:origin-kind :voucher-channel :origin-id dac-id
-                                      :spend-kind :voucher-settle :new-amount rem-after :epoch cur-ep}))
-                            {:ok? true :state (assoc state :rollup-ledger ledger)})]
+                 esc (get-in view-l [:escrows dac-id])
+                 rem-after (max 0 (- (long (:cap esc)) (+ (long (:spent esc)) (long delta-amt))))
+                 st-rl (assoc state :rollup-ledger (dissoc ledger :escrows))
+                 cell-res (cell-shadow/direct-relock-cell
+                           st-rl {:origin-kind :voucher-channel :origin-id dac-id
+                                  :spend-kind :voucher-settle :new-amount rem-after :epoch cur-ep})]
              (if-not (:ok? cell-res)
                (let [rej (diag-reject state :cell-consume-failed {:dac-id dac-id :error (:error cell-res)})]
                  {:state (:state rej) :commands (into commands (:commands rej))})
@@ -5368,17 +5309,14 @@
 
 (defn- apply-refund-rollup-escrow
   [state event]
-  (let [cutover? (cell-shadow/active-cutover? state)
-        dac-id (:dac-id event)
+  (let [dac-id (:dac-id event)
         cur-ep (long (or (:epoch state) 0))
-        res (rollup/refund-expired-escrow (rollup-ledger-view state cutover? dac-id) dac-id cur-ep)]
+        res (rollup/refund-expired-escrow (rollup-ledger-view state dac-id) dac-id cur-ep)]
     (if-not (:ok? res)
       (diag-reject state (:error res) {:dac-id dac-id})
-      (let [cell-res (if cutover?
-                       (cell-shadow/direct-consume-cell
-                        (assoc state :rollup-ledger (dissoc (:ledger res) :escrows))
-                        {:origin-kind :voucher-channel :origin-id dac-id :spend-kind :refund :epoch cur-ep})
-                       {:ok? true :state (assoc state :rollup-ledger (:ledger res))})]
+      (let [cell-res (cell-shadow/direct-consume-cell
+                      (assoc state :rollup-ledger (dissoc (:ledger res) :escrows))
+                      {:origin-kind :voucher-channel :origin-id dac-id :spend-kind :refund :epoch cur-ep})]
         (if-not (:ok? cell-res)
           (diag-reject state :cell-consume-failed {:dac-id dac-id :error (:error cell-res)})
           {:state (cond-> (:state cell-res) (= :ECHO (:asset-id res)) (credit-echo-ledger (:payer res) (:refunded-amt res)))
@@ -5501,18 +5439,16 @@
       (let [next-st (:state res0)
             applied? (> (long (or (get-in next-st [:diagnostics :checkpoints-applied]) 0))
                         (long (or (get-in prev-state [:diagnostics :checkpoints-applied]) 0)))
-            req-cut? (or (cell-shadow/active-cutover? next-st)
-                         (cell-shadow/consensus-requires-cutover? next-st))
             explicit-mode (:explicit-cell-shadow-mode prev-state)]
         (cond
           (not applied?) res0
 
-          (and req-cut? (some? explicit-mode) (not= :active-cutover explicit-mode))
+          (and (some? explicit-mode) (not= :active-cutover explicit-mode))
           (let [rej (diag-reject prev-state :cell-mode-consensus-mismatch
                                  {:requested-mode explicit-mode :required-mode :active-cutover})]
             (update rej :commands #(into (vec (:commands res0)) %)))
 
-          req-cut?
+          :else
           (let [next-st' (-> next-st
                              (assoc :cell-shadow-mode :active-cutover)
                              (assoc-in [:config :cell-shadow-mode] :active-cutover))
@@ -5532,9 +5468,7 @@
               (let [chk (check-cell-conservation (assoc next-st' :cell-shadow sh'))]
                 (cond-> (assoc res0 :state (:state chk))
                   (seq fx) (update :commands into (mapv #(assoc % :fx/type :fx/diagnose) fx))
-                  (seq (:commands chk)) (update :commands into (:commands chk))))))
-
-          :else res0)))))
+                  (seq (:commands chk)) (update :commands into (:commands chk)))))))))))
 
 (defn- handle-vault-checked-op
   [state rcpt ev-type rid chk]

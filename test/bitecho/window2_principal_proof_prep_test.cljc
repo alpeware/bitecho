@@ -18,6 +18,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
@@ -269,7 +270,7 @@
                                                    :principal-proof rev-proof})]
         (is (true? (:ok? iss-res)))
         (is (true? (:ok? sp-res)))
-        (is (= 990000 (get-in st3 [:vaults "vault-pqc-1" :balance])))
+        (is (= 990000 (:balance (cell-shadow/get-vault st3 "vault-pqc-1"))))
         (is (= 9950 (get-in st3 [:ledger (:principal-id receiver) :balance])))
         (is (= 50 (:total-burned st3)))
         (is (true? (:ok? rev-res)))
@@ -473,7 +474,7 @@
                                                     :max-per-epoch-bps 500 :expires-epoch 50 :issued-epoch 10
                                                     :principal-proof (sign-mldsa65 s1 :tx (crypto/canonical-signing-bytes i-tuple))})]
         (is (true? (:ok? c-res)))
-        (is (= (:principal-id s1) (get-in st1 [:vaults "v-m1" :owner-principal-id])))
+        (is (= (:principal-id s1) (:owner-principal-id (cell-shadow/get-vault st1 "v-m1"))))
         (is (true? (:ok? i-res)))))
 
     (testing "0x04 boundary: duplicate signer and non-member proofs are rejected at data/verify-pointer"
@@ -548,14 +549,16 @@
         (is (false? (:ok? res-03-dac)))))
 
     (testing "LOW-1: spend-via-vault-dac honors [:config :require-pqc-identity?] fallback"
-      (let [st-cfg {:network-uri "devnet.bitecho.org"
-                    :network-genesis-cid gen-cid
-                    :config {:require-pqc-identity? true}
-                    :vaults {"v1" {:vault-id "v1" :owner-principal-id (:pub-hex ed2) :balance 50000 :status :active :custody-bucket :team}}
-                    :vault-spend-dacs {"d1" {:dac-id "d1" :vault-id "v1" :holder-pubkey (:pub-hex ed1)
-                                             :max-per-epoch-bps 5000 :issued-epoch 1 :expires-epoch 100
-                                             :revoked? false :epoch-spent {}}}
-                    :ledger {}}
+      (let [st-cfg (:state (cell-shadow/direct-lock-cell
+                            {:network-uri "devnet.bitecho.org"
+                             :network-genesis-cid gen-cid
+                             :config {:require-pqc-identity? true}
+                             :vault-spend-dacs {"d1" {:dac-id "d1" :vault-id "v1" :holder-pubkey (:pub-hex ed1)
+                                                      :max-per-epoch-bps 5000 :issued-epoch 1 :expires-epoch 100
+                                                      :revoked? false :epoch-spent {}}}
+                             :ledger {}}
+                            {:origin-kind :vault :origin-id "v1" :owner (:pub-hex ed2)
+                             :amount 50000 :asset-id :ECHO :custody-bucket :team :epoch 1}))
             sp-tuple (vault/dac-spend-signing-tuple
                       {:network-uri "devnet.bitecho.org" :network-genesis-cid gen-cid
                        :dac-id "d1" :vault-id "v1" :receiver (:pub-hex ed2) :amount 100 :epoch 10})

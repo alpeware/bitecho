@@ -20,6 +20,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -878,24 +879,23 @@
   (let [owner (ed-kp 20)
         holder (ed-kp 21)
         recip (ed-kp 22)
-        base-state {:network-uri net-uri
-                    :network-genesis-cid gen-cid
-                    :epoch 10
-                    :vaults {"v1" {:vault-id "v1"
-                                   :entity-uri "bitecho.org/dev"
-                                   :status :active
-                                   :balance 10000
-                                   :payer (:spki-hex owner)
-                                   :owner-multisig {:threshold 1 :pubkeys [(:spki-hex owner)]}}}
-                    :vault-spend-dacs {"vd1" {:dac-id "vd1"
-                                              :vault-id "v1"
-                                              :holder-pubkey (:spki-hex holder)
-                                              :max-per-epoch-bps 1000 ;; 10% = 1000
-                                              :issued-epoch 10
-                                              :expires-epoch 50
-                                              :epoch-spent {}
-                                              :used-nonces {}
-                                              :revoked? false}}}
+        base-state (:state (cell-shadow/direct-lock-cell
+                            {:network-uri net-uri
+                             :network-genesis-cid gen-cid
+                             :epoch 10
+                             :vault-spend-dacs {"vd1" {:dac-id "vd1"
+                                                       :vault-id "v1"
+                                                       :holder-pubkey (:spki-hex holder)
+                                                       :max-per-epoch-bps 1000 ;; 10% = 1000
+                                                       :issued-epoch 10
+                                                       :expires-epoch 50
+                                                       :epoch-spent {}
+                                                       :used-nonces {}
+                                                       :revoked? false}}}
+                            {:origin-kind :vault :origin-id "v1" :owner (:spki-hex owner)
+                             :owner-multisig {:threshold 1 :pubkeys [(:spki-hex owner)]}
+                             :amount 10000 :asset-id :ECHO :epoch 1
+                             :meta {:entity-uri "bitecho.org/dev"}}))
         sign-spend (fn [{:keys [amount epoch nonce] :or {amount 500 epoch 10 nonce "n1"}}]
                      (let [tuple (vault/dac-spend-signing-tuple
                                   {:network-uri net-uri :network-genesis-cid gen-cid
@@ -921,10 +921,11 @@
       ;; Invalid amount -> :invalid-dac-spend-amount
       (is (= :invalid-dac-spend-amount
              (:error (vault/spend-via-vault-dac base-state (sign-spend {:amount 0})))))
-      ;; Precedence: vault-not-active fires BEFORE epoch-cap-exceeded
-      (is (= :vault-not-active
-             (:error (vault/spend-via-vault-dac (assoc-in base-state [:vaults "v1" :status] :frozen)
-                                                (sign-spend {:amount 5000})))))
+      ;; Precedence: vault-not-active (consumed/inactive vault cell) fires BEFORE epoch-cap-exceeded
+      (let [v1-cid (first (keys (:cells base-state)))]
+        (is (= :vault-not-active
+               (:error (vault/spend-via-vault-dac (assoc-in base-state [:cells v1-cid :status] :spent)
+                                                  (sign-spend {:amount 5000}))))))
       ;; Precedence: nonce-replay fires BEFORE epoch-cap-exceeded
       (is (= :vault-dac-nonce-replay
              (:error (vault/spend-via-vault-dac (assoc-in base-state [:vault-spend-dacs "vd1" :used-nonces "n-dup"] 10)

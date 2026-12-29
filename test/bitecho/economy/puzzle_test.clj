@@ -4,6 +4,7 @@
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -194,14 +195,14 @@
                     :epoch 1
                     :sender client-pub}
           st-locked (:state (sm/handle-event init-st lock-evt))
-          _ (is (= :locked (get-in st-locked [:escrows escrow-id :status])))
+          _ (is (= :locked (:status (cell-shadow/get-escrow st-locked escrow-id))))
           bypass-res (sm/handle-event st-locked
                                       {:type :release-intent
                                        :escrow-id escrow-id
                                        :preimage kernel-src
                                        :sender author-pub
                                        :epoch 2})]
-      (is (= :locked (get-in (:state bypass-res) [:escrows escrow-id :status]))))))
+      (is (= :locked (:status (cell-shadow/get-escrow (:state bypass-res) escrow-id)))))))
 
 (deftest test-eval-puzzle-overspend-and-auto-refund
   (testing "Conditions exceeding env amount trigger overspend violation"
