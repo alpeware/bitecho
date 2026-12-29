@@ -21,6 +21,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             #?(:clj [clojure.data.json :as json])
@@ -870,7 +871,7 @@
    (let [raw-snapshots (or (get cmd-map "snapshots") (:snapshots cmd-map)
                            (when-let [s (or (get cmd-map "snapshot") (:snapshot cmd-map))]
                              [s]))
-         sync-fn (:sync-account-fn opts)]
+         sync-fn (or (:sync-account-fn opts) hub-sync/exec-sync-account)]
      (if (and raw-snapshots (fn? sync-fn))
        (let [sync-res (sync-fn state cmd-map)]
          (if (get-in sync-res [:response "ok"])

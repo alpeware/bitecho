@@ -270,7 +270,7 @@
    for a standalone MCP command: `effective-subscribed-subnets` union any
    explicit `subnet_id` on `cmd-map`."
   [state cmd-map]
-  (let [base (set (or (hub-dispatch/effective-subscribed-subnets state) []))
+  (let [base (set (or (hub-common/effective-subscribed-subnets state) []))
         explicit (when (map? cmd-map)
                    (schema/kget-some cmd-map "subnet_id" "subnet-id" :subnet-id "subnet" :subnet))
         merged (cond-> base

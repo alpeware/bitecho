@@ -19,6 +19,7 @@
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
             [clojure.edn :as edn]
             [clojure.string :as str]))
@@ -1300,8 +1301,7 @@
   ([state]
    (exec-export-state state nil))
   ([state opts]
-   (let [enc-fn (or (:encode-fn opts)
-                    (fn [s] (fressian/encode-wire (common/strip-secret-keys (dissoc s :ephemeral-priv)))))
+   (let [enc-fn (or (:encode-fn opts) hub-pers/encode-light-state)
          bs (enc-fn state)
          hex (str/lower-case (basalt/bytes->hex bs))
          sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))]
@@ -1321,7 +1321,7 @@
   ([state effective-map]
    (exec-import-state state effective-map nil))
   ([state effective-map opts]
-   (let [dec-fn (or (:decode-fn opts) fressian/decode-local-persistence-wire)
+   (let [dec-fn (or (:decode-fn opts) hub-pers/decode-light-state)
          raw-hex (or (get effective-map "state_hex")
                      (get effective-map "state-hex")
                      (:state-hex effective-map))

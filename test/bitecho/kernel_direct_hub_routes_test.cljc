@@ -162,28 +162,25 @@
    "verify-subnet-anchor"])
 
 (defn- kernel-light-cmd
-  [k0 state cmd privkey opts dispatch-fn]
-  (kernel/step-one
-   k0
-   (cond-> {:op :light/command
-            :genesis-cid test-genesis-cid
-            :light-state state
-            :cmd-map cmd
-            :privkey-bytes privkey
-            :subnet-id "devnet.bitecho.org"
-            :opts (merge {:handle-wire-payload hub-dispatch/handle-wire-payload
-                          :effective-subscribed-subnets hub-dispatch/effective-subscribed-subnets
-                          :enqueue-actionable-events-fn hub-dispatch/enqueue-actionable-events
-                          :dispatch-multiplexed-command hub-dispatch/dispatch-multiplexed-command}
-                         opts)}
-     (some? dispatch-fn) (assoc :dispatch-fn dispatch-fn))))
+  ([k0 state cmd privkey opts]
+   (kernel-light-cmd k0 state cmd privkey opts nil))
+  ([k0 state cmd privkey opts _ignored]
+   (kernel/step-one
+    k0
+    (cond-> {:op :light/command
+             :genesis-cid test-genesis-cid
+             :light-state state
+             :cmd-map cmd
+             :subnet-id "devnet.bitecho.org"
+             :opts (or opts {})}
+      (some? privkey) (assoc :privkey-bytes privkey)))))
 
 ;; =============================================================================
 ;; 1. Direct Kernel Routing Parity & Zero Fallback for All 27 Wave 8C Verbs
 ;; =============================================================================
 
 (deftest wave8c-direct-kernel-routing-zero-fallback-test
-  (testing "All 27 session, messaging (broadcast), and airgap verbs route directly in kernel with 0 :dispatch-fn calls"
+  (testing "All 27 session, messaging (broadcast), and airgap verbs route directly in kernel with pure closure-free events"
     (let [{:keys [state privkey]} (fresh-light-state)
           peer (fresh-light-state)
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
@@ -218,32 +215,14 @@
                      {"cmd" "epoch-tick" "subnet_id" "devnet.bitecho.org/child"}
                      {"cmd" "verify-subnet-anchor" "subnet_id" "devnet.bitecho.org/child"}]]
       (doseq [cmd cmd-cases]
-        (let [fallback-calls (volatile! 0)
-              [_ fx] (kernel-light-cmd
-                      k0 state cmd privkey {}
-                      (fn [& _]
-                        (vswap! fallback-calls inc)
-                        (throw (ex-info "fallback-dispatch MUST NOT run for routed verb" {:cmd cmd}))))
+        (let [[_ fx] (kernel-light-cmd k0 state cmd privkey {})
               reply (first (filter #(and (= :fx/emit (:fx/type %))
                                          (= :light/command-result (:op %)))
                                    fx))]
-          (is (= 0 @fallback-calls)
-              (str "Expected 0 fallback calls for " (pr-str cmd)))
           (is (some? reply)
               (str "Expected :light/command-result emit for " (pr-str cmd)))
           (is (not= "unknown-command" (get-in reply [:payload :response "error"]))
-              (str "Verb MUST be natively routed, not unknown-command: " (pr-str cmd)))
-          ;; Also verify works with :dispatch-fn completely omitted
-          (let [[_ fx-no-fn] (kernel-light-cmd k0 state cmd privkey {} nil)
-                reply-no-fn (first (filter #(and (= :fx/emit (:fx/type %))
-                                                 (= :light/command-result (:op %)))
-                                           fx-no-fn))]
-            (is (= (get-in reply [:payload :response "ok"])
-                   (get-in reply-no-fn [:payload :response "ok"]))
-                (str "Omitted :dispatch-fn parity mismatch for " (pr-str cmd)))
-            (is (= (get-in reply [:payload :response "error"])
-                   (get-in reply-no-fn [:payload :response "error"]))
-                (str "Omitted :dispatch-fn error parity mismatch for " (pr-str cmd)))))))))
+              (str "Verb MUST be natively routed, not unknown-command: " (pr-str cmd))))))))
 
 (deftest wave8c-offer-action-and-now-ms-parity-test
   (testing "offer action validation (:invalid-offer-action) matches handle-command verbatim"
@@ -279,21 +258,25 @@
           "broadcast MUST NOT inject wall-clock event :now-ms when cmd-map omits now_ms"))))
 
 (deftest wave8c-non-routed-verbs-still-use-dispatch-fn-and-unknown-fails-closed-test
-  (testing "Axiom 2912 M1: non-routed verbs still invoke :dispatch-fn when provided, and fail closed when omitted"
+  (testing "BIP-061 Wave 2A: :dispatch-fn is rejected fail-closed as an impure fn? event, and unknown verbs fail closed with :protocol-mismatch"
     (let [{:keys [state privkey]} (fresh-light-state)
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
           calls (volatile! 0)
-          [_ fx-fallback] (kernel-light-cmd
-                           k0 state {"cmd" "custom-non-routed-verb-8c"} privkey {}
-                           (fn [st _ _ _]
-                             (vswap! calls inc)
-                             {:state st
-                              :response {"ok" true "from_fallback" true}
-                              :net-envelopes []
-                              :stdout-events []}))
-          reply-fb (first (filter #(= :light/command-result (:op %)) fx-fallback))]
-      (is (= 1 @calls) "Non-routed custom verb MUST still call :dispatch-fn when provided")
-      (is (true? (get-in reply-fb [:payload :response "from_fallback"]))))
+          [k-imp fx-imp] (kernel/step-one
+                          k0
+                          {:op :light/command
+                           :genesis-cid test-genesis-cid
+                           :light-state state
+                           :cmd-map {"cmd" "custom-non-routed-verb-8c"}
+                           :privkey-bytes privkey
+                           :dispatch-fn (fn [st _ _ _]
+                                          (vswap! calls inc)
+                                          {:state st :response {"ok" true}})})]
+      (is (= 0 @calls) "Impure :dispatch-fn MUST NEVER be invoked")
+      (is (= (:durable k0) (:durable k-imp)))
+      (is (some #(and (= :fx/diagnose (:fx/type %))
+                      (= :impure-event-fn-rejected (:code %)))
+                fx-imp)))
     (let [{:keys [state privkey]} (fresh-light-state)
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
           [k1 fx-unk] (kernel-light-cmd k0 state {"cmd" "no-such-verb-8c"} privkey {} nil)
@@ -319,7 +302,6 @@
                       sentinel #?(:clj (byte-array [1 2 3 4 5 6 7 8])
                                   :cljs (js/Uint8Array. #js [1 2 3 4 5 6 7 8]))
                       k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
-                      fallback-calls (volatile! 0)
                       [k1 fx] (kernel/step-one
                                k0
                                {:op :light/command
@@ -327,13 +309,9 @@
                                 :ingress bad-ingress
                                 :light-state state
                                 :cmd-map {"cmd" verb "text" extra-text}
-                                :privkey-bytes sentinel
-                                :dispatch-fn (fn [& _]
-                                               (vswap! fallback-calls inc)
-                                               {:state state :response {"ok" true}})})
+                                :privkey-bytes sentinel})
                       diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
-                  (and (= 0 @fallback-calls)
-                       (= (:durable k0) (:durable k1))
+                  (and (= (:durable k0) (:durable k1))
                        (nil? (get-in k1 [:ephemeral :light/last-state]))
                        (= :light-command-untrusted-ingress (:code diag))
                        (= bad-ingress (:ingress diag))
@@ -645,22 +623,19 @@
     :else false))
 
 (deftest kernel-light-command-untrusted-ingress-m1-test
-  (testing "M1: :light/command rejects :wire, :rpc, and :mcp fail-closed, never mutating state or invoking :dispatch-fn"
+  (testing "M1: :light/command rejects :wire, :rpc, and :mcp fail-closed, never mutating state"
     (let [{:keys [state privkey]} (fresh-light-state)
           k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})]
       (doseq [bad-ingress [:wire :rpc :mcp]]
-        (let [dispatch-calls (volatile! 0)
-              [k1 fx] (kernel/step-one
+        (let [[k1 fx] (kernel/step-one
                        k0
                        {:op :light/command
                         :genesis-cid test-genesis-cid
                         :ingress bad-ingress
                         :light-state state
                         :cmd-map {"cmd" "identity"}
-                        :privkey-bytes privkey
-                        :dispatch-fn (fn [& _] (vswap! dispatch-calls inc) {:state state :response {"ok" true}})})
+                        :privkey-bytes privkey})
               diag (first (filter fx/diagnose? fx))]
-          (is (= 0 @dispatch-calls) (str "dispatch-fn MUST NOT run for ingress=" bad-ingress))
           (is (= (:durable k0) (:durable k1)) "durable kernel state unchanged on untrusted ingress")
           (is (= :light-command-untrusted-ingress (:code diag)))
           (is (= bad-ingress (:ingress diag)))
@@ -695,33 +670,22 @@
                        :privkey-bytes sentinel})]
         (is (not (tree-contains-privkey-leak? fx2 sentinel)))
         (is (not (tree-contains-privkey-leak? k2 sentinel))))
-      ;; 3) Dispatch-fn attempting to echo secret keys across response/effects/net-envelopes/extras gets scrubbed
-      (let [[k3 fx3] (kernel/step-one
-                      k0
-                      {:op :light/command
-                       :genesis-cid test-genesis-cid
-                       :light-state state
-                       :cmd-map {"cmd" "custom-test-verb"}
+      ;; 3) Shared secret scrubber strips all secret keys and sentinel bytes across nested shapes
+      (let [scrubbed (hub-common/strip-secret-keys
+                      {:response {"ok" true "privkey_bytes" sentinel "mldsa65_privkey_bytes" "secret"}
                        :privkey-bytes sentinel
-                       :dispatch-fn (fn [st _ sk _]
-                                      {:state st
-                                       :response {"ok" true "privkey_bytes" sk "mldsa65_privkey_bytes" "secret"}
-                                       :privkey-bytes sk
-                                       :fanout-intent {:route :mesh :peers 2 :mldsa65-privkey-bytes sk}
-                                       :p2p-dial {:peer "peer-1" :ephemeral-priv "secret"}
-                                       :p2p-dials [{:peer "peer-2"}]
-                                       :net-envelopes [{:type :test :privkey-bytes sk :ok true}]
-                                       :effects [{:fx/type :fx/diagnose :code :test-leak :privkey-bytes sk}]
-                                       :stdout-events []})})
-            reply3 (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx3))]
-        (is (not (tree-contains-privkey-leak? fx3 sentinel)))
-        (is (not (tree-contains-privkey-leak? k3 sentinel)))
-        ;; H1 regression: :fanout-intent, :p2p-dial, :p2p-dials survive intact (with secret keys scrubbed!)
-        (is (= {:route :mesh :peers 2} (get-in reply3 [:payload :extra :fanout-intent])))
-        (is (= {:peer "peer-1"} (get-in reply3 [:payload :extra :p2p-dial])))
-        (is (= [{:peer "peer-2"}] (get-in reply3 [:payload :extra :p2p-dials])))
-        (is (= [{:type :test :ok true}] (get-in reply3 [:payload :net-envelopes])))
-        (is (nil? (get-in reply3 [:payload :response "mldsa65_privkey_bytes"])))))))
+                       :fanout-intent {:route :mesh :peers 2 :mldsa65-privkey-bytes sentinel}
+                       :p2p-dial {:peer "peer-1" :ephemeral-priv "secret"}
+                       :p2p-dials [{:peer "peer-2"}]
+                       :net-envelopes [{:type :test :privkey-bytes sentinel :ok true}]
+                       :effects [{:fx/type :fx/diagnose :code :test-leak :privkey-bytes sentinel}]}
+                      sentinel)]
+        (is (not (tree-contains-privkey-leak? scrubbed sentinel)))
+        (is (= {:route :mesh :peers 2} (:fanout-intent scrubbed)))
+        (is (= {:peer "peer-1"} (:p2p-dial scrubbed)))
+        (is (= [{:peer "peer-2"}] (:p2p-dials scrubbed)))
+        (is (= [{:type :test :ok true}] (:net-envelopes scrubbed)))
+        (is (nil? (get-in scrubbed [:response "mldsa65_privkey_bytes"])))))))
 
 (deftest handle-command-preserves-fanout-intent-and-p2p-dial-h1-test
   (testing "H1: handle-command via kernel/step preserves :fanout-intent (broadcast) and never drops extra keys"
@@ -749,19 +713,16 @@
                    {"cmd" "bounties"}
                    {"cmd" "bip-status" "bip_id" "BIP-059"}
                    {"cmd" "p2p-channel-state" "session_id" "missing-sid" "open" false}]]
-        (let [fallback-calls (volatile! 0)
-              [k1 fx] (kernel/step-one
+        (let [[k1 fx] (kernel/step-one
                        k0
                        {:op :light/command
                         :genesis-cid test-genesis-cid
                         :light-state state
                         :cmd-map cmd
                         :privkey-bytes privkey
-                        :subnet-id "devnet.bitecho.org"
-                        :dispatch-fn (fn [& _] (vswap! fallback-calls inc) {:state state :response {"ok" false}})})
+                        :subnet-id "devnet.bitecho.org"})
               reply (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx))
               direct (hub-dispatch/handle-command state cmd privkey)]
-          (is (= 0 @fallback-calls) (str "Hub-owned cmd " (get cmd "cmd") " MUST route directly in kernel, not fallback"))
           (is (some? reply) (str "Expected :light/command-result emit for " (get cmd "cmd")))
           (is (= (:response direct) (get-in reply [:payload :response]))
               (str "Response parity mismatch for " (get cmd "cmd")))
@@ -940,26 +901,16 @@
       (is (= #{:ok :petnames :nested} (set (keys cleaned))))))
 
   (testing "hub/economy, hub/identity, hub/ops, and kernel all scrub widened secret keys recursively"
-    (let [k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
-          sentinel #?(:clj (byte-array [1 2 3 4]) :cljs (js/Uint8Array. #js [1 2 3 4]))
-          ;; Verify kernel :light/command strips string forms like "private_key" and "ephemeral_priv"
-          [_ fx-k] (kernel/step-one
-                    k0
-                    {:op :light/command
-                     :genesis-cid test-genesis-cid
-                     :light-state {:pubkey "abc"}
-                     :cmd-map {"cmd" "custom-secret-check"}
-                     :privkey-bytes sentinel
-                     :dispatch-fn (fn [st _ _ _]
-                                    {:state st
-                                     :response {"ok" true "private_key" "leak1" "ephemeral_priv" "leak2"}
-                                     :extra-tag {:ok 1 "privkey" "leak3"}
-                                     :net-envelopes [{:ok 1 "private-key" "leak4"}]
-                                     :stdout-events []})})
-          reply (first (filter #(= :light/command-result (:op %)) fx-k))]
-      (is (= {"ok" true} (get-in reply [:payload :response])))
-      (is (= {:ok 1} (get-in reply [:payload :extra :extra-tag])))
-      (is (= [{:ok 1}] (get-in reply [:payload :net-envelopes]))))
+    (let [sentinel #?(:clj (byte-array [1 2 3 4]) :cljs (js/Uint8Array. #js [1 2 3 4]))
+          ;; Verify shared scrubber strips string forms like "private_key" and "ephemeral_priv"
+          scrubbed-k (hub-common/strip-secret-keys
+                      {:response {"ok" true "private_key" "leak1" "ephemeral_priv" "leak2"}
+                       :extra-tag {:ok 1 "privkey" "leak3"}
+                       :net-envelopes [{:ok 1 "private-key" "leak4"}]}
+                      sentinel)]
+      (is (= {"ok" true} (:response scrubbed-k)))
+      (is (= {:ok 1} (:extra-tag scrubbed-k)))
+      (is (= [{:ok 1}] (:net-envelopes scrubbed-k))))
 
     (testing "Vector 1548 L1: :hub.identity/exec schema accepts :opts :map cleanly"
       (let [{:keys [state]} (fresh-light-state)
@@ -971,7 +922,7 @@
                      :genesis-cid test-genesis-cid
                      :action :exec-export-state
                      :cmd {"cmd" "export-state"}
-                     :opts {:encode-fn (fn [m] (fressian/utf8->bytes (str (count m))))}})]
+                     :opts {:now-ms 1000}})]
         (is (not (some #(= :invalid-verb-schema (:code %)) fx)))
         (is (not (some #(= :unknown-cli-flag (:code %)) fx)))))))
 
@@ -1055,33 +1006,27 @@
                    {"cmd" "datalog-query"}
                    {"cmd" "rpc-policy"}
                    {"cmd" "statusz"}]]
-        (let [fallback-calls (volatile! 0)
-              [_ fx] (kernel/step-one
+        (let [[_ fx] (kernel/step-one
                       k0
                       {:op :light/command
                        :genesis-cid test-genesis-cid
                        :light-state state
                        :cmd-map cmd
                        :privkey-bytes privkey
-                       :subnet-id "devnet.bitecho.org"
-                       :dispatch-fn (fn [& _] (vswap! fallback-calls inc) {:state state :response {"ok" false}})})
+                       :subnet-id "devnet.bitecho.org"})
               reply (first (filter #(= :light/command-result (:op %)) fx))
               direct (hub-dispatch/handle-command state cmd privkey)]
-          (is (= 0 @fallback-calls) (str (get cmd "cmd") " MUST route directly in kernel without fallback"))
           (is (= (strip-legacy-diag (:response direct)) (strip-legacy-diag (get-in reply [:payload :response])))
               (str "Response parity mismatch on " (get cmd "cmd")))))
       ;; Negative untrusted ingress test on newly routed ops verb
-      (let [fallback-calls (volatile! 0)
-            [_ fx] (kernel/step-one
+      (let [[_ fx] (kernel/step-one
                     k0
                     {:op :light/command
                      :genesis-cid test-genesis-cid
                      :ingress :rpc
                      :light-state state
                      :cmd-map {"cmd" "datalog-query"}
-                     :privkey-bytes privkey
-                     :dispatch-fn (fn [& _] (vswap! fallback-calls inc) {:state state :response {"ok" true}})})]
-        (is (= 0 @fallback-calls))
+                     :privkey-bytes privkey})]
         (is (some #(= :light-command-untrusted-ingress (:code %)) fx))))))
 
 ;; =============================================================================
@@ -1978,7 +1923,6 @@
                (assoc :principal-id pid
                       :bootstrap {:nodes {:n1 {:url "http://n1.local"}}}))
         v2-opts {:envelope-v2-emit? true
-                 :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
                  :mldsa65-signer signer
                  :principal-id pid
                  :mldsa65-pk-hex (:mldsa65-pk-hex ident)
@@ -2048,8 +1992,7 @@
 (deftest n8-fail-closed-and-canonical-deferred-crypto-test
   (let [{:keys [state sk pk]} (make-pqc-test-fixture)
         orig-sign crypto/sign
-        no-signer-opts {:envelope-v2-emit? true
-                        :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}]
+        no-signer-opts {:envelope-v2-emit? true}]
     (testing "wrap-agent-event with :envelope-v2-emit? true and missing signer fails closed with 0 Ed25519 signs"
       (let [ed-calls (volatile! 0)]
         (with-redefs [crypto/sign (fn [& args]
@@ -2504,7 +2447,6 @@
   (prop/for-all [[_label cmd] (gen/elements eight-hub-sample-commands)]
                 (let [{:keys [state privkey]} (p1a-fresh-light-state)
                       k0 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid})
-                      fallback-called? (volatile! false)
                       [k1 kfx] (kernel/step-one
                                 k0
                                 {:op :light/command
@@ -2513,15 +2455,11 @@
                                  :cmd-map cmd
                                  :privkey-bytes privkey
                                  :subnet-id "devnet.bitecho.org"
-                                 :now-ms 1700000000000
-                                 :dispatch-fn (fn [& _]
-                                                (vreset! fallback-called? true)
-                                                {:state state :response {"ok" false}})})
+                                 :now-ms 1700000000000})
                       reply (first (filter #(and (= :fx/emit (:fx/type %))
                                                  (= :light/command-result (:op %)))
                                            kfx))]
-                  (and (not @fallback-called?)
-                       (some? reply)
+                  (and (some? reply)
                        (not= "unknown-command" (get-in reply [:payload :response "error"]))
                        (= (dissoc (:durable k0) :light) (dissoc (:durable k1) :light))
                        (map? (get-in k1 [:durable :light]))
@@ -4207,7 +4145,7 @@
                :peer-rpc-pending {}
                :diagnostics {}}
           ;; Close s1 -> ONLY ["s1" "shared-1"] is evicted; ["s2" "shared-1"] stays live!
-          st1 (hub-dispatch/bump-peer-rpc-generation st0 "s1")
+          st1 (hub-common/bump-peer-rpc-generation st0 "s1")
           ;; Sweep at 7000ms -> ["s2" "shared-1"] times out via correlate!
           swept (hub-dispatch/sweep-expired-peer-rpc-pending st1 7000)]
       (is (not (contains? (get-in st1 [:peer-rpc-correlate :pending]) ["s1" "shared-1"])))
@@ -4259,9 +4197,9 @@
                   :peer-rpc-session-generation {}
                   :diagnostics {}}
           st-ev3 (-> st-ev0
-                     (hub-dispatch/bump-peer-rpc-generation "p1")
-                     (hub-dispatch/bump-peer-rpc-generation "p2")
-                     (hub-dispatch/bump-peer-rpc-generation "p3"))]
+                     (hub-common/bump-peer-rpc-generation "p1")
+                     (hub-common/bump-peer-rpc-generation "p2")
+                     (hub-common/bump-peer-rpc-generation "p3"))]
       (is (false? (get-in res-dup [:response "ok"])))
       (is (= "rpc-duplicate-pending-req-id" (get-in res-dup [:response "error"])))
       (is (empty? (:net-envelopes res-dup)))
@@ -8063,8 +8001,8 @@
                :peer-rpc-pending {"req-s1" {:session-id "s1" :peer "aa" :op :status-summary :ts-ms 1000 :timeout-ms 5000 :deadline-ms 6000 :generation 1 :session-generation 1}
                                   "req-s2" {:session-id "s2" :peer "bb" :op :status-summary :ts-ms 1000 :timeout-ms 5000 :deadline-ms 6000 :generation 1 :session-generation 1}}
                :diagnostics {}}
-          st-s1-closed (hub-dispatch/bump-peer-rpc-generation st0 "s1")
-          st-global (hub-dispatch/bump-peer-rpc-generation st-s1-closed)]
+          st-s1-closed (hub-common/bump-peer-rpc-generation st0 "s1")
+          st-global (hub-common/bump-peer-rpc-generation st-s1-closed)]
       (is (= 2 (get-in st-s1-closed [:peer-rpc-session-generation "s1"])))
       (is (= 1 (get-in st-s1-closed [:peer-rpc-session-generation "s2"])))
       (is (not (contains? (:peer-rpc-pending st-s1-closed) "req-s1")))
@@ -8810,3 +8748,44 @@
                                  (= (:gen m') (long (:generation c' 0))))
                           (recur k' m' (rest xs))
                           false)))))))
+
+;; =============================================================================
+;; BIP-061 Wave 2A: Pure Closure-Free Events & 0 fn? Fail-Closed Guard
+;; =============================================================================
+
+(def ^:private gen-nested-fn-container
+  (gen/one-of
+   [(gen/return (fn [x] x))
+    (gen/fmap (fn [k] {k (fn [] :impure)}) gen/keyword)
+    (gen/fmap (fn [n] [n {:nested [(fn [a b] (+ a b))]}]) gen/small-integer)
+    (gen/fmap (fn [s] #{s (fn [] nil)}) gen/string-alphanumeric)
+    (gen/fmap (fn [n] (list :item n (fn [_] :bad))) gen/small-integer)]))
+
+(defspec ^{:doc "BIP-061 Wave 2A (Rule 2 & Rule 5): Any event containing a fn? anywhere in nested maps/vectors/sets/lists is rejected fail-closed by kernel/step-one with :impure-event-fn-rejected and zero state mutation."}
+  prop-step-one-rejects-any-fn-in-event-fail-closed 60
+  (prop/for-all [bad-val gen-nested-fn-container
+                 target-field (gen/elements [:opts :cmd-map :extra-fn :payload])]
+                (let [k0 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid})
+                      ev (assoc {:op :light/command
+                                 :genesis-cid p1a-genesis-cid
+                                 :ingress :cli
+                                 :cmd-map {"cmd" "status"}}
+                                target-field bad-val)
+                      [k1 fx] (kernel/step-one k0 ev)
+                      diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
+                  (and (= (:durable k0) (:durable k1))
+                       (= (:ephemeral k0) (:ephemeral k1))
+                       (some? diag)
+                       (= :impure-event-fn-rejected (:code diag))
+                       (= 1 (get-in k1 [:diagnostics :dropped]))
+                       (= 1 (get-in k1 [:diagnostics :causes :impure-event-fn-rejected]))))))
+
+(defspec ^{:doc "BIP-061 Wave 2A: hub/dispatch/handle-command builds pure closure-free :light/command events across all 8 hubs with 0 :impure-event-fn-rejected diagnostics."}
+  prop-handle-command-builds-pure-closure-free-events 40
+  (prop/for-all [[_label cmd] (gen/elements eight-hub-sample-commands)]
+                (let [{:keys [state privkey]} (p1a-fresh-light-state)
+                      res (hub-dispatch/handle-command state cmd privkey {:now-ms 1700000000000 :ingress :cli})
+                      k1 (:kernel res)]
+                  (and (map? (:response res))
+                       (not= "impure-event-fn-rejected" (get-in res [:response "error"]))
+                       (zero? (long (or (get-in k1 [:diagnostics :causes :impure-event-fn-rejected]) 0)))))))

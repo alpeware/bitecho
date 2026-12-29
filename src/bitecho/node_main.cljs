@@ -22,6 +22,7 @@
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.messaging :as hub-msg]
@@ -5372,7 +5373,7 @@
                               poll-tick!
                               (fn poll-tick! []
                                 (when (cas! polling? false true)
-                                  (let [subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))
+                                  (let [subnets (or (:subnets opts) (vec (sort (hub-common/effective-subscribed-subnets @state-atom))))
                                         poll-ep (node-synced-epoch state-atom)]
                                     (poll-relay-envelopes!
                                      effective-relay-url (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)

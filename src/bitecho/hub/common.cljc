@@ -5,12 +5,15 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.config :as config]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as receipt]
+            [bitecho.rpc.correlate :as rpc-correlate]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -615,8 +618,11 @@
          clean (dissoc event :sender :sender-pubkey-bytes :rng)
          effective-dac (or dac (:dac event))
          v2-emit? (and (map? opts) (true? (:envelope-v2-emit? opts)))
-         v2-raw (when (and v2-emit? (fn? (:envelope-v2-encoder opts)))
-                  ((:envelope-v2-encoder opts) clean pubkey privkey effective-dac opts))
+         v2-enc (when v2-emit?
+                  (or (when (fn? (:envelope-v2-encoder opts)) (:envelope-v2-encoder opts))
+                      env2/wrap-agent-event-detailed))
+         v2-raw (when (fn? v2-enc)
+                  (v2-enc clean pubkey privkey effective-dac opts))
          v2-cand (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)]
      (cond
        (and (map? v2-cand) (= 2 (:v v2-cand)) (map? (:proof v2-cand)))
@@ -632,7 +638,6 @@
 
        v2-emit?
        (let [reason (or (get-in v2-raw [:diagnose :reason]) (:error v2-raw) (:reason v2-raw)
-                        (when-not (fn? (:envelope-v2-encoder opts)) :env2-encoder-missing)
                         :env2-sign-failed)]
          {:ok? false :v2-failed? true :error reason :reason reason
           :diagnose (or (:diagnose v2-raw) {:fx/type :fx/diagnose :code reason :reason reason :event-type (:type clean)})
@@ -973,3 +978,198 @@
         (:peer q-res) (assoc "peer" (:peer q-res))
         (:subnet-id q-res) (assoc "subnet_id" (:subnet-id q-res))))
     {"ok" false "error" (name (or (:error q-res) :rpc-quote-failed)) "service_id" sid}))
+
+;; =============================================================================
+;; BIP-061 Wave 2A: Shared Pure Subnet, Event-Queue & Peer-RPC Correlation Helpers
+;; =============================================================================
+
+(defn effective-subscribed-subnets
+  "Returns the set of subnets a light node accepts broadcasts for."
+  [state]
+  (let [expected-subnet (str (or (:subnet-id state) "global"))
+        active-net-uri (or (:network-uri state)
+                           (config/resolve-network-uri (:bootstrap state))
+                           "devnet.bitecho.org")
+        explicit (into #{} (map str (or (:subscribed-subnets state) #{})))]
+    (cond-> explicit
+      expected-subnet (conj expected-subnet)
+      (config/equivalent-subnet-id? "global" expected-subnet active-net-uri) (conj "global"))))
+
+(defn state-default-now-ms
+  "Returns a monotonic logical timestamp fallback derived purely from `state`."
+  [state]
+  (inc (long (max 0 (or (:now-ms state)
+                        (get (peek (:event-history state)) "timestamp_ms")
+                        0)))))
+
+(def actionable-event-types
+  "Taxonomy of actionable events enqueued into :event-queue."
+  #{"message-received"
+    "offer-received"
+    "channel-opened"
+    "channel-closed"
+    "rendezvous-session-established"
+    "p2p-connected"
+    "p2p-disconnected"
+    "p2p-offer-received"
+    "p2p-answer-received"
+    "p2p-offer-answered-while-open"
+    "diagnostic"
+    "outbox-evicted"
+    "storage-replicated"
+    "artifact-replicated"
+    "artifact-revoked"
+    "governance-replicated"
+    "broadcast-received"
+    "broadcast-rejected"
+    "subnet-id-reconciled"
+    "session-replay-detected"
+    "session-seq-mismatch"
+    "transfer-received"
+    "capability-published"})
+
+(defn- actionable-event? [ev]
+  (when (map? ev)
+    (contains? actionable-event-types (or (get ev "event") (:event ev)))))
+
+(defn- unauthenticated-sig-invalid-event? [ev]
+  (and (map? ev)
+       (= "broadcast-rejected" (or (get ev "event") (:event ev)))
+       (= "broadcast-sig-invalid" (or (get ev "reason") (:reason ev)))))
+
+(defn- tag-and-enqueue-event
+  [state ev fallback-ts-ms]
+  (if (actionable-event? ev)
+    (let [cur-q (vec (or (:event-queue state) []))
+          sig-flood-suppressed? (and (unauthenticated-sig-invalid-event? ev)
+                                     (>= (count (filter unauthenticated-sig-invalid-event? cur-q)) 16))]
+      (if sig-flood-suppressed?
+        (bump-diag state :broadcast-sig-invalid-queue-throttled)
+        (let [next-id (inc (long (or (:last-event-id state) 0)))
+              existing-ts (when (map? ev)
+                            (parse-long-safe (or (safe-map-get ev "timestamp_ms")
+                                                 (safe-map-get ev :timestamp-ms)
+                                                 (safe-map-get ev :timestamp_ms))
+                                             nil))
+              ts-ms (or existing-ts
+                        (when (some? fallback-ts-ms) (long fallback-ts-ms))
+                        (state-default-now-ms state))
+              tagged (cond-> ev
+                       (map? ev) (assoc "event_id" next-id
+                                        :event-id next-id
+                                        "timestamp_ms" ts-ms
+                                        :timestamp-ms ts-ms))
+              max-q (long (or (:max-event-queue-size state) 256))
+              q (conj cur-q tagged)
+              overflow? (> (count q) max-q)
+              dropped (if overflow? (- (count q) max-q) 0)
+              trimmed-q (if overflow? (subvec q dropped) q)
+              hist0 (conj (vec (or (:event-history state) [])) tagged)
+              trimmed-hist (if (> (count hist0) max-q)
+                             (subvec hist0 (- (count hist0) max-q))
+                             hist0)]
+          (-> state
+              (assoc :last-event-id next-id
+                     :event-queue trimmed-q
+                     :event-history trimmed-hist)
+              (cond-> overflow?
+                (-> (update-in [:delivery-telemetry :received-but-not-emitted :queue-overflow] (fnil + 0) dropped)
+                    (#(reduce (fn [s k] (bump-diag s k dropped))
+                              %
+                              [:event-queue-overflow :dropped :received-but-not-emitted]))))))))
+    state))
+
+(defn enqueue-actionable-events
+  "Enqueues actionable events into state's persistent `:event-queue` tagged with monotonic `event-id`
+   and `timestamp_ms` (preserving explicit event timestamps, or stamping `ts-ms` / `(state-default-now-ms state)`)."
+  ([state events]
+   (enqueue-actionable-events state events nil))
+  ([state events ts-ms]
+   (let [eff-ts (or ts-ms (state-default-now-ms state))]
+     (reduce (fn [st ev] (tag-and-enqueue-event st ev eff-ts)) state events))))
+
+(defn ensure-peer-rpc-correlate
+  "Hydrates the single-authority `bitecho.rpc.correlate` client table from `:peer-rpc-correlate`
+   (or seamlessly from legacy `:peer-rpc-pending`/`:peer-rpc-generation`/`:peer-rpc-session-generation`)."
+  [state]
+  (if (map? (:peer-rpc-correlate state))
+    (:peer-rpc-correlate state)
+    (let [g (long (or (:peer-rpc-generation state) 1))
+          pgs (into {}
+                    (map (fn [[k v]] [k (long (or v 1))]))
+                    (or (:peer-rpc-session-generation state) {}))
+          pend (reduce-kv
+                (fn [acc req-id entry]
+                  (let [sid (or (:session-id entry) "default")
+                        sg (long (or (:session-generation entry) (get pgs sid 1)))
+                        eg (long (or (:generation entry) g))
+                        dl (or (:deadline-ms entry)
+                               (when (integer? (:ts-ms entry))
+                                 (+ (long (:ts-ms entry))
+                                    (long (or (:timeout-ms entry) 30000))))
+                               0)]
+                    (assoc acc [sid req-id]
+                           {:peer-key sid
+                            :req-id req-id
+                            :op (:op entry)
+                            :gen-tuple [eg sg]
+                            :sent-ms (long (or (:ts-ms entry) 0))
+                            :deadline-ms (long dl)
+                            :meta {:session-id sid
+                                   :peer (:peer entry)
+                                   :ts-ms (long (or (:ts-ms entry) 0))
+                                   :timeout-ms (long (or (:timeout-ms entry) 30000))}})))
+                {}
+                (or (:peer-rpc-pending state) {}))]
+      (assoc (rpc-correlate/init-correlate-state {:max-pending 256 :default-timeout-ms 30000})
+             :generation g
+             :peer-generations pgs
+             :peer-gen-order (vec (keys pgs))
+             :pending pend))))
+
+(defn sync-peer-rpc-correlate-view
+  "Projects `bitecho.rpc.correlate` state back onto `:peer-rpc-correlate` and the legacy view keys."
+  [state corr]
+  (let [legacy-pend (reduce-kv
+                     (fn [acc [sid req-id] entry]
+                       (let [[eg sg] (:gen-tuple entry)
+                             m (:meta entry)]
+                         (assoc acc req-id
+                                {:session-id (or (:session-id m) sid)
+                                 :peer (:peer m)
+                                 :op (:op entry)
+                                 :ts-ms (or (:ts-ms m) (:sent-ms entry))
+                                 :timeout-ms (or (:timeout-ms m) 30000)
+                                 :deadline-ms (:deadline-ms entry)
+                                 :generation eg
+                                 :session-generation sg})))
+                     {}
+                     (:pending corr))]
+    (assoc state
+           :peer-rpc-correlate corr
+           :peer-rpc-generation (:generation corr)
+           :peer-rpc-session-generation (or (:peer-generations corr) {})
+           :peer-rpc-pending legacy-pend)))
+
+(def peer-rpc-correlate-ops
+  "Canonical pure `bitecho.rpc.correlate` operations map shared across hubs."
+  {:ensure-fn ensure-peer-rpc-correlate
+   :sync-fn sync-peer-rpc-correlate-view
+   :transition-fn rpc-correlate/transition
+   :peer-gen-fn rpc-correlate/peer-generation})
+
+(defn bump-peer-rpc-generation
+  "BIP-059 S0/S4a-2 (Rule 4 / Axiom L1): Advances the peer-RPC client correlation generation fence
+   via `bitecho.rpc.correlate/bump-generation`."
+  ([state]
+   (let [corr (ensure-peer-rpc-correlate state)
+         [corr' _] (rpc-correlate/bump-generation corr)]
+     (sync-peer-rpc-correlate-view state corr')))
+  ([state session-id]
+   (let [corr (ensure-peer-rpc-correlate state)
+         [corr' fx] (rpc-correlate/bump-generation corr session-id)
+         aborted-n (count (filter #(= :rpc-pending-aborted-by-reset (:code %)) fx))
+         st1 (sync-peer-rpc-correlate-view state corr')]
+     (if (pos? aborted-n)
+       (bump-diag st1 :peer-rpc-session-closed aborted-n)
+       st1))))

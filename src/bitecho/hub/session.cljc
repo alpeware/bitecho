@@ -1326,8 +1326,12 @@
                             (assoc-in [:sessions sid :p2p :error] "ack-timeout")
                             (assoc-in [:sessions sid :p2p-meta :reconnect-needed?] true))))
                     st')
-             st-final (if-let [enq-fn (and (seq all-events) (:enqueue-actionable-events-fn opts))]
-                        (enq-fn st'' all-events)
+             st-final (if (seq all-events)
+                        (if-let [enq-fn (:enqueue-actionable-events-fn opts)]
+                          (enq-fn st'' all-events)
+                          (common/enqueue-actionable-events
+                           st'' all-events
+                           (when (and (number? now-ms) (pos? (long now-ms))) (long now-ms))))
                         st'')]
          {:state st-final
           :net-envelopes (vec (remove nil? (:retransmit-envs res)))
@@ -1659,7 +1663,9 @@
                       (:subnet-id intent) (assoc :subnet-id (:subnet-id intent))
                       (:session-id intent) (assoc :session-id (:session-id intent))
                       (:seq intent) (assoc :seq (:seq intent))))
-                   ((or (:enqueue-actionable-events-fn opts) (fn [s _] s)) [diag-evt])))
+                   ((or (:enqueue-actionable-events-fn opts)
+                        #(common/enqueue-actionable-events %1 %2 (:now-ms outcome)))
+                    [diag-evt])))
          base-resp (cond-> {"ok" delivered?
                             "mesh_submitted" mesh-ok?
                             "p2p" p2p-ok?
@@ -1864,7 +1870,7 @@
                                  (dissoc :tx-key :rx-key :ephemeral-priv :p2p))
                  new-state (-> state
                                (assoc-in [:sessions session-id] closed-sess)
-                               ((or (:bump-peer-rpc-generation-fn opts) (fn [s _] s)) session-id))]
+                               ((or (:bump-peer-rpc-generation-fn opts) common/bump-peer-rpc-generation) session-id))]
              {:state new-state
               :response (cond-> {"ok" true "session_id" session-id "state" "closed"}
                           pname (assoc "peer_petname" pname))
@@ -2504,7 +2510,7 @@
                                      (dissoc :tx-key :rx-key :ephemeral-priv))
                      new-state (-> state
                                    (assoc-in [:sessions session-id] closed-sess)
-                                   ((or (:bump-peer-rpc-generation-fn opts) (fn [s _] s)) session-id))
+                                   ((or (:bump-peer-rpc-generation-fn opts) common/bump-peer-rpc-generation) session-id))
                      peer-pname (common/pubkey->petname state (:sender msg))
                      event (cond-> {"event" "channel-closed" "session_id" session-id "peer" (:sender msg)}
                              peer-pname (assoc "peer_petname" peer-pname))]

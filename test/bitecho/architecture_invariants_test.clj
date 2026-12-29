@@ -27,6 +27,7 @@
    - Rule 1 `clojure.test.check` `defspec`s proving scanner anti-gaming invariants."
   (:require [bitecho.fx :as fx]
             [bitecho.homoiconic-compression-ratchet-test :as ratchet]
+            [bitecho.schema :as schema]
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -49,9 +50,9 @@
    :max-fx-op-pairs 137
    :max-fx-unregistered-families 4
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 258
+   :max-dup-names-ge2 256
    :max-re-export-aliases 368
-   :max-diag-writes 754
+   :max-diag-writes 753
    :max-dropped-effect-calls 16
    :max-underscore-state-keys 7
    :max-pointer-table-writers 69
@@ -65,7 +66,8 @@
    :max-revocation-stores 19
    :max-domain-fns-in-config 13
    :max-node-unhandled-snapshot-ops 0
-   :max-jvm-unhandled-snapshot-ops 0})
+   :max-jvm-unhandled-snapshot-ops 0
+   :max-verb-registry-any-fields 0})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -774,7 +776,13 @@
          diag-breakdown (apply merge-with + (map :diag-breakdown file-metrics))
          rev-stores (reduce into #{} (map :revocation-stores file-metrics))
          domain-in-cfg (vec (mapcat :domain-fns-in-config file-metrics))
-         snap-cov (compute-snapshot-effect-coverage)]
+         snap-cov (compute-snapshot-effect-coverage)
+         verb-any-fields (->> schema/verb-registry
+                              (mapcat (fn [[op spec]]
+                                        (concat
+                                         (keep (fn [[k t]] (when (= :any t) [op :req k])) (:req spec))
+                                         (keep (fn [[k t]] (when (= :any t) [op :opt k])) (:opt spec)))))
+                              vec)]
      {:primitive-prod-callers prim-callers
       :zero-caller-primitives zero-prims
       :zero-caller-primitives-count (count zero-prims)
@@ -808,7 +816,9 @@
       :revocation-stores-count (count rev-stores)
       :domain-fns-in-config-count (count domain-in-cfg)
       :domain-fns-in-config domain-in-cfg
-      :snapshot-coverage snap-cov})))
+      :snapshot-coverage snap-cov
+      :verb-registry-any-fields verb-any-fields
+      :verb-registry-any-fields-count (count verb-any-fields)})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
@@ -919,6 +929,14 @@
                                   (if include-prune?
                                     [:fx/persist :write-snapshot]
                                     [:fx/persist :prune-snapshots]))))))
+
+(defspec ^{:fast true
+           :doc "BIP-061 Wave 2A: Zero :any fields remain anywhere in schema/verb-registry (both :req and :opt)."}
+  prop-verb-registry-zero-any-fields 50
+  (prop/for-all [op (gen/elements (vec (sort (keys schema/verb-registry))))]
+                (let [spec (get schema/verb-registry op)]
+                  (and (not-any? #(= :any %) (vals (:req spec)))
+                       (not-any? #(= :any %) (vals (:opt spec)))))))
 
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)
@@ -1037,4 +1055,8 @@
       (is (<= (count (:node-unhandled snap-cov)) (:max-node-unhandled-snapshot-ops ratchets-v3))
           (str "Node.js unhandled snapshot effects: " (pr-str (:node-unhandled snap-cov))))
       (is (<= (count (:jvm-unhandled snap-cov)) (:max-jvm-unhandled-snapshot-ops ratchets-v3))
-          (str "JVM unhandled snapshot effects: " (pr-str (:jvm-unhandled snap-cov)))))))
+          (str "JVM unhandled snapshot effects: " (pr-str (:jvm-unhandled snap-cov)))))
+
+    (testing "BIP-061 Wave 2A: schema/verb-registry zero :any fields"
+      (is (<= (:verb-registry-any-fields-count m) (:max-verb-registry-any-fields ratchets-v3))
+          (str "schema/verb-registry still has :any fields: " (pr-str (:verb-registry-any-fields m)))))))

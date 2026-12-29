@@ -249,6 +249,9 @@
          [:boolean boolean? :gen/boolean]
          [:map map? :gen/map]
          [:vector vector? :gen/vector]
+         [:payload-data #(or (byte-buffer-like? %) (string? %) (map? %)) :gen/string]
+         [:detail-data #(or (string? %) (map? %) (keyword? %)) :gen/string]
+         [:seed #(or (string? %) (byte-buffer-like? %) (safe-long-int? %)) :gen/string]
          [:any (constantly true) :gen/any]]))
 
 (def envelope-meta-keys
@@ -367,7 +370,7 @@
     :strict-cli? true
     :req {:op [:= :stream/send]
           :genesis-cid :genesis-cid
-          :payload :any}
+          :payload :payload-data}
     :opt {:stream-id :string
           :topic :string
           :subnet-uri :subnet-uri
@@ -433,7 +436,7 @@
           :genesis-cid :genesis-cid
           :req-id :string
           :error :keyword}
-    :opt {:detail :any}}
+    :opt {:detail :detail-data}}
 
    :bridge/escrow-lock
    {:doc "Lock maker bridge escrow backing permissionless `:bridge/quote` offers (BIP-051 Wave 2)."
@@ -651,7 +654,7 @@
     :req {:op [:= :chain/tick]
           :genesis-cid :genesis-cid}
     :opt {:event :map
-          :rng :any}}
+          :rng :seed}}
 
    :chain/propose
    {:doc "Slice P1-A: Typed alias for `:chain/event` dispatching `:receive-propose` into `sm/handle-event`."
@@ -686,10 +689,9 @@
           :genesis-cid :genesis-cid
           :cmd-map :map}
     :opt {:light-state :map
-          :privkey-bytes :any
-          :subnet-id :any
-          :opts :any
-          :dispatch-fn :any
+          :privkey-bytes :bytes
+          :subnet-id :subnet-uri
+          :opts :map
           :now-ms :nat-int}}
 
    :conn/dial

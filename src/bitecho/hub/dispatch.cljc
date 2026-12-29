@@ -15,28 +15,20 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
-            [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
-(defn- state-default-now-ms
-  [state]
-  (inc (long (max 0 (or (:now-ms state)
-                        (get (peek (:event-history state)) "timestamp_ms")
-                        0)))))
-
 (defn- with-default-now-ms
   [state m]
   (if (and (map? m) (not (some m [:now-ms "now_ms" :timestamp "timestamp"])))
-    (assoc m :now-ms (state-default-now-ms state))
+    (assoc m :now-ms (hub-common/state-default-now-ms state))
     m))
 
-(declare handle-wire-payload enqueue-actionable-events dispatch-multiplexed-command)
+(declare handle-wire-payload)
 
 ;; -----------------------------------------------------------------------------
 ;; Principal Rotation & Subnet Reconciliation Helpers
@@ -94,7 +86,8 @@
                    (true? (:envelope-v2-emit? opts)))
                (seq envs))
     {:state state :net-envelopes envs}
-    (let [enc-fn (:envelope-v2-encoder opts)
+    (let [enc-fn (or (when (fn? (:envelope-v2-encoder opts)) (:envelope-v2-encoder opts))
+                     (when (true? (:envelope-v2-emit? opts)) env2/wrap-agent-event-detailed))
           fail-env (fn [st net-envs m]
                      (let [reason (or (get-in m [:diagnose :reason]) (:error m) (:reason m))]
                        {:state (cond-> (hub-common/bump-diag st :env2-sign-failed)
@@ -145,18 +138,6 @@
      (env2/wrap-agent-event-detailed
       ev sender-pub-hex sender-priv-bytes nil
       (assoc (when (map? opts) opts) :envelope-v2-emit? true)))))
-
-(defn effective-subscribed-subnets
-  "Returns the set of subnets a light node accepts broadcasts for."
-  [state]
-  (let [expected-subnet (str (or (:subnet-id state) "global"))
-        active-net-uri (or (:network-uri state)
-                           (config/resolve-network-uri (:bootstrap state))
-                           "devnet.bitecho.org")
-        explicit (into #{} (map str (or (:subscribed-subnets state) #{})))]
-    (cond-> explicit
-      expected-subnet (conj expected-subnet)
-      (config/equivalent-subnet-id? "global" expected-subnet active-net-uri) (conj "global"))))
 
 (def ^:private canonical-network-uri-set
   (set (vals config/network-uris)))
@@ -245,7 +226,7 @@
                                      (assoc :account nil :chain-state-snapshots {} :sessions {}
                                             :pending-offers {} :relay-since-broadcast-seq 0 :relay-cursors {}))
                              (update-in [:diagnostics :subnet-id-reconciled] (fnil inc 0)))
-                     st1 (enqueue-actionable-events st0 [evt])]
+                     st1 (hub-common/enqueue-actionable-events st0 [evt])]
                  {:ok? true
                   :reconciled? true
                   :blocked? false
@@ -396,128 +377,31 @@
       (:sessions state)))))
 
 ;; -----------------------------------------------------------------------------
-;; Peer-RPC Correlation Helpers
+;; Peer-RPC Correlation & Hub Delegators
 ;; -----------------------------------------------------------------------------
 
-(defn- ensure-peer-rpc-correlate
-  "Hydrates the single-authority `bitecho.rpc.correlate` client table from `:peer-rpc-correlate`
-   (or seamlessly from legacy `:peer-rpc-pending`/`:peer-rpc-generation`/`:peer-rpc-session-generation`)."
-  [state]
-  (if (map? (:peer-rpc-correlate state))
-    (:peer-rpc-correlate state)
-    (let [g (long (or (:peer-rpc-generation state) 1))
-          pgs (into {}
-                    (map (fn [[k v]] [k (long (or v 1))]))
-                    (or (:peer-rpc-session-generation state) {}))
-          pend (reduce-kv
-                (fn [acc req-id entry]
-                  (let [sid (or (:session-id entry) "default")
-                        sg (long (or (:session-generation entry) (get pgs sid 1)))
-                        eg (long (or (:generation entry) g))
-                        dl (or (:deadline-ms entry)
-                               (when (integer? (:ts-ms entry))
-                                 (+ (long (:ts-ms entry))
-                                    (long (or (:timeout-ms entry) 30000))))
-                               0)]
-                    (assoc acc [sid req-id]
-                           {:peer-key sid
-                            :req-id req-id
-                            :op (:op entry)
-                            :gen-tuple [eg sg]
-                            :sent-ms (long (or (:ts-ms entry) 0))
-                            :deadline-ms (long dl)
-                            :meta {:session-id sid
-                                   :peer (:peer entry)
-                                   :ts-ms (long (or (:ts-ms entry) 0))
-                                   :timeout-ms (long (or (:timeout-ms entry) 30000))}})))
-                {}
-                (or (:peer-rpc-pending state) {}))]
-      (assoc (rpc-correlate/init-correlate-state {:max-pending 256 :default-timeout-ms 30000})
-             :generation g
-             :peer-generations pgs
-             :peer-gen-order (vec (keys pgs))
-             :pending pend))))
-
-(defn- sync-peer-rpc-correlate-view
-  "Projects `bitecho.rpc.correlate` state back onto `:peer-rpc-correlate` and the legacy view keys."
-  [state corr]
-  (let [legacy-pend (reduce-kv
-                     (fn [acc [sid req-id] entry]
-                       (let [[eg sg] (:gen-tuple entry)
-                             m (:meta entry)]
-                         (assoc acc req-id
-                                {:session-id (or (:session-id m) sid)
-                                 :peer (:peer m)
-                                 :op (:op entry)
-                                 :ts-ms (or (:ts-ms m) (:sent-ms entry))
-                                 :timeout-ms (or (:timeout-ms m) 30000)
-                                 :deadline-ms (:deadline-ms entry)
-                                 :generation eg
-                                 :session-generation sg})))
-                     {}
-                     (:pending corr))]
-    (assoc state
-           :peer-rpc-correlate corr
-           :peer-rpc-generation (:generation corr)
-           :peer-rpc-session-generation (or (:peer-generations corr) {})
-           :peer-rpc-pending legacy-pend)))
-
-(def ^:private peer-rpc-correlate-ops
-  {:ensure-fn ensure-peer-rpc-correlate
-   :sync-fn sync-peer-rpc-correlate-view
-   :transition-fn rpc-correlate/transition
-   :peer-gen-fn rpc-correlate/peer-generation})
-
-(defn bump-peer-rpc-generation
-  "BIP-059 S0/S4a-2 (Rule 4 / Axiom L1): Advances the peer-RPC client correlation generation fence
-   via `bitecho.rpc.correlate/bump-generation`."
-  ([state]
-   (let [corr (ensure-peer-rpc-correlate state)
-         [corr' _] (rpc-correlate/bump-generation corr)]
-     (sync-peer-rpc-correlate-view state corr')))
-  ([state session-id]
-   (let [corr (ensure-peer-rpc-correlate state)
-         [corr' fx] (rpc-correlate/bump-generation corr session-id)
-         aborted-n (count (filter #(= :rpc-pending-aborted-by-reset (:code %)) fx))
-         st1 (sync-peer-rpc-correlate-view state corr')]
-     (if (pos? aborted-n)
-       (update-in st1 [:diagnostics :peer-rpc-session-closed] (fnil + 0) aborted-n)
-       st1))))
-
-;; -----------------------------------------------------------------------------
-;; Hub Delegators (with default wall-clock injection)
-;; -----------------------------------------------------------------------------
-
-(defn enqueue-actionable-events
-  "Delegates to `bitecho.hub.ops/enqueue-actionable-events`, using `(state-default-now-ms state)` when `ts-ms` is omitted."
-  ([state events] (enqueue-actionable-events state events nil))
-  ([state events ts-ms] (hub-ops/enqueue-actionable-events state events (or ts-ms (state-default-now-ms state)))))
+(def enqueue-actionable-events
+  "Re-export of `hub-common/enqueue-actionable-events`."
+  hub-common/enqueue-actionable-events)
 
 (defn detect-relay-broadcast-gap
   "Delegated to `bitecho.hub.messaging/detect-relay-broadcast-gap`."
   [state relay-info]
   (hub-msg/detect-relay-broadcast-gap
    state relay-info
-   (fn [st evts] (enqueue-actionable-events st evts (:now-ms relay-info)))))
+   (fn [st evts] (hub-common/enqueue-actionable-events st evts (:now-ms relay-info)))))
 
 (defn retransmit-unacked-outbox
   "Delegated to `bitecho.hub.session/retransmit-unacked-outbox`."
   ([state sid] (retransmit-unacked-outbox state sid 0 0 nil))
   ([state sid now-ms rto-ms] (retransmit-unacked-outbox state sid now-ms rto-ms nil))
   ([state sid now-ms rto-ms privkey-bytes]
-   (hub-session/retransmit-unacked-outbox
-    state sid now-ms rto-ms privkey-bytes
-    {:enqueue-actionable-events-fn
-     (fn [st evts]
-       (enqueue-actionable-events st evts (when (and (number? now-ms) (pos? (long now-ms))) now-ms)))})))
+   (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes)))
 
 (defn commit-delivery-outcome
   "Delegated to `bitecho.hub.session/commit-delivery-outcome`."
   [state intent outcome]
-  (hub-session/commit-delivery-outcome
-   state intent outcome
-   {:enqueue-actionable-events-fn
-    (fn [st evts] (enqueue-actionable-events st evts (:now-ms outcome)))}))
+  (hub-session/commit-delivery-outcome state intent outcome))
 
 (defn prepare-storage-put
   "Delegates to `bitecho.hub.storage/prepare-storage-put` (injecting logical `:now-ms` when omitted)."
@@ -535,26 +419,18 @@
   (hub-storage/exec-artifact-revoke state (with-default-now-ms state effective-map) privkey-bytes sub-id))
 
 (defn prepare-vcs-write
-  "Delegates to `bitecho.hub.ops/prepare-vcs-write`, using `(state-default-now-ms state)` when `:now-ms` is omitted."
+  "Delegates to `bitecho.hub.ops/prepare-vcs-write`, using `(hub-common/state-default-now-ms state)` when `:now-ms` is omitted."
   [state req privkey-bytes default-sub]
   (hub-ops/prepare-vcs-write
    state
-   (if (contains? req :now-ms) req (assoc req :now-ms (state-default-now-ms state)))
+   (if (contains? req :now-ms) req (assoc req :now-ms (hub-common/state-default-now-ms state)))
    privkey-bytes
    default-sub))
 
 (defn sweep-expired-peer-rpc-pending
-  "Delegates to `bitecho.hub.ops/sweep-expired-peer-rpc-pending`, injecting `peer-rpc-correlate-ops`."
+  "Delegates to `bitecho.hub.ops/sweep-expired-peer-rpc-pending`."
   [state now-ms]
-  (hub-ops/sweep-expired-peer-rpc-pending state now-ms peer-rpc-correlate-ops))
-
-(defn- handle-peer-rpc-frame-in-session
-  [state session-id sender msg-seq frame ack-env privkey-bytes transport-opts]
-  (hub-ops/handle-peer-rpc-frame-in-session
-   state session-id sender msg-seq frame ack-env privkey-bytes transport-opts
-   {:send-fn hub-session/exec-send
-    :correlate-ops peer-rpc-correlate-ops
-    :now-ms (long (or (:now-ms transport-opts) (:now-ms state) (state-default-now-ms state)))}))
+  (hub-ops/sweep-expired-peer-rpc-pending state now-ms))
 
 ;; -----------------------------------------------------------------------------
 ;; Canonical Command Dispatch
@@ -628,11 +504,11 @@
               eff-now (long (or (hub-common/parse-long-safe (cmd-get effective-map "now_ms" :now-ms) nil)
                                 (:now-ms opts)
                                 (:now-ms state)
-                                (state-default-now-ms state)))]
+                                (hub-common/state-default-now-ms state)))]
           (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
             (let [ev {"event" "budget-floor-reached" "spendable" spendable
                       "required_burn" required-burn "min_balance" (long min-balance)}]
-              {:state (enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
+              {:state (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
                :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
                :net-envelopes [] :stdout-events [ev]})
             (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
@@ -652,23 +528,13 @@
                                                  :generation eff-gen
                                                  :genesis-cid gcid
                                                  :cmd-map effective-map
-                                                 :privkey-bytes privkey-bytes
-                                                 :subnet-id sub-id-str
-                                                 :opts (assoc (if (map? opts) opts {})
-                                                              :now-ms eff-now
-                                                              :retransmit-fn retransmit-unacked-outbox
-                                                              :sync-account-fn hub-sync/exec-sync-account
-                                                              :public-help-fn cli/public-help-payload
-                                                              :encode-fn hub-pers/encode-light-state
-                                                              :decode-fn hub-pers/decode-light-state
-                                                              :send-fn hub-session/exec-send
-                                                              :correlate-ops peer-rpc-correlate-ops
-                                                              :handle-wire-payload handle-wire-payload
-                                                              :effective-subscribed-subnets effective-subscribed-subnets
-                                                              :enqueue-actionable-events-fn enqueue-actionable-events
-                                                              :bump-peer-rpc-generation-fn bump-peer-rpc-generation
-                                                              :dispatch-multiplexed-command dispatch-multiplexed-command)
+                                                 :opts (cond-> (assoc (if (map? opts) opts {}) :now-ms eff-now)
+                                                         (= :defer-crypto privkey-bytes) (assoc :defer-crypto? true))
                                                  :now-ms eff-now}
+                                          (hub-common/bytes? privkey-bytes)
+                                          (assoc :privkey-bytes privkey-bytes)
+                                          (and (string? sub-id-str) (not (str/blank? sub-id-str)))
+                                          (assoc :subnet-id sub-id-str)
                                           (integer? (:schema-version opts))
                                           (assoc :schema-version (long (:schema-version opts)))))
                               new-light (kernel/light-state k1)
@@ -732,21 +598,11 @@
     (fn [st evts] (enqueue-actionable-events st evts (or (:now-ms outcome) (:now-ms eff))))}))
 
 (defn handle-wire-payload
-  "Delegated to `bitecho.hub.wire-ingress/handle-wire-payload` with shell callback hooks."
+  "Delegated to `bitecho.hub.wire-ingress/handle-wire-payload`."
   ([state raw-payload-or-event privkey-bytes]
-   (handle-wire-payload state raw-payload-or-event privkey-bytes nil))
+   (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes nil))
   ([state raw-payload-or-event privkey-bytes transport-opts]
-   (hub-wire/handle-wire-payload
-    state raw-payload-or-event privkey-bytes transport-opts
-    {:check-wire-version-fn hub-pers/check-wire-version-compatibility
-     :check-wire-format-fn hub-pers/check-wire-format-compatibility
-     :effective-subscribed-subnets-fn effective-subscribed-subnets
-     :effective-skew-limit-fn hub-pers/effective-wire-epoch-skew-limit
-     :enqueue-events-fn (fn [st evts] (enqueue-actionable-events st evts (:now-ms transport-opts)))
-     :handle-peer-rpc-frame-fn handle-peer-rpc-frame-in-session
-     :bump-peer-rpc-generation-fn bump-peer-rpc-generation
-     :retransmit-fn retransmit-unacked-outbox
-     :dispatch-wire-payload-fn handle-wire-payload})))
+   (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts)))
 
 (defn process-jsonl-line
   "Delegated to `bitecho.hub.wire-ingress/process-jsonl-line`."
@@ -771,7 +627,7 @@
         signer (when (:ok? kp)
                  {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)
                   :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))})]
-    (handle-command st cmd priv (cond-> {:envelope-v2-emit? true :envelope-v2-encoder env2/wrap-agent-event-detailed}
+    (handle-command st cmd priv (cond-> {:envelope-v2-emit? true}
                                   signer (assoc :mldsa65-signer signer)))))
 
 (defn- demo-fed-opts []

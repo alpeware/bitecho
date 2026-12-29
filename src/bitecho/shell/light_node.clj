@@ -17,6 +17,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
@@ -3515,7 +3516,7 @@
                               since-bseq (schema/long0 (:relay-since-broadcast-seq @state-atom))
                               consec-errs 0]
                          (when @daemon-running?
-                           (let [subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))
+                           (let [subnets (or (:subnets opts) (vec (sort (hub-common/effective-subscribed-subnets @state-atom))))
                                  poll-ep (synced-epoch-from-state state-atom)
                                  poll-res (try (poll-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
                                                                       (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 5000 :state-atom state-atom}

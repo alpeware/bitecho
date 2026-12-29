@@ -1073,7 +1073,7 @@
                                  r-url pk-hex privkey
                                  (cond-> {:since-seq (:since-mseq @poll-atom)
                                           :since-broadcast-seq (:since-bseq @poll-atom)
-                                          :subnets (vec (sort (hub-dispatch/effective-subscribed-subnets st)))
+                                          :subnets (vec (sort (hub-common/effective-subscribed-subnets st)))
                                           :timeout-ms 2000
                                           :node-atom node-atom}
                                    (browser-synced-epoch node-atom) (assoc :poll-epoch (browser-synced-epoch node-atom))))
@@ -5321,7 +5321,7 @@
          (persist-na! na)
          (notify-ui-listeners!)
          (js/Promise.resolve #js {"ok" (boolean (get (:response cmd-res) "ok" true))
-                                  "subnets" (clj->js (vec (sort (hub-dispatch/effective-subscribed-subnets new-st))))}))))))
+                                  "subnets" (clj->js (vec (sort (hub-common/effective-subscribed-subnets new-st))))}))))))
 
 (defn- route-and-commit-delivery!
   "Routes `out-envs`, commits delivery outcome via `hub-dispatch/commit-delivery-outcome`,

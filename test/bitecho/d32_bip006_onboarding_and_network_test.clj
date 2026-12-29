@@ -18,10 +18,10 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
@@ -406,7 +406,7 @@
                            "broadcast-received"
                            "transfer-received"}]
       (doseq [ev-t expected-types]
-        (is (contains? hub-ops/actionable-event-types ev-t)
+        (is (contains? hub-common/actionable-event-types ev-t)
             (str "Missing actionable event type: " ev-t)))
       ;; 2. Lumen sends P2P offer with relay candidate; Axiom receives it -> enqueued in :event-queue
       (let [off-res (hub-dispatch/handle-command

@@ -46,7 +46,6 @@
   ([priv-or-seed] (v2-cmd-opts priv-or-seed nil))
   ([priv-or-seed extra]
    (merge {:envelope-v2-emit? true
-           :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
            :mldsa65-signer (signer-for-key priv-or-seed)}
           extra)))
 

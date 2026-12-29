@@ -2498,7 +2498,6 @@
                     :signer-sk (:private-key (:mldsa-kp id))
                     :principal-id (:principal-id id)}
    :envelope-v2-emit? true
-   :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
    :dsa-provider dsa-prov})
 
 (defn- env-inner-event

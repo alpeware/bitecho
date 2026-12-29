@@ -12,6 +12,8 @@
             [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.wire-ingress :as hub-wire]
             [clojure.string :as str]))
 
 (defn verify-and-strip-chunk-prefixes
@@ -147,7 +149,7 @@
   ([state cmd-map privkey-bytes]
    (exec-import-poll state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [wire-fn (:handle-wire-payload opts)
+   (let [wire-fn (or (:handle-wire-payload opts) hub-wire/handle-wire-payload)
          raw-data (or (get cmd-map "file_content") (get cmd-map "file-content")
                       (get cmd-map "json") (:json cmd-map)
                       (get cmd-map "text") (:text cmd-map)
@@ -225,7 +227,7 @@
   ([state cmd-map privkey-bytes]
    (exec-import state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [wire-fn (:handle-wire-payload opts)
+   (let [wire-fn (or (:handle-wire-payload opts) hub-wire/handle-wire-payload)
          raw-hex (or (get cmd-map "hex") (:hex cmd-map)
                      (get cmd-map "file_content") (get cmd-map "file-content")
                      (get cmd-map "text") (:text cmd-map))
@@ -259,7 +261,7 @@
   ([state cmd-map privkey-bytes]
    (exec-export-poll state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [subs-fn (:effective-subscribed-subnets opts)
+   (let [subs-fn (or (:effective-subscribed-subnets opts) common/effective-subscribed-subnets)
          pk (common/normalize-pubkey-hex (:pubkey state))
          since-seq (long (or (get cmd-map "since_seq") (get cmd-map "since-seq")
                              (:since_seq cmd-map) (:since-seq cmd-map)
@@ -514,7 +516,7 @@
   ([state effective-map privkey-bytes sub-id]
    (exec-anchor-subnet state effective-map privkey-bytes sub-id nil))
   ([state effective-map privkey-bytes sub-id opts]
-   (let [mux-fn (:dispatch-multiplexed-command opts)
+   (let [mux-fn (or (:dispatch-multiplexed-command opts) hub-fed/dispatch-multiplexed-command)
          explicit-parent (or (get effective-map "parent_subnet")
                              (get effective-map "parent-subnet")
                              (:parent-subnet effective-map))
@@ -554,7 +556,7 @@
   ([state effective-map privkey-bytes sub-id]
    (exec-epoch-tick state effective-map privkey-bytes sub-id nil))
   ([state effective-map privkey-bytes sub-id opts]
-   (let [mux-fn (:dispatch-multiplexed-command opts)
+   (let [mux-fn (or (:dispatch-multiplexed-command opts) hub-fed/dispatch-multiplexed-command)
          explicit-ep (common/parse-long-safe (or (get effective-map "epoch") (:epoch effective-map)) nil)
          target-ep (long (or explicit-ep (inc (long (or (:epoch state) 0)))))
          act-res (gov/activate-epoch-upgrades (or (:governance state) (gov/init-governance-state)) target-ep)

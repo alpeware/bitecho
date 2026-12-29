@@ -368,8 +368,7 @@
          peer-id (or (when (map? peer-caps) (some #(when (contains? peer-caps %) %) cand-keys))
                      (first cand-keys))
          ep (or (opt :epoch) (schema/kget st :finalized-epoch :epoch))]
-     (into (cond-> {:envelope-v2-emit? emit?
-                    :envelope-v2-encoder env2/wrap-agent-event-detailed}
+     (into (cond-> {:envelope-v2-emit? emit?}
              signer (assoc :mldsa65-signer signer)
              base-env2-state (assoc :env2-state base-env2-state)
              peer-id (assoc :peer-id peer-id)
@@ -2089,7 +2088,7 @@
         poll-ep (let [st @state-atom
                       ep (long (or (get-in st [:account :finalized-epoch]) (schema/kget st :finalized-epoch :epoch) 0))]
                   (when (pos? ep) ep))
-        subnets (or (:subnets opts) (vec (sort (hub-dispatch/effective-subscribed-subnets @state-atom))))]
+        subnets (or (:subnets opts) (vec (sort (hub-common/effective-subscribed-subnets @state-atom))))]
     ((:poll-relay! io)
      relay-url pk-hex priv-bytes
      (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :timeout-ms 0 :state-atom state-atom}

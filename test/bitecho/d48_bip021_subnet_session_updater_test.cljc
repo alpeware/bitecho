@@ -20,6 +20,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
@@ -338,10 +339,10 @@
       (is (= "broadcast-dac-invalid" (get (first (:stdout-events r-dac-nonmap)) "reason")))
 
       ;; Actionable event types registration
-      (is (contains? hub-ops/actionable-event-types "broadcast-rejected"))
-      (is (contains? hub-ops/actionable-event-types "subnet-id-reconciled"))
-      (is (contains? hub-ops/actionable-event-types "session-replay-detected"))
-      (is (contains? hub-ops/actionable-event-types "session-seq-mismatch"))
+      (is (contains? hub-common/actionable-event-types "broadcast-rejected"))
+      (is (contains? hub-common/actionable-event-types "subnet-id-reconciled"))
+      (is (contains? hub-common/actionable-event-types "session-replay-detected"))
+      (is (contains? hub-common/actionable-event-types "session-seq-mismatch"))
 
       ;; Status exposes diagnostics
       (let [st-resp (:response (hub-ops/exec-status (:state r-dac-missing)))]

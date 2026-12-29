@@ -6,6 +6,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
@@ -431,8 +432,8 @@
           ingest-res (hub-dispatch/handle-wire-payload st bcast-env (:private kp))]
       (is (not (contains? (:subscribed-subnets st) "chat/simon-nexus-axiom")))
       (is (= #{} (:subscribed-subnets st)))
-      (is (not (contains? (hub-dispatch/effective-subscribed-subnets st) "chat/simon-nexus-axiom")))
-      (is (= #{"devnet.bitecho.org" "global"} (hub-dispatch/effective-subscribed-subnets st)))
+      (is (not (contains? (hub-common/effective-subscribed-subnets st) "chat/simon-nexus-axiom")))
+      (is (= #{"devnet.bitecho.org" "global"} (hub-common/effective-subscribed-subnets st)))
       (is (empty? (:broadcast-inbox (:state ingest-res))))
       (is (= 1 (get-in (:state ingest-res) [:diagnostics :subnet-mismatch-dropped])))
       ;; Also verify default "global" node drops unsubscribed :p2p-broadcast with :subnet-mismatch-dropped (F-D31-BUG-2)
@@ -444,7 +445,7 @@
       (let [sub-res (hub-dispatch/handle-command st {"cmd" "subscribe-subnets" "subnets" ["chat/simon-nexus-axiom"]} (:private kp))
             st-sub (:state sub-res)
             ingest-sub (hub-dispatch/handle-wire-payload st-sub bcast-env (:private kp))]
-        (is (contains? (hub-dispatch/effective-subscribed-subnets st-sub) "chat/simon-nexus-axiom"))
+        (is (contains? (hub-common/effective-subscribed-subnets st-sub) "chat/simon-nexus-axiom"))
         (is (= 1 (count (:broadcast-inbox (:state ingest-sub))))))))
 
   (testing "export-poll and poll-and-ingest-relay-once! emit effective subnet filter without chat/simon-nexus-axiom (F-D29-20, F-V237-4)"

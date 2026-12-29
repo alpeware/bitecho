@@ -2,7 +2,6 @@
   "BIP-059-S6-7 (Wave 8A): Pure Sans-IO Wire Ingress, Replication, Quorum Sync & JSONL Hub.
    - Pure Sans-IO extraction: 0 atoms, 0 I/O, 0 wall-clock calls, 0 circular requires.
    - All diagnostic counters flow exclusively through `bitecho.hub.common/bump-diag`."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
@@ -20,84 +19,10 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [clojure.string :as str]))
 
-(def ^:private bytes? hub-common/bytes?)
-
-(def ^:private supported-wire-formats
-  #{"fressian-v1" :fressian-v1})
-
 (defn- math-abs
   [n]
   #?(:clj (Math/abs (long n))
      :cljs (js/Math.abs n)))
-
-(defn- default-check-wire-version-compatibility
-  [msg]
-  (if-not (map? msg)
-    {:ok? false
-     :error "unsupported-wire-version"
-     :version nil
-     :min-supported hub-common/min-supported-wire-version
-     :max-supported hub-common/max-supported-wire-version}
-    (let [has-v? (or (contains? msg :protocol-version)
-                     (contains? msg "protocol_version")
-                     (contains? msg :wire-version))
-          raw-v (if (contains? msg :protocol-version)
-                  (:protocol-version msg)
-                  (if (contains? msg "protocol_version")
-                    (get msg "protocol_version")
-                    (:wire-version msg)))]
-      (cond
-        (or (not has-v?) (nil? raw-v))
-        {:ok? true :version hub-common/current-wire-version :legacy-unversioned? true}
-
-        (and (integer? raw-v)
-             (<= hub-common/min-supported-wire-version (long raw-v) hub-common/max-supported-wire-version)
-             (config/rolling-upgrade-compatible? hub-common/current-wire-version (long raw-v)))
-        {:ok? true :version (long raw-v) :legacy-unversioned? false}
-
-        :else
-        {:ok? false
-         :error "unsupported-wire-version"
-         :version raw-v
-         :min-supported hub-common/min-supported-wire-version
-         :max-supported hub-common/max-supported-wire-version}))))
-
-(defn- default-check-wire-format-compatibility
-  [msg]
-  (if-not (map? msg)
-    {:ok? false :error "unsupported-wire-format" :wire-format nil :supported-formats ["fressian-v1"]}
-    (let [has-fmt? (or (contains? msg :wire-format)
-                       (contains? msg "wire_format")
-                       (contains? msg "wire-format"))
-          raw-fmt (cond
-                    (contains? msg :wire-format) (:wire-format msg)
-                    (contains? msg "wire_format") (get msg "wire_format")
-                    (contains? msg "wire-format") (get msg "wire-format")
-                    :else nil)]
-      (cond
-        (or (not has-fmt?) (nil? raw-fmt))
-        {:ok? true :wire-format hub-common/current-wire-format :legacy-unversioned? true}
-
-        (contains? supported-wire-formats raw-fmt)
-        (let [norm-str (if (keyword? raw-fmt) (name raw-fmt) (str raw-fmt))]
-          {:ok? true :wire-format norm-str :legacy-unversioned? false})
-
-        :else
-        {:ok? false
-         :error "unsupported-wire-format"
-         :wire-format raw-fmt
-         :supported-formats ["fressian-v1"]}))))
-
-(defn- default-effective-subscribed-subnets
-  [state]
-  (let [expected-subnet (str (or (:subnet-id state) "global"))
-        active-net-uri (or (:network-uri state)
-                           (config/resolve-network-uri (:bootstrap state))
-                           "devnet.bitecho.org")
-        explicit (into #{} (map str (or (:subscribed-subnets state) #{})))]
-    (cond-> explicit
-      expected-subnet (conj expected-subnet)
-      (config/equivalent-subnet-id? "global" expected-subnet active-net-uri) (conj "global"))))
 
 ;; -----------------------------------------------------------------------------
 ;; Inbound Wire Unwrapping
@@ -107,7 +32,7 @@
   "Pure helper recursively unpacking and canonicalizing wire envelopes, thawed payloads, and inner events."
   [raw-payload-or-event]
   (cond
-    (bytes? raw-payload-or-event)
+    (fressian/bytes? raw-payload-or-event)
     (if-let [thawed (try (hub-common/thaw-payload raw-payload-or-event)
                          (catch #?(:clj Exception :cljs :default) _ nil))]
       (recur thawed)
@@ -127,7 +52,7 @@
     (let [ver (or (:protocol-version raw-payload-or-event) (get raw-payload-or-event "protocol_version"))
           sub (or (:subnet-id raw-payload-or-event) (get raw-payload-or-event "subnet_id") (get raw-payload-or-event "subnet-id"))
           p (:payload (:message raw-payload-or-event))
-          unwrapped (if (bytes? p)
+          unwrapped (if (fressian/bytes? p)
                       (unwrap-wire-message (try (hub-common/thaw-payload p)
                                                 (catch #?(:clj Exception :cljs :default) _ nil)))
                       (if (map? p) (unwrap-wire-message p) nil))]
@@ -148,7 +73,7 @@
                     (get raw-payload-or-event "envelope")
                     (get raw-payload-or-event "message")
                     (get raw-payload-or-event "payload"))]
-      (if (bytes? inner)
+      (if (fressian/bytes? inner)
         (unwrap-wire-message (try (hub-common/thaw-payload inner)
                                   (catch #?(:clj Exception :cljs :default) _ nil)))
         (unwrap-wire-message inner)))
@@ -218,7 +143,7 @@
                            {:ok? false :error err :wire-version wv
                             :diagnose d :effects (vec (or (seq (:effects u-res)) [d]))}))))]
      (cond
-       (or (bytes? raw-payload-or-event)
+       (or (fressian/bytes? raw-payload-or-event)
            (env2-candidate-map? raw-payload-or-event))
        (verify-v2 raw-payload-or-event)
 
@@ -849,16 +774,16 @@
   ([state raw-payload-or-event privkey-bytes transport-opts]
    (handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts nil))
   ([state raw-payload-or-event privkey-bytes transport-opts opts]
-   (let [check-ver-fn (or (:check-wire-version-fn opts) default-check-wire-version-compatibility)
-         check-fmt-fn (or (:check-wire-format-fn opts) default-check-wire-format-compatibility)
-         eff-subs-fn (or (:effective-subscribed-subnets-fn opts) default-effective-subscribed-subnets)
+   (let [check-ver-fn (or (:check-wire-version-fn opts) hub-pers/check-wire-version-compatibility)
+         check-fmt-fn (or (:check-wire-format-fn opts) hub-pers/check-wire-format-compatibility)
+         eff-subs-fn (or (:effective-subscribed-subnets-fn opts) hub-common/effective-subscribed-subnets)
          eff-skew-fn (or (:effective-skew-limit-fn opts) hub-pers/effective-wire-epoch-skew-limit)
          enq-fn (or (:enqueue-events-fn opts)
                     (fn [st evts]
-                      (hub-ops/enqueue-actionable-events st evts (long (or (:now-ms transport-opts) (:now-ms opts) 0)))))
-         peer-rpc-fn (:handle-peer-rpc-frame-fn opts)
-         bump-gen-fn (:bump-peer-rpc-generation-fn opts)
-         retransmit-fn (:retransmit-fn opts)
+                      (hub-common/enqueue-actionable-events st evts (or (:now-ms transport-opts) (:now-ms opts)))))
+         peer-rpc-fn (or (:handle-peer-rpc-frame-fn opts) hub-ops/handle-peer-rpc-frame-in-session)
+         bump-gen-fn (or (:bump-peer-rpc-generation-fn opts) hub-common/bump-peer-rpc-generation)
+         retransmit-fn (or (:retransmit-fn opts) hub-session/retransmit-unacked-outbox)
          dispatch-fn (or (:dispatch-wire-payload-fn opts)
                          (fn
                            ([st raw pk] (handle-wire-payload st raw pk nil opts))

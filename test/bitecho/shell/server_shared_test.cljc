@@ -8171,8 +8171,7 @@
                     :mldsa65-pk-hex (:mldsa65-pk-hex payer)
                     :mldsa65-privkey-bytes (:mldsa65-privkey-bytes payer)
                     :mldsa65-signer payer
-                    :envelope-v2-emit? true
-                    :envelope-v2-encoder core-mesh/wrap-agent-event-detailed}
+                    :envelope-v2-emit? true}
           hres (hub-dispatch/handle-command
                 ln-st
                 {"cmd" "vault-create" "vault_id" vid "amount" 10000}

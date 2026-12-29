@@ -618,7 +618,7 @@
     (case action
       :hub.storage/exec-storage-put (hub-storage/exec-storage-put light-st cmd-with-ts privkey-bytes sub)
       :hub.storage/exec-artifact-put (hub-storage/exec-artifact-put light-st cmd-with-ts privkey-bytes sub)
-      :hub.msg/exec-p2p-channel-state (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (:retransmit-fn opts))
+      :hub.msg/exec-p2p-channel-state (hub-msg/exec-p2p-channel-state light-st cmd-with-ts privkey-bytes (or (:retransmit-fn opts) hub-session/retransmit-unacked-outbox))
       :hub.msg/exec-broadcast
       (let [prep (hub-msg/prepare-broadcast light-st cmd-map privkey-bytes opts)]
         (if-not (:ok? prep)
@@ -655,7 +655,8 @@
   [state event]
   (let [cmd-map (or (:cmd-map event) {})
         cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))
-        privkey-bytes (:privkey-bytes event)]
+        privkey-bytes (or (:privkey-bytes event)
+                          (when (true? (get-in event [:opts :defer-crypto?])) :defer-crypto))]
     (if (contains? #{:wire :rpc :mcp} (:ingress event))
       [state [{:fx/type :fx/diagnose
                :code :light-command-untrusted-ingress
@@ -664,20 +665,13 @@
                :ingress (:ingress event)}]]
       (let [light-st (or (get-in state [:durable :light]) (:light-state event) {})
             route (get light-command-hub-routes cmd-name)
-            dispatch-fn (:dispatch-fn event)
             eff-opts (let [o (if (map? (:opts event)) (:opts event) {})]
                        (assoc o :runtime-ctx (assoc (if (map? (:runtime-ctx o)) (:runtime-ctx o) {})
                                                     :kernel-diagnostics (:diagnostics state))))
-            raw-res (cond
-                      (some? route)
+            raw-res (if (some? route)
                       (dispatch-mounted-hub-light-command
                        route light-st cmd-map privkey-bytes
                        (:subnet-id event) eff-opts (:now-ms event))
-
-                      (fn? dispatch-fn)
-                      (dispatch-fn light-st cmd-map privkey-bytes eff-opts)
-
-                      :else
                       {:state (hub-common/bump-diag light-st :protocol-mismatch)
                        :response {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name}
                        :net-envelopes [] :stdout-events []
@@ -901,68 +895,82 @@
         sv (:schema-version raw-event)]
     (not (and (= :wire ing) (integer? sv) (pos? (long sv))))))
 
+(defn contains-fn?
+  "Pure recursive predicate returning true iff `x` is or contains any `fn?` value
+   inside nested maps, vectors, sets, or lists (CLJS `sorted-map`-safe)."
+  [x]
+  (cond
+    (fn? x) true
+    (map? x) (boolean (some (fn [[k v]] (or (contains-fn? k) (contains-fn? v))) x))
+    (or (vector? x) (set? x) (sequential? x)) (boolean (some contains-fn? x))
+    :else false))
+
 (defn step-one
-  "Pure single-event transition enforcing central generation fencing (`SC-3`),
-   declarative schema conformance (`SC-2`), and diagnostic conservation (`SC-3`).
-   Returns `[state' effects]`."
+  "Pure single-event transition enforcing pure-data event hygiene (0 `fn?`),
+   central generation fencing (`SC-3`), declarative schema conformance (`SC-2`),
+   and diagnostic conservation (`SC-3`). Returns `[state' effects]`."
   [state raw-event]
-  (let [op (:op raw-event)
-        scope [(:genesis-cid raw-event) (:scope raw-event)]
-        ev-gen (:generation raw-event)
-        cur-gen (long (or (get-in state [:ephemeral :kernel/generations scope]) 0))]
-    (cond
-      (and (contains? async-completion-ops op) (not (integer? ev-gen)))
+  (let [op (when (map? raw-event) (:op raw-event))]
+    (if (contains-fn? raw-event)
       (fold-diagnostics state [{:fx/type :fx/diagnose
-                                :code :missing-generation
-                                :op op
-                                :scope scope}])
-
-      (and (integer? ev-gen) (< (long ev-gen) cur-gen))
-      (fold-diagnostics state [{:fx/type :fx/diagnose
-                                :code :stale-generation-ignored
-                                :scope scope
-                                :ev-gen (long ev-gen)
-                                :cur-gen cur-gen}])
-
-      :else
-      (let [{:keys [ok? unknown-op? value missing invalid excess valid-flags]} (schema/conform raw-event)]
+                                :code :impure-event-fn-rejected
+                                :op op}])
+      (let [scope [(:genesis-cid raw-event) (:scope raw-event)]
+            ev-gen (:generation raw-event)
+            cur-gen (long (or (get-in state [:ephemeral :kernel/generations scope]) 0))]
         (cond
-          unknown-op?
+          (and (contains? async-completion-ops op) (not (integer? ev-gen)))
           (fold-diagnostics state [{:fx/type :fx/diagnose
-                                    :code :unknown-protocol-verb
-                                    :op op}])
-
-          (not ok?)
-          (fold-diagnostics state [{:fx/type :fx/diagnose
-                                    :code :invalid-verb-schema
+                                    :code :missing-generation
                                     :op op
-                                    :missing missing
-                                    :invalid invalid}])
+                                    :scope scope}])
 
-          (and (strict-ingress? raw-event) (seq excess))
+          (and (integer? ev-gen) (< (long ev-gen) cur-gen))
           (fold-diagnostics state [{:fx/type :fx/diagnose
-                                    :code :unknown-cli-flag
-                                    :op (:op value)
-                                    :flags (vec (sort (keys excess)))
-                                    :valid-flags valid-flags}])
+                                    :code :stale-generation-ignored
+                                    :scope scope
+                                    :ev-gen (long ev-gen)
+                                    :cur-gen cur-gen}])
 
           :else
-          (let [[state1 fx] (apply-verb state value)
-                untrusted? (boolean (some #(and (= :fx/diagnose (:fx/type %))
-                                                (keyword? (:code %))
-                                                (str/ends-with? (name (:code %)) "-untrusted-ingress"))
-                                          fx))
-                state2 (if (and (not untrusted?) (integer? ev-gen) (> (long ev-gen) cur-gen))
-                         (assoc-in state1 [:ephemeral :kernel/generations scope] (long ev-gen))
-                         state1)
-                fx' (cond-> (vec fx)
-                      (seq excess)
-                      (conj {:fx/type :fx/diagnose
-                             :severity :info
-                             :code :unknown-wire-keys
-                             :op (:op value)
-                             :keys (vec (sort (keys excess)))}))]
-            (fold-diagnostics state2 fx')))))))
+          (let [{:keys [ok? unknown-op? value missing invalid excess valid-flags]} (schema/conform raw-event)]
+            (cond
+              unknown-op?
+              (fold-diagnostics state [{:fx/type :fx/diagnose
+                                        :code :unknown-protocol-verb
+                                        :op op}])
+
+              (not ok?)
+              (fold-diagnostics state [{:fx/type :fx/diagnose
+                                        :code :invalid-verb-schema
+                                        :op op
+                                        :missing missing
+                                        :invalid invalid}])
+
+              (and (strict-ingress? raw-event) (seq excess))
+              (fold-diagnostics state [{:fx/type :fx/diagnose
+                                        :code :unknown-cli-flag
+                                        :op (:op value)
+                                        :flags (vec (sort (keys excess)))
+                                        :valid-flags valid-flags}])
+
+              :else
+              (let [[state1 fx] (apply-verb state value)
+                    untrusted? (boolean (some #(and (= :fx/diagnose (:fx/type %))
+                                                    (keyword? (:code %))
+                                                    (str/ends-with? (name (:code %)) "-untrusted-ingress"))
+                                              fx))
+                    state2 (if (and (not untrusted?) (integer? ev-gen) (> (long ev-gen) cur-gen))
+                             (assoc-in state1 [:ephemeral :kernel/generations scope] (long ev-gen))
+                             state1)
+                    fx' (cond-> (vec fx)
+                          (seq excess)
+                          (conj {:fx/type :fx/diagnose
+                                 :severity :info
+                                 :code :unknown-wire-keys
+                                 :op (:op value)
+                                 :keys (vec (sort (keys excess)))}))]
+                (fold-diagnostics state2 fx')))))))))
 
 (defn step
   "Batch Sans-IO transition: `(step state events) -> {:state state' :effects effects'}`."
