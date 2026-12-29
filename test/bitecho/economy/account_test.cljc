@@ -643,6 +643,17 @@
                          :faucet-url "https://bitecho.org/faucet/v1"}}))]
     {:state st0 :priv (:private kp) :pub pk-hex :peer peer-hex}))
 
+(defn- make-faucet-vault-st
+  [holder ledger cfg]
+  {:epoch 100
+   :config (merge {:network-uri "devnet.bitecho.org"} cfg)
+   :vaults {"vault-faucet-01" {:vault-id "vault-faucet-01"
+                               :owner-principal-id (str principal/ed25519-spki-prefix-hex (apply str (repeat 64 "1")))
+                               :status :active :balance 1000000 :custody-bucket :bootstrap}}
+   :vault-spend-dacs {"vdac-faucet-test-1" {:dac-id "vdac-faucet-test-1" :vault-id "vault-faucet-01"
+                                            :holder-pubkey holder :max-per-epoch-bps 5000 :expires-epoch 500}}
+   :ledger ledger})
+
 (deftest h1-gross-up-vault-dac-draw-and-real-vault-spend-test
   (testing "gross-up-vault-dac-draw guarantees (- gross take) >= shortfall for all positive shortfalls"
     (let [res (tc/quick-check
@@ -666,19 +677,7 @@
                                                  "amount" gross}
                                                 priv)
           payload (get-in (first (:net-envelopes draw-res)) [:event])
-          vault-state {:epoch 100
-                       :config {:network-uri "devnet.bitecho.org"}
-                       :vaults {"vault-faucet-01" {:vault-id "vault-faucet-01"
-                                                   :status :active
-                                                   :balance 1000000
-                                                   :custody-bucket :bootstrap}}
-                       :vault-spend-dacs {"vdac-faucet-test-1" {:dac-id "vdac-faucet-test-1"
-                                                                :vault-id "vault-faucet-01"
-                                                                :holder-pubkey pub
-                                                                :max-per-epoch-bps 5000
-                                                                :expires-epoch 500}}
-                       :ledger {pub {:balance 400}}}
-          v-res (vault/spend-via-vault-dac vault-state payload)]
+          v-res (vault/spend-via-vault-dac (make-faucet-vault-st pub {pub {:balance 400}} {}) payload)]
       (is (true? (:ok? v-res)) (pr-str v-res))
       (is (>= (:net-amount v-res) shortfall))
       (is (>= (get-in (:state v-res) [:ledger pub :balance]) 500)
@@ -734,20 +733,7 @@
                                             :mldsa65-privkey-bytes (or (:secret-key kp-pqc) (:private-key kp-pqc))
                                             :dsa-provider dsa})
           payload (get-in (first (:net-envelopes res)) [:event])
-          pqc-vault-st {:epoch 100
-                        :config {:network-uri "devnet.bitecho.org"
-                                 :require-pqc-identity? true}
-                        :vaults {"vault-faucet-01" {:vault-id "vault-faucet-01"
-                                                    :status :active
-                                                    :balance 1000000
-                                                    :custody-bucket :bootstrap}}
-                        :vault-spend-dacs {"vdac-faucet-test-1" {:dac-id "vdac-faucet-test-1"
-                                                                 :vault-id "vault-faucet-01"
-                                                                 :holder-pubkey pid
-                                                                 :max-per-epoch-bps 5000
-                                                                 :expires-epoch 500}}
-                        :ledger {}}
-          pqc-res (vault/spend-via-vault-dac pqc-vault-st payload)]
+          pqc-res (vault/spend-via-vault-dac (make-faucet-vault-st pid {} {:require-pqc-identity? true}) payload)]
       (is (true? (get-in res [:response "ok"])))
       (is (map? (:principal-proof payload)) "Rotated echp1 vault draw must carry :principal-proof")
       (is (true? (:ok? pqc-res)) (str "Real PQC-only vault must accept :principal-proof: " (pr-str pqc-res))))))

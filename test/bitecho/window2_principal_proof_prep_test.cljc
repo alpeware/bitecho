@@ -552,7 +552,7 @@
       (let [st-cfg {:network-uri "devnet.bitecho.org"
                     :network-genesis-cid gen-cid
                     :config {:require-pqc-identity? true}
-                    :vaults {"v1" {:vault-id "v1" :balance 50000 :status :active :custody-bucket :team}}
+                    :vaults {"v1" {:vault-id "v1" :owner-principal-id (:pub-hex ed2) :balance 50000 :status :active :custody-bucket :team}}
                     :vault-spend-dacs {"d1" {:dac-id "d1" :vault-id "v1" :holder-pubkey (:pub-hex ed1)
                                              :max-per-epoch-bps 5000 :issued-epoch 1 :expires-epoch 100
                                              :revoked? false :epoch-spent {}}}

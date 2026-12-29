@@ -312,6 +312,7 @@
                                    :burn-fee burn-fee}
                          :policy {:allow-legacy-adapter? true
                                   :legacy-adapter-verified? true
+                                  :allow-issuer-equals-subject? true
                                   :ignore-not-before? true
                                   :current-epoch cur-ep
                                   :rotation-registry (:rotation-registry ledger-state)}}))

@@ -856,8 +856,7 @@
 
       :grant-revocation
       (let [norm-rev (grant/normalize-wire-grant-v1 (or (:revocation event) (:grant-revocation event)))
-            pinned (into (set (map schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
-                         (keep schema/normalize-hex (:pinned-anchors event)))
+            pinned (set (keep schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
             net-uri (or (:network-uri event) (:network-uri instance) (:subnet/network-uri policy))
             gen-cid (or (:genesis-cid event) (:network-genesis-cid instance))
             rot-reg (or (:rotation-registry instance) (:rotation-registry event))

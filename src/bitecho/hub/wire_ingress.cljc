@@ -688,12 +688,13 @@
   "Pure handler for incoming `:governance-replicate` messages (`:bip-submit`, `:bip-response`,
    `:bounty-create`, `:bounty-settle`)."
   [state msg]
-  (let [subnet (str (or (:subnet-id msg) (get msg "subnet_id") gov/dev-subnet-id))
-        op (keyword (or (:op msg) (get msg "op")))
-        sender (hub-common/normalize-pubkey-hex (str (or (:sender msg) (get msg "sender") "")))
-        ep (long (or (:epoch msg) (get msg "epoch") 0))
-        body (or (:body msg) (get msg "body") {})
-        sig-hex (str (or (:signature msg) (get msg "signature") ""))
+  (let [mf #(or (get msg %1) (get msg %2))
+        subnet (str (or (mf :subnet-id "subnet_id") gov/dev-subnet-id))
+        op (keyword (mf :op "op"))
+        sender (hub-common/normalize-pubkey-hex (str (or (mf :sender "sender") "")))
+        ep (long (or (mf :epoch "epoch") 0))
+        body (or (mf :body "body") {})
+        sig-hex (str (or (mf :signature "signature") ""))
         valid-sig? (boolean
                     (when (and (hub-common/valid-pubkey-hex? sender)
                                (not (str/blank? sig-hex))
@@ -713,20 +714,24 @@
                                         (hub-sync/canonical-governance-replicate-payload subnet op sender ep b)
                                         sig-bytes))
                                      cand-bodies)))
-                        (catch #?(:clj Exception :cljs :default) _ false))))]
+                        (catch #?(:clj Exception :cljs :default) _ false))))
+        diag (fn [st' k extra]
+               {:state (hub-common/bump-diag st' :governance-replication-rejected)
+                :net-envelopes []
+                :stdout-events [(merge {"event" "diagnostic" "reason" (name k) "subnet_id" subnet} extra)]})]
     (if-not valid-sig?
-      (let [diag-event {"event" "diagnostic"
-                        "reason" "governance-replication-rejected"
-                        "subnet_id" subnet
-                        "op" (if op (name op) "unknown")}]
-        {:state (hub-common/bump-diag state :governance-replication-rejected)
-         :net-envelopes []
-         :stdout-events [diag-event]})
+      (diag state :governance-replication-rejected {"op" (if op (name op) "unknown")})
       (let [gov-st0 (or (:governance state) (gov/init-governance-state))
             evt {"event" "governance-replicated"
                  "subnet_id" subnet
                  "op" (name op)
-                 "sender" sender}]
+                 "sender" sender}
+            reject-ptr (fn [op-str subnet-mismatch? ptr-ver]
+                         (let [ptr-err (:error ptr-ver)
+                               pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
+                               cause (cond subnet-mismatch? "pointer-subnet-mismatch" ptr-err (name ptr-err) :else "invalid-pointer")]
+                           (diag (cond-> state pin-err? (hub-common/bump-diag :replication-pin-rejected))
+                                 :governance-replication-rejected {"cause" cause "op" op-str})))]
         (case op
           :bip-submit
           (let [bip (:bip body)
@@ -734,25 +739,10 @@
                 blob (normalize-wire-blob (:blob body))
                 ptr (normalize-wire-pointer (:pointer body))
                 subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
-                ptr-ctx (replication-pointer-verify-ctx state subnet ptr)
-                ptr-ver (when (and ptr (not subnet-mismatch?)) (data/verify-pointer ptr ptr-ctx))]
+                ptr-ver (when (and ptr (not subnet-mismatch?))
+                          (data/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))]
             (if (and ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
-              (let [ptr-err (:error ptr-ver)
-                    pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
-                    cause (cond
-                            subnet-mismatch? "pointer-subnet-mismatch"
-                            pin-err? (name ptr-err)
-                            ptr-err (name ptr-err)
-                            :else "invalid-pointer")
-                    diag-event {"event" "diagnostic"
-                                "reason" "governance-replication-rejected"
-                                "cause" cause
-                                "subnet_id" subnet
-                                "op" "bip-submit"}]
-                {:state (cond-> (hub-common/bump-diag state :governance-replication-rejected)
-                          pin-err? (hub-common/bump-diag :replication-pin-rejected))
-                 :net-envelopes []
-                 :stdout-events [diag-event]})
+              (reject-ptr "bip-submit" subnet-mismatch? ptr-ver)
               (let [cid (or (:cid body) (:blob/cid blob))
                     path (str "bip/" bip-id)
                     gov-st' (-> gov-st0
@@ -767,15 +757,18 @@
           :bip-response
           (let [bip-id (str (or (:bip-id body) ""))
                 circle-kw (hub-sync/normalize-circle-kw (:circle body))
-                member-pub (hub-common/normalize-pubkey-hex (str (or (:member-pubkey body) sender)))
-                weight (double (or (:weight body) 100.0))
-                response (:response body)
-                gov-st1 (hub-sync/ensure-default-circle-member gov-st0 subnet circle-kw member-pub weight)
-                resp-res (gov/submit-circle-response gov-st1 subnet bip-id circle-kw member-pub response)
-                eval-res (gov/evaluate-tri-circle-consent (:state resp-res) subnet bip-id)]
-            {:state (assoc state :governance (:state eval-res))
-             :net-envelopes []
-             :stdout-events [evt]})
+                body-member (when-some [m (:member-pubkey body)]
+                              (hub-common/normalize-pubkey-hex (str m)))
+                rej #(diag (hub-common/bump-diag %2 %1) %1 {"op" "bip-response" "sender" sender})]
+            (if (and (some? body-member) (not= body-member sender))
+              (rej :bip-response-signer-mismatch state)
+              (let [resp-res (gov/submit-circle-response gov-st0 subnet bip-id circle-kw sender (:response body))]
+                (if-not (:ok? resp-res)
+                  (rej :bip-response-unauthorized-member (assoc state :governance (:state resp-res)))
+                  (let [eval-res (gov/evaluate-tri-circle-consent (:state resp-res) subnet bip-id)]
+                    {:state (assoc state :governance (:state eval-res))
+                     :net-envelopes []
+                     :stdout-events [evt]})))))
 
           :bounty-create
           (let [bounty (:bounty body)
@@ -784,25 +777,10 @@
                 cap-blob (normalize-wire-blob (:capability-blob body))
                 cap-ptr (normalize-wire-pointer (:capability-pointer body))
                 subnet-mismatch? (replication-pointer-subnet-mismatch? subnet cap-ptr)
-                ptr-ctx (replication-pointer-verify-ctx state subnet cap-ptr)
-                ptr-ver (when (and cap-ptr (not subnet-mismatch?)) (data/verify-pointer cap-ptr ptr-ctx))]
+                ptr-ver (when (and cap-ptr (not subnet-mismatch?))
+                          (data/verify-pointer cap-ptr (replication-pointer-verify-ctx state subnet cap-ptr)))]
             (if (and cap-ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
-              (let [ptr-err (:error ptr-ver)
-                    pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
-                    cause (cond
-                            subnet-mismatch? "pointer-subnet-mismatch"
-                            pin-err? (name ptr-err)
-                            ptr-err (name ptr-err)
-                            :else "invalid-pointer")
-                    diag-event {"event" "diagnostic"
-                                "reason" "governance-replication-rejected"
-                                "cause" cause
-                                "subnet_id" subnet
-                                "op" "bounty-create"}]
-                {:state (cond-> (hub-common/bump-diag state :governance-replication-rejected)
-                          pin-err? (hub-common/bump-diag :replication-pin-rejected))
-                 :net-envelopes []
-                 :stdout-events [diag-event]})
+              (reject-ptr "bounty-create" subnet-mismatch? ptr-ver)
               (let [cap-path (str "bounty/" bounty-id)
                     gov-st' (-> gov-st0
                                 (cond-> (and cap-cid cap-blob) (assoc-in [:blobs cap-cid] cap-blob))

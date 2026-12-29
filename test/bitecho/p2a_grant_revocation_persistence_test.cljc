@@ -21,12 +21,26 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
 (def ^:private net-uri "devnet.bitecho.org")
 (def ^:private gen-cid (apply str (repeat 64 "a")))
 (def ^:private subnet-id "bitecho.org/dev")
+
+(defn- make-test-policy
+  [issuer]
+  (let [base {:subnet/id subnet-id
+              :subnet/parent-id "global"
+              :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist
+                            :gate/trust-anchors #{(:pid issuer)}
+                            :gate/governance {:governance/type :cold-key-or-quorum :cold-pubkey (:pid issuer)
+                                              :signers #{(:pid issuer)} :threshold 1}}
+              :subnet/path-acl [{:pattern "subnet/policy" :principal {:type :governance}}]
+              :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
+              :subnet/replication {:replication/blobs :eager-push :replication/pointers :leader-election}}]
+    (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))))
 
 (defn- make-test-grant
   [issuer holder ops]
@@ -204,12 +218,9 @@
             res-stale (hub-econ/exec-dac-revoke st1 {"revocation" r10})
             st2 (:state res-stale)
             res-forged (hub-econ/exec-dac-revoke st2 {"revocation" r-forged})
-            st3 (:state res-forged)
-            status-resp (hub-ops/exec-status st2 1000)]
-        (is (true? (get-in res1 [:response "ok"])))
-        (is (true? (get-in res1 [:response "revoked"])))
-        (is (= "revoked" (get-in res1 [:response "status"])))
-        (is (= gid (get-in res1 [:response "grant_id"])))
+            st3 (:state res-forged)]
+        (is (= {"ok" true "revoked" true "status" "revoked" "grant_id" gid}
+               (select-keys (:response res1) ["ok" "revoked" "status" "grant_id"])))
         (is (nil? (:dac st1)))
         (is (contains? (get-in st1 [:grant-revocations :revoked-ids]) gid))
         (is (contains? (:revoked-dacs st1) gid))
@@ -217,7 +228,7 @@
         (is (= 1 (get-in st2 [:diagnostics :grant-revocation-ignored-stale])))
         (is (false? (get-in res-forged [:response "ok"])))
         (is (= 1 (get-in st3 [:diagnostics :grant-revocation-unauthorized-issuer])))
-        (is (= 1 (get status-resp "grant_revocations_count")))))
+        (is (= 1 (get (hub-ops/exec-status st2 1000) "grant_revocations_count")))))
 
     (testing "exec-dac-revoke preserves legacy bitecho-dac-revoke-v1 compatibility"
       (let [leg-dac (hub-econ/create-dac (:private issuer)
@@ -239,108 +250,62 @@
         (is (nil? (get-in res [:state :dac])))
         (is (contains? (get-in res [:state :revoked-dacs]) (:dac-id leg-dac)))))
 
-    (testing "core/subnet :grant-revocation event arm + rpc/server_ctx + rpc/pipeline fail-closed"
-      (let [pol-base {:subnet/id subnet-id
-                      :subnet/parent-id "global"
-                      :subnet/gate {:gate/mode :permissioned
-                                    :gate/admission :allowlist
-                                    :gate/trust-anchors #{(:pid issuer)}
-                                    :gate/governance {:governance/type :cold-key-or-quorum
-                                                      :cold-pubkey (:pid issuer)
-                                                      :signers #{(:pid issuer)}
-                                                      :threshold 1}}
-                      :subnet/path-acl [{:pattern "subnet/policy" :principal {:type :governance}}]
-                      :subnet/economy {:economy/mode :none
-                                       :economy/burn-floor 0
-                                       :economy/settlement-take-bps 0}
-                      :subnet/replication {:replication/blobs :eager-push
-                                           :replication/pointers :leader-election}}
-            pol (assoc pol-base :subnet/genesis-policy-cid (subnet/policy-cid pol-base))
-            init-res (subnet/init-subnet-instance pol)
-            inst0 (assoc (:instance init-res) :network-uri net-uri :network-genesis-cid gen-cid)
-            _ (is (true? (:ok? init-res)))
-            _ (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations inst0)))
-            svc (assoc (service-gw/make-native-datalog-service-spec
-                        {:price-ech 0 :settlement-mode :free :advertise? false})
-                       :executor-id :exec/datalog
-                       :require-grant? true)
-            [pipe0 _] (rpc-pipe/register-service
-                       (rpc-pipe/init-pipeline-state {:provider-principal (:pid issuer)
-                                                      :signing-configured? true})
-                       svc)
-            call-req {:service-id service-gw/native-datalog-service-id
-                      :op :datalog-query
-                      :req-id "req-1"
-                      :sender (:pid holder)
-                      :subnet subnet-id
-                      :path "svc/demo/run"
-                      :grant g
-                      :payload {:datalog {:where []}}
-                      :now-ms 1000}
-            make-ctx (fn [sub-st]
-                       (let [sctx (server-ctx/build-server-rpc-ctx
-                                   {:config {:trusted-dac-anchors #{(:pid issuer)}}
-                                    :subnet-read-fn (constantly sub-st)
-                                    :current-epoch-fn (constantly 30)})]
-                         (assoc sctx
-                                :subnet subnet-id
-                                :grant-policy {:current-epoch 30
-                                               :network-uri net-uri
-                                               :genesis-cid gen-cid
-                                               :trust-anchors #{(:pid issuer)}})))
-            [_ fx-before] (rpc-pipe/admit-call pipe0 call-req (make-ctx inst0))
-            sub-rev-res (subnet/reduce-subnet inst0 {:type :grant-revocation
-                                                     :revocation r20
-                                                     :epoch 30})
-            inst1 (:state sub-rev-res)
-            sub-stale-res (subnet/reduce-subnet inst1 {:type :grant-revocation
-                                                       :revocation r10
-                                                       :epoch 30})
-            inst2 (:state sub-stale-res)
-            pctx (subnet/pointer-verify-ctx inst1 (:pid holder) 1000)
-            sctx-after (make-ctx inst1)
-            [_ fx-after] (rpc-pipe/admit-call pipe0 (assoc call-req :req-id "req-2") sctx-after)]
-        (is (some #(= :fx/exec (:fx/type %)) fx-before))
-        (is (true? (:applied? sub-rev-res)))
-        (is (= :revoked (:status sub-rev-res)))
-        (is (contains? (get-in inst1 [:grant-revocations :revoked-ids]) gid))
-        (is (contains? (:revoked-dac-ids pctx) gid))
-        (is (= 1 (get-in inst2 [:diagnostics :grant-revocation-ignored-stale])))
-        (is (contains? (:revoked-ids sctx-after) gid))
-        (is (contains? (:revoked-dacs sctx-after) gid))
-        (is (some #(and (= :fx/diagnose (:fx/type %))
-                        (= :rpc-unauthorized (:code %))
-                        (= :grant-revoked (:grant-error %)))
-                  fx-after))))
+    (let [svc (assoc (service-gw/make-native-datalog-service-spec {:price-ech 0 :settlement-mode :free :advertise? false})
+                     :executor-id :exec/datalog :require-grant? true)
+          [pipe0 _] (rpc-pipe/register-service
+                     (rpc-pipe/init-pipeline-state {:provider-principal (:pid issuer) :signing-configured? true}) svc)
+          call-req {:service-id service-gw/native-datalog-service-id :op :datalog-query :req-id "req-1"
+                    :sender (:pid holder) :subnet subnet-id :path "svc/demo/run" :grant g :payload {:datalog {:where []}} :now-ms 1000}
+          grant-pol {:current-epoch 30 :network-uri net-uri :genesis-cid gen-cid :trust-anchors #{(:pid issuer)}}
+          revoked-fx? #(some (fn [e] (and (= :fx/diagnose (:fx/type e)) (= :rpc-unauthorized (:code e)) (= :grant-revoked (:grant-error e)))) %)]
+      (testing "core/subnet :grant-revocation event arm + rpc/server_ctx + rpc/pipeline fail-closed"
+        (let [init-res (subnet/init-subnet-instance (make-test-policy issuer))
+              inst0 (assoc (:instance init-res) :network-uri net-uri :network-genesis-cid gen-cid)
+              _ (is (true? (:ok? init-res)))
+              _ (is (= {:by-grant-id {} :revoked-ids #{}} (:grant-revocations inst0)))
+              make-ctx #(assoc (server-ctx/build-server-rpc-ctx {:config {:trusted-dac-anchors #{(:pid issuer)}}
+                                                                 :subnet-read-fn (constantly %) :current-epoch-fn (constantly 30)})
+                               :subnet subnet-id :grant-policy grant-pol)
+              [_ fx-before] (rpc-pipe/admit-call pipe0 call-req (make-ctx inst0))
+              sub-rev-res (subnet/reduce-subnet inst0 {:type :grant-revocation :revocation r20 :epoch 30})
+              inst1 (:state sub-rev-res)
+              inst2 (:state (subnet/reduce-subnet inst1 {:type :grant-revocation :revocation r10 :epoch 30}))
+              sctx-after (make-ctx inst1)
+              [_ fx-after] (rpc-pipe/admit-call pipe0 (assoc call-req :req-id "req-2") sctx-after)]
+          (is (some #(= :fx/exec (:fx/type %)) fx-before))
+          (is (true? (:applied? sub-rev-res)))
+          (is (= :revoked (:status sub-rev-res)))
+          (is (contains? (get-in inst1 [:grant-revocations :revoked-ids]) gid))
+          (is (contains? (:revoked-dac-ids (subnet/pointer-verify-ctx inst1 (:pid holder) 1000)) gid))
+          (is (= 1 (get-in inst2 [:diagnostics :grant-revocation-ignored-stale])))
+          (is (contains? (:revoked-ids sctx-after) gid))
+          (is (contains? (:revoked-dacs sctx-after) gid))
+          (is (revoked-fx? fx-after))))
 
-    (testing "Legacy :revoked-dacs unioned into rpc/pipeline authorization checks"
-      (let [svc (assoc (service-gw/make-native-datalog-service-spec
-                        {:price-ech 0 :settlement-mode :free :advertise? false})
-                       :executor-id :exec/datalog
-                       :require-grant? true)
-            [pipe0 _] (rpc-pipe/register-service
-                       (rpc-pipe/init-pipeline-state {:provider-principal (:pid issuer)
-                                                      :signing-configured? true})
-                       svc)
-            call-req {:service-id service-gw/native-datalog-service-id
-                      :op :datalog-query
-                      :req-id "req-leg"
-                      :sender (:pid holder)
-                      :subnet subnet-id
-                      :path "svc/demo/run"
-                      :grant g
-                      :payload {:datalog {:where []}}
-                      :now-ms 1000}
-            ctx {:subnet subnet-id
-                 :revoked-dacs #{gid}
-                 :grant-policy {:current-epoch 30
-                                :network-uri net-uri
-                                :genesis-cid gen-cid
-                                :trust-anchors #{(:pid issuer)}}}
-            [_ fx] (rpc-pipe/admit-call pipe0 call-req ctx)]
-        (is (some #(and (= :fx/diagnose (:fx/type %))
-                        (= :rpc-unauthorized (:code %))
-                        (= :grant-revoked (:grant-error %)))
-                  fx))))))
+      (testing "Legacy :revoked-dacs unioned into rpc/pipeline authorization checks"
+        (let [[_ fx] (rpc-pipe/admit-call pipe0 (assoc call-req :req-id "req-leg")
+                                          {:subnet subnet-id :revoked-dacs #{gid} :grant-policy grant-pol})]
+          (is (revoked-fx? fx)))))))
+
+(defspec ^{:doc "C4: subnet/reduce-subnet :grant-revocation never trusts event-supplied :pinned-anchors."}
+  prop-c4-subnet-grant-revocation-ignores-event-pinned-anchors 30
+  (prop/for-all [rev-ep (gen/choose 1 50)
+                 reason (gen/elements [:key-compromise :operator-revoke :other])]
+                (let [issuer (env2-h/kp-from-seed 61)
+                      holder (env2-h/kp-from-seed 62)
+                      attacker (env2-h/kp-from-seed 63)
+                      g (make-test-grant issuer holder #{:capability-invoke})
+                      gid (:grant/id g)
+                      forged-rev (make-signed-rev attacker gid rev-ep reason)
+                      inst0 (assoc (:instance (subnet/init-subnet-instance (make-test-policy issuer)))
+                                   :network-uri net-uri :network-genesis-cid gen-cid :epoch 60)
+                      res (subnet/reduce-subnet inst0 {:type :grant-revocation
+                                                       :revocation forged-rev
+                                                       :pinned-anchors #{(:pid attacker)}
+                                                       :finalized-epoch 60})]
+                  (and (false? (:applied? res))
+                       (= :grant-revocation-unauthorized-issuer (:error res))
+                       (not (contains? (get-in res [:state :revoked-dac-ids]) gid))
+                       (not (contains? (get-in res [:state :grant-revocations :revoked-ids]) gid))))))
 
 ;; Static source-slurp audit retired in Wave 9B.

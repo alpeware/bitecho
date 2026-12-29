@@ -716,12 +716,11 @@
                    nonce-str (assoc :nonce nonce-str))))
         fail #(diag-fail state %1 %2)
         dd {:dac-id dac-id}
-        g-vault (when v
-                  (if (or (:owner-principal-id v) (:payer v) (:root-principal-id state)
-                          (get-in state [:config :root-principal-id]) (first (get-in v [:owner-multisig :pubkeys])))
-                    v
-                    (assoc v :payer (str principal/ed25519-spki-prefix-hex (apply str (repeat 64 "0"))))))
-        g-res (when (and dac g-vault) (grant/vault-dac->grant g-vault dac state))
+        owner-id (when v
+                   (or (:owner-principal-id v) (:payer v) (:root-principal-id state)
+                       (get-in state [:config :root-principal-id]) (first (get-in v [:owner-multisig :pubkeys]))))
+        has-owner? (and (string? owner-id) (not (str/blank? owner-id)))
+        g-res (when (and dac v has-owner?) (grant/vault-dac->grant v dac state))
         auth-res (when (:ok? g-res)
                    (grant/authorized?
                     {:grant (:grant g-res)
@@ -745,6 +744,7 @@
       (and require-nonce? (not valid-str-nonce?)) (fail :vault-spend-dac-missing-nonce dd)
       (and nonce-str (contains? (or (:used-nonces dac) {}) nonce-str)) (fail :vault-dac-nonce-replay (assoc dd :nonce nonce-str))
       (or (nil? v) (not= :active (:status v))) (fail :vault-not-active {:vault-id (:vault-id dac)})
+      (not has-owner?) (fail :vault-missing-owner (assoc dd :vault-id (:vault-id dac)))
       (or (= :grant-invalid-spend-amount g-err) (<= amt 0)) (diag-fail state :invalid-dac-spend-amount)
       (or (nil? holder-pk)
           (circle/advisory-twin? twin-set holder-pk)

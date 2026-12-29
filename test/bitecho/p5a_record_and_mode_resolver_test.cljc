@@ -28,6 +28,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -387,3 +388,31 @@
                                 :current-epoch 10}})]
         (is (false? (:ok? auth-res)))
         (is (= :grant-issuer-subject-conflict (:error auth-res)))))))
+
+(defspec ^{:doc "H5: Vault without any identifiable owner fails closed with counted :vault-missing-owner diagnostic (no synthetic zero payer)."}
+  prop-h5-vault-without-owner-fails-closed 20
+  (let [holder (crypto/generate-keypair (det-bytes 111 32))
+        recip (crypto/generate-keypair (det-bytes 112 32))
+        spki #(str/lower-case (principal/canonical-principal-id (basalt/bytes->hex (:public %)) {:allow-v0? true}))
+        h-pk (spki holder)
+        r-pk (spki recip)
+        net-uri "devnet.bitecho.org"
+        gen-cid (apply str (repeat 64 "a"))]
+    (prop/for-all [amt (gen/choose 1 500)
+                   ep (gen/choose 1 40)]
+                  (let [st {:network-uri net-uri
+                            :network-genesis-cid gen-cid
+                            :epoch ep
+                            :vaults {"v-orphan" {:vault-id "v-orphan" :entity-uri "bitecho.org/dev" :status :active :balance 10000}}
+                            :vault-spend-dacs {"vd-orphan" {:dac-id "vd-orphan" :vault-id "v-orphan" :holder-pubkey h-pk
+                                                            :max-per-epoch-bps 1000 :issued-epoch 0 :expires-epoch 50
+                                                            :epoch-spent {} :used-nonces {} :revoked? false}}}
+                        tuple (vault/dac-spend-signing-tuple {:network-uri net-uri :network-genesis-cid gen-cid
+                                                              :dac-id "vd-orphan" :vault-id "v-orphan" :receiver r-pk
+                                                              :amount amt :epoch ep :nonce "n1"})
+                        sig (basalt/bytes->hex (crypto/sign-canonical (:private holder) tuple))
+                        res (vault/spend-via-vault-dac st {:dac-id "vd-orphan" :receiver r-pk :amount amt :epoch ep :nonce "n1" :signature sig})]
+                    (and (false? (:ok? res))
+                         (= :vault-missing-owner (:error res))
+                         (= 1 (get-in res [:state :diagnostics :vault-missing-owner]))
+                         (some #(and (= :fx/diagnose (:fx/type %)) (= :vault-missing-owner (:reason %))) (:effects res)))))))

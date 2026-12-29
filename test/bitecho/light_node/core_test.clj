@@ -10,6 +10,7 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.governance.core :as gov]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -4195,12 +4196,16 @@
         priv-g (:privkey-bytes gauss)
         pub-n (:pubkey-hex noether)
         priv-n (:privkey-bytes noether)
+        gov0 (-> (gov/init-governance-state)
+                 (gov/register-circle-member "bitecho-dev" :builders-stewards (:pubkey-hex euler) {:verified-commits 12})
+                 (gov/register-circle-member "bitecho-dev" :mesh-validators pub-g {:participation 1.0 :stake 250000})
+                 (gov/register-circle-member "bitecho-dev" :anchor-agent-users pub-n {:trailing-burned-ech 8}))
         st-e0 (-> (hub-pers/init-light-state (:identity euler) {:epoch 10})
-                  (assoc :account {:balance 20000 :spendable 20000 :seq 0}))
+                  (assoc :account {:balance 20000 :spendable 20000 :seq 0} :governance gov0))
         st-g0 (-> (hub-pers/init-light-state (:identity gauss) {:epoch 10})
-                  (assoc :account {:balance 5000 :spendable 5000 :seq 0}))
+                  (assoc :account {:balance 5000 :spendable 5000 :seq 0} :governance gov0))
         st-n0 (-> (hub-pers/init-light-state (:identity noether) {:epoch 10})
-                  (assoc :account {:balance 5000 :spendable 5000 :seq 0}))]
+                  (assoc :account {:balance 5000 :spendable 5000 :seq 0} :governance gov0))]
     (testing "1. bip-submit, bip-consent, bip-object, bip-status, and epoch-tick upgrade activation across peers"
       ;; Euler submits BIP-001 on bitecho-dev with policy_edn and activate_at_epoch 20
       (let [test-spec-edn (pr-str {:invariant-diff {:defspec-vars ["prop-1" "prop-2"]
@@ -4226,67 +4231,26 @@
                      priv-e)
             st-e1 (:state sub-res)
             sub-env (first (:net-envelopes sub-res))]
-        (is (true? (get-in sub-res [:response "ok"])))
-        (is (= "BIP-001" (get-in sub-res [:response "bip_id"])))
-        (is (= "bitecho-dev" (get-in sub-res [:response "subnet_id"])))
+        (is (= {"ok" true "bip_id" "BIP-001" "subnet_id" "bitecho-dev"} (select-keys (:response sub-res) ["ok" "bip_id" "subnet_id"])))
         (is (= 19900 (get-in st-e1 [:account :spendable])))
         (is (some? sub-env))
         ;; Replicate BIP-001 to Gauss and Noether
         (let [st-g1 (:state (rx-v2 st-g0 sub-env priv-g))
               st-n1 (:state (rx-v2 st-n0 sub-env priv-n))
-              ;; Euler consents in builders-stewards
-              c1-res (hub-dispatch/handle-command
-                      st-e1
-                      {"cmd" "bip-consent"
-                       "bip_id" "BIP-001"
-                       "subnet_id" "bitecho-dev"
-                       "circle" "builders-stewards"
-                       "weight" 12
-                       "comment" "Builder consent"
-                       "burn" 100}
-                      priv-e)
+              consent #(hub-dispatch/handle-command %1 {"cmd" "bip-consent" "bip_id" "BIP-001" "subnet_id" "bitecho-dev"
+                                                        "circle" %2 "weight" %3 "burn" 100} %4)
+              c1-res (consent st-e1 "builders-stewards" 12 priv-e)
               c1-env (first (:net-envelopes c1-res))
               st-g2 (:state (rx-v2 st-g1 c1-env priv-g))
-              ;; Gauss consents in mesh-validators
-              c2-res (hub-dispatch/handle-command
-                      st-g2
-                      {"cmd" "bip-consent"
-                       "bip_id" "BIP-001"
-                       "subnet_id" "bitecho-dev"
-                       "circle" "mesh-validators"
-                       "weight" 10
-                       "burn" 100}
-                      priv-g)
+              c2-res (consent st-g2 "mesh-validators" 10 priv-g)
               c2-env (first (:net-envelopes c2-res))
               st-e2 (:state (rx-v2 (:state c1-res) c2-env priv-e))
-              st-n2 (-> st-n1
-                        (rx-v2 c1-env priv-n)
-                        :state
-                        (rx-v2 c2-env priv-n)
-                        :state)
-              ;; Noether consents in anchor-agent-users -> completes Tri-Circle quorum and schedules epoch 20 upgrade
-              c3-res (hub-dispatch/handle-command
-                      st-n2
-                      {"cmd" "bip-consent"
-                       "bip_id" "BIP-001"
-                       "subnet_id" "bitecho-dev"
-                       "circle" "anchor-agent-users"
-                       "weight" 8
-                       "burn" 100}
-                      priv-n)
-              c3-env (first (:net-envelopes c3-res))
-              st-e3 (:state (rx-v2 st-e2 c3-env priv-e))
-              status-res (hub-dispatch/handle-command
-                          st-e3
-                          {"cmd" "bip-status"
-                           "bip_id" "BIP-001"
-                           "subnet_id" "bitecho-dev"}
-                          priv-e)]
-          (is (true? (get-in c3-res [:response "ok"])))
-          (is (true? (get-in c3-res [:response "ratified"])))
-          (is (true? (get-in status-res [:response "ok"])))
-          (is (= "ratified" (get-in status-res [:response "status"])))
-          (is (true? (get-in status-res [:response "ratified"])))
+              st-n2 (-> st-n1 (rx-v2 c1-env priv-n) :state (rx-v2 c2-env priv-n) :state)
+              c3-res (consent st-n2 "anchor-agent-users" 8 priv-n)
+              st-e3 (:state (rx-v2 st-e2 (first (:net-envelopes c3-res)) priv-e))
+              status-res (hub-dispatch/handle-command st-e3 {"cmd" "bip-status" "bip_id" "BIP-001" "subnet_id" "bitecho-dev"} priv-e)]
+          (is (= {"ok" true "ratified" true} (select-keys (:response c3-res) ["ok" "ratified"])))
+          (is (= {"ok" true "status" "ratified" "ratified" true} (select-keys (:response status-res) ["ok" "status" "ratified"])))
           ;; Advance Euler to epoch 20 via epoch-tick -> activates scheduled upgrade
           (let [tick-res (hub-dispatch/handle-command
                           st-e3
@@ -4299,105 +4263,48 @@
             (is (= {:k-bps 4582 :max-stake-multiplier 2.2}
                    (get-in status-after [:response "active_policy"])))))
 
-        ;; Test bip-object on a flawed BIP on child subnet "new-alexandria"
-        (let [flawed-sub (hub-dispatch/handle-command
-                          st-e1
-                          {"cmd" "bip-submit"
-                           "bip_id" "NAF-BIP-99"
-                           "title" "Flawed Child Policy"
-                           "subnet_id" "new-alexandria"
-                           "spec_edn" test-spec-edn
-                           "burn" 50}
-                          priv-e)
-              obj-res (hub-dispatch/handle-command
-                       (:state flawed-sub)
-                       {"cmd" "bip-object"
-                        "bip_id" "NAF-BIP-99"
-                        "subnet_id" "new-alexandria"
-                        "circle" "mesh-validators"
-                        "counterexample_edn" "{:type :vopr-seed :seed 999 :failing-invariant :INV-NAF-1}"
-                        "burn" 50}
-                       priv-e)
-              naf-status (hub-dispatch/handle-command
-                          (:state obj-res)
-                          {"cmd" "bip-status"
-                           "bip_id" "NAF-BIP-99"
-                           "subnet_id" "new-alexandria"}
-                          priv-e)]
+        (let [e-cmd #(hub-dispatch/handle-command %1 %2 priv-e)
+              flawed-sub (e-cmd st-e1 {"cmd" "bip-submit" "bip_id" "NAF-BIP-99" "title" "Flawed Child Policy"
+                                       "subnet_id" "new-alexandria" "spec_edn" test-spec-edn "burn" 50})
+              obj-res (e-cmd (:state flawed-sub)
+                             {"cmd" "bip-object" "bip_id" "NAF-BIP-99" "subnet_id" "new-alexandria"
+                              "circle" "mesh-validators" "counterexample_edn" "{:type :vopr-seed :seed 999 :failing-invariant :INV-NAF-1}" "burn" 50})
+              naf-status (e-cmd (:state obj-res) {"cmd" "bip-status" "bip_id" "NAF-BIP-99" "subnet_id" "new-alexandria"})]
           (is (true? (get-in obj-res [:response "ok"])))
           (is (= "paramount-objection" (get-in obj-res [:response "recorded_stance"])))
           (is (= "blocked-by-paramount-objection" (get-in naf-status [:response "status"])))
           (is (= 1 (count (get-in naf-status [:response "regression_vectors"])))))))
 
     (testing "2. bounty-create publishes marketplace capability bounty/<id> and bounty-settle enforces 3-party split & wire replication"
-      (let [bcr-res (hub-dispatch/handle-command
-                     st-e0
-                     {"cmd" "bounty-create"
-                      "bounty_id" "bounty-bip001"
-                      "bip_id" "BIP-001"
-                      "subnet_id" "bitecho-dev"
-                      "amount" 10000
-                      "builder_bps" 8500
-                      "auditor_bps" 1500
-                      "burn" 100}
-                     priv-e)
+      (let [e-cmd #(hub-dispatch/handle-command %1 %2 priv-e)
+            bcr-res (e-cmd st-e0 {"cmd" "bounty-create" "bounty_id" "bounty-bip001" "bip_id" "BIP-001"
+                                  "subnet_id" "bitecho-dev" "amount" 10000 "builder_bps" 8500 "auditor_bps" 1500 "burn" 100})
             st-e1 (:state bcr-res)
             bcr-envs (:net-envelopes bcr-res)]
-        (is (true? (get-in bcr-res [:response "ok"])))
-        (is (= "bounty-bip001" (get-in bcr-res [:response "bounty_id"])))
-        (is (= "bounty/bounty-bip001" (get-in bcr-res [:response "capability_path"])))
+        (is (= {"ok" true "bounty_id" "bounty-bip001" "capability_path" "bounty/bounty-bip001"}
+               (select-keys (:response bcr-res) ["ok" "bounty_id" "capability_path"])))
         (is (= 9900 (get-in st-e1 [:account :spendable])))
-        ;; Verify capability-list and capability-resolve see bounty/bounty-bip001
-        (let [clist (hub-dispatch/handle-command
-                     st-e1
-                     {"cmd" "capability-list" "subnet_id" "bitecho-dev"}
-                     priv-e)
-              cres (hub-dispatch/handle-command
-                    st-e1
-                    {"cmd" "capability-resolve"
-                     "subnet_id" "bitecho-dev"
-                     "path" "bounty/bounty-bip001"}
-                    priv-e)]
+        (let [clist (e-cmd st-e1 {"cmd" "capability-list" "subnet_id" "bitecho-dev"})
+              cres (e-cmd st-e1 {"cmd" "capability-resolve" "subnet_id" "bitecho-dev" "path" "bounty/bounty-bip001"})]
           (is (= 1 (get-in clist [:response "count"])))
           (is (= "governance/bounty" (get-in clist [:response "capabilities" 0 "capability_type"])))
           (is (true? (get-in cres [:response "ok"])))
           (is (= 10000 (get-in cres [:response "descriptor" "price_echo"]))))
 
         ;; Replicate bounty-create envelopes to Gauss (builder) and Noether (auditor)
-        (let [st-g1 (reduce (fn [s env] (:state (rx-v2 s env priv-g))) st-g0 bcr-envs)
-              st-n1 (reduce (fn [s env] (:state (rx-v2 s env priv-n))) st-n0 bcr-envs)
-              ;; Sybil self-audit attempt (builder == auditor) must fail closed
-              sybil-settle (hub-dispatch/handle-command
-                            st-e1
-                            {"cmd" "bounty-settle"
-                             "bounty_id" "bounty-bip001"
-                             "subnet_id" "bitecho-dev"
-                             "builder" pub-g
-                             "auditor" pub-g
-                             "patch_cid" "1111111111111111111111111111111111111111111111111111111111111111"
-                             "sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
-                            priv-e)
-              ;; Valid 3-party settlement (maintainer Euler != builder Gauss != auditor Noether)
-              settle-res (hub-dispatch/handle-command
-                          st-e1
-                          {"cmd" "bounty-settle"
-                           "bounty_id" "bounty-bip001"
-                           "subnet_id" "bitecho-dev"
-                           "builder" pub-g
-                           "auditor" pub-n
+        (let [st-g1 (reduce #(:state (rx-v2 %1 %2 priv-g)) st-g0 bcr-envs)
+              st-n1 (reduce #(:state (rx-v2 %1 %2 priv-n)) st-n0 bcr-envs)
+              settle-base {"cmd" "bounty-settle" "bounty_id" "bounty-bip001" "subnet_id" "bitecho-dev" "builder" pub-g
                            "patch_cid" "1111111111111111111111111111111111111111111111111111111111111111"
-                           "sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                           "burn" 100}
-                          priv-e)
+                           "sha256" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+              sybil-settle (hub-dispatch/handle-command st-e1 (assoc settle-base "auditor" pub-g) priv-e)
+              settle-res (hub-dispatch/handle-command st-e1 (assoc settle-base "auditor" pub-n "burn" 100) priv-e)
               settle-envs (:net-envelopes settle-res)
-              st-g2 (reduce (fn [s env] (:state (rx-v2 s env priv-g))) st-g1 settle-envs)
-              st-n2 (reduce (fn [s env] (:state (rx-v2 s env priv-n))) st-n1 settle-envs)]
-          (is (false? (get-in sybil-settle [:response "ok"])))
-          (is (= "sybil-bounty-claim-rejected" (get-in sybil-settle [:response "error"])))
-          (is (true? (get-in settle-res [:response "ok"])))
-          (is (= 8457 (get-in settle-res [:response "builder_net"])))
-          (is (= 1493 (get-in settle-res [:response "auditor_net"])))
-          (is (= 50 (get-in settle-res [:response "protocol_take"])))
+              st-g2 (reduce #(:state (rx-v2 %1 %2 priv-g)) st-g1 settle-envs)
+              st-n2 (reduce #(:state (rx-v2 %1 %2 priv-n)) st-n1 settle-envs)]
+          (is (= {"ok" false "error" "sybil-bounty-claim-rejected"} (select-keys (:response sybil-settle) ["ok" "error"])))
+          (is (= {"ok" true "builder_net" 8457 "auditor_net" 1493 "protocol_take" 50}
+                 (select-keys (:response settle-res) ["ok" "builder_net" "auditor_net" "protocol_take"])))
           ;; Builder Gauss and Auditor Noether receive their on-chain transfers and bounty settlement replication
           (is (= (+ 5000 8457) (get-in st-g2 [:account :balance])))
           (is (= (+ 5000 1493) (get-in st-n2 [:account :balance]))))))))
@@ -4411,39 +4318,12 @@
     (prop/for-all [secret gen/string-alphanumeric
                    amount (gen/choose 10 10000)]
                   (let [src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
-            ;; 1) Pre-parsed JSON map with string key {"preimage" secret} (as sent via HTTP /ctl)
-                        res-map (hub-dispatch/handle-command
-                                 st
-                                 {"cmd" "puzzle-eval"
-                                  "puzzle_source" src
-                                  "amount" amount
-                                  "solution" {"preimage" secret}}
-                                 priv)
-            ;; 2) EDN string "{:preimage ...}"
-                        res-edn (hub-dispatch/handle-command
-                                 st
-                                 {"cmd" "puzzle-eval"
-                                  "puzzle_source" src
-                                  "amount" amount
-                                  "solution" (pr-str {:preimage secret})}
-                                 priv)
-            ;; 3) Wrong secret as JSON map must fail closed
-                        res-bad (hub-dispatch/handle-command
-                                 st
-                                 {"cmd" "puzzle-eval"
-                                  "puzzle_source" src
-                                  "amount" amount
-                                  "solution" {"preimage" (str secret "-wrong")}}
-                                 priv)
-            ;; 4) Nested JSON map inside map also keywordizes cleanly
                         nested-src (str "(fn [env solution] (if (= (get-in solution [:outer :inner]) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
-                        res-nested (hub-dispatch/handle-command
-                                    st
-                                    {"cmd" "puzzle-eval"
-                                     "puzzle_source" nested-src
-                                     "amount" amount
-                                     "solution" {"outer" {"inner" secret}}}
-                                    priv)]
+                        ev #(hub-dispatch/handle-command st {"cmd" "puzzle-eval" "puzzle_source" %1 "amount" amount "solution" %2} priv)
+                        res-map (ev src {"preimage" secret})
+                        res-edn (ev src (pr-str {:preimage secret}))
+                        res-bad (ev src {"preimage" (str secret "-wrong")})
+                        res-nested (ev nested-src {"outer" {"inner" secret}})]
                     (and (true? (get-in res-map [:response "ok"]))
                          (true? (get-in res-map [:response "valid"]))
                          (= (get-in res-map [:response "conditions"])
@@ -4462,157 +4342,88 @@
 (def ^:private gen-nonempty-open-peers
   (gen/set gen-peer-id {:min-elements 1 :max-elements 6}))
 
+(defn- qc-pass!
+  [n p & opts]
+  (let [r (apply tc/quick-check n p opts)]
+    (is (:pass? r) (pr-str r))))
+
 (deftest relay-url-to-peer-id-test
   (testing "maps canonical relay/validator URLs and bare peer IDs cleanly"
-    (is (= "ns1" (browser/relay-url->peer-id "https://ns1.bitecho.org")))
-    (is (= "ns2" (browser/relay-url->peer-id "https://ns2.bitecho.org/")))
-    (is (= "ns3" (browser/relay-url->peer-id "http://ns3.bitecho.org:8080/statusz")))
-    (is (= "node1" (browser/relay-url->peer-id "https://node1.bitecho.org")))
-    (is (= "ns1" (browser/relay-url->peer-id "ns1")))
-    (is (= "node3" (browser/relay-url->peer-id :node3)))
-    (is (nil? (browser/relay-url->peer-id "https://bitecho.org")))
-    (is (nil? (browser/relay-url->peer-id "")))
-    (is (nil? (browser/relay-url->peer-id nil))))
+    (doseq [[in out] [["https://ns1.bitecho.org" "ns1"] ["https://ns2.bitecho.org/" "ns2"]
+                      ["http://ns3.bitecho.org:8080/statusz" "ns3"] ["https://node1.bitecho.org" "node1"]
+                      ["ns1" "ns1"] [:node3 "node3"] ["https://bitecho.org" nil] ["" nil] [nil nil]]]
+      (is (= out (browser/relay-url->peer-id in)))))
 
   (testing "generative: any known peer ID wrapped in a URL round-trips to itself"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [pid gen-peer-id
-                              scheme (gen/elements ["https://" "http://"])
-                              suffix (gen/elements ["" "/" "/statusz" ":443/statusz"])]
-                             (= pid (browser/relay-url->peer-id (str scheme pid ".bitecho.org" suffix)))))]
-      (is (:pass? res) (pr-str res)))))
+    (qc-pass! 100
+              (prop/for-all [pid gen-peer-id scheme (gen/elements ["https://" "http://"]) suffix (gen/elements ["" "/" "/statusz" ":443/statusz"])]
+                            (= pid (browser/relay-url->peer-id (str scheme pid ".bitecho.org" suffix)))))))
 
 (deftest choose-chain-state-transport-generative-test
   (testing "explicit :relay-only? always chooses :http with zero false fallback alarms"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-open-peers
-                              wire-failed? gen/boolean
-                              preferred (gen/one-of [(gen/return nil) gen-peer-id])]
-                             (let [decision (browser/choose-chain-state-transport
-                                             {:open-peers open-peers
-                                              :relay-only? true
-                                              :wire-failed? wire-failed?
-                                              :preferred-peer-id preferred})]
-                               (and (= :http (:transport decision))
-                                    (false? (:fallback? decision))
-                                    (nil? (:diagnose decision))))))]
-      (is (:pass? res) (pr-str res))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-open-peers wire-failed? gen/boolean preferred (gen/one-of [(gen/return nil) gen-peer-id])]
+                            (= {:transport :http :fallback? false :diagnose nil}
+                               (select-keys (browser/choose-chain-state-transport
+                                             {:open-peers open-peers :relay-only? true :wire-failed? wire-failed? :preferred-peer-id preferred})
+                                            [:transport :fallback? :diagnose])))))
 
   (testing "when wire is open and not failed and not relay-only, always chooses :wire and prefers infra ns1..ns3 ahead of node1..node3"
-    (let [infra-peers #{"ns1" "ns2" "ns3"}
-          res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-nonempty-open-peers
-                              preferred (gen/one-of [(gen/return nil) gen-peer-id])]
-                             (let [decision (browser/choose-chain-state-transport
-                                             {:open-peers open-peers
-                                              :relay-only? false
-                                              :wire-failed? false
-                                              :preferred-peer-id preferred})
-                                   open-infra (set (filter infra-peers open-peers))]
-                               (and (= :wire (:transport decision))
-                                    (contains? open-peers (:peer-id decision))
-                                    (if (seq open-infra)
-                                      (and (contains? open-infra (:peer-id decision))
-                                           (if (contains? open-infra preferred)
-                                             (= preferred (:peer-id decision))
-                                             true))
-                                      (if (contains? open-peers preferred)
-                                        (= preferred (:peer-id decision))
-                                        true))
-                                    (false? (:fallback? decision))
-                                    (nil? (:diagnose decision))))))]
-      (is (:pass? res) (pr-str res))))
+    (let [infra-peers #{"ns1" "ns2" "ns3"}]
+      (qc-pass! 100
+                (prop/for-all [open-peers gen-nonempty-open-peers preferred (gen/one-of [(gen/return nil) gen-peer-id])]
+                              (let [d (browser/choose-chain-state-transport {:open-peers open-peers :relay-only? false :wire-failed? false :preferred-peer-id preferred})
+                                    open-infra (set (filter infra-peers open-peers))
+                                    pool (if (seq open-infra) open-infra open-peers)]
+                                (and (= :wire (:transport d)) (contains? pool (:peer-id d))
+                                     (or (not (contains? pool preferred)) (= preferred (:peer-id d)))
+                                     (false? (:fallback? d)) (nil? (:diagnose d))))))))
 
   (testing "when wire is closed or failed (and not relay-only), falls back to :http with counted :diagnose"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-open-peers
-                              wire-failed? gen/boolean]
-                             (if (and (seq open-peers) (not wire-failed?))
-                               true
-                               (let [decision (browser/choose-chain-state-transport
-                                               {:open-peers open-peers
-                                                :relay-only? false
-                                                :wire-failed? wire-failed?
-                                                :cause (when wire-failed? :rpc-timeout)})]
-                                 (and (= :http (:transport decision))
-                                      (true? (:fallback? decision))
-                                      (= :fx/diagnose (get-in decision [:diagnose :fx/type]))
-                                      (= :chain-state-http-fallback (get-in decision [:diagnose :reason])))))))]
-      (is (:pass? res) (pr-str res)))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-open-peers wire-failed? gen/boolean]
+                            (if (and (seq open-peers) (not wire-failed?))
+                              true
+                              (let [d (browser/choose-chain-state-transport
+                                       {:open-peers open-peers :relay-only? false :wire-failed? wire-failed? :cause (when wire-failed? :rpc-timeout)})]
+                                (and (= :http (:transport d)) (true? (:fallback? d))
+                                     (= :fx/diagnose (get-in d [:diagnose :fx/type]))
+                                     (= :chain-state-http-fallback (get-in d [:diagnose :reason])))))))))
 
 (deftest choose-statusz-transport-generative-test
   (testing "explicit :relay-only? always chooses :http with zero false fallback alarms"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-open-peers
-                              target (gen/one-of [(gen/return nil) gen-peer-id])
-                              wire-failed? gen/boolean]
-                             (let [decision (browser/choose-statusz-transport
-                                             {:open-peers open-peers
-                                              :target-peer-id target
-                                              :relay-only? true
-                                              :wire-failed? wire-failed?})]
-                               (and (= :http (:transport decision))
-                                    (false? (:fallback? decision))
-                                    (nil? (:diagnose decision))))))]
-      (is (:pass? res) (pr-str res))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-open-peers target (gen/one-of [(gen/return nil) gen-peer-id]) wire-failed? gen/boolean]
+                            (= {:transport :http :fallback? false :diagnose nil}
+                               (select-keys (browser/choose-statusz-transport
+                                             {:open-peers open-peers :target-peer-id target :relay-only? true :wire-failed? wire-failed?})
+                                            [:transport :fallback? :diagnose])))))
 
   (testing "targets exact open peer over :wire; never silently substitutes a different peer for an explicit target"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-open-peers
-                              target gen-peer-id
-                              wire-failed? gen/boolean]
-                             (let [decision (browser/choose-statusz-transport
-                                             {:open-peers open-peers
-                                              :target-peer-id target
-                                              :relay-only? false
-                                              :wire-failed? wire-failed?})]
-                               (if (and (contains? open-peers target) (not wire-failed?))
-                                 (and (= :wire (:transport decision))
-                                      (= target (:peer-id decision))
-                                      (false? (:fallback? decision))
-                                      (nil? (:diagnose decision)))
-                                 (and (= :http (:transport decision))
-                                      (true? (:fallback? decision))
-                                      (= :fx/diagnose (get-in decision [:diagnose :fx/type]))
-                                      (= :statusz-http-fallback (get-in decision [:diagnose :reason]))
-                                      (= target (get-in decision [:diagnose :target-peer-id])))))))]
-      (is (:pass? res) (pr-str res))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-open-peers target gen-peer-id wire-failed? gen/boolean]
+                            (let [d (browser/choose-statusz-transport
+                                     {:open-peers open-peers :target-peer-id target :relay-only? false :wire-failed? wire-failed?})]
+                              (if (and (contains? open-peers target) (not wire-failed?))
+                                (= {:transport :wire :peer-id target :fallback? false :diagnose nil}
+                                   (select-keys d [:transport :peer-id :fallback? :diagnose]))
+                                (and (= :http (:transport d)) (true? (:fallback? d))
+                                     (= :fx/diagnose (get-in d [:diagnose :fx/type]))
+                                     (= :statusz-http-fallback (get-in d [:diagnose :reason]))
+                                     (= target (get-in d [:diagnose :target-peer-id]))))))))
 
   (testing "when target-peer-id is nil and open-peers is non-empty, picks an open peer over :wire"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-nonempty-open-peers]
-                             (let [decision (browser/choose-statusz-transport
-                                             {:open-peers open-peers
-                                              :target-peer-id nil
-                                              :relay-only? false
-                                              :wire-failed? false})]
-                               (and (= :wire (:transport decision))
-                                    (contains? open-peers (:peer-id decision))
-                                    (false? (:fallback? decision))
-                                    (nil? (:diagnose decision))))))]
-      (is (:pass? res) (pr-str res)))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-nonempty-open-peers]
+                            (let [d (browser/choose-statusz-transport {:open-peers open-peers :target-peer-id nil :relay-only? false :wire-failed? false})]
+                              (and (= :wire (:transport d)) (contains? open-peers (:peer-id d)) (false? (:fallback? d)) (nil? (:diagnose d))))))))
 
 (deftest rpc-request-builders-test
-  (testing "build-chain-state-rpc-req builds canonical :rpc-req frame"
-    (let [req (browser/build-chain-state-rpc-req "req-1" "aabbcc" "nonce-9")]
-      (is (= :rpc-req (:type req)))
-      (is (= "req-1" (:req-id req)))
-      (is (= :chain-state (:op req)))
-      (is (= {:pubkey "aabbcc" :nonce "nonce-9"} (:payload req)))))
-
-  (testing "build-statusz-rpc-req builds canonical :rpc-req frame"
-    (let [req (browser/build-statusz-rpc-req "req-2")]
-      (is (= :rpc-req (:type req)))
-      (is (= "req-2" (:req-id req)))
-      (is (= :statusz (:op req)))
-      (is (= {} (:payload req)))))
+  (testing "build-chain-state-rpc-req and build-statusz-rpc-req build canonical :rpc-req frames"
+    (is (= {:type :rpc-req :req-id "req-1" :op :chain-state :payload {:pubkey "aabbcc" :nonce "nonce-9"}}
+           (select-keys (browser/build-chain-state-rpc-req "req-1" "aabbcc" "nonce-9") [:type :req-id :op :payload])))
+    (is (= {:type :rpc-req :req-id "req-2" :op :statusz :payload {}}
+           (select-keys (browser/build-statusz-rpc-req "req-2") [:type :req-id :op :payload]))))
 
   (testing "sign-wire-rpc-envelope produces Ed25519-authenticated :agent-event accepted by unwrap-authenticated-agent-event"
     (let [kp (crypto/generate-keypair)
@@ -4620,115 +4431,69 @@
           priv (:private-key kp)
           cs-req (browser/build-chain-state-rpc-req "cs-1" pub-hex "nonce-42")
           stz-req (browser/build-statusz-rpc-req "stz-1")
+          rt #(core-mesh/unwrap-authenticated-agent-event (fressian/decode-wire (fressian/encode-wire %)))
           cs-signed (browser/sign-wire-rpc-envelope cs-req pub-hex priv)
           stz-signed (browser/sign-wire-rpc-envelope stz-req pub-hex priv)
-          cs-wire (fressian/decode-wire (fressian/encode-wire cs-signed))
-          stz-wire (fressian/decode-wire (fressian/encode-wire stz-signed))
-          cs-unwrapped (core-mesh/unwrap-authenticated-agent-event cs-wire)
-          stz-unwrapped (core-mesh/unwrap-authenticated-agent-event stz-wire)]
-      (is (nil? (browser/sign-wire-rpc-envelope stz-req pub-hex nil))
-          "missing privkey must fail closed returning nil")
-      (is (nil? (core-mesh/unwrap-authenticated-agent-event (fressian/decode-wire (fressian/encode-wire stz-req))))
-          "unsigned raw :rpc-req is rejected by full-node envelope auth")
-      (is (= :rpc-req (:type cs-unwrapped)))
-      (is (= :chain-state (:op cs-unwrapped)))
-      (is (= "cs-1" (:req-id cs-unwrapped)))
-      (is (= {:pubkey pub-hex :nonce "nonce-42"} (:payload cs-unwrapped)))
-      (is (= (:from cs-signed) (:sender cs-unwrapped)))
-      (is (= :rpc-req (:type stz-unwrapped)))
-      (is (= :statusz (:op stz-unwrapped)))
-      (is (= "stz-1" (:req-id stz-unwrapped)))
-      (is (= (:from stz-signed) (:sender stz-unwrapped))))))
+          cs-u (rt cs-signed)
+          stz-u (rt stz-signed)]
+      (is (nil? (browser/sign-wire-rpc-envelope stz-req pub-hex nil)))
+      (is (nil? (rt stz-req)))
+      (is (= {:type :rpc-req :op :chain-state :req-id "cs-1" :payload {:pubkey pub-hex :nonce "nonce-42"} :sender (:from cs-signed)}
+             (select-keys cs-u [:type :op :req-id :payload :sender])))
+      (is (= {:type :rpc-req :op :statusz :req-id "stz-1" :sender (:from stz-signed)}
+             (select-keys stz-u [:type :op :req-id :sender]))))))
 
 (def ^:private gen-fallback-cause
   (gen/elements [:target-peer-not-open :wire-rpc-failed :rpc-timeout "wire-rpc-failed" "target-peer-not-open"]))
 
 (deftest record-statusz-fallback-diagnostic-generative-test
   (testing "nil diagnose leaves diagnostics untouched (zero false fallback alarms)"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [init-cnt (gen/choose 0 50)]
-                             (let [diags {:statusz-http-fallback init-cnt}
-                                   out (browser/record-statusz-fallback-diagnostic diags nil)]
-                               (= diags out))))]
-      (is (:pass? res) (pr-str res))))
+    (qc-pass! 100
+              (prop/for-all [init-cnt (gen/choose 0 50)]
+                            (let [diags {:statusz-http-fallback init-cnt}]
+                              (= diags (browser/record-statusz-fallback-diagnostic diags nil))))))
 
   (testing "any statusz fallback diagnose increments counter AND preserves last_statusz_fallback cause + target_peer_id"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [init-cnt (gen/choose 0 50)
-                              cause gen-fallback-cause
-                              target (gen/one-of [(gen/return nil) gen-peer-id])]
-                             (let [diag (cond-> {:effect :diagnose
-                                                 :type :diagnose
-                                                 :reason :statusz-http-fallback
-                                                 :cause cause}
-                                          (some? target) (assoc :target-peer-id target))
-                                   out (browser/record-statusz-fallback-diagnostic
-                                        {:statusz-http-fallback init-cnt}
-                                        diag)
-                                   expected-cause (if (keyword? cause) (name cause) (str cause))]
-                               (and (= (inc init-cnt) (:statusz-http-fallback out))
-                                    (= expected-cause (get-in out [:last_statusz_fallback :cause]))
-                                    (= target (get-in out [:last_statusz_fallback :target_peer_id]))))))]
-      (is (:pass? res) (pr-str res)))))
+    (qc-pass! 100
+              (prop/for-all [init-cnt (gen/choose 0 50) cause gen-fallback-cause target (gen/one-of [(gen/return nil) gen-peer-id])]
+                            (let [diag (cond-> {:effect :diagnose :type :diagnose :reason :statusz-http-fallback :cause cause}
+                                         (some? target) (assoc :target-peer-id target))
+                                  out (browser/record-statusz-fallback-diagnostic {:statusz-http-fallback init-cnt} diag)
+                                  expected-cause (if (keyword? cause) (name cause) (str cause))]
+                              (and (= (inc init-cnt) (:statusz-http-fallback out))
+                                   (= expected-cause (get-in out [:last_statusz_fallback :cause]))
+                                   (= target (get-in out [:last_statusz_fallback :target_peer_id]))))))))
 
 (deftest format-statusz-result-generative-test
   (testing "wire and explicit relay-only http results omit fallback_cause and set fallback false"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [transport (gen/elements ["wire" "http"])
-                              epoch (gen/choose 1 1000000)]
-                             (let [out (browser/format-statusz-result {:epoch epoch} transport nil)]
-                               (and (true? (:ok out))
-                                    (= transport (:transport out))
-                                    (false? (:fallback out))
-                                    (not (contains? out :fallback_cause))))))]
-      (is (:pass? res) (pr-str res))))
+    (qc-pass! 100
+              (prop/for-all [transport (gen/elements ["wire" "http"]) epoch (gen/choose 1 1000000)]
+                            (let [out (browser/format-statusz-result {:epoch epoch} transport nil)]
+                              (and (= {:ok true :transport transport :fallback false} (select-keys out [:ok :transport :fallback]))
+                                   (not (contains? out :fallback_cause)))))))
 
   (testing "HTTP fallback results attach fallback true and canonical fallback_cause on BOTH no-open-peer and wire-failed paths"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-open-peers
-                              target gen-peer-id
-                              wire-failed? gen/boolean
-                              epoch (gen/choose 1 1000000)]
-                             (let [decision (browser/choose-statusz-transport
-                                             {:open-peers open-peers
-                                              :target-peer-id target
-                                              :relay-only? false
-                                              :wire-failed? wire-failed?})]
-                               (if (= :wire (:transport decision))
-                                 true
-                                 (let [diag (:diagnose decision)
-                                       ok-out (browser/format-statusz-result {:epoch epoch} "http" diag)
-                                       err-out (browser/format-statusz-result {:ok false :error "HTTP 503"} "http" diag)
-                                       expected-cause (if wire-failed? "wire-rpc-failed" "target-peer-not-open")]
-                                   (and (true? (:ok ok-out))
-                                        (= "http" (:transport ok-out))
-                                        (true? (:fallback ok-out))
-                                        (= expected-cause (:fallback_cause ok-out))
-                                        (= target (:target_peer_id ok-out))
-                                        (false? (:ok err-out))
-                                        (= "http" (:transport err-out))
-                                        (true? (:fallback err-out))
-                                        (= expected-cause (:fallback_cause err-out))
-                                        (= "HTTP 503" (:error err-out))))))))]
-      (is (:pass? res) (pr-str res)))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-open-peers target gen-peer-id wire-failed? gen/boolean epoch (gen/choose 1 1000000)]
+                            (let [d (browser/choose-statusz-transport {:open-peers open-peers :target-peer-id target :relay-only? false :wire-failed? wire-failed?})]
+                              (if (= :wire (:transport d))
+                                true
+                                (let [diag (:diagnose d)
+                                      ok-out (browser/format-statusz-result {:epoch epoch} "http" diag)
+                                      err-out (browser/format-statusz-result {:ok false :error "HTTP 503"} "http" diag)
+                                      exp-c (if wire-failed? "wire-rpc-failed" "target-peer-not-open")]
+                                  (and (= {:ok true :transport "http" :fallback true :fallback_cause exp-c :target_peer_id target}
+                                          (select-keys ok-out [:ok :transport :fallback :fallback_cause :target_peer_id]))
+                                       (= {:ok false :transport "http" :fallback true :fallback_cause exp-c :error "HTTP 503"}
+                                          (select-keys err-out [:ok :transport :fallback :fallback_cause :error]))))))))))
 
 (deftest statusz-fallback-persistence-allowlist-test
   (testing "M1: allowed-persistence-key? and sanitize-state-for-persistence preserve statusz fallback diagnostics for getState()"
-    (doseq [k [:statusz-http-fallback :chain-state-http-fallback
-               :last_statusz_fallback :target_peer_id :cause]]
-      (is (true? (browser/allowed-persistence-key? k))
-          (str "expected allowed-persistence-key? true for " k)))
+    (doseq [k [:statusz-http-fallback :chain-state-http-fallback :last_statusz_fallback :target_peer_id :cause]]
+      (is (true? (browser/allowed-persistence-key? k))))
     (let [diags (browser/record-statusz-fallback-diagnostic
                  {:statusz-http-fallback 2}
-                 {:effect :diagnose
-                  :type :diagnose
-                  :reason :statusz-http-fallback
-                  :cause :target-peer-not-open
-                  :target-peer-id "ns2"})
+                 {:effect :diagnose :type :diagnose :reason :statusz-http-fallback :cause :target-peer-not-open :target-peer-id "ns2"})
           sanitized (browser/sanitize-state-for-persistence {:light-state {:diagnostics diags}})]
       (is (= 3 (get-in sanitized [:light-state :diagnostics :statusz-http-fallback])))
       (is (= {:cause "target-peer-not-open" :target_peer_id "ns2"}
@@ -4736,50 +4501,29 @@
 
 (deftest statusz-probe-badge-transport-generative-test
   (testing "when BitechoLightNode.queryStatusz is wired, Relay Pool Health badge transport is always wire or true fallback cause (never direct-fetch)"
-    (let [res (tc/quick-check
-               100
-               (prop/for-all [open-peers gen-open-peers
-                              target gen-peer-id
-                              wire-failed? gen/boolean
-                              epoch (gen/choose 1 1000000)]
-                             (let [d1 (browser/choose-statusz-transport
-                                       {:open-peers open-peers
-                                        :target-peer-id target
-                                        :relay-only? false})
-                                   result (if (= :wire (:transport d1))
-                                            (if wire-failed?
-                                              (let [fb (browser/choose-statusz-transport
-                                                        {:open-peers open-peers
-                                                         :target-peer-id target
-                                                         :relay-only? false
-                                                         :wire-failed? true})]
-                                                (browser/format-statusz-result {:epoch epoch} "http" (:diagnose fb)))
-                                              (browser/format-statusz-result {:epoch epoch} "wire" nil))
-                                            (browser/format-statusz-result {:epoch epoch} "http" (:diagnose d1)))
-                                   badge-transport (:transport result)
-                                   badge-cause (:fallback_cause result)]
-                               (and (not= "direct-fetch" badge-cause)
-                                    (if (and (contains? (set open-peers) target) (not wire-failed?))
-                                      (and (= "wire" badge-transport) (nil? badge-cause))
-                                      (and (= "http" badge-transport)
-                                           (contains? #{"target-peer-not-open" "wire-rpc-failed"} badge-cause)))))))]
-      (is (:pass? res) (pr-str res)))))
+    (qc-pass! 100
+              (prop/for-all [open-peers gen-open-peers target gen-peer-id wire-failed? gen/boolean epoch (gen/choose 1 1000000)]
+                            (let [d1 (browser/choose-statusz-transport {:open-peers open-peers :target-peer-id target :relay-only? false})
+                                  result (if (= :wire (:transport d1))
+                                           (if wire-failed?
+                                             (let [fb (browser/choose-statusz-transport {:open-peers open-peers :target-peer-id target :relay-only? false :wire-failed? true})]
+                                               (browser/format-statusz-result {:epoch epoch} "http" (:diagnose fb)))
+                                             (browser/format-statusz-result {:epoch epoch} "wire" nil))
+                                           (browser/format-statusz-result {:epoch epoch} "http" (:diagnose d1)))
+                                  bt (:transport result)
+                                  bc (:fallback_cause result)]
+                              (and (not= "direct-fetch" bc)
+                                   (if (and (contains? (set open-peers) target) (not wire-failed?))
+                                     (and (= "wire" bt) (nil? bc))
+                                     (and (= "http" bt) (contains? #{"target-peer-not-open" "wire-rpc-failed"} bc)))))))))
 
 (deftest choose-statusz-transport-prefers-infra-aggregators-prop-test
   (testing "When target-peer-id is nil and any infra aggregator (ns1..ns3) is open alongside standalone validators (node1..node3), choose-statusz-transport prefers ns1..ns3"
-    (let [infra-set #{"ns1" "ns2" "ns3"}
-          res (tc/quick-check
-               60
-               (prop/for-all [open-peers gen-nonempty-open-peers]
-                             (let [decision (browser/choose-statusz-transport
-                                             {:open-peers open-peers
-                                              :target-peer-id nil
-                                              :relay-only? false
-                                              :wire-failed? false})
-                                   open-infra (set (filter infra-set open-peers))]
-                               (and (= :wire (:transport decision))
-                                    (if (seq open-infra)
-                                      (= (first (sort open-infra)) (:peer-id decision))
-                                      (= (first (sort open-peers)) (:peer-id decision))))))
-               :seed 20261218)]
-      (is (:pass? res) (pr-str res)))))
+    (let [infra-set #{"ns1" "ns2" "ns3"}]
+      (qc-pass! 60
+                (prop/for-all [open-peers gen-nonempty-open-peers]
+                              (let [d (browser/choose-statusz-transport {:open-peers open-peers :target-peer-id nil :relay-only? false :wire-failed? false})
+                                    open-infra (set (filter infra-set open-peers))]
+                                (and (= :wire (:transport d))
+                                     (= (first (sort (if (seq open-infra) open-infra open-peers))) (:peer-id d)))))
+                :seed 20261218))))

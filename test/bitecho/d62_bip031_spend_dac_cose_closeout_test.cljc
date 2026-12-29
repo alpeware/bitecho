@@ -20,11 +20,12 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
+            [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
   #?(:clj (:import [java.security KeyPairGenerator Signature]
                    [java.security.spec ECGenParameterSpec]
-                   [java.util Base64])))
+                   [java.util Base64 Date])))
 
 (def ^:private candidate-ops
   [:transfer :bounty-post :relay-burn :artifact-put :subnet-join :directory-register :capability-invoke :burn-for-credit])
@@ -132,15 +133,9 @@
                                            (= 1 (get-in debit [:state :diagnostics :spend-dac-rejected]))
                                            (some #(= :spend-dac-op-not-permitted (:reason %)) (:effects debit))))))))]
       (is (:pass? res) (pr-str res))
-      ;; Explicitly verify default-faucet-allowed-ops excludes :transfer and :bounty-post
-      ;; and includes Storage-RPC ops (:blob-put-chunk, :blob-get-chunk, :pointer-put, :pointer-get)
-      (is (not (contains? spend-dac/default-faucet-allowed-ops :transfer)))
-      (is (not (contains? spend-dac/default-faucet-allowed-ops :bounty-post)))
-      (is (contains? spend-dac/default-faucet-allowed-ops :relay-burn))
-      (is (contains? spend-dac/default-faucet-allowed-ops :blob-put-chunk))
-      (is (contains? spend-dac/default-faucet-allowed-ops :blob-get-chunk))
-      (is (contains? spend-dac/default-faucet-allowed-ops :pointer-put))
-      (is (contains? spend-dac/default-faucet-allowed-ops :pointer-get)))))
+      (doseq [op [:transfer :bounty-post]] (is (not (contains? spend-dac/default-faucet-allowed-ops op))))
+      (doseq [op [:relay-burn :blob-put-chunk :blob-get-chunk :pointer-put :pointer-get]]
+        (is (contains? spend-dac/default-faucet-allowed-ops op))))))
 
 ;; =============================================================================
 ;; 2. Real EC2 P-256 (`ES256`) Assertion Verification
@@ -175,19 +170,16 @@
           ch-b64 (base64url-encode expected-cdh)
           good-json (str "{\"type\":\"webauthn.create\",\"challenge\":\"" ch-b64 "\",\"origin\":\"https://bitecho.org\"}")
           bad-origin-json (str "{\"type\":\"webauthn.create\",\"challenge\":\"" ch-b64 "\",\"origin\":\"https://evil.example\"}")
-          bad-type-json (str "{\"type\":\"webauthn.bogus\",\"challenge\":\"" ch-b64 "\",\"origin\":\"https://bitecho.org\"}")]
-      ;; Fail-closed when :allowed-origins is unconfigured/empty without :dev-allow-any-origin?
-      (is (false? (:ok? (faucet/verify-webauthn-client-data-json good-json expected-cdh {}))))
-      (is (false? (:ok? (faucet/verify-webauthn-client-data-json good-json expected-cdh {:allowed-origins #{}}))))
-      ;; Explicit dev escape hatch works
-      (is (true? (:ok? (faucet/verify-webauthn-client-data-json good-json expected-cdh {:dev-allow-any-origin? true}))))
-      ;; Configured :allowed-origins accepts exact match and rejects mismatch
-      (let [ok-res (faucet/verify-webauthn-client-data-json good-json expected-cdh {:allowed-origins #{"https://bitecho.org"}})]
-        (is (true? (:ok? ok-res)))
-        (is (= (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes good-json)))
-               (basalt/bytes->hex (:client-data-hash ok-res)))))
-      (is (false? (:ok? (faucet/verify-webauthn-client-data-json bad-origin-json expected-cdh {:allowed-origins #{"https://bitecho.org"}}))))
-      (is (false? (:ok? (faucet/verify-webauthn-client-data-json bad-type-json expected-cdh {:allowed-origins #{"https://bitecho.org"}})))))
+          bad-type-json (str "{\"type\":\"webauthn.bogus\",\"challenge\":\"" ch-b64 "\",\"origin\":\"https://bitecho.org\"}")
+          v #(faucet/verify-webauthn-client-data-json %1 expected-cdh %2)
+          allowed {:allowed-origins #{"https://bitecho.org"}}
+          ok-res (v good-json allowed)]
+      (doseq [[j o] [[good-json {}] [good-json {:allowed-origins #{}}] [bad-origin-json allowed] [bad-type-json allowed]]]
+        (is (false? (:ok? (v j o)))))
+      (is (true? (:ok? (v good-json {:dev-allow-any-origin? true}))))
+      (is (true? (:ok? ok-res)))
+      (is (= (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes good-json)))
+             (basalt/bytes->hex (:client-data-hash ok-res)))))
 
     ;; Generative bound check: :challenges NEVER exceeds :max-pending-challenges under floods
     (let [res (tc/quick-check
@@ -288,3 +280,58 @@
       (is (contains? (:claimed-hw-nullifiers fresh-after-restart) "nullifier-abc-123"))
       ;; Default MDS3 attestation roots carry all 5 hardware vendors
       (is (= 5 (count (:roots spend-dac/default-faucet-attestation-roots)))))))
+
+(defspec ^{:doc "H4: Differential test proving exact parity between legacy Spend-DAC debit rules and grant/authorized? (including self-issued issuer == holder)."}
+  prop-h4-spend-dac-legacy-vs-authorized-differential 40
+  (let [kp-a (crypto/generate-keypair)
+        kp-b (crypto/generate-keypair)
+        pk-a (basalt/bytes->hex (or (:public kp-a) (:public-key kp-a)))
+        sk-a (or (:private kp-a) (:private-key kp-a))
+        pk-b (basalt/bytes->hex (or (:public kp-b) (:public-key kp-b)))
+        sk-b (or (:private kp-b) (:private-key kp-b))]
+    (prop/for-all [self-issued? gen/boolean
+                   revoked? gen/boolean
+                   cap (gen/choose 100 1000)
+                   spent (gen/choose 0 500)
+                   amt (gen/choose -5 600)
+                   fee (gen/choose -2 100)
+                   cur-ep (gen/choose 0 120)
+                   exp-ep (gen/choose 1 100)
+                   ops-mode (gen/elements [:nil :empty :transfer-only])
+                   op (gen/elements [:transfer :burn-for-credit :relay-burn])
+                   bal (gen/choose 0 1200)]
+                  (let [h-pk (if self-issued? pk-a pk-b)
+                        h-sk (if self-issued? sk-a sk-b)
+                        allowed (case ops-mode :nil nil :empty #{} :transfer-only #{:transfer})
+                        base-dac (spend-dac/issue-spend-dac pk-a sk-a
+                                                            (cond-> {:holder h-pk :cap cap :issued-epoch 0 :expiry-epoch exp-ep :spent (min spent cap)}
+                                                              (some? allowed) (assoc :allowed-ops allowed)))
+                        dac (assoc base-dac :revoked? revoked?)
+                        intent (spend-dac/sign-spend-dac-intent h-sk {:spend-dac-id (:dac-id dac) :holder h-pk :recipient pk-b
+                                                                      :op op :amount amt :burn-fee fee :nonce "n1" :epoch cur-ep})
+                        st {:epoch cur-ep :spend-dacs {(:dac-id dac) dac}
+                            :ledger {(:issuer dac) (account/map->AccountState {:balance bal :seq 0 :deps []})}}
+                        actual (spend-dac/validate-and-apply-spend-dac-debit st intent)
+                        expected-err (cond
+                                       revoked? :allowance-revoked
+                                       (>= cur-ep exp-ep) :allowance-expired
+                                       (and (some? allowed) (not (contains? allowed op))) :spend-dac-op-not-permitted
+                                       (or (<= amt 0) (neg? fee)) :invalid-spend-amount
+                                       (> (+ (:spent dac) amt fee) cap) :allowance-cap-exceeded
+                                       (< bal (+ amt fee)) :issuer-insufficient-liquid-balance
+                                       :else nil)]
+                    (if expected-err
+                      (and (false? (:ok? actual)) (= expected-err (:error actual)))
+                      (true? (:ok? actual)))))))
+
+#?(:clj
+   (defspec ^{:doc "H6: generate-test-x509-chain-jvm accepts explicit now-ms and never uses implicit (Date.)."}
+     prop-h6-faucet-x509-chain-explicit-now-ms 10
+     (prop/for-all [now-sec (gen/choose 1700000000 1800000000)]
+                   (let [now-ms (* 1000 (long now-sec))
+                         chain (faucet/generate-test-x509-chain-jvm now-ms)
+                         cf (java.security.cert.CertificateFactory/getInstance "X.509")
+                         leaf ^java.security.cert.X509Certificate (.generateCertificate cf (java.io.ByteArrayInputStream. ^bytes (first (:x5c chain))))
+                         root ^java.security.cert.X509Certificate (.generateCertificate cf (java.io.ByteArrayInputStream. ^bytes (second (:x5c chain))))]
+                     (and (= (Date. now-ms) (.getNotBefore leaf))
+                          (= (Date. now-ms) (.getNotBefore root)))))))

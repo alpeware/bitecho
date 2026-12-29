@@ -330,15 +330,17 @@
 
 #?(:clj
    (defn generate-test-x509-chain-jvm
-     "Generates a real X.509 ECDSA P-256 Root CA + Leaf certificate chain on JVM for F1 tests."
-     []
-     (let [root-gen (doto (CertAndKeyGen. "EC" "SHA256withECDSA") (.generate 256))
+     "Generates a real X.509 ECDSA P-256 Root CA + Leaf certificate chain on JVM for F1 tests.
+      Uses explicit `now-ms` (default 2025-01-01T00:00:00Z + 10y, matching CLJS) with zero `(Date.)`."
+     [& [now-ms validity-secs]]
+     (let [not-before (Date. (long (or now-ms 1735689600000)))
+           valid-s (long (or validity-secs 315532800))
+           root-gen (doto (CertAndKeyGen. "EC" "SHA256withECDSA") (.generate 256))
            leaf-gen (doto (CertAndKeyGen. "EC" "SHA256withECDSA") (.generate 256))
            root-dn (X500Name. "CN=Bitecho Test Hardware Root CA")
            leaf-dn (X500Name. "CN=YubiKey Test Attestation Leaf")
-           validity-secs 86400
-           root-cert ^X509CertImpl (.getSelfCertificate root-gen root-dn (Date.) validity-secs)
-           leaf-self ^X509CertImpl (.getSelfCertificate leaf-gen leaf-dn (Date.) validity-secs)
+           root-cert ^X509CertImpl (.getSelfCertificate root-gen root-dn not-before valid-s)
+           leaf-self ^X509CertImpl (.getSelfCertificate leaf-gen leaf-dn not-before valid-s)
            leaf-info (.getInfo leaf-self)
            _ (.setIssuer leaf-info root-dn)
            leaf-cert ^X509CertImpl (X509CertImpl/newSigned leaf-info (.getPrivateKey root-gen) "SHA256withECDSA")
@@ -780,7 +782,8 @@
                        (or cl-spki ""))
         client-data-hash (compute-expected-client-data-hash (str network-uri) (str nonce) subject-comm)
         signed-data (fressian/concat-bytes auth-data-bs client-data-hash)
-        #?@(:clj [chain (or (:x509-chain _opts) (generate-test-x509-chain-jvm))
+        #?@(:clj [chain (or (:x509-chain _opts)
+                            (generate-test-x509-chain-jvm (or (:now-ms _opts) 1735689600000)))
                   att-sig (let [s (Signature/getInstance "SHA256withECDSA")]
                             (.initSign s ^java.security.PrivateKey (:leaf-priv chain))
                             (.update s ^bytes signed-data)
