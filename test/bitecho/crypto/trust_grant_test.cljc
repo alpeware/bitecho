@@ -1018,3 +1018,27 @@
                        (relay/verify-chain-state-snapshot-signature snap) (relay/verify-chain-state-snapshot-signature msnap)
                        (relay/verify-chain-state-snapshot-signature (assoc snap :signature (sl (relay/canonical-chain-state-snapshot-str snap))))
                        (:ok? (hub-econ/issue-hub-grant sk spec)) (:ok? (subnet/issue-subnet-grant sk spec))))))
+
+;; =============================================================================
+;; BIP-072B Strict TDD (R6a, R6b-subnet)
+;; =============================================================================
+
+(defspec ^{:doc "BIP-072B R6a/R6b: normalize-wire-grant-v1 strips :legacy-* flags; subnet ignores event :rotation-registry."}
+  prop-bip072b-r6-grant-legacy-strip-and-subnet-rotation-registry 10
+  (prop/for-all [seed (gen/choose 1 5000) ep (gen/choose 1 50)]
+                (let [ed (env2-h/kp-from-seed seed) hld (env2-h/kp-from-seed (inc seed))
+                      kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 (str "r6-" seed)))
+                      pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
+                      sg {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)}
+                      rot (:registry (principal/apply-rotation-binding (principal/init-rotation-registry)
+                                                                       (:record (principal/sign-rotation-record {:prev-principal-id (:spki-hex ed) :prev-signer {:signer-alg :ed25519 :signer-pk (:spki-hex ed) :signer-sk (:private ed)} :new-principal-id pid :new-signer sg :epoch ep}))))
+                      norm (grant/normalize-wire-grant-v1 {:bitecho/type "grant-v1" :grant/id gen-cid :grant/kind "capability" :grant/issuer (:pid ed) :grant/holder (:pid hld) :grant/subnet "global" :grant/ops ["capability-invoke"] :grant/not-before ep :grant/expires (+ ep 10) :grant/depth 0 :legacy-adapter? true "legacy_adapter?" true :legacy-never-expires? true :nested {:legacy-adapter? true "legacy_raw" 1}})
+                      pol (make-test-policy ed) i0 (assoc (:instance (subnet/init-subnet-instance pol)) :network-uri net-uri :network-genesis-cid gen-cid :epoch 60) i1 (assoc i0 :rotation-registry rot)
+                      rev (:revocation (grant/sign-grant-revocation sg {:bitecho/type :grant-revocation-v1 :grant/id gen-cid :grant/issuer pid :grant/network-uri net-uri :grant/genesis-cid gen-cid :grant/subnet subnet-id :grant/revoked-at-epoch ep :grant/reason :key-compromise}))]
+                  (and (not-any? #(contains? norm %) [:legacy-adapter? :legacy-never-expires?])
+                       (not-any? #(contains? (:nested norm) %) [:legacy-adapter? :legacy-raw])
+                       (false? (:ok? (grant/authorized? {:grant norm :request {:subnet "global" :op :capability-invoke :actor (:pid hld)} :policy {:trust-anchors #{(:pid ed)} :current-epoch ep}})))
+                       (false? (:admitted? (subnet/check-gate-admission pol i0 {:type :put-blob :sender pid :rotation-registry rot})))
+                       (true? (:admitted? (subnet/check-gate-admission pol i1 {:type :put-blob :sender pid})))
+                       (false? (:applied? (subnet/reduce-subnet i0 {:type :grant-revocation :revocation rev :finalized-epoch 60 :rotation-registry rot})))
+                       (true? (:applied? (subnet/reduce-subnet i1 {:type :grant-revocation :revocation rev :finalized-epoch 60})))))))

@@ -2782,12 +2782,13 @@
      :extra {:inst inst :sid (or (:subnet-id inst) "bitecho.org/infra")}}))
 
 (defn check-artifact-blob-gate-admission
-  "Runs `subnet/check-gate-admission` for `:put-blob` with optional `:rotation-registry`."
+  "Runs `subnet/check-gate-admission` for `:put-blob` with optional `:rotation-registry`
+   attached strictly to verified local `inst` state (`BIP-072B R6b`)."
   [inst blob sender rot-reg]
   (subnet/check-gate-admission
-   (:policy inst) inst
-   (cond-> {:type :put-blob :blob blob :sender sender}
-     rot-reg (assoc :rotation-registry rot-reg))))
+   (:policy inst)
+   (cond-> inst (map? rot-reg) (assoc :rotation-registry rot-reg))
+   {:type :put-blob :blob blob :sender sender}))
 
 (defn execute-directory-get!
   "Cross-platform `GET/HEAD /directory/v1/*` resolver shared by JVM `shell/http.clj` and Node.js `full_node_main.cljs`."
@@ -2903,13 +2904,13 @@
                     (record-env2-metric! (:metric-event u-res)))
             _ (when on-diag!
                 (doseq [d (keep identity [(:downgrade-diag m-res) (:diagnose u-res)])] (on-diag! d)))
-            unwrapped (when-not (:downgrade-rejected? m-res) (:unwrapped u-res))
             inner-ev (when-not (:downgrade-rejected? m-res)
-                       (if (or (:signature env) (= 2 (:v env))) unwrapped (:event env)))
-            sender-pk (when (map? inner-ev)
-                        (or (:sender inner-ev) (:agent-pubkey env) default-sender fallback-pk))]
+                       (if (or (:signature env) (= 2 (:v env))) (:unwrapped u-res) (:event env)))]
         (when (map? inner-ev)
-          (dispatch-ev! (assoc inner-ev :sender sender-pk))))
+          (if (contains? env2/v2-generic-agent-event-types (:type inner-ev))
+            (dispatch-ev! (assoc (dissoc inner-ev :network-generation)
+                                 :sender (or (:sender inner-ev) (:agent-pubkey env) default-sender fallback-pk)))
+            (when on-diag! (on-diag! (fx/diag-fx :disallowed-agent-event {:event-type (:type inner-ev)}))))))
 
       :else
       (when on-unrecognized! (on-unrecognized!)))))
@@ -3167,14 +3168,16 @@
       (:diagnose r) (assoc :diagnose (:diagnose r)))))
 
 (defn resolve-forwarded-gossip-wire-bytes
-  "Gap3 C5: Preserves original signed Envelope v2 wire bytes when forwarding gossip to `agent-conns`."
+  "Gap3 C5 + BIP-072B R8a: Preserves original signed Envelope v2 wire bytes when forwarding
+   gossip to `agent-conns`. Never forwards DTLS-only `:chain/consensus` frames to agents."
   [envelope-type raw-bytes ev]
-  (let [raw-ok? (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))]
-    (cond
-      (and (= :gossip/msg envelope-type) raw-ok?) raw-bytes
-      (and (map? (:message ev)) (= 2 (:v (:message ev)))) (core-mesh/encode-agent-envelope-wire (:message ev))
-      raw-ok? raw-bytes
-      :else (fressian/encode-wire ev))))
+  (when-not (= :chain/consensus envelope-type)
+    (let [raw-ok? (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))]
+      (cond
+        (and (= :gossip/msg envelope-type) raw-ok?) raw-bytes
+        (= 2 (:v (:message ev))) (core-mesh/encode-agent-envelope-wire (:message ev))
+        raw-ok? raw-bytes
+        :else (fressian/encode-wire ev)))))
 
 (defn deliver-net-out-targets!
   "Delivers an outbound network event across DataChannel `peer-conns` (wrapped in canonical
@@ -3281,7 +3284,8 @@
                              :dtls-attestation dtls-att})
                            _ (when (and diagnose on-diagnose!) (on-diagnose! diagnose))
                            stamp-wire #(cond-> %
-                                         (map? %) (assoc :generation next-gen :ingress :wire))]
+                                         (map? %) (-> (dissoc :network-generation)
+                                                      (assoc :generation next-gen :ingress :wire)))]
                        (if-not (and v2? (map? msg))
                          (apply-event! peer-conns peer-hex
                                        {:type :invalid-frame :generation next-gen :node node :peer pid
@@ -3375,26 +3379,22 @@
                                  (when on-chunk-res!
                                    (on-chunk-res! ev))
 
-                                 (do
-                                   (dispatch-peer-event!
-                                    peer-hex
-                                    (stamp-wire
-                                     (cond-> ev
-                                       (env2/dtls-attestation? (:dtls-attestation msg))
-                                       (assoc :dtls-attestation (:dtls-attestation msg)))))
-                                   (when (= :receive-gossip (:type ev))
-                                     (forward-gossip! agent-conns
-                                                      (resolve-forwarded-gossip-wire-bytes :chain/consensus (:payload evt) ev)
-                                                      nil)))))
-                             :rpc/call (dispatch-peer-event!
-                                        peer-hex
-                                        (stamp-wire
-                                         (if (= :bitecho.env2/agent-event (:op body))
-                                           (assoc (get-in body [:payload :event]) :envelope-version 2)
-                                           (merge {:bitecho/type :rpc-req :type :rpc-req :req-id (:id body)
-                                                   :op (:op body) :payload (:payload body) :envelope-version 2}
-                                                  (when (contains? body :idem-key) {:dedup-id (:idem-key body)})
-                                                  (select-keys body [:ts-ms :grant :payment :voucher :meta])))))
+                                 (dispatch-peer-event!
+                                  peer-hex
+                                  (stamp-wire
+                                   (cond-> ev
+                                     (env2/dtls-attestation? (:dtls-attestation msg))
+                                     (assoc :dtls-attestation (:dtls-attestation msg)))))))
+                             :rpc/call (when-let [ev (if (= :bitecho.env2/agent-event (:op body))
+                                                       (let [iev (get-in body [:payload :event])]
+                                                         (if (contains? env2/v2-generic-agent-event-types (:type iev))
+                                                           (assoc iev :envelope-version 2)
+                                                           (do (when on-diagnose! (on-diagnose! (fx/diag-fx :disallowed-agent-event {:event-type (:type iev)}))) nil)))
+                                                       (merge {:bitecho/type :rpc-req :type :rpc-req :req-id (:id body)
+                                                               :op (:op body) :payload (:payload body) :envelope-version 2}
+                                                              (when (contains? body :idem-key) {:dedup-id (:idem-key body)})
+                                                              (select-keys body [:ts-ms :grant :payment :voucher :meta])))]
+                                         (dispatch-peer-event! peer-hex (stamp-wire ev)))
                              (dispatch-peer-event! peer-hex (stamp-wire msg)))))))))
                :on-close
                (fn [_]

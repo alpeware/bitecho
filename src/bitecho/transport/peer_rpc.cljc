@@ -1189,7 +1189,7 @@
    from an unsealed E2EE `:session/msg` payload. Rejects `BPR1:` / malformed frames fail-closed."
   [wire-bytes]
   (when (and (fressian/bytes? wire-bytes) (<= 1 (fressian/count-bytes wire-bytes) max-peer-rpc-wire-bytes))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard})
+    (let [{:keys [ok? envelope]} (env2/admit-wire-frame wire-bytes {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? false})
           b (:body envelope)]
       (when ok?
         (case (:t envelope)

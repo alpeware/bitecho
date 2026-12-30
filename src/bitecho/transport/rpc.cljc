@@ -1800,7 +1800,7 @@
   "BIP-062 Wave 1: Strictly decodes canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes fail-closed."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [{:keys [ok? envelope]} (env2/admit-wire-frame raw-bytes (assoc env2/consensus-wire-decode-opts :mode :rpc-reply))
+    (let [{:keys [ok? envelope]} (env2/admit-wire-frame raw-bytes (assoc env2/consensus-wire-decode-opts :mode :rpc-reply :verify? false))
           res (when (and ok? (= :rpc/reply (:t envelope)))
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
@@ -1808,35 +1808,31 @@
       (when (and (map? res) (:ok? (validate-rpc-res res))) res))))
 
 (defn extract-relay-rpc-blob-get-chunk-cid
-  "BIP-067 Wave 1B (Lumen 1070): Pure Sans-IO pre-resolver helper for `POST /relay/v1/send`.
-   Extracts the requested CID from both Envelope v2 (`:v 2`, `:t :rpc/call`, `:body {:op :blob-get-chunk}`)
-   and legacy v1 (`:type :rpc-req` or `[:event :type] :rpc-req`) frames (raw bytes, hex string, or decoded map)
-   so async cold-blob pre-fetching works for Envelope v2 `:blob-get-chunk` RPCs without blocking the event loop."
-  [raw-env]
-  (let [raw-input (normalize-relay-rpc-input raw-env)
-        m (cond
-            (map? raw-input) raw-input
-            (fressian/bytes? raw-input)
-            (try (let [dec (fressian/decode-wire-bounded raw-input env2/consensus-wire-decode-opts)]
-                   (when (:ok? dec) (:value dec)))
-                 (catch #?(:clj Throwable :cljs :default) _ nil))
-            :else nil)]
-    (when (map? m)
-      (let [payload (cond
-                      (and (= 2 (:v m)) (= :rpc/call (:t m)) (= :blob-get-chunk (get-in m [:body :op])))
-                      (get-in m [:body :payload])
-
-                      (and (= :rpc-req (:type m)) (= :blob-get-chunk (:op m)))
-                      (:payload m)
-
-                      (and (= :rpc-req (get-in m [:event :type])) (= :blob-get-chunk (get-in m [:event :op])))
-                      (get-in m [:event :payload])
-
-                      :else nil)
-            cid (when (map? payload)
-                  (or (:cid payload) (get payload "cid")))]
-        (when (schema/non-blank-str? cid)
-          cid)))))
+  "BIP-067 Wave 1B + BIP-072B R8b: Pure Sans-IO pre-resolver helper for `POST /relay/v1/send`.
+   Gates cold-blob disk pre-reads behind canonical Envelope v2 wire admission and PQC signature
+   verification (`env2/admit-wire-frame` with `:mode :agent-event :channel :http`) so unauthenticated,
+   forged, or retired v1 frames never trigger cold-blob disk I/O."
+  ([raw-env] (extract-relay-rpc-blob-get-chunk-cid raw-env {}))
+  ([raw-env opts]
+   (when-let [raw-input (normalize-relay-rpc-input raw-env)]
+     (let [opts-m (if (map? opts) opts {})
+           net-uri (or (:net-uri opts-m) (:network-uri opts-m) env2/default-net-uri)
+           u-res (env2/admit-wire-frame
+                  raw-input
+                  (assoc opts-m
+                         :mode :agent-event
+                         :channel :http
+                         :envelope-v2-read? (if (contains? opts-m :envelope-v2-read?)
+                                              (boolean (:envelope-v2-read? opts-m))
+                                              true)
+                         :net-uri net-uri))
+           inner (when (:ok? u-res) (:event u-res))]
+       (when (and (map? inner) (= :rpc-req (:type inner)) (= :blob-get-chunk (:op inner)))
+         (let [payload (:payload inner)
+               cid (when (map? payload)
+                     (or (:cid payload) (get payload "cid")))]
+           (when (schema/non-blank-str? cid)
+             cid)))))))
 
 (defn try-dispatch-relay-rpc-envelope
   "BIP-039 Wave E (Gate 3) + BIP-059-S5-1b r2 Dual-Read: Pure Sans-IO interceptor for signed

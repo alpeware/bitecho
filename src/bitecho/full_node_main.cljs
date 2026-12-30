@@ -1262,14 +1262,10 @@
 (defn- submit-subnet-event!
   [rt event]
   (let [rot-reg (live-rotation-registry rt)
-        eff-ev (if (map? rot-reg)
-                 (assoc event :rotation-registry rot-reg)
-                 (dissoc event :rotation-registry))
         res (kernel-exec/swap-transition!
              (:subnet-atom rt)
-             (fn [inst]
-               (let [r (subnet/reduce-subnet inst eff-ev)]
-                 [(:state r) r])))
+             #(let [r (subnet/reduce-subnet (cond-> % (map? rot-reg) (assoc :rotation-registry rot-reg)) (dissoc event :rotation-registry))]
+                [(:state r) r]))
         skip-disk? (boolean (:skip-disk-write? event))]
     (when-not skip-disk?
       (doseq [b (vals (into {}
@@ -2429,6 +2425,7 @@
    (forward-relay-to-validator-mesh! rt eff false))
   ([rt eff upstream-forwarded?]
    (let [vnode (:validator-node rt)
+         bump! #(when-let [ra (:relay-atom rt)] (inc-diag! ra %))
          plan (relay/plan-upstream-validator-forwards
                (:config rt)
                eff
@@ -2446,21 +2443,19 @@
             {:env env :config (:config rt) :default-sender nil
              :fallback-pk (or (:default-sender rt) (get-in vnode [:identity :pubkey-hex]))
              :rng-fn crypto/make-random
-             :dispatch-ev! #(step-validator-event! vnode % false)
+             :dispatch-ev! #(step-validator-event! vnode % true)
              :forward-gossip! (when-let [acs (:agent-conns vnode)]
                                 #(forward-gossip-to-agents! acs % nil))
              :record-env2-metric! #(record-node-env2-metric! % rt)
              :on-diag! log-diagnostic!
-             :on-unrecognized! #(when-let [ra (:relay-atom rt)]
-                                  (inc-diag! ra :relay-forward-unrecognized-envelope))}))
+             :on-unrecognized! #(bump! :relay-forward-unrecognized-envelope)}))
          (catch :default _ nil))
 
        :upstream-http
        (when-let [wb (:wire-bytes plan)]
          (let [body-buf (.from js/Buffer wb)
                record-fail! (fn [target-url detail]
-                              (when-let [ra (:relay-atom rt)]
-                                (inc-diag! ra :peer-relay-validator-forward-failed))
+                              (bump! :peer-relay-validator-forward-failed)
                               (when-let [sa (:shell-atom rt)]
                                 (apply-shell-event! sa {:fx/type :fx/diagnose
                                                         :reason :peer-relay-validator-forward-failed
@@ -2480,16 +2475,15 @@
                                      (let [st (schema/long0 (.-statusCode resp) 500)]
                                        (when (>= st 400)
                                          (record-fail! target-url (str "http-" st))))))]
-                 (.on req "error" (fn [e] (record-fail! target-url (schema/err-msg e))))
-                 (.on req "timeout" (fn [] (.destroy req) (record-fail! target-url "timeout")))
+                 (.on req "error" #(record-fail! target-url (schema/err-msg %)))
+                 (.on req "timeout" #(do (.destroy req) (record-fail! target-url "timeout")))
                  (.write req body-buf)
                  (.end req))
                (catch :default e
                  (record-fail! target-url (schema/err-msg e)))))))
 
        (when-let [diag (:diagnose plan)]
-         (when-let [ra (:relay-atom rt)]
-           (inc-diag! ra (:reason diag)))
+         (bump! (:reason diag))
          (when-let [sa (:shell-atom rt)]
            (apply-shell-event! sa diag)))))))
 
@@ -2544,13 +2538,13 @@
       (fn [body-buf]
         (let [rep-auth (verify-node-relay-rep-auth req rt "/relay/v1/send" body-buf)
               remote-ip (resolve-http-remote-ip req)
-              {:keys [envelope async-rpc?]}
+              now-ms (.now js/Date)
+              {env :envelope :keys [async-rpc?]}
               (server-shared/extract-relay-send-envelope
                {:content-type (get-header req "content-type")
                 :body-bytes (buf->u8 body-buf)
                 :first-byte (when (and body-buf (pos? (.-length body-buf))) (aget body-buf 0))
-                :parse-json-fn #(parse-node-json-buf (u8->buf %))})
-              env envelope
+                :parse-json-fn (comp parse-node-json-buf u8->buf)})
               rt-cfg (:config rt)
               auth-src (when-not (:replicated? rep-auth)
                          (relay/extract-authenticated-relay-send-source
@@ -2559,7 +2553,7 @@
                                           rt-cfg #(record-node-env2-metric! % rt) log-diagnostic!)}))
               def-dec (if (:replicated? rep-auth)
                         {:action :allow}
-                        (eval-http-defense! (:source-id auth-src) "/relay/v1/send" (.now js/Date) auth-src))]
+                        (eval-http-defense! (:source-id auth-src) "/relay/v1/send" now-ms auth-src))]
           (cond
             (not (:ok? rep-auth))
             (do (inc-diag! relay-atom :unauthorized-replication)
@@ -2576,7 +2570,7 @@
                                                       :authenticated? (true? (:authenticated? auth-src))
                                                       :event-type (:event-type auth-src)}
                                                      rt))
-                  chunk-cid (transport-rpc/extract-relay-rpc-blob-get-chunk-cid env)
+                  chunk-cid (transport-rpc/extract-relay-rpc-blob-get-chunk-cid env {:net-uri (:network-uri rt-cfg)})
                   run-send! (fn [pre-resolved]
                               (server-shared/execute-relay-send-body!
                                {:env env
@@ -2587,17 +2581,17 @@
                                 :rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt) pre-resolved)
                                                 :trusted-socket-addr remote-ip)
                                 :relay-atom relay-atom
-                                :now-ms (.now js/Date)
+                                :now-ms now-ms
                                 :current-epoch (current-finalized-epoch rt)
                                 :rot-reg (live-rotation-registry rt)
-                                :reduce-relay! #(reduce-relay-atom! relay-atom %)
-                                :on-ingest-artifact! (when rt #(server-shared/ingest-artifact-envelope! (fn [ev] (submit-subnet-event! rt ev)) (:default-sender rt) %1 %2))
-                                :on-forward-validator! #(forward-relay-to-validator-mesh! rt % false)
-                                :on-forward-agent! #(forward-relay-agent-effect! rt %)
+                                :reduce-relay! (partial reduce-relay-atom! relay-atom)
+                                :on-ingest-artifact! (when rt #(server-shared/ingest-artifact-envelope! (partial submit-subnet-event! rt) (:default-sender rt) %1 %2))
+                                :on-forward-validator! (partial forward-relay-to-validator-mesh! rt)
+                                :on-forward-agent! (partial forward-relay-agent-effect! rt)
                                 :on-replicate! #(replicate-relay-to-peers! rt "/relay/v1/send" body-buf)
-                                :on-wake-waiters! #(wake-relay-waiters! waiters-atom %1 %2)
-                                :send-json! #(send-json! res %1 %2)
-                                :send-err! #(send-err! res %1 %2)}))]
+                                :on-wake-waiters! (partial wake-relay-waiters! waiters-atom)
+                                :send-json! (partial send-json! res)
+                                :send-err! (partial send-err! res)}))]
               (if chunk-cid
                 (resolve-rpc-cid-blob-async! rt (:subnet-atom rt) chunk-cid run-send!)
                 (run-send! nil)))))))
@@ -2771,7 +2765,7 @@
                     (server-shared/parse-directory-post-payload
                      {:content-type (get-header req "content-type")
                       :body-bytes (buf->u8 body-buf)
-                      :parse-json-fn #(parse-node-json-buf (u8->buf %))})
+                      :parse-json-fn (comp parse-node-json-buf u8->buf)})
                     norm-dir-path (hub-identity/normalize-directory-path dir-path)
                     ptr-path (str "dir/" net-uri "/" norm-dir-path)
                     existing-res (let [r1 (resolve-path-blob! rt ptr-path now-ms)]

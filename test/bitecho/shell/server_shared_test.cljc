@@ -11125,8 +11125,10 @@
                       v1-wrapped {:event {:type :rpc-req :op :blob-get-chunk :payload {"cid" cid-hex}}}]
                   (and (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid (:wire-bytes bg-v2)))
                        (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid bg-v2-map))
-                       (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid v1-direct))
-                       (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid v1-wrapped))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid (env2/canonical-envelope-v2-bytes (dissoc bg-v2-map :proof))))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid (env2/canonical-envelope-v2-bytes (assoc-in bg-v2-map [:body :payload :offset] (inc offset)))))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid v1-direct))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid v1-wrapped))
                        (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid (:wire-bytes pg-v2)))
                        (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid pg-v2-map))
                        (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid {:type :gossip :payload {}}))
@@ -11282,6 +11284,23 @@
                        (>= (long (get-in @shell-atom [:diagnostics-counts :blob-stored-cold] 0)) 1)
                        (some? (get-in @subnet-atom [:data :blobs :entries (:blob/cid blob)]))))))
 
+;; =============================================================================
+;; BIP-072B Strict TDD (R7, R8a, R8b)
+;; =============================================================================
 
-
-
+(defspec ^{:doc "BIP-072B R7/R8a: colocated agent-event fence enforces allowlist + strips :network-generation; :chain/consensus gossip not forwarded to agents."}
+  prop-bip072b-r7-r8a-agent-event-fence-and-consensus-gossip 20
+  (prop/for-all [bad-t (gen/elements [:consensus-vote :block-proposal :epoch-tick])
+                 good-t (gen/elements [:register-home-set :query-chain-state :signaling-burn])
+                 sg (gen/choose 1 9999)]
+                (let [db (atom []) di (atom []) dg (atom [])
+                      run #(server-shared/forward-colocated-validator-envelope!
+                            {:env {:agent-pubkey "aa" :event %1} :config {:network-uri env2/default-net-uri}
+                             :default-sender "aa" :fallback-pk "aa" :rng-fn (constantly nil) :dispatch-ev! %2 :on-diag! %3})
+                      gev {:type :receive-gossip :subnet-id "global" :message {:id (str "g-" sg)}}]
+                  (run {:type bad-t :network-generation sg} (partial swap! db conj) (partial swap! di conj))
+                  (run {:type good-t :network-generation sg} (partial swap! dg conj) (constantly nil))
+                  (and (empty? @db) (boolean (some #(= :disallowed-agent-event (:code %)) @di))
+                       (= good-t (:type (first @dg))) (not (contains? (first @dg) :network-generation))
+                       (nil? (server-shared/resolve-forwarded-gossip-wire-bytes
+                              :chain/consensus (env2/encode-dtls-consensus-v2 gev {:net-uri env2/default-net-uri}) gev))))))

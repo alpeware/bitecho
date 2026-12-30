@@ -648,15 +648,11 @@
                  (when-let [sa (:subnet-atom rt)] @sa)
                  (:config rt))
         ev (cond-> (dissoc event :rotation-registry)
-             (and (nil? (:epoch event)) (some? rt-ep))
-             (assoc :epoch rt-ep)
-             (map? rot-reg)
-             (assoc :rotation-registry rot-reg))
+             (and (nil? (:epoch event)) rt-ep) (assoc :epoch rt-ep))
         res (server-shared/step-atom-pair!
              (:subnet-atom rt)
-             (fn [inst]
-               (let [r (subnet/reduce-subnet inst ev)]
-                 [(:state r) r])))
+             #(let [r (subnet/reduce-subnet (cond-> % (map? rot-reg) (assoc :rotation-registry rot-reg)) ev)]
+                [(:state r) r]))
         diag! #(apply-shell-event! (:shell-atom rt) (assoc % :fx/type :fx/diagnose))]
     (when (and (= :put-blob (:type ev)) (:blob ev))
       (write-disk-blob-async! rt (:blob ev) diag!))

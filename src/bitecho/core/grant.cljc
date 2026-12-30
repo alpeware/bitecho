@@ -1290,18 +1290,28 @@
 (defn- ->wire-kw [x]
   (if (string? x) (some-> x str/trim (str/replace #"^:" "") not-empty keyword) x))
 
+(defn- legacy-relaxation-key?
+  [k]
+  (and (keyword? k)
+       (nil? (namespace k))
+       (str/starts-with? (name k) "legacy-")))
+
 (defn normalize-wire-grant-v1
   "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1`
-   and `:grant-revocation-v1` maps."
+   and `:grant-revocation-v1` maps. Strips untrusted `:legacy-*` relaxation flags
+   (such as `:legacy-adapter?`) so wire grants can never trigger internal
+   legacy-adapter relaxations (`BIP-072B R6a`)."
   [x]
   (cond
     (map? x)
     (reduce-kv
      (fn [acc k v]
        (let [k' (if (string? k) (->wire-kw (str/replace k "_" "-")) k)]
-         (assoc acc k' (cond (= :grant/ops k') (if (coll? v) (into #{} (map ->wire-kw) v) v)
-                             (wire-grant-kw-keys k') (->wire-kw v)
-                             :else (normalize-wire-grant-v1 v)))))
+         (if (legacy-relaxation-key? k')
+           acc
+           (assoc acc k' (cond (= :grant/ops k') (if (coll? v) (into #{} (map ->wire-kw) v) v)
+                               (wire-grant-kw-keys k') (->wire-kw v)
+                               :else (normalize-wire-grant-v1 v))))))
      {} x)
     (sequential? x) (mapv normalize-wire-grant-v1 x)
     :else x))

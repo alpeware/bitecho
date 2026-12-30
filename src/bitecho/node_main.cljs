@@ -4463,25 +4463,23 @@
               ;; Lumen L1 / Prism L2 / Axiom L2 / Lumen H2: derive channel cap, expiry, faucet status strictly from local verified map-keyed core-st
               local-ch-id (when (map? wire-payment)
                             (or (:dac-id wire-payment) (get wire-payment "dac_id") (get wire-payment "dac-id")))
+              rot-reg (:rotation-registry core-st)
               ch-meta (when paid-svc?
                         (pipeline/resolve-local-channel-meta
                          core-st local-ch-id cur-ep {:sender sender :settlement-mode (:settlement-mode gw-svc)
-                                                     :rotation-registry (:rotation-registry core-st)}))
+                                                     :rotation-registry rot-reg}))
               pipe-admit-fx (when gw-svc
                               (step-pipe!
                                #(pipeline/admit-call
                                  % (cond-> {:sender sender :service-id svc-name :op op-kw
                                             :req-id req-id :payload raw-payload :current-epoch cur-ep :now-ms now-ms}
                                      paid-svc?
-                                     (assoc :channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
-                                            :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
-                                            :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
-                                            :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))
-                                            :rotation-registry (:rotation-registry core-st))
-                                     (and paid-svc? (some? (:channel-raw-cap ch-meta)))
-                                     (assoc :channel-raw-cap (:channel-raw-cap ch-meta))
-                                     (and paid-svc? (some? (:channel-spent ch-meta)))
-                                     (assoc :channel-spent (:channel-spent ch-meta))))))
+                                     (merge {:channel-id local-ch-id :channel-cap (:channel-cap ch-meta)
+                                             :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
+                                             :faucet-dac? (:faucet-dac? ch-meta) :payment wire-payment
+                                             :require-pqc-identity? (boolean (or (:require-pqc-identity? core-st) (:require-pqc? core-st)))}
+                                            (select-keys ch-meta [:channel-raw-cap :channel-spent])))
+                                 {:rotation-registry rot-reg})))
               res-wal-fx (first-fx pipe-admit-fx :wal-append-fsync)
               wal-admit-res (if res-wal-fx (flush-gateway-wal-effects! runtime-atom state-dir pipe-admit-fx) {:ok? true})
               res-ack-fx (when res-wal-fx (ack-wal! (:lease-id res-wal-fx) :reserve wal-admit-res))

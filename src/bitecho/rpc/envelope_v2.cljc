@@ -204,14 +204,15 @@
        :else nil))))
 
 (defn strip-wire-only-fields
-  "Removes shell-local non-wire fields (such as `:dtls-attestation`) before canonical
-   Fressian encoding or signing so wire bytes and digests are strictly invariant."
+  "Removes shell-local non-wire fields (such as `:dtls-attestation`, `:ingress`,
+   `:generation`, `:network-generation`) before canonical Fressian encoding or
+   signing so wire bytes and digests are strictly invariant."
   [env]
   (if-not (map? env)
     env
     (let [spec (get envelope-v2-type-table (:t env))
           strip-ks (or (:wire-strip-keys spec) #{:dtls-attestation})]
-      (apply dissoc env (conj strip-ks :dtls-attestation)))))
+      (apply dissoc env (into strip-ks [:dtls-attestation :ingress :generation :network-generation])))))
 
 (defn canonical-net-uri?
   "Validates a canonical config-derived network URI (`Axiom L2`): non-blank DNS/URI token,
@@ -958,10 +959,8 @@
    - Enforces zero-backref bounded Fressian decode (`:allow-backrefs? false`), polyglot
      rejection (`:env2-polyglot-rejected`), and fail-closed non-v2 rejection
      (`:env2-v1-wire-retired`) with counted `:fx/diagnose` effects.
-   - When verification options (`:verify?`, `:net-uri`, `:channel`, `:enforce-dtls-attestation?`,
-     `:dtls-attestation`, `:dsa-provider`, `:envelope-v2-read?`, `:agent-only?`, `:allow-v0?`)
-     are supplied (and `:verify?` is not `false`), enforces channel, PQC signature or DTLS
-     attestation, and `:record/put` admission gates."
+   - Enforces channel, PQC signature or DTLS attestation, and `:record/put` admission gates
+     **by default** unless explicit `:verify? false` is passed in `opts` (`BIP-072B R5a`)."
   ([raw-or-map] (decode-envelope-v2-wire raw-or-map {}))
   ([raw-or-map {:keys [verify? envelope-v2-read? net-uri allow-v0? dsa-provider
                        dtls-attestation enforce-dtls-attestation?
@@ -970,11 +969,7 @@
                      allow-v0? false}
                 :as opts}]
    (let [opts-m (if (map? opts) opts {})
-         do-verify? (and (not (false? verify?))
-                         (or (true? verify?)
-                             (some #(contains? opts-m %)
-                                   [:net-uri :channel :enforce-dtls-attestation? :dtls-attestation
-                                    :dsa-provider :envelope-v2-read? :agent-only? :allow-v0? :allow-record-put?])))
+         do-verify? (not (false? verify?))
          eff-net (or net-uri default-net-uri)
          v1-retired {:ok? false
                      :error :env2-v1-wire-retired
@@ -1385,7 +1380,7 @@
   (case kind
     :env2-wire
     (let [bs (canonical-envelope-v2-bytes envelope)
-          dec (decode-envelope-v2-wire bs {:class :standard})
+          dec (decode-envelope-v2-wire bs {:class :standard :verify? false})
           sha (canonical-envelope-v2-sha256 envelope)]
       {:ok? (and (:ok? dec)
                  (or (nil? expected-sha256) (= expected-sha256 sha)))

@@ -325,8 +325,8 @@
           recip2 (basalt/bytes->hex (:public (crypto/generate-keypair)))
           env1 (make-signed-envelope kp recip1 "first-msg-payload")
           sz1 (fressian/count-bytes (fressian/encode-canonical env1))
-          ;; Cap to allow exactly ~2 messages
-          max-cap (+ (* 2 sz1) 10)
+          ;; Cap to allow exactly ~2 messages (including +5B :hop 1 wire increment)
+          max-cap (+ (* 2 sz1) 32)
           st0 (relay/init-relay-state {:max-total-queued-bytes max-cap})
           r1 (relay/reduce-relay st0 {:type :relay-submit :envelope env1 :now-ms 1000})
           st1 (:state r1)

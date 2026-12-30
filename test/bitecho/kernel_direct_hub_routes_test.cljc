@@ -7529,7 +7529,8 @@
                   (let [spec (gw/make-native-datalog-service-spec
                               {:price-ech 100 :settlement-mode :burn :advertise? true})
                         [gw0 _] (pipeline/register-service
-                                 (pipeline/init-pipeline-state {:provider-principal prov-pk :signing-configured? true :role :relay})
+                                 (assoc (pipeline/init-pipeline-state {:provider-principal prov-pk :signing-configured? true :role :relay})
+                                        :rotation-registry rot-reg)
                                  (assoc spec :executor-id :exec/datalog))
                         q (pipeline/dry-run-quote-service gw0 {:service-id gw/native-datalog-service-id
                                                                :op :datalog-query
@@ -7561,7 +7562,6 @@
                                           :channel-cap 5000
                                           :channel-expiry-epoch 2000
                                           :faucet-dac? true
-                                          :rotation-registry rot-reg
                                           :payment {:dac-id ch-id
                                                     :voucher-nonce (str "vn-conc-" idx)
                                                     :max-price-ech 100
@@ -8288,7 +8288,7 @@
       ;; L4: :cap outer header validation + M3 backrefs + Polyglot ban & v1 retirement
       (let [base (env2/sample-envelope-v2 :rpc/call {:epoch 331000})
             vw #(env2/validate-envelope-v2 % {:from-wire? true})
-            dw #(env2/decode-envelope-v2-wire % {:class :standard})
+            dw #(env2/decode-envelope-v2-wire % {:class :standard :verify? false})
             raw (env2/canonical-envelope-v2-bytes base)
             r-br (env2/decode-envelope-v2-wire (fressian/concat-bytes (make-bytes [205]) raw)
                                                {:class :standard :allow-backrefs? true})
@@ -8329,7 +8329,7 @@
                           (mapv #(get-in env2/envelope-v2-type-table [% :admission]) [:chain/consensus :cas/chunk :session/msg]))
                        (:ok? c-ok) (= att (get-in c-ok [:envelope :dtls-attestation]))
                        (not (:ok? (env2/decode-envelope-v2-wire bs opts)))
-                       (every? #(:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 % {:epoch ep})) {:class :cas-chunk}))
+                       (every? #(:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 % {:epoch ep})) {:class :cas-chunk :verify? false}))
                                [:cas/chunk :session/msg])))))
 
 (defspec ^{:doc "BIP-060 W3-B: E2EE peer-RPC & relay RPC frames round-trip over canonical v2 :rpc/call/:rpc/reply bytes and reject legacy BPR1:."}

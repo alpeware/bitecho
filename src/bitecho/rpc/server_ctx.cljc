@@ -201,12 +201,12 @@
                               :channel-cap (:channel-cap ch-meta) :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
                               :faucet-dac? (:faucet-dac? ch-meta) :payment norm-pm
                               :require-pqc-identity? (boolean (:require-pqc-identity? config))}
-                       (map? rot-reg) (assoc :rotation-registry rot-reg)
                        (some? grant) (assoc :grant grant)
                        (some? parent-chain) (assoc :parent-chain parent-chain)
                        (some? (:channel-raw-cap ch-meta)) (assoc :channel-raw-cap (:channel-raw-cap ch-meta)
                                                                  :channel-spent (long (or (:channel-spent ch-meta) 0))))
             call-ctx (cond-> {:subnet (or subnet (:subnet-id subnet-st) "global")}
+                       (map? rot-reg) (assoc :rotation-registry rot-reg)
                        (map? grant-policy) (assoc :grant-policy grant-policy)
                        (not-empty trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
                        (true? require-grant?) (assoc :require-grant? true))

@@ -1243,11 +1243,12 @@
                                (fail-after-bucket :rpc-hwm-channel-busy {:channel-id ch-id})
 
                                (and (= :burn smode)
-                                    (>= (active-count-for-caller-service st-b sender sid (:rotation-registry req)) max-burn-reserves-per-caller))
+                                    (>= (active-count-for-caller-service st-b sender sid (or (:rotation-registry st-b) (:rotation-registry ctx))) max-burn-reserves-per-caller))
                                (fail-after-bucket :rpc-caller-concurrency-limit {:sender sender})
 
                                :else
                                (let [q-hash (hub-common/compute-quote-hash q)
+                                     rot-reg (or (:rotation-registry st-b) (:rotation-registry ctx))
                                      ca-res (verify-caller-auth
                                              caller-auth
                                              (cond-> {:channel-id ch-id
@@ -1258,7 +1259,7 @@
                                                       :quote-hash q-hash
                                                       :req-id req-id
                                                       :payload-sha256 payload-sha}
-                                               (map? (:rotation-registry req)) (assoc :rotation-registry (:rotation-registry req))
+                                               (map? rot-reg) (assoc :rotation-registry rot-reg)
                                                (true? (:require-pqc-identity? req)) (assoc :require-pqc-identity? true)))
                                      prior-hwm (long (get-in st-b [:channel-hwm ch-id :seq] 0))
                                      hwm-spent (long (get-in st-b [:channel-hwm ch-id :spent] 0))

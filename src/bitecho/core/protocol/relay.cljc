@@ -1376,6 +1376,7 @@
                          (:envelope inbound))
                 v2-ok? (map? v2-env)
                 v2-hop-res (when v2-ok? (env2/advance-hop v2-env))
+                v2-adv-env (when (and v2-ok? (:ok? v2-hop-res)) (:envelope v2-hop-res))
                 v2-msg-id (when v2-ok? (env2/envelope-v2-msg-id v2-env))
                 v2-hop-err (when (and v2-ok? (not (:ok? v2-hop-res))) (:error v2-hop-res))
                 v2-ev (when v2-ok?
@@ -1490,7 +1491,11 @@
                                           (when (fressian/bytes? p)
                                             (basalt/bytes->hex (crypto/sha256 p))))))
                         envelope-id (basalt/bytes->hex (crypto/sha256 wire-bytes))
-                        wire-hex (basalt/bytes->hex wire-bytes)
+                        fwd-wire-bytes (if v2-adv-env
+                                         (env2/canonical-envelope-v2-bytes v2-adv-env)
+                                         wire-bytes)
+                        fwd-wire-hex (basalt/bytes->hex fwd-wire-bytes)
+                        fwd-payload-size (fressian/count-bytes fwd-wire-bytes)
                         seen-set (get state :seen-ids {})
                         dup-id (or (when (contains? seen-set envelope-id) envelope-id)
                                    (when (and gossip-id (contains? seen-set gossip-id)) gossip-id))]
@@ -1699,7 +1704,7 @@
                               validator-only?
                               (let [eff {:fx/type :fx/send :op :forward-to-validators
                                          :envelope decoded
-                                         :wire-bytes wire-bytes
+                                         :wire-bytes fwd-wire-bytes
                                          :envelope-id envelope-id
                                          :broadcast? false}]
                                 {:state (-> (record-envelope-and-gossip-ids state' envelope-id gossip-id now-ms)
@@ -1729,11 +1734,11 @@
                                     max-lobby-bytes (long (get state' :max-lobby-payload-bytes 16384))]
                                 (if (and (= :tier/lobby tier)
                                          (not from-val?)
-                                         (> payload-size max-lobby-bytes))
+                                         (> fwd-payload-size max-lobby-bytes))
                                   (let [diag {:fx/type :fx/diagnose
                                               :reason :lobby-payload-too-large
                                               :subnet-id sub-id
-                                              :size payload-size
+                                              :size fwd-payload-size
                                               :max max-lobby-bytes
                                               :now-ms now-ms}
                                         new-st (-> state'
@@ -1744,7 +1749,7 @@
                                      :error :lobby-payload-too-large
                                      :response {"ok" false
                                                 "error" "lobby-payload-too-large"
-                                                "size" payload-size
+                                                "size" fwd-payload-size
                                                 "max" max-lobby-bytes}
                                      :effects [diag]})
                                   (let [next-bseq (inc (long (get state' :next-broadcast-seq 0)))
@@ -1761,14 +1766,14 @@
                                                          :tier/paid (long (get state' :max-paid-broadcast-bytes 6291456))
                                                          (long (get state' :max-lobby-broadcast-bytes 2097152)))
                                         [byte-capped-tier byte-evicted cap-effects]
-                                        (enforce-tier-byte-cap existing-tier payload-size max-tier-bytes tier now-ms)
+                                        (enforce-tier-byte-cap existing-tier fwd-payload-size max-tier-bytes tier now-ms)
                                         b-entry {:broadcast-seq next-bseq
                                                  :broadcast_seq next-bseq
                                                  :envelope-id envelope-id
                                                  :envelope_id envelope-id
-                                                 :envelope wire-hex
-                                                 :envelope-hex wire-hex
-                                                 :envelope_hex wire-hex
+                                                 :envelope fwd-wire-hex
+                                                 :envelope-hex fwd-wire-hex
+                                                 :envelope_hex fwd-wire-hex
                                                  :sender sender
                                                  :subnet-id sub-id
                                                  :subnet_id sub-id
@@ -1776,7 +1781,7 @@
                                                  :tier tier
                                                  :received-at now-ms
                                                  :received_at now-ms
-                                                 :byte-size payload-size}
+                                                 :byte-size fwd-payload-size}
                                         b-ring (conj byte-capped-tier b-entry)
                                         max-b (case tier
                                                 :tier/circle (long (get state' :max-circle-broadcast-size 256))
@@ -1806,12 +1811,12 @@
                                                    (cond-> (pos? total-evicted) (bump-relay-diag :evicted total-evicted)))
                                         eff {:fx/type :fx/send :op :forward-to-validators
                                              :envelope decoded
-                                             :wire-bytes wire-bytes
+                                             :wire-bytes fwd-wire-bytes
                                              :envelope-id envelope-id
                                              :broadcast? true}
                                         agent-eff {:fx/type :fx/send :op :forward-to-agents
                                                    :envelope decoded
-                                                   :wire-bytes wire-bytes
+                                                   :wire-bytes fwd-wire-bytes
                                                    :envelope-id envelope-id
                                                    :sender sender
                                                    :subnet-id sub-id
@@ -1826,7 +1831,7 @@
                                                 forward-to-agents? (conj agent-eff))})))
 
                               :else
-                              (let [[capped-st cap-effects] (enforce-inbox-byte-cap state' payload-size now-ms)
+                              (let [[capped-st cap-effects] (enforce-inbox-byte-cap state' fwd-payload-size now-ms)
                                     next-seq (inc (long (get-in capped-st [:inbox-seqs recipient] 0)))
                                     ttl-ms (long (get capped-st :ttl-ms 86400000))
                                     cutoff-ms (- now-ms ttl-ms)
@@ -1853,14 +1858,14 @@
                                                :relay_seq next-seq
                                                :envelope-id envelope-id
                                                :envelope_id envelope-id
-                                               :envelope wire-hex
-                                               :envelope-hex wire-hex
-                                               :envelope_hex wire-hex
+                                               :envelope fwd-wire-hex
+                                               :envelope-hex fwd-wire-hex
+                                               :envelope_hex fwd-wire-hex
                                                :sender sender
                                                :recipient recipient
                                                :received-at now-ms
                                                :received_at now-ms
-                                               :byte-size payload-size}
+                                               :byte-size fwd-payload-size}
                                     new-inbox (conj existing-inbox new-entry)
                                     max-inbox (long (get capped-st :max-inbox-size 256))
                                     evicted-count (+ (if inboxes-full? 1 0)
@@ -1878,14 +1883,14 @@
                                                (cond-> (pos? evicted-count) (bump-relay-diag :evicted evicted-count)))
                                     eff {:fx/type :fx/send :op :forward-to-validators
                                          :envelope decoded
-                                         :wire-bytes wire-bytes
+                                         :wire-bytes fwd-wire-bytes
                                          :envelope-id envelope-id
                                          :recipient recipient
                                          :sender sender
                                          :broadcast? false}
                                     agent-eff {:fx/type :fx/send :op :forward-to-agents
                                                :envelope decoded
-                                               :wire-bytes wire-bytes
+                                               :wire-bytes fwd-wire-bytes
                                                :envelope-id envelope-id
                                                :recipient recipient
                                                :sender sender

@@ -371,7 +371,7 @@
    admission for non-allowlisted senders on `:allowlist` subnets, correlating rotated `echp1...`
    principals via `rot-reg` + `principal/principal-equal?`."
   [policy state event sender]
-  (let [rot-reg (or (:rotation-registry state) (:rotation-registry event))]
+  (let [rot-reg (:rotation-registry state)]
     (case (:type event)
       :publish-pointer
       (let [ptr (:pointer event)
@@ -504,7 +504,7 @@
         acl-signers (path-acl-signers policy)
         gov (:gate/governance gate)
         cold-pk (schema/normalize-hex (:cold-pubkey gov))
-        rot-reg (or (:rotation-registry state) (:rotation-registry event))
+        rot-reg (:rotation-registry state)
         raw-sender (schema/normalize-hex (or (:sender event)
                                              (get-in event [:pointer :pointer/authority])
                                              (:from event)))
@@ -634,7 +634,7 @@
          dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
          cur-ep (or (:epoch event) (:current-epoch event))
          revoked (effective-revoked-ids instance)
-         rot-reg (or (:rotation-registry instance) (:rotation-registry event))
+         rot-reg (:rotation-registry instance)
          circle-signers (resolve-circle-signers-map instance)
          mldsa-pks (or (:trusted-mldsa65-pubkeys instance) (:gate/trusted-mldsa65-pubkeys gate))
          acme (:gate/acme-thumbprint gate)
@@ -853,7 +853,7 @@
             pinned (set (keep schema/normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
             net-uri (or (:network-uri event) (:network-uri instance) (:subnet/network-uri policy))
             gen-cid (or (:genesis-cid event) (:network-genesis-cid instance))
-            rot-reg (or (:rotation-registry instance) (:rotation-registry event))
+            rot-reg (:rotation-registry instance)
             opts (cond-> {:finalized-epoch (or (:finalized-epoch event) (:epoch event) (:current-epoch event)
                                                (:current-epoch instance) (:epoch instance))
                           :pinned-anchors pinned :subnet sid
