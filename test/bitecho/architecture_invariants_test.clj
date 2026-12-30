@@ -44,11 +44,12 @@
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
    (zero slack, monotonic — tightened in BIP-068 Wave 1:
    mutable-cells 243->167 [crypto-atoms 71->0, puzzle-ops alter-var-root 2->0,
-   non-interop-set 10->8, defonce-dynamic 1->0])."
+   non-interop-set 10->8, defonce-dynamic 1->0];
+   BIP-068 Wave 2A: legacy-kind-maps 207->0, legacy-effect-shapes 422->215)."
   {:max-zero-caller-primitives 2
    :max-mutable-cells 167
    :max-effect-executors-broad 72
-   :max-legacy-effect-shapes 422
+   :max-legacy-effect-shapes 215
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
@@ -347,12 +348,74 @@
     (let [m @counts]
       (assoc m :total (reduce + 0 (vals m))))))
 
+(def ^:private legacy-kind-alias-keys
+  "Vector 2356 anti-gaming: alias keys that must NEVER be used to disguise a legacy
+   effect map and evade `:legacy-kind-maps` detection."
+  #{:effect-kind :fx-kind :cmd-kind :action-kind :op-kind :event-kind})
+
+(def ^:private non-effect-domain-kind-allowlist
+  "BIP-068 Wave 2A (Vector 2356): Closed, audited registry of genuine non-effect domain
+   value structs (protocol descriptors, policy ASTs, WAL records, HTTP route/gate results,
+   query plans, tracker items) that legitimately use `:kind <kw>` without `:fx/type`.
+   - Any `:kind <kw>` outside this closed per-file set (and without a canonical `:fx/type`
+     in `fx/effect-families`) is counted as `:legacy-kind-maps`.
+   - Any map with `:type \"diagnose\"` or `:type :diagnose` without `:fx/type :fx/diagnose`
+     is ALWAYS counted (even in allowlisted files).
+   - Any map using a disguised alias key in `legacy-kind-alias-keys` without canonical
+     `:fx/type` is ALWAYS counted (zero exceptions)."
+  {"src/bitecho/cap/witness.cljc" #{:committee :batch}
+   "src/bitecho/core/grant.cljc" #{:none :cap-ech :bps :vault-spend}
+   "src/bitecho/core/infra.cljc" #{:static-public-web :public-blob-cid
+                                   :public-web-pointer-target :authenticated-keybox-target}
+   "src/bitecho/core/storage.cljc" #{:raw-bytes}
+   "src/bitecho/crypto/principal.cljc" #{:pubkey :threshold :self-path-owner :any-of}
+   "src/bitecho/host/core.cljc" #{:os :runtime :app}
+   "src/bitecho/hub/messaging.cljc" #{:broadcast}
+   "src/bitecho/hub/session.cljc" #{:direct}
+   "src/bitecho/hub/storage.cljc" #{:storage :artifact :anchor :bip
+                                    :artifact-list :artifact-cid :artifact-path
+                                    :storage-path :storage-list
+                                    :capability-resolve :capability :capability-list :ok}
+   "src/bitecho/index/artifact_browser.cljc" #{:cid :pointer}
+   "src/bitecho/index/tracker.cljc" #{:gap :issue}
+   "src/bitecho/rpc/envelope_v2.cljc" #{:validator :peer :subnet :broadcast
+                                        :receive-gossip :data :vote
+                                        :env2 :env2-wire :env2-consensus
+                                        :env2-signed :env2-v1-retired :env2-negative}
+   "src/bitecho/rpc/pipeline.cljc" #{:release :reserve :commit :escrow-settled}
+   "src/bitecho/rpc/server_ctx.cljc" #{:reserve :commit}
+   "src/bitecho/shell/server_shared.cljc" #{:enforcement :pressure :staged-missing :quota :auth}
+   "src/bitecho/transport/peer_rpc.cljc" #{:peer}
+   "src/bitecho/transport/rpc.cljc" #{:peer}})
+
+(defn- canonical-fx-type?
+  [v]
+  (and (keyword? v) (contains? fx/effect-families v)))
+
+(defn legacy-kind-map?
+  "Vector 2356 anti-gaming classifier returning true iff map literal `m` in `path`
+   is a legacy or disguised `:kind` effect map."
+  [path m]
+  (if (canonical-fx-type? (get m :fx/type))
+    false
+    (let [has-alias? (boolean (some (fn [ak] (and (contains? m ak) (keyword? (get m ak))))
+                                    legacy-kind-alias-keys))
+          kval (get m :kind)
+          has-kind? (and (contains? m :kind) (keyword? kval))
+          diag-type? (contains? #{"diagnose" :diagnose} (get m :type))]
+      (cond
+        has-alias? true
+        (and has-kind? diag-type?) true
+        has-kind? (not (contains? (get non-effect-domain-kind-allowlist path) kval))
+        :else false))))
+
 (defn scan-legacy-effect-shapes
   "Pure scanner counting legacy effect shapes in `forms`:
    - `:effect` in map literals or `assoc`/`assoc-in`
    - `{:keys [... effect ...]}` destructures (the C1 pattern!)
    - `:type :diagnose` in map literals or `assoc`
-   - `:kind <kw>` in map literals or `assoc`
+   - legacy/disguised `:kind <kw>` (or alias keys like `:event-kind`/`:effect-kind`)
+     without canonical `:fx/type` (excluding audited non-effect domain value structs)
    - `:net-envelopes` / `:stdout-events` / `:response` keys in map literals or `assoc`/`update`."
   [path forms]
   (let [counts (volatile! {:effect-maps-and-assocs 0
@@ -375,7 +438,7 @@
              (vswap! counts update :effect-destructures inc))
            (when (= :diagnose (get x :type))
              (vswap! counts update :legacy-type-diagnose inc))
-           (when (and (contains? x :kind) (keyword? (get x :kind)))
+           (when (legacy-kind-map? path x)
              (vswap! counts update :legacy-kind-maps inc))
            (doseq [rk legacy-return-keys]
              (when (contains? x rk)
@@ -383,15 +446,23 @@
          (when (seq? x)
            (let [hd (first x)]
              (when (= 'assoc hd)
-               (doseq [[k v] (partition 2 (drop 2 x))]
-                 (when (= :effect k)
-                   (vswap! counts update :effect-maps-and-assocs inc))
-                 (when (and (= :type k) (= :diagnose v))
-                   (vswap! counts update :legacy-type-diagnose inc))
-                 (when (and (= :kind k) (keyword? v))
-                   (vswap! counts update :legacy-kind-maps inc))
-                 (when (legacy-return-keys k)
-                   (vswap! counts update :legacy-return-keys inc))))
+               (let [kvs (partition 2 (drop 2 x))
+                     kv-map (into {} (keep (fn [[k v]] (when (keyword? k) [k v])) kvs))
+                     canonical-assoc? (canonical-fx-type? (get kv-map :fx/type))]
+                 (doseq [[k v] kvs]
+                   (when (= :effect k)
+                     (vswap! counts update :effect-maps-and-assocs inc))
+                   (when (and (= :type k) (= :diagnose v))
+                     (vswap! counts update :legacy-type-diagnose inc))
+                   (when (and (not canonical-assoc?)
+                              (keyword? v)
+                              (or (contains? legacy-kind-alias-keys k)
+                                  (and (= :kind k)
+                                       (or (contains? #{"diagnose" :diagnose} (get kv-map :type))
+                                           (not (contains? (get non-effect-domain-kind-allowlist path) v))))))
+                     (vswap! counts update :legacy-kind-maps inc))
+                   (when (legacy-return-keys k)
+                     (vswap! counts update :legacy-return-keys inc)))))
              (when (and (#{'assoc-in 'update 'update-in} hd)
                         (some #(or (legacy-return-keys %)
                                    (and (vector? %) (some legacy-return-keys %)))
@@ -1246,6 +1317,30 @@
                        (empty? (scan good-v2))
                        (empty? (scan good-agent))))))
 
+(defspec ^{:fast true
+           :doc "BIP-068 Wave 2A (Vector 2356): Anti-gaming :kind scanner catches disguised legacy effect maps (including alias keys like :event-kind/:effect-kind and untyped diagnose maps) while cleanly allowing canonical :fx/* effects and audited non-effect domain value structs."}
+  prop-legacy-kind-scanner-anti-gaming-and-domain-separation 50
+  (prop/for-all [alias-key (gen/elements (vec (sort legacy-kind-alias-keys)))
+                 eff-kw (gen/elements [:send :persist :timer :dial-failed :ignored-stale :redial-exhausted])
+                 domain-entry (gen/elements [["src/bitecho/rpc/envelope_v2.cljc" :peer]
+                                             ["src/bitecho/crypto/principal.cljc" :pubkey]
+                                             ["src/bitecho/core/grant.cljc" :cap-ech]
+                                             ["src/bitecho/index/tracker.cljc" :gap]
+                                             ["src/bitecho/host/core.cljc" :os]])]
+                (let [[domain-path domain-kw] domain-entry
+                      alias-src (str "(defn disguised [] {" alias-key " " eff-kw " :peer \"n1\"})")
+                      untyped-eff-src (str "(defn legacy [] {:kind " eff-kw " :reason \"err\"})")
+                      untyped-diag-src (str "(defn legacy-diag [] {:type \"diagnose\" :kind " domain-kw "})")
+                      canonical-fx-src (str "(defn good-fx [] {:fx/type :fx/diagnose :kind " eff-kw " :reason \"err\"})")
+                      domain-src (str "(defn good-domain [] {:kind " domain-kw " :id \"x\"})")
+                      scan (fn [p s] (:legacy-kind-maps (scan-legacy-effect-shapes p (e/parse-string-all s ratchet/parse-opts))))]
+                  (and (= 1 (scan domain-path alias-src))
+                       (= 1 (scan "src/bitecho/shell/demo.clj" untyped-eff-src))
+                       (= 1 (scan domain-path untyped-diag-src))
+                       (= 0 (scan "src/bitecho/shell/demo.clj" canonical-fx-src))
+                       (= 0 (scan domain-path domain-src))
+                       (= 1 (scan "src/bitecho/shell/demo.clj" domain-src))))))
+
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)
 ;; =============================================================================
@@ -1322,7 +1417,9 @@
       (is (zero? (get-in m [:legacy-effect-shapes-breakdown :effect-maps-and-assocs]))
           "BIP-061 Wave 3A: {:effect ...} / (assoc ... :effect ...) MUST remain permanently locked at 0")
       (is (zero? (get-in m [:legacy-effect-shapes-breakdown :legacy-type-diagnose]))
-          "BIP-061 Wave 3A: {:type :diagnose ...} MUST remain permanently locked at 0"))
+          "BIP-061 Wave 3A: {:type :diagnose ...} MUST remain permanently locked at 0")
+      (is (zero? (get-in m [:legacy-effect-shapes-breakdown :legacy-kind-maps]))
+          "BIP-068 Wave 2A: legacy/disguised {:kind ...} effect maps MUST remain permanently locked at 0"))
 
     (testing "§6 :fx/* op vocabulary & unregistered families"
       (is (<= (:fx-op-pair-count m) (:max-fx-op-pairs ratchets-v3))

@@ -328,7 +328,8 @@
     (when (and (seq listener-errors) (not= "diagnose" (:type norm-ev)))
       (doseq [emsg listener-errors]
         (emit-browser-event! node-atom
-                             {:type "diagnose"
+                             {:fx/type :fx/diagnose
+                              :type "diagnose"
                               :kind :event-listener-error
                               :reason (str "event-listener-error:" emsg)
                               :timestamp-ms (.now js/Date)})))
@@ -1046,7 +1047,8 @@
                              (update-in [:light-state :diagnostics :broadcast-poll-failed] inc0)
                              (assoc-in [:light-state :diagnostics :last-error] (str "broadcast-poll-failed:" emsg)))))
                 (emit-diagnose-event! node-atom
-                                      {:kind :broadcast-poll-failed
+                                      {:fx/type :fx/diagnose
+                                       :kind :broadcast-poll-failed
                                        :reason :broadcast-poll-failed
                                        :relay-url r-url
                                        :error (str emsg)})))
@@ -1070,7 +1072,7 @@
                                  (:force-boot-catchup? cur-node) (dissoc :force-boot-catchup?))))))
                   (when-let [diag (:diagnose gate-res)]
                     (inc-ls-diag! node-atom :webrtc-to-http-fallback)
-                    (emit-diagnose-event! node-atom (assoc diag :kind :webrtc-to-http-fallback)))
+                    (emit-diagnose-event! node-atom (assoc diag :fx/type :fx/diagnose :kind :webrtc-to-http-fallback)))
                   (when (:poll? gate-res)
                     (let [prev (kernel-exec/swap-transition!
                                 node-atom
@@ -1807,8 +1809,8 @@
   (let [record-p2p-send-failed!
         (fn [reason peer-id]
           (inc-ls-diag! node-atom :p2p-send-failed)
-          (emit-browser-event! node-atom (cond-> {:type "diagnose" :kind :p2p-send-failed :reason reason :timestamp-ms (.now js/Date)}
-                                           peer-id (assoc :peer-id peer-id))))
+          (emit-diagnose-event! node-atom (cond-> {:fx/type :fx/diagnose :kind :p2p-send-failed :reason reason}
+                                            peer-id (assoc :peer-id peer-id))))
         mesh-fallback! #(assoc (send-to-all-channels! node-atom env) :p2p-direct? false :p2p-peers-targeted 0)]
     (cond
       (hub-dispatch/env-routing-hint env :p2p-broadcast?)
@@ -2150,7 +2152,8 @@
           (not (map? mkeys))
           (do
             (inc-ls-diag! node-atom :keybox-fetch-skipped-no-member-keys)
-            (emit-diagnose-event! node-atom {:kind :keybox-fetch-skipped-no-member-keys
+            (emit-diagnose-event! node-atom {:fx/type :fx/diagnose
+                                             :kind :keybox-fetch-skipped-no-member-keys
                                              :reason "keybox-fetch-skipped-no-member-keys"
                                              :subnet-id (:subnet-id (first keybox-effs))})
             (notify-ui-listeners!)
@@ -2456,21 +2459,18 @@
           (try
             (.send dc (encode-browser-wire-envelope! node-atom env nid))
             (catch :default e
-              (emit-browser-event! node-atom {:type "diagnose"
-                                              :kind :register-home-set-send-failed
-                                              :peer-id nid
-                                              :reason (schema/err-msg e)
-                                              :timestamp-ms (.now js/Date)}))))
-        (emit-browser-event! node-atom {:type "diagnose"
-                                        :kind :register-home-set-empty
-                                        :peer-id nid
-                                        :reason "no-net-envelopes"
-                                        :timestamp-ms (.now js/Date)})))
-    (emit-browser-event! node-atom {:type "diagnose"
-                                    :kind :register-home-set-skipped
-                                    :peer-id nid
-                                    :reason "missing-private-key"
-                                    :timestamp-ms (.now js/Date)}))
+              (emit-diagnose-event! node-atom {:fx/type :fx/diagnose
+                                               :kind :register-home-set-send-failed
+                                               :peer-id nid
+                                               :reason (schema/err-msg e)}))))
+        (emit-diagnose-event! node-atom {:fx/type :fx/diagnose
+                                         :kind :register-home-set-empty
+                                         :peer-id nid
+                                         :reason "no-net-envelopes"})))
+    (emit-diagnose-event! node-atom {:fx/type :fx/diagnose
+                                     :kind :register-home-set-skipped
+                                     :peer-id nid
+                                     :reason "missing-private-key"}))
   ;; Fast-path 4-of-6 HTTPS/wire chain-state quorum sync (BIP-007 / FOLLOWUP-BROWSER-WEBRTC-RPC-TIMEOUT-FALLBACK):
   ;; Trigger on infra aggregator open (ns1..ns3) rather than standalone validator node1 so wire :chain-state
   ;; hits a peer hosting snapshot aggregation (while send-chain-state-query! below still queries every peer).
@@ -2625,7 +2625,7 @@
                              (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
                              (catch :default err
                                (inc-ls-diag! node-atom :relay-fallback-error)
-                               (emit-diagnose-event! node-atom {:kind :relay-fallback-error :reason (str err)} now-ms))))))))
+                               (emit-diagnose-event! node-atom {:fx/type :fx/diagnose :kind :relay-fallback-error :reason (str err)} now-ms))))))))
                  2000))
          (notify-ui-listeners!)
          (clj->js {:ok true
@@ -5690,7 +5690,8 @@
         (fn try-url! [idx last-err]
           (if (>= idx (count urls))
             (do
-              (emit-diagnose-event! na {:kind :artifact-fetch-failed
+              (emit-diagnose-event! na {:fx/type :fx/diagnose
+                                        :kind :artifact-fetch-failed
                                         :reason (or last-err "artifact-fetch-failed")})
               (on-done {:ok? false
                         :cid expected-cid
@@ -5810,7 +5811,7 @@
 
       (not (exists? js/fetch))
       (do
-        (emit-diagnose-event! na {:kind :fetch-unavailable :reason "global-fetch-unavailable"})
+        (emit-diagnose-event! na {:fx/type :fx/diagnose :kind :fetch-unavailable :reason "global-fetch-unavailable"})
         (err-promise "fetch-unavailable" {"cid" (:cid plan) "bytes" nil "contentType" nil}))
 
       :else
@@ -6276,7 +6277,7 @@
                         (emit-diagnose-event! na d)))]
      (if-not valid-cid?
        (do
-         (emit-diag! {:kind :invalid-cid :reason (str "invalid-manifest-cid:" raw-cid)})
+         (emit-diag! {:fx/type :fx/diagnose :kind :invalid-cid :reason (str "invalid-manifest-cid:" raw-cid)})
          (err-promise "invalid-cid" {"manifestCid" raw-cid}))
        (let [load-manifest-promise
              (if (some? pre-manifest)
