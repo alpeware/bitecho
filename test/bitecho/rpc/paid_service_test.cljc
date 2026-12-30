@@ -292,20 +292,22 @@
                                                         :split-policy {:burn-bps 100 :operator-bps 9900 :subnet-bps 0}})
           ev (make-paid-admit-ev {:caller-kp caller-kp :svc esc-svc :op :plugin.echo-calc/eval
                                   :req-id "r-1" :payload {:a 2 :b 3} :channel-id "ch-1" :seq-n 1 :epoch 500 :now-ms 10000})
-          diag-codes (fn [fx] (set (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) fx)))]
+          diag-codes (fn [fx] (set (keep #(when (= :fx/diagnose (:fx/type %)) (:code %)) fx)))
+          admit-diags (fn [st e] (diag-codes (second (pipeline/admit-call st e {}))))
+          verify-r (fn [r] (pipeline/verify-settlement-receipt r {:provider-pubkey prov-hex}))]
       (is (and (some #(= :fx/exec (:fx/type %)) fx-free) (not (some #(= :wal-append-fsync (:op %)) fx-free))))
-      (is (contains? (diag-codes fx-nil) :rpc-unauthenticated-sender))
-      (is (contains? (diag-codes fx-tx) :rpc-invalid-settlement-mode))
-      (is (contains? (diag-codes fx-sub) :rpc-burn-floor-violated))
-      (is (contains? (diag-codes fx-bad-sp) :rpc-burn-floor-violated))
-      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc ev :faucet-dac? true) {}))) :rpc-faucet-escrow-forbidden))
-      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc ev :payload {:a 999 :b 3}) {}))) :rpc-caller-auth-invalid))
-      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc-in ev [:payment :quote-binding :descriptor-hash] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {}))) :rpc-quote-binding-mismatch))
-      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc ev :current-epoch 999) {}))) :rpc-quote-expired))
-      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc-in ev [:payment :dac-id] "ch-evil") {}))) :rpc-channel-id-mismatch))
+      (doseq [[codes exp] [[(diag-codes fx-nil) :rpc-unauthenticated-sender]
+                           [(diag-codes fx-tx) :rpc-invalid-settlement-mode]
+                           [(diag-codes fx-sub) :rpc-burn-floor-violated]
+                           [(diag-codes fx-bad-sp) :rpc-burn-floor-violated]
+                           [(admit-diags st0 (assoc ev :faucet-dac? true)) :rpc-faucet-escrow-forbidden]
+                           [(admit-diags st0 (assoc ev :payload {:a 999 :b 3})) :rpc-caller-auth-invalid]
+                           [(admit-diags st0 (assoc-in ev [:payment :quote-binding :descriptor-hash] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) :rpc-quote-binding-mismatch]
+                           [(admit-diags st0 (assoc ev :current-epoch 999)) :rpc-quote-expired]
+                           [(admit-diags st0 (assoc-in ev [:payment :dac-id] "ch-evil")) :rpc-channel-id-mismatch]]]
+        (is (contains? codes exp)))
       (doseq [bad-v #?(:clj [99999999999999999999N "99999" -1] :cljs ["99999" -1])]
-        (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc-in ev [:payment :quote-binding :quote-expires-epoch] bad-v) {})))
-                       :rpc-quote-binding-mismatch)))
+        (is (contains? (admit-diags st0 (assoc-in ev [:payment :quote-binding :quote-expires-epoch] bad-v)) :rpc-quote-binding-mismatch)))
       ;; Clean reserve -> concurrent HWM busy -> commit -> dual-sig receipt + idempotent retry + payload mismatch
       (let [{st1 :state wal-res :wal disp :exec} (admit-and-wal-reserve st0 ev)
             ev2 (make-paid-admit-ev {:caller-kp caller-kp :svc esc-svc :op :plugin.echo-calc/eval
@@ -317,19 +319,17 @@
             rcpt (:settlement-receipt send-fx)
             [st3 fx-retry] (pipeline/admit-call st2 ev {})
             cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx-retry))]
-        (is (and (some? disp) (= :reserve (get-in wal-res [:record :kind]))))
-        (is (false? (pipeline/can-refund-escrow? st1 "ch-1" 500)))
-        (is (contains? (diag-codes (second (pipeline/admit-call st1 ev2 {}))) :rpc-hwm-channel-busy))
-        (is (= [100 25 75] [(:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt)]))
-        (is (true? (:ok? (pipeline/verify-settlement-receipt rcpt {:provider-pubkey prov-hex}))))
-        (is (false? (:ok? (pipeline/verify-settlement-receipt (assoc-in rcpt [:caller-auth :sig] "0000") {:provider-pubkey prov-hex}))))
-        (is (= :provider-principal-mismatch (:error (pipeline/verify-settlement-receipt (assoc rcpt :provider-principal other-hex) {:provider-pubkey prov-hex}))))
-        (is (= :receipt-id-mismatch (:error (pipeline/verify-settlement-receipt (assoc rcpt :receipt-id "deadbeef") {:provider-pubkey prov-hex}))))
-        (is (false? (pipeline/can-refund-escrow? st2 "ch-1" 505)))
-        (is (= {:sum 5} (:result cached)))
-        (is (= 100 (get-in st3 [:channel-hwm "ch-1" :spent])))
-        (is (contains? (diag-codes (second (pipeline/admit-call st2 (assoc ev :payload {:a 42}) {})))
-                       :rpc-idempotency-payload-mismatch)))
+        (is (= [true :reserve false true 100 25 75 true false :provider-principal-mismatch
+                :receipt-id-mismatch false {:sum 5} 100 true]
+               [(some? disp) (get-in wal-res [:record :kind]) (pipeline/can-refund-escrow? st1 "ch-1" 500)
+                (contains? (admit-diags st1 ev2) :rpc-hwm-channel-busy)
+                (:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt)
+                (:ok? (verify-r rcpt)) (:ok? (verify-r (assoc-in rcpt [:caller-auth :sig] "0000")))
+                (:error (verify-r (assoc rcpt :provider-principal other-hex)))
+                (:error (verify-r (assoc rcpt :receipt-id "deadbeef")))
+                (pipeline/can-refund-escrow? st2 "ch-1" 505) (:result cached)
+                (get-in st3 [:channel-hwm "ch-1" :spent])
+                (contains? (admit-diags st2 (assoc ev :payload {:a 42})) :rpc-idempotency-payload-mismatch)])))
       ;; Burn split tamper, duplicate in-flight seq, missing provider key & pinned escrow non-eviction
       (let [ev-b1 (make-paid-admit-ev {:caller-kp caller-kp :svc burn-svc :op :plugin.burn-calc/eval
                                        :req-id "dup-1" :payload {:a 1} :channel-id "ch-dup" :seq-n 7 :epoch 500 :now-ms 1000})
@@ -406,24 +406,26 @@
                                                      :service-generation (:service-generation d1) :ok? true :result {:i i}
                                                      :now-ms (+ 2005 (* i 10)) :current-epoch 500 :provider-privkey (:private prov-kp)})]
                                 a2))
-                            st2 (range 1 21))]
-      (is (false? (:paid-admission-halted? (:state replayed))))
-      (is (empty? (:active-leases (:state replayed))))
-      (is (= [50 1 1] [(get-in (:state replayed) [:channel-hwm "ch-w" :spent])
-                       (get-in (:state replayed) [:channel-hwm "ch-w" :seq])
-                       (count (:committed-receipts (:state replayed)))]))
-      (is (some #(= :rpc-wal-torn-tail-trimmed (:code %)) (:diagnostics replayed)))
-      (is (some #(= :rpc-reserve-boot-expired (:code %)) (:diagnostics replayed)))
-      (is (true? (:paid-admission-halted? (:state bad-replay))))
-      (is (some #(= :rpc-receipts-load-failed (:code %)) (:diagnostics bad-replay)))
-      (is (true? (:paid-admission-halted? (:state unk-replay))))
-      (is (= [7 42] [(:generation (:state meta-replay)) (:lease-seq (:state meta-replay))]))
-      (is (true? (pipeline/can-refund-escrow? st-settled "ch-w" 505)))
-      (is (true? (pipeline/can-refund-escrow? (:state settled-replay) "ch-w" 505)))
-      (is (true? (pipeline/needs-wal-compaction? {:wal-record-count pipeline/default-wal-compaction-records} 0)))
-      (is (true? (pipeline/needs-wal-compaction? {:wal-record-count 1} pipeline/default-wal-compaction-bytes)))
-      (is (= [50 200] [(get-in st-filled [:channel-hwm "ch-w" :spent]) (get-in st-filled [:channel-hwm "ch-fill" :spent])]))
-      (is (false? (pipeline/can-refund-escrow? st-filled "ch-w" 505))))))
+                            st2 (range 1 21))
+          rs (:state replayed)
+          has-code? (fn [r c] (boolean (some #(= c (:code %)) (:diagnostics r))))]
+      (is (= [false true 50 1 1 true true true true true 7 42 true true true true 50 200 false]
+             [(:paid-admission-halted? rs) (empty? (:active-leases rs))
+              (get-in rs [:channel-hwm "ch-w" :spent]) (get-in rs [:channel-hwm "ch-w" :seq])
+              (count (:committed-receipts rs))
+              (has-code? replayed :rpc-wal-torn-tail-trimmed)
+              (has-code? replayed :rpc-reserve-boot-expired)
+              (:paid-admission-halted? (:state bad-replay))
+              (has-code? bad-replay :rpc-receipts-load-failed)
+              (:paid-admission-halted? (:state unk-replay))
+              (:generation (:state meta-replay)) (:lease-seq (:state meta-replay))
+              (pipeline/can-refund-escrow? st-settled "ch-w" 505)
+              (pipeline/can-refund-escrow? (:state settled-replay) "ch-w" 505)
+              (pipeline/needs-wal-compaction? {:wal-record-count pipeline/default-wal-compaction-records} 0)
+              (pipeline/needs-wal-compaction? {:wal-record-count 1} pipeline/default-wal-compaction-bytes)
+              (get-in st-filled [:channel-hwm "ch-w" :spent])
+              (get-in st-filled [:channel-hwm "ch-fill" :spent])
+              (pipeline/can-refund-escrow? st-filled "ch-w" 505)])))))
 
 ;; =============================================================================
 ;; BPR1 Framing, Paid Plugin E2E, Reload/Rollback Overrides & Channel Meta
@@ -558,23 +560,25 @@
                               :operator-policy {:granted-capabilities #{:cap/none} :caller-policy {:required-subnet "bitecho.org/dev"}}
                               :pricing-override {:price-ech 99 :settlement-mode :escrow :recipient-principal prov-hex} :now-ms 1005})
           [reg-b3 _] (plugin-rpc/transition-plugin-registry reg-b2 {:type :rollback-plugin :service-id "echo-calc" :now-ms 1010})]
-      (is (= :plugin-billing-not-wired (:error v-def)))
-      (is (= [100 :escrow 90000] [(:price-ech spec-clamped) (:settlement-mode spec-clamped) (:reserve-ttl-ms spec-clamped)]))
-      (is (= :rpc-missing-recipient-principal (:code (first (filter #(= :fx/diagnose (:fx/type %)) fx-no-recip)))))
-      (is (= "echo-calc" (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx-inst)))))
-      (is (true? (pipeline/lease-alive? gw1 (:lease-id disp) 2002)))
-      (is (= {:sum 42} (:result send-fx)))
-      (is (= [50 13 37] (mapv #(% (:settlement-receipt send-fx)) [:actual-charge-ech :burn-ech :provider-credit-ech])))
-      (is (true? (:ok? (pipeline/verify-settlement-receipt (:settlement-receipt send-fx) {:provider-pubkey prov-hex}))))
-      (is (= 50 (get-in gw2 [:channel-hwm "ch-e2e" :spent])))
-      (is (empty? (:active-leases gwc2)))
-      (is (some #(= :wal-append-fsync (:op %)) fx-m2-next))
-      (is (some #(= :wal-append-fsync (:op %)) fx-json))
-      (is (= [75 :escrow] [(get-in gw-reloaded [:gateway :registry :services "echo-calc" :price-ech])
-                           (get-in gw-reloaded [:gateway :registry :services "echo-calc" :settlement-mode])]))
-      (is (nil? (get-in gw-b1 [:gateway :registry :services "echo-calc" :recipient-principal])))
-      (is (= (:descriptor-hash spec-b1) (get-in gw-b1 [:gateway :registry :services "echo-calc" :descriptor-hash])))
-      (is (= {:price-ech 25 :settlement-mode :burn} (get-in reg-b3 [:plugins "echo-calc" :pricing-override])))))
+      (is (= [:plugin-billing-not-wired 100 :escrow 90000 :rpc-missing-recipient-principal "echo-calc"
+              true {:sum 42} [50 13 37] true 50 true true true 75 :escrow nil
+              (:descriptor-hash spec-b1) {:price-ech 25 :settlement-mode :burn}]
+             [(:error v-def) (:price-ech spec-clamped) (:settlement-mode spec-clamped) (:reserve-ttl-ms spec-clamped)
+              (:code (first (filter #(= :fx/diagnose (:fx/type %)) fx-no-recip)))
+              (:installed-service-id (first (filter #(= :persist-plugin-pins (:op %)) fx-inst)))
+              (pipeline/lease-alive? gw1 (:lease-id disp) 2002)
+              (:result send-fx)
+              (mapv #(% (:settlement-receipt send-fx)) [:actual-charge-ech :burn-ech :provider-credit-ech])
+              (:ok? (pipeline/verify-settlement-receipt (:settlement-receipt send-fx) {:provider-pubkey prov-hex}))
+              (get-in gw2 [:channel-hwm "ch-e2e" :spent])
+              (empty? (:active-leases gwc2))
+              (boolean (some #(= :wal-append-fsync (:op %)) fx-m2-next))
+              (boolean (some #(= :wal-append-fsync (:op %)) fx-json))
+              (get-in gw-reloaded [:gateway :registry :services "echo-calc" :price-ech])
+              (get-in gw-reloaded [:gateway :registry :services "echo-calc" :settlement-mode])
+              (get-in gw-b1 [:gateway :registry :services "echo-calc" :recipient-principal])
+              (get-in gw-b1 [:gateway :registry :services "echo-calc" :descriptor-hash])
+              (get-in reg-b3 [:plugins "echo-calc" :pricing-override])]))))
 
   (testing "resolve-local-channel-meta: spend-dacs, faucet, escrow, holder match, revocation, refunded & 64/88-hex normalization"
     (let [raw64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -588,21 +592,24 @@
                    :rollup-ledger {:escrows {"esc-1" {:holder "aa11" :locked-ech 800 :spent 100 :expiry-epoch 3000}
                                              "esc-live" {:holder raw64 :locked-ech 600 :expiry-epoch 3000}
                                              "esc-ref" {:holder raw64 :locked-ech 600 :refunded? true :expiry-epoch 3000}
-                                             "esc-anon" {:locked-ech 600 :expiry-epoch 3000}}}}]
-      (is (= {:channel-id "dac-faucet" :channel-cap 120 :channel-expiry-epoch 1800 :faucet-dac? true}
-             (pipeline/resolve-local-channel-meta core-st "dac-faucet" 500)))
-      (is (= {:channel-id "ch-escrow" :channel-cap 900 :channel-expiry-epoch 3000 :faucet-dac? false}
-             (pipeline/resolve-local-channel-meta core-st "ch-escrow" 500)))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "ch-missing" 500))))
-      (is (= 380 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "aa11" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "bb22" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-rev" 500 {:sender "aa11" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-rev2" 500 {:sender "aa11" :settlement-mode :burn}))))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "dac-paid" 500 {:sender "aa11" :settlement-mode :escrow}))))
-      (is (= 700 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-1" 500 {:sender "aa11" :settlement-mode :escrow}))))
-      (is (= 600 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-live" 500 {:sender spki88 :settlement-mode :escrow}))))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-ref" 500 {:sender spki88 :settlement-mode :escrow}))))
-      (is (= 0 (:channel-cap (pipeline/resolve-local-channel-meta core-st "esc-anon" 500 {:sender spki88 :settlement-mode :escrow :require-explicit-holder? true})))))))
+                                             "esc-anon" {:locked-ech 600 :expiry-epoch 3000}}}}
+          cap (fn [id & [opts]] (:channel-cap (if opts (pipeline/resolve-local-channel-meta core-st id 500 opts)
+                                                  (pipeline/resolve-local-channel-meta core-st id 500))))]
+      (is (= [{:channel-id "dac-faucet" :channel-cap 120 :channel-expiry-epoch 1800 :faucet-dac? true}
+              {:channel-id "ch-escrow" :channel-cap 900 :channel-expiry-epoch 3000 :faucet-dac? false}
+              0 380 0 0 0 0 700 600 0 0]
+             [(pipeline/resolve-local-channel-meta core-st "dac-faucet" 500)
+              (pipeline/resolve-local-channel-meta core-st "ch-escrow" 500)
+              (cap "ch-missing")
+              (cap "dac-paid" {:sender "aa11" :settlement-mode :burn})
+              (cap "dac-paid" {:sender "bb22" :settlement-mode :burn})
+              (cap "dac-rev" {:sender "aa11" :settlement-mode :burn})
+              (cap "dac-rev2" {:sender "aa11" :settlement-mode :burn})
+              (cap "dac-paid" {:sender "aa11" :settlement-mode :escrow})
+              (cap "esc-1" {:sender "aa11" :settlement-mode :escrow})
+              (cap "esc-live" {:sender spki88 :settlement-mode :escrow})
+              (cap "esc-ref" {:sender spki88 :settlement-mode :escrow})
+              (cap "esc-anon" {:sender spki88 :settlement-mode :escrow :require-explicit-holder? true})])))))
 
 ;; =============================================================================
 ;; Capability Descriptors, Opt-In Advertise, Remote Quoting & Browser Scope
@@ -679,27 +686,29 @@
                      :pricing-override {:price-ech 50 :settlement-mode :escrow :recipient-principal bob-pk} :now-ms 1000})
           [reg-priv _] (plugin-rpc/transition-plugin-registry reg1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
           [reg-pub _] (plugin-rpc/transition-plugin-registry reg1 {:type :enable-plugin :service-id "echo-calc" :advertise? true :now-ms 1002})]
-      (is (and (true? (:ok? packed)) (true? (:ok? unpacked))
-               (= :capability/rpc-service (get-in unpacked [:capability :capability/type]))))
-      (is (= :capability-descriptor-too-large (:error over-packed) (get-in over-packed [:diagnose :reason]) (:error unp-big)))
-      (is (= ["remote-calc"] (mapv :service-id resolved)))
-      (is (= [true 1 "remote-calc"] [(get-in ls-res [:response "ok"]) (get-in ls-res [:response "count"]) (get-in ls-res [:response "services" 0 "service_id"])]))
-      (is (= [true 88 (:descriptor-hash bob-spec)]
-             [(get-in qt-res [:response "ok"]) (get-in qt-res [:response "quote" "max_price_ech"]) (get-in qt-res [:response "quote" "descriptor_hash"])]))
-      (is (= "rpc-service-not-registered" (get-in qt-wrong [:response "error"])))
-      (is (and (true? (:ok? remote-q)) (some? exec-rem)))
-      (is (empty? (pipeline/list-registered-services gw-priv)))
-      (is (= 1 (count (pipeline/list-registered-services gw-priv {:include-private? true}))))
-      (is (= :rpc-service-not-registered (:error (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500}))))
-      (is (= 42 (get-in (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500 :include-private? true}) [:quote :max-price-ech])))
-      (is (false? (boolean (get-in reg-priv [:plugins "echo-calc" :advertise?]))))
-      (is (true? (get-in reg-pub [:plugins "echo-calc" :advertise?])))
-      (is (true? (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--advertise"]) "advertise")))
-      (is (false? (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--no-advertise"]) "advertise")))
-      (is (= "list" (get (cli/build-cmd-map "service" ["list"]) "subcommand")))
-      (is (= ["quote" "echo-calc" "plugin.echo-calc/eval" bob-pk]
-             (mapv #(get (cli/build-cmd-map "service" ["quote" "--peer" bob-pk "--service" "echo-calc" "--op" "plugin.echo-calc/eval"]) %)
-                   ["subcommand" "service_id" "op" "peer"])))))
+      (is (= [true true :capability/rpc-service
+              :capability-descriptor-too-large :capability-descriptor-too-large :capability-descriptor-too-large
+              ["remote-calc"] true 1 "remote-calc" true 88 (:descriptor-hash bob-spec)
+              "rpc-service-not-registered" true true 0 1
+              :rpc-service-not-registered 42 false true true false "list"
+              ["quote" "echo-calc" "plugin.echo-calc/eval" bob-pk]]
+             [(:ok? packed) (:ok? unpacked) (get-in unpacked [:capability :capability/type])
+              (:error over-packed) (get-in over-packed [:diagnose :reason]) (:error unp-big)
+              (mapv :service-id resolved) (get-in ls-res [:response "ok"]) (get-in ls-res [:response "count"])
+              (get-in ls-res [:response "services" 0 "service_id"]) (get-in qt-res [:response "ok"])
+              (get-in qt-res [:response "quote" "max_price_ech"]) (get-in qt-res [:response "quote" "descriptor_hash"])
+              (get-in qt-wrong [:response "error"]) (:ok? remote-q) (some? exec-rem)
+              (count (pipeline/list-registered-services gw-priv))
+              (count (pipeline/list-registered-services gw-priv {:include-private? true}))
+              (:error (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500}))
+              (get-in (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500 :include-private? true}) [:quote :max-price-ech])
+              (boolean (get-in reg-priv [:plugins "echo-calc" :advertise?]))
+              (get-in reg-pub [:plugins "echo-calc" :advertise?])
+              (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--advertise"]) "advertise")
+              (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--no-advertise"]) "advertise")
+              (get (cli/build-cmd-map "service" ["list"]) "subcommand")
+              (mapv #(get (cli/build-cmd-map "service" ["quote" "--peer" bob-pk "--service" "echo-calc" "--op" "plugin.echo-calc/eval"]) %)
+                    ["subcommand" "service_id" "op" "peer"])]))))
 
   (testing "Browser :paid-mutation scope isolation, strip-payment-fields & confirmation summary"
     (let [plugin-args {"cmd" "rpc"
@@ -718,19 +727,21 @@
                                                           {:type :grant :app-origin origin :cid cid :scope :mutation :now-ms 1000})
           [gs2 fx2] (artifact-browser/transition-app-grants gs1 {:type :grant :app-origin origin :cid cid :scope :paid-mutation :now-ms 1001})
           summary (artifact-browser/format-paid-mutation-confirm-summary plugin-args)]
-      (is (= :forbidden (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" plugin-args)))
-      (is (= :paid-mutation (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" plugin-args {:allowed-paid-plugin-ops #{"plugin.echo-calc/eval"}})))
-      (is (= :paid-mutation (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc" "payment" {"max_price_ech" 9999} "args" {"op" "mealy/launch"}})))
-      (is (= :sensitive-read (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "service" "args" {"subcommand" "list"}})))
-      (is (= :sensitive-read (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "service" "args" {"subcommand" "quote"}})))
-      (is (every? nil? [(get stripped "payment") (get-in stripped ["args" "payment"]) (get stripped "all") (get-in stripped ["args" "all"])]))
-      (is (true? (:granted? (artifact-browser/check-app-grant gs2 origin cid :mutation 2000))))
-      (is (= {:granted? false :reason :paid-mutation-per-call-required}
-             (select-keys (artifact-browser/check-app-grant gs2 origin cid :paid-mutation 2000) [:granted? :reason])))
-      (is (= :paid-mutation-one-shot-approved (:reason (first fx2))))
-      (is (= {:service-id "echo-calc" :op "plugin.echo-calc/eval" :max-price-ech 50
-              :recipient-principal "echp1provider" :settlement-mode "escrow"}
-             (select-keys summary [:service-id :op :max-price-ech :recipient-principal :settlement-mode]))))))
+      (is (= [:forbidden :paid-mutation :paid-mutation :sensitive-read :sensitive-read
+              [nil nil nil nil] true {:granted? false :reason :paid-mutation-per-call-required}
+              :paid-mutation-one-shot-approved
+              {:service-id "echo-calc" :op "plugin.echo-calc/eval" :max-price-ech 50
+               :recipient-principal "echp1provider" :settlement-mode "escrow"}]
+             [(artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" plugin-args)
+              (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" plugin-args {:allowed-paid-plugin-ops #{"plugin.echo-calc/eval"}})
+              (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc" "payment" {"max_price_ech" 9999} "args" {"op" "mealy/launch"}})
+              (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "service" "args" {"subcommand" "list"}})
+              (artifact-browser/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "service" "args" {"subcommand" "quote"}})
+              [(get stripped "payment") (get-in stripped ["args" "payment"]) (get stripped "all") (get-in stripped ["args" "all"])]
+              (:granted? (artifact-browser/check-app-grant gs2 origin cid :mutation 2000))
+              (select-keys (artifact-browser/check-app-grant gs2 origin cid :paid-mutation 2000) [:granted? :reason])
+              (:reason (first fx2))
+              (select-keys summary [:service-id :op :max-price-ech :recipient-principal :settlement-mode])])))))
 
 ;; =============================================================================
 ;; Native `:datalog-query` Mode B Parity & JVM HTTP Integration
@@ -794,16 +805,17 @@
           wire-res (transport-rpc/dispatch-rpc-request :wire (mk-tr "tr-wire-1" 1) ctx)
           http-res (transport-rpc/dispatch-rpc-request :http (mk-tr "tr-http-2" 2) ctx)
           no-sender (transport-rpc/dispatch-rpc-request :http (mk-tr "tr-unauth-3" 3) (dissoc ctx :verified-sender))]
-      (is (= ["core.datalog" [:datalog-query] 100 :burn]
-             [(:service-id spec) (:ops spec) (:price-ech spec) (:settlement-mode spec)]))
-      (is (= [100 100 0 :datalog-query] [(:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt) (:op rcpt)]))
-      (is (true? (:ok? (pipeline/verify-settlement-receipt rcpt {:provider-pubkey prov-pk}))))
-      (is (and (true? (:cached? retry1)) (= rcpt (:settlement-receipt retry1))))
-      (is (= 100 (get-in (:gateway comp1) [:channel-hwm "dac-dl-1" :spent])))
-      (is (and (true? (:ok? wire-res)) (true? (:ok? http-res))))
-      (is (= [100 100] [(get-in wire-res [:settlement-receipt :actual-charge-ech]) (get-in http-res [:settlement-receipt :actual-charge-ech])]))
-      (is (some? (get (transport-rpc/rpc-res->json-map http-res) "settlement_receipt")))
-      (is (= :rpc-unverified-sender (:error no-sender))))))
+      (is (= ["core.datalog" [:datalog-query] 100 :burn 100 100 0 :datalog-query true true rcpt 100 true true 100 100 true :rpc-unverified-sender]
+             [(:service-id spec) (:ops spec) (:price-ech spec) (:settlement-mode spec)
+              (:actual-charge-ech rcpt) (:burn-ech rcpt) (:provider-credit-ech rcpt) (:op rcpt)
+              (:ok? (pipeline/verify-settlement-receipt rcpt {:provider-pubkey prov-pk}))
+              (:cached? retry1) (:settlement-receipt retry1)
+              (get-in (:gateway comp1) [:channel-hwm "dac-dl-1" :spent])
+              (:ok? wire-res) (:ok? http-res)
+              (get-in wire-res [:settlement-receipt :actual-charge-ech])
+              (get-in http-res [:settlement-receipt :actual-charge-ech])
+              (some? (get (transport-rpc/rpc-res->json-map http-res) "settlement_receipt"))
+              (:error no-sender)])))))
 
 #?(:clj
    (deftest live-build-jvm-rpc-ctx-integration-test
@@ -851,3 +863,19 @@
                   (= 402 (:status exp-http))))
          (is (and (false? (:ok? late-res)) (= :rpc-late-commit-dropped (:error late-res))
                   (nil? (:settlement-receipt late-res))))))))
+
+(defspec ^{:fast true
+           :doc "BIP-073 §4.5: build-rpc-service-capability-metadata projects only :advertise? true services sorted by :service-id."}
+  prop-build-rpc-service-capability-metadata-projects-advertised 30
+  (prop/for-all [s1 (gen/not-empty gen/string-alphanumeric)
+                 s2 (gen/not-empty gen/string-alphanumeric)]
+                (let [a (str "a-" s1)
+                      b (str "b-" s2)
+                      res (pipeline/build-rpc-service-capability-metadata
+                           [{:service-id b :advertise? true :manifest-cid "cid-b"}
+                            {:service-id "hidden" :advertise? false}
+                            {:service-id a :advertise? true :recipient-principal "pk-a"}])]
+                  (and (= :bitecho.rpc.services/v1 (:schema res))
+                       (= [a b] (mapv :service-id (:rpc-services res)))
+                       (= "pk-a" (:recipient-principal (first (:rpc-services res))))
+                       (= "cid-b" (:manifest-cid (second (:rpc-services res))))))))

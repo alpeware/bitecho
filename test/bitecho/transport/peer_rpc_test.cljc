@@ -447,3 +447,14 @@
          (is (and (true? (:ok? r-big)) (= 4096 (count (:output r-big)))))
          (is (and (true? (:ok? r-env)) (str/includes? (:output r-env) "PATH=") (not (str/includes? (:output r-env) "BITECHO_"))))
          (is (and (true? (:ok? r-gc)) (< elapsed 4000) (str/includes? (str (:output r-gc)) "parent-done")))))))
+
+(defspec ^{:fast true
+           :doc "BIP-073 §4.5: devops-idempotency-cache-key normalizes peer (or :global), op, and trims idempotency-key."}
+  prop-devops-idempotency-cache-key-canonical 30
+  (prop/for-all [k (gen/not-empty gen/string-alphanumeric)
+                 op (gen/elements [:devops/service-status "devops/service-status"])]
+                (let [pk (apply str (repeat 64 "a"))]
+                  (and (= [:global :devops/service-status k]
+                          (peer-rpc/devops-idempotency-cache-key nil op (str "  " k "  ")))
+                       (= [pk :devops/service-status k]
+                          (peer-rpc/devops-idempotency-cache-key (str/upper-case pk) op k))))))

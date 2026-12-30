@@ -423,41 +423,32 @@
 
 (defn extract-ns-requires
   "Parses `[ns-sym #{required-ns-syms...}]` from top-level `forms`, supporting
-   `:require`, `:require-macros`, `:use`, prefix lists, and `#?(...)` reader conditionals."
+   `:require`, `:require-macros`, `:use`, prefix lists, `#?(...)`, and `#?@(...)`."
   [forms]
   (when-let [ns-form (first (filter #(and (seq? %) (= 'ns (first %))) forms))]
-    (let [ns-sym (second ns-form)
-          deps (volatile! #{})]
-      (letfn [(collect-spec [spec prefix]
+    (let [deps (volatile! #{})]
+      (letfn [(walk-rc [rc f]
+                (doseq [b (take-nth 2 (rest (:form rc)))]
+                  (if (and (:splicing? rc) (sequential? b))
+                    (doseq [el b] (f el))
+                    (f b))))
+              (collect-spec [spec prefix]
                 (cond
-                  (symbol? spec)
-                  (vswap! deps conj (if prefix (symbol (str prefix "." (name spec))) spec))
-
+                  (reader-conditional? spec) (walk-rc spec #(collect-spec % prefix))
+                  (symbol? spec) (vswap! deps conj (if prefix (symbol (str prefix "." (name spec))) spec))
                   (or (vector? spec) (seq? spec))
                   (let [head (first spec)]
                     (when (symbol? head)
-                      (if (and (> (count spec) 1)
-                               (or (symbol? (second spec)) (vector? (second spec))))
-                        (doseq [sub (rest spec)]
-                          (collect-spec sub head))
+                      (if (and (> (count spec) 1) (or (symbol? (second spec)) (vector? (second spec))))
+                        (doseq [sub (rest spec)] (collect-spec sub head))
                         (vswap! deps conj (if prefix (symbol (str prefix "." (name head))) head)))))))
               (walk-clause [clause]
                 (cond
-                  (reader-conditional? clause)
-                  (doseq [branch (take-nth 2 (rest (:form clause)))]
-                    (walk-clause branch))
-
+                  (reader-conditional? clause) (walk-rc clause walk-clause)
                   (and (seq? clause) (#{:require :require-macros :use} (first clause)))
-                  (doseq [spec (rest clause)]
-                    (if (reader-conditional? spec)
-                      (doseq [branch (take-nth 2 (rest (:form spec)))]
-                        (if (and (sequential? branch) (not (symbol? (first branch))))
-                          (doseq [s branch] (collect-spec s nil))
-                          (collect-spec branch nil)))
-                      (collect-spec spec nil)))))]
-        (doseq [clause (nnext ns-form)]
-          (walk-clause clause)))
-      [ns-sym @deps])))
+                  (doseq [spec (rest clause)] (collect-spec spec nil))))]
+        (doseq [clause (nnext ns-form)] (walk-clause clause)))
+      [(second ns-form) @deps])))
 
 (defn reachable-namespaces
   "Deterministic pure BFS over `ns-graph` (`{ns-sym #{dep-syms}}`) starting at `root-ns`.
@@ -747,64 +738,41 @@
                                  [target (reduce + 0 (map :sexprs (filter #(contains? paths (:path %)) files)))]))
          shell-other-e (- shell-total-e (reduce + 0 (vals shell-by-target)))
          ;; P5-P8
-         legacy-effect-maps (reduce + 0 (map :legacy-effect-maps files))
+         sum-f (fn [k] (reduce + 0 (map k files)))
+         sum-t (fn [k] (reduce + 0 (map k test-files)))
+         legacy-effect-maps (sum-f :legacy-effect-maps)
          effect-executors (vec (mapcat :effect-executors files))
-         total-atoms (reduce + 0 (map :atom-count files))
+         total-atoms (sum-f :atom-count)
          crypto-atoms (reduce + 0 (map :atom-count
-                                       (filter #(contains? #{"src/bitecho/crypto.cljc"
-                                                             "src/bitecho/crypto/sealed.cljc"}
-                                                           (:path %))
-                                               files)))
+                                       (filter #(#{"src/bitecho/crypto.cljc" "src/bitecho/crypto/sealed.cljc"} (:path %)) files)))
          shell-atoms (- total-atoms crypto-atoms)
-         economy-atoms (reduce + 0 (map :atom-count
-                                        (filter #(str/starts-with? (:path %) "src/bitecho/economy/")
-                                                files)))
-         volatile-count (reduce + 0 (map :volatile-count files))
+         economy-atoms (reduce + 0 (map :atom-count (filter #(str/starts-with? (:path %) "src/bitecho/economy/") files)))
+         volatile-count (sum-f :volatile-count)
          ;; P9-P11
          kernel-purity-violations (vec (mapcat :kernel-purity-violations files))
          defn-file-map (reduce (fn [acc {:keys [path defns]}]
                                  (reduce (fn [m n] (update m n (fnil conj #{}) path)) acc defns))
                                {}
                                files)
-         dup-defn-raw-ge3 (->> defn-file-map
-                               (filter #(>= (count (val %)) 3))
-                               (map key)
-                               sort
-                               vec)
-         dup-defn-filtered-ge3 (->> dup-defn-raw-ge3
-                                    (remove duplicate-defn-allowlist)
-                                    vec)
-         diag-update-ins (reduce + 0 (map :diag-update-ins files))
+         dup-defn-raw-ge3 (->> defn-file-map (filter #(>= (count (val %)) 3)) (map key) sort vec)
+         dup-defn-filtered-ge3 (vec (remove duplicate-defn-allowlist dup-defn-raw-ge3))
+         diag-update-ins (sum-f :diag-update-ins)
          silent-diagnose-sinks (vec (mapcat :silent-diagnose-sinks files))
          wrap-missing-opts (vec (mapcat :wrap-agent-event-missing-opts files))
          v1-sniffers (vec (mapcat :v1-sniffers files))
          ;; B1 & B2: Static BFS :require graph over src/
          src-ns-files (filter #(and (str/starts-with? (:path %) "src/") (:ns-sym %)) files)
          known-nses (set (map :ns-sym src-ns-files))
-         ns-graph (into {}
-                        (map (fn [{:keys [ns-sym requires]}]
-                               [ns-sym (set (filter known-nses requires))])
-                             src-ns-files))
+         ns-graph (into {} (map (fn [{:keys [ns-sym requires]}] [ns-sym (set (filter known-nses requires))])) src-ns-files)
          reach-browser (reachable-namespaces ns-graph 'bitecho.browser-main)
          reach-node-light (reachable-namespaces ns-graph 'bitecho.node-main)
          reach-node-full (reachable-namespaces ns-graph 'bitecho.full-node-main)
          reach-jvm-light (reachable-namespaces ns-graph 'bitecho.shell.light-node)
-         forbid-browser (vec (sort (filter light-forbidden-nses reach-browser)))
-         forbid-node-light (vec (sort (filter light-forbidden-nses reach-node-light)))
-         forbid-node-full (vec (sort (filter full-node-forbidden-ns? reach-node-full)))
-         forbid-jvm-light (vec (sort (filter light-forbidden-nses reach-jvm-light)))
          ;; T1-T4: Test-tree metrics
-         test-file-count (count test-files)
-         test-sexprs (reduce + 0 (map :sexprs test-files))
-         test-prod-ratio (/ (double test-sexprs) (max 1 total-e))
-         historical-test-files (count (filter :historical? test-files))
-         test-slurp-calls (reduce + 0 (map :slurp-calls test-files))
-         test-private-var-pokes (reduce + 0 (map :private-var-pokes test-files))
-         deftest-count (reduce + 0 (map :deftest-count test-files))
-         defspec-count (reduce + 0 (map :defspec-count test-files))
-         defspec-share (/ (double defspec-count) (max 1 (+ deftest-count defspec-count)))
-         all-test-kws (reduce into #{} (map :keywords test-files))
-         untested-capabilities (vec (sort (remove all-test-kws cap-keys)))]
+         test-sexprs (sum-t :sexprs)
+         deftest-count (sum-t :deftest-count)
+         defspec-count (sum-t :defspec-count)
+         all-test-kws (reduce into #{} (map :keywords test-files))]
      {:file-count (count files)
       :ns-count ns-cnt
       :total-sexprs total-e
@@ -817,11 +785,9 @@
       :heaviest (select-keys heaviest [:path :sexprs :cljc? :ns?])
       :under-referenced-capabilities under-referenced
       :resurrected-dead-defs (vec (sort (filter all-defined deleted-zero-caller-defs)))
-      ;; P4
       :shell-total-sexprs shell-total-e
       :shell-by-target shell-by-target
       :shell-other-sexprs shell-other-e
-      ;; P5-P8
       :legacy-effect-maps legacy-effect-maps
       :effect-executor-count (count effect-executors)
       :effect-executors effect-executors
@@ -830,7 +796,6 @@
       :shell-atoms shell-atoms
       :economy-atoms economy-atoms
       :volatile-count volatile-count
-      ;; P9-P11
       :kernel-purity-violation-count (count kernel-purity-violations)
       :kernel-purity-violations kernel-purity-violations
       :duplicate-defn-raw-count (count dup-defn-raw-ge3)
@@ -838,79 +803,73 @@
       :diag-update-ins diag-update-ins
       :silent-diagnose-sinks silent-diagnose-sinks
       :wrap-agent-event-missing-opts wrap-missing-opts
-      ;; W1
       :v1-sniffer-count (count v1-sniffers)
       :v1-sniffers v1-sniffers
-      ;; B1 & B2
-      :reachable-ns-counts {:browser (count reach-browser)
-                            :node-light (count reach-node-light)
-                            :node-full (count reach-node-full)
-                            :jvm-light (count reach-jvm-light)}
-      :forbidden-ns-hits {:browser forbid-browser
-                          :node-light forbid-node-light
-                          :node-full forbid-node-full
-                          :jvm-light forbid-jvm-light}
-      ;; T1-T4
-      :test-file-count test-file-count
+      :reachable-ns-counts {:browser (count reach-browser) :node-light (count reach-node-light)
+                            :node-full (count reach-node-full) :jvm-light (count reach-jvm-light)}
+      :forbidden-ns-hits {:browser (vec (sort (filter light-forbidden-nses reach-browser)))
+                          :node-light (vec (sort (filter light-forbidden-nses reach-node-light)))
+                          :node-full (vec (sort (filter full-node-forbidden-ns? reach-node-full)))
+                          :jvm-light (vec (sort (filter light-forbidden-nses reach-jvm-light)))}
+      :test-file-count (count test-files)
       :test-sexprs test-sexprs
-      :test-prod-sexpr-ratio test-prod-ratio
-      :historical-test-files historical-test-files
-      :test-slurp-calls test-slurp-calls
-      :test-private-var-pokes test-private-var-pokes
+      :test-prod-sexpr-ratio (/ (double test-sexprs) (max 1 total-e))
+      :historical-test-files (count (filter :historical? test-files))
+      :test-slurp-calls (sum-t :slurp-calls)
+      :test-private-var-pokes (sum-t :private-var-pokes)
       :deftest-count deftest-count
       :defspec-count defspec-count
-      :defspec-share defspec-share
-      :untested-capabilities untested-capabilities})))
+      :defspec-share (/ (double defspec-count) (max 1 (+ deftest-count defspec-count)))
+      :untested-capabilities (vec (sort (remove all-test-kws cap-keys)))})))
 
 (defn distance-to-target-report
   "Pure helper comparing measured Ratchet v2 `metrics` against `ratchets` ceilings and
    BIP-060 §2 `targets` trajectory. Returns a structured report with per-metric deltas."
   [metrics]
-  (let [specs
-        [[:total-sexprs :<= (:total-sexprs metrics) (:max-total-sexprs ratchets) (:max-total-sexprs targets)]
-         [:ns-count :<= (:ns-count metrics) (:max-namespaces ratchets) (:max-namespaces targets)]
-         [:max-ns-sexprs :<= (get-in metrics [:heaviest :sexprs] 0) (:max-ns-sexprs ratchets) (:max-ns-sexprs targets)]
-         [:cljc-share :>= (:cljc-share metrics) (:min-cljc-share ratchets) (:min-cljc-share targets)]
-         [:shell-total-sexprs :<= (:shell-total-sexprs metrics) (:max-shell-total-sexprs ratchets) (:max-shell-total-sexprs targets)]
-         [:shell-browser-sexprs :<= (get-in metrics [:shell-by-target :browser]) (:max-shell-browser-sexprs ratchets) (:max-shell-browser-sexprs targets)]
-         [:shell-node-light-sexprs :<= (get-in metrics [:shell-by-target :node-light]) (:max-shell-node-light-sexprs ratchets) (:max-shell-node-light-sexprs targets)]
-         [:shell-jvm-light-sexprs :<= (get-in metrics [:shell-by-target :jvm-light]) (:max-shell-jvm-light-sexprs ratchets) (:max-shell-jvm-light-sexprs targets)]
-         [:shell-node-full-sexprs :<= (get-in metrics [:shell-by-target :node-full]) (:max-shell-node-full-sexprs ratchets) (:max-shell-node-full-sexprs targets)]
-         [:shell-jvm-full-sexprs :<= (get-in metrics [:shell-by-target :jvm-full]) (:max-shell-jvm-full-sexprs ratchets) (:max-shell-jvm-full-sexprs targets)]
-         [:legacy-effect-maps :<= (:legacy-effect-maps metrics) (:max-legacy-effect-maps ratchets) (:max-legacy-effect-maps targets)]
-         [:effect-executor-count :<= (:effect-executor-count metrics) (:max-effect-executors ratchets) (:max-effect-executors targets)]
-         [:shell-atoms :<= (:shell-atoms metrics) (:max-shell-atoms ratchets) (:max-shell-atoms targets)]
-         [:economy-atoms :<= (:economy-atoms metrics) (:max-economy-atoms ratchets) (:max-economy-atoms targets)]
-         [:volatile-count :<= (:volatile-count metrics) (:max-volatiles ratchets) (:max-volatiles targets)]
-         [:kernel-purity-violations :<= (:kernel-purity-violation-count metrics) (:max-kernel-purity-violations ratchets) (:max-kernel-purity-violations targets)]
-         [:duplicate-defn-count :<= (:duplicate-defn-count metrics) (:max-duplicate-defn-names ratchets) (:max-duplicate-defn-names targets)]
-         [:diag-update-ins :<= (:diag-update-ins metrics) (:max-diag-update-ins ratchets) (:max-diag-update-ins targets)]
-         [:reachable-browser :<= (get-in metrics [:reachable-ns-counts :browser]) (:max-reachable-browser ratchets) (:max-reachable-browser targets)]
-         [:reachable-node-light :<= (get-in metrics [:reachable-ns-counts :node-light]) (:max-reachable-node-light ratchets) (:max-reachable-node-light targets)]
-         [:reachable-node-full :<= (get-in metrics [:reachable-ns-counts :node-full]) (:max-reachable-node-full ratchets) (:max-reachable-node-full targets)]
-         [:reachable-jvm-light :<= (get-in metrics [:reachable-ns-counts :jvm-light]) (:max-reachable-jvm-light ratchets) (:max-reachable-jvm-light targets)]
-         [:forbidden-browser :<= (count (get-in metrics [:forbidden-ns-hits :browser])) (:max-forbidden-browser ratchets) (:max-forbidden-browser targets)]
-         [:forbidden-node-light :<= (count (get-in metrics [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets) (:max-forbidden-node-light targets)]
-         [:forbidden-node-full :<= (count (get-in metrics [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets) (:max-forbidden-node-full targets)]
-         [:forbidden-jvm-light :<= (count (get-in metrics [:forbidden-ns-hits :jvm-light])) (:max-forbidden-jvm-light ratchets) (:max-forbidden-jvm-light targets)]
-         [:v1-sniffer-count :<= (:v1-sniffer-count metrics) (:max-v1-sniffers ratchets) (:max-v1-sniffers targets)]
-         [:test-file-count :<= (:test-file-count metrics) (:max-test-files ratchets) (:max-test-files targets)]
-         [:test-prod-sexpr-ratio :<= (:test-prod-sexpr-ratio metrics) (:max-test-prod-sexpr-ratio ratchets) (:max-test-prod-sexpr-ratio targets)]
-         [:historical-test-files :<= (:historical-test-files metrics) (:max-historical-test-files ratchets) (:max-historical-test-files targets)]
-         [:test-slurp-calls :<= (:test-slurp-calls metrics) (:max-test-slurp-calls ratchets) (:max-test-slurp-calls targets)]
-         [:test-private-var-pokes :<= (:test-private-var-pokes metrics) (:max-test-private-var-pokes ratchets) (:max-test-private-var-pokes targets)]
-         [:defspec-share :>= (:defspec-share metrics) (:min-defspec-share ratchets) (:min-defspec-share targets)]]
-        rows (mapv (fn [[k dir cur ceil tgt]]
-                     (let [at-target? (if (= dir :<=) (<= cur tgt) (>= cur tgt))
-                           delta (if (= dir :<=) (- cur tgt) (- tgt cur))]
-                       {:metric k
-                        :direction dir
-                        :current cur
-                        :ceiling ceil
-                        :target tgt
-                        :delta delta
-                        :at-target? at-target?}))
-                   specs)]
+  (let [sbt (:shell-by-target metrics)
+        rnc (:reachable-ns-counts metrics)
+        fnh (:forbidden-ns-hits metrics)
+        specs
+        [:total-sexprs :<= (:total-sexprs metrics) :max-total-sexprs
+         :ns-count :<= (:ns-count metrics) :max-namespaces
+         :max-ns-sexprs :<= (get-in metrics [:heaviest :sexprs] 0) :max-ns-sexprs
+         :cljc-share :>= (:cljc-share metrics) :min-cljc-share
+         :shell-total-sexprs :<= (:shell-total-sexprs metrics) :max-shell-total-sexprs
+         :shell-browser-sexprs :<= (:browser sbt) :max-shell-browser-sexprs
+         :shell-node-light-sexprs :<= (:node-light sbt) :max-shell-node-light-sexprs
+         :shell-jvm-light-sexprs :<= (:jvm-light sbt) :max-shell-jvm-light-sexprs
+         :shell-node-full-sexprs :<= (:node-full sbt) :max-shell-node-full-sexprs
+         :shell-jvm-full-sexprs :<= (:jvm-full sbt) :max-shell-jvm-full-sexprs
+         :legacy-effect-maps :<= (:legacy-effect-maps metrics) :max-legacy-effect-maps
+         :effect-executor-count :<= (:effect-executor-count metrics) :max-effect-executors
+         :shell-atoms :<= (:shell-atoms metrics) :max-shell-atoms
+         :economy-atoms :<= (:economy-atoms metrics) :max-economy-atoms
+         :volatile-count :<= (:volatile-count metrics) :max-volatiles
+         :kernel-purity-violations :<= (:kernel-purity-violation-count metrics) :max-kernel-purity-violations
+         :duplicate-defn-count :<= (:duplicate-defn-count metrics) :max-duplicate-defn-names
+         :diag-update-ins :<= (:diag-update-ins metrics) :max-diag-update-ins
+         :reachable-browser :<= (:browser rnc) :max-reachable-browser
+         :reachable-node-light :<= (:node-light rnc) :max-reachable-node-light
+         :reachable-node-full :<= (:node-full rnc) :max-reachable-node-full
+         :reachable-jvm-light :<= (:jvm-light rnc) :max-reachable-jvm-light
+         :forbidden-browser :<= (count (:browser fnh)) :max-forbidden-browser
+         :forbidden-node-light :<= (count (:node-light fnh)) :max-forbidden-node-light
+         :forbidden-node-full :<= (count (:node-full fnh)) :max-forbidden-node-full
+         :forbidden-jvm-light :<= (count (:jvm-light fnh)) :max-forbidden-jvm-light
+         :v1-sniffer-count :<= (:v1-sniffer-count metrics) :max-v1-sniffers
+         :test-file-count :<= (:test-file-count metrics) :max-test-files
+         :test-prod-sexpr-ratio :<= (:test-prod-sexpr-ratio metrics) :max-test-prod-sexpr-ratio
+         :historical-test-files :<= (:historical-test-files metrics) :max-historical-test-files
+         :test-slurp-calls :<= (:test-slurp-calls metrics) :max-test-slurp-calls
+         :test-private-var-pokes :<= (:test-private-var-pokes metrics) :max-test-private-var-pokes
+         :defspec-share :>= (:defspec-share metrics) :min-defspec-share]
+        rows (mapv (fn [[k dir cur ck]]
+                     (let [ceil (get ratchets ck)
+                           tgt (get targets ck)
+                           at-target? (if (= dir :<=) (<= cur tgt) (>= cur tgt))]
+                       {:metric k :direction dir :current cur :ceiling ceil :target tgt
+                        :delta (if (= dir :<=) (- cur tgt) (- tgt cur)) :at-target? at-target?}))
+                   (partition 4 specs))]
     {:total-metrics (count rows)
      :at-target-count (count (filter :at-target? rows))
      :remaining-count (count (remove :at-target? rows))
@@ -1043,22 +1002,14 @@
                        (empty? (scan "src/bitecho/s.cljc" "(defn ok [x] {:v 2})"))
                        (empty? (scan "src/bitecho/fressian.cljc" "(def o default-v1-compat-decode-opts)"))))))
 
-(defspec ^{:fast true
-           :doc "BIP-060 T4: :cap/invoke verb preserves state and emits canonical :fx/emit :cap/invoked effect."}
+(defspec ^{:fast true :doc "BIP-060 T4: :cap/invoke verb preserves state and emits canonical :fx/emit :cap/invoked effect."}
   prop-cap-invoke-verb-telemetry-invariant 30
   (prop/for-all [cap-id (gen/not-empty gen/string-alphanumeric)
                  target (gen/not-empty gen/string-alphanumeric)]
                 (let [st {:durable {:epoch 1} :ephemeral {}}
-                      [next-st fx] (kernel/apply-verb st {:op :cap/invoke
-                                                          :cap-id cap-id
-                                                          :target target})]
-                  (and (= st next-st)
-                       (= 1 (count fx))
-                       (= :fx/emit (:fx/type (first fx)))
-                       (= :emit-event (:op (first fx)))
-                       (= :cap/invoked (get-in (first fx) [:event :type]))
-                       (= cap-id (get-in (first fx) [:event :cap-id]))
-                       (= target (get-in (first fx) [:event :target]))))))
+                      [next-st [fx0 :as fx]] (kernel/apply-verb st {:op :cap/invoke :cap-id cap-id :target target})]
+                  (= [st 1 :fx/emit :emit-event {:type :cap/invoked :cap-id cap-id :target target}]
+                     [next-st (count fx) (:fx/type fx0) (:op fx0) (select-keys (:event fx0) [:type :cap-id :target])]))))
 
 (defspec ^{:fast true
            :doc "BIP-069 B2: jvm-light forbidden-ns gate detects any transitive forbidden server/economy/consensus require from bitecho.shell.light-node."}
@@ -1079,112 +1030,25 @@
 ;; =============================================================================
 
 (deftest ^:fast homoiconic-compression-ratchet-test
-  (let [m (compute-ratchet-metrics)]
-    (testing "P1-P3: Production AST size, .cljc leverage, live capability anchor, and monolith ceilings"
-      (is (>= (:capability-count m) (:min-live-capabilities ratchets))
-          (str "Expected >= " (:min-live-capabilities ratchets) " verified capabilities, got " (pr-str (:capability-count m))))
-      (is (empty? (:under-referenced-capabilities m))
-          (str "Unused capability registry keys cannot dilute rho_cap: "
-               (pr-str (:under-referenced-capabilities m))))
-      (is (<= (:ns-count m) (:max-namespaces ratchets))
-          (str "Production namespace ceiling exceeded: " (pr-str (select-keys m [:ns-count :file-count]))))
-      (is (<= (:total-sexprs m) (:max-total-sexprs ratchets))
-          (str "Total production s-expr ceiling exceeded: " (pr-str (select-keys m [:total-sexprs :file-count]))))
-      (is (<= (:sexprs-per-cap m) (:max-sexprs-per-cap ratchets))
-          (str "AST cost per capability (rho_cap) regressed: "
-               (pr-str (select-keys m [:total-sexprs :capability-count :sexprs-per-cap]))))
-      (is (>= (:cljc-share m) (:min-cljc-share ratchets))
-          (str "Portable .cljc leverage floor regressed: "
-               (pr-str (select-keys m [:cljc-sexprs :total-sexprs :cljc-share]))))
-      (is (<= (get-in m [:heaviest :sexprs] 0) (:max-ns-sexprs ratchets))
-          (str "Single-namespace monolith ceiling exceeded: " (pr-str (:heaviest m))))
-      (is (empty? (:resurrected-dead-defs m))
-          (str "Wave 38+ deleted 0-caller definitions must not be resurrected: "
-               (pr-str (:resurrected-dead-defs m)))))
-
-    (testing "P4: Per-target shell s-exprs (blocks shell-relocation gaming)"
-      (is (<= (:shell-total-sexprs m) (:max-shell-total-sexprs ratchets))
-          (str "Total shell s-exprs exceeded: " (:shell-total-sexprs m)))
-      (is (<= (get-in m [:shell-by-target :browser]) (:max-shell-browser-sexprs ratchets))
-          (str "Browser shell s-exprs exceeded: " (get-in m [:shell-by-target :browser])))
-      (is (<= (get-in m [:shell-by-target :node-light]) (:max-shell-node-light-sexprs ratchets))
-          (str "Node-light shell s-exprs exceeded: " (get-in m [:shell-by-target :node-light])))
-      (is (<= (get-in m [:shell-by-target :jvm-light]) (:max-shell-jvm-light-sexprs ratchets))
-          (str "JVM-light shell s-exprs exceeded: " (get-in m [:shell-by-target :jvm-light])))
-      (is (<= (get-in m [:shell-by-target :node-full]) (:max-shell-node-full-sexprs ratchets))
-          (str "Node-full shell s-exprs exceeded: " (get-in m [:shell-by-target :node-full])))
-      (is (<= (get-in m [:shell-by-target :jvm-full]) (:max-shell-jvm-full-sexprs ratchets))
-          (str "JVM-full shell s-exprs exceeded: " (get-in m [:shell-by-target :jvm-full]))))
-
-    (testing "P5-P8: Legacy {:effect :...}, effect executors, atoms split, and volatile! ceilings"
-      (is (<= (:legacy-effect-maps m) (:max-legacy-effect-maps ratchets))
-          (str "Legacy {:effect :...} map literal ceiling exceeded: " (:legacy-effect-maps m)))
-      (is (<= (:effect-executor-count m) (:max-effect-executors ratchets))
-          (str "Effect executor definition ceiling exceeded: " (pr-str (:effect-executors m))))
-      (is (<= (:total-atoms m) (:max-total-atoms ratchets))
-          (str "Total src/bitecho/ atom ceiling exceeded: " (:total-atoms m)))
-      (is (<= (:crypto-atoms m) (:max-crypto-atoms ratchets))
-          (str "Crypto cache atom ceiling exceeded: " (:crypto-atoms m)))
-      (is (<= (:shell-atoms m) (:max-shell-atoms ratchets))
-          (str "Non-crypto/shell atom ceiling exceeded: " (:shell-atoms m)))
-      (is (<= (:economy-atoms m) (:max-economy-atoms ratchets))
-          (str "Pure economy/ atom ceiling exceeded: " (:economy-atoms m)))
-      (is (<= (:volatile-count m) (:max-volatiles ratchets))
-          (str "src/bitecho/ volatile! ceiling exceeded: " (:volatile-count m))))
-
-    (testing "P9-P11: Kernel Sans-IO purity, duplicate defns >= 3x, and consolidated Rule-5 hygiene"
-      (is (<= (:kernel-purity-violation-count m) (:max-kernel-purity-violations ratchets))
-          (str "Kernel Sans-IO purity violations exceeded: " (pr-str (:kernel-purity-violations m))))
-      (is (<= (:duplicate-defn-count m) (:max-duplicate-defn-names ratchets))
-          (str "Non-allowlisted duplicate defn/defn- names (>=3x) exceeded: " (:duplicate-defn-count m)))
-      (is (<= (:diag-update-ins m) (:max-diag-update-ins ratchets))
-          (str "update-in :diagnostics ceiling exceeded: " (:diag-update-ins m)))
-      (is (<= (count (:silent-diagnose-sinks m)) (:max-silent-diagnose-sinks ratchets))
-          (str "Silent (constantly nil) diagnose sinks found: " (pr-str (:silent-diagnose-sinks m))))
-      (is (<= (count (:wrap-agent-event-missing-opts m)) (:max-wrap-agent-event-missing-opts ratchets))
-          (str "N8 hub wrap-agent-event calls omitting opts: " (pr-str (:wrap-agent-event-missing-opts m)))))
-
-    (testing "B1 & B2: Static BFS :require reachability and forbidden cross-role namespaces"
-      (is (<= (get-in m [:reachable-ns-counts :browser]) (:max-reachable-browser ratchets))
-          (str "browser-main reachable ns exceeded: " (get-in m [:reachable-ns-counts :browser])))
-      (is (<= (get-in m [:reachable-ns-counts :node-light]) (:max-reachable-node-light ratchets))
-          (str "node-main reachable ns exceeded: " (get-in m [:reachable-ns-counts :node-light])))
-      (is (<= (get-in m [:reachable-ns-counts :node-full]) (:max-reachable-node-full ratchets))
-          (str "full-node-main reachable ns exceeded: " (get-in m [:reachable-ns-counts :node-full])))
-      (is (<= (get-in m [:reachable-ns-counts :jvm-light]) (:max-reachable-jvm-light ratchets))
-          (str "shell.light-node reachable ns exceeded: " (get-in m [:reachable-ns-counts :jvm-light])))
-      (is (<= (count (get-in m [:forbidden-ns-hits :browser])) (:max-forbidden-browser ratchets))
-          (str "browser-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :browser]))))
-      (is (<= (count (get-in m [:forbidden-ns-hits :node-light])) (:max-forbidden-node-light ratchets))
-          (str "node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-light]))))
-      (is (<= (count (get-in m [:forbidden-ns-hits :node-full])) (:max-forbidden-node-full ratchets))
-          (str "full-node-main forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :node-full]))))
-      (is (<= (count (get-in m [:forbidden-ns-hits :jvm-light])) (:max-forbidden-jvm-light ratchets))
-          (str "shell.light-node forbidden cross-role ns exceeded: " (pr-str (get-in m [:forbidden-ns-hits :jvm-light])))))
-
-    (testing "W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks"
-      (is (<= (:v1-sniffer-count m) (:max-v1-sniffers ratchets))
-          (str "W1 v1-sniffer-count exceeded: " (:v1-sniffer-count m) " hits: " (pr-str (:v1-sniffers m)))))
-
-    (testing "T1-T4: Test-tree ratchets and anti-gaming behavioral coverage floor"
-      (is (<= (:test-file-count m) (:max-test-files ratchets))
-          (str "Test file count ceiling exceeded: " (:test-file-count m)))
-      (is (<= (:test-sexprs m) (:max-test-sexprs ratchets))
-          (str "Test s-expr ceiling exceeded: " (:test-sexprs m)))
-      (is (<= (:test-prod-sexpr-ratio m) (:max-test-prod-sexpr-ratio ratchets))
-          (str "Test/prod s-expr ratio ceiling exceeded: " (:test-prod-sexpr-ratio m)))
-      (is (<= (:historical-test-files m) (:max-historical-test-files ratchets))
-          (str "New historical-named test files are banned (BIP-060 T2): " (:historical-test-files m)))
-      (is (<= (:test-slurp-calls m) (:max-test-slurp-calls ratchets))
-          (str "Test slurp call ceiling exceeded: " (:test-slurp-calls m)))
-      (is (<= (:test-private-var-pokes m) (:max-test-private-var-pokes ratchets))
-          (str "Test private-var poke ceiling exceeded: " (:test-private-var-pokes m)))
-      (is (>= (:defspec-share m) (:min-defspec-share ratchets))
-          (str "T4 anti-gaming defspec share floor regressed: "
-               (pr-str (select-keys m [:defspec-count :deftest-count :defspec-share]))))
-      (is (empty? (:untested-capabilities m))
-          (str "T4 anti-gaming floor: 100% of schema/verb-registry + envelope-v2-type-table keys must be referenced in test/: "
-               (pr-str (:untested-capabilities m)))))))
+  (let [m (compute-ratchet-metrics)
+        rows (:gaps (distance-to-target-report m))]
+    (testing "P1-P11, B1-B2, W1, T1-T4: Ratchet v2 ceilings & floors"
+      (doseq [{:keys [metric direction current ceiling]} rows]
+        (is (if (= direction :<=) (<= current ceiling) (>= current ceiling))
+            (str metric " (" current ") violated ceiling (" ceiling ")")))
+      (doseq [[k dir cur ck] [[:capability-count :>= (:capability-count m) :min-live-capabilities]
+                              [:sexprs-per-cap :<= (:sexprs-per-cap m) :max-sexprs-per-cap]
+                              [:total-atoms :<= (:total-atoms m) :max-total-atoms]
+                              [:crypto-atoms :<= (:crypto-atoms m) :max-crypto-atoms]
+                              [:silent-diagnose-sinks :<= (count (:silent-diagnose-sinks m)) :max-silent-diagnose-sinks]
+                              [:wrap-agent-event-missing-opts :<= (count (:wrap-agent-event-missing-opts m)) :max-wrap-agent-event-missing-opts]
+                              [:test-sexprs :<= (:test-sexprs m) :max-test-sexprs]]
+              :let [ceil (get ratchets ck)]]
+        (is (if (= dir :<=) (<= cur ceil) (>= cur ceil))
+            (str k " (" cur ") violated " ck " (" ceil ")")))
+      (is (empty? (:under-referenced-capabilities m)) (pr-str (:under-referenced-capabilities m)))
+      (is (empty? (:resurrected-dead-defs m)) (pr-str (:resurrected-dead-defs m)))
+      (is (empty? (:untested-capabilities m)) (pr-str (:untested-capabilities m))))))
 
 (deftest ^:aspirational homoiconic-compression-aspirational-target-report-test
   (testing "BIP-060 aspirational distance-to-target report (enforced only when BITECHO_ENFORCE_ASPIRATIONAL=1)"
