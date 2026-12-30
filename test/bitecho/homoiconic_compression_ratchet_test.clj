@@ -96,14 +96,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-068 Wave 2B)
-   :max-test-files 280
-   :max-test-sexprs 348381
-   :max-test-prod-sexpr-ratio 1.05862
-   :max-historical-test-files 166
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-071 Wave 1: -48 historical files, -8126 test s-exprs, +70 defspecs)
+   :max-test-files 244
+   :max-test-sexprs 340500
+   :max-test-prod-sexpr-ratio 1.03600
+   :max-historical-test-files 118
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.33687})
+   :min-defspec-share 0.37671})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

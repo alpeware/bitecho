@@ -20,6 +20,8 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -27,7 +29,10 @@
             [bitecho.hub.federation :as hub-fed]
             #?(:clj [bitecho.hub.wire-ingress :as hub-wire])
             [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.http :as http])
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
+            [bitecho.state-machine :as sm]
+            [bitecho.streamlet.core :as streamlet]
             [bitecho.test-env2-helpers :as env2-h]
             [bitecho.webauthn :as webauthn]
             #?(:clj [clojure.edn :as edn]
@@ -1402,3 +1407,158 @@
                  config/default-devnet-bootstrap-authorities bad-desc 270000 {:require-pqc-identity? true})]
         (is (false? (:ok? res)))
         (is (= :authority-pubkey-mismatch (:error res)))))))
+
+;; =============================================================================
+;; Graduated from crypto/principal_wave1c_test.cljc & crypto/principal_wave1d_test.cljc (BIP-071 Wave 1)
+;; =============================================================================
+
+(defn- corrupt-bech32m-checksum [s]
+  (let [last-ch (last s)
+        flip (if (= \q last-ch) \p \q)]
+    (str (subs s 0 (dec (count s))) flip)))
+
+(deftest principal-bech32m-checksum-n-plus-1-and-pqc-transfers-test
+  (testing "All N+1 sites enforce full Bech32m checksum and verify-principal-proof defaults :allow-v0? false"
+    (let [raw32 (bytes-from-seq (range 32))
+          good-pid (:principal-id (principal/derive-principal-id :ed25519 raw32))
+          bad-pid (corrupt-bech32m-checksum good-pid)
+          ed (crypto/generate-keypair)
+          v0-spki (fressian/bytes->hex (:public ed))
+          msg (fressian/utf8->bytes "v0-default-reject-test")
+          v0-proof {:principal-id v0-spki :signer-alg :ed25519 :signer-pk (:public ed) :sig (crypto/sign (:private ed) msg)}
+          default-res (principal/verify-principal-proof v0-spki msg v0-proof)
+          optin-res (principal/verify-principal-proof v0-spki msg v0-proof (pqc/default-mldsa65-provider) {:allow-v0? true})]
+      (is (true? (browser/allowed-persistence-key? good-pid)))
+      (is (false? (browser/allowed-persistence-key? bad-pid)))
+      (is (= (str "storage/" good-pid "/state-backup-v1") (backup/backup-pointer-path good-pid)))
+      (is (nil? (backup/backup-pointer-path bad-pid)))
+      (is (= good-pid (circle/normalize-spki-pubkey good-pid)))
+      (is (nil? (circle/normalize-spki-pubkey bad-pid)))
+      (is (= [good-pid] (circle/dedup-spki-pubkeys [good-pid bad-pid good-pid])))
+      (is (= 64 (count (circle/pubkey-cid good-pid))))
+      (is (true? (circle/valid-spki-pubkey? good-pid)))
+      (is (false? (circle/valid-spki-pubkey? bad-pid)))
+      (is (true? (data/valid-principal-or-spki? good-pid)))
+      (is (false? (data/valid-principal-or-spki? bad-pid)))
+      (is (= good-pid (subnet/normalize-principal-or-pubkey good-pid)))
+      (is (nil? (subnet/normalize-principal-or-pubkey bad-pid)))
+      (is (= good-pid (storage/normalize-capability-id good-pid)))
+      (is (nil? (storage/normalize-capability-id bad-pid)))
+      (is (true? (hub-common/valid-pubkey-hex? good-pid)))
+      (is (false? (hub-common/valid-pubkey-hex? bad-pid)))
+      (is (= good-pid (hub-common/normalize-pubkey-hex (str/upper-case good-pid))))
+      (is (false? (:ok? default-res)))
+      (is (= :legacy-v0-identity-rejected (get-in default-res [:diagnose :reason])))
+      (is (true? (:ok? optin-res)))
+      #?(:clj
+         (do
+           (is (true? (http/valid-pubkey-or-principal? good-pid)))
+           (is (true? (http/valid-pubkey-or-principal? (str/upper-case good-pid))))
+           (is (false? (http/valid-pubkey-or-principal? bad-pid)))))))
+
+  (testing "0x03 ML-DSA-65 & 0x04 2-of-3 multisig transfers, live state_machine :rotation-registry & :require-pqc-identity?"
+    (let [prov (pqc/default-mldsa65-provider)
+          ed (crypto/generate-keypair)
+          dsa1 (pqc/mldsa65-keygen prov)
+          dsa2 (pqc/mldsa65-keygen prov)
+          dsa3 (pqc/mldsa65-keygen prov)
+          _ (do (is (true? (:ok? dsa1))) (is (true? (:ok? dsa2))) (is (true? (:ok? dsa3))))
+          pid1 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa1)))
+          pid2 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa2)))
+          ms-built (principal/build-mldsa65-multisig-descriptor 2 [(:public-key dsa1) (:public-key dsa2) (:public-key dsa3)])
+          _ (is (true? (:ok? ms-built)))
+          ms-pid (:principal-id ms-built)
+          v0-id (fressian/bytes->hex (:public ed))
+          ledger0 {ms-pid (account/map->AccountState {:balance 1000000 :seq 0 :deps []})
+                   pid1 (account/map->AccountState {:balance 50000 :seq 0 :deps []})
+                   v0-id (account/map->AccountState {:balance 10000 :seq 0 :deps []})}
+          tx-out-unsigned {:sender ms-pid :receiver pid2 :amount 250000 :seq 1 :deps []}
+          tx-out-bytes (fressian/encode-canonical (into (sorted-map) tx-out-unsigned))
+          p1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1) :context :tx} tx-out-bytes prov))
+          p2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2) :context :tx} tx-out-bytes prov))
+          tx-out (assoc tx-out-unsigned :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor (:descriptor ms-built) :member-proofs [p1 p2]})
+          ledger1 (account/apply-transfer ledger0 tx-out)
+          tx-bad-quorum (assoc tx-out-unsigned :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor (:descriptor ms-built) :member-proofs [p1]})
+          tx-p1-unsigned {:sender pid1 :receiver pid2 :amount 1000 :seq 1 :deps []}
+          tx-p1-bytes (fressian/encode-canonical (into (sorted-map) tx-p1-unsigned))
+          p1-wrong-ctx (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1) :context :pointer} tx-p1-bytes prov))
+          p1-right-ctx (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1) :context :tx} tx-p1-bytes prov))
+          ledger2 (account/apply-transfer ledger1 (assoc tx-p1-unsigned :principal-proof p1-right-ctx))
+          rot-rec (:record (principal/sign-rotation-record
+                            {:prev-principal-id v0-id
+                             :prev-signer {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
+                             :new-principal-id pid1
+                             :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1)}
+                             :epoch 240100}
+                            prov))
+          st0 {:ledger {v0-id (account/map->AccountState {:balance 50000 :seq 0 :deps []})
+                        pid1 (account/map->AccountState {:balance 50000 :seq 0 :deps []})}
+               :rotation-registry (principal/init-rotation-registry)
+               :network-uri "devnet.bitecho.org"}
+          step-res (sm/handle-event st0 {:type :principal-rotate :record rot-rec :dsa-provider prov})
+          st1 (:state step-res)
+          opts (sm/transfer-validation-opts st1)
+          tx-v0-unsigned {:sender v0-id :receiver pid2 :amount 100 :seq 1 :deps []}
+          tx-v0 (assoc tx-v0-unsigned :signature (crypto/sign-canonical (:private ed) (into (sorted-map) tx-v0-unsigned)))
+          strict-opts (sm/transfer-validation-opts (assoc st0 :require-pqc-identity? true))
+          n1-opts (sm/transfer-validation-opts (assoc st0 :require-pqc-identity? false))]
+      (is (= 750000 (get-in ledger1 [ms-pid :balance])))
+      (is (= 250000 (get-in ledger1 [pid2 :balance])))
+      (is (= ledger0 (account/apply-transfer ledger0 tx-bad-quorum)))
+      (is (= ledger1 (account/apply-transfer ledger1 (assoc tx-p1-unsigned :principal-proof p1-wrong-ctx))))
+      (is (= 49000 (get-in ledger2 [pid1 :balance])))
+      (is (= 251000 (get-in ledger2 [pid2 :balance])))
+      (is (empty? (:commands step-res)))
+      (is (= pid1 (principal/resolve-authoritative-id (:rotation-registry st1) v0-id)))
+      (is (some? (:rotation-registry opts)))
+      (is (false? (account/validate-transfer (get-in st1 [:ledger v0-id]) tx-v0 opts)))
+      (is (= ledger0 (account/apply-transfer ledger0 tx-v0 opts)))
+      (is (true? (account/validate-transfer (get-in st0 [:ledger v0-id]) tx-v0 n1-opts)))
+      (is (false? (account/validate-transfer (get-in st0 [:ledger v0-id]) tx-v0 strict-opts)))
+      (is (= (:ledger st0) (account/apply-transfer (:ledger st0) tx-v0 strict-opts)))
+      (is (false? (:allow-v0? strict-opts)))
+      (is (true? (:allow-v0? n1-opts)))
+      (is (false? (:ok? (principal/normalize-id v0-id {:allow-v0? (:allow-v0? strict-opts)}))))))
+
+  (testing "streamlet/core pure ML-DSA-65 epoch :validator-keys votes, MTU gate, and 0x03/0x04 deploy audit records"
+    (let [prov (pqc/default-mldsa65-provider)
+          dsa1 (pqc/mldsa65-keygen prov)
+          dsa2 (pqc/mldsa65-keygen prov)
+          dsa3 (pqc/mldsa65-keygen prov)
+          _ (do (is (true? (:ok? dsa1))) (is (true? (:ok? dsa2))) (is (true? (:ok? dsa3))))
+          val-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa1)))
+          bad-pid (corrupt-bech32m-checksum val-pid)
+          kdesc {:alg :mldsa65 :pk-bytes (:public-key dsa1)}
+          b-hash "block-hash-wave1d-0001"
+          signed (streamlet/sign-vote-principal val-pid {:alg :mldsa65 :sk-bytes (:private-key dsa1)} (fressian/utf8->bytes b-hash) prov)
+          vote {:voter val-pid :block-hash b-hash :voter-signature (basalt/bytes->hex (:sig signed))}
+          st-vote {:validators [val-pid] :validator-keys {val-pid kdesc} :blocks {b-hash {:epoch 1}} :block-votes {} :notarized-blocks #{}}
+          mtu-check (pqc/check-phase2-frame-budget (pqc/phase2-mtu-budget {:quorum-sigs 6 :payload-bytes (* 6 (count val-pid)) :include-pubkeys? false})
+                                                   {:transport-class :authenticated})
+          ;; 0x03 single ML-DSA-65 deploy audit record
+          rec-03 (deploy/make-audit-record {:seq 1 :prev-hash deploy/genesis-prev-hash :epoch 240200 :timestamp-ms 2402000000 :event-type :code-switch :payload {:node-id "ns1" :stage :canary} :signer val-pid})
+          proof-03 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1) :context :pointer}
+                                                           (fressian/encode-canonical (deploy/canonical-audit-record-payload rec-03)) prov))
+          full-03 (assoc rec-03 :signature "principal-proof" :principal-proof proof-03)
+          ;; 0x04 2-of-3 multisig deploy audit record
+          ms-built (principal/build-mldsa65-multisig-descriptor 2 [(:public-key dsa1) (:public-key dsa2) (:public-key dsa3)])
+          ms-pid (:principal-id ms-built)
+          rec-04 (deploy/make-audit-record {:seq 1 :prev-hash deploy/genesis-prev-hash :epoch 240301 :timestamp-ms 2403010000 :event-type :code-switch :payload {:node-id "ns1" :stage :fleet} :signer ms-pid})
+          canon-04 (fressian/encode-canonical (deploy/canonical-audit-record-payload rec-04))
+          mp1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1) :context :pointer} canon-04 prov))
+          mp2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2) :context :pointer} canon-04 prov))
+          full-04 (assoc rec-04 :signature "principal-proof" :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor (:descriptor ms-built) :member-proofs [mp1 mp2]})]
+      (is (nil? (streamlet/normalize-validator-hex bad-pid)))
+      (is (= val-pid (streamlet/normalize-validator-hex val-pid)))
+      (is (= kdesc (streamlet/resolve-validator-key st-vote val-pid)))
+      (is (true? (:ok? signed)))
+      (is (true? (:ok? (streamlet/verify-vote-principal st-vote val-pid (fressian/utf8->bytes b-hash) (:sig signed) prov))))
+      (is (false? (:ok? (streamlet/verify-vote-principal st-vote val-pid (fressian/utf8->bytes "tampered") (:sig signed) prov))))
+      (is (true? (streamlet/verify-vote-signature vote kdesc {:dsa-provider prov})))
+      (is (true? (streamlet/verify-vote-signature vote nil {:validator-keys {val-pid kdesc} :dsa-provider prov})))
+      (is (false? (streamlet/verify-vote-signature (assoc vote :block-hash "tampered") kdesc {:dsa-provider prov})))
+      (is (true? (:ok? mtu-check)))
+      (is (contains? (:notarized-blocks (streamlet/accumulate-vote st-vote vote kdesc 1)) b-hash))
+      (is (true? (:valid? (deploy/verify-audit-record full-03 deploy/genesis-prev-hash))))
+      (is (false? (:valid? (deploy/verify-audit-record (assoc full-03 :epoch 240201) deploy/genesis-prev-hash))))
+      (is (true? (:valid? (deploy/verify-audit-record full-04 deploy/genesis-prev-hash)))))))

@@ -2,10 +2,15 @@
   "Tests for demand-gated treasury minting, 20/80 split, and Genesis Bootstrap custody."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
+            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
+            [bitecho.economy.burn :as burn]
             [bitecho.economy.treasury :as treasury]
+            [bitecho.fressian :as fressian]
+            [bitecho.state-machine :as sm]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -895,3 +900,337 @@
       (is (true? (:demand-gate-compliant? res)))
       (is (true? (:sla-healthy? res))))))
 
+;; =============================================================================
+;; Graduated from bip058_h2_h4_treasury_and_refund_test.cljc,
+;; bip058_w1_burn_and_recycle_test.cljc, and
+;; bip058_w2_active_duty_and_fee_controller_test.cljc (BIP-071 Wave 1)
+;; =============================================================================
+
+(defn- make-bme-keypair [label]
+  (let [seed (crypto/sha256 (fressian/utf8->bytes (str "bip058|" label)))
+        kp (crypto/pure-ed25519-keypair seed)]
+    {:pubkey (basalt/bytes->hex (:public kp))
+     :priv (:private kp)}))
+
+(defspec ^{:doc "calculate-demand-gated-mint is overflow-safe and exact up to 4.2e15 sub-unit scale."}
+  prop-demand-gated-mint-overflow-safe-exact 80
+  (prop/for-all [r (gen/choose 0 4200000000000000)
+                 k (gen/choose 0 10000)]
+                (let [eff-k (min treasury/max-k-bps k)
+                      out (treasury/calculate-demand-gated-mint r k)
+                      expected (+ (* (quot r 10000) eff-k)
+                                  (quot (* (rem r 10000) eff-k) 10000))]
+                  (and (>= out 0) (<= out r) (= out expected)))))
+
+(defspec ^{:doc "distribute-shares is permutation-invariant, integer-valued, dust-bounded, and overflow-safe."}
+  prop-distribute-shares-conservation-and-order-invariance 80
+  (prop/for-all [amt (gen/choose 0 1000000000000)
+                 weights (gen/map (gen/elements ["n1" "n2" "n3" "n4" "n5" "n6"])
+                                  (gen/choose 0 1000000000)
+                                  {:min-elements 1 :max-elements 6})]
+                (let [rev-weights (into (array-map) (reverse (seq weights)))
+                      s1 (treasury/distribute-shares amt weights)
+                      s2 (treasury/distribute-shares amt rev-weights)
+                      sum-s1 (reduce + 0 (vals s1))
+                      pos-n (count (filter pos? (vals weights)))]
+                  (and (= s1 s2)
+                       (every? integer? (vals s1))
+                       (<= sum-s1 amt)
+                       (if (pos? pos-n) (< (- amt sum-s1) pos-n) (zero? sum-s1))))))
+
+(defspec ^{:doc "ech->sub-units and sub-units->ech-floor round-trip exactly across [0, hard-cap] within JS MAX_SAFE_INTEGER."}
+  prop-sub-unit-roundtrip-and-safe-sum 100
+  (prop/for-all [a (gen/choose 0 treasury/hard-cap)
+                 b (gen/choose 0 treasury/hard-cap)]
+                (let [sa (treasury/ech->sub-units a)
+                      sb (treasury/ech->sub-units b)]
+                  (and (>= sa 0)
+                       (<= sa treasury/hard-cap-sub-units)
+                       (<= (+ sa sb) treasury/js-max-safe-integer)
+                       (= a (treasury/sub-units->ech-floor sa))
+                       (= b (treasury/sub-units->ech-floor sb))))))
+
+(defspec ^{:doc "recycle-floor-k-bps is bounded in [base, 9900], strictly < 10000, and monotonically non-increasing in S_circ."}
+  prop-recycle-floor-k-bps-monotonic-and-capped 100
+  (prop/for-all [s1 (gen/choose 0 treasury/hard-cap)
+                 s2 (gen/choose 0 treasury/hard-cap)
+                 base-k (gen/choose 0 9900)
+                 req-max-k (gen/choose 0 15000)]
+                (let [[lo hi] (if (<= s1 s2) [s1 s2] [s2 s1])
+                      opts {:base-k-bps base-k :recycle-max-k-bps req-max-k}
+                      k-lo (treasury/recycle-floor-k-bps lo opts)
+                      k-hi (treasury/recycle-floor-k-bps hi opts)
+                      eff-max (max base-k (min treasury/recycle-max-k-bps req-max-k))]
+                  (and (>= k-lo base-k)
+                       (<= k-lo treasury/recycle-max-k-bps)
+                       (<= k-lo eff-max)
+                       (< k-lo 10000)
+                       (>= k-hi base-k)
+                       (<= k-hi treasury/recycle-max-k-bps)
+                       (>= k-lo k-hi)))))
+
+(defspec ^{:doc "total-supply-ech >= circulating-supply-ech >= 0 and S_circ ignores custody & locked escrow balances."}
+  prop-circulating-supply-excludes-custody-and-escrows 80
+  (prop/for-all [cust-bal (gen/choose 0 18900000000)
+                 user-bal (gen/choose 0 10000000000)
+                 esc-locked (gen/choose 0 5000000000)
+                 esc-released (gen/choose 0 5000000000)]
+                (let [st {:ledger {"cust-1" {:balance cust-bal} "user-1" {:balance user-bal}}
+                          :cells {"e1" {:amount esc-locked :status :live}
+                                  "e2" {:amount esc-released :status :spent}}
+                          :custody-pubkeys #{"CUST-1"}}
+                      tot (treasury/total-supply-ech st)
+                      circ (treasury/circulating-supply-ech st)]
+                  (and (= tot (+ cust-bal user-bal esc-locked))
+                       (= circ user-bal)
+                       (>= circ 0)
+                       (<= circ tot)))))
+
+(defspec ^{:doc "Repeated burn-and-recycle epochs NEVER breach 42B hard cap and preserve exact mint accounting."}
+  prop-burn-and-recycle-never-breaches-hard-cap 80
+  (prop/for-all [init-supply (gen/choose 0 treasury/hard-cap)
+                 custody-frac (gen/choose 0 100)
+                 trailing-burn (gen/choose 0 5000000000)]
+                (let [cust-bal (quot (* init-supply custody-frac) 100)
+                      circ-bal (- init-supply cust-bal)
+                      ledger {"cust" (account/map->AccountState {:balance cust-bal :seq 0 :deps []})
+                              "user" (account/map->AccountState {:balance circ-bal :seq 0 :deps []})}
+                      res (treasury/process-treasury-epoch
+                           {:emission-mode :burn-and-recycle
+                            :trailing-burns [trailing-burn]
+                            :n-epochs 1
+                            :ledger ledger
+                            :custody-pubkeys #{"cust"}
+                            :validators ["v1"]
+                            :mesh-nodes ["m1"]})
+                      next-supply (+ init-supply (:actual-minted res))]
+                  (and (<= (:effective-k-bps res) treasury/recycle-max-k-bps)
+                       (<= next-supply treasury/hard-cap)
+                       (<= (:actual-minted res) (:epoch-mint res))
+                       (= (:epoch-mint res) (+ (:actual-minted res) (:mint-dust res) (:unclaimed-mint res)))))))
+
+(defspec ^{:doc "integer-sqrt satisfies exact floor bounds r^2 <= n < (r+1)^2 up to 4.2e15 sub-unit scale."}
+  prop-integer-sqrt-exact-bounds 100
+  (prop/for-all [n (gen/one-of [(gen/choose 0 1000)
+                                (gen/choose 1000000 1000000000000)
+                                (gen/choose 4199999000000000 treasury/hard-cap-sub-units)])]
+                (let [r (treasury/integer-sqrt n)
+                      r1 (inc r)]
+                  #?(:clj (let [bn (bigint n) br (bigint r) br1 (bigint r1)]
+                            (and (<= (* br br) bn) (< bn (* br1 br1))))
+                     :cljs (let [bn (js/BigInt (js/Math.trunc n))
+                                 br (js/BigInt (js/Math.trunc r))
+                                 br1 (js/BigInt (js/Math.trunc r1))]
+                             (and (boolean (js* "(~{} * ~{}) <= ~{}" br br bn))
+                                  (boolean (js* "~{} < (~{} * ~{})" bn br1 br1))))))))
+
+(defspec ^{:doc "Active-duty distribution is permutation-invariant, enforces share <= 33%, excludes zero work, and conserves M when active >= 4."}
+  prop-active-duty-distribution-conservation-cap-and-permutation 80
+  (prop/for-all [amt (gen/one-of [(gen/choose 0 50000) (gen/choose 1000000 1000000000000)])
+                 works (gen/vector (gen/choose 0 100000000000) 1 8)]
+                (let [entries (map-indexed (fn [idx w] [(str "node-" idx) w]) works)
+                      r1 (treasury/distribute-active-duty-shares amt (into (array-map) entries))
+                      r2 (treasury/distribute-active-duty-shares amt (into (array-map) (reverse entries)))
+                      active-cnt (count (filter pos? works))
+                      cap (quot (* amt treasury/active-duty-s-max-bps) 10000)
+                      total-alloc (reduce + 0 (vals r1))]
+                  (and (= r1 r2)
+                       (every? integer? (vals r1))
+                       (every? pos? (vals r1))
+                       (every? #(<= % cap) (vals r1))
+                       (<= total-alloc amt)
+                       (if (zero? active-cnt)
+                         (empty? r1)
+                         (if (>= (* active-cnt cap) amt)
+                           (= total-alloc amt)
+                           (= total-alloc (* active-cnt cap))))))))
+
+(defspec ^{:doc "EIP-1559 controller obeys exact deadband hold, bounded relative step <= max-step-bps, and [min..max] clamping."}
+  prop-eip1559-controller-deadband-step-and-bounds 80
+  (prop/for-all [cur-scale (gen/choose treasury/min-fee-scale-bps treasury/max-fee-scale-bps)
+                 target (gen/choose 1000 1000000000)
+                 actual (gen/choose 0 2000000000)]
+                (let [res (treasury/step-fee-scale-controller {:fee-scale-bps cur-scale :target-burn target :actual-burn actual})
+                      low-th (quot (* target 9000) 10000)
+                      high-th (quot (* target 11000) 10000)
+                      next-sc (:fee-scale-bps res)
+                      max-delta (max 1 (quot (* cur-scale treasury/default-fee-max-step-bps) 10000))]
+                  (and (>= next-sc treasury/min-fee-scale-bps)
+                       (<= next-sc treasury/max-fee-scale-bps)
+                       (cond
+                         (and (>= actual low-th) (<= actual high-th))
+                         (and (= :hold (:action res)) (= next-sc cur-scale) (= 0 (:delta-bps res)))
+                         (> actual high-th)
+                         (and (= :lower (:action res)) (<= next-sc cur-scale) (<= (- cur-scale next-sc) max-delta))
+                         :else
+                         (and (= :raise (:action res)) (>= next-sc cur-scale) (<= (- next-sc cur-scale) max-delta)))))))
+
+(defspec ^{:doc "burn/scale-burn-amount is overflow-safe up to 4.2e15 sub-unit scale and preserves >= min-floor."}
+  prop-scale-burn-amount-bounds-and-conservation 80
+  (prop/for-all [[base-amt scale-bps]
+                 (gen/one-of
+                  [(gen/tuple (gen/choose 0 5000) (gen/choose 0 200000))
+                   (gen/tuple (gen/choose 100000 90000000000000) (gen/choose 0 200000))
+                   (gen/tuple (gen/choose 4199999000000000 treasury/hard-cap-sub-units) (gen/choose 0 20000))])]
+                (let [out (burn/scale-burn-amount base-amt scale-bps 1)
+                      clamped-sc (max burn/min-fee-scale-bps (min burn/max-fee-scale-bps scale-bps))
+                      expected #?(:clj (max 1N (quot (* (bigint base-amt) (bigint clamped-sc)) 10000N))
+                                  :cljs (let [bb (js/BigInt (js/Math.trunc base-amt))
+                                              bs (js/BigInt (js/Math.trunc clamped-sc))
+                                              tenk (js/BigInt 10000)
+                                              q (js/Number (js* "(~{} * ~{}) / ~{}" bb bs tenk))]
+                                          (max 1 q)))]
+                  (if (zero? base-amt)
+                    (zero? out)
+                    (and (integer? out) (>= out 1) (= out (long expected)))))))
+
+(deftest tokenomics-v3-burn-and-recycle-and-active-duty-test
+  (testing "Overflow-safe mint/distribute-shares & cross-subnet :refund-rollup-escrow exemption"
+    (is (= 2100000000000000 (treasury/calculate-demand-gated-mint 4200000000000000 5000)))
+    (is (= 1050000000000000 (treasury/calculate-demand-gated-mint 4200000000000000 2500)))
+    (is (= 420000000000 (treasury/calculate-demand-gated-mint 4200000000000000 1)))
+    (let [s (treasury/split-mint 4200000000000000 20)
+          s-a (treasury/distribute-shares 100000000000000 {"node-a" 1000000000000 "node-b" 3000000000000})
+          s-b (treasury/distribute-shares 100000000000000 (array-map "node-b" 3000000000000 "node-a" 1000000000000))]
+      (is (= [840000000000000 3360000000000000] [(:streamlet s) (:mesh s)]))
+      (is (= s-a s-b))
+      (is (= {"node-a" 25000000000000 "node-b" 75000000000000} s-a))
+      (is (= {"node-1" 25 "node-2" 75} (treasury/distribute-shares 100 {"node-1" 10.0 "node-2" 30.0}))))
+    (let [payer (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 "1"))))
+          op (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 "2"))))
+          cid-a (apply str (repeat 64 "a"))
+          root-state (assoc (sm/init-state [] "n1" (merge config/default-config
+                                                          {:subnet-id "devnet.bitecho.org"
+                                                           :genesis-ledger {payer {:balance 1000 :seq 0 :deps []}
+                                                                            op {:balance 0 :seq 0 :deps []}}}))
+                            :subnet-id "devnet.bitecho.org" :epoch 10)
+          st-locked (:state (sm/handle-event root-state {:type :lock-rollup-escrow :subnet-id "bitecho.org/dev" :genesis-cid cid-a :dac-id "dac-child-refund-001" :payer payer :operator op :asset-id :ECHO :cap 400 :expiry-epoch 15 :settlement-grace-epochs 2}))
+          st-refunded (:state (sm/handle-event (assoc st-locked :epoch 20) {:type :refund-rollup-escrow :subnet-id "bitecho.org/dev" :dac-id "dac-child-refund-001"}))
+          r-bcast (sm/handle-event root-state {:type :broadcast :subnet-id "bitecho.org/dev"})]
+      (is (= 600 (get-in st-locked [:ledger payer :balance])))
+      (is (zero? (get-in st-locked [:diagnostics :subnet-mismatch-dropped] 0)))
+      (is (zero? (get-in st-refunded [:diagnostics :subnet-mismatch-dropped] 0)))
+      (is (= 1000 (get-in st-refunded [:ledger payer :balance])))
+      (is (= 1 (get-in r-bcast [:state :diagnostics :subnet-mismatch-dropped])))))
+
+  (testing "Sub-unit constants, recycle-floor k(S_circ) pinned vectors, S_circ custody exclusion & burn-and-recycle mint"
+    (is (= [42000000000 100000 9007199254740991 4200000000000000]
+           [treasury/hard-cap treasury/sub-units-per-ech treasury/js-max-safe-integer treasury/hard-cap-sub-units]))
+    (is (<= (* 2 treasury/hard-cap-sub-units) treasury/js-max-safe-integer))
+    (is (= [0 0 100000 1] [(treasury/ech->sub-units -50) (treasury/sub-units->ech-floor -100000) (treasury/ech->sub-units 1) (treasury/sub-units->ech-floor 199999)]))
+    (is (= [5000 9900 3000000000 3000000000]
+           [treasury/recycle-base-k-bps treasury/recycle-max-k-bps treasury/default-recycle-floor-ech treasury/default-recycle-glide-band-ech]))
+    (is (= [5000 5000 5765 7450 9134 9900 9900 9900 9900]
+           (mapv #(treasury/recycle-floor-k-bps % {}) [18900000000 6000000000 5250000000 4500000000 3750000000 3000000000 1000000000 0 -100])))
+    (is (= 9900 (treasury/recycle-floor-k-bps 0 {:recycle-max-k-bps 10000})))
+    (is (= 9900 (treasury/recycle-floor-k-bps 0 {:recycle-max-k-bps 15000})))
+    (is (= 9900 (treasury/recycle-floor-k-bps 6000000000 {:base-k-bps 10000 :recycle-max-k-bps 10000})))
+    (let [sc-state {:ledger {"AABBCC01" (account/map->AccountState {:balance 4200000000 :seq 0 :deps []})
+                             "DDEEFF02" (account/map->AccountState {:balance 6300000000 :seq 0 :deps []})
+                             "11223344" (account/map->AccountState {:balance 3500000000 :seq 1 :deps []})
+                             "55667788" (account/map->AccountState {:balance 1000000000 :seq 2 :deps []})}
+                    :cells {"esc-1" {:cell-id "esc-1" :amount 500000000 :status :live}
+                            "esc-2" {:cell-id "esc-2" :amount 250000000 :status :spent}}
+                    :custody-pubkeys #{"aabbcc01" "DDEEFF02"}}
+          treasury-kp (make-bme-keypair "treasury-auth")
+          val-1 (make-bme-keypair "val-1")
+          mesh-1 (make-bme-keypair "mesh-1")
+          cust-1 (make-bme-keypair "cust-1")
+          ledger {(:pubkey cust-1) (account/map->AccountState {:balance 10000000000 :seq 0 :deps []})
+                  (:pubkey val-1) (account/map->AccountState {:balance 4500000000 :seq 0 :deps []})}
+          res (treasury/process-treasury-epoch {:emission-mode :burn-and-recycle :trailing-burns [1000000] :n-epochs 1 :total-minted 25000000000 :ledger ledger :custody-pubkeys #{(:pubkey cust-1)} :validators [(:pubkey val-1)] :mesh-nodes [(:pubkey mesh-1)]})
+          st1 (treasury/apply-epoch-mint {:treasury-pubkey (:pubkey treasury-kp) :config {:emission-mode :burn-and-recycle} :ledger ledger :total-minted 25000000000 :minted-epochs #{}}
+                                         {:epoch 42 :allocations (:all-mint-shares res) :epoch-gate (:epoch-mint res) :mint-dust (:mint-dust res) :signature (treasury/sign-epoch-mint (:priv treasury-kp) 42 (:all-mint-shares res) (:mint-dust res))})
+          st-near {:treasury-pubkey (:pubkey treasury-kp) :config {:emission-mode :burn-and-recycle}
+                   :ledger {(:pubkey val-1) (account/map->AccountState {:balance 41999500000 :seq 0 :deps []})}
+                   :cells {"e-cap" {:cell-id "e-cap" :amount 400000 :status :live}} :total-minted 0 :minted-epochs #{}}
+          st-rej (treasury/apply-epoch-mint st-near {:epoch 43 :allocations {(:pubkey mesh-1) 100001} :epoch-gate 200000 :mint-dust 0 :signature (treasury/sign-epoch-mint (:priv treasury-kp) 43 {(:pubkey mesh-1) 100001} 0)})
+          st-ok (treasury/apply-epoch-mint st-near {:epoch 44 :allocations {(:pubkey mesh-1) 100000} :epoch-gate 200000 :mint-dust 0 :signature (treasury/sign-epoch-mint (:priv treasury-kp) 44 {(:pubkey mesh-1) 100000} 0)})
+          res-legacy (treasury/process-treasury-epoch {:trailing-burns [1000000] :n-epochs 1 :k-bps 9900 :total-minted 23100000000 :validators [(:pubkey val-1)] :mesh-nodes [(:pubkey mesh-1)]})
+          snaps (vec (repeat 3 {:fin-epoch 10 :minted 25000000000 :supply 15000000000 :failed-rcpts 0 :k-bps 9900}))]
+      (is (= [15500000000 4500000000 4500000000 0 7450]
+             [(treasury/total-supply-ech sc-state) (treasury/circulating-supply-ech sc-state)
+              (treasury/circulating-supply-ech 15500000000 10500000000 500000000)
+              (treasury/circulating-supply-ech 1000 2000 500)
+              (treasury/recycle-floor-k-bps (treasury/circulating-supply-ech sc-state) {})]))
+      (is (= [:burn-and-recycle 14500000000 4500000000 7450 27500000000 745000 745000]
+             [(:emission-mode res) (:total-supply-ech res) (:circulating-supply-ech res) (:effective-k-bps res) (:conditional-reserve-ech res) (:epoch-mint res) (:actual-minted res)]))
+      (is (contains? (:minted-epochs st1) 42))
+      (is (= (+ 25000000000 745000) (:total-minted st1)))
+      (is (= (+ 14500000000 745000) (treasury/total-supply-ech st1)))
+      (is (= st-near st-rej))
+      (is (contains? (:minted-epochs st-ok) 44))
+      (is (= treasury/hard-cap (treasury/total-supply-ech st-ok)))
+      (is (= [0 500000] [(:epoch-mint res-legacy) (:demand-gate res-legacy)]))
+      (is (true? (:sla-healthy? (treasury/evaluate-treasury-sla snaps {:emission-mode :burn-and-recycle}))))
+      (is (false? (:sla-healthy? (treasury/evaluate-treasury-sla snaps))))))
+
+  (testing "integer-sqrt, concave active-duty 33% cap, EIP-1559 controller & burn/effective-signaling-burn-floor"
+    (is (= [0 0 0 1 1 1 2 2 3 3 4 9 10 64807406 64807406 64807406 64807407]
+           (mapv treasury/integer-sqrt [nil -100 0 1 2 3 4 8 9 15 16 99 100 treasury/hard-cap-sub-units 4199999872462836 4200000002063648 4200000002063649])))
+    (is (= [3300 10000 100 100000 500 1250 1000 168 8760]
+           [treasury/active-duty-s-max-bps treasury/default-fee-scale-bps treasury/min-fee-scale-bps treasury/max-fee-scale-bps treasury/default-fee-target-annual-bps treasury/default-fee-max-step-bps treasury/default-fee-deadband-bps treasury/default-trailing-burn-epochs treasury/default-epochs-per-year]))
+    (let [r-whale (treasury/distribute-active-duty-shares 10000 {"whale" 100000000 "n1" 100 "n2" 100 "n3" 100 "passive-zero" 0 "passive-neg" -50})
+          r-tie1 (treasury/distribute-active-duty-shares 10 (array-map "dd" 1 "bb" 1 "cc" 1 "aa" 1))
+          r-tie2 (treasury/distribute-active-duty-shares 10 (array-map "aa" 1 "cc" 1 "dd" 1 "bb" 1))
+          r-big (treasury/distribute-active-duty-shares 4000000000000000 {"a" treasury/hard-cap-sub-units "b" 400000000000000 "c" 100000000000000 "d" 25000000000000})]
+      (is (= {"whale" 3300 "n1" 2234 "n2" 2233 "n3" 2233} r-whale))
+      (is (= {"w1" 3300 "w2" 3300 "w3" 3300 "tiny" 100} (treasury/distribute-active-duty-shares 10000 {"w1" 100000000 "w2" 100000000 "w3" 100000000 "tiny" 1})))
+      (is (= r-tie1 r-tie2 {"aa" 3 "bb" 3 "cc" 2 "dd" 2}))
+      (is (= {"solo" 3300} (treasury/distribute-active-duty-shares 10000 {"solo" 10000} {:s-max-bps 9000})))
+      (is (= {"a" 3300 "b" 3300} (treasury/distribute-active-duty-shares 10000 {"a" 10000 "b" 10000})))
+      (is (= {"a" 3300 "b" 3300 "c" 3300} (treasury/distribute-active-duty-shares 10000 {"a" 10000 "b" 10000 "c" 10000})))
+      (is (every? #(<= % (* (quot 4000000000000000 10000) treasury/active-duty-s-max-bps)) (vals r-big)))
+      (is (= 4000000000000000 (reduce + 0 (vals r-big)))))
+    (is (= [9589041 2876712 0] (mapv treasury/target-window-burn [10000000000 3000000000 0])))
+    (let [step #(treasury/step-fee-scale-controller {:target-burn 10000 :actual-burn % :fee-scale-bps 10000})
+          shocks (reduce (fn [st actual] (merge st (treasury/step-fee-scale-controller (assoc st :target-burn 1000000 :actual-burn actual))))
+                         {:fee-scale-bps 10000 :direction-flips 0}
+                         (concat (repeat 5 5000000) (repeat 4 1000000) (repeat 4 200000)))
+          above-6b (treasury/evaluate-burn-and-recycle-controllers {:circulating-supply-ech 8900000000 :actual-burn 20000000 :fee-scale-bps 10000})
+          below-6b (treasury/evaluate-burn-and-recycle-controllers {:circulating-supply-ech 4500000000 :actual-burn 10000000 :fee-scale-bps 10000})]
+      (is (= :hold (:action (step 9000)) (:action (step 10000)) (:action (step 11000))))
+      (is (= [10125 9875 11250 8750] (mapv #(:fee-scale-bps (step %)) [8999 11001 0 50000])))
+      (is (< (:fee-scale-bps shocks) 10000))
+      (is (= 1 (:direction-flips shocks)))
+      (is (= [:eip1559-fee-scale :recycle-floor-k-bps :lower 5000 false]
+             [(:primary-controller above-6b) (:backstop-controller above-6b) (:action above-6b) (:effective-k-bps above-6b) (:backstop-active? above-6b)]))
+      (is (= [7450 true] [(:effective-k-bps below-6b) (:backstop-active? below-6b)])))
+    (let [treasury-kp (make-bme-keypair "w2-treasury")
+          cust-kp (make-bme-keypair "w2-custody")
+          v0 (make-bme-keypair "w2-v0-whale")
+          v1 (make-bme-keypair "w2-v1")
+          v2 (make-bme-keypair "w2-v2")
+          v3 (make-bme-keypair "w2-v3")
+          passive-kp (make-bme-keypair "w2-passive")
+          ledger {(:pubkey cust-kp) (account/map->AccountState {:balance 10000000000 :seq 0 :deps []})
+                  (:pubkey v0) (account/map->AccountState {:balance 4500000000 :seq 0 :deps []})
+                  (:pubkey passive-kp) (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+          res (treasury/process-treasury-epoch
+               {:emission-mode :burn-and-recycle :active-duty-only? true :fee-controller-enabled? true :fee-scale-bps 10000
+                :trailing-burns [10000000] :n-epochs 1 :window-epochs 1 :ledger ledger :custody-pubkeys #{(:pubkey cust-kp)}
+                :validators [(:pubkey v0) (:pubkey v1) (:pubkey v2) (:pubkey v3) (:pubkey passive-kp)]
+                :validator-attested-work {(:pubkey v0) 100000000 (:pubkey v1) 100 (:pubkey v2) 100 (:pubkey v3) 100 (:pubkey passive-kp) 0}
+                :mesh-nodes {(:pubkey v0) 100000000 (:pubkey v1) 100 (:pubkey v2) 100 (:pubkey v3) 100}})
+          st1 (treasury/apply-epoch-mint {:treasury-pubkey (:pubkey treasury-kp) :config {:emission-mode :burn-and-recycle} :ledger ledger :minted-epochs #{}}
+                                         {:epoch 7 :allocations (:all-mint-shares res) :epoch-gate (:epoch-mint res) :mint-dust (:mint-dust res) :signature (treasury/sign-epoch-mint (:priv treasury-kp) 7 (:all-mint-shares res) (:mint-dust res))})]
+      (is (= 7450 (:effective-k-bps res)))
+      (is (true? (:active-duty-only? res)))
+      (is (= 3300 (:validator-stake-saturation-bps res)))
+      (is (<= (get (:streamlet-shares res) (:pubkey v0) 0) (quot (* (:m-streamlet res) 3300) 10000)))
+      (is (<= (get (:mesh-shares res) (:pubkey v0) 0) (quot (* (:m-mesh res) 3300) 10000)))
+      (is (nil? (get (:all-mint-shares res) (:pubkey passive-kp))))
+      (is (= (:epoch-mint res) (:actual-minted res)))
+      (is (= :lower (get-in res [:fee-controller :action])))
+      (is (< (:fee-scale-bps res) 10000))
+      (is (contains? (:minted-epochs st1) 7))
+      (is (<= (treasury/total-supply-ech st1) treasury/hard-cap)))
+    (is (= [100 100 1 2 17 150 0]
+           (mapv burn/effective-signaling-burn-floor
+                 [{}
+                  {:config {:fee-scale-bps 176}}
+                  {:config {:fee-controller-enabled? true :fee-scale-bps 176}}
+                  {:config {:fee-controller-enabled? true :fee-scale-bps 176 :min-scaled-burn-floor 2}}
+                  {:config {:fee-controller-enabled? true :min-signaling-burn 1000 :fee-scale-bps 176}}
+                  {:config {:fee-controller-enabled? true :fee-scale-bps 15000}}
+                  {:config {:economy-enabled? false :fee-controller-enabled? true :fee-scale-bps 15000}}])))))

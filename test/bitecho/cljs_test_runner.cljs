@@ -5,43 +5,11 @@
             [bitecho.basalt.core-test]
             [bitecho.bip-a-wave1b-relay-hardening-test]
             [bitecho.bip-a-wave2-read-isolation-red-test]
-            [bitecho.bip-unified-storage-rpc-phase2-pr1-test]
-            [bitecho.bip-unified-storage-rpc-phase2-pr3-test]
-            [bitecho.bip-unified-storage-rpc-phase2-pr3b-test]
-            [bitecho.bip-unified-storage-rpc-phase2-pr4-test]
-            [bitecho.bip047-phase1b-hybrid-handshake-test]
-            [bitecho.bip047-phase2a-hybrid-signatures-test]
-            [bitecho.bip047-phase2b-live-hybrid-wiring-test]
-            [bitecho.bip047-phase2c-bft-hybrid-qc-test]
-            [bitecho.bip047-phase2d-shell-pointer-ingress-test]
-            [bitecho.bip047-phase3c-test]
-            [bitecho.bip047-pqc-crypto-agility-test]
-            [bitecho.bip049-wave1a-receipt-rollup-test]
-            [bitecho.bip049-wave1b-manifest-storage-stream-test]
-            [bitecho.bip049-wave2a-wiring-and-flags-test]
-            [bitecho.bip049-wave2b-kernel-rpc-cutover-test]
             [bitecho.bip050-wave1a-datalog-mode-b-test]
             [bitecho.bip050-wave1b-archival-telemetry-test]
             [bitecho.bip050-wave1b-witness-election-test]
             [bitecho.bip050-wave2b-mode-b-and-lkg-test]
             [bitecho.bip050-wave2c-witness-archive-browser-canary-test]
-            [bitecho.bip051-wave1-bridge-fx-htlc-test]
-            [bitecho.bip051-wave2-kernel-and-swap-test]
-            [bitecho.bip052-phase-a-vcs-cli-and-fetch-test]
-            [bitecho.bip052-wave1-vcs-patch-and-gate-test]
-            [bitecho.bip052-wave2-checkout-and-hardening-test]
-            [bitecho.bip053-m1-devops-idempotency-and-host-ops-test]
-            [bitecho.bip053-pr1-peer-rpc-policy-and-sci-test]
-            [bitecho.bip053-pr2-e2ee-peer-rpc-and-shells-test]
-            [bitecho.bip054-pr1-mealy-rpc-and-hosted-html-test]
-            [bitecho.bip054-pr2-shells-and-studio-app-test]
-            [bitecho.bip055-pr1-artifact-browser-core-test]
-            [bitecho.bip056-wave1-plugin-rpc-test]
-            [bitecho.bip056-wave2-sci-plugin-and-cli-test]
-            [bitecho.bip057-phase1a-service-gateway-test]
-            [bitecho.bip057-phase1b-shell-and-framing-test]
-            [bitecho.bip057-phase2-capability-and-browser-test]
-            [bitecho.bip057-phase3-native-datalog-pilot-test]
             [bitecho.bip059-cell-shadow-test]
             [bitecho.bip059-s1-step-effect-algebra-test]
             [bitecho.bip059-s2-trust-grant-test]
@@ -50,6 +18,7 @@
             [bitecho.bip059-s5-1b-dual-read-test]
             [bitecho.bip059-s5b2-record-codec-test]
             [bitecho.bip059-s5b3-tracker-marker-test]
+            [bitecho.bridge.htlc-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -67,9 +36,8 @@
             [bitecho.core.protocol.relay-test]
             [bitecho.core.subnet-test]
             [bitecho.crypto-salsa20-parity-test]
+            [bitecho.crypto.hybrid-pqc-test]
             [bitecho.crypto.principal-test]
-            [bitecho.crypto.principal-wave1c-test]
-            [bitecho.crypto.principal-wave1d-test]
             [bitecho.d46-bip019-fepoch1-test]
             [bitecho.d47-bip020-delivery-telemetry-test]
             [bitecho.d48-bip021-subnet-session-updater-test]
@@ -92,14 +60,6 @@
             [bitecho.d70-bip033-pr1-persistence-and-resilience-test]
             [bitecho.d71-bip033-pr2-telemetry-and-attribution-test]
             [bitecho.d72-bip035-delta-storage-pointers-test]
-            [bitecho.d73-unification-iv-cljs-seam-test]
-            [bitecho.d74-unification-iv-wave4-test]
-            [bitecho.d75-unification-iv-wave5-executor-test]
-            [bitecho.d76-wave6-shell-diet-test]
-            [bitecho.d77-bip039-wave-a-single-root-test]
-            [bitecho.d78-bip039-wave-b-13-verbs-test]
-            [bitecho.d79-bip039-wave-c-rpc-transport-test]
-            [bitecho.d80-bip039-wave-d-rpc-hardening-test]
             [bitecho.d84-broadcast-burn-enforcement-test]
             [bitecho.d85-mcp-shared-orchestrator-parity-test]
             [bitecho.d86-bip037-wave8-shared-helpers-test]
@@ -114,6 +74,7 @@
             [bitecho.economy.bootstrap-sunset-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.puzzle]
+            [bitecho.economy.rollup-test]
             [bitecho.economy.treasury-test]
             [bitecho.fast-test-plan-test]
             [bitecho.fractal-federation-test]
@@ -133,6 +94,7 @@
             [bitecho.index.entity-envelope-test]
             [bitecho.kernel-direct-hub-routes-test]
             [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
+            [bitecho.light-node.unification-test]
             [bitecho.live-tracker-artifact-fold-test]
             [bitecho.lumen0196-sync-stale-pointer-cache-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
@@ -150,6 +112,7 @@
             [bitecho.p6b-v2-native-ingress-and-r4-test]
             [bitecho.phase2-schema-v2-digest-and-fee-controller-test]
             [bitecho.rendezvous.core-test]
+            [bitecho.rpc.paid-service-test]
             [bitecho.s2-epoch-anchored-freshness-test]
             [bitecho.safety-gate-0a-cell-hardening-test]
             [bitecho.shell.browser-test]
@@ -160,11 +123,17 @@
             [bitecho.storage-rpc-multichunk-put-test]
             [bitecho.storage.app-release-test]
             [bitecho.storage.chunk-fetch-test]
+            [bitecho.storage.rpc-test]
             [bitecho.streamlet.core-test]
             [bitecho.track1b-agent-conns-tombstone-reap-test]
             [bitecho.tracker-dashboard-test]
+            [bitecho.transport.mealy-rpc-test]
+            [bitecho.transport.peer-rpc-test]
+            [bitecho.transport.plugin-rpc-test]
+            [bitecho.transport.rpc-unification-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
+            [bitecho.vcs.core-test]
             [bitecho.wave10a-epoch-poll-auth-test]
             [bitecho.wave10b-epoch-http-auth-test]
             [bitecho.wave10c-epoch-expiry-and-faucet-bucket-test]
@@ -224,29 +193,16 @@
                "Running Bitecho ClojureScript tests on Node.js..."))
     (run-tests 'bitecho.ab-dedup-cache-test
                'bitecho.anchor-webauthn-test
-               'bitecho.bip-unified-storage-rpc-phase2-pr1-test
-               'bitecho.bip-unified-storage-rpc-phase2-pr3-test
-               'bitecho.bip-unified-storage-rpc-phase2-pr3b-test
-               'bitecho.bip-unified-storage-rpc-phase2-pr4-test
+               'bitecho.storage.rpc-test
                'bitecho.storage-pr4-client-voucher-test
                'bitecho.storage-rpc-multichunk-put-test
                'bitecho.browser-multichunk-reassembly-test
-               'bitecho.bip047-phase1b-hybrid-handshake-test
-               'bitecho.bip047-phase2a-hybrid-signatures-test
-               'bitecho.bip047-phase2b-live-hybrid-wiring-test
-               'bitecho.bip047-phase2c-bft-hybrid-qc-test
-               'bitecho.bip047-phase2d-shell-pointer-ingress-test
-               'bitecho.bip047-phase3c-test
-               'bitecho.bip047-pqc-crypto-agility-test
-               'bitecho.bip049-wave1a-receipt-rollup-test
-               'bitecho.bip049-wave1b-manifest-storage-stream-test
-               'bitecho.bip049-wave2a-wiring-and-flags-test
-               'bitecho.bip049-wave2b-kernel-rpc-cutover-test
+               'bitecho.crypto.hybrid-pqc-test
+               'bitecho.economy.rollup-test
                'bitecho.bip050-wave1a-datalog-mode-b-test
                'bitecho.bip050-wave1b-archival-telemetry-test
                'bitecho.bip050-wave1b-witness-election-test
-               'bitecho.bip051-wave1-bridge-fx-htlc-test
-               'bitecho.bip051-wave2-kernel-and-swap-test
+               'bitecho.bridge.htlc-test
                'bitecho.bug-jvm-ctl-put-relay-send-failed-test
                'bitecho.browser-cli-and-webrtc-diagnostics-test
                'bitecho.browser-keystore-locked-and-cli-hygiene-test
@@ -277,8 +233,6 @@
                'bitecho.core.subnet-test
                'bitecho.crypto-salsa20-parity-test
                'bitecho.crypto.principal-test
-               'bitecho.crypto.principal-wave1c-test
-               'bitecho.crypto.principal-wave1d-test
                'bitecho.window1-ceremony-prep-test
                'bitecho.window1-step2-mldsa65-shell-test
                'bitecho.window1-step2b-fleet-mldsa65-test
@@ -312,14 +266,8 @@
                'bitecho.index.entity-envelope-test
                'bitecho.marketplace-datalog-bounty-sci-test
                'bitecho.d72-bip035-delta-storage-pointers-test
-               'bitecho.d73-unification-iv-cljs-seam-test
-               'bitecho.d74-unification-iv-wave4-test
-               'bitecho.d75-unification-iv-wave5-executor-test
-               'bitecho.d76-wave6-shell-diet-test
-               'bitecho.d77-bip039-wave-a-single-root-test
-               'bitecho.d78-bip039-wave-b-13-verbs-test
-               'bitecho.d79-bip039-wave-c-rpc-transport-test
-               'bitecho.d80-bip039-wave-d-rpc-hardening-test
+               'bitecho.light-node.unification-test
+               'bitecho.transport.rpc-unification-test
                'bitecho.d84-broadcast-burn-enforcement-test
                'bitecho.d85-mcp-shared-orchestrator-parity-test
                'bitecho.d86-bip037-wave8-shared-helpers-test
@@ -345,23 +293,13 @@
                'bitecho.tracker-dashboard-test
                'bitecho.statusz-dashboard-test
                'bitecho.mcp-bridge-test
-               'bitecho.bip052-wave1-vcs-patch-and-gate-test
-               'bitecho.bip052-wave2-checkout-and-hardening-test
-               'bitecho.bip052-phase-a-vcs-cli-and-fetch-test
+               'bitecho.vcs.core-test
                'bitecho.bip050-wave2b-mode-b-and-lkg-test
                'bitecho.bip050-wave2c-witness-archive-browser-canary-test
-               'bitecho.bip053-m1-devops-idempotency-and-host-ops-test
-               'bitecho.bip053-pr1-peer-rpc-policy-and-sci-test
-               'bitecho.bip053-pr2-e2ee-peer-rpc-and-shells-test
-               'bitecho.bip054-pr1-mealy-rpc-and-hosted-html-test
-               'bitecho.bip054-pr2-shells-and-studio-app-test
-               'bitecho.bip055-pr1-artifact-browser-core-test
-               'bitecho.bip056-wave1-plugin-rpc-test
-               'bitecho.bip056-wave2-sci-plugin-and-cli-test
-               'bitecho.bip057-phase1a-service-gateway-test
-               'bitecho.bip057-phase1b-shell-and-framing-test
-               'bitecho.bip057-phase2-capability-and-browser-test
-               'bitecho.bip057-phase3-native-datalog-pilot-test
+               'bitecho.transport.peer-rpc-test
+               'bitecho.transport.mealy-rpc-test
+               'bitecho.rpc.paid-service-test
+               'bitecho.transport.plugin-rpc-test
                'bitecho.bip059-cell-shadow-test
                'bitecho.bip059-s1-step-effect-algebra-test
                'bitecho.bip059-s2-trust-grant-test

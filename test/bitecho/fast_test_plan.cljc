@@ -40,8 +40,7 @@
    'bitecho.bip026-cli-hardening-test :socket-or-network
    'bitecho.bip026-gate-test :slow-soak
    'bitecho.bip041-dns-delegation-test :socket-or-network
-   'bitecho.bip-unified-storage-rpc-phase2-pr4-test :slow-soak
-   'bitecho.bip-unified-storage-rpc-phase2-pr4-jvm-test :socket-or-network
+   'bitecho.storage.rpc-jvm-test :socket-or-network
    'bitecho.ctl-statusz-cli-test :socket-or-network
    'bitecho.d24-remediation-scenarios-test :socket-or-network
    'bitecho.d25-remediation-scenarios-test :socket-or-network
