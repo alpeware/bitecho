@@ -12,10 +12,10 @@
        (`resolve-local-channel-meta`), escrow refund guard (`can-refund-escrow?`), dry-run quotes,
        and native `:datalog-query` CLI flag / policy helpers."
   (:require
-   [bitecho.config.flags :as flags]
    [bitecho.crypto :as crypto]
    [bitecho.crypto.pqc :as pqc]
    [bitecho.crypto.principal :as principal]
+   [bitecho.economy.account :as account]
    [bitecho.fressian :as fressian]
    [bitecho.hub.common :as hub-common]
    [bitecho.physics.receipt :as receipt]
@@ -480,7 +480,7 @@
                            (and ch-id (sequential? %)) (some (fn [e] (when (= (:dac-id e) ch-id) e)) %))
          faucet-entry (find-entry (:faucet-spend-dacs core-st))
          spend-entry (find-entry (:spend-dacs core-st))
-         escrow-entry (flags/resolve-voucher-channel core-st ch-id)
+         escrow-entry (account/resolve-voucher-channel core-st ch-id)
          dac-entry (or spend-entry faucet-entry)
          revoked-set (set (or (:revoked-dacs core-st) #{}))
          dac-revoked? (or (true? (:revoked? dac-entry))

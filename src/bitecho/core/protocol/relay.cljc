@@ -1430,6 +1430,9 @@
                 v2-env (when (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:envelope inbound)))
                          (:envelope inbound))
                 v2-ok? (map? v2-env)
+                v2-hop-res (when v2-ok? (env2/advance-hop v2-env))
+                v2-msg-id (when v2-ok? (env2/envelope-v2-msg-id v2-env))
+                v2-hop-err (when (and v2-ok? (not (:ok? v2-hop-res))) (:error v2-hop-res))
                 v2-ev (when v2-ok?
                         (or (env2/project-v2-agent-event v2-env (:verified-sender inbound))
                             {:sender (:verified-sender inbound) :envelope-version 2
@@ -1450,6 +1453,7 @@
             (cond
               v1-retired? (reject! :env2-v1-wire-retired :env2-v1-wire-retired nil)
               outer-b-err (reject! outer-b-err outer-b-err nil)
+              v2-hop-err (reject! v2-hop-err v2-hop-err {:msg-id v2-msg-id})
               (not (map? decoded)) (reject! :malformed-envelope :malformed nil)
               (not sig-ok?) (reject! :invalid-signature :invalid-sig {:sender (or (:sender decoded) (:agent-pubkey decoded))})
               :else

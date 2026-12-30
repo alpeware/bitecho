@@ -18,6 +18,7 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.economy.treasury :as treasury]
@@ -299,10 +300,10 @@
   (prop/for-all [ep (gen/choose 0 500)
                  bal (gen/choose 0 1000000)]
                 (let [st {:epoch ep :ledger {w2a-pk {:balance bal :seq 0 :deps []}}}
-                      cli (flags/parse-cell-shadow-flags [])
-                      pol (flags/resolve-config-cell-shadow-policy {})
+                      cli (cell/parse-cell-shadow-flags [])
+                      pol (cell/resolve-config-cell-shadow-policy {})
                       echo (flags/build-security-flags-echo {})]
-                  (and (= :active-cutover (flags/resolve-cell-mode st))
+                  (and (= :active-cutover (cell/resolve-cell-mode st))
                        (true? (:ok? cli))
                        (= :active-cutover (:cell-shadow-mode cli))
                        (true? (:ok? pol))
@@ -458,7 +459,7 @@
                                                         :cap vc-cap
                                                         :expiry-epoch 15
                                                         :settlement-grace-epochs 2}))
-                      vc-locked (cell/resolve-voucher-channel st5 dac)
+                      vc-locked (account/resolve-voucher-channel st5 dac)
                       ;; 6. Rollup escrow refund after expiry -> consumes cell, zero [:rollup-ledger :escrows]
                       st6 (:state (sm/handle-event (assoc st5 :epoch 25)
                                                    {:type :refund-rollup-escrow
@@ -476,5 +477,5 @@
                        (some? vc-locked)
                        (= vc-cap (:cap vc-locked))
                        (empty? (get-in st5 [:rollup-ledger :escrows]))
-                       (nil? (cell/resolve-voucher-channel st6 dac))
+                       (nil? (account/resolve-voucher-channel st6 dac))
                        (empty? (get-in st6 [:rollup-ledger :escrows]))))))

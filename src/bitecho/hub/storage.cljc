@@ -990,11 +990,29 @@
             ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p))
                       (record/state-all-pointers state))]
         (if-not (and blob (data/verify-blob blob))
-          (common/hub-ok (common/bump-diag state :artifact-get-missing)
-                         {"ok" false
-                          "error" "missing-artifact"
-                          "subnet_id" subnet
-                          "cid" explicit-cid})
+          (let [fetch-err (:bitecho/last-fetch-error (meta state))
+                fetch-reason (when (map? fetch-err)
+                               (let [e (or (:error fetch-err) (:reason fetch-err))]
+                                 (when (some? e) (if (keyword? e) (name e) (str e)))))
+                rpc-err (when (map? fetch-err)
+                          (let [e (:rpc-error fetch-err)]
+                            (when (some? e) (if (keyword? e) (name e) (str e)))))
+                http-status (when (map? fetch-err) (or (:status fetch-err) (:http-status fetch-err)))
+                diag (when (map? fetch-err)
+                       (cond-> {"reason" "artifact-missing-on-replicas"
+                                "subnet_id" subnet
+                                "cid" explicit-cid}
+                         fetch-reason (assoc "fetch_error" fetch-reason)
+                         http-status (assoc "http_status" http-status)
+                         rpc-err (assoc "rpc_error" rpc-err)
+                         (:stage fetch-err) (assoc "fetch_stage" (name (:stage fetch-err)))
+                         (:attempted fetch-err) (assoc "attempted" (vec (:attempted fetch-err)))))]
+            (common/hub-ok (common/bump-diag state :artifact-get-missing)
+                           (cond-> {"ok" false
+                                    "error" "missing-artifact"
+                                    "subnet_id" subnet
+                                    "cid" explicit-cid}
+                             diag (assoc "diagnose" diag))))
           (let [resolved (resolve-artifact-get-blob-payload state blob explicit-cid (when ptr (:pointer/path ptr)))
                 bs (:bs resolved)
                 hex (basalt/bytes->hex bs)
@@ -1085,11 +1103,26 @@
 
           (not (and ptr blob (data/verify-blob blob) (:ok? (data/verify-pointer ptr))))
           (let [missing-reps (vec (or replicas []))
-                diag {"reason" "artifact-missing-on-replicas"
-                      "subnet_id" subnet
-                      "path" path
-                      "cid" cid
-                      "missing_replicas" missing-reps}]
+                fetch-err (:bitecho/last-fetch-error (meta state))
+                fetch-reason (when (map? fetch-err)
+                               (let [e (or (:error fetch-err) (:reason fetch-err))]
+                                 (when (some? e) (if (keyword? e) (name e) (str e)))))
+                rpc-err (when (map? fetch-err)
+                          (let [e (:rpc-error fetch-err)]
+                            (when (some? e) (if (keyword? e) (name e) (str e)))))
+                http-status (when (map? fetch-err) (or (:status fetch-err) (:http-status fetch-err)))
+                diag (cond-> {"reason" "artifact-missing-on-replicas"
+                              "subnet_id" subnet
+                              "path" path
+                              "cid" cid
+                              "missing_replicas" missing-reps}
+                       fetch-reason (assoc "fetch_error" fetch-reason)
+                       http-status (assoc "http_status" http-status)
+                       rpc-err (assoc "rpc_error" rpc-err)
+                       (and (map? fetch-err) (:stage fetch-err))
+                       (assoc "fetch_stage" (name (:stage fetch-err)))
+                       (and (map? fetch-err) (:attempted fetch-err))
+                       (assoc "attempted" (vec (:attempted fetch-err))))]
             (common/hub-ok (-> state
                                (common/bump-diag :artifact-get-missing)
                                (common/bump-diag :artifact-missing-on-replicas))

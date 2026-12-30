@@ -528,6 +528,7 @@
             :sessions {}
             :pending-offers {}
             :inbox []
+            :inbox-ack-watermarks {}
             :broadcast-seq 0
             :broadcast-seen #{}
             :broadcast-seen-order []

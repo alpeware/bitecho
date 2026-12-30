@@ -249,9 +249,6 @@
             :effects []
             :stdout-events []}))))))
 
-(def ^:private held-cell-shadow-modes #{})
-(def ^:private allowed-cell-shadow-modes #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
-
 (defn- non-blank-str [s] (when (and (string? s) (not (str/blank? s))) s))
 
 (defn build-security-flags-echo
@@ -278,7 +275,7 @@
            :pre-auth-cookie-enforce? ck-enf?
            :pre-auth-cookie-force? ck-frc?
            :pre-auth-cookie-status (cond ck-frc? :forced ck-enf? :enforcing :else :shadow)
-           :cell-shadow-mode (if (contains? allowed-cell-shadow-modes cs-mode) cs-mode :active-cutover)
+           :cell-shadow-mode (if (#{:disabled :shadow-read-only :genesis-reserved :active-cutover} cs-mode) cs-mode :active-cutover)
            :datalog-service-settlement-mode (if (keyword? dm) dm (keyword (str/lower-case (str/trim (str dm)))))}
           (concat
            (map (fn [k] [k (non-blank-str (get opts k))]) [:pin-version :auto-update-pointer :principal-id :sig-alg])
@@ -327,7 +324,7 @@
            "pre_auth_cookie_enforce" ck-enf?
            "pre_auth_cookie_force" ck-frc?
            "pre_auth_cookie_status" (cond ck-frc? "forced" ck-enf? "enforcing" :else "shadow")
-           "cell_shadow_mode" (name (if (contains? allowed-cell-shadow-modes (:cell-shadow-mode echo))
+           "cell_shadow_mode" (name (if (#{:disabled :shadow-read-only :genesis-reserved :active-cutover} (:cell-shadow-mode echo))
                                       (:cell-shadow-mode echo)
                                       :active-cutover))
            "datalog_service_settlement_mode" (name (or (:datalog-service-settlement-mode echo) :burn))}
@@ -474,74 +471,6 @@
               (assoc res :pre-auth-cookie-enforce? enf? :pre-auth-cookie-force? frc?
                      :pre-auth-cookie-status (cond frc? :forced enf? :enforcing :else :shadow)))))))))
 
-(defn- normalize-cell-shadow-mode
-  [raw]
-  (let [s (cond (keyword? raw) (name raw) (string? raw) (str/lower-case (str/trim raw)))]
-    (when (and s (not (str/blank? s))) (keyword s))))
-
-(defn parse-cell-shadow-flags
-  "Pure Gate G-C2a / BIP-065 Wave 2A strict CLI parser for `--cell-shadow-mode` (`disabled` |
-   `shadow-read-only` | `genesis-reserved` | `active-cutover`, default `:active-cutover`). Fails closed on unknown values."
-  [args]
-  (let [argv (vec (or args []))
-        n (count argv)]
-    (loop [i 0 acc {:ok? true :cell-shadow-mode :active-cutover}]
-      (if (>= i n)
-        acc
-        (let [tok (str (nth argv i))
-              eq? (str/starts-with? tok "--cell-shadow-mode=")
-              sp? (= tok "--cell-shadow-mode")]
-          (if-not (or eq? sp?)
-            (recur (inc i) acc)
-            (if (and sp? (>= (inc i) n))
-              {:ok? false :error :invalid-cell-shadow-flag :flag tok :value nil}
-              (let [raw (if eq? (subs tok 19) (str (nth argv (inc i))))
-                    kw (normalize-cell-shadow-mode raw)]
-                (cond
-                  (held-cell-shadow-modes kw) {:ok? false :error :cell-shadow-mode-held :flag "--cell-shadow-mode" :value raw}
-                  (allowed-cell-shadow-modes kw) (recur (if eq? (inc i) (+ i 2)) (assoc acc :cell-shadow-mode kw))
-                  :else {:ok? false :error :invalid-cell-shadow-flag :flag "--cell-shadow-mode" :value raw})))))))))
-
-(defn resolve-effective-cell-shadow-policy
-  "Pure Gate G-C2a / BIP-065 Wave 2A resolver uniting CLI `--cell-shadow-mode` with optional `:domains :cell-shadow`
-   config-pointer override (`CLI > config-pointer-override > :active-cutover`). Fails closed on invalid
-   or held modes in any layer (never masked by `:disabled`)."
-  [cli-flags {:keys [explicit-cli-keys config-pointer-override]}]
-  (let [has-base? (and (map? cli-flags) (contains? cli-flags :cell-shadow-mode) (some? (:cell-shadow-mode cli-flags)))
-        base-raw (when has-base? (:cell-shadow-mode cli-flags))
-        base-mode (if has-base? (normalize-cell-shadow-mode base-raw) :active-cutover)
-        exp-set (set (or explicit-cli-keys #{}))
-        ovr (when (map? config-pointer-override) config-pointer-override)
-        has-ovr? (and ovr (contains? ovr :cell-shadow-mode) (some? (:cell-shadow-mode ovr)))
-        ovr-raw (when has-ovr? (:cell-shadow-mode ovr))
-        ovr-kw (when has-ovr? (normalize-cell-shadow-mode ovr-raw))
-        eff-raw (if (and ovr (contains? ovr :cell-shadow-mode) (not (exp-set :cell-shadow-mode)))
-                  (:cell-shadow-mode ovr) base-mode)
-        eff-kw (if (nil? eff-raw) :active-cutover (normalize-cell-shadow-mode eff-raw))]
-    (cond
-      (and (map? cli-flags) (false? (:ok? cli-flags))) cli-flags
-      (held-cell-shadow-modes base-mode) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested base-mode}
-      (held-cell-shadow-modes ovr-kw) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested ovr-kw}
-      (held-cell-shadow-modes eff-kw) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested eff-kw}
-      (and has-base? (not (allowed-cell-shadow-modes base-mode))) {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value base-raw}
-      (and has-ovr? (not (allowed-cell-shadow-modes ovr-kw))) {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value ovr-raw}
-      (allowed-cell-shadow-modes eff-kw) {:ok? true :cell-shadow-mode eff-kw}
-      :else {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value eff-raw})))
-
-(defn resolve-config-cell-shadow-policy
-  "Single-authority Wave 50 config resolver (`CLI > :domains :cell-shadow / :cell-shadow > :disabled`).
-   Fails closed with `:cell-shadow-mode-held` if ANY config layer requests a held mode."
-  [config]
-  (let [c (if (map? config) config {})
-        a (when (map? (:cell-shadow c)) (:cell-shadow c))
-        b (when (map? (get-in c [:domains :cell-shadow])) (get-in c [:domains :cell-shadow]))
-        a-pol (when a (resolve-effective-cell-shadow-policy nil {:config-pointer-override a}))]
-    (if (and a-pol (not (:ok? a-pol)))
-      a-pol
-      (resolve-effective-cell-shadow-policy
-       (select-keys c [:cell-shadow-mode])
-       {:explicit-cli-keys (:explicit-cli-keys c) :config-pointer-override (merge a b)}))))
-
 (defn resolve-effective-envelope-v2-policy
   "Pure Gate G-A (Wave 49b) resolver uniting parsed CLI flags (`parse-envelope-v2-flags`) with
    an optional config-pointer override map (e.g. `:domains :envelope-v2`).
@@ -573,78 +502,3 @@
                :envelope-v2-emit? false :envelope-v2-pin-enforce? false}
               (assoc resolved :envelope-v2-pin-enforce? enf?
                      :pin-status (if enf? :enforcing :disabled)))))))))
-
-(def valid-cell-modes
-  "Ratified 4-state default-OFF Cell-Shadow lifecycle modes."
-  #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
-
-(defn- cell-schema-v3?
-  [s]
-  (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
-
-(defn cell-cutover-genesis?
-  "Returns true iff `s` carries an immutable genesis/schema Cell cutover marker."
-  [s]
-  (boolean
-   (and (map? s)
-        (or (cell-schema-v3? s)
-            (true? (or (:cell-cutover-genesis? s) (get-in s [:config :cell-cutover-genesis?])))
-            (and (not= false (:cell-cutover-genesis? s)) (not= false (get-in s [:config :cell-cutover-genesis?]))
-                 (let [tv (or (get-in s [:config :tokenomics-version]) (:tokenomics-version s))]
-                   (and (integer? tv) (>= (long tv) 2))))))))
-
-(defn consensus-requires-cutover?
-  "Returns true iff consensus/snapshot state carries Schema v3+, immutable genesis cutover marker,
-   or non-empty Cell tables."
-  [state]
-  (boolean (and (map? state)
-                (or (cell-cutover-genesis? state)
-                    (seq (:cells state))
-                    (seq (:rev-by-origin state))
-                    (seq (:cell-nullifiers state))))))
-
-(defn resolve-cell-mode
-  "Single-authority Cell lifecycle mode resolver across `state`.
-   Immutable genesis/schema cutover markers (`cell-cutover-genesis?`) ALWAYS resolve to `:active-cutover`.
-   Unset states default to `:active-cutover` (BIP-065 Wave 2A)."
-  [state]
-  (let [m (when (map? state)
-            (or (:cell-shadow-mode state)
-                (get-in state [:config :cell-shadow-mode])
-                (get-in state [:cell-shadow :mode])))]
-    (cond
-      (not (map? state)) :active-cutover
-      (cell-cutover-genesis? state) :active-cutover
-      (contains? valid-cell-modes m) m
-      :else :active-cutover)))
-
-(defn project-voucher-channel-from-cell
-  "Projects a legacy rollup escrow channel map from a `:voucher-channel` Cell."
-  [c]
-  (when (and (map? c) (= :voucher-channel (:origin-kind c)))
-    (let [m (or (:meta c) {}) rem-a (long (or (:amount c) 0)) cap (long (or (:cap m) rem-a))
-          base {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
-                :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
-                :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
-                :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
-                :refunded? (not= :live (:status c))}]
-      (if-some [gc (:genesis-cid m)] (assoc base :genesis-cid gc) base))))
-
-(defn cell-by-origin
-  "Returns the `:live` Cell for `[origin-kind origin-id]` from `state-or-sh`, or nil."
-  [s ok oid]
-  (when (and (map? s) (some? oid))
-    (let [id (str oid)
-          cs (or (:cells s) (get-in s [:cell-shadow :cells]) {})
-          bo (or (:by-origin s) (get-in s [:cell-shadow :by-origin]))
-          hit (when (map? bo) (get cs (get bo [ok id])))
-          live? #(and (map? %) (= :live (:status %)) (= ok (:origin-kind %)) (= id (:origin-id %)))]
-      (if (live? hit) hit (some #(when (live? %) %) (vals cs))))))
-
-(defn resolve-voucher-channel
-  "Resolves a rollup escrow channel entry from single-authority `:cells` (falling back to `:escrow-channels` or legacy `[:rollup-ledger :escrows]` for read-only compatibility)."
-  [st ch-id]
-  (when (and (map? st) (string? ch-id) (not (str/blank? ch-id)))
-    (or (some-> (cell-by-origin st :voucher-channel ch-id) project-voucher-channel-from-cell)
-        (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id))
-        (when (map? (get-in st [:rollup-ledger :escrows])) (get-in st [:rollup-ledger :escrows ch-id])))))

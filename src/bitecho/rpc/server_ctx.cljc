@@ -16,7 +16,7 @@
             [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.index.datalog :as read-index]
             [bitecho.rpc.pipeline :as pipeline]
@@ -283,7 +283,7 @@
   (when (and (map? subnet-st) (string? dac-id))
     (let [entry (or (get (cfg-or-sub nil subnet-st :spend-dacs nil) dac-id)
                     (get (cfg-or-sub nil subnet-st :faucet-spend-dacs nil) dac-id)
-                    (cell-shadow/resolve-voucher-channel subnet-st dac-id))]
+                    (account/resolve-voucher-channel subnet-st dac-id))]
       (long (or (:spent entry) 0)))))
 
 (defn- run-storage-write-with-enforce-reserve

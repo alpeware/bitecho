@@ -1897,7 +1897,7 @@
         has-flag? #(boolean (some #{%} v))
         env2-flags (flags/parse-envelope-v2-flags v)
         ck-flags (flags/parse-pre-auth-cookie-flags v)
-        cs-flags (flags/parse-cell-shadow-flags v)
+        cs-flags (cell-shadow/parse-cell-shadow-flags v)
         explicit-cli-keys (set (keep (fn [[flag k]]
                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v) k))
                                      [["--envelope-v2-read" :envelope-v2-read?]
@@ -1953,7 +1953,7 @@
 (def resolve-server-cell-shadow-policy
   "Wave 50 / BIP-065 Wave 2A: Resolves effective full-node `--cell-shadow-mode` policy from `config`
    (`CLI > :domains :cell-shadow / :cell-shadow > :active-cutover`), failing closed on held modes."
-  flags/resolve-config-cell-shadow-policy)
+  cell-shadow/resolve-config-cell-shadow-policy)
 
 (defn apply-pre-auth-cookie-policy-to-defense-state
   "Merges resolved `:pre-auth-cookie-enforce?` and `:pre-auth-cookie-force?` into `defense-state`."

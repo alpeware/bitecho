@@ -3,7 +3,6 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -300,10 +299,64 @@
               0
               (or (:cells st) (get-in st [:cell-shadow :cells]) {}))))
 
+(def valid-cell-modes
+  "Ratified 4-state default-OFF Cell-Shadow lifecycle modes."
+  #{:disabled :shadow-read-only :genesis-reserved :active-cutover})
+
+(defn- cell-schema-v3?
+  [s]
+  (>= (long (or (get-in s [:config :snapshot-schema-version]) (:snapshot-schema-version s) 1)) 3))
+
+(defn cell-cutover-genesis?
+  "Returns true iff `s` carries an immutable genesis/schema Cell cutover marker."
+  [s]
+  (boolean
+   (and (map? s)
+        (or (cell-schema-v3? s)
+            (true? (or (:cell-cutover-genesis? s) (get-in s [:config :cell-cutover-genesis?])))
+            (and (not= false (:cell-cutover-genesis? s)) (not= false (get-in s [:config :cell-cutover-genesis?]))
+                 (let [tv (or (get-in s [:config :tokenomics-version]) (:tokenomics-version s))]
+                   (and (integer? tv) (>= (long tv) 2))))))))
+
+(defn resolve-cell-mode
+  "Single-authority Cell lifecycle mode resolver across `state`.
+   Immutable genesis/schema cutover markers (`cell-cutover-genesis?`) ALWAYS resolve to `:active-cutover`.
+   Unset states default to `:active-cutover` (BIP-065 Wave 2A)."
+  [state]
+  (let [m (when (map? state)
+            (or (:cell-shadow-mode state)
+                (get-in state [:config :cell-shadow-mode])
+                (get-in state [:cell-shadow :mode])))]
+    (cond
+      (not (map? state)) :active-cutover
+      (cell-cutover-genesis? state) :active-cutover
+      (contains? valid-cell-modes m) m
+      :else :active-cutover)))
+
+(defn resolve-voucher-channel
+  "Resolves a rollup escrow channel entry from single-authority `:cells` (falling back to `:escrow-channels` or legacy `[:rollup-ledger :escrows]` for read-only compatibility)."
+  [st ch-id]
+  (when (and (map? st) (string? ch-id) (not (str/blank? ch-id)))
+    (let [cs (or (:cells st) (get-in st [:cell-shadow :cells]) {})
+          bo (or (:by-origin st) (get-in st [:cell-shadow :by-origin]))
+          hit (when (map? bo) (get cs (get bo [:voucher-channel ch-id])))
+          live? #(and (map? %) (= :live (:status %)) (= :voucher-channel (:origin-kind %)) (= ch-id (:origin-id %)))
+          c (if (live? hit) hit (some #(when (live? %) %) (vals cs)))]
+      (or (when c
+            (let [m (or (:meta c) {}) rem-a (long (or (:amount c) 0)) cap (long (or (:cap m) rem-a))
+                  base {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
+                        :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
+                        :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
+                        :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
+                        :refunded? (not= :live (:status c))}]
+              (if-some [gc (:genesis-cid m)] (assoc base :genesis-cid gc) base)))
+          (when (map? (:escrow-channels st)) (get (:escrow-channels st) ch-id))
+          (when (map? (get-in st [:rollup-ledger :escrows])) (get-in st [:rollup-ledger :escrows ch-id]))))))
+
 (defn sum-vault-buckets
   "Sums all 9 conservation buckets across legacy maps or active-cutover consensus Cells."
   [state]
-  (let [cut? (= :active-cutover (flags/resolve-cell-mode state))
+  (let [cut? (= :active-cutover (resolve-cell-mode state))
         sc #(sum-live-echo-cells state %)
         sum-k (fn [m f] (reduce + 0 (keep (fn [[_ v]] (f v)) m)))
         sum-bal #(sum-k % (fn [v] (vault-long0 (or (:balance v) (:amount v)))))]

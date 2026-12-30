@@ -596,7 +596,9 @@
             "grant-revocations" "by-grant-id" "revoked-ids"
             ;; BIP-064 P5 canonical :record-table persistence keys
             "record-table" "records" "by-target" "chains" "archives" "pinned-checkpoints" "grace-queue"
-            "max-archive-entries" "max-archive-bytes" "min-grace-epochs"}
+            "max-archive-entries" "max-archive-bytes" "min-grace-epochs"
+            ;; BIP-067 Wave 2 (Prism 383): durable inbox-peek ack watermarks
+            "inbox-ack-watermarks"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)
@@ -786,8 +788,8 @@
         (is (true? (:require-pqc-identity? pqc-sanitized)))
         (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
         (is (not (contains? pqc-sanitized :privkey-bytes)))
-        ;; All 58 top-level init-light-state keys (57 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
-        (is (= 58 (count (keys base-light))))
+        ;; All 59 top-level init-light-state keys (58 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
+        (is (= 59 (count (keys base-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light))))
         (is (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
         (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)

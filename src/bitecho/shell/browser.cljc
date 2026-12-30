@@ -1477,7 +1477,7 @@
     "offers-approved" "offers-denied" "last-denied-reason"
     "service-offers" "service-id" "service-types" "rendezvous-policy" "auto-accept" "auto-accept?" "min-burn"
     "allowlist" "home-node" "home-nodes" "home-set"
-    "inbox" "inbox-count" "outbox" "chat-history" "messages" "messages-exchanged" "messages-received" "last-message"
+    "inbox" "inbox-ack-watermarks" "inbox-count" "outbox" "chat-history" "messages" "messages-exchanged" "messages-received" "last-message"
     "msg-payload" "gossip-env" "message-id" "payload" "payload-hex" "frame-type" "nonce" "ciphertext" "sealed-frame"
     "burned-ech" "total-burned-ech" "alice-burned" "bob-burned" "vouchers" "vouchers-count" "voucher-id"
     "escrows" "escrows-count" "escrow-id" "deliverable-hash" "puzzle-hash" "last-transfer-hash"

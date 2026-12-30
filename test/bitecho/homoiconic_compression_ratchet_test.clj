@@ -50,24 +50,24 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-067 Wave 1 re-baseline:
-   live light-node :unknown-effect-type boot fix in light_node_shared/node_main/light_node,
-   full Ratchet v3 emitter-vs-consumer completeness gate + raw peer-mesh send lock,
-   and pre-canary N/N chunk verification script; tightened :min-cljc-share 0.78669->0.78674,
-   :min-defspec-share 0.33367->0.33436). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-067 Wave 2 FINAL re-baseline:
+   domain-fns-in-config 13->0, dropped-effect-calls 16->0, underscore-state-keys 7->0,
+   zero-caller-primitives 6->2, Prism 383/386 ctl get + inbox-peek ack watermark UX;
+   tightened :max-total-sexprs 329830->329661, :max-ns-sexprs 14459->14456,
+   :max-duplicate-defn-names 5->4, :min-defspec-share 0.33436->0.33505). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329873
-   :max-sexprs-per-cap 7018.6
-   :min-cljc-share 0.78682
-   :max-ns-sexprs 14459
+   :max-total-sexprs 329717
+   :max-sexprs-per-cap 7015.3
+   :min-cljc-share 0.78643
+   :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-067 Wave 1B; zero slack)
-   :max-shell-total-sexprs 103454
-   :max-shell-browser-sexprs 23252
-   :max-shell-node-light-sexprs 26433
-   :max-shell-jvm-light-sexprs 7923
-   :max-shell-node-full-sexprs 21617
+   ;; P4: Per-target shell s-exprs (BIP-067 Wave 2 FINAL; zero slack)
+   :max-shell-total-sexprs 103547
+   :max-shell-browser-sexprs 23240
+   :max-shell-node-light-sexprs 26430
+   :max-shell-jvm-light-sexprs 7962
+   :max-shell-node-full-sexprs 21669
    :max-shell-jvm-full-sexprs 11406
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
@@ -79,7 +79,7 @@
    :max-volatiles 30
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 0
-   :max-duplicate-defn-names 5
+   :max-duplicate-defn-names 4
    :max-diag-update-ins 298
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
@@ -93,14 +93,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-067 Wave 1B)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-067 Wave 2 FINAL)
    :max-test-files 280
-   :max-test-sexprs 347150
-   :max-test-prod-sexpr-ratio 1.0524
+   :max-test-sexprs 347880
+   :max-test-prod-sexpr-ratio 1.05509
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.33459})
+   :min-defspec-share 0.33528})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

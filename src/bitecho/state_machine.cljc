@@ -2897,7 +2897,10 @@
              st-skipped (if (> b-epoch last-exec)
                           (reduce (fn [s ep]
                                     (let [s-v (apply-epoch-voucher-settlement s (dec ep))
-                                          s-cfg (:state (deploy/apply-finalized-epoch-configs s-v ep))]
+                                          cfg-res (deploy/apply-finalized-epoch-configs s-v ep)
+                                          s-cfg (cond-> (:state cfg-res)
+                                                  (seq (:effects cfg-res))
+                                                  (update :_cell-cutover-receipt-fx (fnil into []) (:effects cfg-res)))]
                                       (apply-epoch-treasury-boundary s-cfg ep)))
                                   st
                                   (range (inc last-exec) b-epoch))
@@ -3309,7 +3312,10 @@
                                                (or (:mempool st-pruned-epochs) [])))
              st-advanced (if (> b-epoch last-exec)
                            (let [st-settled (apply-epoch-voucher-settlement st-clean closing-ep)
-                                 st-cfg (:state (deploy/apply-finalized-epoch-configs st-settled b-epoch))
+                                 cfg-res (deploy/apply-finalized-epoch-configs st-settled b-epoch)
+                                 st-cfg (cond-> (:state cfg-res)
+                                          (seq (:effects cfg-res))
+                                          (update :_cell-cutover-receipt-fx (fnil into []) (:effects cfg-res)))
                                  st-treasury (apply-epoch-treasury-boundary st-cfg b-epoch)
                                  st-pruned (prune-treasury-epoch-state st-treasury b-epoch (:config st-treasury))
                                  st-promoted (:state (promote-active-validators st-pruned b-epoch))
@@ -5240,7 +5246,7 @@
 (defn- rollup-ledger-view
   [state dac-id]
   (let [rl (or (:rollup-ledger state) (rollup/init-rollup-ledger))]
-    (assoc rl :escrows (if-let [e (cell-shadow/resolve-voucher-channel state dac-id)] {dac-id e} {}))))
+    (assoc rl :escrows (if-let [e (account/resolve-voucher-channel state dac-id)] {dac-id e} {}))))
 
 (defn- apply-lock-rollup-escrow
   [state event]
@@ -5346,12 +5352,16 @@
   (if (some? (cell-shadow/get-htlc state hid))
     state
     (if-let [pl (some #(when (and (= :htlc-lock (:type %)) (= hid (:htlc-id %))) %) (:pending-receipts state))]
-      (or (:state (htlc/apply-consensus-htlc-lock
-                   state (assoc pl
-                                :sender (resolve-ledger-id state (or (:payer pl) (:sender pl)))
-                                :receiver (resolve-ledger-id state (:receiver pl))
-                                :current-epoch cur-ep)))
-          state)
+      (let [lock-res (htlc/apply-consensus-htlc-lock
+                      state (assoc pl
+                                   :sender (resolve-ledger-id state (or (:payer pl) (:sender pl)))
+                                   :receiver (resolve-ledger-id state (:receiver pl))
+                                   :current-epoch cur-ep))]
+        (if-let [st' (:state lock-res)]
+          (cond-> st'
+            (seq (:effects lock-res))
+            (update :_cell-cutover-receipt-fx (fnil into []) (:effects lock-res)))
+          state))
       state)))
 
 (defn- htlc-apply-tx

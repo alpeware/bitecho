@@ -11,7 +11,6 @@
      gross delta `d`), custody-burn isolation (`BIP-026 B2`), bounded pruning (`>= 168` epoch
      replay safety), and non-blocking saturation latching in `:shadow-read-only`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
@@ -568,9 +567,89 @@
 
 (defn- err-msg-str [e] #?(:clj (.getMessage ^Throwable e) :cljs (str e)))
 
-(def consensus-requires-cutover? "Re-export of `bitecho.config.flags/consensus-requires-cutover?`." flags/consensus-requires-cutover?)
+(def ^:private held-cell-shadow-modes #{})
 
-(def resolve-cell-mode "Re-export of `bitecho.config.flags/resolve-cell-mode`." flags/resolve-cell-mode)
+(defn- normalize-cell-shadow-mode
+  [raw]
+  (let [s (cond (keyword? raw) (name raw) (string? raw) (str/lower-case (str/trim raw)))]
+    (when (and s (not (str/blank? s))) (keyword s))))
+
+(defn parse-cell-shadow-flags
+  "Pure Gate G-C2a / BIP-065 Wave 2A strict CLI parser for `--cell-shadow-mode` (`disabled` |
+   `shadow-read-only` | `genesis-reserved` | `active-cutover`, default `:active-cutover`). Fails closed on unknown values."
+  [args]
+  (let [argv (vec (or args []))
+        n (count argv)]
+    (loop [i 0 acc {:ok? true :cell-shadow-mode :active-cutover}]
+      (if (>= i n)
+        acc
+        (let [tok (str (nth argv i))
+              eq? (str/starts-with? tok "--cell-shadow-mode=")
+              sp? (= tok "--cell-shadow-mode")]
+          (if-not (or eq? sp?)
+            (recur (inc i) acc)
+            (if (and sp? (>= (inc i) n))
+              {:ok? false :error :invalid-cell-shadow-flag :flag tok :value nil}
+              (let [raw (if eq? (subs tok 19) (str (nth argv (inc i))))
+                    kw (normalize-cell-shadow-mode raw)]
+                (cond
+                  (held-cell-shadow-modes kw) {:ok? false :error :cell-shadow-mode-held :flag "--cell-shadow-mode" :value raw}
+                  (valid-modes kw) (recur (if eq? (inc i) (+ i 2)) (assoc acc :cell-shadow-mode kw))
+                  :else {:ok? false :error :invalid-cell-shadow-flag :flag "--cell-shadow-mode" :value raw})))))))))
+
+(defn resolve-effective-cell-shadow-policy
+  "Pure Gate G-C2a / BIP-065 Wave 2A resolver uniting CLI `--cell-shadow-mode` with optional `:domains :cell-shadow`
+   config-pointer override (`CLI > config-pointer-override > :active-cutover`). Fails closed on invalid
+   or held modes in any layer (never masked by `:disabled`)."
+  [cli-flags {:keys [explicit-cli-keys config-pointer-override]}]
+  (let [has-base? (and (map? cli-flags) (contains? cli-flags :cell-shadow-mode) (some? (:cell-shadow-mode cli-flags)))
+        base-raw (when has-base? (:cell-shadow-mode cli-flags))
+        base-mode (if has-base? (normalize-cell-shadow-mode base-raw) :active-cutover)
+        exp-set (set (or explicit-cli-keys #{}))
+        ovr (when (map? config-pointer-override) config-pointer-override)
+        has-ovr? (and ovr (contains? ovr :cell-shadow-mode) (some? (:cell-shadow-mode ovr)))
+        ovr-raw (when has-ovr? (:cell-shadow-mode ovr))
+        ovr-kw (when has-ovr? (normalize-cell-shadow-mode ovr-raw))
+        eff-raw (if (and ovr (contains? ovr :cell-shadow-mode) (not (exp-set :cell-shadow-mode)))
+                  (:cell-shadow-mode ovr) base-mode)
+        eff-kw (if (nil? eff-raw) :active-cutover (normalize-cell-shadow-mode eff-raw))]
+    (cond
+      (and (map? cli-flags) (false? (:ok? cli-flags))) cli-flags
+      (held-cell-shadow-modes base-mode) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested base-mode}
+      (held-cell-shadow-modes ovr-kw) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested ovr-kw}
+      (held-cell-shadow-modes eff-kw) {:ok? false :error :cell-shadow-mode-held :cell-shadow-mode :disabled :requested eff-kw}
+      (and has-base? (not (valid-modes base-mode))) {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value base-raw}
+      (and has-ovr? (not (valid-modes ovr-kw))) {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value ovr-raw}
+      (valid-modes eff-kw) {:ok? true :cell-shadow-mode eff-kw}
+      :else {:ok? false :error :invalid-cell-shadow-config-override :cell-shadow-mode :disabled :value eff-raw})))
+
+(defn resolve-config-cell-shadow-policy
+  "Single-authority Wave 50 config resolver (`CLI > :domains :cell-shadow / :cell-shadow > :disabled`).
+   Fails closed with `:cell-shadow-mode-held` if ANY config layer requests a held mode."
+  [config]
+  (let [c (if (map? config) config {})
+        a (when (map? (:cell-shadow c)) (:cell-shadow c))
+        b (when (map? (get-in c [:domains :cell-shadow])) (get-in c [:domains :cell-shadow]))
+        a-pol (when a (resolve-effective-cell-shadow-policy nil {:config-pointer-override a}))]
+    (if (and a-pol (not (:ok? a-pol)))
+      a-pol
+      (resolve-effective-cell-shadow-policy
+       (select-keys c [:cell-shadow-mode])
+       {:explicit-cli-keys (:explicit-cli-keys c) :config-pointer-override (merge a b)}))))
+
+(defn consensus-requires-cutover?
+  "Returns true iff consensus/snapshot state carries Schema v3+, immutable genesis cutover marker,
+   or non-empty Cell tables."
+  [state]
+  (boolean (and (map? state)
+                (or (account/cell-cutover-genesis? state)
+                    (seq (:cells state))
+                    (seq (:rev-by-origin state))
+                    (seq (:cell-nullifiers state))))))
+
+(def cell-cutover-genesis? "Re-export of `bitecho.economy.account/cell-cutover-genesis?`." account/cell-cutover-genesis?)
+
+(def resolve-cell-mode "Re-export of `bitecho.economy.account/resolve-cell-mode`." account/resolve-cell-mode)
 
 (defn rehydrate-shadow-from-consensus-cells
   "Gate G-C2a / G-C2b-2 / P5-B: Purely reconstructs `:cell-shadow` ephemeral working indexes
@@ -652,7 +731,16 @@
 (defn- cells-of [s] (or (:cells s) (get-in s [:cell-shadow :cells]) {}))
 (defn- live-kind? [c ok] (and (map? c) (= :live (:status c)) (= ok (:origin-kind c))))
 
-(def cell-by-origin "Re-export of `bitecho.config.flags/cell-by-origin`." flags/cell-by-origin)
+(defn cell-by-origin
+  "Returns the `:live` Cell for `[origin-kind origin-id]` from `state-or-sh`, or nil."
+  [s ok oid]
+  (when (and (map? s) (some? oid))
+    (let [id (str oid)
+          cs (or (:cells s) (get-in s [:cell-shadow :cells]) {})
+          bo (or (:by-origin s) (get-in s [:cell-shadow :by-origin]))
+          hit (when (map? bo) (get cs (get bo [ok id])))
+          live? #(and (map? %) (= :live (:status %)) (= ok (:origin-kind %)) (= id (:origin-id %)))]
+      (if (live? hit) hit (some #(when (live? %) %) (vals cs))))))
 
 (defn live-origin-ids
   "Returns the set of `:live` `:origin-id` strings for `origin-kind` in `state-or-sh`."
@@ -726,9 +814,17 @@
        :hashlock (:hashlock m) :timelock-epoch (:expires-epoch c)
        :pair-role (or (:pair-role m) :initiator) :status (if (= :live (:status c)) :locked (:status c))})))
 
-(def project-voucher-channel-from-cell "Re-export of `bitecho.config.flags/project-voucher-channel-from-cell`." flags/project-voucher-channel-from-cell)
-
-(def resolve-voucher-channel "Re-export of `bitecho.config.flags/resolve-voucher-channel`." flags/resolve-voucher-channel)
+(defn project-voucher-channel-from-cell
+  "Projects a legacy rollup escrow channel map from a `:voucher-channel` Cell."
+  [c]
+  (when (and (map? c) (= :voucher-channel (:origin-kind c)))
+    (let [m (or (:meta c) {}) rem-a (long (or (:amount c) 0)) cap (long (or (:cap m) rem-a))
+          base {:dac-id (:origin-id c) :payer (:owner c) :operator (:operator m)
+                :subnet-id (:subnet-id m) :asset-id (or (:asset-id c) :ECHO)
+                :cap cap :spent (max 0 (- cap rem-a)) :expiry-epoch (:expires-epoch c)
+                :settlement-grace-epochs (long (or (:settlement-grace-epochs m) 2))
+                :refunded? (not= :live (:status c))}]
+      (if-some [gc (:genesis-cid m)] (assoc base :genesis-cid gc) base))))
 
 ;; =============================================================================
 ;; Gate G-C2b-2: Direct Consensus-Cell Reducers (Zero Legacy Map Writes)

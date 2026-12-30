@@ -5663,17 +5663,17 @@
   (let [decoded (try
                   (hub-pers/decode-light-state raw-bytes)
                   (catch #?(:clj Exception :cljs :default) e
-                    {:__corrupt_error__ (or (ex-message e)
-                                            #?(:clj (.getMessage ^Exception e) :cljs (.-message e))
-                                            (str e))}))]
-    (if (or (not (map? decoded)) (contains? decoded :__corrupt_error__))
+                    {::corrupt-error (or (ex-message e)
+                                         #?(:clj (.getMessage ^Exception e) :cljs (.-message e))
+                                         (str e))}))]
+    (if (or (not (map? decoded)) (contains? decoded ::corrupt-error))
       (do
         (when on-corrupt!
           (on-corrupt! {:fx/type :fx/diagnose
                         :reason :local-state-corrupt-fallback
                         :error "local-state-corrupt-fallback"
                         :state-file (str state-file)
-                        :detail (if (map? decoded) (:__corrupt_error__ decoded) "non-map-fressian-root")}))
+                        :detail (if (map? decoded) (::corrupt-error decoded) "non-map-fressian-root")}))
         nil)
       (do
         (when (and backup-v0238! (hub-pers/legacy-v0238-state? decoded))
@@ -6754,7 +6754,7 @@
                     (on-done (cond-> {:ok? true :cid cid :bytes bs :blob blob :source src}
                                transport (assoc :transport transport)))))))
             legacy-get!
-            (fn []
+            (fn [rpc-err]
               (let [sub-for-auth (or (:subnet rpc-opts) (when state-atom (state-subnet state-atom)))
                     enc (or url-encode identity)
                     blob-path (str "/artifact/v1/blob/" cid)
@@ -6766,7 +6766,10 @@
                  (fn [res]
                    (if (:ok? res)
                      (commit-verified! (:bytes res) (:media-type res) (or (:source res) url) nil)
-                     (on-done (if (:error res) res {:ok? false :error "missing-artifact" :attempted [url]})))))))]
+                     (on-done (cond-> (if (:error res) res {:ok? false :error "missing-artifact" :attempted [url]})
+                                (and (nil? (:attempted res)) url) (assoc :attempted [url])
+                                (map? rpc-err) (assoc :rpc-error (or (:error rpc-err) :storage-rpc-failed))
+                                (:detail rpc-err) (assoc :rpc-detail (:detail rpc-err)))))))))]
         (if (and has-creds? send-http-rpc!)
           (storage-rpc-get-blob!
            state-atom
@@ -6794,8 +6797,8 @@
                (on-done {:ok? false :error "blob-cid-mismatch" :expected-cid cid
                          :actual-cid (:actual-cid rpc-hit) :attempted [(str base "/relay/v1/send")]})
 
-               :else (legacy-get!))))
-          (legacy-get!))))))
+               :else (legacy-get! rpc-hit))))
+          (legacy-get! nil))))))
 
 (defn hydrate-chunk-manifest-blob!
   "CPS cross-platform chunk-manifest detection & reassembly helper: when `raw-blob-bytes`
@@ -6811,7 +6814,8 @@
         mval (when u8 (chunk-const/try-parse-chunk-manifest-bytes u8))]
     (if-not mval
       (on-done cur-st)
-      (let [total-sha (get-in mval [:manifest "total_sha256"])]
+      (let [tree (chunk-const/chunk-manifest-v1->tree-v1 (:manifest mval))
+            total-sha (or (:total-sha256 tree) (get-in mval [:manifest "total_sha256"]))]
         (if (or (get-in cur-st [:artifact-blobs total-sha])
                 (get-in cur-st [:blobs total-sha]))
           (on-done cur-st)
@@ -6869,9 +6873,6 @@
         cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
                          (:pointer/target (core-record/state-resolve-pointer @state-atom (str req-sub) norm-path)))
         fallback-cid (or (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map) cached-ptr-cid)
-        hot-blob? (boolean (and fallback-cid
-                                (or (get-in @state-atom [:artifact-blobs fallback-cid])
-                                    (get-in @state-atom [:blobs fallback-cid]))))
         compact (or compact-bytes identity)
         enc (or url-encode identity)
         fetch-blob!
@@ -6921,9 +6922,8 @@
                       :write-cache-blob! (when (and state-dir write-cache-blob!)
                                            #(write-cache-blob! state-dir %1 %2))}
                      done-cb))
-                  hot (when sync-mark?
-                        (or (get-in @state-atom [:artifact-blobs target-cid])
-                            (get-in @state-atom [:blobs target-cid])))]
+                  hot (or (get-in @state-atom [:artifact-blobs target-cid])
+                          (get-in @state-atom [:blobs target-cid]))]
               (if hot
                 (maybe-hydrate-manifest!
                  (cache/inject-hydrated-blob @state-atom target-cid hot)
@@ -6942,19 +6942,16 @@
                        (fn [res]
                          (if (:ok? res)
                            (maybe-hydrate-manifest! (cache/inject-hydrated-blob @state-atom target-cid (:bytes res)) (:bytes res))
-                           (done-state! on-done state-atom)))))))))))]
+                           (on-done (vary-meta @state-atom assoc :bitecho/last-fetch-error (assoc res :stage :blob)))))))))))))]
     (cond
       (and explicit-cid norm-path) (done-state! on-done state-atom)
 
       explicit-cid
-      (if-let [hot (or (get-in @state-atom [:artifact-blobs explicit-cid])
-                       (get-in @state-atom [:blobs explicit-cid]))]
-        (on-done (cache/inject-hydrated-blob @state-atom explicit-cid hot))
-        (fetch-blob! explicit-cid false))
+      (fetch-blob! explicit-cid false)
 
       (not (:sync-pointer? sync-plan))
       (if fallback-cid
-        (if hot-blob? (done-state! on-done state-atom) (fetch-blob! fallback-cid false))
+        (fetch-blob! fallback-cid false)
         (done-state! on-done state-atom))
 
       :else
@@ -6977,8 +6974,8 @@
            (and (not (:fail-closed? sync-plan)) fallback-cid)
            (do (swap! state-atom update-in [:diagnostics :artifact-get-pointer-sync-fallback] inc0)
                (fetch-blob! fallback-cid true))
-           fallback-cid (if hot-blob? (done-state! on-done state-atom) (fetch-blob! fallback-cid false))
-           :else (done-state! on-done state-atom)))))))
+           fallback-cid (fetch-blob! fallback-cid false)
+           :else (on-done (vary-meta @state-atom assoc :bitecho/last-fetch-error (assoc ptr-res :stage :pointer)))))))))
 
 (defn handle-faucet-claim!
   "CPS cross-platform BIP-038 `faucet-claim` orchestrator (`POST /faucet/v1/challenge` ->

@@ -505,7 +505,16 @@
                   status (.statusCode resp)]
               (with-open [^java.io.InputStream is (.body resp)]
                 (if (not= 200 status)
-                  {:ok? false :error "missing-artifact" :status status :attempted [url]}
+                  (let [err-buf (byte-array 1024)
+                        n (.read is err-buf)
+                        err-body (when (pos? n) (String. err-buf 0 n java.nio.charset.StandardCharsets/UTF_8))
+                        parsed-err (when (and err-body (str/starts-with? (str/trim err-body) "{"))
+                                     (try (get (json/read-str err-body) "error") (catch Exception _ nil)))]
+                    {:ok? false
+                     :error (or (when (and (string? parsed-err) (not (str/blank? parsed-err))) parsed-err)
+                                (str "http-" status))
+                     :status status
+                     :attempted [url]})
                   (let [cl-opt (.firstValueAsLong (.headers resp) "content-length")]
                     (if (and max-bytes (.isPresent cl-opt) (> (.getAsLong cl-opt) max-bytes))
                       {:ok? false :error "vcs-checkout-too-large" :error-kw :vcs-checkout-too-large
@@ -763,25 +772,25 @@
                             (or (when norm-path
                                   (:pointer/target (core-record/state-resolve-pointer @state-atom req-sub norm-path)))
                                 (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
-           sync-attempted?
-           (boolean
-            (when (and (= eff-verb "artifact-get")
-                       (:sync-pointer? sync-plan)
-                       norm-path)
-              (let [ptr-res (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub norm-path rpc-opts)]
-                (cond
-                  (or (:ok? ptr-res) (:stale? ptr-res))
-                  true
+           [sync-attempted? ptr-fail]
+           (if (and (= eff-verb "artifact-get")
+                    (:sync-pointer? sync-plan)
+                    norm-path)
+             (let [ptr-res (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub norm-path rpc-opts)]
+               (cond
+                 (or (:ok? ptr-res) (:stale? ptr-res))
+                 [true nil]
 
-                  (and (not (:fail-closed? sync-plan)) cached-ptr-cid)
-                  (do
-                    (ln-shared/inc-diag! state-atom :artifact-get-pointer-sync-fallback)
-                    true)
+                 (and (not (:fail-closed? sync-plan)) cached-ptr-cid)
+                 (do
+                   (ln-shared/inc-diag! state-atom :artifact-get-pointer-sync-fallback)
+                   [true nil])
 
-                  :else
-                  false))))
+                 :else
+                 [false (when (map? ptr-res) (assoc ptr-res :stage :pointer))]))
+             [false nil])
            st @state-atom
-           chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])
+           chain-cids (cache/resolve-read-chain-cids st eff-verb cmd-map)
            hydrate-manifest-if-needed
            (fn [cur-st blob-or-bytes]
              (call-sync-cb!
@@ -814,25 +823,26 @@
                               (if-let [hot (or (get-in cur-st [:artifact-blobs target-cid])
                                                (get-in cur-st [:blobs target-cid]))]
                                 (hydrate-manifest-if-needed cur-st hot)
-                                (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
+                                (let [hyd (if state-dir (hydrate-cache-blob! state-dir target-cid state-atom) {:ok? false})]
                                   (if (:ok? hyd)
                                     (-> cur-st
                                         (cache/inject-hydrated-blob target-cid (:blob hyd))
                                         (hydrate-manifest-if-needed (:blob hyd)))
                                     (if (and (= eff-verb "artifact-get") (not local-only?) (seq urls))
-                                      (let [rem (some (fn [u]
-                                                        (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
-                                                          (when (:ok? r) r)))
-                                                      urls)]
+                                      (let [attempts (mapv #(fetch-and-hydrate-artifact-blob! state-dir state-atom % target-cid rpc-opts) urls)
+                                            rem (some #(when (:ok? %) %) attempts)]
                                         (if (:ok? rem)
                                           (-> cur-st
                                               (cache/inject-hydrated-blob target-cid (:blob rem))
                                               (hydrate-manifest-if-needed (:blob rem)))
-                                          cur-st))
+                                          (if-let [fail-res (last (filter map? attempts))]
+                                            (vary-meta cur-st assoc :bitecho/last-fetch-error (assoc fail-res :stage :blob))
+                                            cur-st)))
                                       cur-st)))))
                             st
                             chain-cids)
-                    st)]
+                    (cond-> st
+                      ptr-fail (vary-meta assoc :bitecho/last-fetch-error ptr-fail)))]
        (if (and sync-attempted?
                 norm-path
                 (let [tcid (:pointer/target (core-record/state-resolve-pointer hyd-st req-sub norm-path))]

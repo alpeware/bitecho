@@ -36,6 +36,8 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
@@ -11137,6 +11139,137 @@
                        (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid pg-v2-map))
                        (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid {:type :gossip :payload {}}))
                        (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid nil))))))
+
+;; =============================================================================
+;; BIP-067 Wave 2 (FINAL) — Prism 383 & 386 UX Invariants (Rule 1 Strict TDD)
+;; =============================================================================
+
+(defspec ^{:doc "BIP-067 Wave 2 (Prism 383): `ctl get --cid <manifest-cid>` invokes `hydrate-chunk-manifest-blob!` and reassembles chunked payloads cleanly whether the manifest is already hot in state or fetched remotely."}
+  prop-ctl-get-cid-hydrates-chunk-manifest-hot-and-remote 20
+  (prop/for-all
+   [tail gen-nonblank-ascii
+    hot-manifest? gen/boolean]
+   (let [{:keys [pubkey-hex]} (make-test-identity)
+         {:keys [c0-cid c0-bytes c1-cid c1-bytes total-sha manifest-bytes manifest-cid]}
+         (make-two-chunk-manifest-fixture pubkey-hex tail)
+         manifest-blob (data/make-blob manifest-bytes "application/json")
+         st0 (cond-> {:subnet-id "devnet.bitecho.org"
+                      :artifact-blobs {}
+                      :blobs {}
+                      :diagnostics {}}
+               hot-manifest? (assoc-in [:artifact-blobs manifest-cid] manifest-blob))
+         sa (atom st0)
+         result-st (atom nil)
+         blob-store {manifest-cid manifest-bytes
+                     c0-cid c0-bytes
+                     c1-cid c1-bytes}]
+     (ln-shared/hydrate-artifact-get!
+      nil sa {"cmd" "artifact-get" "cid" manifest-cid} "https://ns1.bitecho.org" {}
+      {:state-dir nil
+       :url-encode identity
+       :compact-bytes identity
+       :legacy-get-blob-bytes!
+       (fn [url _auth done]
+         (let [hit-cid (some (fn [c] (when (str/includes? url c) c)) (keys blob-store))]
+           (if-let [bs (get blob-store hit-cid)]
+             (done {:ok? true :bytes bs :source url})
+             (done {:ok? false :status 404 :error "missing-artifact" :attempted [url]}))))}
+      #(reset! result-st %))
+     (let [st1 @result-st
+           cmd {"cmd" "artifact-get" "cid" manifest-cid}
+           [_ get-fx] (hub-storage/exec-artifact-get st1 cmd "devnet.bitecho.org")
+           resp (hub-common/fx-reply get-fx)]
+       (and (true? (get resp "ok"))
+            (true? (get resp "chunked"))
+            (= total-sha (get resp "total_sha256"))
+            (some? (get-in st1 [:artifact-blobs total-sha])))))))
+
+(defspec ^{:doc "BIP-067 Wave 2 (Prism 386): When Storage RPC fails and legacy HTTP fallback returns 402 `blob-not-in-public-allowlist` (or another error), `hydrate-artifact-get!` + `exec-artifact-get` preserves and surfaces `fetch_error`, `http_status`, and `rpc_error` in `diagnose`."}
+  prop-ctl-get-path-sync-failure-preserves-rpc-and-http-402-diagnose 25
+  (prop/for-all
+   [path-seg (gen/not-empty gen/string-alphanumeric)
+    http-err (gen/elements ["blob-not-in-public-allowlist" "payment-required" "replica-unauthorized"])
+    rpc-err (gen/elements [:rpc-timeout :storage-rpc-unavailable :rpc-payment-required])]
+   (let [kp (crypto/generate-keypair)
+         pk-hex (basalt/bytes->hex (:public-key kp))
+         sub "devnet.bitecho.org"
+         path (str "docs/" path-seg ".md")
+         missing-cid (data/compute-cid (fressian/utf8->bytes (str "missing-" path-seg)))
+         ptr (data/sign-pointer (:private-key kp)
+                                {:pointer/authority pk-hex
+                                 :pointer/subnet sub
+                                 :pointer/path path
+                                 :pointer/seq 1
+                                 :pointer/target missing-cid
+                                 :pointer/proof {:proof/type :self}})
+         rec-res (data/apply-pointer {:subnet-id sub
+                                      :record-table (record/init-record-table)
+                                      :artifact-blobs {}
+                                      :blobs {}
+                                      :diagnostics {}}
+                                     ptr nil)
+         st0 (:state rec-res)
+         sa (atom st0)
+         result-st (atom nil)]
+     (ln-shared/hydrate-artifact-get!
+      nil sa {"cmd" "artifact-get" "path" path "sync" true} "https://ns1.bitecho.org"
+      {:pubkey-hex pk-hex :privkey-bytes (:private-key kp)}
+      {:state-dir nil
+       :url-encode identity
+       :compact-bytes identity
+       :parse-json (fn [_] {"ok" false "error" "not-found"})
+       :send-http-rpc! (fn [_url _wire _opts cb] (cb {:ok? false :error rpc-err}))
+       :legacy-get-pointer-str! (fn [_url _auth cb] (cb nil))
+       :legacy-get-blob-bytes!
+       (fn [url _auth done]
+         (done {:ok? false :status 402 :error http-err :attempted [url]}))}
+      #(reset! result-st %))
+     (let [cmd {"cmd" "artifact-get" "path" path}
+           [_ get-fx] (hub-storage/exec-artifact-get @result-st cmd sub)
+           resp (hub-common/fx-reply get-fx)
+           diag (get resp "diagnose")]
+       (and (false? (get resp "ok"))
+            (= "artifact-missing-on-replicas" (get diag "reason"))
+            (= http-err (get diag "fetch_error"))
+            (= 402 (get diag "http_status"))
+            (string? (get diag "rpc_error")))))))
+
+(defspec ^{:doc "BIP-067 Wave 2 (Prism 383): Durable `inbox-peek` ack watermark persists in light-node state across Fressian sanitize/encode/decode restarts so already-acked messages are not re-surfaced."}
+  prop-inbox-peek-ack-watermark-persists-across-restart 30
+  (prop/for-all
+   [ack-n (gen/choose 1 5)
+    extra-n (gen/choose 1 4)]
+   (let [kp (crypto/generate-keypair)
+         pk-hex (basalt/bytes->hex (:public-key kp))
+         sub "devnet.bitecho.org"
+         msgs (mapv (fn [i] {:session-id "s1" :sender "peer1" :text (str "m" i) :msg-seq i :subnet-id sub})
+                    (range 1 (inc ack-n)))
+         bcasts (mapv (fn [i] {:msg-id (str "b" i) :sender "peer2" :text (str "b" i) :seq i :subnet-id sub})
+                      (range 1 (inc ack-n)))
+         st0 (-> (hub-pers/init-light-state {:pubkey-hex pk-hex} {:subnet-id sub})
+                 (assoc :inbox msgs :broadcast-inbox bcasts))
+         ;; Peek with ack_seq = ack-n persists watermark without draining
+         [st-acked ack-fx] (hub-session/exec-inbox st0 {"cmd" "inbox" "peek" true "ack_seq" ack-n "subnet_id" sub})
+         ack-resp (hub-common/fx-reply ack-fx)
+         ;; Simulate full restart: sanitize -> Fressian encode -> Fressian decode
+         encoded (hub-pers/encode-light-state (state-root/sanitize-state-root-for-persistence st-acked))
+         st-restarted (hub-pers/decode-light-state encoded)
+         ;; Peek after restart must NOT re-surface already-acked messages (seq <= ack-n)
+         [_ peek-fx] (hub-session/exec-inbox st-restarted {"cmd" "inbox" "peek" true "subnet_id" sub})
+         peek-resp (hub-common/fx-reply peek-fx)
+         ;; Newly arriving messages with seq > ack-n MUST surface
+         new-msgs (mapv (fn [i] {:session-id "s1" :sender "peer1" :text (str "new-" i) :msg-seq i :subnet-id sub})
+                        (range (inc ack-n) (+ ack-n extra-n 1)))
+         st-with-new (update st-restarted :inbox into new-msgs)
+         [_ peek-new-fx] (hub-session/exec-inbox st-with-new {"cmd" "inbox" "peek" true "subnet_id" sub})
+         peek-new-resp (hub-common/fx-reply peek-new-fx)]
+     (and (true? (get ack-resp "ok"))
+          (= ack-n (get ack-resp "ack_watermark"))
+          (= ack-n (count (:inbox st-acked)))
+          (= ack-n (get-in st-restarted [:inbox-ack-watermarks sub]))
+          (empty? (get peek-resp "messages"))
+          (empty? (get peek-resp "broadcasts"))
+          (= extra-n (count (get peek-new-resp "messages")))))))
 
 
 

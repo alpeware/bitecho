@@ -42,21 +42,23 @@
 
 (def ^:const ratchets-v3
   "Exact GREEN-at-current ceilings for Gap Analysis #3 §6 architectural invariants
-   (zero slack, monotonic — tightened in BIP-065 Wave 1: fx-unregistered-families 4->0,
-   legacy-adapter-bypass 10->0, raw-signing-calls 238->235; Wave 2A: cell-legacy-branches 58->33;
-   Wave 2B (FINAL): cell-legacy-branches 33->0)."
-  {:max-zero-caller-primitives 6
+   (zero slack, monotonic — tightened in BIP-067 Wave 2 FINAL:
+   domain-fns-in-config 13->0, dropped-effect-calls 16->0, underscore-state-keys 7->0,
+   zero-caller-primitives 6->2 [preserving principal/prove & grant/issue-grant for BIP-070],
+   legacy-effect-shapes 426->422, dup-names-ge2 242->239, re-export-aliases 366->363,
+   diag-writes 735->734)."
+  {:max-zero-caller-primitives 2
    :max-mutable-cells 243
    :max-effect-executors-broad 72
-   :max-legacy-effect-shapes 426
+   :max-legacy-effect-shapes 422
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 242
-   :max-re-export-aliases 366
-   :max-diag-writes 735
-   :max-dropped-effect-calls 16
-   :max-underscore-state-keys 7
+   :max-dup-names-ge2 239
+   :max-re-export-aliases 363
+   :max-diag-writes 734
+   :max-dropped-effect-calls 0
+   :max-underscore-state-keys 0
    :max-pointer-table-writers 0
    :max-cell-legacy-branches 0
    :max-v2-projection-sites 0
@@ -66,7 +68,7 @@
    :max-pipe-signing-strings 59
    :max-legacy-adapter-bypass 0
    :max-revocation-stores 19
-   :max-domain-fns-in-config 13
+   :max-domain-fns-in-config 0
    :max-node-unhandled-snapshot-ops 0
    :max-jvm-unhandled-snapshot-ops 0
    :max-verb-registry-any-fields 0

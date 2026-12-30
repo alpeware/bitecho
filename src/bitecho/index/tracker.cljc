@@ -334,7 +334,7 @@
 (defn- strip-internal-event-keys
   [ev]
   (if (map? ev)
-    (dissoc ev :_actor :_era :_marker-epoch)
+    (dissoc ev :tracker/actor :tracker/era :tracker/marker-epoch)
     ev))
 
 (defn compute-grandfathered-digest
@@ -700,7 +700,7 @@
          :actor actor
          :has-marker? false
          :has-era1? false
-         :events (mapv #(assoc % :_actor actor :_era 0) pre-events)
+         :events (mapv #(assoc % :tracker/actor actor :tracker/era 0) pre-events)
          :diagnostics []})
       (let [max-ep (effective-max-chain-epoch opts)
             require-pins? (not (true? (:allow-unpinned-test-markers? opts)))
@@ -779,8 +779,8 @@
                :actor actor
                :has-marker? true
                :has-era1? (boolean (seq sorted-post))
-               :events (into (mapv #(assoc % :_actor actor :_era 0) pre-events)
-                             (mapv #(assoc % :_actor actor :_era 1) sorted-post))
+               :events (into (mapv #(assoc % :tracker/actor actor :tracker/era 0) pre-events)
+                             (mapv #(assoc % :tracker/actor actor :tracker/era 1) sorted-post))
                :diagnostics []})))))))
 
 (defn- event-fold-sort-key
@@ -791,16 +791,16 @@
       NO `:marker-epoch` in cross-actor key so a single actor re-cutting never jumps
       ahead of peers' causal `:chain-epoch`!)"
   [ev]
-  (if (= 1 (:_era ev))
+  (if (= 1 (:tracker/era ev))
     [1
      (long (:chain-epoch ev))
      (long (:event-seq ev))
-     (actor-str (:_actor ev))
+     (actor-str (:tracker/actor ev))
      (str (:event-id ev))]
     [0
      (long (if (schema/safe-long-int? (:ts-ms ev)) (:ts-ms ev) 0))
      0
-     (actor-str (:_actor ev))
+     (actor-str (:tracker/actor ev))
      (str (:event-id ev))]))
 
 (defn fold-actor-logs
@@ -833,7 +833,7 @@
           (fn [{:keys [items] :as acc} ev]
             (let [item-id (some-> (:item-id ev) str str/trim)
                   op (or (kw-or-nil (:op ev)) :upsert)
-                  actor (:_actor ev)
+                  actor (:tracker/actor ev)
                   fields (or (:fields ev) {})]
               (cond
                 (or (nil? item-id) (str/blank? item-id))

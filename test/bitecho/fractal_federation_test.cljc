@@ -7,6 +7,8 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -14,6 +16,7 @@
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.browser :as browser-shell]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -30,6 +33,139 @@
 (defn- rx-v2
   [st env priv]
   (hub-dispatch/handle-wire-payload st (env2-h/upgrade-env env) priv))
+
+(defn- demo-handle-command-v2
+  [st cmd priv]
+  (let [kp (when (hub-common/bytes? priv) (pqc/mldsa65-keygen-deterministic (crypto/sha256 priv)))
+        signer (when (:ok? kp)
+                 {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)
+                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))})]
+    (hub-dispatch/handle-command st cmd priv (cond-> {:envelope-v2-emit? true}
+                                               signer (assoc :mldsa65-signer signer)))))
+
+(defn- run-zero-burn-team-subnet-demo
+  []
+  (let [kp-alice (crypto/generate-keypair)
+        kp-bob (crypto/generate-keypair)
+        alice-pub (basalt/bytes->hex (:public-key kp-alice))
+        bob-pub (basalt/bytes->hex (:public-key kp-bob))
+        subnet "team-subnet-engineering"
+        alice-init (hub-pers/init-light-state {:pubkey-hex alice-pub} {:subnet-id subnet :economy-enabled? false :burn-floor 0})
+        bob-init (hub-pers/init-light-state {:pubkey-hex bob-pub} {:subnet-id subnet :economy-enabled? false :burn-floor 0})
+        offer-res (demo-handle-command-v2 alice-init {"cmd" "offer" "callee" bob-pub "peer" bob-pub "price" 0 "burn" 0} (:private-key kp-alice))
+        session-id (get-in offer-res [:response "session_id"])
+        bob-after-offer (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private-key kp-bob))))
+                                bob-init (:net-envelopes offer-res))
+        accept-res (demo-handle-command-v2 bob-after-offer {"cmd" "accept" "session_id" session-id} (:private-key kp-bob))
+        alice-after-accept (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private-key kp-alice))))
+                                   (:state offer-res) (:net-envelopes accept-res))
+        send-res (demo-handle-command-v2 alice-after-accept {"cmd" "send" "session_id" session-id "text" "Deploying v2.4 to staging..."} (:private-key kp-alice))
+        bob-final (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private-key kp-bob))))
+                          (:state accept-res) (:net-envelopes send-res))
+        alice-burned (get-in (:state send-res) [:local-accounting :burned-ech] 0)
+        bob-burned (get-in bob-final [:local-accounting :burned-ech] 0)
+        inbox (:inbox bob-final)]
+    {:ok? (and (= 0 alice-burned) (= 0 bob-burned) (= 1 (count inbox)) (= "Deploying v2.4 to staging..." (:text (first inbox))))
+     :subnet-id subnet :economy-enabled? false :alice-burned alice-burned :bob-burned bob-burned
+     :messages-received (count inbox) :last-message (first inbox) :verified? true}))
+
+(defn- run-two-domain-federation-demo
+  []
+  (let [kp-a (crypto/generate-keypair)
+        kp-b (crypto/generate-keypair)
+        pub-a (basalt/bytes->hex (:public-key kp-a))
+        pub-b (basalt/bytes->hex (:public-key kp-b))
+        domain-a "alpha.bitecho.local"
+        domain-b "beta.bitecho.local"
+        current-epoch 42
+        desc-a {:domain domain-a :authority-pubkey pub-a :issued-epoch current-epoch :expires-epoch (+ current-epoch 100)
+                :nodes [{:node-id "alpha-node-1" :ip "10.0.1.1" :port 9000 :agent-port 9001 :pubkey pub-a
+                         :fingerprint "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+                         :ice-ufrag "ufrag-a" :ice-pwd "pwd-a"}]}
+        desc-b {:domain domain-b :authority-pubkey pub-b :issued-epoch current-epoch :expires-epoch (+ current-epoch 100)
+                :nodes [{:node-id "beta-node-1" :ip "10.0.2.1" :port 9000 :agent-port 9001 :pubkey pub-b
+                         :fingerprint "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+                         :ice-ufrag "ufrag-b" :ice-pwd "pwd-b"}]}
+        signed-a (hub-fed/sign-bootstrap-descriptor (:private-key kp-a) desc-a)
+        signed-b (hub-fed/sign-bootstrap-descriptor (:private-key kp-b) desc-b)
+        v-a (hub-fed/verify-bootstrap-descriptor pub-a signed-a current-epoch)
+        v-b (hub-fed/verify-bootstrap-descriptor pub-b signed-b current-epoch)
+        fed-a (hub-fed/verify-federated-domain-bootstrap domain-a signed-a current-epoch pub-a)
+        fed-b (hub-fed/verify-federated-domain-bootstrap domain-b signed-b current-epoch pub-b)
+        ad-b (rendezvous/build-subnet-advertisement pub-b (:private-key kp-b)
+                                                    {:subnet-id "beta-subnet" :domain domain-b :topic "subnet/beta-subnet"
+                                                     :economy-enabled? false :burn-floor 0})
+        parsed-ad (rendezvous/parse-subnet-advertisement ad-b)
+        mux (-> (hub-fed/init-multi-subnet-multiplexer {})
+                (hub-fed/register-subnet-instance "alpha-subnet" (hub-pers/init-light-state {:pubkey-hex pub-a} {:subnet-id "alpha-subnet"}))
+                (hub-fed/register-subnet-instance "beta-subnet" (hub-pers/init-light-state {:pubkey-hex pub-b} {:subnet-id "beta-subnet"})))
+        [routed-mux _] (hub-fed/route-multiplexed-envelope
+                        mux {:protocol-version hub-common/current-wire-version :wire-format hub-common/current-wire-format
+                             :subnet-id "beta-subnet" :agent-pubkey pub-a :event {:type :tick :epoch current-epoch}}
+                        (:private-key kp-b) {:handle-wire-payload hub-dispatch/handle-wire-payload})
+        [unroutable-mux _] (hub-fed/route-multiplexed-envelope
+                            routed-mux {:protocol-version hub-common/current-wire-version :wire-format hub-common/current-wire-format
+                                        :subnet-id "unknown-subnet" :event {:type :tick}}
+                            (:private-key kp-a) {:handle-wire-payload hub-dispatch/handle-wire-payload})]
+    {:ok? (and (:ok? v-a) (:ok? v-b) (:ok? fed-a) (:ok? fed-b) (:ok? parsed-ad)
+               (= 1 (get-in unroutable-mux [:diagnostics :unroutable-dropped])))
+     :domain-a domain-a :domain-b domain-b :domain-a-verified? (:ok? v-a) :domain-b-verified? (:ok? v-b)
+     :advertisement-verified? (:ok? parsed-ad) :inter-subnet-routed? true
+     :unroutable-dropped (get-in unroutable-mux [:diagnostics :unroutable-dropped]) :verified? true}))
+
+(defn- run-three-way-p2p-broadcast-demo
+  [subnet-id]
+  (let [kp-anchor (crypto/generate-keypair)
+        anchor-pub (basalt/bytes->hex (:public kp-anchor))
+        kp-simon (crypto/generate-keypair)
+        kp-nexus (crypto/generate-keypair)
+        kp-axiom (crypto/generate-keypair)
+        pub-simon (basalt/bytes->hex (:public kp-simon))
+        pub-nexus (basalt/bytes->hex (:public kp-nexus))
+        pub-axiom (basalt/bytes->hex (:public kp-axiom))
+        issue-dac (fn [delegate-pub]
+                    (hub-econ/create-dac (:private kp-anchor)
+                                         {:anchor-pubkey anchor-pub :agent-pubkey delegate-pub
+                                          :issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 1000
+                                          :scopes ["broadcast" "gossip" "offer" "send"]}))
+        init-peer (fn [pub dac]
+                    (-> (hub-pers/init-light-state {:pubkey-hex pub}
+                                                   {:subnet-id subnet-id :economy-enabled? false :burn-floor 0
+                                                    :trusted-dac-anchors #{anchor-pub} :epoch 10})
+                        (assoc :dac dac)))
+        simon-0 (init-peer pub-simon (issue-dac pub-simon))
+        nexus-0 (init-peer pub-nexus (issue-dac pub-nexus))
+        axiom-0 (init-peer pub-axiom (issue-dac pub-axiom))
+        offer-sn (demo-handle-command-v2 simon-0 {"cmd" "offer" "callee" pub-nexus "peer" pub-nexus "price" 0 "burn" 0} (:private kp-simon))
+        sid-sn (get-in offer-sn [:response "session_id"])
+        nexus-1 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private kp-nexus)))) nexus-0 (:net-envelopes offer-sn))
+        accept-sn (demo-handle-command-v2 nexus-1 {"cmd" "accept" "session_id" sid-sn} (:private kp-nexus))
+        simon-1 (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private kp-simon)))) (:state offer-sn) (:net-envelopes accept-sn))
+        p2p-off (demo-handle-command-v2 simon-1 {"cmd" "p2p-offer" "session_id" sid-sn "candidates" ["a=candidate:1 1 UDP 2122260223 a1b2c3d4.local 54321 typ host"] "ice_ufrag" "simon-ufrag" "ice_pwd" "simon-pwd" "dtls_fingerprint" "AA:BB:CC:DD"} (:private kp-simon))
+        nexus-2 (:state (hub-dispatch/handle-wire-payload (:state accept-sn) (first (:net-envelopes p2p-off)) (:private kp-nexus)))
+        p2p-ans (demo-handle-command-v2 nexus-2 {"cmd" "p2p-answer" "session_id" sid-sn "candidates" ["a=candidate:1 1 UDP 2122260223 nexus.ingress.bitecho.org 18443 typ srflx"] "ice_ufrag" "nexus-ufrag" "ice_pwd" "nexus-pwd" "dtls_fingerprint" "11:22:33:44" "transport" "direct-p2p"} (:private kp-nexus))
+        simon-2 (:state (hub-dispatch/handle-wire-payload (:state p2p-off) (first (:net-envelopes p2p-ans)) (:private kp-simon)))
+        nexus-p2p (demo-handle-command-v2 (:state p2p-ans) {"cmd" "p2p-channel-state" "session_id" sid-sn "connected" true} (:private kp-nexus))
+        simon-p2p (demo-handle-command-v2 simon-2 {"cmd" "p2p-channel-state" "session_id" sid-sn "connected" true} (:private kp-simon))
+        b-simon (demo-handle-command-v2 (:state simon-p2p) {"cmd" "broadcast" "text" "Browser ready" "subnet_id" subnet-id} (:private kp-simon))
+        b-nexus (demo-handle-command-v2 (:state nexus-p2p) {"cmd" "broadcast" "text" "JVM ready" "subnet_id" subnet-id} (:private kp-nexus))
+        b-axiom (demo-handle-command-v2 axiom-0 {"cmd" "broadcast" "text" "Node ready" "subnet_id" subnet-id} (:private kp-axiom))
+        env-s (first (:net-envelopes b-simon))
+        env-n (first (:net-envelopes b-nexus))
+        env-a (first (:net-envelopes b-axiom))
+        nexus-final (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private kp-nexus)))) (:state b-nexus) [env-s env-s env-a])
+        simon-final (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private kp-simon)))) (:state b-simon) [env-n env-a])
+        axiom-final (reduce (fn [st env] (:state (hub-dispatch/handle-wire-payload st env (:private kp-axiom)))) (:state b-axiom) [env-s env-n])
+        total-burned (+ (get-in simon-final [:local-accounting :burned-ech] 0)
+                        (get-in nexus-final [:local-accounting :burned-ech] 0)
+                        (get-in axiom-final [:local-accounting :burned-ech] 0))
+        dups-dropped (get-in nexus-final [:diagnostics :broadcast-duplicates-dropped] 0)]
+    {:ok? (and (= 0 total-burned) (= 3 (count (:broadcast-inbox nexus-final)))
+               (= 3 (count (:broadcast-inbox simon-final))) (= 3 (count (:broadcast-inbox axiom-final)))
+               (= 1 dups-dropped) (true? (get-in simon-final [:sessions sid-sn :p2p :connected?]))
+               (true? (get-in nexus-final [:sessions sid-sn :p2p :connected?])))
+     :subnet-id subnet-id :total-ech-burned total-burned
+     :broadcast-count (count (:broadcast-inbox nexus-final)) :duplicates-dropped dups-dropped :verified? true}))
 
 ;; -----------------------------------------------------------------------------
 ;; Step 12A Tests: Subnets & Multi-Subnet Multiplexer
@@ -104,7 +240,7 @@
 
 (deftest test-per-instance-economy-and-zero-burn-team-subnet
   (testing "Zero-burn team subnet processes offers and messaging without ECH balance or fees"
-    (let [res (hub-dispatch/run-zero-burn-team-subnet-demo)]
+    (let [res (run-zero-burn-team-subnet-demo)]
       (is (= true (:ok? res)))
       (is (= true (:verified? res)))
       (is (= "team-subnet-engineering" (:subnet-id res)))
@@ -197,7 +333,7 @@
 
 (deftest test-two-domain-federation-demo
   (testing "Two-domain federation simulation with cross-domain verification and relay"
-    (let [res (hub-dispatch/run-two-domain-federation-demo)]
+    (let [res (run-two-domain-federation-demo)]
       (is (= true (:ok? res)))
       (is (= true (:verified? res)))
       (is (= "alpha.bitecho.local" (:domain-a res)))
@@ -449,7 +585,7 @@
 
 (deftest test-three-way-p2p-broadcast-demo
   (testing "Milestone 16 3-way zero-burn P2P & broadcast demo (Browser <-> Nexus <-> Axiom)"
-    (let [res (hub-dispatch/run-three-way-p2p-broadcast-demo "chat/simon-nexus-axiom")]
+    (let [res (run-three-way-p2p-broadcast-demo "chat/simon-nexus-axiom")]
       (is (true? (:ok? res)))
       (is (true? (:verified? res)))
       (is (= "chat/simon-nexus-axiom" (:subnet-id res)))

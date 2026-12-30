@@ -377,11 +377,11 @@
                  sep (gen/elements ["=" " "])]
                 (let [mode-str (name mode-kw)
                       mk (fn [v] (if (= sep "=") [(str "--cell-shadow-mode=" v)] ["--cell-shadow-mode" v]))
-                      p-ok (flags/parse-cell-shadow-flags (mk mode-str))
-                      p-bad (flags/parse-cell-shadow-flags (mk bad-str))
+                      p-ok (cell/parse-cell-shadow-flags (mk mode-str))
+                      p-bad (cell/parse-cell-shadow-flags (mk bad-str))
                       cli-ok (server-shared/parse-window1-pqc-cli-flags (mk mode-str))
                       pol-ok (server-shared/resolve-server-cell-shadow-policy cli-ok)
-                      pol-unmasked-bad (flags/resolve-effective-cell-shadow-policy
+                      pol-unmasked-bad (cell/resolve-effective-cell-shadow-policy
                                         {:cell-shadow-mode :bogus}
                                         {:explicit-cli-keys #{} :config-pointer-override {:cell-shadow-mode :disabled}})
                       sf-wire (flags/security-flags->wire (flags/build-security-flags-echo {:cell-shadow-mode mode-kw}))
@@ -1473,9 +1473,9 @@
                                      :node-private-key (:privkey ed) :keypair (:kp ed) :peers-map {(:pubkey ed) (:public (:kp ed))}))
                       st1 (sm/execute-finalized-blocks st0 [{:epoch 1 :hash "blk-h3-1" :prev-hash "genesis" :proposer (:pubkey ed) :receipts [] :transactions []}])
                       tick-res (sm/handle-event st1 {:type :tick :rng (crypto/make-random 1)})]
-                  (and (= :active-cutover (flags/resolve-cell-mode {:cell-shadow-mode :disabled :config {:snapshot-schema-version 3}}))
-                       (= :active-cutover (flags/resolve-cell-mode {:cell-shadow-mode :disabled :cell-cutover-genesis? true}))
-                       (= :active-cutover (flags/resolve-cell-mode {:cell-shadow-mode :disabled :config {:tokenomics-version 2}}))
+                  (and (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :config {:snapshot-schema-version 3}}))
+                       (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :cell-cutover-genesis? true}))
+                       (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :config {:tokenomics-version 2}}))
                        (= :active-cutover (:cell-shadow-mode st-auto))
                        mismatch?
                        (:ok? ok-cu) (= :active-cutover (get-in ok-cu [:state :cell-shadow-mode]))

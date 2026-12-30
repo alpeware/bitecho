@@ -1153,13 +1153,7 @@
       (is (= :missing-handle-wire-payload-fn (-> wire-res :stdout-events first (get "reason"))))
       (is (false? (get-in cmd-res [:response "ok"])))
       (is (= "missing-handle-command-fn" (get-in cmd-res [:response "error"])))
-      (is (= 1 (get-in unroutable [:state :diagnostics :unroutable-dropped])))
-      (is (= {:ok? false :error :missing-demo-callbacks}
-             (hub-fed/run-zero-burn-team-subnet-demo)))
-      (is (= {:ok? false :error :missing-init-light-state-fn}
-             (hub-fed/run-two-domain-federation-demo)))
-      (is (= {:ok? false :error :missing-demo-callbacks}
-             (hub-fed/run-three-way-p2p-broadcast-demo "chat/test"))))))
+      (is (= 1 (get-in unroutable [:state :diagnostics :unroutable-dropped]))))))
 
 (deftest ^:fast hub-federation-shim-parity-and-diag-bump-test
   (testing "core shims delegate cleanly to hub/federation and bump :subnet-mismatch-dropped"

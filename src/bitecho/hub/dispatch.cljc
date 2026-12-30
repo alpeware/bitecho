@@ -4,9 +4,6 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -683,35 +680,6 @@
    (let [c (hub-common/native->compat
             (hub-fed/dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes (merge {:handle-command handle-command} opts)))]
      (-> c (assoc :mux (:state c)) (dissoc :state)))))
-
-(defn- demo-handle-command-v2
-  [st cmd priv]
-  (let [kp (when (hub-common/bytes? priv) (pqc/mldsa65-keygen-deterministic (crypto/sha256 priv)))
-        signer (when (:ok? kp)
-                 {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)
-                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))})]
-    (handle-command st cmd priv (cond-> {:envelope-v2-emit? true}
-                                  signer (assoc :mldsa65-signer signer)))))
-
-(defn- demo-fed-opts []
-  {:init-light-state hub-pers/init-light-state
-   :handle-command demo-handle-command-v2
-   :handle-wire-payload handle-wire-payload})
-
-(defn run-zero-burn-team-subnet-demo
-  "Delegates to `hub-fed/run-zero-burn-team-subnet-demo`."
-  []
-  (hub-fed/run-zero-burn-team-subnet-demo (demo-fed-opts)))
-
-(defn run-two-domain-federation-demo
-  "Delegates to `hub-fed/run-two-domain-federation-demo`."
-  []
-  (hub-fed/run-two-domain-federation-demo (demo-fed-opts)))
-
-(defn run-three-way-p2p-broadcast-demo
-  "Delegates to `hub-fed/run-three-way-p2p-broadcast-demo`."
-  ([] (run-three-way-p2p-broadcast-demo config/default-network-uri))
-  ([subnet-id] (hub-fed/run-three-way-p2p-broadcast-demo subnet-id (demo-fed-opts))))
 
 (defn init-anchor-state
   "Delegates to `hub-fed/init-anchor-state`."

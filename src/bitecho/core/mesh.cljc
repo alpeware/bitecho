@@ -11,7 +11,6 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
@@ -586,7 +585,7 @@
    `:active-cutover` from consensus Schema v3 / non-empty Cell tables when omitted, and
    failing closed (`:cell-mode-consensus-mismatch`) if an explicit mode conflicts with consensus."
   [state cfg]
-  (let [pol (flags/resolve-config-cell-shadow-policy cfg)]
+  (let [pol (cell-shadow/resolve-config-cell-shadow-policy cfg)]
     (when-not (:ok? pol)
       (throw (ex-info (str "Cell-shadow policy rejected: " (name (or (:error pol) :invalid-cell-shadow-policy))) pol)))
     (let [pol-mode (:cell-shadow-mode pol)
@@ -605,7 +604,7 @@
                                  :diagnose (assoc d :fx/type :fx/diagnose :code :cell-mode-consensus-mismatch :severity :error :count 1))))))
       (let [mode (if (and consensus-req? (not explicit-mode?)) :active-cutover pol-mode)
             cut? (= :active-cutover mode)
-            genesis-cut? (flags/cell-cutover-genesis? state)
+            genesis-cut? (cell-shadow/cell-cutover-genesis? state)
             net-uri (or (:network-uri scfg) (:network-uri state) "devnet.bitecho.org")
             gen-cid (or (:network-genesis-cid state) (:network-genesis-cid scfg) "")
             st0 (cond-> (-> state (assoc :cell-shadow-mode mode) (assoc-in [:config :cell-shadow-mode] mode))

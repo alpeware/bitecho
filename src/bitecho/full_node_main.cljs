@@ -1024,10 +1024,15 @@
              (:state-dir rt) ncid (:shell-atom rt)
              (fn [disk-res]
                (if (:ok? disk-res)
-                 (do
+                 (let [put-res (data/put-data-blob (:data @(:subnet-atom rt)) (:blob disk-res) now-ms)]
+                   (doseq [fx (:effects put-res)]
+                     (when (= :fx/diagnose (:fx/type fx))
+                       (swap! (:shell-atom rt)
+                              #(assoc % :diagnostics (update (or (:diagnostics %) {}) (or (:reason fx) :disk-blob-cache-diagnose) (fnil inc 0))))))
                    (swap! (:subnet-atom rt)
                           (fn [cur]
-                            (assoc cur :data (:state (data/put-data-blob (:data cur) (:blob disk-res) now-ms)))))
+                            (let [r (data/put-data-blob (:data cur) (:blob disk-res) now-ms)]
+                              (assoc cur :data (:state r)))))
                    (cb {:ok? true
                         :cid ncid
                         :blob (:blob disk-res)
@@ -1042,10 +1047,15 @@
       :fetch-cold-fn (fn [r ncid _ t]
                        (let [disk-res (read-disk-blob! (:state-dir r) ncid (:shell-atom r))]
                          (if (:ok? disk-res)
-                           (do
+                           (let [put-res (data/put-data-blob (:data @(:subnet-atom r)) (:blob disk-res) t)]
+                             (doseq [fx (:effects put-res)]
+                               (when (= :fx/diagnose (:fx/type fx))
+                                 (swap! (:shell-atom r)
+                                        #(assoc % :diagnostics (update (or (:diagnostics %) {}) (or (:reason fx) :disk-blob-cache-diagnose) (fnil inc 0))))))
                              (swap! (:subnet-atom r)
                                     (fn [cur]
-                                      (assoc cur :data (:state (data/put-data-blob (:data cur) (:blob disk-res) t)))))
+                                      (let [res (data/put-data-blob (:data cur) (:blob disk-res) t)]
+                                        (assoc cur :data (:state res)))))
                              {:ok? true :blob (:blob disk-res) :file-path (:path disk-res)})
                            {:ok? false})))
       :file-entry-fn (fn [r ncid]
@@ -6243,8 +6253,10 @@
                            (fressian/encode-canonical (deploy/canonical-config-pointer-signing-payload ptr-base))
                            pqc-prov))
         ptr (assoc ptr-base :principal-proof ptr-proof)
-        staged (:state (deploy/stage-config-pointer sm0 ptr))
-        ticked (:state (sm/handle-event staged {:type :tick :rng (crypto/make-random 42)}))
+        staged-res (deploy/stage-config-pointer sm0 ptr)
+        staged (:state staged-res)
+        tick-res (sm/handle-event staged {:type :tick :rng (crypto/make-random 42)})
+        ticked (:state tick-res)
         audit-check (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail ticked) 11)
         policy (core-infra/default-infra-policy {:trust-anchors #{auth-pk} :threshold 1})
         sub-init (subnet/init-subnet-instance
@@ -6261,8 +6273,10 @@
                                                    :pointer/target (:blob/cid blob)
                                                    :pointer/proof {:proof/type :self}})
         c-ptr (when (:ok? c-ptr-res) (:pointer c-ptr-res))
-        sub1 (:state (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000}))
-        sub2 (:state (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000}))
+        sub1-res (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000})
+        sub1 (:state sub1-res)
+        sub2-res (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000})
+        sub2 (:state sub2-res)
         snap-bytes (fressian/encode-canonical {:subnet-id (:subnet-id sub2)
                                                :pointers (core-record/state-all-pointers (:data sub2))})
         snap-decoded (:value (fressian/decode-wire-bounded snap-bytes))

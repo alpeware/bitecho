@@ -3500,21 +3500,6 @@
   [& _args]
   (clj->js (browser/run-browser-subnet-demo)))
 
-(defn run-zero-burn-subnet-demo
-  "Runs the zero-burn team subnet demo and returns a JavaScript summary object."
-  [& _args]
-  (clj->js (hub-dispatch/run-zero-burn-team-subnet-demo)))
-
-(defn run-federation-demo
-  "Runs the two-domain federation demo and returns a JavaScript summary object."
-  [& _args]
-  (clj->js (hub-dispatch/run-two-domain-federation-demo)))
-
-(defn run-three-way-p2p-broadcast-demo
-  "Runs the Milestone 16 (M4) three-way direct P2P ICE + mDNS handshake and zero-burn broadcast demo."
-  [& _args]
-  (clj->js (hub-dispatch/run-three-way-p2p-broadcast-demo)))
-
 (defn- run-p2p-signal-cmd!
   "Shared implementation for `p2p-offer` and `p2p-answer` sealed ICE + mDNS signaling commands."
   [cmd node-atom session-id opts]
@@ -4964,8 +4949,6 @@
     "restoreFromIndexedDb" restore-from-indexed-db!
     "createOffer" create-offer "acceptOffer" accept-offer
     "sendSealedMessage" send-sealed-message "runSubnetDemo" run-subnet-demo
-    "runZeroBurnSubnetDemo" run-zero-burn-subnet-demo "runFederationDemo" run-federation-demo
-    "runThreeWayP2pBroadcastDemo" run-three-way-p2p-broadcast-demo
     "initAnchor" init-anchor "getAnchorDashboard" get-anchor-dashboard
     "registerYubiKey" register-yubikey "recoverFromYubiKey" recover-from-yubikey
     "recoverFromWebCrypto" recover-from-webcrypto

@@ -1629,14 +1629,10 @@
                       %)
                    fx1)]))))
 
-(defn- parse-optional-nonneg-seq
-  "Pure parser for optional `since_seq` inbox filter. Returns `{:ok? true :value nil}` when absent,
-   `{:ok? true :value <nonneg-long>}` when valid, or `{:ok? false}` on malformed/negative values."
-  [cmd-map]
-  (let [has-key? (some #(contains? cmd-map %) ["since_seq" "since-seq" :since_seq :since-seq])
-        raw (when has-key?
-              (or (get cmd-map "since_seq") (get cmd-map "since-seq")
-                  (:since_seq cmd-map) (:since-seq cmd-map)))]
+(defn- parse-optional-nonneg-long-field
+  [cmd-map field-keys]
+  (let [has-key? (some #(contains? cmd-map %) field-keys)
+        raw (when has-key? (some #(get cmd-map %) field-keys))]
     (cond
       (or (not has-key?) (nil? raw))
       {:ok? true :value nil}
@@ -1655,9 +1651,17 @@
       :else
       {:ok? false})))
 
+(defn- parse-optional-nonneg-seq
+  "Pure parser for optional `since_seq` inbox filter. Returns `{:ok? true :value nil}` when absent,
+   `{:ok? true :value <nonneg-long>}` when valid, or `{:ok? false}` on malformed/negative values."
+  [cmd-map]
+  (parse-optional-nonneg-long-field cmd-map ["since_seq" "since-seq" :since_seq :since-seq]))
+
 (defn- inbox-entry-seq
   [entry]
   (let [v (or (:seq entry) (get entry "seq")
+              (:msg-seq entry) (:msg_seq entry)
+              (get entry "msg_seq") (get entry "msg-seq")
               (:broadcast_seq entry) (:broadcast-seq entry)
               (get entry "broadcast_seq") (get entry "broadcast-seq")
               (:relay_seq entry) (:relay-seq entry)
@@ -1665,21 +1669,37 @@
     (when (number? v) (long v))))
 
 (defn exec-inbox
-  "Lists direct and broadcast inbox items filtered by optional `since_seq` / `session_id`."
+  "Lists direct and broadcast inbox items filtered by optional `since_seq` / `session_id`,
+   with durable `:inbox-ack-watermarks` persistence across restarts."
   ([state] (exec-inbox state {}))
   ([state cmd-map]
    (let [raw-sub (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map)
                      (get cmd-map "subnet") (:subnet cmd-map))
          subnet-filter (when (and raw-sub (not (str/blank? (str raw-sub))))
                          (str raw-sub))
-         since-res (parse-optional-nonneg-seq cmd-map)]
-     (if-not (:ok? since-res)
+         since-res (parse-optional-nonneg-seq cmd-map)
+         ack-seq-res (parse-optional-nonneg-long-field cmd-map ["ack_seq" "ack-seq" :ack_seq :ack-seq])]
+     (if-not (and (:ok? since-res) (:ok? ack-seq-res))
        (let [st' (common/bump-diag state :inbox-invalid-since-seq)]
          (common/hub-ok st'
                         {"ok" false "error" "invalid-since-seq"}
                         [{:fx/type :fx/diagnose :reason :inbox-invalid-since-seq}]))
        (let [since-seq (:value since-res)
+             explicit-ack-seq (:value ack-seq-res)
+             ack-flag? (boolean (or (true? (get cmd-map "ack")) (true? (:ack cmd-map))))
              peek? (boolean (or (get cmd-map "peek") (:peek cmd-map) (true? (get cmd-map :peek))))
+             wm-key (or subnet-filter ":all")
+             persisted-wm (let [wms (:inbox-ack-watermarks state)
+                                sub-wm (when (map? wms) (get wms wm-key))
+                                all-wm (when (map? wms) (get wms ":all"))]
+                            (cond
+                              (and (integer? sub-wm) (integer? all-wm)) (max (long sub-wm) (long all-wm))
+                              (integer? sub-wm) (long sub-wm)
+                              (integer? all-wm) (long all-wm)
+                              :else nil))
+             eff-since (if (some? since-seq)
+                         since-seq
+                         (when (and peek? (some? persisted-wm)) persisted-wm))
              matches-subnet? (fn [entry]
                                (if (nil? subnet-filter)
                                  true
@@ -1689,10 +1709,12 @@
                                    (or (= subnet-filter entry-sub)
                                        (config/equivalent-subnet-id? subnet-filter entry-sub (:active-network-uri state))))))
              matches-seq? (fn [entry]
-                            (if (nil? since-seq)
+                            (if (nil? eff-since)
                               true
                               (let [s (inbox-entry-seq entry)]
-                                (boolean (and (some? s) (> s since-seq))))))
+                                (if (some? since-seq)
+                                  (boolean (and (some? s) (> s since-seq)))
+                                  (or (nil? s) (> s eff-since))))))
              matches-entry? (fn [entry]
                               (and (matches-subnet? entry) (matches-seq? entry)))
              inbox-entries (vec (:inbox state))
@@ -1705,6 +1727,17 @@
              rem-bcasts (if (or subnet-filter (some? since-seq))
                           (filterv (complement matches-entry?) bcast-entries)
                           [])
+             max-matched-seq (let [seqs (keep inbox-entry-seq (concat matched-inbox matched-bcasts))]
+                               (when (seq seqs) (apply max seqs)))
+             next-wm (cond
+                       (some? explicit-ack-seq)
+                       (max (long (or persisted-wm 0)) (long explicit-ack-seq))
+
+                       (or (not peek?) ack-flag?)
+                       (when (some? max-matched-seq)
+                         (max (long (or persisted-wm 0)) (long max-matched-seq)))
+
+                       :else persisted-wm)
              enrich-entry (fn [m]
                             (let [clean-m (dissoc m :from_petname :from-petname "from_petname" "from-petname")
                                   sender (or (:from clean-m) (get clean-m "from"))
@@ -1736,9 +1769,13 @@
                                            (cond-> clean-r
                                              pname (assoc :caller_petname pname "caller_petname" pname))))
                                        matched-rendezvous)
-             new-state (if peek?
-                         state
-                         (assoc state :inbox rem-inbox :broadcast-inbox rem-bcasts))]
+             base-next-state (if peek?
+                               state
+                               (assoc state :inbox rem-inbox :broadcast-inbox rem-bcasts))
+             new-state (cond-> base-next-state
+                         (and (some? next-wm)
+                              (or (some? explicit-ack-seq) ack-flag? (not peek?)))
+                         (assoc-in [:inbox-ack-watermarks wm-key] (long next-wm)))]
          (common/hub-ok new-state
                         (cond-> {"ok" true
                                  "messages" enriched-msgs
@@ -1746,7 +1783,8 @@
                                  "pending_offers" enriched-offers
                                  "pending_rendezvous" enriched-rendezvous}
                           peek? (assoc "peek" true)
-                          (some? since-seq) (assoc "since_seq" since-seq))))))))
+                          (some? since-seq) (assoc "since_seq" since-seq)
+                          (some? next-wm) (assoc "ack_watermark" (long next-wm)))))))))
 
 (defn exec-close
   "Closes a sealed session, scrubs ephemeral keys, and emits a signed `:channel-close` envelope."

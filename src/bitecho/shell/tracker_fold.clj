@@ -13,6 +13,7 @@
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.index.entity-envelope :as entity-env]
             [bitecho.index.tracker :as tracker]
             [bitecho.shell.discovery :as discovery]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -503,6 +504,14 @@
         present (vec (remove :optional-absent? fetched))
         actor-logs (mapv :log present)
         actor-cids (into (sorted-map) (map (juxt :actor :cid)) present)
+        _pointer-envelopes (mapv (fn [{:keys [actor path cid]}]
+                                   (entity-env/record->entity-envelope
+                                    {:pointer/subnet (:subnet opts)
+                                     :pointer/path path
+                                     :pointer/target cid
+                                     :pointer/owner actor}
+                                    {:subnet (:subnet opts)}))
+                                 present)
         built (tracker/build-steward-snapshot actor-logs
                                               actor-cids
                                               (cond-> {:steward (:steward opts)

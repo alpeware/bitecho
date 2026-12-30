@@ -2,7 +2,6 @@
   "Tests for the pure state machine integrating Basalt, Murmur, Sieve, and Contagion."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
@@ -4351,25 +4350,25 @@
                  bad-mode (gen/elements ["shadow" "enabled" "true" "cutover" "" "active"])
                  sep (gen/elements ["=" " "])]
                 (let [mk-argv (fn [v] (if (= sep "=") [(str "--cell-shadow-mode=" v)] ["--cell-shadow-mode" v]))
-                      p-def (flags/parse-cell-shadow-flags [])
-                      p-dis (flags/parse-cell-shadow-flags (mk-argv "disabled"))
-                      p-ro (flags/parse-cell-shadow-flags (mk-argv "shadow-read-only"))
-                      p-cut (flags/parse-cell-shadow-flags (mk-argv cutover-mode))
-                      p-bad (flags/parse-cell-shadow-flags (mk-argv bad-mode))
+                      p-def (cell/parse-cell-shadow-flags [])
+                      p-dis (cell/parse-cell-shadow-flags (mk-argv "disabled"))
+                      p-ro (cell/parse-cell-shadow-flags (mk-argv "shadow-read-only"))
+                      p-cut (cell/parse-cell-shadow-flags (mk-argv cutover-mode))
+                      p-bad (cell/parse-cell-shadow-flags (mk-argv bad-mode))
                       ;; Policy precedence: CLI > config-pointer > :disabled, invalid modes fail closed
-                      r-ptr (flags/resolve-effective-cell-shadow-policy
+                      r-ptr (cell/resolve-effective-cell-shadow-policy
                              {:cell-shadow-mode :disabled}
                              {:explicit-cli-keys #{}
                               :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
-                      r-cli-wins (flags/resolve-effective-cell-shadow-policy
+                      r-cli-wins (cell/resolve-effective-cell-shadow-policy
                                   {:cell-shadow-mode :disabled}
                                   {:explicit-cli-keys #{:cell-shadow-mode}
                                    :config-pointer-override {:cell-shadow-mode :shadow-read-only}})
-                      r-ptr-cut (flags/resolve-effective-cell-shadow-policy
+                      r-ptr-cut (cell/resolve-effective-cell-shadow-policy
                                  {:cell-shadow-mode :disabled}
                                  {:explicit-cli-keys #{}
                                   :config-pointer-override {:cell-shadow-mode (keyword cutover-mode)}})
-                      r-ptr-bad (flags/resolve-effective-cell-shadow-policy
+                      r-ptr-bad (cell/resolve-effective-cell-shadow-policy
                                  {:cell-shadow-mode :disabled}
                                  {:explicit-cli-keys #{}
                                   :config-pointer-override {:cell-shadow-mode :bogus-mode}})]
