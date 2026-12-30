@@ -5,6 +5,7 @@
    `--since-seq`, `--since-broadcast-seq`, `--control-port`, `--max-epoch-skew`, etc."
   (:require [bitecho.browser-cli :as browser-cli]
             [bitecho.crypto :as crypto]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
@@ -98,8 +99,8 @@
               waiter2 (future (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "wait" "--timeout-ms" "3000"]))]
           (Thread/sleep 100)
           (locking cmd-lock
-            (swap! state-atom hub-dispatch/enqueue-actionable-events [{"event" "message-received" "text" "ev1"}
-                                                                      {"event" "message-received" "text" "ev2"}]))
+            (swap! state-atom hub-common/enqueue-actionable-events [{"event" "message-received" "text" "ev1"}
+                                                                    {"event" "message-received" "text" "ev2"}]))
           (let [res1 (deref waiter1 5000 {:error "timeout1"})
                 res2 (deref waiter2 5000 {:error "timeout2"})
                 evs1 (vec (or (get res1 "events") (:events res1) []))
@@ -490,7 +491,7 @@
         (is (not (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"])))))
 
       (testing "BIP-024 --cold-root-recovery-cid & Option B --network-genesis-cid flag inventory & parsing"
-        (let [cid (apply str (repeat 64 "c"))
+        (let [cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
               p-rec (shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid "--network-genesis-cid" cid])
               p-def (shell/parse-light-node-args ["serve"])]
           (is (every? flags ["--cold-root-recovery-cid" "--network-genesis-cid"]))

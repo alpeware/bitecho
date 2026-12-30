@@ -56,7 +56,7 @@
   ([config subnet-runtime]
    (start-dns-server! config subnet-runtime {}))
   ([config subnet-runtime opts]
-   (let [dns-root-atom (atom {:shell (infra/init-shell-state :dns-shell)
+   (let [dns-root-atom (atom {:shell (core-infra/init-shell-state :dns-shell)
                               :limiter (dns-proto/init-limiter
                                         {:capacity (double (or (:rrl-capacity opts) 40.0))
                                          :refill-per-sec (double (or (:rrl-refill-per-sec opts) 20.0))})})

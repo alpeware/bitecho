@@ -16,6 +16,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -47,7 +48,7 @@
                       st0 (data/init-blob-store {:max-unpinned-bytes 65536 :max-hot-bytes 65536})
                       res1 (data/put-blob st0 blob 1000)
                       res2 (data/put-blob (:store res1) blob 1001)
-                      bad-blob (assoc blob :blob/cid (apply str (repeat 64 "0")))
+                      bad-blob (assoc blob :blob/cid "0000000000000000000000000000000000000000000000000000000000000000")
                       res-bad (data/put-blob (:store res2) bad-blob 1002)
                       got (data/get-blob (:store res2) expected-cid {:subnet "s1" :now-ms 1003})]
                   (and (= expected-cid (:blob/cid blob))
@@ -338,7 +339,7 @@
           ;; 1. Semantic :cert fingerprint verification against PEM leaf certificate DER in target Blob
           fake-cert-der (fressian/utf8->bytes "mock-x509-leaf-der-bytes-for-semantic-fingerprint-test")
           cert-fp (basalt/bytes->hex (crypto/sha256 fake-cert-der))
-          wrong-fp (apply str (repeat 64 "a"))
+          wrong-fp "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           cert-pem (str "-----BEGIN CERTIFICATE-----\n"
                         "bW9jay14NTA5LWxlYWYtZGVyLWJ5dGVzLWZvci1zZW1hbnRpYy1maW5nZXJwcmludC10ZXN0\n"
                         "-----END CERTIFICATE-----\n")
@@ -578,8 +579,8 @@
   (prop/for-all [base-seq (gen/choose 1 50)
                  delta (gen/choose -5 5)
                  same-cid? gen/boolean]
-                (let [cid-a (apply str (repeat 64 "a"))
-                      cid-b (if same-cid? cid-a (apply str (repeat 64 "b")))
+                (let [cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                      cid-b (if same-cid? cid-a "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
                       floor0 {:policy-seq-floor base-seq :policy-cid cid-a :generation 1 :dropped 0}
                       [floor1 effs] (wave-c/apply-policy-update floor0 {:pointer/seq (+ base-seq delta) :pointer/target cid-b})]
                   (cond
@@ -592,7 +593,7 @@
   prop-c1a-fail-closed-cold-boot-and-validator-scope 40
   (prop/for-all [infra-enabled? gen/boolean
                  mode (gen/elements [:persisted-valid :persisted-rollback :missing :seeded])]
-                (let [valid-pol {:pointer/seq 2 :pointer/target (apply str (repeat 64 "c")) :policy {:subnet/id "bitecho.org/infra"}}
+                (let [valid-pol {:pointer/seq 2 :pointer/target "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" :policy {:subnet/id "bitecho.org/infra"}}
                       opts (case mode
                              :persisted-valid {:infra-enabled? infra-enabled? :persisted-policy valid-pol :persisted-floor 1}
                              :persisted-rollback {:infra-enabled? infra-enabled? :persisted-policy (assoc valid-pol :pointer/seq 1) :persisted-floor 3}
@@ -628,7 +629,7 @@
                            (env2-h/make-kp-pub-priv (str "c2-s2-" seq-num))
                            (env2-h/make-kp-pub-priv (str "c2-s3-" seq-num))]
                       chosen (mapv #(nth kps %) subset)
-                      target-cid (apply str (repeat 64 "d"))
+                      target-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                       proof (data/create-quorum-proof (mapv (fn [k] {:pubkey (:pub k) :privkey (:priv k)}) chosen)
                                                       "bitecho.org/infra" "subnet/policy" seq-num target-cid)
                       auth-kp (first chosen)
@@ -704,9 +705,9 @@
 
   (testing "wave-c quorum signing bytes parity, default-trusted-deploy-authorities, and hydrate-infra-subnet-instance"
     (let [kp (env2-h/make-kp-pub-priv "c2-bytes-parity")
-          bytes (wave-c/build-quorum-signing-bytes "bitecho.org/infra" "subnet/policy" 3 (apply str (repeat 64 "e")))
+          bytes (wave-c/build-quorum-signing-bytes "bitecho.org/infra" "subnet/policy" 3 "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
           sig-hex (fressian/bytes->hex (crypto/sign (:priv kp) bytes))
-          proof (data/create-quorum-proof [{:pubkey (:pub kp) :privkey (:priv kp)}] "bitecho.org/infra" "subnet/policy" 3 (apply str (repeat 64 "e")))
+          proof (data/create-quorum-proof [{:pubkey (:pub kp) :privkey (:priv kp)}] "bitecho.org/infra" "subnet/policy" 3 "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
           pk (:pubkey-hex kp)
           base-cfg {:infra-enabled? true :strict-policy-boot? true :all-nodes [pk] :trust-anchors #{pk}}
           missing-res (core-infra/hydrate-infra-subnet-instance base-cfg :ns1 pk nil)
@@ -775,25 +776,25 @@
                  pre gen-ws
                  post gen-ws]
                 (let [padded (str pre raw post)
-                      norm (chunk-const/normalize-cid64 padded)
+                      norm (schema/normalize-cid64 padded)
                       expected (str/lower-case raw)]
                   (and (true? (chunk-const/cid64? padded))
                        (= expected norm)
-                       (= expected (chunk-const/normalize-cid64 norm))
-                       (true? (core-infra/valid-cid? padded))))))
+                       (= expected (schema/normalize-cid64 norm))
+                       (true? (schema/valid-cid64? norm))))))
 
 (deftest cid64-fail-closed-rejection-test
   (testing "Rejects nil, non-strings, wrong length, and non-hex strings"
-    (let [valid-a (apply str (repeat 64 "a"))]
+    (let [valid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
       (is (true? (chunk-const/cid64? valid-a)))
-      (is (= valid-a (chunk-const/normalize-cid64 (str "  " (str/upper-case valid-a) "\n"))))
+      (is (= valid-a (schema/normalize-cid64 (str "  " (str/upper-case valid-a) "\n"))))
       (doseq [bad [nil "" "   " 12345 :keyword [] {}
-                   (apply str (repeat 63 "a"))
-                   (apply str (repeat 65 "a"))
-                   (str (apply str (repeat 63 "a")) "g")
-                   (str "0x" (apply str (repeat 62 "a")))]]
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                   (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "g")
+                   (str "0x" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]]
         (is (false? (chunk-const/cid64? bad)) (str "cid64? should reject " (pr-str bad)))
-        (is (nil? (chunk-const/normalize-cid64 bad)) (str "normalize-cid64 should reject " (pr-str bad)))))))
+        (is (nil? (schema/normalize-cid64 bad)) (str "normalize-cid64 should reject " (pr-str bad)))))))
 
 (deftest manifest-cid-keys-and-extract-parity-test
   (testing "Canonical manifest-cid-keys and role-manifest-cid-keys match legacy lists"
@@ -807,8 +808,8 @@
            chunk-const/role-manifest-cid-keys)))
 
   (testing "extract-manifest-cids preserves legacy deploy/core normalization semantics"
-    (let [c1 (apply str (repeat 64 "A"))
-          c2 (apply str (repeat 64 "b"))]
+    (let [c1 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          c2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
       (is (= {} (chunk-const/extract-manifest-cids nil)))
       (is (= {} (chunk-const/extract-manifest-cids "not-a-map")))
       (is (= {:light-node-manifest-cid (str/lower-case c1)
@@ -818,9 +819,9 @@
                                                  :unrelated-key "ignored"})))))
 
   (testing "core/infra extract-config-pointer-public-cids uses canonical keys & normalization"
-    (let [c1 (apply str (repeat 64 "1"))
-          c2 (apply str (repeat 64 "A"))
-          c3 (apply str (repeat 64 "f"))]
+    (let [c1 "1111111111111111111111111111111111111111111111111111111111111111"
+          c2 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          c3 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
       (is (= #{c1 (str/lower-case c2) c3}
              (core-infra/extract-config-pointer-public-cids
               {:code-target-cid c1
@@ -869,9 +870,9 @@
                        (= tree (:tree val-res))))))
 
 (deftest validate-tree-v1-fail-closed-test
-  (let [cid0 (apply str (repeat 64 "a"))
-        cid1 (apply str (repeat 64 "b"))
-        owner (apply str (repeat 64 "c"))
+  (let [cid0 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        cid1 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        owner "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         valid-manifest {"version" 1
                         "artifact_name" "test.bin"
                         "content_type" "application/octet-stream"

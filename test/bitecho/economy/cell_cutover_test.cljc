@@ -5,6 +5,7 @@
             [bitecho.bridge.htlc :as htlc]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.circles.vault :as vault]
+            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
@@ -57,7 +58,7 @@
 
 (def ^:private net-uri "devnet.bitecho.org")
 
-(def ^:private gen-cid (apply str (repeat 64 "a")))
+(def ^:private gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 (def ^:private usdc-asset [gen-cid :USDC])
 
@@ -143,7 +144,7 @@
 ;; Graduated from gate_c1b_live_and_lgb1_test.cljc
 ;; =============================================================================
 
-(def ^:private lgb1-gen-cid (apply str (repeat 64 "c")))
+(def ^:private lgb1-gen-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
 
 (def ^:private dsa-prov (pqc/default-mldsa65-provider))
 
@@ -704,14 +705,14 @@
     (is (true? (:ok? (cli/validate-ctl-flags
                       "htlc-lock"
                       ["--htlc-id" "h1" "--receiver" "echp1abc" "--amount" "200"
-                       "--hashlock" (apply str (repeat 64 "a")) "--timelock-epoch" "50"
+                       "--hashlock" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--timelock-epoch" "50"
                        "--asset-id" "ECHO" "--pair-role" "initiator"]))))
     (is (true? (:ok? (cli/validate-ctl-flags
                       "htlc-claim"
-                      ["--htlc-id" "h1" "--preimage" (apply str (repeat 64 "b"))]))))
+                      ["--htlc-id" "h1" "--preimage" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]))))
     (is (true? (:ok? (cli/validate-ctl-flags
                       "htlc-claim"
-                      ["--htlc-id" "h1" "--preimage-hex" (apply str (repeat 64 "b"))]))))
+                      ["--htlc-id" "h1" "--preimage-hex" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]))))
     (is (true? (:ok? (cli/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"]))))
     (let [m-lock (cli/build-cmd-map "htlc-lock" ["--htlc-id" "h1" "--to" "bob" "--amount" "200" "--hashlock" "abc" "--timelock-epoch" "50"])
           m-claim (cli/build-cmd-map "htlc-claim" ["--htlc-id" "h1" "--preimage-hex" "deadbeef"])
@@ -990,7 +991,7 @@
                      :to-generation 2
                      :preserved-accounts-cid (:cid preserved-blob)
                      :network-genesis-cid fx-gen2-cid
-                     :policy-theta deploy/ratified-theta-star
+                     :policy-theta config/ratified-theta-star
                      :ratified-bip-cid (det-cid64 "bip-059-gc2a")}
                     extra-spec)]
     (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
@@ -1904,7 +1905,7 @@
                    {:epoch 20
                     :root-unallocated 500000
                     :root-owner-multisig root-ms-1})
-          create-tuple (vault/vault-create-signing-tuple
+          create-tuple (account/vault-create-signing-tuple
                         {:network-uri net-uri
                          :network-genesis-cid fx-gen2-cid
                          :vault-id "vlt-rot-1"
@@ -1928,7 +1929,7 @@
           _ (is (true? (:ok? c-res)))
           ;; Rotate :root-owner-multisig -> root-ms-2 with zero legacy :vaults!
           st-rotated (assoc (:state c-res) :root-owner-multisig root-ms-2)
-          issue-tuple (vault/dac-issue-signing-tuple
+          issue-tuple (account/dac-issue-signing-tuple
                        {:network-uri net-uri
                         :network-genesis-cid fx-gen2-cid
                         :dac-id "dac-rot-1"
@@ -1959,7 +1960,7 @@
                      :expires-epoch 200
                      :owner-signatures {(:pubkey r1a) (sign-ed-tuple r1a issue-tuple)
                                         (:pubkey r1b) (sign-ed-tuple r1b issue-tuple)}})
-          revoke-tuple (vault/dac-revoke-signing-tuple
+          revoke-tuple (account/dac-revoke-signing-tuple
                         {:network-uri net-uri
                          :network-genesis-cid fx-gen2-cid
                          :dac-id "dac-rot-1"
@@ -2118,9 +2119,9 @@
                                      :node-private-key (:privkey ed) :keypair (:kp ed) :peers-map {(:pubkey ed) (:public (:kp ed))}))
                       st1 (sm/execute-finalized-blocks st0 [{:epoch 1 :hash "blk-h3-1" :prev-hash "genesis" :proposer (:pubkey ed) :receipts [] :transactions []}])
                       tick-res (sm/handle-event st1 {:type :tick :rng (crypto/make-random 1)})]
-                  (and (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :config {:snapshot-schema-version 3}}))
-                       (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :cell-cutover-genesis? true}))
-                       (= :active-cutover (cell/resolve-cell-mode {:cell-shadow-mode :disabled :config {:tokenomics-version 2}}))
+                  (and (= :active-cutover (account/resolve-cell-mode {:cell-shadow-mode :disabled :config {:snapshot-schema-version 3}}))
+                       (= :active-cutover (account/resolve-cell-mode {:cell-shadow-mode :disabled :cell-cutover-genesis? true}))
+                       (= :active-cutover (account/resolve-cell-mode {:cell-shadow-mode :disabled :config {:tokenomics-version 2}}))
                        (= :active-cutover (:cell-shadow-mode st-auto))
                        mismatch?
                        (:ok? ok-cu) (= :active-cutover (get-in ok-cu [:state :cell-shadow-mode]))
@@ -2134,11 +2135,11 @@
 ;; Graduated from gate_c2b2_5ledger_deletion_test.cljc
 ;; =============================================================================
 
-(def ^:private gen2-cid (apply str (repeat 64 "2")))
+(def ^:private gen2-cid "2222222222222222222222222222222222222222222222222222222222222222")
 
-(def ^:private test-subnet-cid (apply str (repeat 64 "a")))
+(def ^:private test-subnet-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-(def ^:private d-hash-1 (apply str (repeat 64 "d")))
+(def ^:private d-hash-1 "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
 
 (defn- kp-from-seed
   [seed-int]
@@ -2225,7 +2226,7 @@
                                                       :epoch 25}))
                       st2 (:state end-res)
                       post-supply (+ (treasury/total-supply-ech st2) (long (or (:total-burned st2) 0)))
-                      cons-7 (vault/verify-7-bucket-conservation st2)
+                      cons-7 (account/verify-7-bucket-conservation st2)
                       cons-8 (vault/verify-8-bucket-conservation st2)]
                   (and (assert-zero-legacy-maps? st1)
                        (assert-zero-legacy-maps? st2)
@@ -2294,7 +2295,7 @@
                       pre-supply (treasury/total-supply-ech st0)
           ;; Create parent & child vaults in :bootstrap bucket
                       sign-create (fn [vid cb b]
-                                    (let [tup (vault/vault-create-signing-tuple
+                                    (let [tup (account/vault-create-signing-tuple
                                                {:network-uri net-uri :network-genesis-cid gen2-cid
                                                 :vault-id vid :entity-uri (str "org/" vid)
                                                 :custody-bucket cb :puzzle-hash phash
@@ -2310,7 +2311,7 @@
                                                           :signature (sign-create "v-child" :bootstrap bal)})
                       st2 (:state c2)
           ;; Issue & spend via Vault Spend-DAC
-                      iss-tup (vault/dac-issue-signing-tuple
+                      iss-tup (account/dac-issue-signing-tuple
                                {:network-uri net-uri :network-genesis-cid gen2-cid
                                 :dac-id "dac-1" :vault-id "v-parent" :holder-pubkey holder-spki
                                 :max-per-epoch-bps 500 :issued-epoch 10 :expires-epoch 50})
@@ -2320,7 +2321,7 @@
                                                                 :issuer-pubkey owner-spki
                                                                 :max-per-epoch-bps 500 :issued-epoch 10
                                                                 :expires-epoch 50 :signature iss-sig})
-                      sp-tup (vault/dac-spend-signing-tuple
+                      sp-tup (account/dac-spend-signing-tuple
                               {:network-uri net-uri :network-genesis-cid gen2-cid
                                :dac-id "dac-1" :vault-id "v-parent" :receiver (:pub-hex rec)
                                :amount dac-spend :epoch 10})
@@ -2573,31 +2574,31 @@
                           signed (sign-pqc base)
                           st {:trusted-deploy-authorities #{pid}
                               :deploy-channel :canary}
-                          ok-res (deploy/verify-config-pointer st signed {:check-seq? false})
+                          ok-res (state-root/verify-config-pointer st signed {:check-seq? false})
                        ;; Tamper 1: mutate top-level :light-node-manifest-cid only
-                          tamper-top (deploy/verify-config-pointer
+                          tamper-top (state-root/verify-config-pointer
                                       st (assoc signed :light-node-manifest-cid alt-cid) {:check-seq? false})
                        ;; Tamper 2: mutate both top-level and [:artifacts :light-node-manifest-cid]
-                          tamper-both (deploy/verify-config-pointer
+                          tamper-both (state-root/verify-config-pointer
                                        st (-> signed
                                               (assoc :light-node-manifest-cid alt-cid)
                                               (assoc-in [:artifacts :light-node-manifest-cid] alt-cid))
                                        {:check-seq? false})
                        ;; Tamper 3 (M1): sign WITHOUT manifest CID, then tack unsigned :light-node-manifest-cid or :manifest-cid
                           signed-no-man (sign-pqc (dissoc base :light-node-manifest-cid))
-                          tamper-inject (deploy/verify-config-pointer
+                          tamper-inject (state-root/verify-config-pointer
                                          st (assoc signed-no-man :light-node-manifest-cid alt-cid)
                                          {:check-seq? false})
-                          tamper-inject-generic (deploy/verify-config-pointer
+                          tamper-inject-generic (state-root/verify-config-pointer
                                                  st (assoc signed-no-man :manifest-cid alt-cid)
                                                  {:check-seq? false})
                        ;; M3: string-keyed :artifacts + top-level manifest CID fails closed (no ClassCastException!)
-                          mixed-keys-res (deploy/verify-config-pointer
+                          mixed-keys-res (state-root/verify-config-pointer
                                           st (assoc base :artifacts {"light-node" "abcd"})
                                           {:check-seq? false})
                        ;; L1: sign-pqc emits self-consistent top-level + :artifacts
                           l1-signed (sign-pqc (assoc base :artifacts {:light-node-manifest-cid alt-cid}))
-                          l1-ok (deploy/verify-config-pointer st l1-signed {:check-seq? false})]
+                          l1-ok (state-root/verify-config-pointer st l1-signed {:check-seq? false})]
                       (and (true? (:ok? ok-res))
                            (= man-cid (:light-node-manifest-cid signed))
                            (= man-cid (get-in signed [:artifacts :light-node-manifest-cid]))
@@ -2618,7 +2619,7 @@
                  burn-frac (gen/choose 1 99)]
                 (let [burn-amt (max 1 (quot (* init-bal burn-frac) 100))
                       rem-amt (- init-bal burn-amt)
-                      p-cid (apply str (repeat 64 "a"))
+                      p-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       [sh0 _] (cell/apply-shadow-op
                                (cell/init-shadow-state {:mode :shadow-read-only})
                                {:op :lock :origin-kind :vault :origin-id "v-boot" :owner "echp1boot"
@@ -2647,7 +2648,7 @@
   prop-e2b-same-epoch-bootstrap-release-alongside-sunset 40
   (prop/for-all [bal-a gen-pos-amt
                  bal-b gen-pos-amt]
-                (let [p-cid (apply str (repeat 64 "b"))
+                (let [p-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                       [sh0 _] (cell/apply-shadow-op
                                (cell/init-shadow-state {:mode :shadow-read-only})
                                {:op :lock :origin-kind :vault :origin-id "v-sunset" :owner "echp1a"
@@ -2670,7 +2671,7 @@
   prop-e2c-equal-balance-metadata-skip-vs-cell-field-update 40
   (prop/for-all [bal gen-pos-amt
                  new-exp (gen/choose 400000 500000)]
-                (let [p-cid (apply str (repeat 64 "c"))
+                (let [p-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                       st0 (:state (cell/direct-lock-cell
                                    {:epoch 370000 :cells {} :cell-nullifiers {} :rev-by-origin {}}
                                    {:origin-kind :vault :origin-id "v-meta" :owner "echp1owner1"

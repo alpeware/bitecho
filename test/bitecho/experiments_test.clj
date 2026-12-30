@@ -192,7 +192,7 @@
                            (.toPath (io/file "/var/tmp"))
                            "bitecho-d16-test-"
                            (into-array FileAttribute [])))
-        boot-pk (apply str (repeat 88 "0"))
+        boot-pk "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         boot-file (doto (io/file tmp-root "bootstrap.edn")
                     (spit (pr-str {:network :devnet
                                    :treasury-pubkey boot-pk

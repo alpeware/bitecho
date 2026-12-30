@@ -26,9 +26,6 @@
 (def ^{:doc "12-byte X.509 SPKI ASN.1 DER prefix for Ed25519."}
   ed25519-spki-prefix-hex pqc/ed25519-spki-prefix-hex)
 
-(def ^{:doc "22-byte X.509 SPKI ASN.1 DER prefix for FIPS 204 ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18)."}
-  mldsa65-spki-prefix-hex pqc/mldsa65-spki-prefix-hex)
-
 (def ^{:doc "Algorithm tag bytes for v1 Principal ID derivation."}
   alg-tags
   {:ed25519 0x01
@@ -56,7 +53,7 @@
   context-domain-prefix "bitecho-ctx-v1|")
 
 (def ^:private ed25519-spki-prefix-bytes (fressian/hex->bytes ed25519-spki-prefix-hex))
-(def ^:private mldsa65-spki-prefix-bytes (fressian/hex->bytes mldsa65-spki-prefix-hex))
+(def ^:private mldsa65-spki-prefix-bytes (fressian/hex->bytes pqc/mldsa65-spki-prefix-hex))
 (def ^:private pid-domain-bytes (fressian/utf8->bytes pid-domain-prefix))
 
 ;; =============================================================================
@@ -813,10 +810,10 @@
     (let [s (str/lower-case (str/trim id))
           n (count s)]
       (cond
-        (and (= n (* 2 pqc/mldsa65-spki-pk-bytes)) (str/starts-with? s mldsa65-spki-prefix-hex))
-        {:raw-hex (subs s (count mldsa65-spki-prefix-hex)) :spki-hex s}
+        (and (= n (* 2 pqc/mldsa65-spki-pk-bytes)) (str/starts-with? s pqc/mldsa65-spki-prefix-hex))
+        {:raw-hex (subs s (count pqc/mldsa65-spki-prefix-hex)) :spki-hex s}
         (= n (* 2 pqc/mldsa65-pk-bytes))
-        {:raw-hex s :spki-hex (str mldsa65-spki-prefix-hex s)}
+        {:raw-hex s :spki-hex (str pqc/mldsa65-spki-prefix-hex s)}
         :else nil))))
 
 (defn identity-alias-set

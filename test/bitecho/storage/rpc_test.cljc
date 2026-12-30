@@ -219,7 +219,7 @@
   prop-shadow-vs-enforce-metering-invariants 50
   (prop/for-all [bytes-count (gen/choose 1 65536)
                  rate (gen/choose 1 10)]
-                (let [cid (apply str (repeat 64 "a"))
+                (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       cost (rpc/compute-storage-rpc-cost :blob-put-chunk bytes-count {:write-ech-per-kib rate})
                       unpaid-ev {:op :blob-put-chunk :sender "alice" :cid cid :bytes-count bytes-count :voucher-balance 0}
                       paid-ev (assoc unpaid-ev :voucher-balance cost)
@@ -365,13 +365,13 @@
           r-ok (rpc/dispatch-rpc-request :wire req-put {:require-verified-sender? true :verified-sender "v-pk" :verified-principal-id "echp1v" :now-ms 1700000000000
                                                         :handlers {:blob-put-chunk (fn [p auth] (reset! captured {:p p :auth auth}) {:ok? true :data {:cid (:cid p)}})}})
           r-1arity (rpc/dispatch-rpc-request :wire (rpc/make-rpc-req "s4" :chain-state {}) {:handlers {:chain-state (fn [_] {:ok? true :data {:epoch 1}})}})
-          auth-pk (apply str (repeat 64 "a"))
-          other-pk (apply str (repeat 64 "d"))
-          nexus-pk (apply str (repeat 64 "1"))
-          vector-pk (apply str (repeat 64 "2"))
-          axiom-pk (apply str (repeat 64 "3"))
-          attacker-pk (apply str (repeat 64 "9"))
-          ms-ptr {:pointer/authority (apply str (repeat 64 "f"))
+          auth-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          other-pk "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          nexus-pk "1111111111111111111111111111111111111111111111111111111111111111"
+          vector-pk "2222222222222222222222222222222222222222222222222222222222222222"
+          axiom-pk "3333333333333333333333333333333333333333333333333333333333333333"
+          attacker-pk "9999999999999999999999999999999999999999999999999999999999999999"
+          ms-ptr {:pointer/authority "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
                   :pointer/proof {:proof/type :quorum :signatures {nexus-pk "s1" vector-pk "s2" attacker-pk "forged"}}}
           owner-pk (str "302a300506032b6570032100" auth-pk)
           acl-pol {:subnet/path-acl [{:pattern "config/devnet/*" :principal {:type :quorum :pubkeys #{"pk-a" "pk-b"}}}
@@ -399,17 +399,17 @@
 
   (testing "Shadow metering secret redaction, enforce check-vs-commit, remaining-voucher-balance, CLI flags & sorted-map safety"
     (let [sh-pol {:metering-mode :shadow :write-ech-per-kib 3 :max-dedupe-entries 100}
-          sh-evt {:op :blob-put-chunk :sender "pk-1" :cid (apply str (repeat 64 "a")) :bytes-count 2048
+          sh-evt {:op :blob-put-chunk :sender "pk-1" :cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :bytes-count 2048
                   :subnet "bitecho.org/dev" :voucher {:dac-id "secret-dac" :signature "secret-sig"}}
           [sh1 r-sh1] (rpc/reduce-storage-rpc-metering (rpc/init-storage-metering-state) sh-evt sh-pol)
           [sh2 r-sh2] (rpc/reduce-storage-rpc-metering sh1 sh-evt sh-pol)
           enf-pol {:metering-mode :enforce :write-ech-per-kib 5}
-          enf-evt {:op :blob-put-chunk :sender "s1" :cid (apply str (repeat 64 "d")) :bytes-count 2048
+          enf-evt {:op :blob-put-chunk :sender "s1" :cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" :bytes-count 2048
                    :voucher-balance (rpc/remaining-voucher-balance {:cap 15 :spent 5})}
           [st-chk r-chk] (rpc/reduce-storage-rpc-metering (rpc/init-storage-metering-state) enf-evt (assoc enf-pol :commit? false))
           [st-com r-com] (rpc/reduce-storage-rpc-metering st-chk enf-evt (assoc enf-pol :commit? true))
           [_ r-ret] (rpc/reduce-storage-rpc-metering st-com (assoc enf-evt :voucher-balance 0) enf-pol)
-          [_ r-ins] (rpc/reduce-storage-rpc-metering st-com (assoc enf-evt :cid (apply str (repeat 64 "c")) :voucher-balance 9) enf-pol)
+          [_ r-ins] (rpc/reduce-storage-rpc-metering st-com (assoc enf-evt :cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" :voucher-balance 9) enf-pol)
           sm (sorted-map "a" 1 "b" 2)
           s-sm (rpc/storage-metering-status-summary sm sm sm)
           w-sm (status-core/normalize-storage-rpc-metering-wire sm)
@@ -569,8 +569,8 @@
         (is (= :storage-voucher-auto-provision-skipped (get-in r-no-sk [:diagnose :reason]) (get-in r-no-ep [:diagnose :reason]))))))
 
   (testing "Public-web HTTP read allowlist, /artifact/v1/blob enforcement gate & hydrate-infra-subnet-instance chat keybox"
-    (let [pub-cid (apply str (repeat 64 "1"))
-          priv-cid (apply str (repeat 64 "2"))
+    (let [pub-cid "1111111111111111111111111111111111111111111111111111111111111111"
+          priv-cid "2222222222222222222222222222222222222222222222222222222222222222"
           opts {:public-blob-cids #{pub-cid} :allow-unauthenticated-blob-get? false}]
       (doseq [p ["/../etc/passwd" "/dist/%2e%2e/secret" "/app/.env" "/artifact/v1/blob/../../etc/hosts" "/dist/foo\u0000bar"]]
         (let [r (infra/public-web-http-read-allowed? p {:allow-unauthenticated-blob-get? true})]

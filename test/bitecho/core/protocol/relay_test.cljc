@@ -365,7 +365,7 @@
                  recip (basalt/bytes->hex (:public (crypto/generate-keypair)))
                  st0 (relay/init-relay-state {:max-total-queued-bytes 20000})
                  final-st (reduce (fn [st idx]
-                                    (let [env (make-signed-envelope kp recip (str "msg-" idx "-" (apply str (repeat 20 "a"))))
+                                    (let [env (make-signed-envelope kp recip (str "msg-" idx "-" "aaaaaaaaaaaaaaaaaaaa"))
                                           res (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms (+ 1000 idx)})]
                                       (:state res)))
                                   st0
@@ -491,7 +491,7 @@
     (let [echp-lower "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
           echp-upper (str/upper-case echp-lower)
           echp-bad-checksum "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8r"
-          hex64 (apply str (repeat 64 "a"))
+          hex64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           hex88 (str "302a300506032b6570032100" hex64)]
       (is (true? (relay/valid-chain-state-pubkey? nil)))
       (is (true? (relay/valid-chain-state-pubkey? hex64)))
@@ -823,7 +823,7 @@
                                   :timestamp-ms now-ms :now-ms now-ms
                                   :nonce nonce :signature sig}
                         unsynced-req (assoc skew-req :current-epoch 0)
-                        forged-req (assoc skew-req :signature (apply str (repeat 128 "0")))
+                        forged-req (assoc skew-req :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
                         stale-ts-req (assoc skew-req :timestamp-ms (- now-ms 600000))
                         zero-ts-req (assoc skew-req :timestamp-ms 0)
                         ancient-ep 1
@@ -1109,7 +1109,7 @@
              (is (= 413 (:status resp-413))))
 
            ;; 3. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
-           (let [sample-cid (apply str (repeat 64 "a"))
+           (let [sample-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                  req-no-v (rpc/make-rpc-req "blk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes})
                  wire-no-v (fressian/encode-wire (env2-h/wrap-v2 req-no-v (:pubkey-hex agent) (:privkey-bytes agent)))
                  resp-402 (post-binary! "/relay/v1/send" wire-no-v)

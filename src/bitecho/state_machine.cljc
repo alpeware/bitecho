@@ -2,7 +2,6 @@
   "The pure root reducer that integrates Basalt, Murmur, Sieve, and Contagion.
    Accepts `state` and `event` inputs and emits a map of `{:state new-state :commands [...]}`.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.circles.vault :as vault]
@@ -31,13 +30,12 @@
             [bitecho.murmur.core :as murmur]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.streamlet.core :as streamlet]
             [clojure.edn :as edn]
             [clojure.set :as set]
             [clojure.string :as string]))
-
-(def ^:private bytes? fressian/bytes?)
 
 (def ^:private empty-queue
   #?(:clj clojure.lang.PersistentQueue/EMPTY
@@ -882,7 +880,7 @@
   [b]
   (cond
     (and (string? b) (not (string/blank? b))) b
-    (bytes? b) (basalt/bytes->hex b)
+    (fressian/bytes? b) (basalt/bytes->hex b)
     (map? b) (or (when (and (string? (:hash b)) (not (string/blank? (:hash b)))) (:hash b))
                  (streamlet/hash-block b))
     :else nil))
@@ -1561,7 +1559,7 @@
   (let [pk (if (map? peer) (:pubkey peer) peer)]
     (cond
       (string? pk) pk
-      (bytes? pk) (basalt/bytes->hex pk)
+      (fressian/bytes? pk) (basalt/bytes->hex pk)
       :else nil)))
 
 (defn- exclude-self-peers
@@ -1994,12 +1992,12 @@
         murmur-max-cache-size (:murmur-max-cache-size cfg)
         raw-message (:message event)
         payload (when (map? raw-message) (:payload raw-message))
-        payload-data (when (bytes? payload) (thaw-payload-data payload))
+        payload-data (when (fressian/bytes? payload) (thaw-payload-data payload))
         inner-transfer (when (map? payload-data) (:transfer payload-data))
         replay? (or (foreign-network-replay? state raw-message)
                     (foreign-network-replay? state payload-data)
                     (foreign-network-replay? state inner-transfer))
-        msg-id (when (bytes? payload)
+        msg-id (when (fressian/bytes? payload)
                  (basalt/bytes->hex (crypto/sha256 payload)))
         message (when msg-id (assoc raw-message :message-id msg-id))
         rng (:rng event)
@@ -2538,8 +2536,8 @@
                       true)
         sol-eid-ok? (if (and (map? raw-solution) (contains? raw-solution :escrow-id))
                       (and (some? esc-id)
-                           (= (escrow/normalize-hex (str (:escrow-id raw-solution)))
-                              (escrow/normalize-hex (str esc-id))))
+                           (= (schema/normalize-hex (str (:escrow-id raw-solution)))
+                              (schema/normalize-hex (str esc-id))))
                       true)
         rcpt-bid-ok? (if has-rcpt-bid?
                        (and (valid-bounty-escrow-id-str? rcpt-bid)
@@ -2731,8 +2729,8 @@
   [s escrow-id payer-hex receiver-hex amount eff-d-hash puzzle-hash created-ep expires-ep bounty-opts]
   (let [payer-acct (get-in s [:ledger payer-hex])
         s-deb (assoc-in s [:ledger payer-hex] (assoc payer-acct :balance (- (or (:balance payer-acct) 0) amount)))
-        norm-d (escrow/normalize-hex eff-d-hash)
-        norm-p (when puzzle-hash (escrow/normalize-hex puzzle-hash))]
+        norm-d (schema/normalize-hex eff-d-hash)
+        norm-p (when puzzle-hash (schema/normalize-hex puzzle-hash))]
     (cell-shadow/direct-lock-cell
      s-deb {:origin-kind :escrow :origin-id escrow-id :owner payer-hex
             :amount (long amount) :asset-id :ECHO :puzzle-cid norm-p
@@ -4058,8 +4056,8 @@
                     rcpt (cond-> {:receipt-id rid :type :lock-intent :escrow-id escrow-id
                                   :payer payer-hex :receiver (if pproof raw-receiver-hex receiver-hex)
                                   :amount amount :created-epoch created-epoch :expires-epoch expires-epoch}
-                           deliverable-hash (assoc :deliverable-hash (escrow/normalize-hex deliverable-hash))
-                           puzzle-hash (assoc :puzzle-hash (escrow/normalize-hex puzzle-hash))
+                           deliverable-hash (assoc :deliverable-hash (schema/normalize-hex deliverable-hash))
+                           puzzle-hash (assoc :puzzle-hash (schema/normalize-hex puzzle-hash))
                            (contains? bounty-opts :bounty-id) (assoc :bounty-id (:bounty-id bounty-opts))
                            (contains? bounty-opts :take-bps) (assoc :take-bps (:take-bps bounty-opts))
                            (some? (:epoch event)) (assoc :epoch (:epoch event))

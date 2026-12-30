@@ -37,7 +37,7 @@
 
 (defn- demo-handle-command-v2
   [st cmd priv]
-  (let [kp (when (hub-common/bytes? priv) (pqc/mldsa65-keygen-deterministic (crypto/sha256 priv)))
+  (let [kp (when (fressian/bytes? priv) (pqc/mldsa65-keygen-deterministic (crypto/sha256 priv)))
         signer (when (:ok? kp)
                  {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)
                   :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))})]

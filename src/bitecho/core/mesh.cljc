@@ -8,7 +8,6 @@
    - Signed validator `:chain-state-snapshot` construction (`build-validator-chain-state-snapshot`)
    - Single-authority generation-tagged mesh connection lifecycle reducer (`transition-mesh-conn`, Rules 4 & 5)
    - Validator `/statusz` rendering & parsing (`render-statusz`, `parse-statusz-line`, `mesh-conn-diagnostics-summary`)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
@@ -22,8 +21,6 @@
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [clojure.string :as str]))
-
-(def ^:private bytes? fressian/bytes?)
 
 (defn- derefable? [x]
   #?(:clj (instance? clojure.lang.IDeref x)
@@ -391,7 +388,7 @@
   "Pure helper: decodes Fressian snapshot bytes (standard or canonical/wire), rejecting Nippy fail-closed,
    and restores records, sets, and queues."
   [raw-bytes]
-  (when (and (bytes? raw-bytes)
+  (when (and (fressian/bytes? raw-bytes)
              (pos? (fressian/count-bytes raw-bytes))
              (not (fressian/nippy-payload? raw-bytes)))
     (let [try-m (fn [f] (try (let [d (f raw-bytes)] (when (map? d) d)) (catch #?(:clj Exception :cljs :default) _ nil)))]
@@ -430,7 +427,7 @@
                         (map? t) (let [pk (:pubkey t)]
                                    (cond
                                      (string? pk) pk
-                                     (bytes? pk) (basalt/bytes->hex pk)
+                                     (fressian/bytes? pk) (basalt/bytes->hex pk)
                                      :else nil))
                         :else nil))]
     (vec (distinct (keep resolve-hex raw-targets)))))
@@ -443,7 +440,7 @@
    and sorting maps and sets deterministically)."
   [x]
   (cond
-    (bytes? x)
+    (fressian/bytes? x)
     [:bytes (basalt/bytes->hex x)]
 
     (map? x)
@@ -529,7 +526,7 @@
   "Converts a hex string or byte array into a byte array."
   [pk]
   (cond
-    (bytes? pk) pk
+    (fressian/bytes? pk) pk
     (string? pk) (try (basalt/hex->bytes pk) (catch #?(:clj Exception :cljs :default) _ nil))
     :else nil))
 
@@ -1464,7 +1461,7 @@
   [x]
   (cond
     (map? x) x
-    (bytes? x) (:value (fressian/decode-wire-bounded x :large))
+    (fressian/bytes? x) (:value (fressian/decode-wire-bounded x :large))
     :else nil))
 
 (defn- unwrap-gossip-msg
@@ -1479,16 +1476,16 @@
 (defn extract-gossip-msg-id
   "Extracts or computes a deterministic message ID from a frozen or thawed gossip event/envelope."
   [evt-or-bytes]
-  (let [thawed (if (bytes? evt-or-bytes)
+  (let [thawed (if (fressian/bytes? evt-or-bytes)
                  (:value (fressian/decode-wire-bounded evt-or-bytes :large))
                  (when (map? evt-or-bytes) evt-or-bytes))
         msg (unwrap-gossip-msg thawed false)]
     (or (:message-id msg) (:message_id msg)
         (when-let [p (:payload msg)]
-          (when-let [b (cond (bytes? p) p (string? p) (fressian/utf8->bytes p)
+          (when-let [b (cond (fressian/bytes? p) p (string? p) (fressian/utf8->bytes p)
                              :else (try (fressian/encode-wire p) (catch #?(:clj Exception :cljs :default) _ nil)))]
             (basalt/bytes->hex (crypto/sha256 b))))
-        (when (bytes? evt-or-bytes) (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
+        (when (fressian/bytes? evt-or-bytes) (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
 
 (defn ensure-fressian-wire-bytes
   "Ensures outbound agent wire payload is valid Fressian-encoded map,
@@ -1498,7 +1495,7 @@
   [evt-or-bytes]
   (cond
     (map? evt-or-bytes) (fressian/encode-wire evt-or-bytes)
-    (bytes? evt-or-bytes) (when (map? (decode-wire-safe evt-or-bytes)) evt-or-bytes)
+    (fressian/bytes? evt-or-bytes) (when (map? (decode-wire-safe evt-or-bytes)) evt-or-bytes)
     :else nil))
 
 (defn bridge-agent-conn-key?

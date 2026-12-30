@@ -8,7 +8,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.treasury :as treasury]
-            #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state-machine :as sm]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -127,7 +126,7 @@
                                      :nodes {:node1 {:pubkey (:pubkey-hex ident)}}}}
         explicit-cfg (assoc-in active-devnet-cfg [:protocol :bootstrap-sunset-epoch] 500000)]
 
-    (testing "core/mesh/rebind-restored-state overwrites stale top-level and :config :bootstrap-sunset-epoch 26280"
+    (testing "core/core-mesh/rebind-restored-state overwrites stale top-level and :config :bootstrap-sunset-epoch 26280"
       (let [rebound (core-mesh/rebind-restored-state loaded-state active-devnet-cfg ident)
             after-tick (sm/apply-epoch-treasury-boundary rebound 253600)]
         (is (= 9460800 (:bootstrap-sunset-epoch rebound)))
@@ -135,14 +134,14 @@
         (is (= bal (get-in after-tick [:ledger custody-pk :balance])))
         (is (= 0 (:sunset-custody-burned after-tick)))))
 
-    (testing "core/mesh/rebind-restored-state honors explicit :bootstrap-sunset-epoch override in active config"
+    (testing "core/core-mesh/rebind-restored-state honors explicit :bootstrap-sunset-epoch override in active config"
       (let [rebound (core-mesh/rebind-restored-state loaded-state explicit-cfg ident)]
         (is (= 500000 (:bootstrap-sunset-epoch rebound)))
         (is (= 500000 (get-in rebound [:config :bootstrap-sunset-epoch])))))
 
     #?(:clj
-       (testing "shell/mesh/rebind-restored-state overwrites stale top-level and :config :bootstrap-sunset-epoch 26280"
-         (let [rebound (shell-mesh/rebind-restored-state loaded-state active-devnet-cfg ident)
+       (testing "shell/core-mesh/rebind-restored-state overwrites stale top-level and :config :bootstrap-sunset-epoch 26280"
+         (let [rebound (core-mesh/rebind-restored-state loaded-state active-devnet-cfg ident)
                after-tick (sm/apply-epoch-treasury-boundary rebound 253600)]
            (is (= 9460800 (:bootstrap-sunset-epoch rebound)))
            (is (= 9460800 (get-in rebound [:config :bootstrap-sunset-epoch])))
@@ -150,7 +149,7 @@
            (is (= 0 (:sunset-custody-burned after-tick))))))
 
     #?(:clj
-       (testing "shell/mesh/rebind-restored-state honors explicit :bootstrap-sunset-epoch override in active config"
-         (let [rebound (shell-mesh/rebind-restored-state loaded-state explicit-cfg ident)]
+       (testing "shell/core-mesh/rebind-restored-state honors explicit :bootstrap-sunset-epoch override in active config"
+         (let [rebound (core-mesh/rebind-restored-state loaded-state explicit-cfg ident)]
            (is (= 500000 (:bootstrap-sunset-epoch rebound)))
            (is (= 500000 (get-in rebound [:config :bootstrap-sunset-epoch]))))))))

@@ -56,7 +56,7 @@
    Skips value arguments of `schema/value-taking-cli-flags` (e.g. `--message \"--autonomous=foo\"`).
    Returns `{:ok? true :verb norm-verb}` or fail-closed `{:ok? false :error :invalid-bool-flag-value ...}`."
   [verb tokens]
-  (let [norm-verb (if (and (string? verb) (not (str/blank? verb)))
+  (let [norm-verb (if (schema/non-blank-str? verb)
                     (str/lower-case (str/trim verb))
                     "")
         toks (vec (map str (or tokens [])))
@@ -391,7 +391,7 @@
         min-config-seq-floor (extract-long-flag clean-args "--min-config-seq-floor" nil)
         enforce-deploy-quorum? (has-bool-flag? clean-args "--enforce-deploy-quorum")
         raw-deploy-channel (extract-flag-value clean-args "--deploy-channel" nil)
-        deploy-channel (when (and (string? raw-deploy-channel) (not (str/blank? raw-deploy-channel)))
+        deploy-channel (when (schema/non-blank-str? raw-deploy-channel)
                          (let [k (keyword (str/lower-case (str/trim raw-deploy-channel)))]
                            (when (contains? #{:canary :active :root} k) k)))
         deploy-grace-until-epoch (extract-long-flag clean-args "--deploy-grace-until-epoch" nil)

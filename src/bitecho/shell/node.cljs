@@ -8,8 +8,7 @@
      exclusive `\"wx\"` (`O_EXCL`, `0600`) sibling temp file with EEXIST retry
      and full write loop (`M2`), `fs.fsyncSync`, `fs.renameSync`, and parent-dir
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
-  (:require [bitecho.core.infra :as core-infra]
-            [bitecho.fressian :as fressian]
+  (:require [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
@@ -165,22 +164,22 @@
 (defn blob-file-path
   "BIP-048 §5.2 shared NodeShell helper: canonical sharded CAS path `<state-dir>/blobs/<2>/<cid>`."
   [state-dir cid]
-  (let [ncid (core-infra/normalize-cid cid)]
-    (when (core-infra/valid-cid? ncid)
+  (let [ncid (schema/normalize-cid cid)]
+    (when (schema/valid-cid64? ncid)
       (.join node-path state-dir "blobs" (subs ncid 0 2) ncid))))
 
 (defn blob-meta-path
   "BIP-048 §5.2 shared NodeShell helper: canonical sharded CAS metadata path `<state-dir>/blobs/<2>/<cid>.meta.edn`."
   [state-dir cid]
-  (let [ncid (core-infra/normalize-cid cid)]
-    (when (core-infra/valid-cid? ncid)
+  (let [ncid (schema/normalize-cid cid)]
+    (when (schema/valid-cid64? ncid)
       (.join node-path state-dir "blobs" (subs ncid 0 2) (str ncid ".meta.edn")))))
 
 (defn load-durable-state
   "Loads, decodes, and sanitizes a canonical Fressian `state.fressian` file from disk.
    Returns nil when `state-file` is nil/blank or absent, or throws if forbidden secret keys are present."
   [state-file]
-  (when (and node-fs (string? state-file) (not (str/blank? state-file)) (.existsSync node-fs state-file))
+  (when (and node-fs (schema/non-blank-str? state-file) (.existsSync node-fs state-file))
     (let [buf (.readFileSync node-fs state-file)
           u8 (js/Uint8Array. (.-buffer buf) (.-byteOffset buf) (.-byteLength buf))
           decoded (fressian/decode-canonical u8)
@@ -214,7 +213,7 @@
     (let [st @node-atom
           state-file (:state-file st)
           allow-mem? (boolean (:allow-memory-only? st))
-          has-path? (and (string? state-file) (not (str/blank? state-file)))
+          has-path? (schema/non-blank-str? state-file)
           san (runtime/sanitize-persist-durable (:durable fx))
           fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
       (cond

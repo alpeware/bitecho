@@ -177,7 +177,7 @@
 (defn- init-cursor!
   "Initializes `path-or-k` inside single-authority `root` with `init-val` and returns a cursor lens (zero extra atoms)."
   [root path-or-k init-val]
-  (server-shared/init-atom-cursor! root (if (vector? path-or-k) path-or-k [path-or-k]) init-val))
+  (id-shared/init-atom-cursor! root (if (vector? path-or-k) path-or-k [path-or-k]) init-val))
 
 (defn- swap-prev!
   "Single-threaded Node.js swap returning the previous value before applying `(apply swap! cell f args)`.
@@ -320,7 +320,7 @@
   "BIP-028 Phase 3 (Layer 2 Telemetry): Returns Closure `:advanced`-safe V8 heap space
    statistics from `v8.getHeapSpaceStatistics()`."
   []
-  (server-shared/sample-v8-heap-spaces (try-nil #(js/require "v8")) false))
+  (id-shared/sample-v8-heap-spaces (try-nil #(js/require "v8")) false))
 
 (defn- apply-server-hardening!
   "BIP-027 S3: Closure `:advanced`-safe shared server hardening helper applied to ALL 6
@@ -605,10 +605,10 @@
   ([state-dir blob shell-atom]
    (write-disk-blob-async! state-dir blob shell-atom nil))
   ([state-dir blob shell-atom opts]
-   (let [ncid (core-infra/normalize-cid (:blob/cid blob))
+   (let [ncid (schema/normalize-cid (:blob/cid blob))
          bs (:blob/bytes blob)
          mt (str (or (:blob/media-type blob) "application/octet-stream"))]
-     (if-not (and (core-infra/valid-cid? ncid) (fressian/bytes? bs))
+     (if-not (and (schema/valid-cid64? ncid) (fressian/bytes? bs))
        (do
          (apply-shell-event! shell-atom (fx/typed-diag-fx :blob-fs-malformed-write {:cid ncid}))
          (js/Promise.resolve {:ok? false :error :malformed-blob :detail "malformed-blob"}))
@@ -644,7 +644,7 @@
    (write-disk-blob! state-dir blob shell-atom nil))
   ([state-dir blob shell-atom opts]
    (write-disk-blob-async! state-dir blob shell-atom opts)
-   {:ok? true :cid (core-infra/normalize-cid (:blob/cid blob))}))
+   {:ok? true :cid (schema/normalize-cid (:blob/cid blob))}))
 
 (def ^:private max-concurrent-mesh-chunk-reads 2)
 
@@ -656,7 +656,7 @@
   ([state-dirs cid offset length shell-atom cb]
    (read-disk-blob-slice-async! state-dirs cid offset length shell-atom nil cb))
   ([state-dirs cid offset length shell-atom opts cb]
-   (let [ncid (core-infra/normalize-cid cid)
+   (let [ncid (schema/normalize-cid cid)
          off (max 0 (schema/long0 offset))
          max-len (schema/long0 (:max-len opts) state-root/default-mesh-chunk-size-bytes)
          req-len (max 1 (min max-len (schema/long0 length state-root/default-mesh-chunk-size-bytes)))
@@ -734,7 +734,7 @@
 (defn- read-disk-blob-async!
   "Zero-Sync-IO async CAS blob read (`fs.promises`), invoking `(cb result-map)`."
   [state-dir cid shell-atom cb]
-  (let [ncid (core-infra/normalize-cid cid)
+  (let [ncid (schema/normalize-cid cid)
         fpath (node-shell/blob-file-path state-dir ncid)
         mpath (node-shell/blob-meta-path state-dir ncid)]
     (if-not fpath
@@ -769,7 +769,7 @@
   "Boot-only synchronous CAS blob reader (used during initial TLS cert load).
    Runtime HTTP handlers use `read-disk-blob-async!`."
   [state-dir cid shell-atom]
-  (let [ncid (core-infra/normalize-cid cid)
+  (let [ncid (schema/normalize-cid cid)
         fpath (node-shell/blob-file-path state-dir ncid)
         mpath (node-shell/blob-meta-path state-dir ncid)]
     (if-not (and fpath (.existsSync node-fs fpath))
@@ -1001,10 +1001,10 @@
   [rt cid now-ms cb]
   (if (or (nil? cid) (str/blank? (str cid)))
     (cb-not-found! cb)
-    (let [ncid (core-infra/normalize-cid cid)
+    (let [ncid (schema/normalize-cid cid)
           inst (subnet-st rt)
           sid (:subnet-id inst)
-          denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
+          denied (into #{} (map schema/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
       (if (contains? denied ncid)
         (cb {:ok? false :denied? true :error :denied-cid :cid ncid})
         (let [r1 (get-mem-blob! rt ncid sid now-ms)]
@@ -1273,7 +1273,7 @@
         skip-disk? (boolean (:skip-disk-write? event))]
     (when-not skip-disk?
       (doseq [b (vals (into {}
-                            (map (juxt #(core-infra/normalize-cid (:blob/cid %)) identity))
+                            (map (juxt #(schema/normalize-cid (:blob/cid %)) identity))
                             (cond-> (keep #(when (= :eager-push-blob (:op %)) (:blob %)) (:effects res))
                               (and (:applied? res) (= :put-blob (:type event)) (:blob event))
                               (conj (:blob event)))))]
@@ -1638,7 +1638,7 @@
                    {:type :ab-dedup-cache-hit})
             [(:st-ab-bytes ab-cached) (:dc-total-ab-bytes ab-cached)])
           (let [seen-abs (js/Set.)
-                st-b (server-shared/measure-ab-bytes-dedup
+                st-b (id-shared/measure-ab-bytes-dedup
                       seen-abs
                       [(when (and vnode (:state-atom vnode)) @(:state-atom vnode))
                        (when-let [sa (:subnet-atom rt)] @sa)]
@@ -1661,7 +1661,7 @@
                               (mapcat (fn [c] (extract-node (:node c))) live-peers)
                               (extract-listener (:agent-listener vnode))
                               (extract-listener (:agent-tcp-listener vnode)))))
-                dc-b (server-shared/measure-ab-bytes-dedup seen-abs dc-roots full-node-ab-dedup-max-nodes)]
+                dc-b (id-shared/measure-ab-bytes-dedup seen-abs dc-roots full-node-ab-dedup-max-nodes)]
             (swap! runtime-metrics-atom
                    status-core/transition-full-node-runtime-metrics
                    {:type :ab-dedup-cache-store
@@ -2065,7 +2065,7 @@
    hot cache or disk for `lumen-0198` + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL` public-blob-cid
    resolution. Returns nil on missing/oversized/IO error."
   [rt inst cid]
-  (let [ncid (core-infra/normalize-cid cid)
+  (let [ncid (schema/normalize-cid cid)
         hot-bs (get-in inst [:data :blobs :entries ncid :bytes])]
     (cond
       (and hot-bs (<= (.-length hot-bs) 262144))
@@ -2229,7 +2229,7 @@
             (send-429-action! res def-dec)
             (let [qparams (core-infra/parse-query-params query-str)
                   cid (subs clean-path (count "/artifact/v1/blob/"))
-                  ncid (core-infra/normalize-cid cid)
+                  ncid (schema/normalize-cid cid)
                   inst (subnet-st rt)
                   matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst ncid)
                   q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
@@ -2283,7 +2283,7 @@
                           (if range-hdr
                             ;; BIP-022 Stage D.1 F4: Positional disk Range serving (zero full-file load on disk CAS)
                             (let [sid (:subnet-id inst)
-                                  denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
+                                  denied (into #{} (map schema/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
                               (if (or (nil? ncid) (contains? denied ncid))
                                 (send-404-blob! res cid)
                                 (let [r1 (get-mem-blob! rt ncid sid now-ms)]
@@ -2825,7 +2825,7 @@
    Hits hot memory synchronously, otherwise reads cold disk blobs + `.meta.edn` via `node-fsp.readFile`
    with SHA-256 verification and counted `:diagnose` on corrupt/IO failure (zero unhandled rejections)."
   [rt state-atom raw-cid cb]
-  (let [req-cid (or (core-infra/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
+  (let [req-cid (or (schema/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
         sa (or (:subnet-atom rt) state-atom)
         inst (when sa @sa)
         hot-entry (when req-cid
@@ -2845,7 +2845,7 @@
             cands (vec (transport-rpc/disk-blob-candidate-paths
                         [(:state-dir rt) (:state-dir base-cfg) (:infra-state-dir base-cfg)]
                         req-cid))
-            norm-expected (core-infra/normalize-cid req-cid)
+            norm-expected (schema/normalize-cid req-cid)
             read-meta-then! (fn [dp u8]
                               (-> (.readFile node-fsp (str dp ".meta.edn") "utf8")
                                   (.then (fn [s] (try (edn/read-string {:readers {}} s) (catch :default _ nil))))
@@ -3911,7 +3911,7 @@
 (defn- maybe-refresh-post-gc-anchor!
   ([attributed-bytes] (maybe-refresh-post-gc-anchor! attributed-bytes nil))
   ([attributed-bytes current-ab]
-   (server-shared/refresh-post-gc-anchor!
+   (id-shared/refresh-post-gc-anchor!
     #(:post-gc-anchor @runtime-metrics-atom)
     (fn [ab attr now-ms]
       (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics
@@ -4356,7 +4356,7 @@
                                (read-disk-blob-slice-async!
                                 sdirs req-cid (:offset msg) (:length msg) (:shell-atom ctx)
                                 #(send-res! (server-shared/build-disk-blob-chunk-res req-cid req-id %)))
-                               (send-res! (deploy/serve-mesh-blob-chunk nil msg)))))
+                               (send-res! (state-root/serve-mesh-blob-chunk nil msg)))))
       :on-chunk-res! (fn [msg]
                        (when-let [req-id (:req-id msg)]
                          (when-let [handler (a-get runtime-metrics-atom :peer-mesh-chunk-handlers req-id)]
@@ -4535,19 +4535,19 @@
                                    (catch :default e (log-diag! :mesh-chunk-send-failed :cid req-cid :detail (.-message e))))
                               (schedule-ephemeral-anon-close! agent-node conn-key node-gen))]
           (if (fressian/bytes? hot-bytes)
-            (send-res-map! (deploy/serve-mesh-blob-chunk hot-bytes unwrapped))
+            (send-res-map! (state-root/serve-mesh-blob-chunk hot-bytes unwrapped))
             (let [sdirs (vec (remove nil? [(:state-dir ctx) (get-in ctx [:config :state-dir]) (get-in ctx [:config :infra-state-dir])]))]
               (if (seq sdirs)
                 (read-disk-blob-slice-async!
                  sdirs req-cid (:offset unwrapped) (:length unwrapped) (:shell-atom ctx)
                  #(send-res-map! (server-shared/build-disk-blob-chunk-res req-cid req-id %)))
-                (send-res-map! (deploy/serve-mesh-blob-chunk nil unwrapped)))))))
+                (send-res-map! (state-root/serve-mesh-blob-chunk nil unwrapped)))))))
       :handle-query-chain-state!
       (fn [agent-node unwrapped cid conn-key node-gen]
         (let [st @state-atom
               snapshot (when (and (map? st) (seq st))
                          (core-mesh/build-validator-chain-state-snapshot st identity (:pubkey unwrapped) (:nonce unwrapped)))]
-          (when (and (map? snapshot) (string? (:signature snapshot)) (not (str/blank? (:signature snapshot))))
+          (when (and (map? snapshot) (schema/non-blank-str? (:signature snapshot)))
             (try (api/send! agent-node (fressian/encode-wire snapshot) cid)
                  (catch :default e (log-diag! :agent-snapshot-send-failed :detail (.-message e)))))
           (schedule-ephemeral-anon-close! agent-node conn-key node-gen)))
@@ -4927,7 +4927,7 @@
                            :headers hdrs
                            :timeout inactivity-ms}
                       (fn [^js res]
-                        (server-shared/attach-node-http-byte-response-handlers!
+                        (id-shared/attach-node-http-byte-response-handlers!
                          res {:settled?-fn #(:settled? @req-atom)
                               :done! done!
                               :compact-chunks-fn #(crypto/compact-u8 (js/Buffer.concat %))})))]
@@ -4956,7 +4956,7 @@
 
 (defn- fetch-bundle-from-peer-mesh-async!
   "Queries connected open DataChannel peers with real `:artifact-blob-chunk-req` frames
-   via `deploy/init-mesh-chunk-assembly` -> `deploy/reduce-mesh-chunk-response`, scoped strictly
+   via `state-root/init-mesh-chunk-assembly` -> `state-root/reduce-mesh-chunk-response`, scoped strictly
    by `:req-id`, with 1 per-chunk retry and peer failover (BIP-022 Stage D.1 F1)."
   [peer-conns cid eff cb]
   (let [open-peers (list-open-peer-conns peer-conns)]
@@ -4966,7 +4966,7 @@
             chunk-bytes (schema/long0 (:chunk-size-bytes eff) state-root/default-mesh-chunk-size-bytes)
             probe-ms (schema/long0 (:probe-timeout-ms eff) state-root/default-mesh-probe-timeout-ms)
             chunk-ms (schema/long0 (:chunk-timeout-ms eff) state-root/default-mesh-chunk-timeout-ms)
-            total-ms (schema/long0 (:total-timeout-ms eff) (deploy/compute-mesh-fetch-ceiling-ms 0))
+            total-ms (schema/long0 (:total-timeout-ms eff) (state-root/compute-mesh-fetch-ceiling-ms 0))
             overall-atom (id-shared/make-io-cell {:settled? false :timer nil})
             finish! (fn [res]
                       (let [prev (swap-prev! overall-atom assoc :settled? true :timer nil)]
@@ -4983,7 +4983,7 @@
                         peer-node (:node conn)
                         ch-id (or (core-mesh/conn-channel-id conn) 0)
                         req-id (str "full-mesh-upd-" gen "-" idx "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (.now js/Date))
-                        peer-atom (id-shared/make-io-cell {:asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
+                        peer-atom (id-shared/make-io-cell {:asm (state-root/init-mesh-chunk-assembly cid chunk-bytes)
                                                            :settled? false
                                                            :chunk-timer nil})
                         cleanup-peer! (fn []
@@ -5008,7 +5008,7 @@
                                                     (fail-peer! :mesh-chunk-timeout)))
                                                 timeout-ms))
                                         (try
-                                          (let [req (deploy/build-mesh-chunk-request cid offset length req-id)]
+                                          (let [req (state-root/build-mesh-chunk-request cid offset length req-id)]
                                             (api/send! peer-node (server-shared/encode-peer-mesh-frame req) ch-id))
                                           (catch :default _
                                             (fail-peer! :mesh-send-failed)))))
@@ -5016,7 +5016,7 @@
                                  (when (and (not (:settled? @overall-atom))
                                             (not (:settled? @peer-atom))
                                             (= req-id (:req-id res)))
-                                   (let [step (deploy/reduce-mesh-chunk-response (:asm @peer-atom) res)]
+                                   (let [step (state-root/reduce-mesh-chunk-response (:asm @peer-atom) res)]
                                      (cond
                                        (not (:ok? step))
                                        (fail-peer! (err-or step :mesh-chunk-error))
@@ -6213,7 +6213,7 @@
                    :activate-at-epoch 11
                    :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
                    :domains {:economy {:min-signaling-burn 125}}
-                   :policy-theta (assoc deploy/ratified-theta-star :min-signaling-burn 125)
+                   :policy-theta (assoc config/ratified-theta-star :min-signaling-burn 125)
                    :author-pubkey pqc-pid}
         ptr-base (assoc ptr-draft :config-hash
                         (deploy/sha256-hex (fressian/encode-canonical (deploy/canonical-config-pointer-map ptr-draft))))
@@ -6493,7 +6493,7 @@
    per BIP-011 `P-HOST-2` / `P-HOST-6`."
   [pointer-file]
   (let [ptr (read-config-file-or-exit! pointer-file)
-        v (deploy/verify-config-pointer {:active-config-seq 0} ptr)
+        v (state-root/verify-config-pointer {:active-config-seq 0} ptr)
         ht (:host-target ptr)
         ht-v (if ht (host/validate-host-target ht) {:ok? true :errors []})
         ok? (and (:ok? v) (:ok? ht-v))]

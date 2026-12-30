@@ -4,7 +4,6 @@
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - 0 circular requires (never requires `bitecho.light-node.core` or `bitecho.kernel`).
    - 0 inline diagnostic map mutations."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.executor :as executor]
@@ -19,8 +18,6 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
-
-(def ^:private bytes? fressian/bytes?)
 
 (defn freeze-payload
   "Encodes a wire payload using Fressian wire codec (encode-wire)."
@@ -131,8 +128,8 @@
                          (let [raw-cid (or (when (map? v) (:blob/cid v)) (when (string? k) k))
                                norm-cid (when (string? raw-cid) (str/lower-case (str/trim raw-cid)))
                                bs (cond
-                                    (and (map? v) (bytes? (:blob/bytes v))) (:blob/bytes v)
-                                    (bytes? v) v
+                                    (and (map? v) (fressian/bytes? (:blob/bytes v))) (:blob/bytes v)
+                                    (fressian/bytes? v) v
                                     :else nil)
                                sz (if bs (fressian/count-bytes bs) 0)
                                mt (if (and (map? v) (string? (:blob/media-type v)))

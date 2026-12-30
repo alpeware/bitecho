@@ -459,7 +459,7 @@
                                                       :scopes ["anchor"]})
                       expected-id (data/canonical-dac-id valid-dac)
                       bad-id-dac (assoc valid-dac :dac-id "custom-non-canonical-dac-id")
-                      bad-sig-dac (assoc valid-dac :signature (apply str (repeat 128 "0")))
+                      bad-sig-dac (assoc valid-dac :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
                       ln-valid (hub-econ/verify-dac valid-dac {:trusted-anchors #{anchor-pk}
                                                                :expected-agent-pubkey agent-pk
                                                                :current-epoch 10

@@ -841,8 +841,8 @@
       (is (true? (hub-common/valid-pubkey-hex? pub-alice)))
       (is (true? (hub-common/valid-pubkey-hex? (str/upper-case pub-alice))))
       (is (true? (hub-common/valid-pubkey-hex? (str "  " pub-alice "  "))))
-      (is (false? (hub-common/valid-pubkey-hex? (apply str (repeat 88 "a")))) "88-char hex without Ed25519 SPKI prefix must be rejected")
-      (is (false? (hub-common/valid-pubkey-hex? (apply str (repeat 88 "0")))))
+      (is (false? (hub-common/valid-pubkey-hex? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) "88-char hex without Ed25519 SPKI prefix must be rejected")
+      (is (false? (hub-common/valid-pubkey-hex? "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))
       (is (false? (hub-common/valid-pubkey-hex? "")))
       (is (false? (hub-common/valid-pubkey-hex? nil)))
       (is (false? (hub-common/valid-pubkey-hex? "not-a-hex")))
@@ -1217,7 +1217,7 @@
         (is (string? (:pop-signature pop)))
 
         ;; Tampered signature fails
-        (let [tampered (assoc pop :pop-signature (apply str (repeat 128 "0")))]
+        (let [tampered (assoc pop :pop-signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]
           (is (= false (hub-identity/verify-directory-pop tampered))))
 
         ;; Tampered pubkey fails
@@ -1242,7 +1242,7 @@
         (is (string? (:rotation-signature pop-rot)))
 
         ;; Corrupted rotation signature fails
-        (let [tampered (assoc pop-rot :rotation-signature (apply str (repeat 128 "1")))]
+        (let [tampered (assoc pop-rot :rotation-signature "11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111")]
           (is (= false (hub-identity/verify-directory-pop tampered))))
 
         ;; Missing rotation signature when prev-pubkey is set fails
@@ -1278,13 +1278,13 @@
           (is (= "untrusted-directory-authority" (:error res-self))))
 
         ;; Forged directory signature rejected
-        (let [tampered (assoc desc :directory-signature (apply str (repeat 128 "a")))
+        (let [tampered (assoc desc :directory-signature "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
               res-tamp (hub-identity/verify-directory-descriptor tampered dir-pub 10)]
           (is (= false (:ok? res-tamp)))
           (is (= "invalid-directory-signature" (:error res-tamp))))
 
         ;; Forged PoP signature rejected
-        (let [tampered (assoc desc :pop-signature (apply str (repeat 128 "b")))
+        (let [tampered (assoc desc :pop-signature "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
               res-pop (hub-identity/verify-directory-descriptor tampered dir-pub 10)]
           (is (= false (:ok? res-pop)))
           (is (= "invalid-pop-signature" (:error res-pop))))
@@ -1357,7 +1357,7 @@
           (is (= "dac-future-epoch" (:error v-fut))))
 
         ;; Signature tampering
-        (let [tampered (assoc dac :signature (apply str (repeat 128 "0")))
+        (let [tampered (assoc dac :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
               v (hub-econ/verify-dac tampered {:current-epoch 15})]
           (is (= false (:ok? v)))
           (is (= "invalid-dac-signature" (:error v))))
@@ -1368,7 +1368,7 @@
                                                                :dac-id (:dac-id dac)
                                                                :revoked-epoch 12})]
           (is (= true (hub-econ/verify-dac-revocation rev)))
-          (let [tampered-rev (assoc rev :signature (apply str (repeat 128 "0")))]
+          (let [tampered-rev (assoc rev :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]
             (is (= false (hub-econ/verify-dac-revocation tampered-rev))))
           (let [v-rev (hub-econ/verify-dac dac {:revoked-dac-ids #{(:dac-id dac)} :current-epoch 15})]
             (is (= false (:ok? v-rev)))
@@ -1499,7 +1499,7 @@
           (is (some? (:dac (get-in recv-res [:state :pending-offers (:session-id wire-payload)])))))
 
         ;; Callee drops wire offer if DAC is forged or revoked
-        (let [tampered-payload (assoc-in wire-payload [:dac :signature] (apply str (repeat 128 "0")))
+        (let [tampered-payload (assoc-in wire-payload [:dac :signature] "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
               callee-st (hub-pers/init-light-state (:identity callee-id) {:epoch 10})
               recv-bad (rx-v2 callee-st tampered-payload callee-priv)]
           (is (empty? (:stdout-events recv-bad)))
@@ -1514,7 +1514,7 @@
           (is (= (:dac-id dac) (get-in unwrapped [:dac :dac-id]))))
 
         ;; Mesh drops envelope if DAC is expired or invalid
-        (let [bad-dac (assoc dac :signature (apply str (repeat 128 "0")))
+        (let [bad-dac (assoc dac :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
               bad-event {:type :settle-intent :payer agent-pub :receiver callee-pub :amount 100 :epoch 10 :dac bad-dac}
               bad-wrapped (env2-h/wrap-v2 bad-event agent-pub agent-priv bad-dac)
               unwrapped-bad (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad-wrapped))]
@@ -1566,7 +1566,7 @@
                               (= "invalid-directory-signature" (:error v)))))
 
         ;; Invariant 3: Descriptor with tampered PoP fails closed
-                   (let [bad-pop-desc (assoc desc :pop-signature (apply str (repeat 128 "0")))
+                   (let [bad-pop-desc (assoc desc :pop-signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
                          v (hub-identity/verify-directory-descriptor bad-pop-desc dir-pub issued-ep)]
                      (and (= false (:ok? v))
                           (= "invalid-pop-signature" (:error v))))
@@ -1582,7 +1582,7 @@
                          rot-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub rot-pop {:issued-epoch issued-ep :expires-epoch expires-ep})
                          v-rot (hub-identity/verify-directory-descriptor rot-desc dir-pub issued-ep)]
                      (and (= true (:ok? v-rot))
-                          (let [tampered-rot (assoc rot-desc :rotation-signature (apply str (repeat 128 "0")))
+                          (let [tampered-rot (assoc rot-desc :rotation-signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
                                 v-bad-rot (hub-identity/verify-directory-descriptor tampered-rot dir-pub issued-ep)]
                             (and (= false (:ok? v-bad-rot))
                                  (= "invalid-pop-signature" (:error v-bad-rot))))))
@@ -1842,7 +1842,7 @@
                         :home-node "node1"
                         :offer-hash "hash"
                         :burn 500
-                        :signature (apply str (repeat 128 "0"))
+                        :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
                         :dac "not-a-map"}
             res (rx-v2 init-st wire-offer agent-priv)]
         (is (= init-st (:state res)))
@@ -2355,20 +2355,20 @@
         (is (empty? (:stdout-events res))))
 
       ;; 2. Reveal with forged signature -> drops cleanly
-      (let [forged-sig (apply str (repeat 128 "0"))
+      (let [forged-sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
             tampered-reveal (assoc reveal-payload :signature forged-sig)
             res (rx-v2 st-callee-2 tampered-reveal callee-priv)]
         (is (= 0 (count (:sessions (:state res)))))
         (is (empty? (:stdout-events res))))
 
       ;; 3. Ack voucher with forged DeliveryAck -> caller drops cleanly
-      (let [tampered-ack (assoc-in ack-payload [:delivery-ack :signature] (apply str (repeat 128 "0")))
+      (let [tampered-ack (assoc-in ack-payload [:delivery-ack :signature] "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
             res (rx-v2 st-caller tampered-ack caller-priv)]
         (is (= 0 (count (:vouchers (:state res)))))
         (is (= 0 (count (:sessions (:state res))))))
 
       ;; 4. Phase 1 header with forged caller signature -> callee drops cleanly
-      (let [tampered-hdr (assoc hdr-payload :signature (apply str (repeat 128 "0")))
+      (let [tampered-hdr (assoc hdr-payload :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
             res (rx-v2 init-callee tampered-hdr callee-priv)]
         (is (= 0 (count (:pending-rendezvous (:state res))))))
 
@@ -3613,7 +3613,7 @@
     (let [id (test-identity)
           st0 (hub-pers/init-light-state (:identity id) {})
           events (mapv (fn [i] {"event" "message-received" "session_id" "s1" "text" (str "msg-" i)}) (range 300))
-          st-bounded (hub-dispatch/enqueue-actionable-events st0 events)]
+          st-bounded (hub-common/enqueue-actionable-events st0 events)]
       (is (= 256 (count (:event-queue st-bounded))))
       (is (= 44 (get-in st-bounded [:diagnostics :event-queue-overflow])))
       (is (= 44 (get-in st-bounded [:diagnostics :dropped])))
@@ -3627,7 +3627,7 @@
           events [{"event" "message-received" "session_id" "s1" "text" "m1"}
                   {"event" "message-received" "session_id" "s1" "text" "m2"}
                   {"event" "message-received" "session_id" "s1" "text" "m3"}]
-          st-queued (hub-dispatch/enqueue-actionable-events st0 events)
+          st-queued (hub-common/enqueue-actionable-events st0 events)
           ;; Wait with min-seq 5 -> no events match -> park: true
           res-park (hub-dispatch/handle-command st-queued {"cmd" "wait" "min_seq" 5} (:privkey-bytes id))]
       (is (true? (get-in res-park [:response "park"])))

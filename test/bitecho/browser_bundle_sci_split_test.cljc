@@ -54,7 +54,7 @@
 
 (deftest unloaded-sci-boundary-fails-closed-test
   (testing "When SCI runtime is unloaded, puzzle evaluation, executor, escrow, and light-core puzzle verbs fail closed cleanly"
-    (let [test-pk (apply str (repeat 64 "a"))]
+    (let [test-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
       (binding [puzzle-ops/*disable-auto-clj-sci* true]
         (let [eval-out (puzzle-ops/eval-puzzle "(fn [_ _] [])" {} {})
               exec-out (executor/execute-sci-puzzle

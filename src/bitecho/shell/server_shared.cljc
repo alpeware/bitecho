@@ -19,6 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -57,7 +58,6 @@
 
 (def ^:private inc0 (fnil inc 0))
 (def make-atom-cursor "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/make-atom-cursor)
-(def init-atom-cursor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/init-atom-cursor!)
 (def step-atom-pair! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/step-atom-pair!)
 
 ;; =============================================================================
@@ -420,8 +420,8 @@
                                    (some? tomb-ptr)
                                    (and raw-ptr (nil? (:pointer/target raw-ptr)))))
           eff-raw-ptr (or raw-ptr tomb-ptr)
-          denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))
-          raw-cid (when-let [t (:pointer/target eff-raw-ptr)] (core-infra/normalize-cid t))
+          denied (into #{} (map schema/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))
+          raw-cid (when-let [t (:pointer/target eff-raw-ptr)] (schema/normalize-cid t))
           denied-cid? (boolean (and raw-cid (contains? denied raw-cid)))]
       (if (or tombstoned? denied-cid?)
         {:ok? false
@@ -553,10 +553,10 @@
   [rt cid now-ms {:keys [get-hot-fn fetch-cold-fn file-entry-fn]}]
   (if (or (nil? rt) (nil? (:subnet-atom rt)) (nil? cid) (str/blank? (str cid)))
     {:ok? false :error :not-found}
-    (let [ncid (core-infra/normalize-cid cid)
+    (let [ncid (schema/normalize-cid cid)
           inst @(:subnet-atom rt)
           sid (:subnet-id inst)
-          denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
+          denied (into #{} (map schema/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
       (if (contains? denied ncid)
         {:ok? false :denied? true :tombstoned? false :error :denied-cid :cid ncid}
         (let [r1 (get-hot-fn rt ncid sid now-ms)]
@@ -1364,8 +1364,8 @@
             qcid (some-> (get (core-infra/parse-query-params eff-query) "cid") str str/trim)
             im-cid (when (schema/non-blank-str? if-match)
                      (-> if-match str/trim (str/replace #"^\"|\"$" "") str/lower-case))
-            pinned-cid (or (when (and qcid (core-infra/valid-cid? qcid)) (core-infra/normalize-cid qcid))
-                           (when (and im-cid (core-infra/valid-cid? im-cid)) (core-infra/normalize-cid im-cid)))
+            pinned-cid (or (schema/normalize-cid64 qcid)
+                           (schema/normalize-cid64 im-cid))
             sha-req? (str/ends-with? rel-path ".sha256")
             target-name (if sha-req? (subs rel-path 0 (- (count rel-path) 7)) rel-path)
             slash-idx (str/last-index-of target-name "/")]
@@ -2357,7 +2357,7 @@
         sid (or (opt :subnet-id) (:subnet-id sub) "devnet.bitecho.org")
         dac-anchors (opt :trusted-dac-anchors)
         env2-pol (core-infra/resolve-full-node-effective-env2-policy rt live-st cfg)
-        cs-mode (cell-shadow/resolve-cell-mode (or live-st cfg))
+        cs-mode (account/resolve-cell-mode (or live-st cfg))
         env2-sz (server-env2-metrics->statusz-map (:env2-metrics rt-metrics))
         dm (:diagnostics rt-metrics)
         dg #(long (get dm % 0))
@@ -2933,13 +2933,6 @@
             (on-wake-waiters! recip broadcast?)))))
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
-#?(:cljs
-   (do
-     (def attach-node-http-byte-response-handlers! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/attach-node-http-byte-response-handlers!)
-     (def sample-v8-heap-spaces "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/sample-v8-heap-spaces)
-     (def refresh-post-gc-anchor! "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/refresh-post-gc-anchor!)
-     (def measure-ab-bytes-dedup "Re-exported from `bitecho.shell.runtime-adapter`." rt-adapter/measure-ab-bytes-dedup)))
-
 ;; =============================================================================
 ;; Shared DataChannel Mesh Boundary Helpers (Merged from bitecho.shell.mesh-shared in BIP-060 W8-B)
 ;; =============================================================================
@@ -3373,7 +3366,7 @@
                                        hot-bytes (get-in st [:data :blob-store :entries (str (:cid ev)) :bytes])]
                                    (if (fressian/bytes? hot-bytes)
                                      (try
-                                       (api/send! node (encode-peer-mesh-frame (deploy/serve-mesh-blob-chunk hot-bytes ev) {:net-uri net-uri}) ch-id)
+                                       (api/send! node (encode-peer-mesh-frame (state-root/serve-mesh-blob-chunk hot-bytes ev) {:net-uri net-uri}) ch-id)
                                        (catch #?(:clj Exception :cljs :default) e
                                          (when on-init-error!
                                            (on-init-error! :peer-mesh-chunk-send-failed pid e))))

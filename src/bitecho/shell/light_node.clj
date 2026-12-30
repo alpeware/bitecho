@@ -492,7 +492,7 @@
                         parsed-err (when (and err-body (str/starts-with? (str/trim err-body) "{"))
                                      (try (get (json/read-str err-body) "error") (catch Exception _ nil)))]
                     {:ok? false
-                     :error (or (when (and (string? parsed-err) (not (str/blank? parsed-err))) parsed-err)
+                     :error (or (when (schema/non-blank-str? parsed-err) parsed-err)
                                 (str "http-" status))
                      :status status
                      :attempted [url]})
@@ -1366,7 +1366,7 @@
   (let [res-promise (promise)]
     {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (crypto/generate-random-ice-creds)))
      :create-node api/create-node
-     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o identity/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
+     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o env2/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
      :make-callbacks (fn [client-node _settle!] (make-callbacks-fn client-node #(deliver res-promise %)))
      :start-tcp! api/start-tcp!
      :start-udp! (fn [n sdp cbs] (api/start! n sdp cbs) (configure-udp-receive-buffer! n))
@@ -1678,7 +1678,7 @@
           _ (reset! send-fn-atom send-fn)
           callbacks (make-client-callbacks client-node channel-id connected? send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
-          remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
+          remote-sdp (light-rt/build-validator-remote-sdp node opts env2/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
       (if (or (= transport :tcp) (= transport :connect))
         (try (api/start-tcp! client-node remote-sdp callbacks)
              (api/set-max-message-size! client-node)
@@ -1817,10 +1817,6 @@
                           (f))}
        clojure.core/identity))))
 
-(def build-p2p-link-bind-envelope
-  "Canonical alias for `bitecho.hub.messaging/build-p2p-link-bind-envelope`."
-  hub-msg/build-p2p-link-bind-envelope)
-
 (defn- init-p2p-dial-cells!
   []
   (let [r (rt-adapter/make-io-cell {:assigned-gen nil :on-close-fired? false})]
@@ -1878,7 +1874,7 @@
                               my-gen (ln-shared/register-p2p-peer-and-bind!
                                       state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
                                       peer-send! peer-close! {:transport "https" :relay-url relay-base-url :env2-ctx (:env2-ctx dial-info)}
-                                      assigned-gen build-p2p-link-bind-envelope nil nil)]
+                                      assigned-gen hub-msg/build-p2p-link-bind-envelope nil nil)]
                           (doto (Thread.
                                  ^Runnable
                                  (fn []
@@ -1918,7 +1914,7 @@
                            {:state-atom state-atom :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
                             :peer-pk peer-pk :sid sid :privkey-bytes privkey-bytes :emit-event! emit-event!
                             :send-routed-envelopes! ln-shared/send-routed-envelopes! :cand cand :dial-info dial-info
-                            :normalize-fingerprint identity/normalize-fingerprint :proxy-url proxy-url
+                            :normalize-fingerprint env2/normalize-fingerprint :proxy-url proxy-url
                             :client-node client-node :get-channel-id #(deref channel-id)
                             :assigned-gen assigned-gen :on-close-fired? on-close-fired?
                             :bytes-pred bytes? :api-send! api/send! :api-close! api/close!})
@@ -1934,7 +1930,7 @@
                       (if (= true (deref connected-prom 3000 :timeout))
                         (do (ln-shared/register-p2p-peer-and-bind!
                              state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
-                             peer-send! peer-close! {:transport (name transport) :env2-ctx (:env2-ctx dial-info)} assigned-gen build-p2p-link-bind-envelope nil nil)
+                             peer-send! peer-close! {:transport (name transport) :env2-ctx (:env2-ctx dial-info)} assigned-gen hub-msg/build-p2p-link-bind-envelope nil nil)
                             true)
                         (do (try (api/close! client-node) (catch Throwable _ nil)) false)))
                     (catch Throwable _
@@ -3191,6 +3187,7 @@
                                    :state-file state-file :opts opts
                                    :handle-cmd-fn hub-dispatch/handle-command
                                    :build-cmd-opts-fn ln-shared/build-cmd-opts
+                                   :step-atom-pair! rt-adapter/step-atom-pair!
                                    :send-routed! ln-shared/send-routed-envelopes!
                                    :save-state-async! save-light-state-async!})
                 event-out (fn [ev]

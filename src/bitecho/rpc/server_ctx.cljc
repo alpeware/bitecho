@@ -485,7 +485,7 @@
           :blob-get-chunk
           (fn [p auth-ctx]
             (let [raw-cid (or (:cid p) (get p "cid"))
-                  cid (or (core-infra/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
+                  cid (or (schema/normalize-cid raw-cid) (when raw-cid (str raw-cid)))
                   raw-off (:offset p)
                   raw-len (:length p)
                   off-valid? (or (nil? raw-off) (schema/nat-int-val? raw-off))

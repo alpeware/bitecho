@@ -269,8 +269,8 @@
 
 (deftest test-aes256gcm-golden-vector
   (testing "AES-256-GCM produces byte-for-byte exact ciphertext and 16-byte tag across JDK and Node.js"
-    (let [key (basalt/hex->bytes (apply str (repeat 32 "01")))
-          nonce (basalt/hex->bytes (apply str (repeat 12 "02")))
+    (let [key (basalt/hex->bytes "0101010101010101010101010101010101010101010101010101010101010101")
+          nonce (basalt/hex->bytes "020202020202020202020202")
           pt (fressian/utf8->bytes "hello bitecho")
           aad (fressian/utf8->bytes "aad-test")
           expected-ct-hex "6fb3a5252577a394a7a9dfa033afa4d4959f5b7e4a1e6958257c2c39c4"
@@ -291,7 +291,7 @@
 
 (deftest test-aes256gcm-tamper-resistance
   (testing "AES-256-GCM fails closed (returns nil) on any tampered ciphertext, wrong tag, or wrong AAD"
-    (let [key (basalt/hex->bytes (apply str (repeat 32 "aa")))
+    (let [key (basalt/hex->bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
           seq-num 42
           pt (fressian/utf8->bytes "tamper resistance test payload")
           aad (fressian/utf8->bytes "aad-bound")

@@ -1384,7 +1384,7 @@
       (is (= "no-verified-relay-snapshots" (get-in r [:result :error]))))
     (is (= "https://ns2.bitecho.org" (browser/resolve-statusz-base-url nil "ns2")))
     (is (false? (:ok? (browser/validate-chunked-artifact-manifest
-                       {:raw-cid (apply str (repeat 64 "a")) :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))))
+                       {:raw-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))))
     (is (true? (get (browser/format-chunked-artifact-emit-result
                      {:event :chunked-artifact-complete}
                      {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []}
@@ -1409,7 +1409,7 @@
 
   (testing "artifact RPC context, remote fallback planner/formatter, hardware faucet planner, tracker live-fold"
     (let [node {:relay-url "https://bitecho.org" :keypair {:private-key (fressian/utf8->bytes "sk")}}
-          plan {:cid (apply str (repeat 64 "a")) :urls ["https://bitecho.org/artifact/v1/blob/a"]}
+          plan {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :urls ["https://bitecho.org/artifact/v1/blob/a"]}
           ctx (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan)
           ctx-disabled (browser/resolve-artifact-rpc-context
                         node
@@ -1422,9 +1422,9 @@
       (is (true? (:prefer-rpc? ctx)))
       (is (false? (:prefer-rpc? ctx-disabled)))
       (is (false? (:prefer-rpc? ctx-sorted-disabled))))
-    (is (= :conflict (:action (browser/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a")) "path" "x"} "https://bitecho.org"))))
+    (is (= :conflict (:action (browser/plan-remote-artifact-fallback {} {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "path" "x"} "https://bitecho.org"))))
     (is (= :untrusted-base (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))))
-    (is (= :by-cid (:action (browser/plan-remote-artifact-fallback {} {"cid" (apply str (repeat 64 "a"))} "https://bitecho.org"))))
+    (is (= :by-cid (:action (browser/plan-remote-artifact-fallback {} {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} "https://bitecho.org"))))
     (is (= :by-pointer (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))))
     (let [fmt (browser/format-remote-artifact-fallback-response
                {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
@@ -1518,7 +1518,7 @@
   (testing "Drops oversized string values, oversized keys, nested maps/vectors, while keeping valid scalar maps"
     (let [good {"candidate" "candidate:1 1 udp 1 192.0.2.1 5015 typ host" "sdpMid" "0" "sdpMLineIndex" 0}
           huge-val {"candidate" (apply str (repeat 600 "x"))}
-          huge-key {(apply str (repeat 80 "k")) "ok"}
+          huge-key {"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" "ok"}
           nested {"nested" {"inner" "x"}}
           norm (browser-cli/normalize-browser-event
                 {}
@@ -1811,8 +1811,8 @@
                             :light-state {}})]
       (is (true? (:envelope-v2-pin-enforce? pol-enf-no-emit)))
       (is (= :envelope-v2-pin-requires-emit (:policy-error pol-enf-no-emit))))
-    (let [pinned-pk (str "302a300506032b6570032100" (apply str (repeat 64 "a")))
-          unpinned-pk (str "302a300506032b6570032100" (apply str (repeat 64 "b")))
+    (let [pinned-pk (str "302a300506032b6570032100" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+          unpinned-pk (str "302a300506032b6570032100" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
           base-node {:light-state {:finalized-epoch 365500}}
           n1 (browser/record-browser-inbound-env2-event
               base-node {:from pinned-pk :type :sealed-message} :v2 nil {:authenticated? true})
@@ -3562,7 +3562,7 @@
             (str "Expected paid " op " to remain :forbidden")))
       ;; Paid datalog-query NEVER reuses cached 30-min :mutation or :sensitive-read grant
       (let [origin "bitecho-app://302a300506032b6570032100abcd/plans/datalog-demo.html"
-            cid (apply str (repeat 64 "d"))
+            cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
             [st1 _] (ab/transition-app-grants (ab/init-app-grant-state)
                                               {:type :grant :app-origin origin :cid cid :scope :mutation :now-ms 1000})
             [st2 _] (ab/transition-app-grants st1

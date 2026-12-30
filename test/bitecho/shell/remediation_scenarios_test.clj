@@ -1962,7 +1962,7 @@
           id-map {:node-id :node-1
                   :pubkey-hex (first three-pks)
                   :keypair (first kps)}
-          rebound (mesh/rebind-restored-state loaded-state static-cfg id-map)
+          rebound (core-mesh/rebind-restored-state loaded-state static-cfg id-map)
           via-build (core-mesh/build-initial-node-state static-cfg id-map loaded-state)]
       (is (= pks (:validators rebound)))
       (is (= pks (get-in rebound [:config :validators])))
@@ -1975,7 +1975,7 @@
 
       (testing "When [:cluster :force-config-validators? true] is set, static config validators take precedence"
         (let [forced-cfg (assoc-in static-cfg [:cluster :force-config-validators?] true)
-              forced-rebound (mesh/rebind-restored-state loaded-state forced-cfg id-map)]
+              forced-rebound (core-mesh/rebind-restored-state loaded-state forced-cfg id-map)]
           (is (= three-pks (:validators forced-rebound)))
           (is (= three-pks (get-in forced-rebound [:config :validators]))))))))
 
@@ -2140,7 +2140,7 @@
       (let [st0 (assoc (first final-nodes') :last-executed-finalized-epoch 14)
             v-id {:pubkey-hex (nth pubs 0)
                   :keypair (get kp-by-pub (nth pubs 0))}
-            snap (mesh/build-validator-chain-state-snapshot st0 v-id sender-pk "nonce-e2e-14")]
+            snap (core-mesh/build-validator-chain-state-snapshot st0 v-id sender-pk "nonce-e2e-14")]
         (is (map? snap))
         (is (= 14 (:finalized-epoch snap)))
         (is (pos? (:balance snap)))
@@ -2380,10 +2380,10 @@
                          "web/index.html" (= :anchor role)
                          false))]
      (try
-       (with-redefs [infra/k-cold-root-pubkey k-cold
-                     infra/k-nexus-builder-pubkey k-nexus
-                     infra/k-axiom-steward-pubkey k-axiom
-                     infra/k-lumen-researcher-pubkey k-lumen]
+       (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                     core-infra/k-nexus-builder-pubkey k-nexus
+                     core-infra/k-axiom-steward-pubkey k-axiom
+                     core-infra/k-lumen-researcher-pubkey k-lumen]
          (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                 :trust-anchors [k-anchor]
                                                 :cold-pubkey k-cold})
@@ -2648,8 +2648,8 @@
           k-cold (env2-h/kp->pk-hex cold-kp)
           k-nexus (env2-h/kp->pk-hex nexus-kp)]
       (try
-        (with-redefs [infra/k-cold-root-pubkey k-cold
-                      infra/k-nexus-builder-pubkey k-nexus]
+        (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                      core-infra/k-nexus-builder-pubkey k-nexus]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-cold]
                                                  :cold-pubkey k-cold})
@@ -2843,10 +2843,10 @@
           k-lumen (env2-h/kp->pk-hex lumen-kp)
           k-anchor (env2-h/kp->pk-hex anchor-kp)]
       (try
-        (with-redefs [infra/k-cold-root-pubkey k-cold
-                      infra/k-nexus-builder-pubkey k-nexus
-                      infra/k-axiom-steward-pubkey k-axiom
-                      infra/k-lumen-researcher-pubkey k-lumen]
+        (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                      core-infra/k-nexus-builder-pubkey k-nexus
+                      core-infra/k-axiom-steward-pubkey k-axiom
+                      core-infra/k-lumen-researcher-pubkey k-lumen]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-anchor]
                                                  :cold-pubkey k-cold})
@@ -2918,9 +2918,9 @@
           k-nexus (env2-h/kp->pk-hex nexus-kp)
           k-lumen (env2-h/kp->pk-hex lumen-kp)]
       (try
-        (with-redefs [infra/k-cold-root-pubkey k-cold
-                      infra/k-nexus-builder-pubkey k-nexus
-                      infra/k-lumen-researcher-pubkey k-lumen]
+        (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                      core-infra/k-nexus-builder-pubkey k-nexus
+                      core-infra/k-lumen-researcher-pubkey k-lumen]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-cold]
                                                  :cold-pubkey k-cold})
@@ -2928,7 +2928,7 @@
                                                  :state-dir (.getAbsolutePath state-dir)
                                                  :node-id k-cold
                                                  :all-nodes #{k-cold}})
-                shell-atom (atom (infra/init-shell-state :http-test))
+                shell-atom (atom (core-infra/init-shell-state :http-test))
                 cfg {:http {:dist-dir (.getAbsolutePath dist-dir)
                             :content-root (.getAbsolutePath content-root)}}
                 ctx {:config cfg :rt rt}]
@@ -3018,8 +3018,8 @@
           k-cold (env2-h/kp->pk-hex cold-kp)
           k-nexus (env2-h/kp->pk-hex nexus-kp)]
       (try
-        (with-redefs [infra/k-cold-root-pubkey k-cold
-                      infra/k-nexus-builder-pubkey k-nexus]
+        (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                      core-infra/k-nexus-builder-pubkey k-nexus]
           (let [pol (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                  :trust-anchors [k-cold]
                                                  :cold-pubkey k-cold})

@@ -112,11 +112,11 @@
   test-prop-normalize-fingerprint
   100
   (prop/for-all [raw gen-raw-fingerprint]
-                (let [norm (identity/normalize-fingerprint raw)]
+                (let [norm (env2/normalize-fingerprint raw)]
                   (and (string? norm)
                        (= 95 (count norm))
                        (re-matches #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$" norm)
-                       (= (identity/normalize-fingerprint norm) norm)))))
+                       (= (env2/normalize-fingerprint norm) norm)))))
 
 (defspec ^{:doc "Verifies deterministic ICE credential generation format and idempotence."}
   test-prop-deterministic-ice-creds
@@ -260,14 +260,14 @@
 (deftest test-normalize-fingerprint-unit
   (testing "valid uppercase colon-separated fingerprint"
     (let [fp "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"]
-      (is (= fp (identity/normalize-fingerprint fp)))
-      (is (= fp (identity/normalize-fingerprint (str "sha-256:" fp))))
-      (is (= fp (identity/normalize-fingerprint (str "  " fp "  "))))))
+      (is (= fp (env2/normalize-fingerprint fp)))
+      (is (= fp (env2/normalize-fingerprint (str "sha-256:" fp))))
+      (is (= fp (env2/normalize-fingerprint (str "  " fp "  "))))))
   (testing "invalid fingerprints throw ExceptionInfo"
-    (is (thrown? clojure.lang.ExceptionInfo (identity/normalize-fingerprint nil)))
-    (is (thrown? clojure.lang.ExceptionInfo (identity/normalize-fingerprint "")))
-    (is (thrown? clojure.lang.ExceptionInfo (identity/normalize-fingerprint "not-a-fingerprint")))
-    (is (thrown? clojure.lang.ExceptionInfo (identity/normalize-fingerprint "11:22:33")))))
+    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint nil)))
+    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "")))
+    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "not-a-fingerprint")))
+    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "11:22:33")))))
 
 (deftest test-verify-peer-fingerprint
   (let [fp1 "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
@@ -359,7 +359,7 @@
           ;; 3. Legacy deterministic credentials upgrade/rotate on read
           (let [legacy-kp (identity/generate-ed25519-keypair-map)
                 cert-data (dtls/generate-cert)
-                fp (identity/normalize-fingerprint (:fingerprint cert-data))
+                fp (env2/normalize-fingerprint (:fingerprint cert-data))
                 legacy-creds (identity/deterministic-ice-creds :node-legacy fp)
                 cert-pem (identity/encode-cert-pem (:cert cert-data))
                 key-pem (identity/encode-private-key-pem (:key cert-data))
@@ -694,7 +694,7 @@
         (is (nil? (:node-private-key loaded)))
         (is (nil? (:treasury-privkey loaded)))
         (is (nil? (:custody-privkey loaded)))
-        (let [rebound (mesh/rebind-restored-state loaded cfg id-map)]
+        (let [rebound (core-mesh/rebind-restored-state loaded cfg id-map)]
           (is (= 7 (:epoch rebound)))
           (is (some? (:keypair rebound)))
           (is (some? (:node-private-key rebound)))
@@ -723,7 +723,7 @@
           cfg {:node/id :node-1
                :genesis-ledger {pk-custody {:balance 4197000000 :seq 0 :deps []}
                                 pk-new-agent {:balance 1000000 :seq 0 :deps []}}}
-          rebound (mesh/rebind-restored-state loaded-state cfg id-map)]
+          rebound (core-mesh/rebind-restored-state loaded-state cfg id-map)]
 
       ;; Upgrade safety: missing finalized epoch initialized to loaded epoch (not 0!)
       (is (= 14 (:last-executed-finalized-epoch rebound)))
@@ -753,7 +753,7 @@
           cfg {:node/id :node-1
                :protocol {:max-ancestor-sync-depth 16}
                :cluster {:protocol {:max-propose-wire-bytes 32768}}}
-          rebound (mesh/rebind-restored-state loaded-state cfg id-map)]
+          rebound (core-mesh/rebind-restored-state loaded-state cfg id-map)]
       (is (= 16 (get-in rebound [:config :max-ancestor-sync-depth])))
       (is (= 32768 (get-in rebound [:config :max-propose-wire-bytes])))
       (is (= 256 (get-in rebound [:config :streamlet-retention-epochs]))))))
@@ -810,13 +810,13 @@
                   :cluster {:network :devnet
                             :nodes {:node-1 {:ip "127.0.0.1"
                                              :port 5000
-                                             :pubkey (apply str (repeat 88 "a"))
+                                             :pubkey "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                              :fingerprint valid-peer-fp
                                              :ice-ufrag "ufrag1"
                                              :ice-pwd "pwd12345678901234567890"}
                                     :node-2 {:ip "127.0.0.1"
                                              :port 5001
-                                             :pubkey (apply str (repeat 88 "b"))
+                                             :pubkey "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                                              :fingerprint valid-peer-fp
                                              :ice-ufrag "ufrag2"
                                              :ice-pwd "pwd22345678901234567890"}}}}
@@ -975,7 +975,7 @@
         shell-node {:network-in network-in}
         peer-conns (atom {})
         ctx {:node-id :node-local
-             :identity {:pubkey-hex (apply str (repeat 88 "a"))
+             :identity {:pubkey-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         :fingerprint "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
                         :cert-data {}
                         :ice-creds {:ufrag "ufragloc" :pwd "pwdlocal12345678901234"}}
@@ -983,7 +983,7 @@
              :nodes-cfg {:node-local {:port 5000}
                          :node-remote {:ip "127.0.0.1"
                                        :port 5001
-                                       :pubkey (apply str (repeat 88 "b"))
+                                       :pubkey "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                                        :fingerprint "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
                                        :ice-creds {:ufrag "ufragrem" :pwd "pwdremote12345678901234"}}}
              :shell-node shell-node
@@ -1845,8 +1845,8 @@
   (testing "handle-on-deliver keys transfer receipt-id by transfer-hash so direct and gossip deliveries deduplicate"
     (let [kp (crypto/generate-keypair)
           sender (basalt/bytes->hex (:public kp))
-          receiver (apply str (repeat 64 "b"))
-          peer-pub (apply str (repeat 64 "c"))
+          receiver "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          peer-pub "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           init (-> (sm/init-state [{:pubkey peer-pub :ip "127.0.0.1" :port 5001}] sender)
                    (assoc :peers-map {sender {:pubkey sender} peer-pub {:pubkey peer-pub}})
                    (assoc-in [:ledger sender] (account/map->AccountState {:balance 50000 :seq 0 :deps []})))
@@ -2234,7 +2234,7 @@
 
 (deftest server-shared-tls-secret-and-decrypt-parity-test
   (testing "resolve-tls-secret & normalize-32-byte-secret work across hex, utf8, bytes, and file callbacks"
-    (let [hex64 (apply str (repeat 32 "ab"))
+    (let [hex64 "abababababababababababababababababababababababababababababababab"
           r-hex (server-shared/resolve-tls-secret {:tls-secret hex64})
           r-str (server-shared/resolve-tls-secret {:tls-secret "cluster-passphrase"})
           r-file (server-shared/resolve-tls-secret
@@ -2288,7 +2288,7 @@
     (let [sid "bitecho.org/infra"
           blob-bytes (fressian/utf8->bytes "hello-wave23a")
           cid (basalt/bytes->hex (crypto/sha256 blob-bytes))
-          denied-cid (apply str (repeat 64 "0"))
+          denied-cid "0000000000000000000000000000000000000000000000000000000000000000"
           base-data (-> (data/init-data-state)
                         (assoc-in [:pointers [sid "ok.txt"]]
                                   {:pointer/subnet sid :pointer/path "ok.txt"
@@ -2387,7 +2387,7 @@
   (testing "resolve-cid-blob! enforces blank/denied-cid fail-closed, hot hit, and cold hydration fallback"
     (let [bs (fressian/utf8->bytes "wave24a-blob")
           cid (basalt/bytes->hex (crypto/sha256 bs))
-          denied (apply str (repeat 64 "f"))
+          denied "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
           rt {:subnet-atom (atom {:subnet-id "bitecho.org/infra"
                                   :policy {:subnet/denied-cids #{denied}}})
               :state-dir "/tmp/w24a"}
@@ -2421,7 +2421,7 @@
     (let [sent (atom [])
           recorded (atom [])
           denied (atom [])
-          pk (apply str (repeat 64 "a"))
+          pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           acs (atom {pk {:phase :open :channel-id 7 :node :mock-dc
                          :subscribed-subnets #{"bitecho.org/welcome-01" "chat/private-test"}}})
           pub-bytes (fressian/encode-wire {:type :broadcast :subnet-id "bitecho.org/welcome-01" :msg-id "m1" :text "hi"})
@@ -2825,7 +2825,7 @@
                        :payer (:principal-id payer)
                        :receiver (:principal-id receiver)
                        :amount 200
-                       :deliverable-hash (apply str (repeat 64 "a"))
+                       :deliverable-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                        :expires-epoch 140
                        :epoch 120
                        :receipt-id "lock:e-no-created"}
@@ -2865,7 +2865,7 @@
                                      :payer (:principal-id payer)
                                      :receiver (:principal-id receiver)
                                      :amount 500
-                                     :deliverable-hash (apply str (repeat 64 "a"))
+                                     :deliverable-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                      :created-epoch 110
                                      :expires-epoch 130
                                      :status :locked}})
@@ -2943,7 +2943,7 @@
                   (:state bc-res)
                   {"cmd" "bounty-settle"
                    "bounty_id" "b-fold39-1"
-                   "patch_cid" (apply str (repeat 64 "e"))
+                   "patch_cid" "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
                    "builder" (:principal-id builder)
                    "auditor" (:principal-id auditor)}
                   (:private (:ed-kp maint))
@@ -3022,14 +3022,14 @@
                          :builder-pubkey (:principal-id same-party)
                          :auditor-pubkey (:ed-pub-hex same-party)
                          :claim {:bounty-id "b-seq-1"
-                                 :patch-bundle-cid (apply str (repeat 64 "c"))
-                                 :reproducible-sha256 (apply str (repeat 64 "d"))
+                                 :patch-bundle-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                 :reproducible-sha256 "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                                  :maintainer-direct-settle? true
                                  :builder {:pubkey (:principal-id same-party)}
                                  :auditor {:pubkey (:ed-pub-hex same-party)
                                            :tests-passed? true
                                            :lint-clean? true
-                                           :reproducible-sha256 (apply str (repeat 64 "d"))}
+                                           :reproducible-sha256 "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
                                  :maintainer {:pubkey (:principal-id maint)
                                               :signature "00"}}
                          :epoch 120}
@@ -3073,14 +3073,14 @@
                         :builder-pubkey (:principal-id builder)
                         :auditor-pubkey (:principal-id auditor)
                         :claim {:bounty-id "b-owned-1"
-                                :patch-bundle-cid (apply str (repeat 64 "a"))
-                                :reproducible-sha256 (apply str (repeat 64 "b"))
+                                :patch-bundle-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                :reproducible-sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                                 :maintainer-direct-settle? true
                                 :builder {:pubkey (:principal-id builder)}
                                 :auditor {:pubkey (:principal-id auditor)
                                           :tests-passed? true
                                           :lint-clean? true
-                                          :reproducible-sha256 (apply str (repeat 64 "b"))}
+                                          :reproducible-sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
                                 :maintainer {:pubkey (:principal-id attacker)
                                              :signature "00"}}
                         :epoch 120}
@@ -3144,12 +3144,12 @@
                                    :status :locked}}
           mk-claim (fn [bid b a m]
                      {:bounty-id bid
-                      :patch-bundle-cid (apply str (repeat 64 "a"))
-                      :reproducible-sha256 (apply str (repeat 64 "b"))
+                      :patch-bundle-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                      :reproducible-sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                       :maintainer-direct-settle? true
                       :builder {:pubkey b}
-                      :auditor {:pubkey a :tests-passed? true :lint-clean? true :reproducible-sha256 (apply str (repeat 64 "b"))}
-                      :maintainer {:pubkey m :signature (basalt/bytes->hex (crypto/sign-canonical (:private ed-maint-kp) (gov/canonical-bounty-claim-payload bid (apply str (repeat 64 "a")) (apply str (repeat 64 "b")))))}})
+                      :auditor {:pubkey a :tests-passed? true :lint-clean? true :reproducible-sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+                      :maintainer {:pubkey m :signature (basalt/bytes->hex (crypto/sign-canonical (:private ed-maint-kp) (gov/canonical-bounty-claim-payload bid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")))}})
           ;; 1. Unrotated ech1 vs 88-hex SPKI same key
           ev-ech1-spki-raw {:type :bounty-settle
                             :receipt-id "bs-ech1-spki"
@@ -3325,12 +3325,12 @@
                                    :status :locked}}
           mk-ed-claim (fn [bid b a m]
                         {:bounty-id bid
-                         :patch-bundle-cid (apply str (repeat 64 "a"))
-                         :reproducible-sha256 (apply str (repeat 64 "b"))
+                         :patch-bundle-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                         :reproducible-sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                          :maintainer-direct-settle? true
                          :builder {:pubkey b}
-                         :auditor {:pubkey a :tests-passed? true :lint-clean? true :reproducible-sha256 (apply str (repeat 64 "b"))}
-                         :maintainer {:pubkey m :signature (basalt/bytes->hex (crypto/sign-canonical (:private ed-maint-kp) (gov/canonical-bounty-claim-payload bid (apply str (repeat 64 "a")) (apply str (repeat 64 "b")))))}})
+                         :auditor {:pubkey a :tests-passed? true :lint-clean? true :reproducible-sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+                         :maintainer {:pubkey m :signature (basalt/bytes->hex (crypto/sign-canonical (:private ed-maint-kp) (gov/canonical-bounty-claim-payload bid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")))}})
           ;; 1. Unrotated SPKI builder + ed-derived echp1 auditor
           ev-spki-edpid-raw {:type :bounty-settle
                              :receipt-id "bs-spki-edpid"
@@ -4707,7 +4707,7 @@
                       i2 (make-kp (str "inc2-" seq-num))
                       fmt-acl (fn [kp] (if use-raw-in-acl? (:pubkey-raw kp) (:pubkey-spki kp)))
                       fmt-prf (fn [kp] (if use-raw-in-proof? (:pubkey-raw kp) (:pubkey-spki kp)))
-                      target (apply str (repeat 64 "a"))
+                      target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       path-acl [{:pattern "dns/NS/devnet"
                                  :principal {:type :quorum
                                              :signers #{(fmt-acl p1) (fmt-acl p2)}
@@ -4807,7 +4807,7 @@
 
 (defn- make-dns-state-with-ns-pointer
   [subzone blob-map verified?]
-  (let [cid (apply str (repeat 64 "b"))
+  (let [cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         blob-bytes (fressian/encode-canonical blob-map)
         ptr (cond-> {:pointer/subnet "bitecho.org/infra"
                      :pointer/path (str "dns/NS/" subzone)
@@ -5631,7 +5631,7 @@
                                                   :settlement-take-bps 50))
                  (assoc :epoch start-epoch
                         :trusted-deploy-authorities #{auth-pk}))
-         theta (assoc deploy/ratified-theta-star
+         theta (assoc config/ratified-theta-star
                       :min-signaling-burn new-burn
                       :settlement-take-bps new-take-bps)
          pointer (d35-sign-pqc-config-pointer

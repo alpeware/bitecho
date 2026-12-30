@@ -10,7 +10,6 @@
    - Provides thin Pointer/Blob adapters for Directory descriptors, Bootstrap descriptors, DACs,
      and Home-Set registrations over `bitecho.core.data`.
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
@@ -30,8 +29,6 @@
             [bitecho.schema :as schema]
             [clojure.set :as set]
             [clojure.string :as str]))
-
-(def ^:private bytes? fressian/bytes?)
 
 (defn- effective-revoked-ids
   [state]
@@ -491,7 +488,7 @@
              target (:pointer/target ptr)
              entry (when target (get entries target))
              bs (when entry (or (:blob/bytes entry) (:bytes entry)))
-             decoded (when (bytes? bs)
+             decoded (when (fressian/bytes? bs)
                        (:value (fressian/decode-wire-bounded bs)))]
          (if (and (map? decoded) (seq (:signers decoded)))
            (assoc acc spath {:signers (set (keep normalize-principal-or-pubkey (:signers decoded)))
@@ -757,7 +754,7 @@
          blob-cid (when (map? blob) (schema/normalize-hex (or (:blob/cid blob) (:cid blob))))
          blob-bs (when (map? blob) (or (:bytes blob) (:blob/bytes blob)))]
      (cond
-       (or (nil? target) (nil? blob-cid) (not (bytes? blob-bs))
+       (or (nil? target) (nil? blob-cid) (not (fressian/bytes? blob-bs))
            (not= target blob-cid)
            (not= (data/compute-cid blob-bs) blob-cid))
        {:ok? false :error :invalid-blob-cid}
@@ -786,7 +783,7 @@
                                           (integer? (:child-epoch prev-anchor-entry)) prev-anchor-entry
                                           (integer? (:child-epoch pb)) pb
                                           :else (when-let [bs (or (:bytes pb) (:blob/bytes pb) (:bytes prev-anchor-entry) (:blob/bytes prev-anchor-entry))]
-                                                  (when (bytes? bs)
+                                                  (when (fressian/bytes? bs)
                                                     (:value (fressian/decode-wire-bounded bs))))))
                          prev-epoch (when (and (map? prev-decoded) (integer? (:child-epoch prev-decoded)))
                                       (long (:child-epoch prev-decoded)))
@@ -866,7 +863,7 @@
                           :require-pqc-identity? (boolean (or (:require-pqc-identity? event) (:require-pqc-identity? instance)
                                                               (get-in policy [:subnet/gate :gate/require-pqc-identity?])))}
                    (string? net-uri) (assoc :network-uri net-uri)
-                   (and (string? gen-cid) (not (str/blank? gen-cid))) (assoc :genesis-cid gen-cid)
+                   (schema/non-blank-str? gen-cid) (assoc :genesis-cid gen-cid)
                    (map? rot-reg) (assoc :rotation-registry rot-reg)
                    (map? (:target-grant event)) (assoc :target-grant (:target-grant event)))
             {:keys [ok? state status error revocation effects]}

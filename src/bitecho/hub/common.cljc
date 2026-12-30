@@ -2,7 +2,6 @@
   "BIP-059-S6 Shared Pure Hub Primitives (Sans-IO `.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Reused across S6-1 (`hub/storage`), S6-2 (`hub/messaging`), and S6-3 (`hub/sync`)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
@@ -18,14 +17,9 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
-            [bitecho.storage.chunk-constants :as chunk-const]
             #?(:clj [clojure.data.json :as json])
             [clojure.edn :as edn]
             [clojure.string :as str]))
-
-(def bytes?
-  "Portable byte-array predicate (`byte-array` on JVM, `Uint8Array` on CLJS)."
-  fressian/bytes?)
 
 (def current-wire-version
   "Current Bitecho wire protocol envelope version."
@@ -166,7 +160,7 @@
    Uses strict canonical v2 bounds (`fressian/default-bounded-decode-opts`) by default."
   ([payload-bytes] (thaw-payload-detailed payload-bytes nil))
   ([payload-bytes opts]
-   (if-not (bytes? payload-bytes)
+   (if-not (fressian/bytes? payload-bytes)
      {:ok? false
       :error :wire-malformed
       :diagnose {:fx/type :fx/diagnose :reason :wire-malformed}}
@@ -203,7 +197,7 @@
 (defn- norm-kw-lower [v]
   (cond
     (keyword? v) v
-    (and (string? v) (not (str/blank? v)))
+    (schema/non-blank-str? v)
     (keyword (str/lower-case (str/replace (str/trim v) #"^:+" "")))))
 
 (defn normalize-capability-scope
@@ -228,7 +222,7 @@
   [raw]
   (cond
     (keyword? raw) raw
-    (and (string? raw) (not (str/blank? raw)))
+    (schema/non-blank-str? raw)
     (let [c (str/replace (str/trim raw) #"^:+" "")
           i (str/index-of c "/")]
       (if (and i (pos? i) (< (inc i) (count c)))
@@ -492,7 +486,7 @@
    an 88-char DER SPKI hex string, or a 64-char raw Ed25519 hex string."
   [s]
   (boolean
-   (when (and (string? s) (not (str/blank? s)))
+   (when (schema/non-blank-str? s)
      (let [t (str/trim s)
            tl (str/lower-case t)]
        (cond
@@ -528,7 +522,7 @@
   "Returns true iff `s` is a valid petname (non-pubkey, non-Bech32m, matching `^[a-zA-Z0-9._-]{1,64}$`)."
   [s]
   (boolean
-   (when (and (string? s) (not (str/blank? s)))
+   (when (schema/non-blank-str? s)
      (let [t (str/trim s)
            stripped (if (str/starts-with? t "@") (subs t 1) t)]
        (and (not (str/blank? stripped))
@@ -591,7 +585,7 @@
   "BIP-026 S4.1: Derives parent subnet ID from explicit parent, hierarchical prefix, state subnet, or \"global\"."
   [state sub-id explicit-parent]
   (cond
-    (and (string? explicit-parent) (not (str/blank? explicit-parent)))
+    (schema/non-blank-str? explicit-parent)
     explicit-parent
 
     (and (string? sub-id) (str/includes? sub-id "/"))
@@ -1014,7 +1008,7 @@
     ["bitecho-rpc-local-spec-v1"
      {:service-id (str service-id)
       :version (long (or version 1))
-      :manifest-cid (chunk-const/normalize-cid64 manifest-cid)
+      :manifest-cid (schema/normalize-cid64 manifest-cid)
       :ops (vec (sort (map str (or ops []))))
       :settlement-mode settlement-mode
       :recipient-principal (svc-canonical-principal recipient-principal)}])))
@@ -1026,8 +1020,8 @@
   {:schema :bitecho.rpc.quote/v1
    :service-id (str service-id)
    :op op
-   :manifest-cid (chunk-const/normalize-cid64 manifest-cid)
-   :descriptor-hash (chunk-const/normalize-cid64 descriptor-hash)
+   :manifest-cid (schema/normalize-cid64 manifest-cid)
+   :descriptor-hash (schema/normalize-cid64 descriptor-hash)
    :pricing-model (or pricing-model :flat)
    :max-price-ech (long (or max-price-ech 0))
    :settlement-mode settlement-mode

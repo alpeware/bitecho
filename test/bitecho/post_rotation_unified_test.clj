@@ -19,7 +19,6 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
@@ -102,8 +101,8 @@
             ident {:pubkey-hex node-pk :keypair node-kp}
             rebound-core-1 (core-mesh/rebind-restored-state pre-fix-snap cfg ident)
             rebound-core-2 (core-mesh/rebind-restored-state rebound-core-1 cfg ident)
-            rebound-shell-1 (shell-mesh/rebind-restored-state pre-fix-snap cfg ident)
-            rebound-shell-2 (shell-mesh/rebind-restored-state rebound-shell-1 cfg ident)]
+            rebound-shell-1 (core-mesh/rebind-restored-state pre-fix-snap cfg ident)
+            rebound-shell-2 (core-mesh/rebind-restored-state rebound-shell-1 cfg ident)]
         (doseq [st [rebound-core-1 rebound-core-2 rebound-shell-1 rebound-shell-2]]
           (is (not (contains? (:ledger st) (:ed-pub-hex id))))
           (is (= 100000 (get-in st [:ledger (:principal-id id) :balance])))
@@ -132,7 +131,7 @@
 
     (testing "build-validator-chain-state-snapshot resolves rotated account when queried by legacy Ed25519 pubkey"
       (let [snap-core (core-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")
-            snap-shell (shell-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")]
+            snap-shell (core-mesh/build-validator-chain-state-snapshot st0 val-ident (:ed-pub-hex alice) "n1")]
         (doseq [snap [snap-core snap-shell]]
           (is (some? snap))
           (is (= (:ed-pub-hex alice) (:pubkey snap)))
@@ -317,7 +316,7 @@
                                            :payer (:ed-pub-hex alice)
                                            :receiver (:ed-pub-hex bob)
                                            :amount 1000
-                                           :deliverable-hash (apply str (repeat 64 "a"))
+                                           :deliverable-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                            :created-epoch 10
                                            :expires-epoch 20
                                            :epoch 10})
@@ -350,7 +349,7 @@
                      {"cmd" "lock-intent"
                       "receiver" (:ed-pub-hex bob)
                       "amount" 2000
-                      "deliverable_hash" (apply str (repeat 64 "b"))
+                      "deliverable_hash" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                       "expires_epoch" 20}
                      (:private (:ed-kp alice))
                      pqc-opts)
@@ -376,7 +375,7 @@
                         :payer (:principal-id alice)
                         :receiver (:principal-id bob)
                         :amount 1000
-                        :deliverable-hash (apply str (repeat 64 "c"))
+                        :deliverable-hash "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                         :created-epoch 10
                         :expires-epoch 20
                         :epoch 10}
@@ -409,7 +408,7 @@
                      {"cmd" "lock-intent"
                       "receiver" (:ed-pub-hex bob)
                       "amount" 2000
-                      "deliverable_hash" (apply str (repeat 64 "d"))
+                      "deliverable_hash" "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                       "expires_epoch" 20}
                      (:private (:ed-kp alice))
                      pqc-opts)
@@ -450,7 +449,7 @@
                       {"cmd" "lock-intent"
                        "receiver" (:ed-pub-hex bob)
                        "amount" 1500
-                       "deliverable_hash" (apply str (repeat 64 "e"))
+                       "deliverable_hash" "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
                        "expires_epoch" 20}
                       (:private (:ed-kp alice))
                       pqc-opts)
@@ -495,7 +494,7 @@
                    (:state ln-bc)
                    {"cmd" "bounty-settle"
                     "bounty_id" "b-pqc-1"
-                    "patch_cid" (apply str (repeat 64 "f"))
+                    "patch_cid" "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
                     "builder" (:ed-pub-hex bob)
                     "auditor" auditor-pk}
                    (:private (:ed-kp alice))

@@ -50,6 +50,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
+            [bitecho.schema :as schema]
             #?(:cljs [bitecho.shell.bootstrap-codec :as boot-codec])
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.identity :as shell-identity])
@@ -577,6 +578,7 @@
                    :state-file "/tmp/st" :opts {}
                    :handle-cmd-fn (fn [st cmd _ _] {:state (assoc st :last cmd) :net-envelopes [:env1]})
                    :build-cmd-opts-fn (fn [_ _ _] {})
+                   :step-atom-pair! rt-adapter/step-atom-pair!
                    :send-routed! (fn [envs sf _ _ _ _] (vreset! sent [envs sf]))
                    :save-state-async! (fn [sf st] (vreset! saved [sf st]))})]
       (reply! {"cmd" "rpc-respond"})
@@ -1792,8 +1794,8 @@
                   (= :not-found (:action dec)))))
 
 (deftest decide-dist-response-five-branch-precedence-test
-  (let [cid (apply str (repeat 64 "a"))
-        cid2 (apply str (repeat 64 "b"))
+  (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        cid2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         sha-parsed (server-shared/parse-dist-request {:raw-path "/dist/sub/bitecho-light-node.cjs.sha256"})
         bin-parsed (server-shared/parse-dist-request {:raw-path "/dist/bitecho-light-node.cjs"
                                                       :query-str (str "cid=" cid2)})]
@@ -2013,7 +2015,7 @@
       (is (:ok? res))
       (is (= "text/plain" (get-in res [:blob :blob/media-type])))))
   (testing "pointer payload parses EDN and rejects malformed input"
-    (let [cid (apply str (repeat 64 "a"))
+    (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           ptr-str (pr-str {:pointer/subnet "bitecho.org/dev"
                            :pointer/path "docs/a.md"
                            :pointer/authority "pk1"
@@ -2112,7 +2114,7 @@
                     :auth-503 (and (not (:ok? res)) (= 503 (:status res)) (= "5" (get-in res [:headers "Retry-After"])))))))
 
 (deftest evaluate-blob-get-enforcement-test
-  (let [cid (apply str (repeat 64 "c"))
+  (let [cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         res (server-shared/evaluate-blob-get-enforcement
              {:method :GET :path (str "/artifact/v1/blob/" cid) :metering-mode :off
               :pub-blob-cids #{cid} :pub-web-target? false :matching-ptrs []
@@ -3616,10 +3618,10 @@
           o2 (volatile! nil)
           o3 (volatile! nil)]
       (ln-shared/handle-artifact-get-chunked!
-       {"cid" (apply str (repeat 64 "a"))} sa {} nil {} #(vreset! o1 %))
+       {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} sa {} nil {} #(vreset! o1 %))
       (is (= "no-relay-configured" (get-in @o1 [:response "error"])))
       (ln-shared/handle-artifact-get-chunked!
-       {"cid" (apply str (repeat 64 "a")) "path" "x/y"} sa {} "https://ns1.bitecho.org/relay/v1" {} #(vreset! o2 %))
+       {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "path" "x/y"} sa {} "https://ns1.bitecho.org/relay/v1" {} #(vreset! o2 %))
       (is (= "conflicting-artifact-targets" (get-in @o2 [:response "error"])))
       (ln-shared/handle-artifact-get-chunked!
        {} sa {} "https://ns1.bitecho.org/relay/v1" {} #(vreset! o3 %))
@@ -3870,7 +3872,7 @@
           h-pol (cli/public-help-payload "rpc-policy")]
       (doseq [f ["--allow" "--expr" "--tier" "--ttl-ms"]]
         (is (contains? flag-set f) (str "Missing flag in public-help-payload: " f))
-        (is (contains? cli/ctl-allowed-flags-set f) (str "Missing flag in ctl-allowed-flags-set: " f)))
+        (is (contains? schema/ctl-allowed-flags-set f) (str "Missing flag in ctl-allowed-flags-set: " f)))
       (is (true? (get h-repl "ok")))
       (is (some #(= "--expr" %) (get h-repl "key_flags")))
       (is (true? (get h-rpc "ok")))
@@ -4271,14 +4273,14 @@
                        (not (str/includes? edn-str code))
                        (= v (get-in st [:invites expected-hash]))))))
 
-(defspec ^{:doc "deploy/compute-mesh-fetch-ceiling-ms is monotonic non-decreasing and clamped to [30000, 120000]."}
+(defspec ^{:doc "state-root/compute-mesh-fetch-ceiling-ms is monotonic non-decreasing and clamped to [30000, 120000]."}
   prop-mesh-fetch-ceiling-monotonic-and-clamped 100
   (prop/for-all [a (gen/choose 0 (* 32 1024 1024))
                  b (gen/choose 0 (* 32 1024 1024))]
                 (let [lo (min a b)
                       hi (max a b)
-                      c-lo (deploy/compute-mesh-fetch-ceiling-ms lo)
-                      c-hi (deploy/compute-mesh-fetch-ceiling-ms hi)]
+                      c-lo (state-root/compute-mesh-fetch-ceiling-ms lo)
+                      c-hi (state-root/compute-mesh-fetch-ceiling-ms hi)]
                   (and (>= c-lo 30000)
                        (<= c-hi 120000)
                        (<= c-lo c-hi)))))
@@ -4521,9 +4523,9 @@
       (is (= 500 (:spend-dac-max-per-epoch-bps st)))))
 
   (testing "mesh fetch ceiling & :register-home-set restart skew exemption"
-    (is (>= (deploy/compute-mesh-fetch-ceiling-ms 2275478) 40000))
-    (is (>= (deploy/compute-mesh-fetch-ceiling-ms 0) 30000))
-    (is (<= (deploy/compute-mesh-fetch-ceiling-ms (* 50 1024 1024)) 120000))
+    (is (>= (state-root/compute-mesh-fetch-ceiling-ms 2275478) 40000))
+    (is (>= (state-root/compute-mesh-fetch-ceiling-ms 0) 30000))
+    (is (<= (state-root/compute-mesh-fetch-ceiling-ms (* 50 1024 1024)) 120000))
     (let [local-kp (crypto/generate-keypair)
           peer-kp (crypto/generate-keypair)
           local-pub (basalt/bytes->hex (:public-key local-kp))
@@ -4546,9 +4548,9 @@
     (let [bad (chunk-const/build-chunk-manifest
                {:artifact-name "bad.bin" :content-type "application/octet-stream"
                 :chunk-size chunk-const/default-chunk-bytes :total-bytes 999
-                :total-sha256 (apply str (repeat 64 "a"))
+                :total-sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 :state-owner "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
-                :grace-epochs 4 :chunks [{"index" 0 "cid" (apply str (repeat 64 "b")) "size" 500}]})
+                :grace-epochs 4 :chunks [{"index" 0 "cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "size" 500}]})
           parsed (:cmd-map (cli/parse-cli-command ["artifact-put-chunked" "--subnet-id" "bitecho.org/dev"
                                                    "--path" "storage/abc/ep.mp3" "--file" "/tmp/ep.mp3"
                                                    "--chunk-size" "1048576" "--concurrency" "3" "--seq" "7"]))
@@ -4628,7 +4630,7 @@
           v1-bytes (fressian/encode-canonical
                     {:agent-pubkey pub-hex
                      :event {:type :receive-gossip :subnet-id "bitecho.org/welcome-01" :text "retired-v1" :seq 1}
-                     :signature (basalt/hex->bytes (apply str (repeat 128 "0")))})
+                     :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")})
           u-res (server-shared/unwrap-server-agent-event-and-track v1-bytes {})]
       (is (nil? (:event u-res)))
       (is (= :v1 (:wire-version u-res)))
@@ -4748,7 +4750,7 @@
   [seat seq-n]
   (let [env {:agent-pubkey (:ed-pk-hex seat)
              :event {:type :receive-offer-header :session-id (str "s-w43-" seq-n) :seq seq-n}
-             :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}]
+             :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}]
     {:envelope env
      :bytes (fressian/encode-canonical env)}))
 
@@ -4934,14 +4936,14 @@
           pk-unp (basalt/bytes->hex (:public-key kp-unp))
           v1-pinned-env {:agent-pubkey pk-pinned
                          :event {:type :register-home-set :nodes []}
-                         :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}
+                         :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}
           v1-unp-env {:agent-pubkey pk-unp
                       :event {:type :register-home-set :nodes []}
-                      :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}
+                      :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}
           v1-gossip-env {:agent-pubkey pk-pinned
                          :event {:type :receive-gossip :subnet-id "chat/simon-nexus-axiom"
                                  :message {:payload {:type :p2p-broadcast :subnet-id "chat/simon-nexus-axiom" :seq 1}}}
-                         :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}
+                         :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}
           base-st {:pubkey "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000000"
                    :epoch 501
                    :finalized-epoch 501
@@ -5207,7 +5209,7 @@
           ed-spki (basalt/bytes->hex (:public ed-kp))
           v1-env {:agent-pubkey ed-spki
                   :event {:type :receive-offer-header :session-id "s-w49-unp" :seq 1}
-                  :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}
+                  :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}
           st {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
               :epoch 366200
               :finalized-epoch 366200
@@ -6534,7 +6536,7 @@
                  tamper-cid? gen/boolean]
                 (let [bs (fressian/utf8->bytes payload)
                       cid (data/compute-cid bs)
-                      bad-cid (apply str (repeat 64 "0"))
+                      bad-cid "0000000000000000000000000000000000000000000000000000000000000000"
                       attempts (volatile! 0)
                       out (volatile! nil)]
                   (ln-shared/upload-blob-with-retry!
@@ -6881,7 +6883,7 @@
                      :principal-id (:principal-id test-dsa-kp)}})
 
 (def ^:private test-genesis-cid
-  (apply str (repeat 64 "1")))
+  "1111111111111111111111111111111111111111111111111111111111111111")
 
 (defn- make-signed-test-grant
   []
@@ -6928,7 +6930,7 @@
                  :executor-id :exec/datalog
                  :allowed-roles #{:relay :node :light-node}
                  :recipient-principal test-ed-pub-hex
-                 :manifest-cid (apply str (repeat 64 "a"))
+                 :manifest-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                  :reserve-ttl-ms 5000
                  :split-policy {:burn-bps 0 :operator-bps 10000 :subnet-bps 0}
                  :require-grant? true}
@@ -7584,7 +7586,7 @@
     (is (not= :legacy-file-0600 (:keystore-security-tier (hub-pers/init-light-state {:pubkey-hex "aa"} {}))))
     (is (not= "legacy-file-0600" (get (:payload (first (second (hub-identity/exec-backup-status {})))) "keystore_security_tier")))
     (let [thrown (try
-                   (kp/make-memory-key-provider (apply str (repeat 64 "a")) :legacy-file-0600)
+                   (kp/make-memory-key-provider "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :legacy-file-0600)
                    nil
                    (catch #?(:clj Exception :cljs :default) e e))]
       (is (some? thrown))
@@ -8737,13 +8739,13 @@
 (defn- hex-cid
   [n]
   (let [s (format-hex n)]
-    (subs (str (apply str (repeat 64 "0")) s)
+    (subs (str "0000000000000000000000000000000000000000000000000000000000000000" s)
           (- (+ 64 (count s)) 64))))
 
 (def ^:private d53-gen-cid
   (gen/fmap (fn [n]
               (let [h (format-hex n)]
-                (subs (str (apply str (repeat 64 "0")) h)
+                (subs (str "0000000000000000000000000000000000000000000000000000000000000000" h)
                       (count h))))
             (gen/choose 1 1000000)))
 
@@ -9185,7 +9187,7 @@
                       st0 (data/init-blob-store {:max-hot-bytes 1000
                                                  :hot-evict-low-water-ratio 0.85})
                       blobs (mapv (fn [i]
-                                    (data/make-blob (str (apply str (repeat 90 "x")) "-" i)
+                                    (data/make-blob (str "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "-" i)
                                                     "application/octet-stream"))
                                   (range blob-count))
                       st1 (reduce (fn [s b] (:store (data/put-blob s b))) st0 blobs)
@@ -9656,7 +9658,7 @@
          bad-pass (kp/provision-keystore-kem-keys {:keystore-map (:keystore-map prov1) :passphrase "wrong"})
          partial-meta-open (assoc-in open1 [:metadata] (dissoc (:metadata open1) :mlkem768-seed-hex))
          partial-res (kp/open-keystore-kem-keys partial-meta-open)
-         bad-digest-open (assoc-in open1 [:metadata :kem-keys-pub-sha256] (apply str (repeat 64 "0")))
+         bad-digest-open (assoc-in open1 [:metadata :kem-keys-pub-sha256] "0000000000000000000000000000000000000000000000000000000000000000")
          bad-digest-res (kp/open-keystore-kem-keys bad-digest-open)
                       ;; Positive: seal epoch keybox to provisioned :kem-keys & decapsulate with :member-keys
          steward (make-mldsa65-id (str "stew-" ed-idx))
@@ -9819,7 +9821,7 @@
                       wmap (:wire-map cs)
                       v-wire (hub-identity/verify-directory-descriptor wmap (:pubkey-hex dir-auth) ep)
                       ;; Tampered wire descriptor :kem-keys (both value flip and malformed shape) MUST fail verification
-                      tampered-wire (assoc-in wmap ["kem_keys" "x25519_pub"] (apply str (repeat 64 "f")))
+                      tampered-wire (assoc-in wmap ["kem_keys" "x25519_pub"] "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
                       v-tampered-wire (hub-identity/verify-directory-descriptor tampered-wire (:pubkey-hex dir-auth) ep)
                       malformed-wire (assoc wmap "kem_keys" {"kem_seq" 0 "kem_alg" "rsa"})
                       v-malformed-wire (hub-identity/verify-directory-descriptor malformed-wire (:pubkey-hex dir-auth) ep)
@@ -9916,7 +9918,7 @@
                       ;; Replay duplicate must drop cleanly without double-delivering
            r-dup (hub-dispatch/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
                       ;; T-ENC-2: Forged outer signature rejects BEFORE keyring/dedup/fetch
-           forged-env (assoc enc-env :signature (apply str (repeat 128 "0")))
+           forged-env (assoc enc-env :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
            r-forged (hub-dispatch/handle-wire-payload st-with-key forged-env (:privkey-bytes recv-ed) {:now-ms 10002})
                       ;; State B: Missing epoch key triggers bounded :http/fetch-keybox-bundle & pending decrypt on bundle commit
            st-cold (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex recv-ed)}
@@ -10590,7 +10592,7 @@
 #?(:clj
    (deftest infra-apply-shell-event-non-silent-diagnose-test
      (testing "shell/infra/apply-shell-event! forwards :diagnose effects to default non-silent sink and custom on-diagnose-fn"
-       (let [sa (atom (shell-infra/init-shell-state))
+       (let [sa (atom (core-infra/init-shell-state))
              captured (volatile! [])]
          ;; Trigger a :diagnose effect via :drop event with custom 4-arity sink
          (shell-infra/apply-shell-event! sa {:type :drop :reason :test-drop} nil #(vswap! captured conj %))
@@ -10628,7 +10630,7 @@
   prop-status-binary-sha256-and-commit-test 50
   (prop/for-all
    [sha gen-hex-64
-    bad (gen/elements [nil "" "   " "not-hex" "1234" (apply str (repeat 64 "z"))])]
+    bad (gen/elements [nil "" "   " "not-hex" "1234" "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"])]
    (let [st {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
              :connected? true
              :phase :open}
@@ -10652,8 +10654,8 @@
     (let [prov (pqc/default-mldsa65-provider)
           kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "t03-manifest-first-seed")))
           pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
-          target-cid (apply str (repeat 64 "a"))
-          man-cid (apply str (repeat 64 "b"))
+          target-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          man-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           raw-ptr {:network "devnet"
                    :seq 42
                    :activate-at-epoch 100
@@ -10679,7 +10681,7 @@
                {:node-id "axiom"
                 :deploy-channel :canary
                 :current-version "0.23.28"
-                :current-cid (apply str (repeat 64 "1"))
+                :current-cid "1111111111111111111111111111111111111111111111111111111111111111"
                 :force-http? true
                 :prefer-manifest-first? true
                 :relay-origins ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
@@ -10712,7 +10714,7 @@
                   {:node-id "axiom"
                    :deploy-channel :canary
                    :current-version "0.23.28"
-                   :current-cid (apply str (repeat 64 "1"))
+                   :current-cid "1111111111111111111111111111111111111111111111111111111111111111"
                    :prefer-manifest-first? true
                    :relay-origins ["https://ns1.bitecho.org"]
                    :trusted-deploy-authorities #{pid}})
@@ -10803,10 +10805,10 @@
                       {:type :peer-ledger-sync-response :nonce nonce :finalized-epoch ep :signature "sig"}
                       {:type :peer-chain-state-response :target-pubkey target-pk :nonce nonce
                        :snapshot {:type :chain-state-snapshot :pubkey target-pk :finalized-epoch ep :balance 10 :nonce nonce :signature "sig"}}
-                      (deploy/build-mesh-chunk-request (apply str (repeat 64 "a")) 0 4096 (str "req-" nonce))
-                      {:type :artifact-blob-chunk-res :ok? true :cid (apply str (repeat 64 "a")) :offset 0 :length 4 :total-bytes 4 :eof? true :bytes (fressian/utf8->bytes "test") :req-id (str "req-" nonce)}
-                      {:type :receive-propose :block {:epoch ep :hash (apply str (repeat 64 "b"))} :ancestors []}
-                      {:type :receive-vote :vote {:epoch ep :block-hash (apply str (repeat 64 "b"))}}]
+                      (state-root/build-mesh-chunk-request "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 4096 (str "req-" nonce))
+                      {:type :artifact-blob-chunk-res :ok? true :cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :offset 0 :length 4 :total-bytes 4 :eof? true :bytes (fressian/utf8->bytes "test") :req-id (str "req-" nonce)}
+                      {:type :receive-propose :block {:epoch ep :hash "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"} :ancestors []}
+                      {:type :receive-vote :vote {:epoch ep :block-hash "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]
            ctrl-decs (mapv #(server-shared/decode-peer-mesh-frame
                              (env2/encode-dtls-consensus-v2 % {:net-uri env2/default-net-uri})
                              dec-opts)
@@ -10834,7 +10836,7 @@
   (testing "init-datachannel-peer! dispatches v2 control frames (:keepalive, :peer-chain-state-query/response, :peer-ledger-sync-request/response, :artifact-blob-chunk-req/res, :receive-push-view) and replies in Envelope v2"
     (let [kp (crypto/generate-keypair "inc-2026-12-29-val-seed")
           val-pub (basalt/bytes->hex (:public kp))
-          peer-pub (apply str (repeat 64 "c"))
+          peer-pub "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           fp "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
           mock-node {:id :peer-dc}
           captured-cbs (atom nil)
@@ -10845,7 +10847,7 @@
           chunk-resps (atom [])
           waiters (atom {["pk-target" "n-1"] {:snapshots-atom (atom []) :target-count 1 :done-fn (fn [])}})
           ls-atom (atom {:phase :syncing :generation 1 :nonce "ls-1" :responses []})
-          hot-cid (apply str (repeat 64 "d"))
+          hot-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
           st {:node-pubkey val-pub
               :keypair kp
               :last-executed-finalized-epoch 42
@@ -10888,7 +10890,7 @@
                      :snapshot {:type :chain-state-snapshot :pubkey "pk-target" :finalized-epoch 42 :signature "sig"}})
           (send-in! {:type :peer-ledger-sync-request :nonce "ls-1"})
           (send-in! {:type :peer-ledger-sync-response :nonce "ls-1" :finalized-epoch 42 :signature "sig"})
-          (send-in! (deploy/build-mesh-chunk-request hot-cid 0 10 "req-chunk-1"))
+          (send-in! (state-root/build-mesh-chunk-request hot-cid 0 10 "req-chunk-1"))
           (send-in! {:type :artifact-blob-chunk-res :ok? true :cid hot-cid :req-id "req-chunk-1" :offset 0 :length 10 :bytes (fressian/utf8->bytes "hello-blob")})
           (send-in! {:type :receive-push-view :sender peer-pub :view [{:pubkey peer-pub :ip "127.0.0.1"}]})
           (is (empty? @invalid-frames) (str "Unexpected invalid-frame events: " @invalid-frames))
@@ -11082,8 +11084,8 @@
                       all-targets (into (set [probe-cid stale-cid]) (keys (:by-target table)))
                       check-cid (fn [c]
                                   (= (set (keep (fn [[k ptr]]
-                                                  (when (= (core-infra/normalize-cid (:pointer/target ptr))
-                                                           (core-infra/normalize-cid c))
+                                                  (when (= (schema/normalize-cid (:pointer/target ptr))
+                                                           (schema/normalize-cid c))
                                                     {:subnet (or (:pointer/subnet ptr) (first k))
                                                      :path (or (:pointer/path ptr) (second k))}))
                                                 (core-infra/authoritative-hosted-pointers inst)))

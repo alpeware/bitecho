@@ -104,8 +104,7 @@
         adapter (or (:persist-adapter st) (default-browser-storage-adapter))]
     (when (and adapter
                (fn? (:load adapter))
-               (string? storage-key)
-               (not (str/blank? storage-key)))
+               (schema/non-blank-str? storage-key))
       (try
         (when-let [raw-bytes ((:load adapter) storage-key)]
           (let [decoded (fressian/decode-canonical raw-bytes)
@@ -162,7 +161,7 @@
     (let [st @browser-atom
           storage-key (:storage-key st)
           allow-mem? (boolean (:allow-memory-only? st))
-          has-key? (and (string? storage-key) (not (str/blank? storage-key)))
+          has-key? (schema/non-blank-str? storage-key)
           adapter (or (:persist-adapter st) (default-browser-storage-adapter))
           san (runtime/sanitize-persist-durable (:durable fx))
           fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
@@ -251,8 +250,7 @@
   ([]
    (create-browser-shell {}))
   ([opts]
-   (let [explicit-key (when (and (string? (:storage-key opts))
-                                 (not (str/blank? (:storage-key opts))))
+   (let [explicit-key (when (schema/non-blank-str? (:storage-key opts))
                         (str/trim (:storage-key opts)))
          resolved-key (or explicit-key
                           (principal-storage-key (:principal-id opts)))

@@ -1096,9 +1096,9 @@
       (is (= s-a s-b))
       (is (= {"node-a" 25000000000000 "node-b" 75000000000000} s-a))
       (is (= {"node-1" 25 "node-2" 75} (treasury/distribute-shares 100 {"node-1" 10.0 "node-2" 30.0}))))
-    (let [payer (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 "1"))))
-          op (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 "2"))))
-          cid-a (apply str (repeat 64 "a"))
+    (let [payer (:principal-id (bech32m/principal->bech32m "1111111111111111111111111111111111111111111111111111111111111111"))
+          op (:principal-id (bech32m/principal->bech32m "2222222222222222222222222222222222222222222222222222222222222222"))
+          cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           root-state (assoc (sm/init-state [] "n1" (merge config/default-config
                                                           {:subnet-id "devnet.bitecho.org"
                                                            :genesis-ledger {payer {:balance 1000 :seq 0 :deps []}

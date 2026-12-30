@@ -159,17 +159,17 @@
     (let [r1 {"version" 1
               "seq" 7
               "genesis_anchor_cid" genesis-cid
-              "headers_config_cid" (apply str (repeat 64 "a"))
+              "headers_config_cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               "bytes_at_rest" 12
-              "assets" {"index.html" {"cid" (apply str (repeat 64 "b"))
+              "assets" {"index.html" {"cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                                       "size" 12
                                       "content_type" "text/html; charset=utf-8"}}}
           r2 (array-map
               "assets" {"index.html" (array-map "size" 12
                                                 "content_type" "text/html; charset=utf-8"
-                                                "cid" (apply str (repeat 64 "b")))}
+                                                "cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")}
               "bytes_at_rest" 12
-              "headers_config_cid" (apply str (repeat 64 "a"))
+              "headers_config_cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               "genesis_anchor_cid" genesis-cid
               "seq" 7
               "version" 1)
@@ -240,7 +240,7 @@
     (testing "Tampered release bytes or tampered signature fails closed with :release-sig-invalid"
       (let [tampered-rel (assoc rel "seq" 999)
             res-tampered (ar/verify-release-quorum-envelope tampered-rel (:envelope fix) opts)
-            bad-sig-env (assoc-in (:envelope fix) [:sigs 0 :sig] (apply str (repeat 128 "0")))
+            bad-sig-env (assoc-in (:envelope fix) [:sigs 0 :sig] "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
             res-bad-sig (ar/verify-release-quorum-envelope rel bad-sig-env opts)]
         (is (false? (:ok? res-tampered)))
         (is (= :release-sig-invalid (:error res-tampered)))
@@ -909,7 +909,7 @@
       (is (= :boolean (:type flag-spec)))
       (is (true? (:security-relevant? flag-spec)))
       (is (contains? (set cli/known-command-flags) "--lkg-recovery"))
-      (is (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] cli/ctl-allowed-flags-set))))
+      (is (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] schema/ctl-allowed-flags-set))))
       (is (true? (:lkg-recovery? parsed))))))
 
 (deftest s-bip050-wave1a-hardening-l1-l2-l3-test
@@ -1099,11 +1099,11 @@
           bad-rel-cid (sroot/verify-app-release-bound-trust-root
                        m1 (:release b-ok) m2
                        {:mode :pupd1
-                        :expected-release-cid (apply str (repeat 64 "0"))
+                        :expected-release-cid "0000000000000000000000000000000000000000000000000000000000000000"
                         :computed-release-cid (:release-cid b-ok)})
           b-bad-digest (build-bound-browser-release
                         {:rel-seq 3 :trust-manifest m2
-                         :override-digest (apply str (repeat 64 "a"))})
+                         :override-digest "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
           val-bad-dig (ar/validate-release-bundle
                        (:release b-bad-digest) (:envelope b-bad-digest) (:blobs b-bad-digest)
                        {:genesis-anchor-cid (:genesis-cid b-bad-digest)

@@ -95,7 +95,7 @@
             raw-hex (schema/kget effective-map "data_hex" "data-hex" :data_hex :data-hex)
             data (cond
                    (some? raw-data) raw-data
-                   (and (string? raw-hex) (not (str/blank? raw-hex))) (fressian/hex->bytes raw-hex)
+                   (schema/non-blank-str? raw-hex) (fressian/hex->bytes raw-hex)
                    :else nil)]
         (if (nil? data)
           (let [err (errors/canonical-error :missing-storage-data {:failure-type :missing-payload})
@@ -454,7 +454,7 @@
       (fressian/bytes? raw-bytes)
       raw-bytes
 
-      (and (string? raw-hex) (not (str/blank? raw-hex)))
+      (schema/non-blank-str? raw-hex)
       (let [clean (str/trim raw-hex)]
         (when (and (even? (count clean)) (re-matches #"[0-9a-fA-F]*" clean))
           (fressian/hex->bytes clean)))
@@ -489,7 +489,7 @@
    When `path` has a known extension, the signed path's base MIME type always takes precedence
    over unsigned blob `explicit-mt` (preventing `.md` -> `text/html` escalation)."
   [path explicit-mt]
-  (let [mt (when (and (string? explicit-mt) (not (str/blank? explicit-mt))) (str/trim explicit-mt))
+  (let [mt (when (schema/non-blank-str? explicit-mt) (str/trim explicit-mt))
         lc-mt (when mt (str/lower-case (first (str/split mt #";"))))
         lc-path (str/lower-case (str (or path "")))
         inferred (some (fn [[ext mime]] (when (str/ends-with? lc-path ext) mime)) ext->mime)
@@ -1452,7 +1452,7 @@
             subnets (cond
                       (sequential? raw-subnets) (vec raw-subnets)
                       (set? raw-subnets) (vec raw-subnets)
-                      (and (string? raw-subnets) (not (str/blank? raw-subnets)))
+                      (schema/non-blank-str? raw-subnets)
                       (->> (str/split raw-subnets #",") (map str/trim) (remove str/blank?) vec)
                       :else (when-let [ts (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id)] [ts]))
             caller-sub (or (schema/kget effective-map "caller_subnet" "caller-subnet" :caller-subnet) (:subnet-id state))
@@ -1607,9 +1607,9 @@
    to `core-infra/verify-fetched-artifact-pointer` and requires a non-negative integer seq.
    Never trusts unsigned `seq` fields."
   [raw-ptr subnet path]
-  (let [norm-sub (when (and (string? subnet) (not (str/blank? subnet)))
+  (let [norm-sub (when (schema/non-blank-str? subnet)
                    (str/trim subnet))
-        norm-path (when (and (string? path) (not (str/blank? path)))
+        norm-path (when (schema/non-blank-str? path)
                     (let [p (str/replace (str/trim path) #"^/+" "")]
                       (when-not (str/blank? p) p)))]
     (cond
@@ -1643,7 +1643,7 @@
      and emits counted `:diagnose` (Rule 5)."
   [state subnet path cmd-map lookup-res]
   (let [m (or cmd-map {})
-        eff-sub (str (or (when (and (string? subnet) (not (str/blank? subnet)))
+        eff-sub (str (or (when (schema/non-blank-str? subnet)
                            (str/trim subnet))
                          (:subnet-id state)
                          "global"))
@@ -1841,10 +1841,10 @@
         "artifact-get"
         (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
               raw-cid (or (get m "cid") (:cid m))
-              cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
+              cid (when (schema/non-blank-str? raw-cid)
                     (str/lower-case (str/trim raw-cid)))
               raw-path (or (get m "path") (:path m))
-              path (when (and (string? raw-path) (not (str/blank? raw-path)))
+              path (when (schema/non-blank-str? raw-path)
                      (str/replace (str/trim raw-path) #"^/+" ""))
               has-blob? (fn [c] (and c (or (get-in state [:artifact-blobs c])
                                            (get-in state [:blobs c]))))]
@@ -2032,7 +2032,7 @@
    and `:read-index` strictly coherent. Never allows lagging replicas to downgrade seq."
   [state kind subnet path raw-ptr blob-bytes]
   (let [norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-        norm-sub (when (and (string? subnet) (not (str/blank? subnet))) (str/trim subnet))
+        norm-sub (when (schema/non-blank-str? subnet) (str/trim subnet))
         norm-path (when (string? path) (str/replace (str/trim path) #"^/+" ""))
         v (cond
             (nil? norm-ptr)
@@ -2047,7 +2047,7 @@
 
             (= kind :anchor)
             (let [cid (:pointer/target norm-ptr)
-                  actual-cid (when (and (some? blob-bytes) (common/bytes? blob-bytes))
+                  actual-cid (when (and (some? blob-bytes) (fressian/bytes? blob-bytes))
                                (try (data/compute-cid blob-bytes)
                                     (catch #?(:clj Exception :cljs :default) _ nil)))]
               (if (or (nil? actual-cid) (not= actual-cid cid))
@@ -2081,7 +2081,7 @@
                   :error (:error v)}}
       (let [ptr (:pointer v)
             cid (:pointer/target ptr)
-            actual-cid (when (and (some? blob-bytes) (common/bytes? blob-bytes))
+            actual-cid (when (and (some? blob-bytes) (fressian/bytes? blob-bytes))
                          (try (data/compute-cid blob-bytes)
                               (catch #?(:clj Exception :cljs :default) _ nil)))]
         (if (or (nil? actual-cid) (not= actual-cid cid))
@@ -2236,7 +2236,7 @@
        (let [raw-ptr (if (map? e) (or (get e "pointer") (:pointer e) e) e)
              norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
              p-path (when norm-ptr (:pointer/path norm-ptr))]
-         (if-not (and (string? p-path) (not (str/blank? p-path)))
+         (if-not (schema/non-blank-str? p-path)
            (-> acc
                (update :state common/bump-diag :remote-pointer-verify-failed)
                (update :failed-count inc)
@@ -2315,7 +2315,7 @@
        (let [raw-ptr (if (map? e) (or (get e "pointer") (:pointer e) e) e)
              norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
              p-path (when norm-ptr (:pointer/path norm-ptr))]
-         (if-not (and (string? p-path) (not (str/blank? p-path)))
+         (if-not (schema/non-blank-str? p-path)
            (-> acc
                (update :state common/bump-diag :remote-pointer-verify-failed)
                (update :failed-count inc)
@@ -2528,7 +2528,7 @@
                        (:blob anc)
                        (get anc "blob"))
               bs (or (:blob/bytes blob) (:bytes blob))]
-          (when (and ptr cid p-sub p-path (common/bytes? bs))
+          (when (and ptr cid p-sub p-path (fressian/bytes? bs))
             {:subnet p-sub
              :path p-path
              :pointer ptr
@@ -2544,7 +2544,7 @@
               p-path (when ptr (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" ""))
               blob (when cid (get-in state [:capability-blobs cid]))
               bs (or (:blob/bytes blob) (:bytes blob))]
-          (when (and ptr cid p-sub p-path (common/bytes? bs))
+          (when (and ptr cid p-sub p-path (fressian/bytes? bs))
             {:subnet p-sub
              :path p-path
              :pointer ptr

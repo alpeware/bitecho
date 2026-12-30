@@ -1543,7 +1543,7 @@
                epoch
                (str "parent-" (dec epoch))
                (vec (for [i (range payload-count)]
-                      {:id (str "tx-" epoch "-" i) :data (apply str (repeat 16 "x"))}))
+                      {:id (str "tx-" epoch "-" i) :data "xxxxxxxxxxxxxxxx"}))
                "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         b-hash (core/hash-block block)
         sig-bytes (fressian/utf8->bytes (apply str (repeat sig-len "s")))
@@ -1554,8 +1554,8 @@
                            pqc? (assoc :principal-proof
                                        {:principal-id "echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
                                         :signer-alg :mldsa65
-                                        :signer-pk (fressian/utf8->bytes (apply str (repeat 64 "p")))
-                                        :sig (fressian/utf8->bytes (apply str (repeat 128 "q")))}))
+                                        :signer-pk (fressian/utf8->bytes "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp")
+                                        :sig (fressian/utf8->bytes "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")}))
                "voter-2" {:epoch epoch
                           :block-hash b-hash
                           :voter "voter-2"

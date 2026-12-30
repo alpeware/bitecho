@@ -501,7 +501,7 @@
              "ETag" (str "\"" cid "\"")
              "X-Bitecho-Blob-Cid" (str cid)}
       (some? content-length) (assoc "Content-Length" (str content-length))
-      (and (string? content-range) (not (str/blank? content-range))) (assoc "Content-Range" content-range)
+      (schema/non-blank-str? content-range) (assoc "Content-Range" content-range)
       sandbox-csp? (assoc "Content-Security-Policy" "sandbox"))))
 
 ;; =============================================================================
@@ -673,12 +673,10 @@
 ;; 9. Canonical CID-64, Manifest Key Registry & `:bitecho/tree-v1` Adapter (P4-B)
 ;; =============================================================================
 
-(def normalize-cid64 "Re-export of `schema/normalize-cid64`." schema/normalize-cid64)
-
 (defn cid64?
   "True iff `v` is a string whose trimmed value is a valid 64-char hex SHA-256 CID."
   [v]
-  (boolean (normalize-cid64 v)))
+  (boolean (schema/normalize-cid64 v)))
 
 (def manifest-cid-keys
   "Canonical ordered list of manifest CID keys across config pointers and deploy artifacts."
@@ -694,7 +692,7 @@
 
 (defn- norm-non-blank-lower
   [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (schema/non-blank-str? s)
     (str/lower-case (str/trim s))))
 
 (defn extract-manifest-cids
@@ -716,7 +714,7 @@
   (when (map? pointer-map)
     (let [rk (get role-manifest-cid-keys (keyword (or artifact-role :light-node)) :chunk-manifest-cid)
           arts (:artifacts pointer-map)]
-      (normalize-cid64
+      (schema/normalize-cid64
        (some norm-non-blank-lower
              [(get arts rk) (get pointer-map rk)
               (get arts :chunk-manifest-cid) (:chunk-manifest-cid pointer-map)

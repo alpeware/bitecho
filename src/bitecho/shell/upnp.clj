@@ -6,6 +6,7 @@
      (`discover-gateway!`, `get-external-ip!`, `add-port-mapping!`, `delete-port-mapping!`)
      emitting counted `:diagnose` effects on timeout, CGNAT, or SOAP faults (Rule 5)."
   (:require [bitecho.core.protocol.dns :as dns-proto]
+            [bitecho.schema :as schema]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.string :as str]
             [clojure.xml :as xml])
@@ -55,7 +56,7 @@
 (defn parse-ssdp-response
   "Purely parses an HTTP-over-UDP SSDP `200 OK` datagram into lowercase headers + `:location`, `:st`, `:usn`."
   [raw-text]
-  (when (and (string? raw-text) (not (str/blank? raw-text)))
+  (when (schema/non-blank-str? raw-text)
     (let [lines (str/split raw-text #"\r?\n")
           status-line (first lines)]
       (when (and status-line (re-find #"(?i)^HTTP/1\.[01]\s+200\b" (str/trim status-line)))
@@ -406,7 +407,7 @@
                                       :mapping %)
                               mappings)
             failed (filterv #(not (:ok? %)) map-results)]
-        (if (and (empty? failed) (string? ext-ip) (not (str/blank? ext-ip)))
+        (if (and (empty? failed) (schema/non-blank-str? ext-ip))
           {:ok? true
            :mode :upnp
            :gateway gw

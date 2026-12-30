@@ -24,6 +24,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
@@ -197,14 +198,6 @@
 ;; 1. Single-Authority Generation-Tagged Shell Lifecycle Reducer (Rules 4 & 5)
 ;; =============================================================================
 
-(def init-shell-state
-  "Single-authority alias for `bitecho.core.infra/init-shell-state` (Wave 23A)."
-  core-infra/init-shell-state)
-
-(def transition-shell
-  "Single-authority alias for `bitecho.core.infra/transition-shell` (Wave 23A)."
-  core-infra/transition-shell)
-
 (defn- default-shell-diagnose!
   [eff]
   (when (some? eff) (binding [*out* *err*] (println "[infra-shell-diagnostic]" (pr-str eff)))))
@@ -252,41 +245,17 @@
 ;; 3. Default `bitecho.org/infra` Policy & Atomic Pointer Snapshot Persistence
 ;; =============================================================================
 
-(def k-cold-root-pubkey "Alias for `core-infra/k-cold-root-pubkey`." core-infra/k-cold-root-pubkey)
-(def k-nexus-builder-pubkey "Alias for `core-infra/k-nexus-builder-pubkey`." core-infra/k-nexus-builder-pubkey)
-(def k-axiom-steward-pubkey "Alias for `core-infra/k-axiom-steward-pubkey`." core-infra/k-axiom-steward-pubkey)
-(def k-lumen-researcher-pubkey "Alias for `core-infra/k-lumen-researcher-pubkey`." core-infra/k-lumen-researcher-pubkey)
-(def k-vector-agent-pubkey "Alias for `core-infra/k-vector-agent-pubkey`." core-infra/k-vector-agent-pubkey)
-(def k-prism-agent-pubkey "Alias for `core-infra/k-prism-agent-pubkey`." core-infra/k-prism-agent-pubkey)
-(def K_cold "Alias for `k-cold-root-pubkey`." k-cold-root-pubkey)
-(def K_nexus "Alias for `k-nexus-builder-pubkey`." k-nexus-builder-pubkey)
-(def K_axiom "Alias for `k-axiom-steward-pubkey`." k-axiom-steward-pubkey)
-(def K_lumen "Alias for `k-lumen-researcher-pubkey`." k-lumen-researcher-pubkey)
-(def K_vector "Alias for `k-vector-agent-pubkey`." k-vector-agent-pubkey)
-(def K_prism "Alias for `k-prism-agent-pubkey`." k-prism-agent-pubkey)
-
 (def default-dev-signers
   "Canonical set of core agent & root keys authorized for `bitecho.org/dev` and `bitecho.org/infra` docs/blog/BIP streams (`P-SOAK-3`)."
-  (into #{} (map #(str/lower-case (str/trim %))) [K_cold K_nexus K_axiom K_lumen K_vector K_prism]))
+  (into #{} (map #(str/lower-case (str/trim %)))
+        [core-infra/k-cold-root-pubkey core-infra/k-nexus-builder-pubkey
+         core-infra/k-axiom-steward-pubkey core-infra/k-lumen-researcher-pubkey
+         core-infra/k-vector-agent-pubkey core-infra/k-prism-agent-pubkey]))
 
 (defn default-infra-policy
-  "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map via `core-infra/default-infra-policy`
-   (forwarding any test `with-redefs` on `shell.infra/k-*` vars)."
+  "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map via `core-infra/default-infra-policy`."
   [opts]
-  (if (and (= k-cold-root-pubkey core-infra/k-cold-root-pubkey)
-           (= k-nexus-builder-pubkey core-infra/k-nexus-builder-pubkey)
-           (= k-axiom-steward-pubkey core-infra/k-axiom-steward-pubkey)
-           (= k-lumen-researcher-pubkey core-infra/k-lumen-researcher-pubkey)
-           (= k-vector-agent-pubkey core-infra/k-vector-agent-pubkey)
-           (= k-prism-agent-pubkey core-infra/k-prism-agent-pubkey))
-    (core-infra/default-infra-policy opts)
-    (with-redefs [core-infra/k-cold-root-pubkey k-cold-root-pubkey
-                  core-infra/k-nexus-builder-pubkey k-nexus-builder-pubkey
-                  core-infra/k-axiom-steward-pubkey k-axiom-steward-pubkey
-                  core-infra/k-lumen-researcher-pubkey k-lumen-researcher-pubkey
-                  core-infra/k-vector-agent-pubkey k-vector-agent-pubkey
-                  core-infra/k-prism-agent-pubkey k-prism-agent-pubkey]
-      (core-infra/default-infra-policy opts))))
+  (core-infra/default-infra-policy opts))
 
 (defn- snapshot-file
   ^File [state-dir]
@@ -345,7 +314,7 @@
     (and (map? bootstrap-or-source) (seq (:nodes bootstrap-or-source)))
     bootstrap-or-source
 
-    (and (string? bootstrap-or-source) (not (str/blank? bootstrap-or-source)))
+    (schema/non-blank-str? bootstrap-or-source)
     (try
       (discovery/load-bootstrap-descriptor! bootstrap-or-source)
       (catch Exception _ nil))
@@ -885,7 +854,7 @@
   [opts]
   (let [state-dir (:state-dir opts)
         _ (when state-dir (.mkdirs (io/file state-dir)))
-        runtime-root-atom (atom {:shell (init-shell-state :subnet-runtime)
+        runtime-root-atom (atom {:shell (core-infra/init-shell-state :subnet-runtime)
                                  :subnet nil
                                  :last-poll 0
                                  :pointer-writer (snap/init-writer-state {:node-id (or (:node-id opts) "infra-pointers")})
@@ -947,7 +916,7 @@
                         (cond-> (assoc base-inst
                                        :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
                           (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))
-                subnet-atom (server-shared/init-atom-cursor! runtime-root-atom [:subnet] inst0)
+                subnet-atom (rt-adapter/init-atom-cursor! runtime-root-atom [:subnet] inst0)
                 default-sender (or (:default-sender opts)
                                    (when (string? (:node-id opts)) (:node-id opts))
                                    (first (get-in (:policy opts) [:subnet/gate :gate/trust-anchors])))
@@ -962,7 +931,7 @@
                                  (doto (Thread. ^Runnable r)
                                    (.setName "bitecho-infra-async-io")
                                    (.setDaemon true)))))
-                app-release-atom (server-shared/init-atom-cursor!
+                app-release-atom (rt-adapter/init-atom-cursor!
                                   runtime-root-atom
                                   [:app-release]
                                   (app-release/init-release-state
@@ -1097,7 +1066,7 @@
       (let [d (edn/read-string (slurp legacy-file))
             cert (identity/parse-cert-pem (:cert-pem d))
             k (identity/parse-private-key-pem (:key-pem d))
-            fp (identity/normalize-fingerprint (:fingerprint d))
+            fp (env2/normalize-fingerprint (:fingerprint d))
             ice-creds (:ice-creds d)
             has-legacy-ed? (or (contains? d :pubkey-hex) (contains? d :privkey-hex))]
         (when (or (nil? cert) (nil? k))
@@ -1157,7 +1126,7 @@
   "Starts mutual-DTLS-authenticated `clj-datachannel` UDP peer connections across `[:cluster :nodes]`
    and wires `rt` to broadcast heartbeats, Blobs, Pointers, and `:fetch-blob` peer pulls."
   [config rt]
-  (let [mesh-root-atom (atom {:shell (init-shell-state :infra-peer-mesh)
+  (let [mesh-root-atom (atom {:shell (core-infra/init-shell-state :infra-peer-mesh)
                               :peer-conns {}
                               :peer-channels {}})
         shell-atom (server-shared/make-atom-cursor mesh-root-atom [:shell])
@@ -1174,7 +1143,7 @@
         scheduler (Executors/newSingleThreadScheduledExecutor)
         peer-conns-atom (server-shared/make-atom-cursor mesh-root-atom [:peer-conns])
         local-ident (load-or-create-infra-peer-identity! state-dir node-id)
-        local-fp (identity/normalize-fingerprint (:fingerprint local-ident))
+        local-fp (env2/normalize-fingerprint (:fingerprint local-ident))
         send-to-conn! (fn [pid conn msg]
                         (when-let [dc-node (:node conn)]
                           (let [ch-map (get-in @mesh-root-atom [:peer-channels pid])
@@ -1191,7 +1160,7 @@
                            (apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :peer-dc-send-failed :peer pid :detail (.getMessage e)})))))
         connect-peer! (fn [pid]
                         (let [peer-cfg (get nodes-cfg pid)
-                              peer-fp (try (identity/normalize-fingerprint (:fingerprint peer-cfg))
+                              peer-fp (try (env2/normalize-fingerprint (:fingerprint peer-cfg))
                                            (catch Exception _ nil))]
                           (if-not peer-fp
                             (do

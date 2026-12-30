@@ -211,7 +211,7 @@
                        :sync-genesis {:type :gate/sync-genesis-config :generation cur-gen :config genesis-cfg}
                        :valid-advance (assoc adv-base :receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid genesis-cid :receipt-id rid :simulation? false}))
                        :simulated-advance (assoc adv-base :receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid genesis-cid :receipt-id rid :simulation? true}))
-                       :cross-config-advance (assoc adv-base :receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid (apply str (repeat 64 "a")) :receipt-id rid :simulation? false}))
+                       :cross-config-advance (assoc adv-base :receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :receipt-id rid :simulation? false}))
                        :replay-receipt (assoc adv-base :receipt (or last-receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid genesis-cid :receipt-id "missing" :simulation? false})))
                        :target-mismatch (assoc adv-base :target-cid (vcs-patch/blob-cid (str "other-" step-n)) :receipt (sign-advance (subvec seats 0 3) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid genesis-cid :receipt-id rid :simulation? false}))
                        :insufficient-quorum (assoc adv-base :receipt (sign-advance (subvec seats 0 2) {:repo repo :pointer-path main-path :seq next-seq :target-cid cid :config-cid genesis-cid :receipt-id rid :simulation? false}))
@@ -288,7 +288,7 @@
       (is (= :vcs-crlf-not-supported (:error (vcs-patch/apply-patch base-tree lookup {:format :unified-diff :diff (str/replace (make-replace-diff "a.txt" "hello\n" "x\n") "\n" "\r\n")}))))
       (is (= :vcs-binary-or-non-utf8-not-supported (:error (vcs-patch/parse-unified-diff "diff --git a/a.bin b/a.bin\nBinary files a/a.bin and b/a.bin differ\n"))))
       (is (= :vcs-patch-conflict (:error (vcs-patch/apply-patch base-tree lookup {:format :unified-diff :diff (make-replace-diff "a.txt" "WRONG\n" "x\n")}))))
-      (is (= :vcs-tree-hash-mismatch (:error (vcs-patch/apply-patch base-tree lookup {:format :unified-diff :diff (make-replace-diff "a.txt" "hello\n" "x\n") :expected-result-tree-cid (apply str (repeat 64 "0"))}))))
+      (is (= :vcs-tree-hash-mismatch (:error (vcs-patch/apply-patch base-tree lookup {:format :unified-diff :diff (make-replace-diff "a.txt" "hello\n" "x\n") :expected-result-tree-cid "0000000000000000000000000000000000000000000000000000000000000000"}))))
       (is (= :vcs-tree-too-large (:error (vcs-patch/apply-patch base-tree lookup {:format :unified-diff :diff (make-create-diff "c.txt" "hi\n" "100644")} {:max-tree-entries 2}))))
       (is (= :vcs-patch-too-large (:error (vcs-patch/parse-unified-diff (make-create-diff "c.txt" "hello world\n" "100644") {:max-patch-bytes 16}))))
       (is (= :vcs-invalid-diff (:error (vcs-patch/apply-patch base-tree lookup {:format :edn-tree-v1 :ops [{:op :create :path "bad.txt" :content nil}]}))))
@@ -362,11 +362,11 @@
       (is (contains? schema/value-taking-cli-flags flag))
       (is (some #(= flag (:flag %)) flags/flag-registry))
       (is (contains? (set cli/known-command-flags) flag))
-      (is (contains? cli/ctl-allowed-flags-set flag))
-      (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "--- a/x.txt"] cli/ctl-allowed-flags-set)))))
+      (is (contains? schema/ctl-allowed-flags-set flag))
+      (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "--- a/x.txt"] schema/ctl-allowed-flags-set)))))
     (is (contains? cli/all-recognized-cli-verbs-set "vcs"))
-    (let [cid-a (apply str (repeat 64 "a"))
-          cid-b (apply str (repeat 64 "b"))
+    (let [cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          cid-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           diff-str "--- a/src/app.txt\n+++ b/src/app.txt\n@@ -1 +1 @@\n-old\n+new\n"
           p-fetch (vcs-checkout/parse-vcs-ctl-command ["vcs" "fetch" "--tree-cid" cid-a "--subnet-id" "bitecho.org/dev"])
           p-import (vcs-checkout/parse-vcs-ctl-command ["vcs" "import" "--in-dir" "/tmp/repo" "--subnet-id" "bitecho.org/dev" "--path" "/vcs/app/main" "--seq" "2" "--burn" "10"])
@@ -575,7 +575,7 @@
                                          {:send-http-rpc! (fn [_ _ req cb] (swap! slices inc) (cb {:ok? true :rpc-res (rpc/make-rpc-res (:req-id req) true {:bytes (fressian/utf8->bytes "0123456789abcdef") :total-bytes 4096} nil)}))}
                                          #(reset! rpc-res %))
         (is (= [false :vcs-checkout-too-large 1] [(:ok? @rpc-res) (:error @rpc-res) @slices]))
-        (ln-shared/storage-rpc-get-blob! st-neg {:cid (apply str (repeat 64 "a")) :subnet "bitecho.org/dev" :max-bytes -1} {:wire-available? false :relay-url "https://relay.example/relay/v1"}
+        (ln-shared/storage-rpc-get-blob! st-neg {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :subnet "bitecho.org/dev" :max-bytes -1} {:wire-available? false :relay-url "https://relay.example/relay/v1"}
                                          {:send-http-rpc! (fn [_ _ _ _] (swap! neg-rpcs inc)) :emit-diagnose! #(swap! neg-diags conj %)} #(reset! neg-res %))
         (is (= [false :vcs-invalid-checkout-cap 0 1 :vcs-invalid-checkout-cap] [(:ok? @neg-res) (:error @neg-res) @neg-rpcs (get-in @st-neg [:diagnostics :vcs-invalid-checkout-cap]) (:reason (first @neg-diags))]))
         (let [prep (hub-dispatch/prepare-vcs-write (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})

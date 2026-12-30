@@ -227,7 +227,7 @@
                    :to-generation 2
                    :preserved-accounts-cid (:cid preserved-blob)
                    :network-genesis-cid (str/upper-case gen2-cid)
-                   :policy-theta deploy/ratified-theta-star
+                   :policy-theta config/ratified-theta-star
                    :ratified-bip-cid (det-cid64 "bip-059-ratified")}
         st-base (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)
                                          (:principal-id fx-ms-1of3)
@@ -414,7 +414,7 @@
                           :to-generation 2
                           :preserved-accounts-cid (:cid preserved-blob)
                           :network-genesis-cid gen2-cid
-                          :policy-theta deploy/ratified-theta-star
+                          :policy-theta config/ratified-theta-star
                           :ratified-bip-cid (det-cid64 "ob5-bip")}))
           res (deploy/execute-balance-preserving-genesis-reset st0 ptr preserved-blob)
           st1 (:state res)
@@ -532,7 +532,7 @@
                       v0   (account/map->AccountState {:balance 4500000000 :seq 8 :deps ["d1"]})}
           blob (deploy/make-preserved-accounts-blob pre-ledger)
           gen2-cid (det-cid64 "ob5-r2-gen2-cid")
-          optb-theta (merge deploy/ratified-theta-star
+          optb-theta (merge config/ratified-theta-star
                             config/bip058-testnet-genesis-defaults
                             {:custody-pubkeys #{cust}
                              :emission-mode :burn-and-recycle
@@ -718,23 +718,23 @@
                  50))
 
 (def ^:private gen-invalid-cid
-  (gen/elements [nil "" "   " "abcd" (apply str (repeat 63 "a"))
-                 (apply str (repeat 65 "a")) (apply str (repeat 64 "g"))
+  (gen/elements [nil "" "   " "abcd" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
                  12345 :not-a-cid]))
 
 (defn- make-rich-persisted-state
   [stored-cid fin-ep]
-  (let [pk (apply str (repeat 88 "a"))
-        peer-pk (apply str (repeat 88 "b"))
-        val-pk (apply str (repeat 88 "c"))
-        sid (apply str (repeat 64 "1"))
-        ptr-cid (apply str (repeat 64 "2"))]
+  (let [pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        peer-pk "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val-pk "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        sid "1111111111111111111111111111111111111111111111111111111111111111"
+        ptr-cid "2222222222222222222222222222222222222222222222222222222222222222"]
     (cond-> {:pubkey pk
              :fingerprint "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
              :ice-creds {:ufrag "u123" :pwd "p456"}
              :principal-id "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
              :sig-alg :mldsa65
-             :kem-keys {:kem-alg :x25519-mlkem768 :kem-seq 3 :x25519-pub (apply str (repeat 64 "d"))}
+             :kem-keys {:kem-alg :x25519-mlkem768 :kem-seq 3 :x25519-pub "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
              :kem-member-keys {:x25519-priv "priv-ref"}
              :keystore-security-tier :file-encrypted
              :require-pqc-identity? true
@@ -769,8 +769,8 @@
              :last-transfer-hash "tx-old"
              :pending-transfer-seq 13
              :pending-transfer-epoch fin-ep
-             :latest-finalized-block-hash (apply str (repeat 64 "9"))
-             :state-root (apply str (repeat 64 "8"))
+             :latest-finalized-block-hash "9999999999999999999999999999999999999999999999999999999999999999"
+             :state-root "8888888888888888888888888888888888888888888888888888888888888888"
              :checkpoints {fin-ep {:hash "cp-old"}}
              :snapshots [{:epoch fin-ep}]
              :headers [{:epoch fin-ep}]
@@ -939,9 +939,9 @@
 ;; =============================================================================
 
 (deftest ^:fast test-hydrate-startup-state-reconciles-genesis-cid
-  (let [old-cid (apply str (repeat 64 "a"))
-        new-cid (apply str (repeat 64 "b"))
-        id {:pubkey-hex (apply str (repeat 88 "a"))
+  (let [old-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        new-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        id {:pubkey-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             :fingerprint "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
             :ice-creds {:ufrag "u1" :pwd "p1"}}
         loaded (make-rich-persisted-state old-cid 371500)]
@@ -984,8 +984,8 @@
         (is (= (:petnames loaded) (:petnames decoded)))))))
 
 (deftest ^:fast test-bootstrap-codec-preserves-optional-network-genesis-cid
-  (let [gen-cid (apply str (repeat 64 "e"))
-        pk (apply str (repeat 64 "1"))
+  (let [gen-cid "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        pk "1111111111111111111111111111111111111111111111111111111111111111"
         fp "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
         edn-map {:network :devnet
                  :treasury-pubkey pk
@@ -1008,8 +1008,8 @@
     (is (nil? (:network-genesis-cid (boot-codec/parse-bootstrap-edn (dissoc edn-map :network-genesis-cid)))))))
 
 (deftest ^:fast test-browser-normalize-restored-light-state-reconciles-genesis-cid
-  (let [old-cid (apply str (repeat 64 "1"))
-        new-cid (apply str (repeat 64 "2"))
+  (let [old-cid "1111111111111111111111111111111111111111111111111111111111111111"
+        new-cid "2222222222222222222222222222222222222222222222222222222222222222"
         restored-stale (make-rich-persisted-state old-cid 371999)
         norm-same (browser/normalize-restored-light-state restored-stale #{"devnet.bitecho.org"} old-cid)
         norm-nil (browser/normalize-restored-light-state restored-stale #{"devnet.bitecho.org"} nil)
@@ -1033,8 +1033,8 @@
       (is (contains? (:subscribed-subnets norm-reset) "devnet.bitecho.org")))))
 
 (deftest ^:fast test-post-clear-epoch-1-chain-state-resync-succeeds
-  (let [old-cid (apply str (repeat 64 "3"))
-        new-cid (apply str (repeat 64 "4"))
+  (let [old-cid "3333333333333333333333333333333333333333333333333333333333333333"
+        new-cid "4444444444444444444444444444444444444444444444444444444444444444"
         user-kp (crypto/generate-keypair)
         user-pk (fressian/bytes->hex (:public-key user-kp))
         v1 (crypto/generate-keypair)
@@ -1076,7 +1076,7 @@
         (is (= new-cid (:network-genesis-cid synced)))))))
 
 (deftest ^:fast test-cli-network-genesis-cid-flag-inventory-and-parsing
-  (let [cid (apply str (repeat 64 "f"))]
+  (let [cid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
     (is (contains? (set light-cli/known-command-flags) "--network-genesis-cid"))
     (is (contains? schema/value-taking-cli-flags "--network-genesis-cid"))
     (let [parsed (light-args/parse-light-node-args ["serve" "--network-genesis-cid" cid] {})
@@ -1258,7 +1258,7 @@
         v1-pk (fressian/bytes->hex (:public-key v1))
         v2-pk (fressian/bytes->hex (:public-key v2))
         bootstrap {:nodes {:n1 {:pubkey v1-pk} :n2 {:pubkey v2-pk}}}
-        st-atom (atom (-> (make-rich-persisted-state (apply str (repeat 64 "a")) 371170)
+        st-atom (atom (-> (make-rich-persisted-state "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 371170)
                           (assoc :pubkey user-pk
                                  :network-generation 1
                                  :bootstrap bootstrap
@@ -1320,7 +1320,7 @@
                  [gcid1 gcid2] gen-distinct-cid-pair]
                 (let [v-kp (crypto/generate-keypair)
                       v-pk (fressian/bytes->hex (:public-key v-kp))
-                      u-pk (apply str (repeat 88 "a"))
+                      u-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       base-g1 {:validator-pubkey v-pk :pubkey u-pk :finalized-epoch 371000
                                :balance 1000 :spendable 1000 :seq 1 :deps ["tx1"] :escrows [] :nonce "h1"}
                       signed-g1 (hub-sync/sign-chain-state-snapshot base-g1 (:private-key v-kp))
@@ -1365,13 +1365,13 @@
 (deftest ^:fast test-m1-nil-network-generation-defaults-to-1-and-rejects-gen2-rollback
   (let [v-kp (crypto/generate-keypair)
         v-pk (fressian/bytes->hex (:public-key v-kp))
-        u-pk (apply str (repeat 88 "a"))
+        u-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ;; Snapshot with nil/omitted :network-generation (gen-1 legacy format)
         nil-gen-snap (hub-sync/sign-chain-state-snapshot
                       {:validator-pubkey v-pk :pubkey u-pk :finalized-epoch 371170
                        :balance 500 :spendable 500 :seq 9 :deps ["tx-old"] :escrows [] :nonce "m1"}
                       (:private-key v-kp))
-        gen2-state (assoc (make-rich-persisted-state (apply str (repeat 64 "b")) 5)
+        gen2-state (assoc (make-rich-persisted-state "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 5)
                           :pubkey u-pk
                           :network-generation 2)]
     (testing "M1: verify-chain-state-snapshot rejects nil-gen snapshot when :min-network-generation is 2"
@@ -1392,8 +1392,8 @@
 (deftest ^:fast test-l2-server-validator-to-relay-to-client-gen2-snapshot-roundtrip
   (let [v-kp (crypto/generate-keypair)
         v-pk (fressian/bytes->hex (:public-key v-kp))
-        u-pk (apply str (repeat 88 "a"))
-        gcid (apply str (repeat 64 "d"))
+        u-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        gcid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
         base-val-st {:node-pubkey v-pk
                      :node-private-key (:private-key v-kp)
                      :last-executed-finalized-epoch 2
@@ -1464,7 +1464,7 @@
                        (nil? (:auto-sync-last-error state))))))
 
 (deftest ^:fast test-gen2-auto-sync-resets-stall-latch-372462-to-5
-  (let [gcid (apply str (repeat 64 "e"))
+  (let [gcid "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
         t0 1000000
         t-stall 1300000
         t-gen2 1400000
@@ -1512,7 +1512,7 @@
             (is (some #(= :auto-sync-stalled (:reason %)) effs))))))))
 
 (deftest ^:fast test-statusz-and-ctl-status-expose-network-generation-and-genesis-cid
-  (let [gcid (apply str (repeat 64 "f"))]
+  (let [gcid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
     (testing "Full-node /statusz JSON (keyword & string keyed) exposes network_generation and network_genesis_cid"
       (let [kw-sz (status-core/merge-full-node-statusz-contract
                    {:ok true :node_id "ns1" :finalized_epoch 5}
@@ -1541,8 +1541,8 @@
         (is (nil? (get gen1-rendered "network_genesis_cid")))))))
 
 (deftest ^:fast test-ob2-evicting-stale-spend-dacs-bumps-counted-diagnostic
-  (let [old-cid (apply str (repeat 64 "1"))
-        new-cid (apply str (repeat 64 "2"))
+  (let [old-cid "1111111111111111111111111111111111111111111111111111111111111111"
+        new-cid "2222222222222222222222222222222222222222222222222222222222222222"
         base-st {:pubkey "pk-sdac" :epoch 372462 :finalized-epoch 372462
                  :network-generation 1 :network-genesis-cid old-cid
                  :spend-dacs {"sdac-old-1" {:dac-id "sdac-old-1" :issued-epoch 372400}
@@ -2981,7 +2981,7 @@
 
   (testing "Non-destructive cursor exec-wait separates event_id from seq and counts received_but_not_emitted"
     (let [{:keys [alice-state]} (make-open-session-state "bip020-wait-cursor")
-          st1 (hub-dispatch/enqueue-actionable-events
+          st1 (hub-common/enqueue-actionable-events
                alice-state
                [{"event" "broadcast-received" "subnet_id" "bitecho.org/dev" "seq" 10 "broadcast_seq" 10 "text" "b1"}
                 {"event" "broadcast-received" "subnet_id" "other-sub" "seq" 11 "broadcast_seq" 11 "text" "b2"}

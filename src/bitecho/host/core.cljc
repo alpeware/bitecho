@@ -13,7 +13,6 @@
    - `P-HOST-6`: Unified dynamic rolling upgrade pure reducer (single config-pointer advance rolling
      both `:host-target` binpackages and full-node code host-then-node, with atomic combined mechanical
      rollback on failure in either layer and counted `:diagnose` effects)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
@@ -21,9 +20,8 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
+            [bitecho.state.root :as state-root]
             [clojure.string :as str]))
-
-(def ^:private bytes? fressian/bytes?)
 
 (defn- valid-sha256-hex?
   [s]
@@ -151,7 +149,7 @@
    Emits a counted `:diagnose` (`:reason :binpkg-verification-failed`) on any failure."
   [state pkg-meta pkg-bytes]
   (let [expected-cid (schema/normalize-hex (:sha256-cid pkg-meta))
-        actual-cid (when (and pkg-bytes (bytes? pkg-bytes))
+        actual-cid (when (and pkg-bytes (fressian/bytes? pkg-bytes))
                      (deploy/sha256-hex pkg-bytes))
         hash-ok? (and (some? expected-cid)
                       (some? actual-cid)
@@ -730,7 +728,7 @@
    and full-node `:code-target-cid`. Verifies pointer signature/seq, `:host-target` + binpkg
    signatures/hashes, full-node bundle SHA-256, and optional `:system-merkle-root` manifest match."
   [watcher-state pointer-map {:keys [binpkg-artifacts code-artifact-bytes expected-manifest]}]
-  (let [ptr-check (deploy/verify-config-pointer watcher-state pointer-map)]
+  (let [ptr-check (state-root/verify-config-pointer watcher-state pointer-map)]
     (if-not (:ok? ptr-check)
       {:ok? false :cause (:error ptr-check)}
       (let [ptr (:pointer ptr-check)
@@ -739,7 +737,7 @@
         (if-not (:ok? host-check)
           {:ok? false :cause (or (:cause host-check) (:error host-check))}
           (let [expected-code-cid (schema/normalize-hex (:code-target-cid ptr))
-                actual-code-cid (when (and code-artifact-bytes (bytes? code-artifact-bytes))
+                actual-code-cid (when (and code-artifact-bytes (fressian/bytes? code-artifact-bytes))
                                   (deploy/sha256-hex code-artifact-bytes))
                 code-ok? (and (some? expected-code-cid)
                               (some? actual-code-cid)

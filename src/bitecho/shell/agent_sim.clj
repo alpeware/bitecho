@@ -8,7 +8,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.shell.identity :as identity]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.sieve.core :as sieve]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -201,7 +201,7 @@
           ready-prom (promise)
           remote-sdp {:ip (:ip validator-cfg)
                       :port (int (or (:agent-port validator-cfg) 5010))
-                      :fingerprint (identity/normalize-fingerprint (:fingerprint validator-cfg))
+                      :fingerprint (env2/normalize-fingerprint (:fingerprint validator-cfg))
                       :remote-ice-ufrag (:ice-ufrag validator-cfg)
                       :remote-ice-pwd (:ice-pwd validator-cfg)}
           callbacks {:on-open (fn [evt]

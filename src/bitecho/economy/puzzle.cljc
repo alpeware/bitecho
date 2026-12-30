@@ -10,6 +10,7 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]
             [edamame.core :as edamame]
             [sci.core :as sci]))
@@ -470,10 +471,10 @@
                                        opt-dh (:deliverable-hash verdict-or-opts)
                                        v (or (:verdict verdict-or-opts) "PASS")
                                        eid-ok? (if (some? opt-eid)
-                                                 (= (escrow/normalize-hex opt-eid) (escrow/normalize-hex env-eid))
+                                                 (= (schema/normalize-hex opt-eid) (schema/normalize-hex env-eid))
                                                  true)
                                        dh-ok? (if (and (some? opt-dh) (string? env-dh) (not (str/blank? env-dh)))
-                                                (= (escrow/normalize-hex opt-dh) (escrow/normalize-hex env-dh))
+                                                (= (schema/normalize-hex opt-dh) (schema/normalize-hex env-dh))
                                                 true)]
                                    (boolean
                                     (and eid-ok?
@@ -489,20 +490,20 @@
                                (boolean
                                 (and (string? env-eid) (not (str/blank? env-eid))
                                      (string? expected-eid)
-                                     (= (escrow/normalize-hex expected-eid) (escrow/normalize-hex env-eid))
+                                     (= (schema/normalize-hex expected-eid) (schema/normalize-hex env-eid))
                                      (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh verdict sig-hex)))))
                             ([verifier-pubkey expected-eid expected-dh verdict sig-hex]
                              (step! 20)
                              (let [env-eid (:escrow-id norm-env)
                                    env-dh (or (:deliverable-hash norm-env) "")
-                                   dh-match? (if (and (string? env-dh) (not (str/blank? env-dh)))
+                                   dh-match? (if (schema/non-blank-str? env-dh)
                                                (and (string? expected-dh)
-                                                    (= (escrow/normalize-hex expected-dh) (escrow/normalize-hex env-dh)))
-                                               (= (or (escrow/normalize-hex expected-dh) "") ""))]
+                                                    (= (schema/normalize-hex expected-dh) (schema/normalize-hex env-dh)))
+                                               (= (or (schema/normalize-hex expected-dh) "") ""))]
                                (boolean
                                 (and (string? env-eid) (not (str/blank? env-eid))
                                      (string? expected-eid)
-                                     (= (escrow/normalize-hex expected-eid) (escrow/normalize-hex env-eid))
+                                     (= (schema/normalize-hex expected-eid) (schema/normalize-hex env-eid))
                                      dh-match?
                                      (escrow/verify-escrow-verdict-sig verifier-pubkey env-eid env-dh verdict sig-hex))))))
         safe-range (fn [& args]
@@ -697,10 +698,10 @@
                         eid-ok? (and (string? env-eid)
                                      (not (str/blank? env-eid))
                                      (or (nil? opt-eid)
-                                         (= (escrow/normalize-hex opt-eid) (escrow/normalize-hex env-eid))))
+                                         (= (schema/normalize-hex opt-eid) (schema/normalize-hex env-eid))))
                         dh-ok? (or (nil? opt-dh)
                                    (str/blank? (str env-dh))
-                                   (= (escrow/normalize-hex opt-dh) (escrow/normalize-hex env-dh)))
+                                   (= (schema/normalize-hex opt-dh) (schema/normalize-hex env-dh)))
                         valid-verdict? (and eid-ok?
                                             dh-ok?
                                             (string? exp-v)

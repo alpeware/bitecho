@@ -1,12 +1,14 @@
 (ns bitecho.shell.light-node-test
   "Unit, integration, and E2E tests for the Bitecho light-node boundary shell."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
@@ -215,7 +217,7 @@
                                                  :ip "127.0.0.1"
                                                  :port 5000
                                                  :agent-tcp-port 5999
-                                                 :fingerprint (identity/normalize-fingerprint (:fingerprint id))
+                                                 :fingerprint (env2/normalize-fingerprint (:fingerprint id))
                                                  :ice-ufrag "u1" :ice-pwd "p1"}}}
               res-tcp2 (light-shell/connect-validators! id disabled-desc-tcp {:transport :tcp :timeout-ms 200})]
           (is (= false (:ok? res-tcp2)))
@@ -1973,7 +1975,7 @@
                                                :created-epoch 110
                                                :expires-epoch 160
                                                :status :locked}}}
-              val-snap (mesh/build-validator-chain-state-snapshot val-node-state val-identity user-pub "nonce-abc")]
+              val-snap (core-mesh/build-validator-chain-state-snapshot val-node-state val-identity user-pub "nonce-abc")]
           (is (some? val-snap))
           (is (= user-pub (:pubkey val-snap)))
           (is (= val-pub (:validator-pubkey val-snap)))
@@ -2707,7 +2709,7 @@
                 attacker-prom (promise)
                 attacker-cid (atom nil)
                 forged-bind (env2-h/wrap-v2
-                             (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-att) (:privkey-bytes id-att) sid)
+                             (hub-msg/build-p2p-link-bind-envelope (:pubkey-hex id-att) (:privkey-bytes id-att) sid)
                              (:pubkey-hex id-att) (:privkey-bytes id-att))
                 initial-rej (long (or (get-in @state-atom-a [:diagnostics :p2p-signaling-rejected]) 0))]
             (api/set-callbacks!

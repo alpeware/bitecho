@@ -863,7 +863,7 @@
         kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
         prev-sk-bytes (when prev-sk-raw
                         (try
-                          (if (common/bytes? prev-sk-raw)
+                          (if (fressian/bytes? prev-sk-raw)
                             prev-sk-raw
                             (basalt/hex->bytes prev-sk-raw))
                           (catch #?(:clj Exception :cljs :default) _ nil)))]

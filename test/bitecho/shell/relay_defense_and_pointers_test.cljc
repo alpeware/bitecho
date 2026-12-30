@@ -12,6 +12,7 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
+            [bitecho.economy.account :as account]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -1057,15 +1058,15 @@
           root-pk (env2-h/kp->pk-hex root-kp)
           root-ms {:threshold 1 :pubkeys [root-pk]}
           p-hash (puzzle/puzzle-cid (vault/canonical-multisig-treasury-puzzle-source 1 [root-pk]))
-          vst0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
-                                                :network-genesis-cid "gen-d65"
-                                                :genesis-custody-supply 42000000000
-                                                :root-unallocated 42000000000
-                                                :chartered-vaults #{"vault:state-root/ecosystem"}})
+          vst0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
+                                                  :network-genesis-cid "gen-d65"
+                                                  :genesis-custody-supply 42000000000
+                                                  :root-unallocated 42000000000
+                                                  :chartered-vaults #{"vault:state-root/ecosystem"}})
                       :root-owner-multisig root-ms)
           sig-raw (crypto/sign (:private root-kp)
                                (fressian/encode-canonical
-                                (vault/vault-create-signing-tuple
+                                (account/vault-create-signing-tuple
                                  {:network-uri "devnet.bitecho.org"
                                   :network-genesis-cid "gen-d65"
                                   :vault-id "vault:state-root/ecosystem"
@@ -1319,9 +1320,9 @@
                         :broadcast-seen (set seen-ids)
                         :broadcast-seen-order seen-ids
                         :governance {:proposals gov-proposals}
-                        :pointers {["devnet.bitecho.org" "p/1"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/1" :seq 1 :target (apply str (repeat 64 "1"))}}
-                        :artifact-pointers {["devnet.bitecho.org" "p/1"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/1" :seq 1 :target (apply str (repeat 64 "1"))}
-                                            ["devnet.bitecho.org" "p/2"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/2" :seq 2 :target (apply str (repeat 64 "2"))}}}
+                        :pointers {["devnet.bitecho.org" "p/1"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/1" :seq 1 :target "1111111111111111111111111111111111111111111111111111111111111111"}}
+                        :artifact-pointers {["devnet.bitecho.org" "p/1"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/1" :seq 1 :target "1111111111111111111111111111111111111111111111111111111111111111"}
+                                            ["devnet.bitecho.org" "p/2"] {:pointer/subnet "devnet.bitecho.org" :pointer/path "p/2" :seq 2 :target "2222222222222222222222222222222222222222222222222222222222222222"}}}
           legacy-uncompressed (fressian/encode-wire-uncompressed legacy-state)
           legacy-size (fressian/count-bytes legacy-uncompressed)
           ;; 1. Verify legacy state is > 1.5 MiB (exceeds network 1 MiB cap)
@@ -1348,8 +1349,8 @@
       (is (= 256 (count (:event-queue roundtripped))))
       (is (= (set seen-ids) (:broadcast-seen roundtripped)))
       (is (= seen-ids (:broadcast-seen-order roundtripped)))
-      (is (= (apply str (repeat 64 "1")) (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/1"))))
-      (is (= (apply str (repeat 64 "2")) (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/2"))))
+      (is (= "1111111111111111111111111111111111111111111111111111111111111111" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/1"))))
+      (is (= "2222222222222222222222222222222222222222222222222222222222222222" (:target (record/resolve-record (:record-table roundtripped) "devnet.bitecho.org" "p/2"))))
       ;; BIP-064 Wave 2: legacy :artifact-pointers / :pointers stripped on disk and lifted into canonical :record-table
       (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers)))
       (is (not (contains? (hub-pers/dedup-light-state-for-persistence decoded-legacy) :pointers)))
@@ -1458,8 +1459,8 @@
                       ops2 (delta/diff-values a b)
                       patched (delta/apply-ops a ops1)
                       env (delta/build-delta-envelope
-                           {:anchor-cid (apply str (repeat 64 "a"))
-                            :prev-cid (apply str (repeat 64 "b"))
+                           {:anchor-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            :prev-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                             :ops ops1
                             :post-state b})
                       unpacked (delta/apply-delta-envelope a env)]
@@ -1476,14 +1477,14 @@
                 (update :items #(vec (concat (subvec % 0 10) [{:id 999 :v "inserted"}] (subvec % 11 25) (subvec % 27))))
                 (assoc :flag true))
           ops (delta/diff-values a b)
-          env (delta/build-delta-envelope {:anchor-cid (apply str (repeat 64 "1"))
-                                           :prev-cid (apply str (repeat 64 "1"))
+          env (delta/build-delta-envelope {:anchor-cid "1111111111111111111111111111111111111111111111111111111111111111"
+                                           :prev-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                            :ops ops
                                            :post-state b})]
       (is (= b (delta/apply-ops a ops)))
       (is (true? (:ok? (delta/apply-delta-envelope a env))))
       ;; Tampered post-sha256 fails closed
-      (let [bad-hash (delta/apply-delta-envelope a (assoc env :delta/post-sha256 (apply str (repeat 64 "f"))))]
+      (let [bad-hash (delta/apply-delta-envelope a (assoc env :delta/post-sha256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))]
         (is (false? (:ok? bad-hash)))
         (is (= :delta-post-hash-mismatch (:error bad-hash))))
       ;; Unsupported delta kind fails closed
@@ -1499,8 +1500,8 @@
 (deftest gate2-pointer-v1-compat-and-v2-fail-closed-test
   (testing "reset! produces bit-exact bitecho-pointer-v1; swap! produces bitecho-pointer-v2 rejected by v1-only verifiers"
     (let [{:keys [priv pub]} (make-kp)
-          cid1 (apply str (repeat 64 "a"))
-          cid2 (apply str (repeat 64 "b"))
+          cid1 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          cid2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           p-full (data/sign-pointer priv {:pointer/authority pub
                                           :pointer/subnet "devnet.bitecho.org"
                                           :pointer/path (str "storage/" pub "/prefs")
@@ -1590,7 +1591,7 @@
                                      (recur (rest rem) st' next-seq anchor-cid ncid next-depth chain' (inc blob-idx))))))
 
                           :stale-swap
-                          (let [bad-prev (apply str (repeat 64 "e"))
+                          (let [bad-prev "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
                                 pd-bad (data/sign-pointer priv {:pointer/authority pub
                                                                 :pointer/subnet sub
                                                                 :pointer/path path
@@ -1791,7 +1792,7 @@
     ;; H1: Same-CID reset! keeps pin count at 1 without leaking, and delta cycle rejects duplicate CID
     (let [{:keys [priv pub]} (make-kp)
           mk-blob (fn [seed]
-                    (data/make-blob (basalt/hex->bytes (str "0" seed (apply str (repeat 62 "a")))) "application/octet-stream"))
+                    (data/make-blob (basalt/hex->bytes (str "0" seed "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) "application/octet-stream"))
           b-a (mk-blob 1)
           b-b (mk-blob 2)
           b-c (mk-blob 3)

@@ -33,7 +33,7 @@
                    [java.time Duration]
                    [java.util.concurrent CountDownLatch TimeUnit])))
 
-(def ^:private fake-pk (apply str (repeat 64 "a")))
+(def ^:private fake-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 (def ^:private fake-sk #?(:clj (byte-array 32 (byte 7))
                           :cljs (js/Uint8Array. (clj->js (repeat 32 7)))))
 (def ^:private fake-id {:pubkey-hex fake-pk :privkey-bytes fake-sk})
@@ -420,7 +420,7 @@
           legacy-http-calls (atom 0)
           diags (atom [])
           out (volatile! nil)
-          cid (apply str (repeat 64 "b"))]
+          cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
       (with-redefs [ln-shared/storage-rpc-get-blob!
                     (fn [_sa _params _opts _io cb]
                       (cb {:ok? false :status 402 :rpc-error :payment-required}))]

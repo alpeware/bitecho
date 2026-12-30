@@ -222,7 +222,7 @@
         v2 (env2-h/make-ed-kp "w11c-v2")
         v3 (env2-h/make-ed-kp "w11c-v3")
         val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
-        gen-cid (apply str (repeat 64 "a"))
+        gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         net-uri "devnet.bitecho.org"
         subnet-id "bitecho.org/observability"
         make-cand (fn [seed ecid created expires]

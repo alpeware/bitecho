@@ -12,7 +12,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.shell.identity :as identity]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.state-machine :as sm]
             [bitecho.stress.e2e-workload :as workload]
             [bitecho.stress.harness :as harness]
@@ -67,7 +67,7 @@
           ready-prom (promise)
           remote-sdp {:ip (:ip node-cfg)
                       :port (int (or (:agent-port node-cfg) 5010))
-                      :fingerprint (identity/normalize-fingerprint (:fingerprint node-cfg))
+                      :fingerprint (env2/normalize-fingerprint (:fingerprint node-cfg))
                       :remote-ice-ufrag (:ice-ufrag node-cfg)
                       :remote-ice-pwd (:ice-pwd node-cfg)}
           callbacks {:on-open (fn [evt]

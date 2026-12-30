@@ -1,7 +1,6 @@
 (ns bitecho.streamlet.core
   "Streamlet core data structures and pure functions.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.crypto :as crypto]
@@ -30,7 +29,6 @@
   "Maximum allowed forward epoch jump from a single message or ancestor step."
   64)
 
-(def ^{:doc "Portable byte array predicate."} bytes? fressian/bytes?)
 (def ^{:doc "Converts byte array to hex string."} bytes->hex basalt/bytes->hex)
 
 (defn valid-hex-string?
@@ -156,13 +154,13 @@
   (boolean
    (when (and (map? kdesc)
               (= :mldsa65 (:alg kdesc))
-              (bytes? (:pk-bytes kdesc))
+              (fressian/bytes? (:pk-bytes kdesc))
               (map? proof)
               (= :mldsa65 (:signer-alg proof)))
      (let [pk-bytes (:pk-bytes kdesc)
            supplied-pk (:signer-pk proof)
            pk-match? (if (some? supplied-pk)
-                       (and (bytes? supplied-pk)
+                       (and (fressian/bytes? supplied-pk)
                             (= (bytes->hex pk-bytes) (bytes->hex supplied-pk)))
                        true)
            eff-proof (if (some? supplied-pk)
@@ -198,7 +196,7 @@
    (boolean
     (when (and (map? block)
                (valid-hex-string? (:signature block))
-               (bytes? proposer-pubkey-bytes))
+               (fressian/bytes? proposer-pubkey-bytes))
       (try
         (let [proposer-id (:proposer block)
               msg-bytes (block-signing-bytes block)
@@ -261,11 +259,11 @@
           (let [pk-bytes (if (string? voter-pubkey-bytes)
                            (basalt/hex->bytes voter-pubkey-bytes)
                            voter-pubkey-bytes)
-                pk-hex-lookup (or v-id (when (bytes? pk-bytes) (str/lower-case (bytes->hex pk-bytes))))
+                pk-hex-lookup (or v-id (when (fressian/bytes? pk-bytes) (str/lower-case (bytes->hex pk-bytes))))
                 kdesc (lookup-validator-kdesc pk-hex-lookup opts)
                 proof (:principal-proof vote)
                 strict-pqc? (boolean (:require-pqc-validator-qc? opts))]
-            (when (bytes? pk-bytes)
+            (when (fressian/bytes? pk-bytes)
               (try
                 (let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
                       msg-bytes (fressian/utf8->bytes (:block-hash vote))
@@ -296,8 +294,8 @@
   [entry state msg-bytes]
   (let [dsa-kp (:mldsa65-keypair state)]
     (if (and (map? dsa-kp)
-             (bytes? (:public-key dsa-kp))
-             (bytes? (:private-key dsa-kp)))
+             (fressian/bytes? (:public-key dsa-kp))
+             (fressian/bytes? (:private-key dsa-kp)))
       (let [pres (principal/sign-principal-proof
                   {:signer-alg :mldsa65
                    :signer-pk (:public-key dsa-kp)
@@ -1056,7 +1054,7 @@
                   (and raw-64 (contains? pm raw-64)) (get pm raw-64)
                   :else nil)]
       (cond
-        (bytes? entry) entry
+        (fressian/bytes? entry) entry
         (string? entry) (try (basalt/hex->bytes entry) (catch #?(:clj Exception :cljs :default) _ nil))
         :else nil))))
 
@@ -1134,7 +1132,7 @@
                sender (:sender event)
                sender-hex (cond
                             (string? sender) sender
-                            (bytes? sender) (bytes->hex sender)
+                            (fressian/bytes? sender) (bytes->hex sender)
                             :else nil)]
            (when (and (seq (:peers-map state))
                       (seq validator-hexes)
@@ -1175,8 +1173,8 @@
   (let [sender (:sender event)
         sender-hex (cond
                      (string? sender) sender
-                     (bytes? sender) (bytes->hex sender)
-                     (bytes? (:sender-pubkey-bytes event)) (bytes->hex (:sender-pubkey-bytes event))
+                     (fressian/bytes? sender) (bytes->hex sender)
+                     (fressian/bytes? (:sender-pubkey-bytes event)) (bytes->hex (:sender-pubkey-bytes event))
                      :else nil)]
     (when sender-hex
       (resolve-peer-pubkey-bytes state sender-hex))))

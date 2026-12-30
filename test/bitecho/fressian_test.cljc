@@ -458,7 +458,8 @@
 (def ^:private gen-rich-chunked-leaf
   (gen/one-of
    [gen/small-integer
-    gen/large-integer
+    #?(:clj gen/large-integer
+       :cljs (gen/large-integer* {:min -9007199254740991 :max 9007199254740991}))
     (gen/double* {:infinite? false :NaN? false})
     (gen/return nil)
     gen/boolean
@@ -480,7 +481,8 @@
        (gen/fmap #(apply list %) (gen/vector inner 0 4))
        (gen/fmap set (gen/vector inner 0 5))
        (gen/map gen/keyword inner {:max-elements 6})
-       (gen/fmap #(into (sorted-map) %) (gen/map gen/string-alphanumeric inner {:max-elements 5}))]))
+       #?(:clj (gen/fmap #(into (sorted-map) %) (gen/map gen/string-alphanumeric inner {:max-elements 5}))
+          :cljs (gen/map gen/string-alphanumeric inner {:max-elements 5}))]))
    gen-rich-chunked-leaf))
 
 (defn- normalize-bytes-for-eq

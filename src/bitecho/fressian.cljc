@@ -367,18 +367,6 @@
   [val]
   (fcore/encode-canonical (normalize-for-wire val)))
 
-(def wire-compression-threshold-bytes
-  "Minimum uncompressed Fressian payload byte length (> 1 KiB) before attempting LZ4 compression."
-  flz4/wire-compression-threshold-bytes)
-
-(def max-wire-decompressed-bytes
-  "Maximum allowed uncompressed payload size (1 MiB) when decoding a BTEC compressed frame."
-  flz4/max-wire-decompressed-bytes)
-
-(def btec-tag-lz4
-  "Algorithm selector byte for raw LZ4 block compression in a BTEC frame."
-  flz4/btec-tag-lz4)
-
 (defn lz4-compress-block
   "Pure-CLJC raw LZ4 block compressor."
   [input-bytes]
@@ -409,7 +397,7 @@
                     (encode-with-writer! reusable-writer (normalize-for-wire val))
                     (encode-wire-uncompressed val))
         raw-len (count-bytes raw-bytes)]
-    (if (and compress? (> raw-len wire-compression-threshold-bytes))
+    (if (and compress? (> raw-len flz4/wire-compression-threshold-bytes))
       (let [compressed (lz4-compress-block raw-bytes)
             comp-len (count-bytes compressed)]
         (if (< (+ 9 comp-len) raw-len)
@@ -588,7 +576,7 @@
                       (* (fcore/u8 ba 6) 65536)
                       (* (fcore/u8 ba 7) 256)
                       (fcore/u8 ba 8))]
-      (when (not= tag btec-tag-lz4)
+      (when (not= tag flz4/btec-tag-lz4)
         (throw (ex-info "Unknown BTEC compression tag" {:reason :unknown-compression-tag :tag tag})))
       (lz4-decompress-block-bounded ba 9 n orig-len max-bytes))))
 

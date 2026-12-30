@@ -12,6 +12,7 @@
             [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.light-node :as ln-jvm]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -177,8 +178,7 @@
     (let [local-res (when cas-dir (blob-fs/read-blob! cas-dir cid))
           local-bs (when (and local-res (:ok? local-res))
                      (get-in local-res [:blob :blob/bytes]))
-          can-rpc? (and (string? pubkey-hex)
-                        (not (str/blank? pubkey-hex))
+          can-rpc? (and (schema/non-blank-str? pubkey-hex)
                         (some? privkey-bytes))
           rpc-sender (or send-http-rpc! ln-jvm/jvm-http-rpc-sender!)]
       (if (and local-bs (= cid (data/compute-cid local-bs)))
@@ -267,7 +267,7 @@
                 bundle-file (io/file tmp "repo.bundle")
                 tar-file (io/file tmp "repo.tar.gz")
                 tree-dir (io/file tmp "tree")
-                bundle-spec (if (and base-rev (not (str/blank? base-rev)))
+                bundle-spec (if (schema/non-blank-str? base-rev)
                               (str base-rev ".." target-ref)
                               target-ref)
                 b-res (run-proc! "git" "-C" (str repo-dir) "bundle" "create"

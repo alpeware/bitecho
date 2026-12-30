@@ -22,7 +22,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
-            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
             [bitecho.vcs.checkout :as vcs-checkout]
@@ -1407,10 +1406,10 @@
 (defn make-serve-rpc-reply-fn
   "Shared `serve` peer-RPC command reply dispatcher for JVM `shell/light_node.clj` and Node.js `node_main.cljs`."
   [{:keys [state-atom conn-atom identity state-file opts handle-cmd-fn build-cmd-opts-fn
-           send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
+           step-atom-pair! send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
   (fn [cmd-map]
     (let [skey (or (:privkey-bytes identity) (:key-provider identity))
-          r (rt-adapter/step-atom-pair!
+          r (step-atom-pair!
              state-atom
              (fn [st]
                (let [res (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]

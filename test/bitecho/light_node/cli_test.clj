@@ -721,7 +721,7 @@
           zero-amt-res (hub-dispatch/handle-command st0 {"cmd" "bounty-create" "bounty_id" "b1" "amount" 0} (:private kp))
           zero-cid-res (hub-dispatch/handle-command st0 {"cmd" "bounty-settle"
                                                          "bounty_id" "b1"
-                                                         "patch_cid" (apply str (repeat 64 "0"))
+                                                         "patch_cid" "0000000000000000000000000000000000000000000000000000000000000000"
                                                          "burn" 100}
                                                     (:private kp))
           bad-cid-res (hub-dispatch/handle-command st0 {"cmd" "bounty-settle"
@@ -773,7 +773,7 @@
         st0 (-> (hub-pers/init-light-state {:pubkey-hex (:hex kp)} {})
                 (assoc :account {:balance 5000 :spendable 5000 :seq 0}))]
     (prop/for-all [bad-cid (gen/one-of [(gen/return "")
-                                        (gen/return (apply str (repeat 64 "0")))
+                                        (gen/return "0000000000000000000000000000000000000000000000000000000000000000")
                                         (gen/return "cid-patch-short")
                                         (gen/fmap #(str "ZZ" %) (gen/such-that #(not= 64 (count %)) gen/string-alphanumeric))])]
                   (let [res (hub-dispatch/handle-command st0

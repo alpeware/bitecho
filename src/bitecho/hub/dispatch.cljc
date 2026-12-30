@@ -4,6 +4,7 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
+            [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -147,7 +148,7 @@
   "Resolves canonical network URI strictly against `(vals config/network-uris)` (BIP-021 §2.1).
    Returns nil if `subnet-id` does not explicitly name a canonical network URI."
   [subnet-id]
-  (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+  (when (schema/non-blank-str? subnet-id)
     (let [s (str/trim subnet-id)]
       (cond
         (contains? canonical-network-uri-set s) s
@@ -384,10 +385,6 @@
 ;; Peer-RPC Correlation & Hub Delegators
 ;; -----------------------------------------------------------------------------
 
-(def enqueue-actionable-events
-  "Re-export of `hub-common/enqueue-actionable-events`."
-  hub-common/enqueue-actionable-events)
-
 (defn detect-relay-broadcast-gap
   "Delegated to `bitecho.hub.messaging/detect-relay-broadcast-gap`."
   [state relay-info]
@@ -585,9 +582,9 @@
                                                  :opts (cond-> (assoc (if (map? opts) opts {}) :now-ms eff-now)
                                                          (= :defer-crypto privkey-bytes) (assoc :defer-crypto? true))
                                                  :now-ms eff-now}
-                                          (hub-common/bytes? privkey-bytes)
+                                          (fressian/bytes? privkey-bytes)
                                           (assoc :privkey-bytes privkey-bytes)
-                                          (and (string? sub-id-str) (not (str/blank? sub-id-str)))
+                                          (schema/non-blank-str? sub-id-str)
                                           (assoc :subnet-id sub-id-str)
                                           (integer? (:schema-version opts))
                                           (assoc :schema-version (long (:schema-version opts)))))
@@ -623,7 +620,7 @@
                                  res)
                          legacy-diag (update :effects (fnil conj []) legacy-diag))]
               (if (seq (:stdout-events res'))
-                (update res' :state enqueue-actionable-events (:stdout-events res') eff-now)
+                (update res' :state hub-common/enqueue-actionable-events (:stdout-events res') eff-now)
                 res')))))))))
 
 ;; -----------------------------------------------------------------------------
@@ -652,7 +649,7 @@
            (hub-msg/commit-keybox-bundle-fetch-outcome
             state eff outcome
             {:enqueue-events-fn
-             (fn [st evts] (enqueue-actionable-events st evts (or (:now-ms outcome) (:now-ms eff))))}))
+             (fn [st evts] (hub-common/enqueue-actionable-events st evts (or (:now-ms outcome) (:now-ms eff))))}))
         resp (:response c)]
     (cond-> (assoc c
                    :ok? (boolean (get resp "ok"))

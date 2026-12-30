@@ -250,7 +250,7 @@
      (testing "tracker-fold/fetch-actor-log! enforces optional expiry & prior-cids ratchet on 404, and browser_main scopes not_found to strict HTTP 404"
        (let [throw-404 (fn [_url] (throw (java.io.FileNotFoundException. "HTTP 404")))
              throw-500 (fn [_url] (throw (java.io.IOException. "HTTP 500")))
-             snap-bytes (.getBytes (pr-str {:actor-log-cids {:prism (apply str (repeat 64 "b"))}}) "UTF-8")
+             snap-bytes (.getBytes (pr-str {:actor-log-cids {:prism "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}) "UTF-8")
              snap-cid (let [md (java.security.MessageDigest/getInstance "SHA-256")]
                         (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md snap-bytes))))
              snap-ptr (.getBytes (pr-str {:cid snap-cid}) "UTF-8")
@@ -270,11 +270,11 @@
                       (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
                                                      {:get-bytes-fn throw-404
                                                       :now-ms 1797350000100
-                                                      :prior-cids {:prism (apply str (repeat 64 "a"))}})))
+                                                      :prior-cids {:prism "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})))
          (is (thrown? java.io.FileNotFoundException
                       (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "lumen" "plans/tracker/actors/lumen.edn" throw-404)))
          (is (= {} (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" throw-404)))
-         (is (= {:prism (apply str (repeat 64 "b"))}
+         (is (= {:prism "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
                 (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" ok-snap-fn)))
          (is (thrown? java.io.IOException
                       (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" throw-500)))
@@ -361,7 +361,7 @@
              verify-auth (requiring-resolve 'bitecho.core.infra/verify-http-read-auth)
              now-ms 1797533000000
              ptr-url "https://ns1.bitecho.org/artifact/v1/pointer?subnet=bitecho.org%2Fdev&path=plans%2Ftracker%2Factors%2Fvector.edn"
-             blob-cid (apply str (repeat 64 "a"))
+             blob-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
              blob-url (str "https://ns1.bitecho.org/artifact/v1/blob/" blob-cid)
              ptr-hdrs (build-hdrs auth-id "bitecho.org/dev" ptr-url now-ms)
              blob-hdrs (build-hdrs auth-id "bitecho.org/dev" blob-url now-ms)

@@ -146,9 +146,9 @@
 
 (deftest shadow-and-enforce-voucher-auth-telemetry-test
   (testing "Shadow mode counts voucher_auth_ok on verified paid vouchers (without inflating would_charge_count) and voucher_auth_failed on forged vouchers; enforce mode rejects forged vouchers"
-    (let [cid-1 (apply str (repeat 64 "a"))
-          cid-2 (apply str (repeat 64 "b"))
-          cid-3 (apply str (repeat 64 "c"))
+    (let [cid-1 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          cid-2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          cid-3 "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           shadow-pol {:metering-mode :shadow :write-ech-per-kib 2}
           enforce-pol {:metering-mode :enforce :write-ech-per-kib 2}
           ;; 1. Verified paid voucher in shadow -> voucher_auth_ok = 1, would_charge_count = 0

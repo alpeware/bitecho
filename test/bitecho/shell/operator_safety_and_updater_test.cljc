@@ -369,9 +369,9 @@
 
   (testing "Unauthenticated broadcast-sig-invalid flood cannot evict real messages from 256-entry :event-queue"
     (let [{:keys [state]} (make-node-state 310 {:subnet-id "bitecho.org/dev" :epoch 50})
-          st1 (hub-dispatch/enqueue-actionable-events state [{"event" "message-received" "text" "precious"}])
+          st1 (hub-common/enqueue-actionable-events state [{"event" "message-received" "text" "precious"}])
           flood-evts (repeat 300 {"event" "broadcast-rejected" "reason" "broadcast-sig-invalid"})
-          st2 (hub-dispatch/enqueue-actionable-events st1 flood-evts)]
+          st2 (hub-common/enqueue-actionable-events st1 flood-evts)]
       (is (some #(= "precious" (get % "text")) (:event-queue st2))
           "Precious message-received event must survive 300 unauthenticated broadcast-sig-invalid flood events"))))
 
@@ -591,8 +591,8 @@
                {:seq 1
                 :target-version "0.23.22"
                 :light-node-cid (deploy/sha256-hex (fressian/utf8->bytes "bundle"))})
-          v-empty (deploy/verify-config-pointer {:trusted-deploy-authorities #{} :deploy-channel :canary} ptr)
-          v-trusted (deploy/verify-config-pointer {:trusted-deploy-authorities #{(:pid signer)} :deploy-channel :canary} ptr)]
+          v-empty (state-root/verify-config-pointer {:trusted-deploy-authorities #{} :deploy-channel :canary} ptr)
+          v-trusted (state-root/verify-config-pointer {:trusted-deploy-authorities #{(:pid signer)} :deploy-channel :canary} ptr)]
       (is (false? (:ok? v-empty)) "Empty :trusted-deploy-authorities MUST fail closed")
       (is (= :no-trusted-deploy-authorities (:error v-empty)))
       (is (true? (:ok? v-trusted)))))
@@ -642,7 +642,7 @@
       (is (<= (:chunk-size-bytes mesh-eff) 262144) "Chunk size must respect WebRTC SCTP 256 KiB cap")
       (is (<= 2500 (:probe-timeout-ms mesh-eff) 3000))
       (is (= 5000 (:chunk-timeout-ms mesh-eff)))
-      (is (= (deploy/compute-mesh-fetch-ceiling-ms (* 2 1024 1024)) (:total-timeout-ms mesh-eff)))
+      (is (= (state-root/compute-mesh-fetch-ceiling-ms (* 2 1024 1024)) (:total-timeout-ms mesh-eff)))
 
       ;; Livelock guard
       (is (= (:generation st1) (:generation st1-poll)) "Poll during active fetch must NOT bump generation")
@@ -686,11 +686,11 @@
                                                             :generation 1})
           mesh-eff (first (filter #(= :fetch-bundle-mesh-chunks (:op %)) effs1))
           ;; Execute pure multi-chunk request/serve/reassemble loop over mock mesh peer
-          loop-res (loop [asm (deploy/init-mesh-chunk-assembly (:cid mesh-eff) (:chunk-size-bytes mesh-eff))
-                          req (deploy/build-mesh-chunk-request (:cid mesh-eff) 0 (:chunk-size-bytes mesh-eff) "req-0")
+          loop-res (loop [asm (state-root/init-mesh-chunk-assembly (:cid mesh-eff) (:chunk-size-bytes mesh-eff))
+                          req (state-root/build-mesh-chunk-request (:cid mesh-eff) 0 (:chunk-size-bytes mesh-eff) "req-0")
                           chunks-served 0]
-                     (let [srv-resp (deploy/serve-mesh-blob-chunk payload req)
-                           step (deploy/reduce-mesh-chunk-response asm srv-resp)]
+                     (let [srv-resp (state-root/serve-mesh-blob-chunk payload req)
+                           step (state-root/reduce-mesh-chunk-response asm srv-resp)]
                        (if (:done? step)
                          (assoc step :chunks-served (inc chunks-served))
                          (recur (:state step) (:next-req step) (inc chunks-served)))))
@@ -711,11 +711,11 @@
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
     (let [payload (fressian/utf8->bytes "real-bundle-content")
           target-cid (deploy/sha256-hex payload)
-          req (deploy/build-mesh-chunk-request target-cid 0 state-root/default-mesh-chunk-size-bytes "req-miss")
-          miss-resp (deploy/serve-mesh-blob-chunk nil req)
-          miss-step (deploy/reduce-mesh-chunk-response (deploy/init-mesh-chunk-assembly target-cid) miss-resp)
-          bad-resp (deploy/serve-mesh-blob-chunk (fressian/utf8->bytes "corrupted-byzantine-bytes") req)
-          bad-step (deploy/reduce-mesh-chunk-response (deploy/init-mesh-chunk-assembly target-cid) bad-resp)]
+          req (state-root/build-mesh-chunk-request target-cid 0 state-root/default-mesh-chunk-size-bytes "req-miss")
+          miss-resp (state-root/serve-mesh-blob-chunk nil req)
+          miss-step (state-root/reduce-mesh-chunk-response (state-root/init-mesh-chunk-assembly target-cid) miss-resp)
+          bad-resp (state-root/serve-mesh-blob-chunk (fressian/utf8->bytes "corrupted-byzantine-bytes") req)
+          bad-step (state-root/reduce-mesh-chunk-response (state-root/init-mesh-chunk-assembly target-cid) bad-resp)]
       (is (false? (:ok? miss-resp)))
       (is (= :not-found (:error miss-resp)))
       (is (true? (:done? miss-step)))
@@ -724,16 +724,16 @@
       (is (false? (:ok? bad-step)))
       (is (= :mesh-cid-mismatch (:error bad-step)))))
 
-  (testing "Gate 5(a) exact return-map shape of deploy/reduce-mesh-chunk-response (:done?/:ok?/:state/:next-req/:bytes/:error)"
+  (testing "Gate 5(a) exact return-map shape of state-root/reduce-mesh-chunk-response (:done?/:ok?/:state/:next-req/:bytes/:error)"
     (let [chunk-sz 64
           payload (fressian/utf8->bytes (apply str (repeat 150 "Z")))
           target-cid (deploy/sha256-hex payload)
-          asm0 (deploy/init-mesh-chunk-assembly target-cid chunk-sz)
-          req0 (deploy/build-mesh-chunk-request target-cid 0 chunk-sz "shape-0")
-          step0 (deploy/reduce-mesh-chunk-response asm0 (deploy/serve-mesh-blob-chunk payload req0))
-          step1 (deploy/reduce-mesh-chunk-response (:state step0) (deploy/serve-mesh-blob-chunk payload (:next-req step0)))
-          step2 (deploy/reduce-mesh-chunk-response (:state step1) (deploy/serve-mesh-blob-chunk payload (:next-req step1)))
-          err-step (deploy/reduce-mesh-chunk-response asm0 (deploy/serve-mesh-blob-chunk nil req0))]
+          asm0 (state-root/init-mesh-chunk-assembly target-cid chunk-sz)
+          req0 (state-root/build-mesh-chunk-request target-cid 0 chunk-sz "shape-0")
+          step0 (state-root/reduce-mesh-chunk-response asm0 (state-root/serve-mesh-blob-chunk payload req0))
+          step1 (state-root/reduce-mesh-chunk-response (:state step0) (state-root/serve-mesh-blob-chunk payload (:next-req step0)))
+          step2 (state-root/reduce-mesh-chunk-response (:state step1) (state-root/serve-mesh-blob-chunk payload (:next-req step1)))
+          err-step (state-root/reduce-mesh-chunk-response asm0 (state-root/serve-mesh-blob-chunk nil req0))]
       (is (false? (:done? step0)))
       (is (true? (:ok? step0)))
       (is (nil? (:status step0)) "reduce-mesh-chunk-response uses :done?/:ok?, never :status")
@@ -2490,7 +2490,7 @@
              strict-policy (assoc strict-base :subnet/genesis-policy-cid (subnet/policy-cid strict-base))
              inst (:instance (subnet/init-subnet-instance strict-policy))
              rt {:subnet-atom (atom inst)
-                 :shell-atom (atom (shell-infra/init-shell-state :test-infra))
+                 :shell-atom (atom (core-infra/init-shell-state :test-infra))
                  :state-dir (.getAbsolutePath temp-dir)
                  :default-sender nil
                  :diagnostics-atom (atom {})}

@@ -154,7 +154,7 @@
 
 (defn- normalize-pk
   [pk]
-  (when (and (string? pk) (not (str/blank? pk)))
+  (when (schema/non-blank-str? pk)
     (str/lower-case (str/trim pk))))
 
 (defn- exempt-request?
@@ -826,7 +826,7 @@
 
 (defn- resolve-dtls-source-hash
   [policy {:keys [source-hash transport-ip]}]
-  (if (and (string? source-hash) (not (str/blank? source-hash)))
+  (if (schema/non-blank-str? source-hash)
     source-hash
     (obs/hash-source-id (extract-transport-ip transport-ip) (:hmac-salt policy))))
 
@@ -1341,7 +1341,7 @@
   (when (map? diag)
     (let [reason (:reason diag)
           sh (:source-hash diag)
-          has-sh? (and (string? sh) (not (str/blank? sh)))]
+          has-sh? (schema/non-blank-str? sh)]
       (cond
         (and has-sh?
              (or (contains? sampled-banned-log-reasons reason)
@@ -1426,7 +1426,7 @@
 (defn- compute-cookie-for-bucket
   ([secret ip bucket] (compute-cookie-for-bucket secret ip bucket nil))
   ([secret ip bucket ch1-hash-hex]
-   (let [ch1 (when (and (string? ch1-hash-hex) (not (str/blank? ch1-hash-hex)))
+   (let [ch1 (when (schema/non-blank-str? ch1-hash-hex)
                (str/lower-case (str/trim ch1-hash-hex)))
          payload (cond-> ["bip030-pre-auth-cookie-v1" (str secret) (long bucket) (extract-transport-ip ip)]
                    ch1 (conj ch1))]
@@ -1573,7 +1573,7 @@
       (let [ip (extract-transport-ip transport-ip)
             now (schema/long0 now-ms)
             raw-secret (or (:cookie-secret policy) (:hmac-secret policy))
-            secret (when (and (string? raw-secret) (not (str/blank? raw-secret))) raw-secret)
+            secret (when (schema/non-blank-str? raw-secret) raw-secret)
             win (long (:pre-auth-cookie-window-ms policy default-pre-auth-cookie-window-ms))]
         (if-not secret
           (let [st' (cond-> (fx/record-diag defense-state :missing-cookie-secret)
@@ -1590,7 +1590,7 @@
              {:action :allow :cookie-required? true :enforced? enforce? :cookie-verified? true}
              []]
             (let [fresh (compute-pre-auth-cookie secret ip now win ch1-hash-hex)
-                  supplied? (and (string? cookie) (not (str/blank? cookie)))
+                  supplied? (schema/non-blank-str? cookie)
                   reason (cond
                            (not enforce?) :dtls-pre-auth-cookie-shadow-challenged
                            supplied? :dtls-pre-auth-cookie-rejected

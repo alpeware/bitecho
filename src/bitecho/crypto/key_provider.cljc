@@ -1130,7 +1130,7 @@
                 (let [eff-member-id (let [raw-id (or member-id
                                                      (when-let [pk (public-key key-provider)]
                                                        (pubkey-hex->spki-hex pk)))]
-                                      (when (and (string? raw-id) (not (str/blank? raw-id)))
+                                      (when (schema/non-blank-str? raw-id)
                                         (str/lower-case (str/trim raw-id))))
                       mkeys (cond-> (:member-keys fresh)
                               eff-member-id (assoc :member-id eff-member-id))]
@@ -1146,7 +1146,7 @@
 ;; =============================================================================
 
 (defn- normalize-archival-subnet-id [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (schema/non-blank-str? s)
     (str/lower-case (str/trim s))))
 
 (defn load-archival-keyboxes

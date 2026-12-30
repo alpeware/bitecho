@@ -63,18 +63,18 @@
     (let [m1 {"version" 1
               "total_bytes" 131072
               "chunk_size" 65536
-              "total_sha256" (apply str (repeat 64 "a"))
-              "state_owner" (apply str (repeat 64 "b"))
+              "total_sha256" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              "state_owner" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
               "retention_policy" {"grace_epochs" 4}
-              "chunks" [{"size" 65536 "index" 0 "cid" (apply str (repeat 64 "1"))}
-                        {"cid" (apply str (repeat 64 "2")) "size" 65536 "index" 1}]}
+              "chunks" [{"size" 65536 "index" 0 "cid" "1111111111111111111111111111111111111111111111111111111111111111"}
+                        {"cid" "2222222222222222222222222222222222222222222222222222222222222222" "size" 65536 "index" 1}]}
           ;; Same logical manifest with different map insertion order
           m2 (array-map
-              "chunks" [(array-map "cid" (apply str (repeat 64 "1")) "index" 0 "size" 65536)
-                        (array-map "index" 1 "size" 65536 "cid" (apply str (repeat 64 "2")))]
+              "chunks" [(array-map "cid" "1111111111111111111111111111111111111111111111111111111111111111" "index" 0 "size" 65536)
+                        (array-map "index" 1 "size" 65536 "cid" "2222222222222222222222222222222222222222222222222222222222222222")]
               "retention_policy" {"grace_epochs" 4}
-              "state_owner" (apply str (repeat 64 "b"))
-              "total_sha256" (apply str (repeat 64 "a"))
+              "state_owner" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              "total_sha256" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               "chunk_size" 65536
               "total_bytes" 131072
               "version" 1)
@@ -90,12 +90,12 @@
       (is (= cid1 (crypto/sha256-hex (str cc/manifest-domain-tag jcs1))))
       ;; Golden vector check: exact canonical string
       (is (= (str "{\"chunk_size\":65536,"
-                  "\"chunks\":[{\"cid\":\"" (apply str (repeat 64 "1")) "\",\"index\":0,\"size\":65536},"
-                  "{\"cid\":\"" (apply str (repeat 64 "2")) "\",\"index\":1,\"size\":65536}],"
+                  "\"chunks\":[{\"cid\":\"" "1111111111111111111111111111111111111111111111111111111111111111" "\",\"index\":0,\"size\":65536},"
+                  "{\"cid\":\"" "2222222222222222222222222222222222222222222222222222222222222222" "\",\"index\":1,\"size\":65536}],"
                   "\"retention_policy\":{\"grace_epochs\":4},"
-                  "\"state_owner\":\"" (apply str (repeat 64 "b")) "\","
+                  "\"state_owner\":\"" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "\","
                   "\"total_bytes\":131072,"
-                  "\"total_sha256\":\"" (apply str (repeat 64 "a")) "\","
+                  "\"total_sha256\":\"" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "\","
                   "\"version\":1}")
              jcs1))))
 
@@ -193,7 +193,7 @@
         (is (= :missing-state-owner (get-in res [:effects 0 :kind])))))
 
     (testing "Tampered signature or wrong signer fails closed with :owner-signature-invalid"
-      (let [bad-env (assoc valid-env :sig (apply str (repeat 128 "0")))
+      (let [bad-env (assoc valid-env :sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
             wrong-signer-env (cc/sign-detached-owner-envelope mcid pub2 priv2)
             r1 (cc/verify-detached-owner-envelope manifest bad-env)
             r2 (cc/verify-detached-owner-envelope manifest wrong-signer-env)]
@@ -243,7 +243,7 @@
 
 (deftest test-safe-blob-response-headers
   (testing "Safe headers for binary, wasm, json, text, and sandboxed html blobs"
-    (let [cid (apply str (repeat 64 "a"))
+    (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           h-bin (cc/safe-blob-response-headers {:cid cid :content-type "application/octet-stream" :content-length 65536})
           h-html (cc/safe-blob-response-headers {:cid cid :content-type "text/html; charset=utf-8" :content-length 128})
           h-svg (cc/safe-blob-response-headers {:cid cid :content-type "image/svg+xml" :content-length 128})]
@@ -262,7 +262,7 @@
                 "application/json"
                 "text/plain; charset=utf-8"
                 "text/markdown; charset=utf-8"]]
-      (let [h (cc/safe-blob-response-headers {:cid (apply str (repeat 64 "c")) :content-type ct :content-length 10})]
+      (let [h (cc/safe-blob-response-headers {:cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" :content-type ct :content-length 10})]
         (is (= ct (get h "Content-Type")))))))
 
 ;; =============================================================================
@@ -374,7 +374,7 @@
                                             :generation 1
                                             :index (:index f0)
                                             :mirror (:mirror f0)
-                                            :cid (apply str (repeat 64 "0"))
+                                            :cid "0000000000000000000000000000000000000000000000000000000000000000"
                                             :size 65536})
             retry-eff (first (filter #(= :fetch-chunk (:type %)) effs2))]
         (is (contains? (:blacklisted-mirrors st2) (:mirror f0)))
@@ -440,7 +440,7 @@
         (let [[sa _] (cf/transition st1 {:type :digest-result :generation 1 :index 0 :ok? true})
               [sb effs-b] (cf/transition sa {:type :digest-result :generation 1 :index 1 :ok? true})
               _ (is (some #(= :digest-final (:type %)) effs-b))
-              [sc effs-c] (cf/transition sb {:type :digest-final :generation 1 :sha256 (apply str (repeat 64 "f"))})]
+              [sc effs-c] (cf/transition sb {:type :digest-final :generation 1 :sha256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"})]
           (is (= :failed (:phase sc)))
           (is (= 1 (get-in sc [:diagnostics :causes :total-sha256-mismatch])))
           (is (some #(= :total-sha256-mismatch (:kind %)) effs-c))
@@ -516,7 +516,7 @@
 
                                  :fetch-corrupt
                                  (if in-flight-entry
-                                   (cf/transition st {:type :chunk-fetched :generation gen :index idx :mirror mirror :cid (apply str (repeat 64 "0")) :size (get ch "size")})
+                                   (cf/transition st {:type :chunk-fetched :generation gen :index idx :mirror mirror :cid "0000000000000000000000000000000000000000000000000000000000000000" :size (get ch "size")})
                                    [st []])
 
                                  :http-410

@@ -23,7 +23,8 @@
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
             [clojure.edn :as edn]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [fressian.lz4 :as flz4]))
 
 ;; =============================================================================
 ;; 1. Portable ShellDtlsAttestation & Closed 8-Family Envelope v2 Schema
@@ -101,13 +102,9 @@
   "RPC ops requiring `:channel :e2ee-session` (failing closed on `:wire`/`:http`)."
   #{:sci-eval :peer-diag})
 
-(def protocol-skew-policy
-  "Single canonical protocol clock/epoch skew policy table (re-exported from `bitecho.crypto`)."
-  crypto/protocol-skew-policy)
-
 (def envelope-v2-type-table
   "Closed 8-family Envelope v2 (`:v 2`) type registry (BIP-059 S5-1a & Item #15)."
-  (let [p protocol-skew-policy
+  (let [p crypto/protocol-skew-policy
         ms (:relay/max-skew-ms p)
         e (fn [req opt ctx ep max-ms wmode wmax rpm adm hops & [strip]]
             {:required-keys req :optional-keys opt :context ctx
@@ -939,7 +936,7 @@
         :t :chain/consensus
         :id safe-id
         :net (if (canonical-net-uri? net-uri) net-uri default-net-uri)
-        :to {:kind :validator :id (if (and (string? to-id) (not (str/blank? to-id))) to-id "peers")}
+        :to {:kind :validator :id (if (schema/non-blank-str? to-id) to-id "peers")}
         :body {:epoch ep :view view :kind kind :block-cid bcid :payload msg}}))))
 
 (defn encode-dtls-consensus-v2
@@ -950,8 +947,8 @@
 
 (def consensus-wire-decode-opts
   "Bounded decode options for DTLS-attested consensus frames and large RPC chunk replies."
-  {:class :cas-chunk :max-raw-bytes fressian/max-wire-decompressed-bytes
-   :max-decompressed-bytes fressian/max-wire-decompressed-bytes
+  {:class :cas-chunk :max-raw-bytes flz4/max-wire-decompressed-bytes
+   :max-decompressed-bytes flz4/max-wire-decompressed-bytes
    :max-depth 64 :max-nodes 131072 :max-collection-len 65536 :allow-backrefs? false})
 
 (def ^:private wire-bound-opt-keys
@@ -1118,7 +1115,7 @@
           base-outer (fn [family id to subnet]
                        (cond-> {:v 2 :t family :id id :net net-uri
                                 :to (or (:to opts) to) :cap eff-cap}
-                         (and (string? subnet) (not (str/blank? subnet))) (assoc :subnet subnet)
+                         (schema/non-blank-str? subnet) (assoc :subnet subnet)
                          (schema/nat-int-val? epoch) (assoc :epoch (long epoch))
                          (schema/nat-int-val? ts-ms) (assoc :ts-ms (long ts-ms))))]
       (cond
@@ -1563,7 +1560,7 @@
       (fail :env2-pqc-signer-required)
       :else
       (let [from-pid (or (:from opts-m) (:principal-id (principal/derive-principal-id (:signer-alg signer) (:signer-pk signer))))]
-        (if-not (and (string? from-pid) (not (str/blank? from-pid)))
+        (if-not (schema/non-blank-str? from-pid)
           (fail :env2-invalid-signer-principal)
           (let [sres (sign-envelope-v2 (assoc (:envelope conv) :from from-pid) signer opts-m)]
             (if-not (:ok? sres)
@@ -1663,7 +1660,7 @@
               tx-sig-bytes (cond
                              (fressian/bytes? sig) sig
                              (and (sequential? sig) (seq sig)) (seq->bytes sig)
-                             (and (string? sig) (not (str/blank? sig)))
+                             (schema/non-blank-str? sig)
                              (if (re-matches #"^[0-9a-fA-F]+$" sig)
                                (basalt/hex->bytes sig)
                                (fressian/utf8->bytes sig))
@@ -1780,7 +1777,7 @@
 
         :refund-intent
         (let [escrow-id (:escrow-id base-event)]
-          (when (and (string? escrow-id) (not (str/blank? escrow-id)))
+          (when (schema/non-blank-str? escrow-id)
             (finalize base-event verified-sender)))
 
         :bounty-create
@@ -1840,7 +1837,7 @@
         :query-chain-state
         (let [q-pk (or (:pubkey base-event) verified-sender)
               trimmed (when (string? q-pk) (str/trim q-pk))
-              norm (when (and (string? trimmed) (not (str/blank? trimmed)))
+              norm (when (schema/non-blank-str? trimmed)
                      (principal/normalize-principal trimmed {:allow-v0? true}))]
           (when (and (:ok? norm) (not= :bech32m-v0 (:format norm)))
             (finalize (assoc base-event :pubkey (str/lower-case trimmed)) verified-sender)))
@@ -1904,7 +1901,7 @@
               norm-vouchers (when (and (sequential? vouchers) (seq vouchers))
                               (mapv (fn [v]
                                       (let [hn (rendezvous/normalize-home-node (:home-node v))]
-                                        (when (and (string? hn) (not (str/blank? hn)))
+                                        (when (schema/non-blank-str? hn)
                                           (assoc v :home-node hn))))
                                     vouchers))]
           (when (and (sequential? norm-vouchers)

@@ -207,7 +207,7 @@
   (prop/for-all [t (gen/choose 1 100000)
                  dt (gen/choose 0 1000)]
                 (let [origin "bitecho://auth/apps/gen.html"
-                      cid (apply str (repeat 64 "c"))
+                      cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                       [g1 _] (artifact-browser/transition-app-grants
                               (artifact-browser/init-app-grant-state)
                               {:type :grant :app-origin origin :cid cid :scope :mutation :now-ms t})
@@ -300,7 +300,7 @@
       (is (contains? (diag-codes fx-bad-sp) :rpc-burn-floor-violated))
       (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc ev :faucet-dac? true) {}))) :rpc-faucet-escrow-forbidden))
       (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc ev :payload {:a 999 :b 3}) {}))) :rpc-caller-auth-invalid))
-      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc-in ev [:payment :quote-binding :descriptor-hash] (apply str (repeat 64 "a"))) {}))) :rpc-quote-binding-mismatch))
+      (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc-in ev [:payment :quote-binding :descriptor-hash] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {}))) :rpc-quote-binding-mismatch))
       (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc ev :current-epoch 999) {}))) :rpc-quote-expired))
       (is (contains? (diag-codes (second (pipeline/admit-call st0 (assoc-in ev [:payment :dac-id] "ch-evil") {}))) :rpc-channel-id-mismatch))
       (doseq [bad-v #?(:clj [99999999999999999999N "99999" -1] :cljs ["99999" -1])]
@@ -443,7 +443,7 @@
           res-wire (peer-rpc/encode-peer-rpc-v2-bytes
                     {:bitecho/type :peer-rpc-res :req-id "paid-req-1" :op :plugin.echo-calc/eval :ok? true :ts-ms 1797810000050
                      :result {:sum 30}
-                     :settlement-receipt {:schema :bitecho.rpc.settlement-receipt/v1 :receipt-id (apply str (repeat 64 "b"))
+                     :settlement-receipt {:schema :bitecho.rpc.settlement-receipt/v1 :receipt-id "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                                           :actual-charge-ech 50 :burn-ech 13 :provider-credit-ech 37
                                           :caller-auth {:sig mldsa-sig-hex :seq 1} :provider-sig mldsa-sig-hex}})
           res-dec (peer-rpc/decode-peer-rpc-v2-bytes res-wire)]
@@ -577,7 +577,7 @@
       (is (= {:price-ech 25 :settlement-mode :burn} (get-in reg-b3 [:plugins "echo-calc" :pricing-override])))))
 
   (testing "resolve-local-channel-meta: spend-dacs, faucet, escrow, holder match, revocation, refunded & 64/88-hex normalization"
-    (let [raw64 (apply str (repeat 64 "a"))
+    (let [raw64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           spki88 (str "302a300506032b6570032100" raw64)
           core-st {:spend-dacs {"dac-paid" {:dac-id "dac-paid" :holder "aa11" :cap 500 :spent 120 :expiry-epoch 2500}
                                 "dac-rev" {:dac-id "dac-rev" :holder "aa11" :cap 500 :revoked? true :expiry-epoch 2500}
@@ -616,7 +616,7 @@
           bob-pk (fressian/bytes->hex (:public bob-kp))
           charlie-kp (crypto/generate-keypair)
           charlie-pk (fressian/bytes->hex (:public charlie-kp))
-          good-svc {:service-id "remote-calc" :version 2 :manifest-cid (apply str (repeat 64 "f"))
+          good-svc {:service-id "remote-calc" :version 2 :manifest-cid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
                     :ops [:plugin.remote-calc/eval] :settlement-mode :escrow :recipient-principal bob-pk
                     :pricing-model :flat :price-ech 88 :reserve-ttl-ms 60000 :advertise? true}
           packed (core-storage/pack-capability-descriptor
@@ -664,7 +664,7 @@
                                      :payment {:dac-id "ch-rem" :voucher-nonce "vn-1" :max-price-ech 88
                                                :quote-binding (:quote remote-q) :caller-auth ca}})
           ;; Private service hidden from default list and dry-run-quote-service unless :include-private? true
-          priv-spec (let [s {:service-id "hidden-oracle" :version 1 :manifest-cid (apply str (repeat 64 "a"))
+          priv-spec (let [s {:service-id "hidden-oracle" :version 1 :manifest-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                              :ops [:plugin.hidden-oracle/eval] :settlement-mode :burn :pricing-model :flat
                              :price-ech 42 :reserve-ttl-ms 60000 :advertise? false}]
                       (assoc s :descriptor-hash (hub-common/compute-local-service-spec-hash s)))
@@ -712,7 +712,7 @@
           stripped (artifact-browser/strip-payment-fields
                     {"cmd" "rpc" "all" true "payment" {"max_price_ech" 9999}
                      "args" {"op" "mealy/launch" "all" true "payment" {"max_price_ech" 10}}})
-          cid (apply str (repeat 64 "b"))
+          cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           origin "bitecho://auth/apps/demo.html"
           [gs1 _] (artifact-browser/transition-app-grants (artifact-browser/init-app-grant-state)
                                                           {:type :grant :app-origin origin :cid cid :scope :mutation :now-ms 1000})

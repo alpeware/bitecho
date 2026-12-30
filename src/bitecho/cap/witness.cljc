@@ -126,13 +126,13 @@
         (str principal/ed25519-spki-prefix-hex s)
 
         (and (= (* 2 pqc/mldsa65-spki-pk-bytes) len)
-             (str/starts-with? s principal/mldsa65-spki-prefix-hex)
+             (str/starts-with? s pqc/mldsa65-spki-prefix-hex)
              (ascii-hex-string? s))
         s
 
         (and (= (* 2 pqc/mldsa65-pk-bytes) len)
              (ascii-hex-string? s))
-        (str principal/mldsa65-spki-prefix-hex s)
+        (str pqc/mldsa65-spki-prefix-hex s)
 
         :else nil))))
 

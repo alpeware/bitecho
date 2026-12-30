@@ -11,6 +11,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.identity :as hub-identity]
@@ -185,7 +186,7 @@
           bad-res (cli/maybe-write-artifact-out-file!
                    "get"
                    {"cmd" "get" "path" "docs/a.txt" "out_file" "/tmp/out.bin"}
-                   {"ok" true "cid" (apply str (repeat 64 "0")) "hex" hex}
+                   {"ok" true "cid" "0000000000000000000000000000000000000000000000000000000000000000" "hex" hex}
                    sa
                    io)
           pass-res (cli/maybe-write-artifact-out-file!
@@ -746,7 +747,7 @@
       (is (true? (:pass? res)) (pr-str res)))
     ;; Blank cid with path remains valid pointer-based readthrough
     (is (false? (cache/conflicting-artifact-targets? {"path" "plans/tracker.edn" "cid" "  "})))
-    (is (false? (cache/conflicting-artifact-targets? {"cid" (apply str (repeat 64 "a"))})))))
+    (is (false? (cache/conflicting-artifact-targets? {"cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})))))
 
 (deftest get-bare-domain-unsupported-flag-test
   (testing "Prism 5/5 DX: bare `get --domain ...` without --name/--nickname fails closed with unsupported-cli-flag rather than dumping status"
@@ -888,7 +889,7 @@
                         ok-res (browser/commit-directory-lookup-http-outcome
                                 st0 cmd-map
                                 {:ok? true :status 200 :descriptor wire-desc :url (str "https://ns2.bitecho.org/directory/v1/" domain "/" nick)})
-                        tampered-desc (assoc wire-desc "pubkey" (str "302a300506032b6570032100" (apply str (repeat 64 "0"))))
+                        tampered-desc (assoc wire-desc "pubkey" (str "302a300506032b6570032100" "0000000000000000000000000000000000000000000000000000000000000000"))
                         bad-sig-res (browser/commit-directory-lookup-http-outcome
                                      st0 cmd-map
                                      {:ok? true :status 200 :descriptor tampered-desc})
@@ -1011,7 +1012,7 @@
                               ;; M1: bad/tampered 2xx on ns2 fails over to bitecho.org (valid 2xx)
                               (and (= "GET" method) (str/ends-with? (str url) "/directory/v1/bitecho.org/failoverbob"))
                               (if (str/starts-with? (str url) "https://ns2.bitecho.org")
-                                (let [tampered (assoc bob-desc "nickname" "failoverbob" "pubkey" (str "302a300506032b6570032100" (apply str (repeat 64 "0"))))
+                                (let [tampered (assoc bob-desc "nickname" "failoverbob" "pubkey" (str "302a300506032b6570032100" "0000000000000000000000000000000000000000000000000000000000000000"))
                                       resp-text (.stringify js/JSON (clj->js tampered))]
                                   (js/Promise.resolve #js {:ok true :status 200 :text (fn [] (js/Promise.resolve resp-text))}))
                                 (let [fo-pop (hub-identity/create-directory-pop
@@ -1155,8 +1156,8 @@
                                     "text" (str "msg-" bseq)}
                              explicit-ts? (assoc "timestamp_ms" 1750000000123))
                         st1 (if ts-arg
-                              (hub-dispatch/enqueue-actionable-events st0 [ev] ts-arg)
-                              (hub-dispatch/enqueue-actionable-events st0 [ev]))
+                              (hub-common/enqueue-actionable-events st0 [ev] ts-arg)
+                              (hub-common/enqueue-actionable-events st0 [ev]))
                         q-ev (first (:event-queue st1))
                         h-ev (first (:event-history st1))
                         q-ts (get q-ev "timestamp_ms")
@@ -1192,22 +1193,22 @@
           st0 (hub-pers/init-light-state id {})
           base-ts 1700000000000
           ;; Event 1: older than after-ts (high broadcast_seq so it specifically hits after-ts-filter)
-          st1 (hub-dispatch/enqueue-actionable-events
+          st1 (hub-common/enqueue-actionable-events
                st0
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 10 "text" "old"}]
                (- base-ts 500))
           ;; Event 2: newer than after-ts, wrong event type -> dropped by event-type-mismatch
-          st2 (hub-dispatch/enqueue-actionable-events
+          st2 (hub-common/enqueue-actionable-events
                st1
                [{"event" "message-received" "session_id" "s1" "seq" 1 "text" "dm"}]
                (+ base-ts 100))
           ;; Event 3: newer than after-ts, broadcast-received, broadcast_seq 2 < min_broadcast_seq 5 -> dropped by min-broadcast-seq-filter
-          st3 (hub-dispatch/enqueue-actionable-events
+          st3 (hub-common/enqueue-actionable-events
                st2
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 2 "text" "low-bseq"}]
                (+ base-ts 200))
           ;; Event 4: live matching broadcast-received (no explicit timestamp in raw event, stamped at enqueue time!)
-          st4 (hub-dispatch/enqueue-actionable-events
+          st4 (hub-common/enqueue-actionable-events
                st3
                [{"event" "broadcast-received" "subnet_id" "devnet.bitecho.org" "broadcast_seq" 5 "text" "live-match"}]
                (+ base-ts 300))

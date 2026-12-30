@@ -699,7 +699,7 @@
 
 (def ^:private net-uri "devnet.bitecho.org")
 
-(def ^:private gen-cid (apply str (repeat 64 "a")))
+(def ^:private gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 (defn- seed-bytes
   [n]
@@ -727,7 +727,7 @@
         res (pqc/mldsa65-keygen-deterministic (seed-bytes (+ 100 n)))
         _ (assert (:ok? res) (str "mldsa65-keygen failed: " res))
         raw-pk (:public-key res)
-        spki-hex (str principal/mldsa65-spki-prefix-hex (basalt/bytes->hex raw-pk))
+        spki-hex (str pqc/mldsa65-spki-prefix-hex (basalt/bytes->hex raw-pk))
         pid (:principal-id (principal/derive-principal-id :mldsa65 raw-pk))]
     {:public raw-pk
      :private (:private-key res)
@@ -787,8 +787,8 @@
                  [:rotated-agent valid-dac (assoc opts-base :expected-agent-pubkey (:pid agent-pqc) :rotation-registry rot-reg) true nil]
                  [:scope-allowed valid-dac (assoc opts-base :required-scope "anchor") true nil]
                  [:scope-denied valid-dac (assoc opts-base :required-scope "admin") false "dac-scope-not-permitted"]
-                 [:bad-id (assoc valid-dac :dac-id (apply str (repeat 64 "0"))) opts-base false "invalid-dac-id"]
-                 [:bad-sig (assoc valid-dac :signature (apply str (repeat 128 "0"))) opts-base false "invalid-dac-signature"]
+                 [:bad-id (assoc valid-dac :dac-id "0000000000000000000000000000000000000000000000000000000000000000") opts-base false "invalid-dac-id"]
+                 [:bad-sig (assoc valid-dac :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000") opts-base false "invalid-dac-signature"]
                  [:self-signed self-dac (assoc opts-base :expected-agent-pubkey (:spki-hex anchor)) false "invalid-dac-keys"]
                  [:malformed "not-a-map" opts-base false "malformed-dac"]]]
           (let [r-data (data/verify-dac dac opts)
@@ -868,7 +868,7 @@
         (is (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
                                               (make-state sdac) (mk-intent {:burn-fee -1})))))
         (is (= :invalid-holder-signature (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                                  (make-state sdac) (assoc (mk-intent {}) :sig (apply str (repeat 128 "0")))))))
+                                                  (make-state sdac) (assoc (mk-intent {}) :sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))))
         (is (:ok? (spend-dac/validate-and-apply-spend-dac-debit
                    (make-state sdac) (mk-intent {:amount 150 :burn-fee 50}))))
         (is (= :allowance-cap-exceeded (:error (spend-dac/validate-and-apply-spend-dac-debit
@@ -896,7 +896,7 @@
                              :amount 10000 :asset-id :ECHO :epoch 1
                              :meta {:entity-uri "bitecho.org/dev"}}))
         sign-spend (fn [{:keys [amount epoch nonce] :or {amount 500 epoch 10 nonce "n1"}}]
-                     (let [tuple (vault/dac-spend-signing-tuple
+                     (let [tuple (account/dac-spend-signing-tuple
                                   {:network-uri net-uri :network-genesis-cid gen-cid
                                    :dac-id "vd1" :vault-id "v1" :receiver (:spki-hex recip)
                                    :amount amount :epoch epoch :nonce nonce})
@@ -932,7 +932,7 @@
       ;; Precedence: unauthorized-dac-spend fires BEFORE epoch-cap-exceeded
       (is (= :unauthorized-dac-spend
              (:error (vault/spend-via-vault-dac base-state
-                                                (assoc (sign-spend {:amount 5000}) :signature (apply str (repeat 128 "0"))))))))))
+                                                (assoc (sign-spend {:amount 5000}) :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))))))))
 
 (deftest mixed-alias-quorum-deduplication-test
   (let [ed1 (ed-kp 30)
@@ -987,8 +987,8 @@
                            :new-signer {:signer-alg :mldsa65 :signer-pk (:public pqc1) :signer-sk (:private pqc1)}
                            :epoch 3}))
         rot-reg (:registry (principal/apply-rotation-binding (principal/init-rotation-registry) rot-rec))
-        m1 ["bitecho-subnet-merkle-witness-v1" "bitecho.org/dev" 10 (apply str (repeat 64 "1"))]
-        m2 ["bitecho-subnet-merkle-witness-v1" "bitecho.org/dev" 10 (apply str (repeat 64 "2"))]
+        m1 ["bitecho-subnet-merkle-witness-v1" "bitecho.org/dev" 10 "1111111111111111111111111111111111111111111111111111111111111111"]
+        m2 ["bitecho-subnet-merkle-witness-v1" "bitecho.org/dev" 10 "2222222222222222222222222222222222222222222222222222222222222222"]
         b1 (crypto/canonical-signing-bytes m1)
         b2 (crypto/canonical-signing-bytes m2)]
     (testing "Ed25519 raw & v1, ML-DSA-65 raw SPKI & v1, Hybrid, rotation-registry, require-pqc-identity?"

@@ -29,9 +29,9 @@
 (defn- sample-pid [hex-digit]
   (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-digit)))))
 
-(def ^:private cid-a (apply str (repeat 64 "a")))
-(def ^:private cid-A (apply str (repeat 64 "A")))
-(def ^:private cid-b (apply str (repeat 64 "b")))
+(def ^:private cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def ^:private cid-A "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+(def ^:private cid-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 (def ^:private p-payer (sample-pid "1"))
 (def ^:private p-op (sample-pid "2"))
 (def ^:private p-other-op (sample-pid "3"))
@@ -466,7 +466,7 @@
           mk-ptr (fn [cid seq-n] (data/sign-pointer sk {:pointer/subnet "bitecho.org/obs" :pointer/path "telemetry/ns1" :pointer/target cid :pointer/seq seq-n :pointer/leader-term 1 :pointer/authority pk}))
           c1 (make-chunk "snap-one")
           c2 (make-chunk "snap-two")
-          other-cid (apply str (repeat 64 "f"))
+          other-cid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
           s0 (kernel/seed-subnet-policies (kernel/init-kernel-state) {"bitecho.org/obs" {:path-acl [{:pattern "telemetry/*" :principal {:type :pubkey :pubkey pk}}] :retention-policy :retention/archive}})
           [s1 fx1] (kernel/step-one s0 {:op :storage/put :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1" :cid (:cid c1) :bytes (:bytes c1) :mode :full :leader-term 1 :seq 1 :pointer (mk-ptr (:cid c1) 1) :retention-policy :retention/archive})
           [s2 fx2] (kernel/step-one s1 {:op :storage/put :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1" :cid (:cid c2) :bytes (:bytes c2) :mode :full :leader-term 1 :seq 2 :pointer (mk-ptr (:cid c2) 2) :retention-policy :retention/archive})

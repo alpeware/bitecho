@@ -165,10 +165,10 @@
         cap-id-gen (gen/elements ["pin-1" "relay-1" "twin-1"])
         cap-type-gen (gen/elements [:storage/blob-pinning :relay/bandwidth :compute/twin])
         auth-gen (gen/elements ["aabbcc" "DDEEFF" test-pub-hex])
-        cid-gen (gen/elements [(apply str (repeat 64 "1"))
-                               (apply str (repeat 64 "2"))
-                               (apply str (repeat 64 "3"))
-                               (apply str (repeat 64 "4"))])
+        cid-gen (gen/elements ["1111111111111111111111111111111111111111111111111111111111111111"
+                               "2222222222222222222222222222222222222222222222222222222222222222"
+                               "3333333333333333333333333333333333333333333333333333333333333333"
+                               "4444444444444444444444444444444444444444444444444444444444444444"])
         cmd-gen (gen/one-of
                  [(gen/tuple (gen/return :publish-artifact)
                              subnet-gen art-path-gen (gen/choose 1 20) auth-gen cid-gen
@@ -290,7 +290,7 @@
     (let [{cap-path :path cap-ptr :pointer cap-blob :blob cap-cid :cid}
           (make-signed-cap "bitecho.org/dev" "pin-legacy" :storage/blob-pinning 25 5 3)
           art-ptr {:pointer/path "plans/legacy.md"
-                   :pointer/target (apply str (repeat 64 "a"))
+                   :pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                    :pointer/seq 7
                    :pointer/authority test-pub-hex}
           tomb-ptr {:pointer/path "plans/deleted.md"
@@ -298,7 +298,7 @@
                     :pointer/authority test-pub-hex
                     :pointer/tombstone? true}
           stor-ptr {:pointer/path "storage/alice/slot-a"
-                    :pointer/target (apply str (repeat 64 "b"))
+                    :pointer/target "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     :pointer/seq 2
                     :pointer/authority test-pub-hex}
           ;; Pre-BIP-034 legacy state with 4-map capability duplication & zero :read-index

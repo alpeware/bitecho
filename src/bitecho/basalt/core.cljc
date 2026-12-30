@@ -1,7 +1,6 @@
 (ns bitecho.basalt.core
   "Core logic for Basalt peer sampling protocol.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]))
 
@@ -10,7 +9,6 @@
 (declare extract-peers)
 
 ;; Re-export portable byte helpers for backward compatibility
-(def ^{:doc "Returns true if x is a raw byte array (byte[] on JVM, Uint8Array on JS)."} bytes? fressian/bytes?)
 (def ^{:doc "Converts a byte array / Uint8Array to a lowercase hex string."} bytes->hex fressian/bytes->hex)
 (def ^{:doc "Converts a hex string to a byte array / Uint8Array."} hex->bytes fressian/hex->bytes)
 
@@ -31,8 +29,8 @@
    Returns the 64-character lowercase hex string representation.
    Supports epoch-entropy and node-pubkey as either string or byte array."
   [epoch-entropy node-pubkey slot-idx]
-  (let [e-bytes (if (bytes? epoch-entropy) epoch-entropy (fressian/utf8->bytes (str epoch-entropy)))
-        p-bytes (if (bytes? node-pubkey) node-pubkey (fressian/utf8->bytes (str node-pubkey)))
+  (let [e-bytes (if (fressian/bytes? epoch-entropy) epoch-entropy (fressian/utf8->bytes (str epoch-entropy)))
+        p-bytes (if (fressian/bytes? node-pubkey) node-pubkey (fressian/utf8->bytes (str node-pubkey)))
         s-bytes (fressian/utf8->bytes (str slot-idx))
         input (fressian/concat-bytes (fressian/concat-bytes e-bytes p-bytes) s-bytes)]
     (bytes->hex (crypto/sha256 input))))
@@ -43,8 +41,8 @@
    and returns the hex string representation.
    Supports slot seed and peer-hash as either string or byte array."
   [seed peer-hash]
-  (let [seed-bytes (if (bytes? seed) seed (fressian/utf8->bytes (str seed)))
-        hash-bytes (if (bytes? peer-hash) peer-hash (fressian/utf8->bytes (str peer-hash)))
+  (let [seed-bytes (if (fressian/bytes? seed) seed (fressian/utf8->bytes (str seed)))
+        hash-bytes (if (fressian/bytes? peer-hash) peer-hash (fressian/utf8->bytes (str peer-hash)))
         input (fressian/concat-bytes seed-bytes hash-bytes)]
     (bytes->hex (crypto/sha256 input))))
 

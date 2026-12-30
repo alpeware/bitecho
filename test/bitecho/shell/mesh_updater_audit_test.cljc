@@ -229,14 +229,14 @@
                       target-cid (deploy/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 3 :light-node-cid target-cid :artifact-size-bytes total-sz})]
                   (if (= mode :mesh)
-                    (let [loop-res (loop [asm (deploy/init-mesh-chunk-assembly target-cid chunk-sz)
-                                          req (deploy/build-mesh-chunk-request target-cid 0 chunk-sz "c0")
+                    (let [loop-res (loop [asm (state-root/init-mesh-chunk-assembly target-cid chunk-sz)
+                                          req (state-root/build-mesh-chunk-request target-cid 0 chunk-sz "c0")
                                           idx 0]
-                                     (let [resp (deploy/serve-mesh-blob-chunk payload req)
+                                     (let [resp (state-root/serve-mesh-blob-chunk payload req)
                                            resp' (if (= idx corrupt-chunk-idx)
                                                    (update resp :bytes flip-byte-at flip-offset)
                                                    resp)
-                                           step (deploy/reduce-mesh-chunk-response asm resp')]
+                                           step (state-root/reduce-mesh-chunk-response asm resp')]
                                        (if (:done? step)
                                          step
                                          (recur (:state step) (:next-req step) (inc idx)))))]
@@ -599,7 +599,7 @@
              urls))))
 
   (testing "safe-blob-response-headers includes Accept-Ranges: bytes and optional Content-Range"
-    (let [cid (apply str (repeat 64 "a"))
+    (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           h200 (cc/safe-blob-response-headers {:cid cid :content-type "application/octet-stream" :content-length 1024})
           h206 (cc/safe-blob-response-headers {:cid cid :content-type "application/octet-stream" :content-length 256 :content-range "bytes 0-255/1024"})]
       (is (= "bytes" (get h200 "Accept-Ranges")))
@@ -758,7 +758,7 @@
          (with-redefs [dc-api/send! (fn [_node wire-bytes _ch-id]
                                       (let [req (fressian/decode-wire wire-bytes)
                                             _ (swap! sent-reqs conj req)
-                                            resp (deploy/serve-mesh-blob-chunk payload req)]
+                                            resp (state-root/serve-mesh-blob-chunk payload req)]
                                         (when-let [q (get-in @@rt-var [:peer-mesh-chunk-handlers (:req-id req)])]
                                           (.offer ^java.util.concurrent.LinkedBlockingQueue q resp))))]
            (let [res (mesh-shell/fetch-mesh-chunks-from-peers!
@@ -911,7 +911,7 @@
                            {:node-id :node-1
                             :artifact-role role
                             :current-version "0.24.0"
-                            :current-cid (apply str (repeat 64 "a"))
+                            :current-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                             :pointer-url "https://bitecho.org/config/devnet/active.edn"
                             :force-http? force-http?
                             :prefer-manifest-first? prefer-manifest?
@@ -943,7 +943,7 @@
                  etag (gen/elements [nil "\"etag-1\"" "W/\"etag-2\""])]
                 (let [end (+ start (dec chunk-len))
                       total (+ end 1 extra-tail)
-                      cid (apply str (repeat 64 "b"))
+                      cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                       bs (fressian/utf8->bytes "chunk-data")
                       url (str "https://bitecho.org/artifact/v1/blob/" cid)
                       ;; 1. 206 valid Content-Range
@@ -1011,7 +1011,7 @@
           ptr-url "https://bitecho.org/config/devnet/active.edn"
           crl-url "https://bitecho.org/config/devnet/deploy-crl.edn"
           signed-ptr (make-signed-ptr auth-kp {:seq 7 :target-version "0.24.7"
-                                               :light-node-cid (apply str (repeat 64 "c"))})
+                                               :light-node-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"})
           p-ok (state-root/classify-updater-pointer-response
                 {:res {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str signed-ptr))}
                  :pointer-url ptr-url
@@ -1057,7 +1057,7 @@
           log (atom [])
           staged (atom nil)
           rec! (fn [& xs] (swap! log conj (vec xs)))
-          cid (apply str (repeat 64 "d"))
+          cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
           bs (fressian/utf8->bytes "hello-bundle")
           io-map {:pointer-url "https://bitecho.org/config/devnet/active.edn"
                   :trusted-deploy-authorities #{}

@@ -13,8 +13,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
-            [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.java.io :as io])
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.file AtomicMoveNotSupportedException Files Paths StandardCopyOption StandardOpenOption]
@@ -80,7 +79,7 @@
   "Loads, decodes, and sanitizes a canonical Fressian `state.fressian` file from disk.
    Returns nil when `state-file` is nil/blank or absent, or throws if forbidden secret keys are present."
   [state-file]
-  (when (and (string? state-file) (not (str/blank? state-file)))
+  (when (schema/non-blank-str? state-file)
     (let [f (io/file state-file)]
       (when (.exists f)
         (let [decoded (fressian/decode-canonical (Files/readAllBytes (.toPath f)))
@@ -114,7 +113,7 @@
     (let [st @jvm-atom
           state-file (:state-file st)
           allow-mem? (boolean (:allow-memory-only? st))
-          has-path? (and (string? state-file) (not (str/blank? state-file)))
+          has-path? (schema/non-blank-str? state-file)
           san (runtime/sanitize-persist-durable (:durable fx))
           fail! #(enqueue-events! [{:op :persist/failed :ingress :shell :generation (:gen fx) :seq (:seq fx) :error %}])]
       (cond

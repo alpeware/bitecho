@@ -381,7 +381,7 @@
     (let [st-on (hub-ops/enable-peer-devops-admin-policy {:peer-rpc-state (peer-rpc/init-peer-rpc-server-state)} true)
           st-off (hub-ops/enable-peer-devops-admin-policy st-on false)
           prov (pqc/default-mldsa65-provider)
-          gen-cid (apply str (repeat 64 "b"))
+          gen-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           net-uri "bitecho://devnet"
           issuer-03 (mk-dsa "hh4a-issuer-03")
           caller-03 (mk-dsa "hh4a-caller-03")
@@ -432,7 +432,7 @@
       (let [stdout-of (fn [[_ fx]] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %))) (:event %)) fx))]
         (is (some #(= "peer-rpc-exec-request" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session base-st "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub}))))
         (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-uri "bitecho://wrong-net") "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub}))))
-        (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-genesis-cid (apply str (repeat 64 "d"))) "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub})))))
+        (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-genesis-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd") "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub})))))
       (doseq [[rid k] [["req-w1-1" "grant"] ["req-w1-2" "grant_v1"]]]
         (hub-ops/exec-peer-rpc-send {:sessions {"sess-w1" {:state "open" :peer pk-peer2}}} {"session_id" "sess-w1" "op" "devops/service-status" "now_ms" 1000000 "req_id" rid k dummy-grant} nil send-opts))
       (is (= [dummy-grant dummy-grant] (mapv #(:grant (peer-rpc/decode-peer-rpc-v2-bytes (fressian/hex->bytes %))) @captured)))))

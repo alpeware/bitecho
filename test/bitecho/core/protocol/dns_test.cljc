@@ -26,7 +26,7 @@
 
 (defn- make-unified-a-pointer-state
   [relative ip4]
-  (let [cid (apply str (repeat 64 "a"))
+  (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         path (str "dns/A/" relative)
         blob-bytes (fressian/encode-canonical {:records [ip4] :ttl 90})
         ptr {:pointer/subnet "bitecho.org/infra"

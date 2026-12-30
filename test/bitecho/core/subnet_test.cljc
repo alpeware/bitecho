@@ -138,7 +138,7 @@
           genesis-cid (subnet/policy-cid infra-base)
           infra-policy (assoc infra-base :subnet/genesis-policy-cid genesis-cid)
           ;; Tampered genesis CID rejected fail-closed!
-          bad-init (subnet/init-subnet-instance (assoc infra-policy :subnet/genesis-policy-cid (apply str (repeat 64 "f"))) {:now-ms 1000})
+          bad-init (subnet/init-subnet-instance (assoc infra-policy :subnet/genesis-policy-cid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") {:now-ms 1000})
           good-init (subnet/init-subnet-instance infra-policy {:node-id ns1-pub
                                                                :all-nodes #{ns1-pub ns2-pub ns3-pub}
                                                                :now-ms 1000})
@@ -254,7 +254,7 @@
           hs-bundle (subnet/sign-home-set-pointer (:private agent-kp) agent-pub ["node1" "node2" "node3"]
                                                   {:subnet "global" :seq 1 :price 10 :epoch 5})
           v-hs (subnet/verify-home-set-pointer (:pointer hs-bundle) (:blob hs-bundle))
-          forged-pop (assoc pop :pop-signature (apply str (repeat 128 "0")))
+          forged-pop (assoc pop :pop-signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
           forged-dir (subnet/sign-directory-pointer (:private dir-kp) dir-pub forged-pop
                                                     {:subnet "global" :seq 2 :issued-epoch 10 :expires-epoch 200})
           ;; 5. Multi-subnet multiplexer routing to unified Subnet instance
@@ -573,7 +573,7 @@
 
   (testing "verify-fetched-artifact-pointer validates Ed25519 signature, subnet, and path fail-closed"
     (let [kp (d58-make-test-kp)
-          cid (apply str (repeat 64 "a"))
+          cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           ptr (d58-make-signed-ptr kp "bitecho.org/dev" "patches/v1.patch" cid 1)]
       (is (true? (:ok? (core-infra/verify-fetched-artifact-pointer ptr "bitecho.org/dev" "/patches/v1.patch"))))
       (is (false? (:ok? (core-infra/verify-fetched-artifact-pointer (assoc ptr :pointer/sig "0000") "bitecho.org/dev" "patches/v1.patch"))))

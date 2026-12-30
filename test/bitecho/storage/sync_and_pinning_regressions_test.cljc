@@ -26,6 +26,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.server-ctx :as server-ctx]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
@@ -781,7 +782,7 @@
                     flag-mode (gen/elements [:default :sync-true :sync-false :local-only :no-sync :local-only-and-sync])
                     key-style (gen/elements [:string-snake :string-kebab :keyword])]
                    (let [st {:subnet-id "bitecho.org/dev"}
-                         cid (apply str (repeat 64 "a"))
+                         cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                          base-cmd (case target-kind
                                     :cid-only {"cid" cid}
                                     :both {"cid" cid "path" "docs/a.md"}
@@ -842,7 +843,7 @@
                          ok-res (hub-storage/extract-verified-remote-pointer-seq ptr sub (str "/" path))
                          seq0-res (hub-storage/extract-verified-remote-pointer-seq (:pointer (make-signed-artifact pub sub path 0 "payload-0")) sub path)
                          unsigned-res (hub-storage/extract-verified-remote-pointer-seq {"path" path "subnet" sub "seq" 999} sub path)
-                         tampered-sig (hub-storage/extract-verified-remote-pointer-seq (assoc ptr :pointer/sig (apply str (repeat 128 "0"))) sub path)
+                         tampered-sig (hub-storage/extract-verified-remote-pointer-seq (assoc ptr :pointer/sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000") sub path)
                          tampered-seq (hub-storage/extract-verified-remote-pointer-seq (assoc ptr :pointer/seq (inc seq-n)) sub path)
                          wrong-sub (hub-storage/extract-verified-remote-pointer-seq ptr "bitecho.org/other" path)
                          wrong-path (hub-storage/extract-verified-remote-pointer-seq ptr sub "plans/other.edn")
@@ -929,8 +930,8 @@
     (let [flags (set cli/known-command-flags)]
       (is (contains? flags "--no-sync"))
       (is (contains? flags "--local-only"))
-      (is (contains? cli/ctl-allowed-flags-set "--no-sync"))
-      (is (contains? cli/ctl-allowed-flags-set "--local-only")))
+      (is (contains? schema/ctl-allowed-flags-set "--no-sync"))
+      (is (contains? schema/ctl-allowed-flags-set "--local-only")))
     (doseq [verb ["artifact-get" "get"]]
       (let [v-no-sync (cli/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--no-sync"])
             v-local (cli/validate-ctl-flags verb [] ["--subnet-id" "bitecho.org/dev" "--path" "docs/a.md" "--local-only"])
@@ -1944,10 +1945,10 @@
         v1-gossip {:agent-pubkey ed-spki
                    :event {:type :receive-gossip :subnet-id "bitecho.org/welcome-01"
                            :message {:payload (hub-common/freeze-payload {:type :broadcast :from ed-spki :seq 1})}}
-                   :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}
+                   :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}
         v1-unicast {:agent-pubkey ed-spki
                     :event {:type :receive-offer-header :session-id "s-w45-u1" :seq 1}
-                    :signature (basalt/hex->bytes (apply str (repeat 128 "0")))}]
+                    :signature (basalt/hex->bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")}]
 
     (testing "Gate G-A: Light-node wire_ingress & Browser unconditionally reject :v 1 gossip and unicast with :env2-v1-wire-retired"
       (let [st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"

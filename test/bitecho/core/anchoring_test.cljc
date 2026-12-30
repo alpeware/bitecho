@@ -137,11 +137,11 @@
              (every? (fn [p]
                        (let [proof (data/generate-merkle-proof inst sid p)
                              v-ok (data/verify-merkle-proof proof root)
-                             bad-leaf-hash (assoc proof :leaf-hash (apply str (repeat 64 "0")))
+                             bad-leaf-hash (assoc proof :leaf-hash "0000000000000000000000000000000000000000000000000000000000000000")
                              v-bad-leaf (data/verify-merkle-proof bad-leaf-hash root)
-                             bad-root (assoc proof :root (apply str (repeat 64 "f")))
+                             bad-root (assoc proof :root "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
                              v-bad-root (data/verify-merkle-proof bad-root root)
-                             tampered-ptr (assoc-in proof [:pointer :pointer/target] (apply str (repeat 64 "a")))
+                             tampered-ptr (assoc-in proof [:pointer :pointer/target] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                              v-bad-ptr (data/verify-merkle-proof tampered-ptr root)]
                          (and (:ok? v-ok)
                               (= root (:root v-ok))
@@ -227,7 +227,7 @@
                                                                              :parent-subnet parent-sid
                                                                              :child-epoch (+ ep2 5)
                                                                              :anchor-seq 4
-                                                                             :prev-anchor-cid (apply str (repeat 64 "0"))))
+                                                                             :prev-anchor-cid "0000000000000000000000000000000000000000000000000000000000000000"))
                  res-bad-prev-blob (subnet/reduce-subnet (:state res-p-ptr2) {:type :put-blob :blob (:blob anc-bad-prev) :sender pub-child1})
                  res-bad-prev-ptr (subnet/reduce-subnet (:state res-bad-prev-blob) {:type :publish-pointer :pointer (:pointer anc-bad-prev) :sender pub-child1})]
              (and (:applied? res-p-ptr1)
@@ -316,8 +316,8 @@
 (deftest test-merkle-cross-runtime-golden-vectors
   (testing "Exact RFC 6962 64-hex SHA-256 Merkle empty-root and branch-hash golden vectors across JVM and Node/CLJS"
     (let [empty-root (data/merkle-empty-root "chat/simon-nexus-axiom")
-          branch-hash (data/merkle-branch-hash (apply str (repeat 64 "a"))
-                                               (apply str (repeat 64 "b")))]
+          branch-hash (data/merkle-branch-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                               "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]
       (is (= "a66d6f365a138370bf7a176e06d090b963674664d36313f42bf20688639b3645" empty-root)
           "Deterministic empty-root matches cross-runtime golden vector")
       (is (= "20c736e1902498770d01fc85f51684e09658b641c586a4fdb7ef26d0361e8fca" branch-hash)
@@ -391,7 +391,7 @@
           parent-inst (:instance (subnet/init-subnet-instance parent-policy))
           child-inst (:instance (subnet/init-subnet-instance child-policy))
           parent-ctx (subnet/pointer-verify-ctx parent-inst pub-parent 1000)
-          bogus-prev-cid (apply str (repeat 64 "f"))
+          bogus-prev-cid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
           anc (subnet/build-subnet-anchor child-inst {:authority-privkey (:private kp-parent)
                                                       :authority-pubkey pub-parent
                                                       :parent-subnet parent-sid
@@ -407,8 +407,8 @@
   (testing "LOW-4: data/verify-pointer on :anchor pointer returns {:ok? false :error :missing-anchor-blob} when blob missing"
     (let [kp (crypto/generate-keypair)
           pub (basalt/bytes->hex (:public kp))
-          target-cid (apply str (repeat 64 "a"))
-          dummy-mroot (apply str (repeat 64 "b"))
+          target-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          dummy-mroot "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           proof {:proof/type :anchor
                  :child-subnet "child-sub"
                  :merkle-root dummy-mroot

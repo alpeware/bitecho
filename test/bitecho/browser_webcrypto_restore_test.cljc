@@ -19,7 +19,7 @@
   (let [verbs ["transfer" "offer" "broadcast" "send" "spend-dac-spend" "vault-create" "close"]
         tiers [:ephemeral-readonly-orphaned "ephemeral-readonly-orphaned"
                :webcrypto-non-extractable :webauthn-locked :ephemeral-memory]
-        pk (apply str (repeat 64 "a"))]
+        pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
     (prop/for-all [verb (gen/elements verbs)
                    tier (gen/elements tiers)]
                   (let [st (hub-pers/init-light-state {:pubkey-hex pk :keystore-security-tier tier} {})

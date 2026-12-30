@@ -6,7 +6,6 @@
 
    Strictly additive pure `.cljc` portable across JVM and ClojureScript (Node/Browser).
    Zero enforcement flip, zero side effects."
-  (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
@@ -18,8 +17,6 @@
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
-
-(def ^:private bytes? fressian/bytes?)
 
 ;; =============================================================================
 ;; 1. Constants, Identity Normalization & Policy Validation (BIP B §2–§3, T-ENC-3)
@@ -100,11 +97,11 @@
 (defn normalize-subnet-id
   "Normalizes a subnet ID string by trimming and lowercasing."
   [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (schema/non-blank-str? s)
     (str/lower-case (str/trim s))))
 
 (defn- normalize-hex-id [s]
-  (when (and (string? s) (not (str/blank? s)))
+  (when (schema/non-blank-str? s)
     (str/lower-case (str/trim s))))
 
 (defn- valid-even-hex? [s]
@@ -129,7 +126,7 @@
   [pk]
   (let [raw-s (cond
                 (string? pk) (str/lower-case (str/trim pk))
-                (bytes? pk) (str/lower-case (basalt/bytes->hex pk))
+                (fressian/bytes? pk) (str/lower-case (basalt/bytes->hex pk))
                 :else nil)]
     (when (string? raw-s)
       (cond
@@ -167,11 +164,11 @@
   "Extracts raw 32-byte X25519 public key from 32 B raw, 44 B SPKI DER, or hex."
   [pk]
   (let [bs (cond
-             (bytes? pk) pk
+             (fressian/bytes? pk) pk
              (valid-even-hex? pk) (try (basalt/hex->bytes (str/lower-case (str/trim pk)))
                                        (catch #?(:clj Exception :cljs :default) _ nil))
              :else nil)]
-    (if-not (bytes? bs)
+    (if-not (fressian/bytes? bs)
       (fx/fail-diag :invalid-kem-keys {:field :x25519-pub})
       (let [n (fressian/count-bytes bs)]
         (cond
@@ -189,11 +186,11 @@
   "Extracts raw 1,184-byte ML-KEM-768 encapsulation key from 1,184 B raw, 1,206 B SPKI DER, or hex."
   [ek]
   (let [bs (cond
-             (bytes? ek) ek
+             (fressian/bytes? ek) ek
              (valid-even-hex? ek) (try (basalt/hex->bytes (str/lower-case (str/trim ek)))
                                        (catch #?(:clj Exception :cljs :default) _ nil))
              :else nil)]
-    (if-not (bytes? bs)
+    (if-not (fressian/bytes? bs)
       (fx/fail-diag :pqc-kem-invalid-key {:field :mlkem768-ek})
       (let [n (fressian/count-bytes bs)]
         (cond
@@ -430,8 +427,8 @@
      :cljs (aset bs idx (bit-and 0xff v))))
 
 (defn- bytes-equal? [a b]
-  (and (bytes? a)
-       (bytes? b)
+  (and (fressian/bytes? a)
+       (fressian/bytes? b)
        (= (fressian/count-bytes a) (fressian/count-bytes b))
        (let [n (fressian/count-bytes a)]
          (loop [i 0]
@@ -455,7 +452,7 @@
   "Frames `raw-bytes` as `u32-be(len) || raw-bytes || 0x00...` to the BIP B §4.2 bucket size.
    Returns `{:ok? true :padded <bytes>}` or fail-closed `{:ok? false :error :encrypted-broadcast-too-large}`."
   [raw-bytes]
-  (if-not (and (bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
+  (if-not (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
     (fx/fail-diag :invalid-plaintext)
     (let [raw-len (fressian/count-bytes raw-bytes)
           framed-len (+ 4 raw-len)
@@ -475,7 +472,7 @@
   "Fail-closed unpadding: verifies `padded-len >= 4`, `0 < u32_len <= padded-len - 4`,
    and every trailing padding byte equals `0x00`."
   [padded-bytes]
-  (if-not (and (bytes? padded-bytes) (>= (fressian/count-bytes padded-bytes) 4))
+  (if-not (and (fressian/bytes? padded-bytes) (>= (fressian/count-bytes padded-bytes) 4))
     (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-padding-length})
     (let [total (fressian/count-bytes padded-bytes)
           raw-len (+ (bit-shift-left (fressian/byte-at padded-bytes 0) 24)
@@ -535,7 +532,7 @@
                  (str/trim (str ct-hex)))
         ct-bytes (when ct-str
                    (try (basalt/hex->bytes ct-str) (catch #?(:clj Exception :cljs :default) _ nil)))
-        ct-hash (when (bytes? ct-bytes) (str/lower-case (basalt/bytes->hex (crypto/sha256 ct-bytes))))
+        ct-hash (when (fressian/bytes? ct-bytes) (str/lower-case (basalt/bytes->hex (crypto/sha256 ct-bytes))))
         dac (safe-get envelope :dac)
         dac-id (when (map? dac)
                  (or (safe-get dac :dac-id) (safe-get dac "dac_id") (safe-get dac "dac-id") ""))]
@@ -636,7 +633,7 @@
                      norm-sender64 (when (:ok? ed-res) (str/lower-case (basalt/bytes->hex (:bytes ed-res))))
                      sig-hex (normalize-hex-id (safe-get envelope :signature))
                      sig-bytes (when (valid-even-hex? sig-hex) (basalt/hex->bytes sig-hex))
-                     ed-ok? (and (:ok? ed-res) (bytes? sig-bytes)
+                     ed-ok? (and (:ok? ed-res) (fressian/bytes? sig-bytes)
                                  (crypto/verify-canonical (:bytes ed-res) tuple sig-bytes))
                      raw-dsa-pk (normalize-hex-id (safe-get envelope :mldsa65-pk))
                      dsa-strip (when raw-dsa-pk (principal/strip-mldsa65-spki raw-dsa-pk))
@@ -655,7 +652,7 @@
                                    (crypto/verify (:bytes ed-res)
                                                   (pqc/mldsa65-pk-binding-bytes norm-sender64 raw-dsa-pk)
                                                   (basalt/hex->bytes pk-sig-hex)))
-                     dsa-res (when (and bind-ok? (not pin-mismatch?) (bytes? dsa-sig-bytes))
+                     dsa-res (when (and bind-ok? (not pin-mismatch?) (fressian/bytes? dsa-sig-bytes))
                                (pqc/mldsa65-verify dsa-prov (:bytes dsa-strip) canon-bytes dsa-sig-bytes))]
                  (cond
                    pin-mismatch? (fx/fail-diag :pqc-mldsa65-pk-mismatch)
@@ -666,7 +663,7 @@
                (let [ed-res (principal/strip-ed25519-spki raw-sender)
                      sig-hex (normalize-hex-id (safe-get envelope :signature))
                      sig-bytes (when (valid-even-hex? sig-hex) (basalt/hex->bytes sig-hex))]
-                 (if (and (:ok? ed-res) (bytes? sig-bytes)
+                 (if (and (:ok? ed-res) (fressian/bytes? sig-bytes)
                           (crypto/verify-canonical (:bytes ed-res) tuple sig-bytes))
                    {:ok? true :sig-alg :ed25519}
                    (fx/fail-diag :broadcast-sig-invalid)))
@@ -760,9 +757,9 @@
           (not (contains? supported-envelope-sig-algs eff-alg)) (fx/fail-diag :pqc-unsupported-sig-alg {:sig-alg sig-alg})
           (and (or require-pqc? echp-sender?) (not (contains? pqc-envelope-sig-algs eff-alg)))
           (fx/fail-diag :pqc-sig-required {:sig-alg eff-alg})
-          (not (and (bytes? epoch-master-key) (= 32 (fressian/count-bytes epoch-master-key))))
+          (not (and (fressian/bytes? epoch-master-key) (= 32 (fressian/count-bytes epoch-master-key))))
           (fx/fail-diag :invalid-epoch-master-key)
-          (and (some? msg-salt) (not (and (bytes? msg-salt) (= 16 (fressian/count-bytes msg-salt)))))
+          (and (some? msg-salt) (not (and (fressian/bytes? msg-salt) (= 16 (fressian/count-bytes msg-salt)))))
           (fx/fail-diag :invalid-msg-salt)
           (not (string? text)) (fx/fail-diag :invalid-plaintext)
           :else
@@ -861,7 +858,7 @@
                       {:ok? true
                        :envelope (assoc base-env
                                         :principal-proof (:proof pr)
-                                        :signature (or (when (bytes? (safe-get (:proof pr) :sig))
+                                        :signature (or (when (fressian/bytes? (safe-get (:proof pr) :sig))
                                                          (str/lower-case (basalt/bytes->hex (safe-get (:proof pr) :sig))))
                                                        (when (string? (safe-get (:proof pr) :sig))
                                                          (str/lower-case (safe-get (:proof pr) :sig)))
@@ -871,7 +868,7 @@
                   (let [ed-strip (principal/strip-ed25519-spki norm-sender)
                         norm64 (when (:ok? ed-strip) (str/lower-case (basalt/bytes->hex (:bytes ed-strip))))
                         raw-dsa-pk (when mldsa65-pk
-                                     (normalize-hex-id (if (bytes? mldsa65-pk)
+                                     (normalize-hex-id (if (fressian/bytes? mldsa65-pk)
                                                          (basalt/bytes->hex mldsa65-pk)
                                                          mldsa65-pk)))
                         dsa-strip (when raw-dsa-pk (principal/strip-mldsa65-spki raw-dsa-pk))
@@ -971,17 +968,17 @@
               (let [ep-k (long raw-ep)
                     seq-n (long raw-seq)
                     mk (or epoch-master-key (when (fn? key-resolver) (key-resolver norm-sub ep-k)))]
-                (if-not (and (bytes? mk) (= 32 (fressian/count-bytes mk)))
+                (if-not (and (fressian/bytes? mk) (= 32 (fressian/count-bytes mk)))
                   (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key})
                   (let [salt-bytes (try (basalt/hex->bytes salt-hex) (catch #?(:clj Exception :cljs :default) _ nil))
                         ct-bytes (try (basalt/hex->bytes ct-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
-                    (if-not (and (bytes? salt-bytes) (= 16 (fressian/count-bytes salt-bytes)) (bytes? ct-bytes))
+                    (if-not (and (fressian/bytes? salt-bytes) (= 16 (fressian/count-bytes salt-bytes)) (fressian/bytes? ct-bytes))
                       (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-hex-encoding})
                       (let [sender-key (derive-sender-epoch-key mk norm-sub norm-sender ep-k)
                             {:keys [msg-key msg-nonce]} (derive-message-key-and-nonce sender-key salt-bytes norm-suite seq-n)
                             aad (canonical-aad-bytes norm-sub ep-k norm-sender seq-n salt-hex norm-suite)
                             padded (aead-open norm-suite msg-key msg-nonce ct-bytes aad)]
-                        (if-not (bytes? padded)
+                        (if-not (fressian/bytes? padded)
                           (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :aead-auth-failed})
                           (let [unpad (unpad-plaintext-bytes padded)]
                             (if-not (:ok? unpad)
@@ -1295,7 +1292,7 @@
                              (let [ed-res (principal/strip-ed25519-spki nid)
                                    sig-b (try (basalt/hex->bytes (str/trim sig))
                                               (catch #?(:clj Exception :cljs :default) _ nil))]
-                               (if (and (:ok? ed-res) (bytes? sig-b)
+                               (if (and (:ok? ed-res) (fressian/bytes? sig-b)
                                         (crypto/verify-canonical (:bytes ed-res) tuple sig-b))
                                  (update acc :valid conj nid)
                                  acc)))
@@ -1377,7 +1374,7 @@
                (not issued-valid?) (< issued-n 0)
                (not prev-valid?))
            (fx/fail-diag :keybox-seal-failed {:detail :invalid-manifest-fields})
-           (not (and (bytes? epoch-master-key) (= 32 (fressian/count-bytes epoch-master-key))))
+           (not (and (fressian/bytes? epoch-master-key) (= 32 (fressian/count-bytes epoch-master-key))))
            (fx/fail-diag :invalid-epoch-master-key)
            (or (not (coll? members)) (empty? members)) (fx/fail-diag :empty-keybox-members)
            :else
@@ -1504,7 +1501,7 @@
                                  w-nonce (fressian/slice-bytes kn 32 44)
                                  aad (keybox-aad-bytes norm-sub ep-k norm-m)
                                  mk (sealed/chacha-poly-open w-key w-nonce ct aad)]
-                             (if (and (bytes? mk) (= 32 (fressian/count-bytes mk)))
+                             (if (and (fressian/bytes? mk) (= 32 (fressian/count-bytes mk)))
                                {:ok? true
                                 :epoch-master-key mk
                                 :key-epoch ep-k
@@ -1546,7 +1543,7 @@
                        (str/trim (str raw-ct)))
               ct-bytes (when ct-str
                          (try (basalt/hex->bytes ct-str) (catch #?(:clj Exception :cljs :default) _ nil)))
-              ct-hash (if (bytes? ct-bytes)
+              ct-hash (if (fressian/bytes? ct-bytes)
                         (str/lower-case (basalt/bytes->hex (crypto/sha256 ct-bytes)))
                         (str raw-ct))
               k [norm-sender seq-n ct-hash]
@@ -1681,12 +1678,12 @@
       (= 64 (count s)) (when (re-matches #"[0-9a-f]{64}" s)
                          (str principal/ed25519-spki-prefix-hex s))
       (= (* 2 pqc/mldsa65-spki-pk-bytes) (count s))
-      (when (and (str/starts-with? s principal/mldsa65-spki-prefix-hex)
+      (when (and (str/starts-with? s pqc/mldsa65-spki-prefix-hex)
                  (re-matches #"[0-9a-f]+" s))
         s)
       (= (* 2 pqc/mldsa65-pk-bytes) (count s))
       (when (re-matches #"[0-9a-f]+" s)
-        (str principal/mldsa65-spki-prefix-hex s))
+        (str pqc/mldsa65-spki-prefix-hex s))
       :else nil)))
 
 (defn- verify-archival-tuple-sig
@@ -1923,7 +1920,7 @@
              (< ep-k min-ep)
              (fx/fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
 
-             (not (and (map? entry) (bytes? (safe-get entry :epoch-master-key))))
+             (not (and (map? entry) (fressian/bytes? (safe-get entry :epoch-master-key))))
              (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key :subnet-id norm-sub :key-epoch ep-k})
 
              :else
@@ -1992,7 +1989,7 @@
                          arch-sub (when (map? arch-map) (safe-get arch-map norm-sub))
                          entry (when (map? arch-sub) (safe-get arch-sub ep-k))
                          mk (when (map? entry) (safe-get entry :epoch-master-key))]
-                     (if (and (bytes? mk) (= 32 (fressian/count-bytes mk)))
+                     (if (and (fressian/bytes? mk) (= 32 (fressian/count-bytes mk)))
                        {:ok? true
                         :epoch-master-key mk
                         :archival? true

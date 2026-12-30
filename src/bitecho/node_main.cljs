@@ -4378,8 +4378,7 @@
             self-pk (or (:provider-principal gw) (:pubkey core-st))
             peer (get cmd-map "peer")
             sub-filter (get cmd-map "subnet_id")
-            remote-peer? (and (string? peer)
-                              (not (str/blank? peer))
+            remote-peer? (and (schema/non-blank-str? peer)
                               (not= (str/lower-case (str/trim peer))
                                     (str/lower-case (str/trim (str (or self-pk ""))))))
             cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))]
@@ -4941,6 +4940,7 @@
                                          :state-file state-file :opts opts
                                          :handle-cmd-fn hub-dispatch/handle-command
                                          :build-cmd-opts-fn ln-shared/build-cmd-opts
+                                         :step-atom-pair! rt-adapter/step-atom-pair!
                                          :send-routed! ln-shared/send-routed-envelopes!
                                          :p2p-peers-atom (cursor runtime-atom [:p2p :peers])
                                          :ingress-peers-atom (cursor runtime-atom [:p2p :ingress])

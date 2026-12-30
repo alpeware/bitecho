@@ -21,10 +21,10 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.main :as main]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.acme :as acme-shell]
             [bitecho.shell.dns :as dns-shell]
             [bitecho.shell.http :as http-shell]
-            [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.smtp :as smtp-shell]
             [bitecho.shell.upnp :as upnp]
@@ -97,7 +97,7 @@
 (defspec ^{:doc "Property: Single-authority generation-tagged shell reducer ignores stale callbacks with counted :diagnose and records every drop/failure"}
   prop-shell-lifecycle-single-authority-and-stale-generation 60
   (prop/for-all [cmds (gen/vector gen-shell-cmd 5 30)]
-                (let [s0 (infra/init-shell-state :test-shell)
+                (let [s0 (core-infra/init-shell-state :test-shell)
                       final (reduce
                              (fn [{:keys [st ok?]} cmd]
                                (let [cur-gen (:generation st)
@@ -115,7 +115,7 @@
                                                    :error (:error cmd)}
                                           :stop {:type :stop}
                                           :drop {:type :drop :reason (:reason cmd)})
-                                     [st' effects] (infra/transition-shell st ev)
+                                     [st' effects] (core-infra/transition-shell st ev)
                                      stale-ev? (and (contains? #{:started :failed} (:type ev))
                                                     (< (long (:generation ev)) (long cur-gen)))
                                      step-ok? (cond
@@ -230,8 +230,8 @@
           (infra/tick-runtime! rt1 1200)
           (is (seq @leader-events) "Leader election callback fired")
           ;; 2. :eager-push-blob + :replicate-pointer from ns1 -> ns2, plus :fetch-blob disk hydration on cold RAM miss
-          (let [b1 (data/make-blob (fressian/utf8->bytes (apply str (repeat 40 "A"))) "text/html; charset=utf-8")
-                b2 (data/make-blob (fressian/utf8->bytes (apply str (repeat 40 "B"))) "text/plain; charset=utf-8")
+          (let [b1 (data/make-blob (fressian/utf8->bytes "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") "text/html; charset=utf-8")
+                b2 (data/make-blob (fressian/utf8->bytes "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB") "text/plain; charset=utf-8")
                 pub1 (infra/publish-blob-and-pointer! rt1
                                                       {:blob b1
                                                        :path "web/index.html"
@@ -245,7 +245,7 @@
                 replicated-on-ns2 (infra/resolve-path-blob! rt2 "web/index.html" 1500)]
             (is (:applied? pub1))
             (is (:ok? hydrated) ":fetch-blob hydrated cold pinned Blob from blob-fs on disk")
-            (is (= (apply str (repeat 40 "A")) (fressian/bytes->utf8 (get-in hydrated [:blob :blob/bytes]))))
+            (is (= "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" (fressian/bytes->utf8 (get-in hydrated [:blob :blob/bytes]))))
             (is (:ok? replicated-on-ns2) ":eager-push-blob + :replicate-pointer replicated to ns2")
             (is (= (:blob/cid b1) (get-in replicated-on-ns2 [:blob :blob/cid]))))
           ;; 3. :policy-updated via Cold Root Key
@@ -1363,7 +1363,7 @@
                                :cert-pem cert-pem
                                :key-pem key-pem
                                :fingerprint raw-fp}))]
-          (is (= (identity/normalize-fingerprint raw-fp) (:fingerprint cw1) (:fingerprint cw2))
+          (is (= (env2/normalize-fingerprint raw-fp) (:fingerprint cw1) (:fingerprint cw2))
               "B1: clj-web DTLS fingerprint preserved across cutover & reload")
           (is (= legacy-ice (:ice-creds cw1) (:ice-creds cw2))
               "B1: clj-web :ice-creds preserved across cutover & reload")

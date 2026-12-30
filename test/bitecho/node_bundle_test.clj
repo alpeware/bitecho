@@ -6,8 +6,9 @@
      emits {\"event\":\"p2p-connected\",\"session_id\":sid,\"peer\":...,\"transport\":\"udp\",\"zero_burn\":true}."
   (:require [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.shell.identity :as identity]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
@@ -73,7 +74,7 @@
                    :port port
                    :ufrag (get-in id-node [:ice-creds :ufrag])
                    :pwd (get-in id-node [:ice-creds :pwd])
-                   :fingerprint (identity/normalize-fingerprint (:fingerprint id-node))}
+                   :fingerprint (env2/normalize-fingerprint (:fingerprint id-node))}
               callbacks {:on-open (fn [evt]
                                     (let [cid (or (:channel-id evt) (:stream-id evt) 0)]
                                       (reset! cid-atom cid)
@@ -84,7 +85,7 @@
           (api/start! client-node sdp callbacks)
           (is (= true (deref open-prom 5000 :timeout)) "Client connected to Node daemon via UDP")
           (let [bind-env (env2-h/wrap-v2
-                          (light-shell/build-p2p-link-bind-envelope (:pubkey-hex id-client) (:privkey-bytes id-client) sid)
+                          (hub-msg/build-p2p-link-bind-envelope (:pubkey-hex id-client) (:privkey-bytes id-client) sid)
                           (:pubkey-hex id-client) (:privkey-bytes id-client))]
             (api/send! client-node (fressian/encode-wire bind-env) @cid-atom))
           (let [deadline (+ (System/currentTimeMillis) 3000)

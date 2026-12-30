@@ -198,9 +198,7 @@
   (testing "K_prism / k-prism-agent-pubkey is pinned identically across core/infra, shell/infra, and config/default-circle-member-pubkeys"
     (let [expected (:prism config/default-circle-member-pubkeys)]
       (is (= expected core-infra/k-prism-agent-pubkey))
-      (is (= expected shell-infra/k-prism-agent-pubkey))
       (is (= expected core-infra/K_prism))
-      (is (= expected shell-infra/K_prism))
       (is (contains? shell-infra/default-dev-signers expected))))
 
   (testing "core/infra and shell/infra authorize Prism for doc-blog-signers paths and preserve Prism on merge-upgraded-policy"
@@ -213,9 +211,7 @@
           tmp-dir (.toFile (java.nio.file.Files/createTempDirectory "bitecho-prism-acl-" (make-array java.nio.file.attribute.FileAttribute 0)))]
       (try
         (with-redefs [core-infra/k-prism-agent-pubkey prism-pk
-                      core-infra/K_prism prism-pk
-                      shell-infra/k-prism-agent-pubkey prism-pk
-                      shell-infra/K_prism prism-pk]
+                      core-infra/K_prism prism-pk]
           (let [core-pol (core-infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                            :trust-anchors #{anchor-pk}
                                                            :cold-pubkey cold-pk})

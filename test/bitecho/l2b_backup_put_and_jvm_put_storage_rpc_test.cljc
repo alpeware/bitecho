@@ -78,7 +78,7 @@
     (let [colon-res (ln-shared/decode-http-rpc-response
                      {:status 400 :body-map {"error" ":unauthorized-pointer-path"}})
           oversized-res (ln-shared/decode-http-rpc-response
-                         {:status 400 :body-map {"error" (apply str (repeat 80 "a"))}})
+                         {:status 400 :body-map {"error" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
           badchars-res (ln-shared/decode-http-rpc-response
                         {:status 400 :body-map {"error" "bad error! with spaces"}})]
       (is (= :unauthorized-pointer-path (:rpc-error colon-res)))
@@ -345,7 +345,7 @@
             (let [seed (js/Uint8Array. (clj->js (vec (range 32))))
                   provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
                   pub-hex (kp/public-key provider)
-                  pet-pk (apply str (repeat 64 "c"))
+                  pet-pk "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                   na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
                             :key-provider provider
                             :identity {:pubkey-hex pub-hex
@@ -424,7 +424,7 @@
                       (repo-fetch/fetch-blob-bytes!
                        {:cid cid
                         :relay-urls ["https://ns1.bitecho.org"]
-                        :pubkey-hex (apply str (repeat 64 "a"))
+                        :pubkey-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         :privkey-bytes (byte-array 32)
                         :state-atom st-ok}))
              ;; Multi-relay 402 MUST halt immediately on relay #1 without probing relay #2
@@ -437,7 +437,7 @@
                        (repo-fetch/fetch-blob-bytes!
                         {:cid cid
                          :relay-urls ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
-                         :pubkey-hex (apply str (repeat 64 "a"))
+                         :pubkey-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                          :privkey-bytes (byte-array 32)
                          :state-atom st-402}))
              ;; Missing signing creds MUST NOT invoke storage-rpc-get-blob! even when :send-http-rpc! is supplied
@@ -463,8 +463,8 @@
          (is (= 0 @nocreds-rpc-calls) "Missing signing creds must skip Storage RPC rather than sending unsigned")
          (is (= 1 (get-in @st-nocreds [:diagnostics :repo-fetch-legacy-http-blob-fallback])))))
      (testing "M1 closure: fetch-repo! and run-cli fetch forward Storage-RPC credentials, voucher, spend-dac-id, and state-atom"
-       (let [tip-cid (apply str (repeat 64 "d"))
-             pk (apply str (repeat 64 "a"))
+       (let [tip-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+             pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
              sk (byte-array 32)
              captured-req (atom nil)
              captured-opts (atom nil)
@@ -490,7 +490,7 @@
                                       "--relay-urls" "https://ns1.bitecho.org"
                                       "--subnet-id" "bitecho.org/dev"
                                       "--pubkey-hex" pk
-                                      "--privkey-hex" (apply str (repeat 64 "0"))
+                                      "--privkey-hex" "0000000000000000000000000000000000000000000000000000000000000000"
                                       "--voucher" "vdac-cli-1"
                                       "--spend-dac-id" "dac-cli-1"]))]
          (is (false? (:ok? fetch-res)))
@@ -518,7 +518,7 @@
                     orig-rpc-get ln-shared/storage-rpc-get-blob!
                     raw-blob-calls (atom 0)
                     rpc-calls (atom 0)
-                    fake-cid (apply str (repeat 64 "b"))
+                    fake-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     na (atom {:key-provider provider
                               :pubkey pk
                               :identity {:pubkey-hex pk

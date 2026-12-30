@@ -81,9 +81,9 @@
                  "ech1invalidbech32mchecksum000000"
                  "echp1invalidprincipalchecksum000000"
                  "deadbeef"
-                 (apply str (repeat 63 "a"))
-                 (apply str (repeat 65 "a"))
-                 (apply str (repeat 88 "z"))]))
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]))
 
 ;; =============================================================================
 ;; 1. resolve-counterparty & exec-transfer Target Parity (Deterministic + Generative)

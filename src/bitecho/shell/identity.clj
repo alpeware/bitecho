@@ -7,6 +7,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.runtime-adapter :as id-shared]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -29,10 +30,6 @@
 (def ^:private mime-encoder
   (Base64/getMimeEncoder 64 (.getBytes "\n" StandardCharsets/US_ASCII)))
 
-(def normalize-fingerprint
-  "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
-  env2/normalize-fingerprint)
-
 (defn deterministic-ice-creds
   "Derives deterministic ICE ufrag (8 chars) and pwd (24 chars) credentials
    from node-id and optional peer/cert fingerprint.
@@ -42,8 +39,8 @@
    (deterministic-ice-creds node-id nil))
   ([node-id fingerprint]
    (let [name-str (name (or node-id :node))
-         seed-str (if (and (string? fingerprint) (not (str/blank? fingerprint)))
-                    (str name-str "-" (normalize-fingerprint fingerprint))
+         seed-str (if (schema/non-blank-str? fingerprint)
+                    (str name-str "-" (env2/normalize-fingerprint fingerprint))
                     name-str)
          ufrag (subs (crypto/sha256-hex (.getBytes (str "ufrag-" seed-str) StandardCharsets/UTF_8)) 0 8)
          pwd (subs (crypto/sha256-hex (.getBytes (str "pwd-" seed-str) StandardCharsets/UTF_8)) 0 24)]
@@ -202,7 +199,7 @@
       (let [cert-data (dtls/generate-cert)
             cert (:cert cert-data)
             key (:key cert-data)
-            fp (normalize-fingerprint (:fingerprint cert-data))
+            fp (env2/normalize-fingerprint (:fingerprint cert-data))
             cert-pem (encode-cert-pem cert)
             key-pem (encode-private-key-pem key)
             ice-creds (crypto/generate-random-ice-creds node-id fp)
@@ -253,10 +250,10 @@
   [{:keys [passphrase passphrase-file keystore-passphrase-file]}]
   (let [eff-pw-file (or passphrase-file keystore-passphrase-file)]
     (cond
-      (and (string? passphrase) (not (str/blank? passphrase)))
+      (schema/non-blank-str? passphrase)
       {:passphrase passphrase :diagnostics []}
 
-      (and (string? eff-pw-file) (not (str/blank? eff-pw-file)))
+      (schema/non-blank-str? eff-pw-file)
       (let [f (io/file eff-pw-file)]
         (if-not (.exists f)
           {:passphrase nil
@@ -270,7 +267,7 @@
 
       :else
       (let [env-pw (System/getenv "BITECHO_KEYSTORE_PASSPHRASE")]
-        {:passphrase (when (and (string? env-pw) (not (str/blank? env-pw))) env-pw)
+        {:passphrase (when (schema/non-blank-str? env-pw) env-pw)
          :diagnostics []}))))
 
 (defn- write-atomic-0600-edn!
@@ -364,7 +361,7 @@
                  provider (kp/make-memory-key-provider seed :ephemeral-memory)
                  kp-map (crypto/pure-ed25519-keypair seed)
                  cert-data (dtls/generate-cert)
-                 fp (normalize-fingerprint (:fingerprint cert-data))]
+                 fp (env2/normalize-fingerprint (:fingerprint cert-data))]
              (build-jvm-kp-identity-result
               node-id provider :ephemeral-memory kp-map fp (crypto/generate-random-ice-creds node-id fp)
               cert-data diagnostics (:pqc-live eph-pqc) (:kem-live eph-pqc)
@@ -393,9 +390,9 @@
                                    (when (and c k)
                                      {:cert c
                                       :key k
-                                      :fingerprint (normalize-fingerprint (:fingerprint meta-m))})))
+                                      :fingerprint (env2/normalize-fingerprint (:fingerprint meta-m))})))
                  cert-data (or restored-cert (dtls/generate-cert))
-                 fp (or (:fingerprint meta-m) (normalize-fingerprint (:fingerprint cert-data)))
+                 fp (or (:fingerprint meta-m) (env2/normalize-fingerprint (:fingerprint cert-data)))
                  ice-creds (or (:ice-creds meta-m) (crypto/generate-random-ice-creds node-id fp))
                  mldsa-res (kp/open-keystore-mldsa65 opened)
                  kem-res (kp/open-keystore-kem-keys opened)]
@@ -479,7 +476,7 @@
                  provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
                  kp-map (crypto/pure-ed25519-keypair seed)
                  cert-data (dtls/generate-cert)
-                 fp (normalize-fingerprint (:fingerprint cert-data))
+                 fp (env2/normalize-fingerprint (:fingerprint cert-data))
                  ice-creds (crypto/generate-random-ice-creds node-id fp)
                  meta-m (merge {:cert-pem (encode-cert-pem (:cert cert-data))
                                 :key-pem (encode-private-key-pem (:key cert-data))

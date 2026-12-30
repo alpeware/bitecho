@@ -84,7 +84,6 @@
   (into #{} (keep (fn [[v e]] (when (not= :schema-alias (:group e)) v)) schema/cli-verb-catalog)))
 
 (def known-command-flags "Re-exported from `bitecho.schema`." schema/known-command-flags)
-(def ctl-allowed-flags-set "Re-exported from `bitecho.schema`." schema/ctl-allowed-flags-set)
 (def validate-ctl-flags "Re-exported from `bitecho.schema`." schema/validate-ctl-flags)
 
 ;; =============================================================================
@@ -222,7 +221,7 @@
                 (if (and (seq (rest toks))
                          (or (not (str/starts-with? (str nxt) "--"))
                              (and (= flag "--patch")
-                                  (not (contains? ctl-allowed-flags-set (first (str/split (str nxt) #"=" 2)))))))
+                                  (not (contains? schema/ctl-allowed-flags-set (first (str/split (str nxt) #"=" 2)))))))
                   nxt
                   default-val))
 
@@ -375,7 +374,7 @@
   (let [raw (extract-flag-value tokens "--relay-urls" nil)]
     (cond
       (sequential? raw) (vec (remove str/blank? (map #(str/trim (str %)) raw)))
-      (and (string? raw) (not (str/blank? raw)))
+      (schema/non-blank-str? raw)
       (vec (remove str/blank? (map str/trim (str/split raw #","))))
       :else nil)))
 
@@ -1578,7 +1577,7 @@
 ;; =============================================================================
 
 (defn- cli-non-blank-str? [x]
-  (and (string? x) (not (str/blank? x))))
+  (schema/non-blank-str? x))
 
 (defn- cli-resp-ok? [resp]
   (if (map? resp)

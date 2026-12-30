@@ -424,12 +424,6 @@
 ;; 3. CID Validation, MIME Types, Path Sanitization, Byte Range, Query Params
 ;; =============================================================================
 
-(def normalize-cid "Re-export of `schema/normalize-cid`." schema/normalize-cid)
-
-(def valid-cid?
-  "Returns true if `cid` is a valid 64-char hex SHA-256 CID (trimmed, case-insensitive)."
-  chunk-const/cid64?)
-
 (defn- url-decode-safe
   [s]
   (try
@@ -1075,13 +1069,13 @@
    Fails closed on any transport error, non-2xx HTTP status, missing/false `ok`,
    or CID mismatch so callers never report `ok=true` after a failed upload."
   [{:keys [status parsed-body transport-error expected-cid]}]
-  (let [norm-expected (when (string? expected-cid) (normalize-cid expected-cid))
+  (let [norm-expected (when (string? expected-cid) (schema/normalize-cid expected-cid))
         body-ok? (when (map? parsed-body)
                    (or (true? (:ok parsed-body))
                        (true? (get parsed-body "ok"))))
         raw-cid (when (map? parsed-body)
                   (or (:cid parsed-body) (get parsed-body "cid")))
-        norm-returned (when (string? raw-cid) (normalize-cid raw-cid))]
+        norm-returned (when (string? raw-cid) (schema/normalize-cid raw-cid))]
     (cond
       (some? transport-error)
       {:ok? false
@@ -2139,12 +2133,12 @@
   "Canonical Fressian signing payload for Wave 10B v2 epoch-bound `POST /artifact/v1/blob`
    authentication."
   [cid epoch]
-  ["bitecho-http-blob-auth-v2" (normalize-cid cid) (long epoch)])
+  ["bitecho-http-blob-auth-v2" (schema/normalize-cid cid) (long epoch)])
 
 (defn http-blob-auth-v2-signing-bytes
   "Canonical signing bytes for Wave 10B v2 epoch-bound HTTP `POST /artifact/v1/blob` auth."
   [cid epoch]
-  (crypto/canonical-signing-bytes (http-blob-auth-v2-signing-payload (normalize-cid cid) (long epoch))))
+  (crypto/canonical-signing-bytes (http-blob-auth-v2-signing-payload (schema/normalize-cid cid) (long epoch))))
 
 (defn format-http-blob-auth-v2-headers
   "Formats signed Wave 10B v2 epoch-bound HTTP `POST /artifact/v1/blob` headers
@@ -2163,7 +2157,7 @@
   ([signer pubkey-hex cid ts-ms]
    (sign-http-blob-auth signer pubkey-hex cid ts-ms nil))
   ([signer pubkey-hex cid _ts-ms opts]
-   (let [norm-cid (normalize-cid cid)
+   (let [norm-cid (schema/normalize-cid cid)
          ep (positive-bounded-epoch (:epoch opts))]
      (if ep
        (let [payload (http-blob-auth-v2-signing-payload norm-cid ep)
@@ -2182,7 +2176,7 @@
   [{:keys [pubkey sig-hex epoch-str cid server-epoch max-skew-epochs]}]
   (let [pk (when (string? pubkey) (str/lower-case (str/trim pubkey)))
         sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
-        norm-cid (normalize-cid cid)
+        norm-cid (schema/normalize-cid cid)
         has-epoch? (and (some? epoch-str) (not (str/blank? (str epoch-str))))
         fail (fn fail-fn
                ([err] (fail-fn err nil))
@@ -2302,7 +2296,7 @@
   "Pure helper extracting all hosted pointers `[{:subnet s :path p} ...]` in `inst`
    whose normalized `:pointer/target` equals normalized `cid` in `O(1)` via `:by-target`."
   [inst cid]
-  (when-let [ncid (normalize-cid cid)]
+  (when-let [ncid (schema/normalize-cid cid)]
     (let [d (:data inst)
           src (if (and (map? d) (or (contains? d :record-table) (contains? d :pointers)))
                 d
@@ -2341,7 +2335,7 @@
   [m ks]
   (if-not (map? m)
     #{}
-    (into #{} (keep #(chunk-const/normalize-cid64 (get m %))) ks)))
+    (into #{} (keep #(schema/normalize-cid64 (get m %))) ks)))
 
 (defn extract-config-pointer-public-cids
   "Pure helper (`lumen-0198` + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL`) extracting normalized
@@ -2360,7 +2354,7 @@
     (try
       (if-let [parsed (chunk-const/try-parse-chunk-manifest-bytes (fressian/utf8->bytes raw-str))]
         (into #{}
-              (keep #(chunk-const/normalize-cid64 (or (get % "cid") (:cid %))))
+              (keep #(schema/normalize-cid64 (or (get % "cid") (:cid %))))
               (get-in parsed [:manifest "chunks"]))
         #{})
       (catch #?(:clj Exception :cljs :default) _
@@ -2382,8 +2376,8 @@
                       path (or (:pointer/path ptr)
                                (if (vector? k) (str (second k)) (str k)))
                       clean (sanitize-web-subpath path)
-                      target (normalize-cid (:pointer/target ptr))]
-                  (when (and (valid-cid? target)
+                      target (schema/normalize-cid (:pointer/target ptr))]
+                  (when (and (schema/valid-cid64? target)
                              (some? clean)
                              (str/starts-with? clean "config/")
                              (public-web-artifact-path? subnet clean))
@@ -2403,8 +2397,8 @@
                       path (or (:pointer/path ptr)
                                (if (vector? k) (str (second k)) (str k)))
                       clean (sanitize-web-subpath path)
-                      target (normalize-cid (:pointer/target ptr))]
-                  (when (and (valid-cid? target)
+                      target (schema/normalize-cid (:pointer/target ptr))]
+                  (when (and (schema/valid-cid64? target)
                              (some? clean)
                              (not (str/starts-with? clean "config/"))
                              (public-web-artifact-path? subnet clean))
@@ -2714,9 +2708,9 @@
      compat/rollback only; defaults to `true` fail-closed)."
   [{:keys [subnet-id artifact-path cid subnet-policies reader-pubkey read-auth-ok? read-auth-error
            public-blob-cids dac current-epoch revoked-dac-ids enforce-read-acl? rotation-registry pointer]}]
-  (let [norm-cid (normalize-cid cid)
+  (let [norm-cid (schema/normalize-cid cid)
         pub-cids (when (seq public-blob-cids)
-                   (into #{} (keep normalize-cid) public-blob-cids))
+                   (into #{} (keep schema/normalize-cid) public-blob-cids))
         enforce? (if (nil? enforce-read-acl?) true (boolean enforce-read-acl?))]
     (cond
       (public-web-artifact-path? subnet-id artifact-path)
@@ -2781,9 +2775,9 @@
   [{:keys [cid matching-ptrs requested-subnet default-subnet subnet-policies
            reader-pubkey read-auth-ok? read-auth-error public-blob-cids
            dac current-epoch revoked-dac-ids enforce-read-acl? rotation-registry]}]
-  (let [norm-cid (normalize-cid cid)
+  (let [norm-cid (schema/normalize-cid cid)
         pub-cids (when (seq public-blob-cids)
-                   (into #{} (keep normalize-cid) public-blob-cids))
+                   (into #{} (keep schema/normalize-cid) public-blob-cids))
         enforce? (if (nil? enforce-read-acl?) true (boolean enforce-read-acl?))
         ptrs (vec (or matching-ptrs []))
         public-ptr? (boolean (some #(public-web-artifact-path? (:subnet %) (:path %)) ptrs))

@@ -655,7 +655,7 @@
                                               :holder-pubkey holder :max-per-epoch-bps 5000 :expires-epoch 500}}
      :ledger ledger}
     {:origin-kind :vault :origin-id "vault-faucet-01"
-     :owner (str principal/ed25519-spki-prefix-hex (apply str (repeat 64 "1")))
+     :owner (str principal/ed25519-spki-prefix-hex "1111111111111111111111111111111111111111111111111111111111111111")
      :amount 1000000 :asset-id :ECHO :custody-bucket :bootstrap :epoch 1})))
 
 (deftest h1-gross-up-vault-dac-draw-and-real-vault-spend-test
@@ -1065,7 +1065,7 @@
                                                   st')))
                                        @box))
                 :charge-amount 20}
-          req-ok (rpc/make-rpc-req "m2-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} scoped-dac)
+          req-ok (rpc/make-rpc-req "m2-1" :blob-get-chunk {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :offset 0 :length 1024} scoped-dac)
           req-wrong-op (rpc/make-rpc-req "m2-2" :datalog-query {:query []} scoped-dac)
           r1 (rpc/enforce-rpc-voucher-policy :http req-ok opts)
           r-replay (rpc/enforce-rpc-voucher-policy :http req-ok opts)
@@ -1093,13 +1093,13 @@
                  :trusted-dac-anchors #{(:pubkey-hex issuer)}
                  :revoked-dacs #{}
                  :charge-amount charge1}
-           req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
+           req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :offset 0 :length 1024} dac)
            l0 (server-ctx/init-payment-ledger)
            [l1 r1] (server-ctx/reduce-rpc-voucher-charge l0 req1 opts)
                       ;; Replaying the exact same req-id / nullifier MUST fail closed
            [l2 r-replay] (server-ctx/reduce-rpc-voucher-charge l1 req1 opts)
                       ;; Spending more than remaining cap MUST fail closed
-           req-over (rpc/make-rpc-req "req-over" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
+           req-over (rpc/make-rpc-req "req-over" :blob-get-chunk {:cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :offset 0 :length 1024} dac)
            [_ r-over] (server-ctx/reduce-rpc-voucher-charge l2 req-over (assoc opts :charge-amount (inc (- cap charge1))))]
        (and (true? (:ok? r1))
             (= charge1 (get-in l1 [:channel-hwm (:dac-id dac) :spent]))
@@ -1342,7 +1342,7 @@
         holder (env2-h/gen-kp-hex)
         recip (env2-h/gen-kp-hex)
         net "devnet.bitecho.org"
-        ph (apply str (repeat 64 "c"))
+        ph "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         make-pqc (fn [label]
                    (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes label)))
                          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))]
@@ -1353,11 +1353,11 @@
         pqc-m2 (make-pqc "hh2a-m2")
         ms-desc {:version 1 :threshold 2 :members (vec (sort [(:pid pqc-owner) (:pid pqc-m2)]))}
         ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
-        base-st (vault/init-vaults-state
+        base-st (account/init-vaults-state
                  {:network-uri net
                   :total-minted 100000
                   :ledger {(:pubkey-hex owner) {:balance 100000 :seq 0 :deps []}}})
-        c-tup (vault/vault-create-signing-tuple
+        c-tup (account/vault-create-signing-tuple
                {:network-uri net :network-genesis-cid "" :vault-id "v-hh2a" :entity-uri "ent/1"
                 :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
         c-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup))
@@ -1372,7 +1372,7 @@
                                 iss-ep (gen/choose 5 50)
                                 delta (gen/choose 0 10)]
                                (let [exp-ep (- iss-ep delta)
-                                     i-tup (vault/dac-issue-signing-tuple
+                                     i-tup (account/dac-issue-signing-tuple
                                             {:network-uri net :network-genesis-cid "" :dac-id "dac-bad-exp" :vault-id "v-hh2a"
                                              :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500
                                              :issued-epoch iss-ep :expires-epoch exp-ep})
@@ -1390,7 +1390,7 @@
         (is (:pass? res) (pr-str res))))
 
     (testing "Item 2b: same-epoch nonce replay guard in dac-spend-signing-tuple & spend-via-vault-dac"
-      (let [i-tup (vault/dac-issue-signing-tuple
+      (let [i-tup (account/dac-issue-signing-tuple
                    {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
                     :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100})
             i-sig (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup))
@@ -1402,7 +1402,7 @@
                  15
                  (prop/for-all [n1 (gen/fmap #(str "n-" %) (gen/choose 1 1000))
                                 n2 (gen/fmap #(str "m-" %) (gen/choose 1 1000))]
-                               (let [t1 (vault/dac-spend-signing-tuple
+                               (let [t1 (account/dac-spend-signing-tuple
                                          {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
                                           :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce n1})
                                      s1 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t1))
@@ -1412,7 +1412,7 @@
                                      r-rep (vault/spend-via-vault-dac
                                             (:state r1) {:dac-id "dac-nonce" :receiver (:pubkey-hex recip) :amount 100
                                                          :epoch 10 :nonce n1 :signature s1})
-                                     t2 (vault/dac-spend-signing-tuple
+                                     t2 (account/dac-spend-signing-tuple
                                          {:network-uri net :network-genesis-cid "" :dac-id "dac-nonce" :vault-id "v-hh2a"
                                           :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce n2})
                                      s2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) t2))
@@ -1433,7 +1433,7 @@
                      :new->prev {(:pid pqc-owner) {:prev-id (:pubkey-hex owner) :epoch 2}
                                  (:pid pqc-holder) {:prev-id (:pubkey-hex holder) :epoch 2}}}
             st-rot (assoc st1 :rotation-registry rot-reg :require-pqc-identity? true)
-            i-tup (vault/dac-issue-signing-tuple
+            i-tup (account/dac-issue-signing-tuple
                    {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"
                     :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 100})
             i-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-owner) :context :tx)
@@ -1442,7 +1442,7 @@
                    st-rot {:dac-id "dac-rot" :vault-id "v-hh2a" :holder-pubkey (:pubkey-hex holder)
                            :max-per-epoch-bps 500 :issued-epoch 2 :expires-epoch 100 :principal-proof i-proof})
             _ (is (true? (:ok? r-iss)) (pr-str (dissoc r-iss :state)))
-            s-tup (vault/dac-spend-signing-tuple
+            s-tup (account/dac-spend-signing-tuple
                    {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"
                     :receiver (:pubkey-hex recip) :amount 100 :epoch 5 :nonce "rot-n1"})
             s-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-holder) :context :tx)
@@ -1451,7 +1451,7 @@
                   (:state r-iss) {:dac-id "dac-rot" :receiver (:pubkey-hex recip) :amount 100
                                   :epoch 5 :nonce "rot-n1" :principal-proof s-proof})
             _ (is (true? (:ok? r-sp)) (pr-str (dissoc r-sp :state)))
-            v-tup (vault/dac-revoke-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"})
+            v-tup (account/dac-revoke-signing-tuple {:network-uri net :network-genesis-cid "" :dac-id "dac-rot" :vault-id "v-hh2a"})
             v-proof (:proof (principal/sign-principal-proof (assoc (:signer pqc-owner) :context :tx)
                                                             (crypto/canonical-signing-bytes v-tup) prov))
             r-rev (vault/revoke-vault-spend-dac (:state r-sp) {:dac-id "dac-rot" :principal-proof v-proof})]
@@ -1501,14 +1501,14 @@
                                                          :puzzle-hash ph :balance 50000 :created-epoch 1
                                                          :payer (:pubkey-hex owner) :signature c-sig}))
                ;; Create vault normally in :active-cutover
-               c-tup2 (vault/vault-create-signing-tuple
+               c-tup2 (account/vault-create-signing-tuple
                        {:network-uri net :network-genesis-cid "" :vault-id "v-cut-ok" :entity-uri "ent/1"
                         :custody-bucket nil :puzzle-hash ph :payer (:pubkey-hex owner) :balance 50000 :created-epoch 1})
                c-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) c-tup2))
                st-cut1 (:state (vault/create-vault st-cut {:vault-id "v-cut-ok" :entity-uri "ent/1" :custody-bucket nil
                                                            :puzzle-hash ph :balance 50000 :created-epoch 1
                                                            :payer (:pubkey-hex owner) :signature c-sig2}))
-               i-tup2 (vault/dac-issue-signing-tuple
+               i-tup2 (account/dac-issue-signing-tuple
                        {:network-uri net :network-genesis-cid "" :dac-id "dac-cut" :vault-id "v-cut-ok"
                         :holder-pubkey (:pubkey-hex holder) :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100})
                i-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes owner) i-tup2))
@@ -1516,7 +1516,7 @@
                                 st-cut1 {:dac-id "dac-cut" :vault-id "v-cut-ok" :holder-pubkey (:pubkey-hex holder)
                                          :max-per-epoch-bps 500 :issued-epoch 1 :expires-epoch 100
                                          :signer-pubkey (:pubkey-hex owner) :signature i-sig2}))
-               s-tup2 (vault/dac-spend-signing-tuple
+               s-tup2 (account/dac-spend-signing-tuple
                        {:network-uri net :network-genesis-cid "" :dac-id "dac-cut" :vault-id "v-cut-ok"
                         :receiver (:pubkey-hex recip) :amount 100 :epoch 10 :nonce "cut-n1"})
                s-sig2 (basalt/bytes->hex (crypto/sign-canonical (:privkey-bytes holder) s-tup2))

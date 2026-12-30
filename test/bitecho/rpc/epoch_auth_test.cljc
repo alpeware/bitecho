@@ -28,9 +28,9 @@
 ;; Graduated from s2_epoch_anchored_freshness_test.cljc
 ;; =============================================================================
 
-(def ^:private pk-peer (apply str (repeat 64 "a")))
+(def ^:private pk-peer "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-(def ^:private pk-other (apply str (repeat 64 "b")))
+(def ^:private pk-other "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
 (defn- make-server-state-with-peer
   [opts]
@@ -214,19 +214,19 @@
                    "subnet" "bitecho.org/infra"
                    "path" "doc/p1"
                    "seq" 2
-                   "target" (apply str (repeat 64 "c"))
+                   "target" "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                    "expires_epoch" 4500
                    "issued_epoch" 4000
-                   "sig" (apply str (repeat 128 "d"))})
+                   "sig" "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"})
           p-edn (infra/normalize-artifact-pointer
                  {:pointer/authority pk-peer
                   :pointer/subnet "bitecho.org/infra"
                   :pointer/path "doc/p2"
                   :pointer/seq 3
-                  :pointer/target (apply str (repeat 64 "c"))
+                  :pointer/target "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                   :pointer/expires-epoch 4600
                   :pointer/issued-epoch 4100
-                  :pointer/sig (apply str (repeat 128 "d"))})]
+                  :pointer/sig "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"})]
       (is (= 4500 (:pointer/expires-epoch p-json)))
       (is (= 4000 (:pointer/issued-epoch p-json)))
       (is (= 4600 (:pointer/expires-epoch p-edn)))

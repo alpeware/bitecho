@@ -56,7 +56,7 @@
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 239
-   :max-re-export-aliases 85
+   :max-re-export-aliases 26
    :max-diag-writes 512
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 0
@@ -79,7 +79,8 @@
    :max-payment-hwm-writers 1
    :max-unhandled-emitted-fx-ops 55
    :max-light-node-unhandled-lifecycle-ops 0
-   :max-raw-peer-mesh-sends 0})
+   :max-raw-peer-mesh-sends 0
+   :max-core-shell-requires 2})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -1057,6 +1058,70 @@
                          (vswap! hits conj [path fn-name (pr-str payload)])))))))))))
       (vec (sort @hits)))))
 
+(def ^:private pre-existing-core-shell-requires
+  "Audited pre-existing non-shell -> bitecho.shell.* requires on main (3e87e280):
+   - browser_cli.cljc -> shell.browser (browser-only CLI wrapper)
+   - hub/federation.cljc -> shell.bootstrap-codec (pure leaf codec in shell/).
+   Zero NEW core->shell requires are permitted."
+  #{["src/bitecho/browser_cli.cljc" 'bitecho.shell.browser]
+    ["src/bitecho/hub/federation.cljc" 'bitecho.shell.bootstrap-codec]})
+
+(defn core-non-shell-file?
+  "Returns true iff `path` is a production source file under `src/bitecho/`
+   outside the shell layer (`src/bitecho/shell/*`, `src/bitecho/*_main.cljs`,
+   `src/bitecho/main.clj`)."
+  [path]
+  (and (str/starts-with? path "src/bitecho/")
+       (not (str/starts-with? path "src/bitecho/shell/"))
+       (not= path "src/bitecho/main.clj")
+       (not (re-matches #"src/bitecho/[^/]+_main\.cljs" path))))
+
+(defn collect-core-shell-requires
+  "BIP-069 Wave 2B (Vector 2381 / Lumen 1085): Pure static AST/require scanner
+   flagging any `:require` / `:require-macros` / `:use` of a `bitecho.shell.*`
+   namespace (including inside `#?(...)` and `#?@(...)` reader conditionals)
+   in any production file outside the shell layer."
+  [path forms]
+  (if-not (core-non-shell-file? path)
+    []
+    (let [hits (volatile! #{})
+          add-ns! (fn [sym]
+                    (when (and (symbol? sym) (str/starts-with? (name sym) "bitecho.shell."))
+                      (vswap! hits conj [path sym])))]
+      (letfn [(walk-spec [spec prefix]
+                (cond
+                  (reader-conditional? spec)
+                  (let [splicing? (:splicing? spec)]
+                    (doseq [b (take-nth 2 (rest (:form spec)))]
+                      (if (and splicing? (sequential? b))
+                        (doseq [el b] (walk-spec el prefix))
+                        (walk-spec b prefix))))
+
+                  (symbol? spec)
+                  (add-ns! (if prefix (symbol (str prefix "." (name spec))) spec))
+
+                  (or (vector? spec) (seq? spec))
+                  (let [hd (first spec)]
+                    (when (symbol? hd)
+                      (if (and (> (count spec) 1)
+                               (or (symbol? (second spec)) (vector? (second spec))))
+                        (doseq [sub (rest spec)] (walk-spec sub hd))
+                        (add-ns! (if prefix (symbol (str prefix "." (name hd))) hd)))))))
+              (walk-clause [c]
+                (cond
+                  (reader-conditional? c)
+                  (let [splicing? (:splicing? c)]
+                    (doseq [b (take-nth 2 (rest (:form c)))]
+                      (if (and splicing? (sequential? b))
+                        (doseq [el b] (walk-clause el))
+                        (walk-clause b))))
+
+                  (and (seq? c) (#{:require :require-macros :use} (first c)))
+                  (doseq [s (rest c)] (walk-spec s nil))))]
+        (when-let [ns-form (first (filter #(and (seq? %) (= 'ns (first %))) forms))]
+          (doseq [clause (nnext ns-form)] (walk-clause clause))))
+      (vec (sort @hits)))))
+
 ;; =============================================================================
 ;; Full Ratchet v3 Snapshot Aggregator
 ;; =============================================================================
@@ -1077,6 +1142,10 @@
                              (mapcat (fn [[p fs]] (scan-raw-peer-mesh-sends p fs)))
                              sort
                              vec)
+         core-shell-reqs (->> parsed-files
+                              (mapcat (fn [[p fs]] (collect-core-shell-requires p fs)))
+                              sort
+                              vec)
          shell-dispatcher-kws (reduce (fn [acc [p fs]]
                                         (if (contains? fx-shell-dispatcher-paths p)
                                           (into acc (extract-handled-fx-keywords fs))
@@ -1187,7 +1256,9 @@
       :light-node-unhandled-lifecycle-ops (vec (sort (:unhandled lc-cov)))
       :light-node-unhandled-lifecycle-ops-count (count (:unhandled lc-cov))
       :raw-peer-mesh-sends raw-peer-sends
-      :raw-peer-mesh-sends-count (count raw-peer-sends)})))
+      :raw-peer-mesh-sends-count (count raw-peer-sends)
+      :core-shell-requires core-shell-reqs
+      :core-shell-requires-count (count core-shell-reqs)})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
@@ -1406,6 +1477,36 @@
                        (false? (broad-effect-executor-def? (parse-one pure-fold-src)))
                        (false? (broad-effect-executor-def? (parse-one delegating-caller-src)))))))
 
+(defspec ^{:fast true
+           :doc "BIP-069 Wave 2B (Vector 2381 / Lumen 1085): Anti-gaming core->shell require scanner catches plain and reader-conditional (#? / #?@) bitecho.shell.* imports in non-shell files while ignoring src/bitecho/shell/*, *_main.cljs, and main.clj."}
+  prop-core-shell-requires-scanner-catches-reader-conditional-shell-imports 50
+  (prop/for-all [sh-ns (gen/elements ["bitecho.shell.foo" "bitecho.shell.node" "bitecho.shell.kernel-exec" "bitecho.shell.jvm"])
+                 core-path (gen/elements ["src/bitecho/state_machine.cljc"
+                                          "src/bitecho/core/mesh.cljc"
+                                          "src/bitecho/net/relay_pool.cljc"
+                                          "src/bitecho/light_node/args.cljc"])
+                 shell-path (gen/elements ["src/bitecho/shell/browser.cljc"
+                                           "src/bitecho/shell/server_shared.cljc"
+                                           "src/bitecho/node_main.cljs"
+                                           "src/bitecho/browser_main.cljs"
+                                           "src/bitecho/full_node_main.cljs"
+                                           "src/bitecho/main.clj"])]
+                (let [plain-src (str "(ns bitecho.demo (:require [" sh-ns " :as s]))")
+                      rc-src (str "(ns bitecho.demo (:require #?(:cljs [" sh-ns " :as s])))")
+                      splice-src (str "(ns bitecho.demo (:require #?@(:cljs [[" sh-ns " :as s]])))")
+                      clause-splice-src (str "(ns bitecho.demo #?@(:clj [(:require [" sh-ns " :as s])]))")
+                      clean-src "(ns bitecho.demo (:require [bitecho.schema :as schema]))"
+                      scan (fn [p src] (collect-core-shell-requires p (e/parse-string-all src ratchet/parse-opts)))
+                      expected [[core-path (symbol sh-ns)]]]
+                  (and (= expected (scan core-path plain-src))
+                       (= expected (scan core-path rc-src))
+                       (= expected (scan core-path splice-src))
+                       (= expected (scan core-path clause-splice-src))
+                       (empty? (scan core-path clean-src))
+                       (empty? (scan shell-path plain-src))
+                       (empty? (scan shell-path rc-src))
+                       (empty? (scan shell-path splice-src))))))
+
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)
 ;; =============================================================================
@@ -1456,7 +1557,9 @@
                                          :light-node-unhandled-lifecycle-ops-count
                                          :light-node-unhandled-lifecycle-ops
                                          :raw-peer-mesh-sends-count
-                                         :raw-peer-mesh-sends])]
+                                         :raw-peer-mesh-sends
+                                         :core-shell-requires-count
+                                         :core-shell-requires])]
     (println "RATCHET-V3 SNAPSHOT:"
              (pr-str (assoc snapshot-summary
                             :snapshot-emitted (:emitted snap-cov)
@@ -1583,4 +1686,11 @@
     (testing "BIP-067 Wave 1 (INC-2026-12-29 / Lumen 1067): Zero raw non-v2 validator peer-mesh api/send! calls"
       (is (<= (:raw-peer-mesh-sends-count m) (:max-raw-peer-mesh-sends ratchets-v3))
           (str "Raw non-v2 validator peer-mesh api/send! calls found: "
-               (pr-str (:raw-peer-mesh-sends m)))))))
+               (pr-str (:raw-peer-mesh-sends m)))))
+
+    (testing "BIP-069 Wave 2B (Vector 2381 / Lumen 1085): Zero new core->shell requires outside shell layer"
+      (is (<= (:core-shell-requires-count m) (:max-core-shell-requires ratchets-v3))
+          (str "Core->shell requires exceeded ceiling: " (pr-str (:core-shell-requires m))))
+      (is (every? pre-existing-core-shell-requires (:core-shell-requires m))
+          (str "Unexpected new core->shell requires found: "
+               (pr-str (remove pre-existing-core-shell-requires (:core-shell-requires m))))))))

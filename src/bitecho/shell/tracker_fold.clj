@@ -15,6 +15,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.index.entity-envelope :as entity-env]
             [bitecho.index.tracker :as tracker]
+            [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.data.json :as json]
@@ -58,14 +59,14 @@
   "Opens an existing encrypted keystore under `state-dir` read-only (never mutating
    or creating files) to obtain `{:pubkey-hex :signer}` for `X-Bitecho-Read-Sig`."
   [state-dir passphrase-file]
-  (when (and (string? state-dir) (not (str/blank? state-dir)))
+  (when (schema/non-blank-str? state-dir)
     (let [candidates [(io/file state-dir "identity" "keystore.enc.edn")
                       (io/file state-dir "keystore.enc.edn")]
           ks-file (first (filter #(.exists ^java.io.File %) candidates))
-          pass (or (when (and (string? passphrase-file) (not (str/blank? passphrase-file)))
+          pass (or (when (schema/non-blank-str? passphrase-file)
                      (str/trim (slurp passphrase-file)))
                    (some-> (System/getenv "BITECHO_KEYSTORE_PASSPHRASE") str/trim))]
-      (when (and ks-file (string? pass) (not (str/blank? pass)))
+      (when (and ks-file (schema/non-blank-str? pass))
         (let [ks-edn (edn/read-string (slurp ks-file))
               opened (kp/open-keystore-edn ks-edn pass)]
           (when-not (:ok? opened)
@@ -160,11 +161,11 @@
    is provided and either `--bundle`, `default-light-node-bundle`, or
    `~/.local/share/bitecho/bitecho-light-node.cjs` exists; otherwise returns `nil`."
   [{:keys [state-dir bundle]}]
-  (when (and (string? state-dir) (not (str/blank? state-dir)))
+  (when (schema/non-blank-str? state-dir)
     (let [home (System/getProperty "user.home")
-          home-bundle (when (and (string? home) (not (str/blank? home)))
+          home-bundle (when (schema/non-blank-str? home)
                         (.getPath (io/file home ".local" "share" "bitecho" "bitecho-light-node.cjs")))
-          candidates (if (and (string? bundle) (not (str/blank? bundle)))
+          candidates (if (schema/non-blank-str? bundle)
                        [bundle]
                        (cond-> [default-light-node-bundle]
                          home-bundle (conj home-bundle)))]
@@ -236,9 +237,9 @@
                              "--path" (str path)
                              "--out" (.getAbsolutePath tmp)
                              "--sync"]
-                      (and (string? keystore-passphrase-file) (not (str/blank? keystore-passphrase-file)))
+                      (schema/non-blank-str? keystore-passphrase-file)
                       (into ["--keystore-passphrase-file" keystore-passphrase-file])
-                      (and (string? relay-url) (not (str/blank? relay-url)))
+                      (schema/non-blank-str? relay-url)
                       (into ["--relay-url" relay-url]))
                 res (if sh-fn
                       (let [fut (future (apply sh-fn cmd))
@@ -377,7 +378,7 @@
 
 (defn- parse-nat-long-flag
   [flag v]
-  (when (or (nil? v) (not (string? v)) (str/blank? v))
+  (when-not (schema/non-blank-str? v)
     (throw (ex-info (str "Missing value for flag " flag) {:flag flag :reason :missing-flag-value})))
   (let [n (try
             (Long/parseLong (str/trim v))
@@ -391,7 +392,7 @@
 
 (defn- parse-prev-marker-epochs-flag
   [v]
-  (when (or (nil? v) (not (string? v)) (str/blank? v))
+  (when-not (schema/non-blank-str? v)
     (throw (ex-info "Missing value for flag --prev-marker-epochs"
                     {:flag "--prev-marker-epochs" :reason :missing-flag-value})))
   (let [parsed (try
@@ -403,7 +404,7 @@
       (throw (ex-info "Expected EDN map for --prev-marker-epochs"
                       {:flag "--prev-marker-epochs" :value v :reason :invalid-flag-value})))
     (reduce (fn [acc [actor ep]]
-              (when-not (and (or (keyword? actor) (and (string? actor) (not (str/blank? actor))))
+              (when-not (and (or (keyword? actor) (schema/non-blank-str? actor))
                              (integer? ep)
                              (>= (bigint ep) 1N)
                              (<= (bigint ep) (bigint Long/MAX_VALUE)))
@@ -464,9 +465,9 @@
                      "--path" canonical-path
                      "--file" file-path
                      "--burn" (str burn)]
-              (and (string? keystore-passphrase-file) (not (str/blank? keystore-passphrase-file)))
+              (schema/non-blank-str? keystore-passphrase-file)
               (into ["--keystore-passphrase-file" keystore-passphrase-file])
-              (and (string? relay-url) (not (str/blank? relay-url)))
+              (schema/non-blank-str? relay-url)
               (into ["--relay-url" relay-url]))
         res (apply sh/sh cmd)]
     (when-not (zero? (:exit res))

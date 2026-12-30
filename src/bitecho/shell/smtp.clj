@@ -151,7 +151,7 @@
 (defn start-smtp-server!
   "Starts Virtual-Thread TCP SMTP server (`:25` or ephemeral `0`) backed by `subnet-runtime`."
   [config tls-manager subnet-runtime]
-  (let [smtp-root-atom (atom {:shell (infra/init-shell-state :smtp-shell)
+  (let [smtp-root-atom (atom {:shell (core-infra/init-shell-state :smtp-shell)
                               :limiter (dns-proto/init-limiter {:capacity 20.0 :refill-per-sec 5.0})})
         shell-atom (server-shared/make-atom-cursor smtp-root-atom [:shell])
         _ (infra/apply-shell-event! shell-atom {:type :start})

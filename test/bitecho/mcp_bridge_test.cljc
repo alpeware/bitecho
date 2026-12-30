@@ -875,9 +875,9 @@
         (is (= :mutation (:scope prompt-res))))))
 
   (testing "validate-artifact-app-launch, build-artifact-app-mount-spec, grant-modal-spec, verify-attributed-app-pointer"
-    (let [cid (apply str (repeat 64 "a"))
-          bad-launch (bridge/validate-artifact-app-launch {:opts {:cid cid :html "<h1>hi</h1>"} :computed-cid (apply str (repeat 64 "b"))})
-          ok-launch (bridge/validate-artifact-app-launch {:opts {:cid cid :authority (apply str (repeat 64 "c"))
+    (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          bad-launch (bridge/validate-artifact-app-launch {:opts {:cid cid :html "<h1>hi</h1>"} :computed-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
+          ok-launch (bridge/validate-artifact-app-launch {:opts {:cid cid :authority "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                                                                  :path "apps/hello.html" :signatureVerified true
                                                                  :html "<html><body>hi</body></html>"}
                                                           :computed-cid cid})]

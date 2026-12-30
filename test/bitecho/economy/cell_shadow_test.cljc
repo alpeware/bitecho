@@ -68,7 +68,7 @@
 
 (def ^:private net-ctx
   {:network-uri "devnet.bitecho.org"
-   :network-genesis-cid (apply str (repeat 64 "1"))})
+   :network-genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"})
 
 (deftest prop-subunit-overflow-and-legacy-equivalence-test
   (testing "M1/D2: BigInt calculate-settlement-take & apportion-settlement-take match legacy exactly on safe range and never overflow up to 4.2e15"
@@ -196,7 +196,7 @@
                               "c-vlt" {:cell-id "c-vlt" :origin-kind :vault :origin-id "v1" :status :live :asset-id :ECHO :amount vlt}
                               "c-rlp" {:cell-id "c-rlp" :origin-kind :voucher-channel :origin-id "dac-1" :status :live :asset-id :ECHO :amount rlp-rem}
                               "c-rlp-ref" {:cell-id "c-rlp-ref" :origin-kind :voucher-channel :origin-id "dac-2" :status :spent :asset-id :ECHO :amount 777}
-                              "c-rlp-sub" {:cell-id "c-rlp-sub" :origin-kind :voucher-channel :origin-id "dac-3" :status :live :asset-id [(apply str (repeat 64 "a")) :sub] :amount 888}}
+                              "c-rlp-sub" {:cell-id "c-rlp-sub" :origin-kind :voucher-channel :origin-id "dac-3" :status :live :asset-id ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :sub] :amount 888}}
                       :root-unallocated unalloc
                       :total-burned burned
                       :sunset-custody-burned sunset
@@ -279,7 +279,7 @@
                                                        :owner owner
                                                        :amount vlt-amt
                                                        :asset-id :ECHO
-                                                       :puzzle-cid (apply str (repeat 64 "c"))
+                                                       :puzzle-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                                                        :custody-bucket :bootstrap
                                                        :chartered? true
                                                        :seq 1
@@ -295,7 +295,7 @@
                                                        :seq 1 ;; vault-seq unchanged!
                                                        :epoch 11})
                   ;; 4. Bridge HTLC lock on custom asset-id (multi-asset separation L1!)
-                  sub-asset [(apply str (repeat 64 "d")) :usdc]
+                  sub-asset ["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" :usdc]
                   [sh5 fx5] (cell/apply-shadow-op sh4 {:op :lock
                                                        :origin-kind :htlc
                                                        :origin-id "htlc-1"
@@ -505,9 +505,9 @@
 
       ;; 3. Genesis lift re-derives cell-ids & nullifiers under new genesis-cid preserving :rev-by-origin
       (let [sh0 (cell/init-shadow-state (assoc net-ctx :mode :shadow-read-only))
-            [sh1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :vault :origin-id "v1" :owner "o1" :amount 5000 :asset-id :ECHO :puzzle-cid (apply str (repeat 64 "e")) :epoch 1})
+            [sh1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :vault :origin-id "v1" :owner "o1" :amount 5000 :asset-id :ECHO :puzzle-cid "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" :epoch 1})
             [sh2 _] (cell/apply-shadow-op sh1 {:op :relock :origin-kind :vault :origin-id "v1" :spend-kind :dac-spend :new-amount 4900 :released-net 99 :burn-amount 1 :seq 1 :epoch 2})
-            new-gen-cid (apply str (repeat 64 "9"))
+            new-gen-cid "9999999999999999999999999999999999999999999999999999999999999999"
             lift (cell/lift-shadow-to-genesis-cells sh2 {:network-uri "mainnet.bitecho.org"
                                                          :network-genesis-cid new-gen-cid})
             old-cid (first (keys (:cells sh2)))
@@ -524,7 +524,7 @@
              (sm/receipt-block-priority {:type :vault-spend-dac-spend} {:snapshot-schema-version 2})))
 
         ;; 5. Genesis reset helper supports schema v2 reservation cleanly
-      (let [st-gen (deploy/reserve-genesis-v2-cell-state base-st {:network-genesis-cid (apply str (repeat 64 "7"))})]
+      (let [st-gen (deploy/reserve-genesis-v2-cell-state base-st {:network-genesis-cid "7777777777777777777777777777777777777777777777777777777777777777"})]
         (is (= 2 (get-in st-gen [:config :snapshot-schema-version])))
         (is (= 2 (get-in st-gen [:config :min-snapshot-schema-version])))
         (is (= {} (:cells st-gen)))
@@ -533,7 +533,7 @@
 
 (deftest r2-voucher-burn-floor-bigint-and-bounds-regression-test
   (testing "M1: 25/0 voucher burn floor works overflow-free at BIP-058 4.2e15 scale and when gross-delta is nil"
-    (let [pcid (apply str (repeat 64 "a"))
+    (let [pcid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           big-total 4200000000000000
           big-gross 4000000000000000
           big-burn  1000000000000000
@@ -566,7 +566,7 @@
       (is (= :cell-voucher-burn-floor-violated (:code (first fx-nil))))))
 
   (testing "M2 & L1: negative burn-amount/released-net rejected; non-nil malformed next-puzzle-cid latches drift"
-    (let [pcid (apply str (repeat 64 "b"))
+    (let [pcid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           sh0 (cell/init-shadow-state (assoc net-ctx :mode :shadow-read-only))
           [sh1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id "e-neg"
                                              :owner "alice" :amount 1000 :asset-id :ECHO :puzzle-cid pcid :epoch 1})
@@ -767,7 +767,7 @@
 
     (testing "BIP-060 Wave 3A: Raw non-v2 frames fail closed on strict v2 decode-inbound-wire-v1-or-v2"
       (let [chunk-v1 {:type :artifact-blob-chunk-res
-                      :cid (apply str (repeat 64 "a"))
+                      :cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       :offset 0
                       :bytes (u8-bytes (repeat 196608 7))}
             snap-v1 {:type :checkpoint-response
@@ -860,7 +860,7 @@
                     :body {:subnet "bitecho.org/dev"
                            :path "a/b"
                            :seq 1
-                           :target-cid (apply str (repeat 64 "a"))}}
+                           :target-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
             signed-rec (:envelope (env2/sign-envelope-v2 rec-v2 pqc-signer))]
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/encode-canonical signed-rec)))))))
 
@@ -1067,9 +1067,9 @@
 ;; Graduated from bip059_s5b2_record_codec_test.cljc
 ;; =============================================================================
 
-(def ^:private cid-a (apply str (repeat 64 "a")))
+(def ^:private cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-(def ^:private cid-b (apply str (repeat 64 "b")))
+(def ^:private cid-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
 (def ^:private subnet-id "bitecho.org/dev")
 
@@ -1526,7 +1526,7 @@
   (some (fn [e] (when (= "diagnostic" (get e "event")) (get e "cause")))
         (:stdout-events res)))
 
-(defspec ^{:doc "cell/resolve-cell-mode agrees with status/core, server_shared, rehydrate, and http"}
+(defspec ^{:doc "account/resolve-cell-mode agrees with status/core, server_shared, rehydrate, and http"}
   prop-single-cell-mode-resolver-agreement
   50
   (let [mode-gen (gen/elements [nil :disabled :shadow-read-only :genesis-reserved :active-cutover :bogus])
@@ -1544,7 +1544,7 @@
                                has-cells? (assoc :cells {"c1" {:cell-id "c1" :status :live :origin-kind :escrow
                                                                :origin-id "e1" :amount 10 :asset-id :ECHO}})
                                has-escrows? (assoc :escrows {"e1" {:amount 10}}))
-                          resolved (cell/resolve-cell-mode st)
+                          resolved (account/resolve-cell-mode st)
                           sf-wire (get (status-core/render-status st {}) "security_flags")
                           sf-mode (keyword (get sf-wire "cell_shadow_mode"))
                           sz-node (server-shared/build-full-node-statusz-payload
@@ -1558,7 +1558,7 @@
                                            :active-cutover
                                            resolved)
                           http-mode (if (map? st)
-                                      (cell/resolve-cell-mode st)
+                                      (account/resolve-cell-mode st)
                                       :disabled)]
                       (and (contains? cell/valid-modes resolved)
                            (= resolved sf-mode)
@@ -1774,7 +1774,7 @@
         s3-pk (spki s3)
         recip-pk (spki recip)
         net-uri "devnet.bitecho.org"
-        gen-cid (apply str (repeat 64 "a"))
+        gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         st (:state (cell/direct-lock-cell
                     {:network-uri net-uri
                      :network-genesis-cid gen-cid
@@ -1792,7 +1792,7 @@
                      :owner-multisig {:threshold 2 :pubkeys [s1-pk s2-pk s3-pk]}
                      :amount 10000 :asset-id :ECHO :epoch 1
                      :meta {:entity-uri "bitecho.org/dev"}}))
-        tuple (vault/dac-spend-signing-tuple
+        tuple (account/dac-spend-signing-tuple
                {:network-uri net-uri :network-genesis-cid gen-cid
                 :dac-id "vd-ms" :vault-id "v-ms" :receiver recip-pk
                 :amount 500 :epoch 10 :nonce "ms-n1"})
@@ -1838,7 +1838,7 @@
         h-pk (spki holder)
         r-pk (spki recip)
         net-uri "devnet.bitecho.org"
-        gen-cid (apply str (repeat 64 "a"))]
+        gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
     (prop/for-all [amt (gen/choose 1 500)
                    ep (gen/choose 1 40)]
                   (let [st {:network-uri net-uri
@@ -1850,9 +1850,9 @@
                             :vault-spend-dacs {"vd-orphan" {:dac-id "vd-orphan" :vault-id "v-orphan" :holder-pubkey h-pk
                                                             :max-per-epoch-bps 1000 :issued-epoch 0 :expires-epoch 50
                                                             :epoch-spent {} :used-nonces {} :revoked? false}}}
-                        tuple (vault/dac-spend-signing-tuple {:network-uri net-uri :network-genesis-cid gen-cid
-                                                              :dac-id "vd-orphan" :vault-id "v-orphan" :receiver r-pk
-                                                              :amount amt :epoch ep :nonce "n1"})
+                        tuple (account/dac-spend-signing-tuple {:network-uri net-uri :network-genesis-cid gen-cid
+                                                                :dac-id "vd-orphan" :vault-id "v-orphan" :receiver r-pk
+                                                                :amount amt :epoch ep :nonce "n1"})
                         sig (basalt/bytes->hex (crypto/sign-canonical (:private holder) tuple))
                         res (vault/spend-via-vault-dac st {:dac-id "vd-orphan" :receiver r-pk :amount amt :epoch ep :nonce "n1" :signature sig})]
                     (and (false? (:ok? res))
@@ -1864,7 +1864,7 @@
   prop-bip064-w3b-fold-records-linear-hydration-and-exact-unpin 15
   (prop/for-all [n (gen/choose 20 80)
                  shared-cid-idx (gen/choose 0 19)]
-                (let [mk-cid (fn [i] (str (apply str (repeat 56 "a")) (subs (str "00000000" i) (- (count (str "00000000" i)) 8))))
+                (let [mk-cid (fn [i] (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (subs (str "00000000" i) (- (count (str "00000000" i)) 8))))
                       shared-cid (mk-cid shared-cid-idx)
                       recs (mapv (fn [i]
                                    {:subnet "bitecho.org/dev"
@@ -2157,7 +2157,7 @@
 
 (def ^:private w2a-pk (fressian/bytes->hex (:public w2a-kp)))
 
-(def ^:private w2a-puzzle-hash (apply str (repeat 64 "b")))
+(def ^:private w2a-puzzle-hash "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
 (defspec ^{:doc "BIP-065 Wave 2A: Fresh states, CLI flags, config policy, and security-flags echo default to :active-cutover."}
   prop-wave2a-fresh-state-defaults-to-active-cutover 50
@@ -2167,7 +2167,7 @@
                       cli (cell/parse-cell-shadow-flags [])
                       pol (cell/resolve-config-cell-shadow-policy {})
                       echo (flags/build-security-flags-echo {})]
-                  (and (= :active-cutover (cell/resolve-cell-mode st))
+                  (and (= :active-cutover (account/resolve-cell-mode st))
                        (true? (:ok? cli))
                        (= :active-cutover (:cell-shadow-mode cli))
                        (true? (:ok? pol))
@@ -2186,7 +2186,7 @@
                            :min-vault-balance-ech 100
                            :ledger {w2a-pk {:balance 1000000 :seq 0 :deps []}}}
                       vid (str "vault-w2a-" suffix)
-                      tuple (vault/vault-create-signing-tuple
+                      tuple (account/vault-create-signing-tuple
                              {:network-uri "devnet.bitecho.org"
                               :network-genesis-cid sample-genesis
                               :vault-id vid
@@ -2207,11 +2207,11 @@
                                                     :signature sig})
                       st1 (:state vres)
                       hid (str "htlc-w2a-" suffix)
-                      hlock (apply str (repeat 64 "c"))
+                      hlock "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                       hres (htlc/apply-consensus-htlc-lock
                             st1 {:htlc-id hid
                                  :sender w2a-pk
-                                 :receiver (apply str (repeat 64 "e"))
+                                 :receiver "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
                                  :asset-id :ECHO
                                  :amount h-amt
                                  :hashlock hlock
@@ -2225,7 +2225,7 @@
                       st-c1 (:state (cell/direct-lock-cell st-c0 {:origin-kind :vault :origin-id "v-parent"
                                                                   :owner w2a-pk :amount 5000 :asset-id :ECHO
                                                                   :custody-bucket :ecosystem :epoch 1}))
-                      prop-cid (apply str (repeat 64 "d"))
+                      prop-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                       ballot-sig (fressian/bytes->hex
                                   (crypto/sign (:private w2a-kp)
                                                (fressian/encode-canonical
@@ -2274,7 +2274,7 @@
                       eid (str "esc-w2b-" suffix)
                       bid (str "bnt-w2b-" suffix)
                       dac (str "vc-w2b-" suffix)
-                      dhash (apply str (repeat 64 "a"))
+                      dhash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       ;; 1. Escrow lock -> :cells only, zero :escrows
                       st1 (:state (sm/handle-event st0 {:type :lock-intent
                                                         :escrow-id eid
@@ -2345,15 +2345,15 @@
 ;; =============================================================================
 
 (def ^:private gen-cid-64
-  (apply str (repeat 64 "a")))
+  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 (def ^:private net-uri "devnet.bitecho.org")
 
-(def ^:private pk-alice (apply str (repeat 64 "1")))
+(def ^:private pk-alice "1111111111111111111111111111111111111111111111111111111111111111")
 
-(def ^:private pk-bob (apply str (repeat 64 "2")))
+(def ^:private pk-bob "2222222222222222222222222222222222222222222222222222222222222222")
 
-(def ^:private pk-carol (apply str (repeat 64 "3")))
+(def ^:private pk-carol "3333333333333333333333333333333333333333333333333333333333333333")
 
 (defn- make-cutover-state
   [& [{:keys [balances max-per-owner max-global max-sc max-nf epoch genesis-supply]
@@ -2425,10 +2425,10 @@
                                                    (assoc-in [:config :snapshot-schema-version] 2))
                                 :cell-nullifiers (-> omitted-base
                                                      (assoc :snapshot-schema-version 2 :cells {} :rev-by-origin {}
-                                                            :cell-nullifiers {(apply str (repeat 64 "b")) 5})
+                                                            :cell-nullifiers {"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 5})
                                                      (assoc-in [:config :snapshot-schema-version] 2)))
                       expected-supply (+ bal (if (= trigger :cells) amt 0))]
-                  (and (= :active-cutover (cell/resolve-cell-mode st-test))
+                  (and (= :active-cutover (account/resolve-cell-mode st-test))
                        (= expected-supply (treasury/total-supply-ech st-test))))))
 
 (deftest test-n1-validator-restart-omitted-vs-conflicting-mode
@@ -2629,7 +2629,7 @@
                            st1 {:origin-kind :vault :origin-id "v-parent" :owner spki-hex
                                 :amount 1000 :asset-id :ECHO :epoch 1}))
                   (assoc-in [:cell-shadow :max-active-cells-global] 0))
-          proposal-cid (apply str (repeat 64 "1"))
+          proposal-cid "1111111111111111111111111111111111111111111111111111111111111111"
           ballot (circle/sign-consent-ballot (:private kp) spki-hex proposal-cid :consent)
           consent-round {:proposal-cid proposal-cid
                          :lead-link-pubkey spki-hex

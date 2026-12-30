@@ -15,6 +15,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -761,16 +762,16 @@
 (deftest fix-browser-backup-restore-raw64-spki88-and-self-path-owner-test
   (testing "FIX-BROWSER-BACKUP-RESTORE-WAVE2B: 64-char raw hex <-> 88-char SPKI hex allowlist admission, echp1 Circle admission, and authenticated :self-path-owner storage/<pk>/* read ACL"
     (let [simon-pid (:simon config/default-circle-member-pubkeys)
-          member-raw64 (apply str (repeat 64 "a"))
+          member-raw64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           member-spki (str "302a300506032b6570032100" member-raw64)
           st-hex-allow {:subnet-policies {"bitecho.org/infra" {:read-policy :allowlist
                                                                :speak-policy :allowlist
                                                                :allowlist #{member-spki}}}}
-          stranger-raw64 (apply str (repeat 64 "b"))
+          stranger-raw64 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           stranger-spki (str "302a300506032b6570032100" stranger-raw64)
-          other-raw64 (apply str (repeat 64 "c"))
+          other-raw64 "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           backup-path (str "storage/" stranger-raw64 "/state-backup-v1")
-          backup-cid (apply str (repeat 64 "d"))]
+          backup-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"]
       (testing "Circle echp1 seat admitted on cold boot and allowlist admits BOTH 64-char raw hex and 88-char SPKI hex on bitecho.org/infra"
         (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-pid nil 100))))
         (is (true? (:admitted? (relay/check-subnet-speak-admission {} "bitecho.org/infra" simon-pid nil 100))))
@@ -1682,7 +1683,7 @@
             r-med (sb/seal-subnet-broadcast
                    {:subnet-id "bitecho.org/team" :key-epoch 1 :suite-id sb/mti-cipher-suite
                     :sender (:pubkey-hex alice) :privkey (:privkey-bytes alice)
-                    :seq 2 :text (apply str (repeat 60 "a")) :epoch 10 :burn-amount 0 :epoch-master-key master-key})]
+                    :seq 2 :text "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :epoch 10 :burn-amount 0 :epoch-master-key master-key})]
         (is (true? (:ok? r-short)))
         (is (true? (:ok? r-med)))
         (is (= (count (get-in r-short [:envelope :ciphertext-hex]))
@@ -1717,7 +1718,7 @@
                           :sender (:pubkey-hex alice)
                           :key-epoch "not-an-int"
                           :seq "bad"
-                          :msg-salt-hex (apply str (repeat 32 "a"))
+                          :msg-salt-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                           :ciphertext-hex "deadbeef"}
                          {:epoch-master-key master-key})
             r-huge-ct (sb/open-subnet-broadcast
@@ -1727,7 +1728,7 @@
                         :suite-id sb/mti-cipher-suite
                         :key-epoch 1
                         :seq 1
-                        :msg-salt-hex (apply str (repeat 32 "a"))
+                        :msg-salt-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         :ciphertext-hex (apply str (repeat (+ sb/max-ciphertext-hex-chars 4) "a"))}
                        {:epoch-master-key master-key})
             r-bad-salt (sb/seal-subnet-broadcast
@@ -2382,12 +2383,12 @@
                       sign-root (fn [tuple]
                                   {(:spki-hex k1) (basalt/bytes->hex (crypto/sign-canonical (:private k1) tuple))
                                    (:spki-hex k2) (basalt/bytes->hex (crypto/sign-canonical (:private k2) tuple))})
-                      st0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
-                                                           :network-genesis-cid test-genesis-cid
-                                                           :genesis-custody-supply (+ initial-bal 1002000)
-                                                           :root-unallocated (+ initial-bal 1002000)
-                                                           :chartered-vaults #{"vault:devnet.bitecho.org/root"
-                                                                               "vault:devnet.bitecho.org/root/protocol"}})
+                      st0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
+                                                             :network-genesis-cid test-genesis-cid
+                                                             :genesis-custody-supply (+ initial-bal 1002000)
+                                                             :root-unallocated (+ initial-bal 1002000)
+                                                             :chartered-vaults #{"vault:devnet.bitecho.org/root"
+                                                                                 "vault:devnet.bitecho.org/root/protocol"}})
                                  :root-owner-multisig root-ms)
                       c-root-p {:vault-id "vault:devnet.bitecho.org/root"
                                 :entity-uri "devnet.bitecho.org/root"
@@ -2398,7 +2399,7 @@
                                 :funding-source :root-unallocated}
                       c-root (vault/create-vault st0 (assoc c-root-p
                                                             :root-signatures
-                                                            (sign-root (vault/vault-create-signing-tuple
+                                                            (sign-root (account/vault-create-signing-tuple
                                                                         (assoc c-root-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
                       c-child-p {:vault-id "vault:devnet.bitecho.org/root/protocol"
                                  :entity-uri "devnet.bitecho.org/root/protocol"
@@ -2410,7 +2411,7 @@
                       c-child (vault/create-vault (:state c-root)
                                                   (assoc c-child-p
                                                          :root-signatures
-                                                         (sign-root (vault/vault-create-signing-tuple
+                                                         (sign-root (account/vault-create-signing-tuple
                                                                      (assoc c-child-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
                       st1 (:state c-child)
                       relock-amt (- initial-bal release-amt alloc-amt)
@@ -2464,7 +2465,7 @@
                       ;; MUT-10: :refund-intent on vault MUST be forbidden
                       refund-res (vault/reject-vault-refund st2 "vault:devnet.bitecho.org/root")
                       ;; Full 7-bucket INV-C1 conservation check
-                      cons-res (vault/verify-7-bucket-conservation st2)]
+                      cons-res (account/verify-7-bucket-conservation st2)]
                   (and (:ok? c-root)
                        (:ok? c-child)
                        (:ok? spend-res)
@@ -2492,13 +2493,13 @@
           sign-root (fn [tuple]
                       {(:spki-hex k1) (basalt/bytes->hex (crypto/sign-canonical (:private k1) tuple))
                        (:spki-hex k2) (basalt/bytes->hex (crypto/sign-canonical (:private k2) tuple))})
-          st0 (assoc (vault/init-vaults-state {:network-uri "devnet.bitecho.org"
-                                               :network-genesis-cid test-genesis-cid
-                                               :max-vaults 2
-                                               :min-vault-balance-ech 1000
-                                               :genesis-custody-supply 100000
-                                               :root-unallocated 100000
-                                               :chartered-vaults #{"vault:root"}})
+          st0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
+                                                 :network-genesis-cid test-genesis-cid
+                                                 :max-vaults 2
+                                                 :min-vault-balance-ech 1000
+                                                 :genesis-custody-supply 100000
+                                                 :root-unallocated 100000
+                                                 :chartered-vaults #{"vault:root"}})
                      :root-owner-multisig root-ms)
           ;; Dust floor rejected
           dust-res (vault/create-vault st0 {:vault-id "vault:dust"
@@ -2515,7 +2516,7 @@
                 :funding-source :root-unallocated}
           c1 (vault/create-vault st0 (assoc c1-p
                                             :root-signatures
-                                            (sign-root (vault/vault-create-signing-tuple
+                                            (sign-root (account/vault-create-signing-tuple
                                                         (assoc c1-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
           c2-p {:vault-id "vault:leaf"
                 :entity-uri "devnet.bitecho.org/id/leaf"
@@ -2526,7 +2527,7 @@
                 :funding-source :root-unallocated}
           c2 (vault/create-vault (:state c1) (assoc c2-p
                                                     :root-signatures
-                                                    (sign-root (vault/vault-create-signing-tuple
+                                                    (sign-root (account/vault-create-signing-tuple
                                                                 (assoc c2-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
           ;; Max vaults cap exceeded
           c3 (vault/create-vault (:state c2) {:vault-id "vault:overflow"
@@ -2544,19 +2545,19 @@
           dac-res (vault/issue-vault-spend-dac (:state c2)
                                                (assoc dac-p
                                                       :root-signatures
-                                                      (sign-root (vault/dac-issue-signing-tuple
+                                                      (sign-root (account/dac-issue-signing-tuple
                                                                   (assoc dac-p :network-uri "devnet.bitecho.org" :network-genesis-cid test-genesis-cid)))))
           sign-dac-spend (fn [amt ep]
                            (basalt/bytes->hex
                             (crypto/sign-canonical
                              (:private holder)
-                             (vault/dac-spend-signing-tuple {:network-uri "devnet.bitecho.org"
-                                                             :network-genesis-cid test-genesis-cid
-                                                             :dac-id "vdac-1"
-                                                             :vault-id "vault:root"
-                                                             :receiver (:spki-hex recv)
-                                                             :amount amt
-                                                             :epoch ep}))))
+                             (account/dac-spend-signing-tuple {:network-uri "devnet.bitecho.org"
+                                                               :network-genesis-cid test-genesis-cid
+                                                               :dac-id "vdac-1"
+                                                               :vault-id "vault:root"
+                                                               :receiver (:spki-hex recv)
+                                                               :amount amt
+                                                               :epoch ep}))))
           ;; Spend within 500 bps succeeds
           dac-spend-ok (vault/spend-via-vault-dac (:state dac-res)
                                                   {:dac-id "vdac-1"
@@ -2572,10 +2573,10 @@
                                                      :epoch 10
                                                      :signature (sign-dac-spend 1000 10)})
           ;; Atomic revocation on explicit revoke
-          rev-sig (sign-root (vault/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org"
-                                                              :network-genesis-cid test-genesis-cid
-                                                              :dac-id "vdac-1"
-                                                              :vault-id "vault:root"}))
+          rev-sig (sign-root (account/dac-revoke-signing-tuple {:network-uri "devnet.bitecho.org"
+                                                                :network-genesis-cid test-genesis-cid
+                                                                :dac-id "vdac-1"
+                                                                :vault-id "vault:root"}))
           rev-res (vault/revoke-vault-spend-dac (:state dac-spend-ok) "vdac-1" {:root-signatures rev-sig})
           dac-spend-after-rev (vault/spend-via-vault-dac (:state rev-res)
                                                          {:dac-id "vdac-1"
@@ -2597,7 +2598,7 @@
       (is (= :vault-dac-revoked (:error dac-spend-after-rev)))
       (is (nil? (cell-shadow/get-vault (:state sunset-res) "vault:root")))
       (is (= 50000 (:balance (cell-shadow/get-vault (:state sunset-res) "vault:leaf"))))
-      (is (:ok? (vault/verify-7-bucket-conservation (:state sunset-res)))))))
+      (is (:ok? (account/verify-7-bucket-conservation (:state sunset-res)))))))
 
 ;; =============================================================================
 ;; 3. Blocker 4: In-Band Validator-Set Rotation, Historical Catchup & Cold-Root Recovery

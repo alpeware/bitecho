@@ -525,10 +525,10 @@
                                      ["--file" "af_heart.bin" "--chunk-size" "65536"
                                       "--concurrency" "2" "--grace-epochs" "4" "--max-bytes" "523264"])
           get-cmd (cli/build-cmd-map "artifact-get-chunked"
-                                     ["--cid" (apply str (repeat 64 "a")) "--resume-dir" "/tmp/r"
+                                     ["--cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--resume-dir" "/tmp/r"
                                       "--concurrency" "3" "--max-bytes" "523264"])
           ver-cmd (cli/build-cmd-map "artifact-manifest-verify"
-                                     ["--cid" (apply str (repeat 64 "b")) "--grace-epochs" "4"])]
+                                     ["--cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "--grace-epochs" "4"])]
       (is (= "artifact-put-chunked" (get put-cmd "cmd")))
       (is (= 65536 (get put-cmd "chunk_size")))
       (is (= 2 (get put-cmd "concurrency")))
@@ -594,7 +594,7 @@
                 (let [pending (if in-pending? {sid {:session-id sid :caller "aa" :price 10}} {})
                       base-offer (cond-> {key-variant sid :caller "aa"}
                                    has-sig? (assoc :offer-hash "deadbeef" :signature "cafebabe")
-                                   has-x25519? (assoc :caller-x25519 (apply str (repeat 64 "1"))))
+                                   has-x25519? (assoc :caller-x25519 "1111111111111111111111111111111111111111111111111111111111111111"))
                       res (browser/classify-accept-offer-target base-offer pending)]
                   (cond
                     in-pending?
@@ -641,7 +641,7 @@
                  sub-name (gen/not-empty gen/string-alphanumeric)]
                 (let [kp (crypto/generate-keypair)
                       pub-hex (fressian/bytes->hex (:public-key kp))
-                      peer-pub (apply str (repeat 64 "a"))
+                      peer-pub "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       st (-> (hub-pers/init-light-state pub-hex {})
                              (assoc-in [:petnames pn-name] peer-pub)
                              (assoc-in [:petname-meta peer-pub] {:petname pn-name :voice-id "af_heart" :color "#34d399"})

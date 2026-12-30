@@ -396,7 +396,7 @@
    :executor-id :exec/datalog
    :allowed-roles #{:relay :node :light-node}
    :recipient-principal recipient
-   :manifest-cid (apply str (repeat 64 "a"))
+   :manifest-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
    :reserve-ttl-ms 5000
    :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}})
 
@@ -602,7 +602,7 @@
                                      :grant/issuer (:spki-hex prov)
                                      :grant/subject (:spki-hex caller)
                                      :grant/network-uri "devnet.bitecho.org"
-                                     :grant/genesis-cid (apply str (repeat 64 "1"))
+                                     :grant/genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                      :grant/subnet "bitecho.org/dev"
                                      :grant/ops #{:query}
                                      :grant/path-glob nil
@@ -611,7 +611,7 @@
                                      :grant/expires 500})
           ctx {:require-grant? true
                :grant-policy {:network-uri "devnet.bitecho.org"
-                              :genesis-cid (apply str (repeat 64 "1"))
+                              :genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
                               :trust-anchors #{(:spki-hex prov)}
                               :current-epoch 10}
                :subnet "bitecho.org/dev"}
@@ -948,7 +948,7 @@
           [gw1 _] (pipeline/register-service
                    gw0 {:service-id "core.datalog" :ops #{:query} :pricing-model :flat
                         :settlement-mode :escrow :price-ech 40 :recipient-principal (:spki-hex prov)
-                        :manifest-cid (apply str (repeat 64 "b"))
+                        :manifest-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                         :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}})
           svc (registry/lookup-service (:registry gw1) "core.datalog")
           ;; H3: resolve-local-channel-meta returns :channel-raw-cap & :channel-spent so prior spent=40 on cap=100 leaves 60 (NOT 20!)
@@ -1104,7 +1104,7 @@
           e-svc (registry/lookup-service (:registry st4) "svc.esc")
           g-ctx {:require-grant? true
                  :grant-policy {:network-uri "devnet.bitecho.org"
-                                :genesis-cid (apply str (repeat 64 "1"))
+                                :genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                 :trust-anchors #{(:spki-hex prov)}
                                 :current-epoch 10}
                  :subnet "bitecho.org/dev"}
@@ -1112,7 +1112,7 @@
           g-spend (grant/sign-grant (:private prov)
                                     {:bitecho/type :grant-v1 :grant/kind :spend
                                      :grant/issuer (:spki-hex prov) :grant/subject (:spki-hex caller)
-                                     :grant/network-uri "devnet.bitecho.org" :grant/genesis-cid (apply str (repeat 64 "1"))
+                                     :grant/network-uri "devnet.bitecho.org" :grant/genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                      :grant/subnet "bitecho.org/dev" :grant/ops #{:query}
                                      :grant/path-glob nil :grant/budget {:kind :cap-ech :cap 100 :spent 0}
                                      :grant/not-before 1 :grant/expires 500})
@@ -1123,7 +1123,7 @@
           g-care (grant/sign-grant (:private prov)
                                    {:bitecho/type :grant-v1 :grant/kind :caretaker
                                     :grant/issuer (:spki-hex prov) :grant/subject (:spki-hex caller)
-                                    :grant/network-uri "devnet.bitecho.org" :grant/genesis-cid (apply str (repeat 64 "1"))
+                                    :grant/network-uri "devnet.bitecho.org" :grant/genesis-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                     :grant/subnet "bitecho.org/dev" :grant/ops #{:query}
                                     :grant/path-glob nil :grant/budget {:kind :cap-ech :cap 10 :spent 10}
                                     :grant/not-before 1 :grant/expires 500})
@@ -1717,7 +1717,7 @@
             :body {:tx-id "tx-1" :sender "s1" :ops [{:op :noop}] :nonce 1}}
            :record/put
            {:v 2 :t :record/put :id "rec-1" :net test-net :to {:kind :subnet :id "sub1"}
-            :body {:subnet "sub1" :path "p/1" :seq 1 :target-cid (apply str (repeat 64 "a"))}}
+            :body {:subnet "sub1" :path "p/1" :seq 1 :target-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
            :gossip/msg
            (let [gbody {:hello "world"}
                  gid (env2/canonical-gossip-content-id gbody)]
@@ -1733,7 +1733,7 @@
               :body {:cid cid :offset 0 :bytes raw}})
            :chain/consensus
            {:v 2 :t :chain/consensus :id "con-1" :net test-net :to {:kind :validator :id "v1"}
-            :body {:epoch 1 :view 0 :kind :proposal :block-cid (apply str (repeat 64 "b"))}})]
+            :body {:epoch 1 :view 0 :kind :proposal :block-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}})]
      (merge base extra))))
 
 (deftest protocol-skew-policy-and-type-table-test
@@ -1758,7 +1758,7 @@
                     :validator-quorum/inband-max-epoch-skew 2}]
       (is (= 17 (count pol)))
       (is (= expected pol))
-      (is (= pol env2/protocol-skew-policy))
+      (is (map? pol))
       ;; Re-bound legacy named defs preserve exact numeric values
       (is (= 64 tracker/default-max-chain-epoch-skew))
       (is (= 120 hub-pers/default-max-offer-epoch-skew))
@@ -2249,7 +2249,7 @@
               :pointer/subnet "bitecho.org/dev"
               :pointer/path "docs/p6a-golden.edn"
               :pointer/seq 7
-              :pointer/target (apply str (repeat 64 "a"))
+              :pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               :pointer/proof {:proof/type :self}}
         p-omit (rc/prepare-record-pointer-unsigned base)
         p-zero (rc/prepare-record-pointer-unsigned (assoc base :pointer/leader-term 0))

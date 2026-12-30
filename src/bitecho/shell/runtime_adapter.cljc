@@ -855,7 +855,7 @@
                   (get-in ident [:peer-identity :principal-id]))]
       (when (and pk sk)
         (cond-> {:signer-alg :mldsa65 :signer-pk pk :signer-sk sk}
-          (and (string? pid) (not (str/blank? pid))) (assoc :principal-id pid))))))
+          (schema/non-blank-str? pid) (assoc :principal-id pid))))))
 
 (defn resolve-key-provider
   "BIP-061 Wave 4A/4B (`Lumen 1023` L2): Resolves an `IKeyProvider` from an identity map

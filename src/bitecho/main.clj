@@ -145,7 +145,7 @@
                          (or (:inband-snapshot-fetcher cfg)
                              (fn [pubkey nonce]
                                (when-let [st (some-> (:state-atom val-node) deref)]
-                                 (when-let [snap (mesh/build-validator-chain-state-snapshot
+                                 (when-let [snap (core-mesh/build-validator-chain-state-snapshot
                                                   st (:identity val-node) pubkey nonce)]
                                    [snap])))))
         gw-ctx (when-not (:service-gateway-atom cfg)

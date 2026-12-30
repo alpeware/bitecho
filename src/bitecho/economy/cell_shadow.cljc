@@ -101,7 +101,7 @@
 
 (defn- non-blank?
   [s]
-  (and (string? s) (not (str/blank? s))))
+  (schema/non-blank-str? s))
 
 (defn- assoc-some
   [m & kvs]
@@ -647,8 +647,6 @@
                     (seq (:rev-by-origin state))
                     (seq (:cell-nullifiers state))))))
 
-(def resolve-cell-mode "Re-export of `bitecho.economy.account/resolve-cell-mode`." account/resolve-cell-mode)
-
 (defn rehydrate-shadow-from-consensus-cells
   "Gate G-C2a / G-C2b-2 / P5-B: Purely reconstructs `:cell-shadow` ephemeral working indexes
    (`:by-origin`, `:totals-by-origin`, `:totals-by-custody`, `:burn-totals`, `:nullifiers`,
@@ -659,7 +657,7 @@
   ([state opts]
    (try
      (let [mode (or (:mode opts)
-                    (let [m (resolve-cell-mode state)]
+                    (let [m (account/resolve-cell-mode state)]
                       (if (and (= :disabled m) (consensus-requires-cutover? state))
                         :active-cutover
                         m)))

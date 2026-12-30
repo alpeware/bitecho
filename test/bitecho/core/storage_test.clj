@@ -111,9 +111,9 @@
       (let [unpack #(storage/unpack-encrypted-state (merge {:privkey priv :pubkey pub :blob blob :pointer ptr :min-expected-seq 5} %))
             unpack-res (unpack {})
             rollback-res (unpack {:min-expected-seq 6})
-            sig-fail (unpack {:pointer (assoc ptr :pointer/sig (apply str (repeat 128 "0")))})
-            mismatch-fail (unpack {:pointer (assoc ptr :pointer/target (apply str (repeat 64 "f")))})
-            cid-fail (unpack {:blob (assoc blob :blob/cid (apply str (repeat 64 "a")))})]
+            sig-fail (unpack {:pointer (assoc ptr :pointer/sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")})
+            mismatch-fail (unpack {:pointer (assoc ptr :pointer/target "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")})
+            cid-fail (unpack {:blob (assoc blob :blob/cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")})]
         (is (:ok? unpack-res))
         (is (= state-data (:data unpack-res)))
         (is (= 5 (:seq unpack-res)))
@@ -198,7 +198,7 @@
   prop-encrypt-shared-descriptor-nil-nonce-fails-closed 25
   (prop/for-all [seed gen/large-integer seg (gen/not-empty gen/string-alphanumeric)]
                 (let [gk (crypto/sha256 (fressian/utf8->bytes (str "gk-" seed)))
-                      desc {:network-uri "devnet.bitecho.org" :network-genesis-cid (apply str (repeat 64 "a"))
+                      desc {:network-uri "devnet.bitecho.org" :network-genesis-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                             :path (str "root/" seg) :parent-path "root" :version 1 :members {} :owner-multisig {:threshold 0 :pubkeys []}}
                       err (try (circle/encrypt-shared-descriptor desc gk nil) nil
                                (catch clojure.lang.ExceptionInfo ex (:error (ex-data ex))))

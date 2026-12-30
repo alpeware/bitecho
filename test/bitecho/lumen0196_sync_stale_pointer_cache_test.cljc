@@ -357,7 +357,7 @@
   (testing "Axiom M1: --sync=false and --local-only=false parse strictly false, never suppress refresh, respect last-wins/subargs, and reject invalid values"
     (let [sub "bitecho.org/dev"
           path "plans/tracker.edn"
-          warm-cid (apply str (repeat 64 "a"))
+          warm-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           base-st (:state (make-node "m1-state" {:subnet-id sub}))
           warm-art-st (-> base-st
                           (assoc-in [:artifact-pointers [sub path]] {:pointer/target warm-cid})
@@ -418,9 +418,9 @@
         (is (false? (get (first @sent-maps) "sync"))))
 
       (let [st-warm (assoc-in base-st [:artifact-pointers [sub path]]
-                              {:pointer/target (apply str (repeat 64 "a"))})
-            st-blob (assoc-in st-warm [:artifact-blobs (apply str (repeat 64 "a"))]
-                              {:blob/cid (apply str (repeat 64 "a")) :blob/bytes (fressian/utf8->bytes "v")})
+                              {:pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+            st-blob (assoc-in st-warm [:artifact-blobs "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                              {:blob/cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :blob/bytes (fressian/utf8->bytes "v")})
             blank-plan (hub-storage/plan-pointer-readthrough st-blob "artifact-get"
                                                              {"path" path "cid" "  " "sync" true})]
         (is (true? (:needed? blank-plan)))

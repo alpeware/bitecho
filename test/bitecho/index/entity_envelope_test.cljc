@@ -158,7 +158,7 @@
       (is (true? (ee/valid-envelope? (assoc base :entity/authority mldsa-spki))))
       (is (true? (ee/valid-envelope? (assoc base :entity/authority valid-echp1))))
       (is (false? (ee/valid-envelope? (assoc base :entity/authority forged-echp1))))
-      (is (false? (ee/valid-envelope? (assoc base :entity/authority (apply str (repeat 100 "a")))))))
+      (is (false? (ee/valid-envelope? (assoc base :entity/authority "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))))
     (testing "r2: valid-envelope? enforces set? on :entity/tags and vector? of valid maps on :entity/refs"
       (let [base {:schema ee/envelope-schema
                   :entity/id "guard-1"

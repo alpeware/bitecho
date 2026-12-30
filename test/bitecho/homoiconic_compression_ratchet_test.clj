@@ -59,18 +59,18 @@
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 328834
-   :max-sexprs-per-cap 6996.5
+   :max-total-sexprs 328165
+   :max-sexprs-per-cap 6982.3
    :min-cljc-share 0.7865
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-069 Wave 1; zero slack)
-   :max-shell-total-sexprs 103367
-   :max-shell-browser-sexprs 23190
-   :max-shell-node-light-sexprs 26362
-   :max-shell-jvm-light-sexprs 7936
-   :max-shell-node-full-sexprs 21622
-   :max-shell-jvm-full-sexprs 11321
+   ;; P4: Per-target shell s-exprs (BIP-069 Wave 2B; zero slack)
+   :max-shell-total-sexprs 103206
+   :max-shell-browser-sexprs 23184
+   :max-shell-node-light-sexprs 26361
+   :max-shell-jvm-light-sexprs 7933
+   :max-shell-node-full-sexprs 21606
+   :max-shell-jvm-full-sexprs 11276
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 5
@@ -96,14 +96,14 @@
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 1 + BIP-071 FINAL)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 2B)
    :max-test-files 154
-   :max-test-sexprs 338122
-   :max-test-prod-sexpr-ratio 1.02825
+   :max-test-sexprs 337422
+   :max-test-prod-sexpr-ratio 1.02821
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
-   :min-defspec-share 0.41421})
+   :min-defspec-share 0.41442})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

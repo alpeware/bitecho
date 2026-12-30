@@ -286,7 +286,7 @@
 (deftest manifest-ast-and-metering-test
   (testing "Valid manifest + dual-CID + authority passes; tampered CID/source/authority fail closed"
     (let [b (make-bundle {})
-          bad-cid (apply str (repeat 64 "0"))
+          bad-cid "0000000000000000000000000000000000000000000000000000000000000000"
           ok-r (prpc/validate-plugin-manifest
                 (:manifest-bytes b)
                 {:expected-manifest-cid (:manifest-cid b) :source-bytes (:source-bytes b)
@@ -557,7 +557,7 @@
                  :bounds {:max-eval-ms 800 :max-steps 5000 :max-alloc-bytes 131072}
                  :caller-policy {:allowed-peers #{pk-caller-1} :allow-dac-scope? false}})
           op-art {:allowed-subnets #{"bitecho.org/dev" "bitecho.org/ops"} :allowed-prefixes ["plans"]}
-          cid64 (apply str (repeat 64 "a"))
+          cid64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           san (prpc/sanitize-plugin-snapshot
                {:status {:finalized-epoch 100 :lan-ip "192.168.1.5"}
                 :peers {"p1" {:phase :open :ip "10.0.0.1" :hostname "box.local" :endpoint "udp://1.2.3.4:5011"}}})]
@@ -638,7 +638,7 @@
           pqc-ptr (assoc pqc-body :pointer/sig-alg :mldsa65 :pointer/principal-proof pqc-proof)
           rot-reg (make-rotation-reg ed-hex (:principal-id pqc-s) 10)]
       (is (true? (:ok? (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1)))))
-      (is (= :plugin-pointer-target-mismatch (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr (apply str (repeat 64 "0"))))))
+      (is (= :plugin-pointer-target-mismatch (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr "0000000000000000000000000000000000000000000000000000000000000000"))))
       (is (= :plugin-pointer-signature-invalid (:error (prpc/verify-signed-pointer-for-plugin-install (assoc ed-ptr :pointer/sig "0000") (:manifest-cid b1)))))
       (is (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-epoch 50}) [:detail :detail])))
       (is (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-ms 99999999}) [:detail :detail])))
@@ -773,7 +773,7 @@
           issuer (make-mldsa65-signer "gate0b-n6-issuer")
           caller (make-mldsa65-signer "gate0b-n6-caller")
           other (make-mldsa65-signer "gate0b-n6-other")
-          gen-cid (apply str (repeat 64 "a"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           good-grant (:grant (grant/issue-grant
                               issuer
                               {:grant/kind :peer-rpc :grant/issuer (:principal-id issuer) :grant/subject (:principal-id caller)

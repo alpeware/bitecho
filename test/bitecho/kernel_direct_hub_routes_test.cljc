@@ -765,7 +765,7 @@
           k-res (kernel/step k0 [{:op :hub.identity/exec
                                   :genesis-cid test-genesis-cid
                                   :action :exec-import-state
-                                  :cmd {"state_hex" "not-valid-hex" "sha256" (apply str (repeat 64 "0"))}}])
+                                  :cmd {"state_hex" "not-valid-hex" "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :state-import-rejected])))
       (is (diag-conserved? d))))
@@ -803,7 +803,7 @@
                           :ingress bad-ing
                           :genesis-cid test-genesis-cid
                           :action :exec-petname-set
-                          :cmd {"name" "evil" "pubkey" (apply str (repeat 64 "a"))}}
+                          :cmd {"name" "evil" "pubkey" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
                    (= :wire bad-ing) (assoc :schema-version 1))
               r (kernel/step k0 [ev])
               d (get-in r [:state :diagnostics])]
@@ -825,7 +825,7 @@
                                   :action :exec-directory-register
                                   :privkey-bytes priv
                                   :cmd {"name" "alice"
-                                        "directory_pubkey" (apply str (repeat 64 "1"))}}])]
+                                        "directory_pubkey" "1111111111111111111111111111111111111111111111111111111111111111"}}])]
       (is (false? (contains-secret-key? (:effects k-res))))
       (is (false? (contains-secret-key? (get-in k-res [:state :diagnostics])))))))
 
@@ -1486,8 +1486,8 @@
     (let [alice (env2-h/make-spki-identity "s6-2-e2ee-alice")
           bob (env2-h/make-spki-identity "s6-2-e2ee-bob")
           sub "chat/s6-2-e2ee"
-          k1 (crypto/sha256 (basalt/hex->bytes (apply str (repeat 64 "1"))))
-          k2 (crypto/sha256 (basalt/hex->bytes (apply str (repeat 64 "2"))))
+          k1 (crypto/sha256 (basalt/hex->bytes "1111111111111111111111111111111111111111111111111111111111111111"))
+          k2 (crypto/sha256 (basalt/hex->bytes "2222222222222222222222222222222222222222222222222222222222222222"))
           policy {:confidentiality/mode :encrypted-members
                   :confidentiality/reject-cleartext? true
                   :confidentiality/min-key-epoch 2}
@@ -1740,8 +1740,8 @@
                       h-hub (hub-sess/compute-offer-hash offer)
                       st-sub {:subnet-id "devnet.bitecho.org"}
                       sid (str "sid-" slug)
-                      xpub (apply str (repeat 64 "a"))
-                      ack-sig (apply str (repeat 128 "b"))]
+                      xpub "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                      ack-sig "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
                   (and (= h-leg h-hub)
                        (true? (hub-sess/matching-offer-hash? offer st-sub h-hub))
                        (= (hub-sess/matching-offer-hash? offer st-sub h-hub)
@@ -2836,7 +2836,7 @@
                  ep-delta (gen/choose -10 10)
                  skew-ms (gen/choose -1000000 1000000)
                  max-pm (gen/choose 1 5)]
-                (let [peer-pk (apply str (repeat 64 "a"))
+                (let [peer-pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       now-ms 1800000000000
                       st0 (peer-rpc/init-peer-rpc-server-state
                            {:policy {:peers {peer-pk {:allow #{:peer-diag}
@@ -3006,7 +3006,7 @@
     {:pub (basalt/bytes->hex (:public kp))
      :priv (:private kp)}))
 
-(def ^:private genesis-cid-hex (apply str (repeat 64 "a")))
+(def ^:private genesis-cid-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 (def ^:private net-uri "devnet.bitecho.org")
 
@@ -3829,7 +3829,7 @@
   (testing "BIP-059 §2 P5: record->entity-envelope is a pure read-only projection"
     (let [c1 (make-cid "doc-1")
           rec {:subnet "bitecho.org/dev" :path "plans/bips/s3.md" :target c1 :seq 3 :leader-term 1
-               :authority (apply str (repeat 88 "a")) :mode :full}
+               :authority "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :mode :full}
           env (entity-env/record->entity-envelope rec {:entity-type :artifact :updated-at-ms 12345})]
       (is (= entity-env/envelope-schema (:schema env)))
       (is (= "plans/bips/s3.md" (:entity/id env)))
@@ -3844,9 +3844,9 @@
 
 ;; Graduated from test/bitecho/bip059_s4a2_live_wiring_test.cljc (Wave 9B)
 
-(def ^:private pk-auth-1 (str "302a300506032b6570032100" (apply str (repeat 64 "1"))))
+(def ^:private pk-auth-1 (str "302a300506032b6570032100" "1111111111111111111111111111111111111111111111111111111111111111"))
 
-(def ^:private pk-caller-1 (str "302a300506032b6570032100" (apply str (repeat 64 "a"))))
+(def ^:private pk-caller-1 (str "302a300506032b6570032100" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
 
 (defn- make-plugin-bundle
   [{:keys [service-id version source ops]}]
@@ -3901,7 +3901,7 @@
                 :price-ech 10
                 :retention bad-ret
                 :recipient-principal pk-auth-1
-                :manifest-cid (apply str (repeat 64 "a"))
+                :manifest-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}})]
         (is (false? (:ok? v)) (str "Expected fail-closed for " smode " + " bad-ret))
         (is (= :rpc-invalid-retention-mode (:error v)))))
@@ -3914,7 +3914,7 @@
                  :price-ech 10
                  :retention :wal-pinned
                  :recipient-principal pk-auth-1
-                 :manifest-cid (apply str (repeat 64 "a"))
+                 :manifest-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                  :split-policy {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0}})]
       (is (true? (:ok? ok-v)))))
 
@@ -4220,9 +4220,9 @@
 
 (def ^:private other-s5b1-net-uri "mainnet.bitecho.org")
 
-(def ^:private gen-cid (apply str (repeat 64 "a")))
+(def ^:private gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-(def ^:private other-gen-cid (apply str (repeat 64 "b")))
+(def ^:private other-gen-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
 (def ^:private subnet-id "bitecho.org/dev")
 
@@ -4951,8 +4951,8 @@
 
 #?(:clj
    (deftest g-d1a-shared-parse-private-key-pem-test
-     (testing "http-shell/parse-private-key-pem delegates to shell-id/parse-private-key-pem and parses EC, Ed25519, and RSA PKCS#8 PEMs"
-       (is (identical? shell-id/parse-private-key-pem http-shell/parse-private-key-pem))
+     (testing "shell-id/parse-private-key-pem parses EC, Ed25519, and RSA PKCS#8 PEMs"
+       (is (fn? shell-id/parse-private-key-pem))
        (doseq [alg ["EC" "Ed25519" "RSA"]]
          (let [kpg (java.security.KeyPairGenerator/getInstance alg)
                _ (when (= alg "RSA") (.initialize kpg 2048))
@@ -6647,7 +6647,7 @@
 (deftest gate-hh3a-wire-dac-and-pqc-grant-v1-peer-rpc-test
   (testing "Gate HH-3a #2 (Nexus #2 + V-HH3-3): wire DAC rotation/never-expires + first-class PQC :grant-v1 :peer-rpc (0x03 & 0x04) + Rule 5 :diagnose"
     (let [prov (pqc/default-mldsa65-provider)
-          gen-cid (apply str (repeat 64 "a"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           net-uri "bitecho://devnet"
           mk-dsa (fn [tag]
                    (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes tag)))
@@ -7211,8 +7211,8 @@
         (is (= 500 (:channel-cap meta-with-reg)))))
 
     (testing ":require-pqc-identity? true rejects classical-only Ed25519 caller-auth fail-closed"
-      (let [q-hash (apply str (repeat 64 "a"))
-            p-sha (apply str (repeat 64 "b"))
+      (let [q-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            p-sha "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             ca-ed (pipeline/sign-caller-auth (:private old-kp)
                                              {:channel-id "ch-ed"
                                               :holder old-pk
@@ -7298,7 +7298,7 @@
           dl-atom (atom (cap-dl/init-datalog-conn))
           def-atom (atom {})
           sub-st {:subnet-id "devnet.bitecho.org"
-                  :data {:pointers {"p1" {:pointer/path "p1" :pointer/target (apply str (repeat 64 "a")) :pointer/seq 1 :pointer/authority (apply str (repeat 64 "b"))}}}}
+                  :data {:pointers {"p1" {:pointer/path "p1" :pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :pointer/seq 1 :pointer/authority "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}
           ctx (server-ctx/build-server-rpc-ctx
                {:runtime-name :test
                 :config {:subnet-id "devnet.bitecho.org"
@@ -8246,7 +8246,7 @@
         (is (not (:ok? (env2/validate-rpc-call-channel :sci-eval :http)))))
       ;; :gossip/msg content-id binding fail-closed
       (let [g (env2/sample-envelope-v2 :gossip/msg {:epoch 331000})
-            bad-id (apply str (repeat 64 "f"))]
+            bad-id "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
         (is (:ok? (vw g)))
         (is (not (:ok? (vw (assoc (assoc-in g [:body :msg-id] bad-id) :id bad-id)))))))))
 
@@ -8353,7 +8353,7 @@
   prop-w3c-dtls-consensus-v2-roundtrip-and-n1-compat 15
   (prop/for-all [ep (gen/choose 1 500000) term (gen/choose 0 5000)
                  kind (gen/elements [:receive-propose :receive-vote :proposal :vote :state-sync :receive-gossip])]
-                (let [bh (apply str (repeat 64 "a"))
+                (let [bh "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       ev (cond-> {:type kind :epoch ep :block-cid bh :sender "aa"}
                            (= kind :receive-propose) (assoc :txs (vec (range 1200)) :pad (apply str (repeat 70000 "x")))
                            (= kind :state-sync) (assoc :entries (vec (range 4500))))
@@ -8863,7 +8863,7 @@
                        (gen/elements [:submit :done-cur :done-stale :fail-locked :unknown-req-id])
                        1 30)]
                 (let [gcid p1a-genesis-cid
-                      locked-kp (kp/make-locked-key-provider (str (apply str (repeat 64 "a"))))
+                      locked-kp (kp/make-locked-key-provider (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
                       locked-shell (sim/create-sim-shell {:key-provider locked-kp})
                       init-k (kernel/init-kernel-state {:genesis-cid gcid})
                       init-model {:next-id 1 :gen 1 :pending {}}]

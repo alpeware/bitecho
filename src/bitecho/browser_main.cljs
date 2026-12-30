@@ -820,7 +820,7 @@
               :anchorAddress anchor-addr
               :anchorPubkey anchor-pub
               :keyMode :yubikey-discoverable
-              :fidoSecurity (get-in dashboard [:fido-authenticator])
+              :fidoSecurity (:fido-authenticator dashboard)
               :offersApproved (:offers-approved st7)
               :supervisedAgentsCount (count (:supervised-agents st7))
               :supervisedAgentRevoked (= :revoked (get-in st7 [:supervised-agents "sub-agent-alpha" :status]))
@@ -1631,7 +1631,7 @@
                                                        (or (nil? peer-phase) (= :open peer-phase)))
                                               pid)))
                                         channels))
-           pubkey-hex (or (get-in light-st [:pubkey])
+           pubkey-hex (or (:pubkey light-st)
                           (when-let [kp (:keypair node)]
                             (when (:public-key kp)
                               (fressian/bytes->hex (:public-key kp)))))]
@@ -1726,8 +1726,7 @@
         mesh-peers (get-in node [:mesh-conns :peers] {})
         relay-url (:relay-url node)
         dual-relay? (boolean (and (hub-dispatch/env-routing-hint env :p2p-broadcast?)
-                                  (string? relay-url)
-                                  (not (str/blank? relay-url))))
+                                  (schema/non-blank-str? relay-url)))
         wire-bytes (encode-browser-wire-envelope! node-atom env nil)
         open-dcs (filter (fn [[nid dc]]
                            (let [pid (if (or (keyword? nid) (symbol? nid)) (name nid) (str nid))
@@ -3231,7 +3230,7 @@
               pub-hex (or (:pubkey snap) (get-in snap [:light-state :pubkey]))
               priv-bytes (get-in snap [:keypair :private-key])
               dom-sec (:webcrypto-domain-secret snap)
-              should-wrap? (and (string? pub-hex) (not (str/blank? pub-hex))
+              should-wrap? (and (schema/non-blank-str? pub-hex)
                                 (some? priv-bytes)
                                 (not (contains? #{:webauthn-prf-non-extractable :webauthn-locked}
                                                 (detect-browser-keystore-tier snap))))]

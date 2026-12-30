@@ -22,16 +22,19 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
+            [bitecho.schema :as schema]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.mesh :as mesh]
+            [bitecho.shell.runtime-adapter :as rt-adapter]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -158,10 +161,6 @@
           in (ByteArrayInputStream. (.getBytes ^String pem-str StandardCharsets/US_ASCII))]
       (vec (.generateCertificates cf in)))))
 
-(def parse-private-key-pem
-  "Parses a PKCS#8 `PrivateKey` from PEM (EC, Ed25519, or RSA); delegates to `bitecho.shell.identity/parse-private-key-pem`."
-  identity/parse-private-key-pem)
-
 (defn- cert-covers-domain?
   [^X509Certificate cert ^String expected-domain]
   (let [expected (str/lower-case (str/trim expected-domain))
@@ -213,7 +212,7 @@
         (.update verifier challenge)
         (when-not (.verify verifier sig)
           (throw (ex-info "Private key does not match leaf certificate" {})))))
-    (when (and (string? expected-domain) (not (str/blank? expected-domain)) (not= expected-domain "localhost"))
+    (when (and (schema/non-blank-str? expected-domain) (not= expected-domain "localhost"))
       (when-not (cert-covers-domain? leaf expected-domain)
         (throw (ex-info (str "Certificate does not cover domain: " expected-domain) {:domain expected-domain}))))
     true))
@@ -273,7 +272,7 @@
         (try
           (let [{:keys [cert-pem key-pem]} (edn/read-string (slurp bundle-file))
                 certs (parse-cert-chain-pem cert-pem)
-                priv (parse-private-key-pem key-pem)]
+                priv (identity/parse-private-key-pem key-pem)]
             (validate-tls-bundle! certs priv domain)
             {:certificates certs
              :private-key priv
@@ -287,7 +286,7 @@
   "Validates, persists, and atomically hot-reloads `cert-pem` + `key-pem` into `tls-manager`."
   [tls-manager cert-pem key-pem]
   (let [certs (parse-cert-chain-pem cert-pem)
-        priv-key (parse-private-key-pem key-pem)]
+        priv-key (identity/parse-private-key-pem key-pem)]
     (validate-tls-bundle! certs priv-key (:domain tls-manager))
     (save-tls-bundle! (:state-dir tls-manager) cert-pem key-pem)
     (let [new-bundle {:certificates certs
@@ -317,12 +316,12 @@
         bundle (if (and disk-bundle (> (:expires-at disk-bundle) now))
                  disk-bundle
                  (generate-self-signed-cert domain 30))
-        tls-root-atom (server-shared/init-atom-cursor!
+        tls-root-atom (rt-adapter/init-atom-cursor!
                        default-http-runtime-atom
                        [:tls-managers (java.util.UUID/randomUUID)]
                        {:bundle bundle :ssl-context nil})
         bundle-atom (server-shared/make-atom-cursor tls-root-atom [:bundle])
-        ssl-ctx-atom (server-shared/init-atom-cursor! tls-root-atom [:ssl-context] (build-ssl-context bundle-atom))
+        ssl-ctx-atom (rt-adapter/init-atom-cursor! tls-root-atom [:ssl-context] (build-ssl-context bundle-atom))
         mgr-base {:ssl-context-atom ssl-ctx-atom
                   :bundle-atom bundle-atom
                   :state-dir state-dir
@@ -383,7 +382,7 @@
          host-hdr (first (get headers :header/host))
          host (if host-hdr (str/lower-case (first (str/split host-hdr #":"))) "localhost")
          dac-hdr (first (get headers :header/x-bitecho-dac))
-         parsed-dac (when (and (string? dac-hdr) (not (str/blank? dac-hdr)))
+         parsed-dac (when (schema/non-blank-str? dac-hdr)
                       (try
                         (let [d (:value (fressian/decode-wire-bounded
                                          (acme-proto/base64url-decode (str/trim dac-hdr))))]
@@ -933,7 +932,7 @@
 
 (defn- lookup-acme-http01-key-auth
   [subnet-runtime token now-ms]
-  (when (and subnet-runtime (string? token) (not (str/blank? token)))
+  (when (and subnet-runtime (schema/non-blank-str? token))
     (let [res (infra/resolve-path-blob! subnet-runtime (str "acme/challenge/" token) now-ms)]
       (when (:ok? res)
         (let [bs (get-in res [:blob :blob/bytes])
@@ -1550,7 +1549,7 @@
                               (vec (:chain-state-snapshots @(:subnet-atom subnet-runtime)))
 
                               :else [])
-                  burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
+                  burn-fl (long (or (:burn-floor config) (:min-signaling-burn config) 100))
                   st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
                   resp (server-shared/build-relay-chain-state-response
                         {:pubkey (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
@@ -1804,7 +1803,7 @@
                                  (:subnet-atom target-rt) #(read-jvm-config-blob-utf8 target-rt %))
                   pub-web-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
                   pub-read-acl (core-infra/evaluate-blob-read-acl
-                                {:cid (core-infra/normalize-cid req-cid) :matching-ptrs matching-ptrs
+                                {:cid (schema/normalize-cid req-cid) :matching-ptrs matching-ptrs
                                  :requested-subnet q-subnet :default-subnet (:subnet-id inst)
                                  :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
                                  :reader-pubkey (:reader read-auth) :read-auth-ok? (boolean (:ok? read-auth))
@@ -1816,7 +1815,7 @@
                     :pub-blob-cids pub-blob-cids :pub-web-target? pub-web-target?
                     :matching-ptrs matching-ptrs :admitted-subnet admitted-kb-sub
                     :read-auth-ok? (:ok? read-auth) :config config :meter-policy meter-policy
-                    :ncid (core-infra/normalize-cid req-cid) :policy (:policy pub-read-acl)})]
+                    :ncid (schema/normalize-cid req-cid) :policy (:policy pub-read-acl)})]
               (if-not (:admitted? enf-gate)
                 (send-http-artifact-gate-rejected! exchange target-rt :enforcement enf-gate)
                 (let [p-gate (core-infra/evaluate-artifact-http-pressure
@@ -1970,7 +1969,7 @@
                         @sa)
                   cs-pol (cell-shadow/resolve-config-cell-shadow-policy config)
                   cs-mode (if (map? vst)
-                            (cell-shadow/resolve-cell-mode vst)
+                            (account/resolve-cell-mode vst)
                             (if (:ok? cs-pol) (:cell-shadow-mode cs-pol) :active-cutover))
                   cs-sz (cell-shadow/shadow-status-summary (:cell-shadow vst) cs-mode (:cells vst))]
               (if wants-json?
@@ -2233,10 +2232,10 @@
                          merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
                      (cond-> base
                        (seq merged-pols) (assoc :subnet-policies merged-pols)))
-        server-root-atom (server-shared/init-atom-cursor!
+        server-root-atom (rt-adapter/init-atom-cursor!
                           default-http-runtime-atom
                           [:servers (java.util.UUID/randomUUID)]
-                          {:shell (infra/init-shell-state :http-shell)
+                          {:shell (core-infra/init-shell-state :http-shell)
                            :forwarded-ips {}
                            :relay (when-not (:relay-atom config) (relay/init-relay-state relay-opts))
                            :relay-waiters {}
@@ -2260,7 +2259,7 @@
         relay-atom (or (:relay-atom config) (server-shared/make-atom-cursor server-root-atom [:relay]))
         relay-waiters-atom (or (:relay-waiters-atom config) (server-shared/make-atom-cursor server-root-atom [:relay-waiters]))
         cas-retry-atom (server-shared/make-atom-cursor server-root-atom [:cas-retry])
-        state-root-atom (server-shared/init-atom-cursor!
+        state-root-atom (rt-adapter/init-atom-cursor!
                          server-root-atom
                          [:state-root]
                          (reduce (fn [r spec]
@@ -2504,7 +2503,7 @@
   "BIP-057 Phase 3 (`L1`): Reads persisted EDN lines from `<state-dir>/rpc-receipts.wal.edn`,
    returning `[]` when the file does not exist."
   [state-dir]
-  (when (and (string? state-dir) (not (str/blank? state-dir)))
+  (when (schema/non-blank-str? state-dir)
     (let [f (io/file state-dir "rpc-receipts.wal.edn")]
       (if (.exists f)
         (vec (str/split-lines (slurp f)))

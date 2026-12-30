@@ -20,8 +20,6 @@
    (and (string? s)
         (re-matches #"(?i)[0-9a-f]{64}" (str/trim s)))))
 
-(def normalize-hex "Re-export of `schema/normalize-hex`." schema/normalize-hex)
-
 (defn normalize-party
   "Normalizes a public key party identifier (string hex or byte array) to lower-case hex string."
   [p]
@@ -36,12 +34,12 @@
    (canonical-escrow-id-str payer receiver amount deliverable-hash created-epoch expires-epoch nonce nil))
   ([payer receiver amount deliverable-hash created-epoch expires-epoch nonce network-uri]
    (str "bitecho-escrow-v1|"
-        (when (and (string? network-uri) (not (str/blank? network-uri)))
+        (when (schema/non-blank-str? network-uri)
           (str (str/trim network-uri) "|"))
         (normalize-party payer) "|"
         (normalize-party receiver) "|"
         (long (if (integer? amount) amount (or amount 0))) "|"
-        (normalize-hex deliverable-hash) "|"
+        (schema/normalize-hex deliverable-hash) "|"
         (long (if (integer? created-epoch) created-epoch (or created-epoch 0))) "|"
         (long (if (integer? expires-epoch) expires-epoch (or expires-epoch 0))) "|"
         (or nonce "0"))))
@@ -83,7 +81,7 @@
 
 (defn- normalize-verdict-id-component
   [v allow-blank?]
-  (let [norm (normalize-hex v)]
+  (let [norm (schema/normalize-hex v)]
     (cond
       (or (nil? norm) (str/blank? norm))
       (when allow-blank? "")
@@ -117,7 +115,7 @@
   ([privkey-bytes escrow-id deliverable-hash verdict]
    (when-let [s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
      (when (or (fressian/bytes? privkey-bytes)
-               (and (string? privkey-bytes) (not (str/blank? privkey-bytes))))
+               (schema/non-blank-str? privkey-bytes))
        (try
          (let [b (fressian/utf8->bytes s)
                sk (if (string? privkey-bytes)
@@ -138,8 +136,8 @@
    (verify-escrow-verdict-sig verifier-pubkey-hex escrow-id "" verdict sig-hex))
   ([verifier-pubkey-hex escrow-id deliverable-hash verdict sig-hex]
    (try
-     (let [pk (normalize-hex verifier-pubkey-hex)
-           sig (normalize-hex sig-hex)
+     (let [pk (schema/normalize-hex verifier-pubkey-hex)
+           sig (schema/normalize-hex sig-hex)
            s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
        (boolean
         (and (string? pk) (not (str/blank? pk))
@@ -152,8 +150,8 @@
   "Formats canonical outcome attestation string for payer Ed25519 release signature."
   [escrow-id deliverable-hash]
   (str "bitecho-escrow-release-v1|"
-       (normalize-hex escrow-id) "|"
-       (normalize-hex deliverable-hash)))
+       (schema/normalize-hex escrow-id) "|"
+       (schema/normalize-hex deliverable-hash)))
 
 (defn sign-escrow-release
   "Signs canonical outcome release string using payer's private key bytes. Returns hex string."
@@ -191,7 +189,7 @@
          (valid-deliverable-hash? deliverable-hash)
          (let [b (fressian/utf8->bytes preimage)
                h (basalt/bytes->hex (crypto/sha256 b))]
-           (= (normalize-hex h) (normalize-hex deliverable-hash))))
+           (= (schema/normalize-hex h) (schema/normalize-hex deliverable-hash))))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
 (defn calculate-escrow-settlement-take
@@ -289,7 +287,7 @@
   [k]
   (cond
     (keyword? k) k
-    (and (string? k) (not (str/blank? k)))
+    (schema/non-blank-str? k)
     (let [clean (str/replace (str/trim k) #"^:+" "")
           idx-slash (str/index-of clean "/")]
       (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
@@ -511,7 +509,7 @@
         amount-ech (if (contains? c :amount-ech) (:amount-ech c) (:amount c))
         current-epoch (if (contains? c :current-epoch) (:current-epoch c) (:epoch c))
         norm-claimant (normalize-party (or (:claimant-pubkey c) (:claimant c) (:spender c) (:receiver c)))
-        expected-sha (some-> (:expected-sha256 c) normalize-hex)
+        expected-sha (some-> (:expected-sha256 c) schema/normalize-hex)
         embedded-bps (extract-embedded-take-bps src)
         min-take-bps (:min-take-bps c)
         missing-required-take-bps? (and (true? (:require-take-bps? c))
@@ -551,9 +549,9 @@
                                  :claimant-pubkey norm-claimant
                                  :receiver norm-claimant
                                  :take-bps (long eff-take-bps)}
-                          (and (string? eid) (not (str/blank? eid)))
+                          (schema/non-blank-str? eid)
                           (assoc :escrow-id eid :intent-id eid)
-                          (and (string? dhash) (not (str/blank? dhash)))
+                          (schema/non-blank-str? dhash)
                           (assoc :deliverable-hash dhash)
                           (contains? c :bounty-id) (assoc :bounty-id (:bounty-id c))
                           (some? (:puzzle-hash c)) (assoc :puzzle-hash (:puzzle-hash c)))

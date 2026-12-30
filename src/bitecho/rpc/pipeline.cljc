@@ -27,7 +27,6 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.util.bucket :as bucket]
             [bitecho.util.window :as window]
             [clojure.edn :as edn]
@@ -79,9 +78,9 @@
     :settlement-mode settlement-mode
     :max-price-ech (long (or max-price-ech 0))
     :seq (long (or seq 0))
-    :quote-hash (chunk-const/normalize-cid64 quote-hash)
+    :quote-hash (schema/normalize-cid64 quote-hash)
     :req-id (str req-id)
-    :payload-sha256 (chunk-const/normalize-cid64 payload-sha256)}])
+    :payload-sha256 (schema/normalize-cid64 payload-sha256)}])
 
 (def ^:private principal-proof-context
   "Domain-separated principal proof context for BIP-057 caller-auth and settlement receipts."
@@ -238,9 +237,9 @@
             (not (principals-match? (:recipient-principal caller-auth) recipient-principal rotation-registry))
             (not= (:settlement-mode caller-auth) settlement-mode)
             (not= (long auth-max) (long max-price-ech))
-            (not= (chunk-const/normalize-cid64 (:quote-hash caller-auth)) (chunk-const/normalize-cid64 quote-hash))
+            (not= (schema/normalize-cid64 (:quote-hash caller-auth)) (schema/normalize-cid64 quote-hash))
             (not= (str (:req-id caller-auth)) (str req-id))
-            (not= (chunk-const/normalize-cid64 (:payload-sha256 caller-auth)) (chunk-const/normalize-cid64 payload-sha256)))
+            (not= (schema/normalize-cid64 (:payload-sha256 caller-auth)) (schema/normalize-cid64 payload-sha256)))
         {:ok? false :error :rpc-caller-auth-mismatch}
 
         has-proof?
@@ -420,7 +419,7 @@
   ([core-st channel-id current-epoch]
    (resolve-local-channel-meta core-st channel-id current-epoch nil))
   ([core-st channel-id current-epoch {:keys [sender settlement-mode require-explicit-holder? rotation-registry]}]
-   (let [ch-id (when (and (string? channel-id) (not (str/blank? channel-id))) channel-id)
+   (let [ch-id (when (schema/non-blank-str? channel-id) channel-id)
          cur-ep (long (or current-epoch 0))
          sender-norm (hub-common/svc-canonical-principal sender)
          find-entry #(cond (and ch-id (map? %)) (get % ch-id)

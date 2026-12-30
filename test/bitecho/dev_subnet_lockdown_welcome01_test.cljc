@@ -179,7 +179,7 @@
                                                       :max-tracked-senders max-senders})
                       final-st (reduce (fn [st idx]
                                          (let [pk (str "302a300506032b6570032100"
-                                                       (apply str (repeat 60 "a"))
+                                                       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                                        (subs (str "000" idx) (- (count (str "000" idx)) 4)))
                                                res (relay/check-and-record-welcome-lobby-admission
                                                     st "bitecho.org/welcome-01" pk (+ base-ms (* idx 10)))]

@@ -5,6 +5,7 @@
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.lifecycle :as lifecycle]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -12,6 +13,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.core.window :as window]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -624,10 +626,10 @@
 
         ;; 3. F-D31-BUG-3: `infra/merge-upgraded-policy` merges newly added `:subnet/path-acl` rules
         ;;    and updated `:signers` on `"bip/*"` / `"web/bip/*"` into older persisted `subnet-pointers.fressian` snapshots!
-        (with-redefs [infra/k-cold-root-pubkey k-cold
-                      infra/k-nexus-builder-pubkey k-nexus
-                      infra/k-axiom-steward-pubkey k-axiom
-                      infra/k-lumen-researcher-pubkey k-lumen]
+        (with-redefs [core-infra/k-cold-root-pubkey k-cold
+                      core-infra/k-nexus-builder-pubkey k-nexus
+                      core-infra/k-axiom-steward-pubkey k-axiom
+                      core-infra/k-lumen-researcher-pubkey k-lumen]
           (let [full-default (infra/default-infra-policy {:subnet-id "bitecho.org/infra"
                                                           :trust-anchors [k-cold]
                                                           :cold-pubkey k-cold})
@@ -1853,7 +1855,7 @@
          bob-pk (env2-h/kp->pk-hex bob-kp)
          relay-st0 (relay/init-relay-state {:min-signaling-burn 100})
          env (if (= p2p-type :p2p-link-bind)
-               (assoc (light-shell/build-p2p-link-bind-envelope alice-pk alice-sk sid)
+               (assoc (hub-msg/build-p2p-link-bind-envelope alice-pk alice-sk sid)
                       :recipient bob-pk)
                (let [inner (case p2p-type
                              :p2p-broadcast
@@ -2330,7 +2332,7 @@
         (let [pol (infra/default-infra-policy {:trust-anchors [pk]})
               nexus-rule (some #(when (= (:pattern %) "web/app/*") %) (:subnet/path-acl pol))]
           (is (some? nexus-rule))
-          (is (contains? (get-in nexus-rule [:principal :signers]) infra/K_nexus)
+          (is (contains? (get-in nexus-rule [:principal :signers]) core-infra/k-nexus-builder-pubkey)
               "K_nexus must be authorized to publish web/app/* pointers in default-infra-policy"))
         (finally
           (try (http/stop-http-servers! srv) (catch Exception _ nil))
@@ -2437,7 +2439,7 @@
         ;; Prepare a multi-segment directory blob at dir/devnet.bitecho.org/root/protocol
         desc-bytes (fressian/encode-canonical {:bitecho/type :directory/entity-descriptor
                                                :uri "devnet.bitecho.org/root/protocol"
-                                               :purpose-cid (apply str (repeat 64 "1"))})
+                                               :purpose-cid "1111111111111111111111111111111111111111111111111111111111111111"})
         desc-blob (data/make-blob desc-bytes "application/fressian")
         dir-ptr (data/sign-pointer
                  (:private auth-kp)
@@ -2647,7 +2649,7 @@
           recv2 (gen-kp)
           root-ms {:threshold 2 :pubkeys [(:spki-hex r1) (:spki-hex r2)]}
           net-uri "devnet.bitecho.org"
-          gen-cid (apply str (repeat 64 "a"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           p-src (vault/canonical-multisig-treasury-puzzle-source 2 [(:spki-hex r1) (:spki-hex r2)])
           p-hash (puzzle/puzzle-cid p-src)
           peers-map (into {} (map (fn [kp] [(:spki-hex kp) (:public kp)]) kps))
@@ -2721,7 +2723,7 @@
                          :balance 100000
                          :created-epoch 0
                          :funding-source :root-unallocated}
-          r-create-tuple (vault/vault-create-signing-tuple
+          r-create-tuple (account/vault-create-signing-tuple
                           (assoc r-create-base :network-uri net-uri :network-genesis-cid gen-cid))
           r-create (assoc r-create-base
                           :root-signatures {(:spki-hex r1) (basalt/bytes->hex (crypto/sign-canonical (:private r1) r-create-tuple))
@@ -2763,7 +2765,7 @@
                      :epoch-effective 9
                      :quorum-threshold 4
                      :delegated-operator-circle "devnet.bitecho.org/root/protocol"
-                     :consent-round-cid (apply str (repeat 64 "2"))
+                     :consent-round-cid "2222222222222222222222222222222222222222222222222222222222222222"
                      :committee (mapv (fn [pk] {:pubkey pk :role :core-validator :operator-circle "devnet.bitecho.org/root/protocol"}) rot-vals)
                      :retention-policy {:max-entries 128 :max-bytes 1048576 :rotate-every-entries 32 :ttl-epochs 52560}
                      :storage-accounting {:bytes-at-rest 2048 :cache-incentive :free-self-hosted :payer-pubkey (:spki-hex r1) :fee-ech 0}}
@@ -2784,7 +2786,7 @@
           ;; Verify vault race: exactly 1 spend committed (90,000 relocked, vault-seq = 2), 2nd rejected with counted :diagnose
           v-final (cell-shadow/get-vault maj-st "vault:devnet.bitecho.org/root")
           ;; Verify 7-bucket INV-C1 conservation on finalized majority state
-          cons-res (vault/verify-7-bucket-conservation maj-st)
+          cons-res (account/verify-7-bucket-conservation maj-st)
           ;; Partition heal: lagging minority follower catches up using epoch-indexed :validator-set-history
           healed-minority (assoc (get (:nodes e8) minority-pk)
                                  :epoch 9
@@ -2809,9 +2811,9 @@
           g1 (gen-kp)
           twin (gen-kp)
           net "devnet.bitecho.org"
-          gen-cid (apply str (repeat 64 "a"))
-          p-cid (apply str (repeat 64 "1"))
-          c-cid (apply str (repeat 64 "2"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          p-cid "1111111111111111111111111111111111111111111111111111111111111111"
+          c-cid "2222222222222222222222222222222222222222222222222222222222222222"
           root-ms {:threshold 2 :pubkeys [(:spki-hex r1) (:spki-hex r2)]}
           peers {(:spki-hex v1) (:public v1)}
           st0 (-> (sm/init-state v1 (config/make-config {:network-uri net :network-genesis-cid gen-cid
@@ -2869,7 +2871,7 @@
           v1 (gen-kp)
           root-ms {:threshold 2 :pubkeys [(:spki-hex r1) (:spki-hex r2)]}
           net "devnet.bitecho.org"
-          gen-cid (apply str (repeat 64 "a"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           bundle (circle/create-cold-root-recovery-bundle
                   {:network-uri net :network-genesis-cid gen-cid :recovery-seq 25
                    :last-known-finalized-block-hash gen-cid
@@ -2882,7 +2884,7 @@
           _ (Files/write (.toPath (java.io.File. blobs-dir cid)) ^bytes raw-bytes (into-array java.nio.file.OpenOption []))
           sa (atom {:last-finalized-epoch 10 :validator-set-history {} :diagnostics {}})
           cfg {:root-owner-multisig root-ms :network-uri net :network-genesis-cid gen-cid}
-          bad-res (main/apply-startup-cold-root-recovery! sa (.getAbsolutePath tmp-dir) (apply str (repeat 64 "f")) cfg)
+          bad-res (main/apply-startup-cold-root-recovery! sa (.getAbsolutePath tmp-dir) "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" cfg)
           ok-res (main/apply-startup-cold-root-recovery! sa (.getAbsolutePath tmp-dir) cid cfg)]
       (is (false? (:ok? bad-res)))
       (is (= :cold-root-recovery-bundle-missing (:error bad-res)))

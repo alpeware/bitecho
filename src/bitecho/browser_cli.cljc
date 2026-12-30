@@ -365,7 +365,7 @@
 
 (defn- normalize-optional-str
   [v]
-  (when (and (string? v) (not (str/blank? v)))
+  (when (schema/non-blank-str? v)
     (str/trim v)))
 
 (defn resolve-petname-entry
@@ -415,7 +415,7 @@
                        :else {})
             has-pname? (opt-present? opts-map [:petname "petname" :name "name"])
             raw-pname (when has-pname? (opt-first-val opts-map [:petname "petname" :name "name"]))
-            norm-pname (when (and (string? raw-pname) (not (str/blank? raw-pname)))
+            norm-pname (when (schema/non-blank-str? raw-pname)
                          (hub-common/normalize-petname raw-pname))
             invalid-pname? (and has-pname?
                                 (some? raw-pname)
@@ -560,7 +560,7 @@
 
 (defn- cap-optional-str
   [v max-len]
-  (when (and (string? v) (not (str/blank? v)))
+  (when (schema/non-blank-str? v)
     (cap-str v max-len)))
 
 (defn- valid-candidate-map-key?
@@ -781,7 +781,7 @@
                      (contains? arg1 "message") (get arg1 "message")
                      :else nil)
                    arg2)
-        sid (when (and (string? raw-sid) (not (str/blank? raw-sid)))
+        sid (when (schema/non-blank-str? raw-sid)
               (str/trim raw-sid))]
     (cond
       (nil? sid)
@@ -811,7 +811,7 @@
                      (contains? arg1 "message") (get arg1 "message")
                      :else nil)
                    arg2)
-        sub (when (and (string? raw-sub) (not (str/blank? raw-sub)))
+        sub (when (schema/non-blank-str? raw-sub)
               (str/trim raw-sub))]
     (cond
       (nil? sub)
@@ -833,7 +833,7 @@
 
 (defn- normalize-base-url
   [u]
-  (when (and (string? u) (not (str/blank? u)))
+  (when (schema/non-blank-str? u)
     (str/replace (str/trim u) #"/+$" "")))
 
 (defn build-artifact-fetch-plan
@@ -862,9 +862,9 @@
                       :kind :invalid-cid
                       :reason (str "invalid-cid:" cid-str)}}))
 
-      (and (string? raw-path) (not (str/blank? raw-path)))
+      (schema/non-blank-str? raw-path)
       (let [clean-path (str/replace (str/trim raw-path) #"^/+" "")
-            clean-sub (when (and (string? raw-subnet) (not (str/blank? raw-subnet)))
+            clean-sub (when (schema/non-blank-str? raw-subnet)
                         (str/replace (str/trim raw-subnet) #"^/+|/+$" ""))]
         (if (or (str/blank? clean-path)
                 (str/includes? clean-path "..")

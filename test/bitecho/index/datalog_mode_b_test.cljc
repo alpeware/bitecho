@@ -12,7 +12,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
@@ -166,7 +165,7 @@
 
     (testing "Invariant 1: missing or digest-mismatched :trusted-root-anchors fails closed"
       (let [r-miss (cap-dl/verify-mode-b-response query response (dissoc ctx :trusted-root-anchors))
-            r-bad (cap-dl/verify-mode-b-response query response (assoc ctx :expected-trust-root-digest (apply str (repeat 64 "0"))))]
+            r-bad (cap-dl/verify-mode-b-response query response (assoc ctx :expected-trust-root-digest "0000000000000000000000000000000000000000000000000000000000000000"))]
         (is (= :trusted-root-manifest-unavailable (:error r-miss)))
         (is (= :trusted-root-manifest-unavailable (:error r-bad)))
         (is (some #(= :trusted-root-manifest-unavailable (:code %)) (:effects r-bad)))))
@@ -358,8 +357,8 @@
                                          [v1 v2])}
           r-ok-net (cap-dl/verify-mode-b-response query response (assoc bad-net-ctx :chain-state-qc good-net-qc))
           root1 (make-kp)
-          gen-cid (apply str (repeat 64 "a"))
-          consent-cid (apply str (repeat 64 "b"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          consent-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           root-ms {:threshold 1 :pubkeys [(:pub-hex root1)]}
           desc-fields {:network-uri "devnet.bitecho.org"
                        :network-genesis-cid gen-cid
@@ -474,7 +473,7 @@
   []
   (let [v1 (env2-h/make-ed-kp "val-a1") v2 (env2-h/make-ed-kp "val-a2") v3 (env2-h/make-ed-kp "val-a3")
         val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
-        gen-cid (apply str (repeat 64 "a"))
+        gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         net-uri "devnet.bitecho.org"
         subnet-id "bitecho.org/observability"
         make-cand (fn [seed ecid created expires]
@@ -977,7 +976,7 @@
                                             {:subnet-id subnet-id
                                              :key-epoch 1
                                              :epoch-master-key mk1
-                                             :bundle-cid (apply str (repeat 64 "b"))})
+                                             :bundle-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
           loaded-arch (kp/load-archival-keyboxes (kp/open-keystore-edn (:keystore ks-arch) "test-pass-hard"))
           b1 (:bundle (sb/seal-epoch-keybox-bundle
                        {:subnet-id subnet-id
@@ -1084,7 +1083,7 @@
         kp (pqc/mldsa65-keygen-deterministic seed32)
         raw-pk (:public-key kp)
         spki-bytes (fressian/concat-bytes
-                    (fressian/hex->bytes principal/mldsa65-spki-prefix-hex)
+                    (fressian/hex->bytes pqc/mldsa65-spki-prefix-hex)
                     raw-pk)]
     {:alg :mldsa65
      :public raw-pk
@@ -1145,7 +1144,7 @@
      :kps-by-pub kps-by-pub
      :candidates candidates
      :chain-snapshot {:escrows escrows}
-     :genesis-cid (apply str (repeat 64 "a"))
+     :genesis-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
      :network-uri "devnet.bitecho.org"
      :subnet-id "bitecho.org/observability"
      :final-qc {:source :validator
@@ -1235,7 +1234,7 @@
                                                 :epoch 313206}]})
           low-bond-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :amount 500)
           bad-sink-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :receiver (:pub-hex (get-in fx [:entries 0 :kp])))
-          bad-puzzle-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :puzzle-hash (apply str (repeat 64 "f")))
+          bad-puzzle-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :puzzle-hash "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
           short-expiry-esc (assoc (first (vals (get-in fx [:chain-snapshot :escrows]))) :expires-epoch 313300)]
       (is (= :witness-escrow-already-bound (:error pool-sybil-res)))
       (is (= :witness-commercial-conflict (:error comm-res)))
@@ -1357,7 +1356,7 @@
                  :network-uri (:network-uri fx)}
           v1-res (witness/verify-witness-committee-descriptor d1 nil v-ctx)
           tamper-pool-d (witness/sign-witness-committee-descriptor
-                         (assoc desc-base :candidate-pool-cid (apply str (repeat 64 "0")))
+                         (assoc desc-base :candidate-pool-cid "0000000000000000000000000000000000000000000000000000000000000000")
                          [v1 v2])
           tamper-pool-res (witness/verify-witness-committee-descriptor tamper-pool-d nil v-ctx)
           short-lead-d (witness/sign-witness-committee-descriptor
@@ -1377,8 +1376,8 @@
             bad-kp (get (:kps-by-pub fx) bad-pk)
             bad-ecid (:escrow-cid bad-member)
             bad-cand (first (filter #(= bad-pk (:pubkey %)) (:candidates fx)))
-            msg1 (cap-dl/witness-signing-tuple (:subnet-id fx) 313220 (apply str (repeat 64 "1")))
-            msg2 (cap-dl/witness-signing-tuple (:subnet-id fx) 313220 (apply str (repeat 64 "2")))
+            msg1 (cap-dl/witness-signing-tuple (:subnet-id fx) 313220 "1111111111111111111111111111111111111111111111111111111111111111")
+            msg2 (cap-dl/witness-signing-tuple (:subnet-id fx) 313220 "2222222222222222222222222222222222222222222222222222222222222222")
             sig1 (witness/sign-canonical-witness bad-kp msg1)
             sig2 (witness/sign-canonical-witness bad-kp msg2)
             eq-proof {:type :witness-batch-equivocation
@@ -1576,7 +1575,7 @@
                       :genesis-cid (:genesis-cid fx-pqc)
                       :network-uri (:network-uri fx-pqc)
                       :require-pqc-identity? true})
-          w-root (apply str (repeat 64 "7"))
+          w-root "7777777777777777777777777777777777777777777777777777777777777777"
           msg-tuple (cap-dl/witness-signing-tuple (:subnet-id fx-pqc) 313256 w-root)
           quorum-kps (mapv #(get (:kps-by-pub fx-pqc) (:pubkey %)) (take 4 (:committee d1)))
           sigs (mapv (fn [kp]
@@ -1585,7 +1584,7 @@
                         :sig (witness/sign-canonical-witness kp msg-tuple)})
                      quorum-kps)
           cad-ok (witness/check-witness-cadence {} (:subnet-id fx-pqc) 313256 w-root)
-          cad-dup (witness/check-witness-cadence (:buckets cad-ok) (:subnet-id fx-pqc) 313260 (apply str (repeat 64 "8")))]
+          cad-dup (witness/check-witness-cadence (:buckets cad-ok) (:subnet-id fx-pqc) 313260 "8888888888888888888888888888888888888888888888888888888888888888")]
       (is (true? (:ok? verify-d1)) (pr-str verify-d1))
       (is (true? (:ok? cad-ok)))
       (is (= :witness-cadence-exceeded (:error cad-dup)))
@@ -1772,7 +1771,7 @@
   (testing "Axiom L1: app_release exposes sunset policy & counts legacy unbound toleration unless required"
     (is (string? (:sunset-condition app-rel/app-release-trust-binding-sunset-policy)))
     (let [s1 (make-kp) s2 (make-kp)
-          gen-cid (apply str (repeat 64 "a"))
+          gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           hdr-bs (app-rel/canonical-release-bytes (app-rel/default-app-headers-config))
           hdr-cid (str/lower-case (crypto/sha256-hex hdr-bs))
           js-str "console.log('app');"
@@ -2263,7 +2262,7 @@
                                     :generation 1
                                     :persisted-floor-generation 5
                                     :lkg-release-generation 3
-                                    :pending-update {:cid (apply str (repeat 64 "c")) :version "0.23.17"}))
+                                    :pending-update {:cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" :version "0.23.17"}))
                          {:type :health-check-result :healthy? false :generation 1})]
       (is (true? (:ok? seeded)))
       (is (= :missing-floors (:action seeded)))
@@ -2713,7 +2712,7 @@
         v2 (env2-h/make-ed-kp "w2c-val-2")
         v3 (env2-h/make-ed-kp "w2c-val-3")
         val-pks [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]
-        gen-cid (apply str (repeat 64 "b"))
+        gen-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         net-uri "devnet.bitecho.org"
         subnet-id "bitecho.org/Witness-Sub"
         norm-sub "bitecho.org/witness-sub"
@@ -3202,7 +3201,7 @@
                         {:subnet-id subnet-id
                          :key-epoch 1
                          :epoch-master-key mk1
-                         :bundle-cid (apply str (repeat 64 "c"))
+                         :bundle-cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                          :on-keystore-saved! #(swap! op-log conj :keystore-enc-edn)
                          :on-receipt-saved! (fn [rcpt]
                                               (swap! op-log conj :state-fressian)
@@ -3249,7 +3248,7 @@
                                   :pointer-floor 313192
                                   :recovered-from-gen 4
                                   :known-head-floors {"bitecho.org/obs" {:leader-term 2 :seq 9 :floor-epoch 313200}}}
-                  :archival-entitlement-receipts {"bitecho.org/obs" {1 {:bundle-cid (apply str (repeat 64 "a"))}}}
+                  :archival-entitlement-receipts {"bitecho.org/obs" {1 {:bundle-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
                   :seen-witness-buckets {}
                   :archival-keyboxes {"bitecho.org/obs" {1 {:epoch-master-key "SECRET"}}}
                   :epoch-master-key "SECRET"}
