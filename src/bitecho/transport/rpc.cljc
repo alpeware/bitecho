@@ -1238,7 +1238,7 @@
       (finalize-self-signed-storage-voucher
        (:state prep-res)
        prep-res
-       (crypto/sign privkey-bytes (:signing-bytes prep-res))
+       (:sig-bytes (principal/prove privkey-bytes (:signing-bytes prep-res)))
        req-id))))
 
 (defn resolve-trusted-dac-anchors
@@ -1428,7 +1428,7 @@
                           (try
                             (let [msg (pqc/mldsa65-pk-binding-bytes norm64 dsa-pk)
                                   priv (or (:privkey-bytes opts) (get-in opts [:keypair :private-key]) (get-in opts [:keypair :private]))
-                                  sb (cond priv (crypto/sign priv msg)
+                                  sb (cond priv (:sig-bytes (principal/prove priv msg))
                                            (:key-provider opts) (let [r (kp/sign (:key-provider opts) msg)] (when (fressian/bytes? r) r)))]
                               (when (and (fressian/bytes? sb) (= 64 (fressian/count-bytes sb)))
                                 (str/lower-case (basalt/bytes->hex sb))))

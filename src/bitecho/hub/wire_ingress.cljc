@@ -6,7 +6,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.record :as record]
-            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as hub-common]
@@ -548,10 +548,10 @@
                                                    (assoc body :weight (double (:weight body))))))]
                           (and sender-bytes sig-bytes
                                (some (fn [b]
-                                       (crypto/verify-canonical
-                                        sender-bytes
-                                        (hub-sync/canonical-governance-replicate-payload subnet op sender ep b)
-                                        sig-bytes))
+                                       (:ok? (principal/verify
+                                              sender-bytes
+                                              (hub-sync/canonical-governance-replicate-payload subnet op sender ep b)
+                                              sig-bytes)))
                                      cand-bodies)))
                         (catch #?(:clj Exception :cljs :default) _ false))))
         diag (fn [st' k extra]

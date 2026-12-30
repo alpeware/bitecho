@@ -3,7 +3,7 @@
    Strictly adheres to AGENTS.md Rules 2, 4, and 5 (Pure Sans-IO `.cljc`, single generation-tagged
    state, zero silent failures with counted `:diagnose` effects)."
   (:require [bitecho.core.record :as record]
-            [bitecho.fressian :as fressian]
+            [bitecho.crypto.principal :as principal]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -275,4 +275,4 @@
                (str path)
                (long seq-num)
                (or norm-target "tombstone")]]
-    (fressian/canonical-signing-bytes tuple)))
+    (principal/encode-signing-payload tuple)))

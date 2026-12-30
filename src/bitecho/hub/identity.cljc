@@ -66,6 +66,12 @@
     (let [trimmed (str/replace (str/trim s) #"^/+|/+$" "")]
       (str/join "/" (map common/normalize-petname (str/split trimmed #"/"))))))
 
+(defn- directory-pop-payload
+  [domain nick pub hs ep prev suites-str kem-str]
+  (cond-> {:domain domain :nickname nick :pubkey pub :home-set hs :epoch ep :prev-pubkey (or prev "")}
+    (seq suites-str) (assoc :crypto-suites suites-str)
+    (seq kem-str) (assoc :kem kem-str)))
+
 (defn create-directory-pop
   "Creates an agent Proof-of-Possession (PoP) map signed by agent-privkey-bytes.
    Optionally signs with prev-privkey-bytes to prove key rotation continuity.
@@ -93,10 +99,11 @@
                          (str/join "," (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
             norm-kem (:kem-keys kem-res)
             kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
-            canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
-            sig-hex (:sig (principal/prove agent-privkey-bytes (fressian/utf8->bytes canonical-str)))
+            sig-bytes (:bytes (principal/signing-bytes "bitecho-directory-pop-v1"
+                                                       (directory-pop-payload norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)))
+            sig-hex (:sig (principal/prove agent-privkey-bytes sig-bytes))
             rot-sig-hex (when norm-prev
-                          (:sig (principal/prove prev-privkey-bytes (fressian/utf8->bytes canonical-str))))]
+                          (:sig (principal/prove prev-privkey-bytes sig-bytes)))]
         (cond-> {:domain norm-domain
                  :nickname norm-nick
                  :pubkey norm-pub
@@ -182,14 +189,7 @@
                kem-str (when (and kem-ok? (some? raw-kem))
                          (sb/canonical-kem-keys-str (:kem-keys kem-res)))
                canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
-               canon-payload (cond-> {:domain norm-domain
-                                      :nickname norm-nick
-                                      :pubkey norm-pub
-                                      :home-set sorted-hs
-                                      :epoch ep
-                                      :prev-pubkey (or norm-prev "")}
-                               (seq suites-str) (assoc :crypto-suites suites-str)
-                               (seq kem-str) (assoc :kem kem-str))
+               canon-payload (directory-pop-payload norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
                pop-valid? (boolean (and kem-ok?
                                         (:ok? (principal/verify-dual-wire
                                                norm-pub canonical-str "bitecho-directory-pop-v1"
@@ -418,10 +418,9 @@
   (when (and (string? directory-pubkey-hex)
              (common/valid-pubkey-hex? directory-pubkey-hex))
     (when-let [base-desc (build-directory-descriptor-base pop-map opts)]
-      (let [dir-sig-hex (:sig (principal/prove directory-privkey-bytes (directory-descriptor-signing-payload base-desc)))]
-        (assoc base-desc
-               :directory-pubkey (common/normalize-pubkey-hex directory-pubkey-hex)
-               :directory-signature dir-sig-hex)))))
+      (assoc base-desc
+             :directory-pubkey (common/normalize-pubkey-hex directory-pubkey-hex)
+             :directory-signature (:sig (principal/prove-wire directory-privkey-bytes "bitecho-directory-v1" base-desc))))))
 
 (defn sign-directory-descriptor-pqc
   "Signs a directory attestation descriptor under a PQC `echp1...` authority (`:context :pointer`)."

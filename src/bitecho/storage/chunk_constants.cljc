@@ -5,6 +5,7 @@
    (Rules 1, 2, 5)."
   (:require [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             #?(:clj [clojure.data.json :as json])
@@ -322,10 +323,9 @@
 (defn sign-detached-owner-envelope
   "Creates a detached `{:manifest-cid :owner-pubkey :sig}` Ed25519 owner envelope."
   [mcid owner-pubkey-hex owner-privkey]
-  (let [sig-bytes (crypto/sign owner-privkey (detached-envelope-signing-payload mcid))]
-    {:manifest-cid mcid
-     :owner-pubkey owner-pubkey-hex
-     :sig (fressian/bytes->hex sig-bytes)}))
+  {:manifest-cid mcid
+   :owner-pubkey owner-pubkey-hex
+   :sig (:sig (principal/prove owner-privkey (detached-envelope-signing-payload mcid)))})
 
 (defn- normalize-envelope
   [env]
@@ -371,7 +371,7 @@
                              (and (= manifest-cid expected-cid)
                                   (= owner-pubkey state-owner)
                                   (hex-string? sig)
-                                  (crypto/verify owner-pubkey payload sig)))
+                                  (:ok? (principal/verify owner-pubkey payload sig))))
                            envelopes)]
             (cond
               (> (count verifying) 1)

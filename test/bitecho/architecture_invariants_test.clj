@@ -65,8 +65,8 @@
    :max-v2-projection-sites 0
    :max-v1-fallback-decodes 0
    :max-unbounded-wire-decodes 0
-   :max-raw-signing-calls 32
-   :max-pipe-signing-strings 46
+   :max-raw-signing-calls 0
+   :max-pipe-signing-strings 45
    :max-legacy-adapter-bypass 0
    :max-revocation-stores 19
    :max-domain-fns-in-config 0

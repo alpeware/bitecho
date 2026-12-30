@@ -21,7 +21,7 @@
             [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
-            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -1037,7 +1037,7 @@
         probe (fressian/utf8->bytes "bitecho-legacy-keypair-probe")
         valid? (try
                  (and pub-bs priv-bs
-                      (crypto/verify pub-bs probe (crypto/sign priv-bs probe)))
+                      (:ok? (principal/verify pub-bs probe (:sig-bytes (principal/prove priv-bs probe)))))
                  (catch Exception _ false))]
     (when-not valid?
       (throw (ex-info "Corrupt or mismatched Ed25519 keypair in legacy node-identity.edn"

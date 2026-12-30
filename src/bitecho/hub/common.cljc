@@ -642,8 +642,7 @@
           :subnet-id sub-id :agent-pubkey pubkey :event clean})
 
        :else
-       (let [sig (crypto/sign privkey (crypto/canonical-signing-bytes [(or pubkey "") (crypto/canonicalize-agent-event clean)]))
-             sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+       (let [sig-hex (:sig (principal/prove privkey [(or pubkey "") (crypto/canonicalize-agent-event clean)]))]
          (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
                   :subnet-id sub-id :agent-pubkey pubkey :event clean :signature sig-hex}
            effective-dac (assoc :dac effective-dac)))))))

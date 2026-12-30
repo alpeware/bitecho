@@ -129,7 +129,10 @@
                                                   (or scopes ["broadcast" "gossip" "offer" "settle-intent" "transfer"])))))
           canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
           dac-id (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
-          sig-hex (:sig (principal/prove anchor-privkey-bytes canonical-str))]
+          sig-hex (:sig (principal/prove-wire anchor-privkey-bytes "bitecho-dac-v1"
+                                              {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
+                                               :issued-epoch iss-ep :expires-epoch exp-ep
+                                               :max-spend-per-epoch max-spend :scopes sorted-scopes}))]
       {:bitecho/type :dac
        :dac-id dac-id
        :anchor-pubkey norm-anchor
@@ -159,6 +162,9 @@
        (schema/non-blank-str? dac-id)
        (or (nil? revoked-epoch) (integer? revoked-epoch))))
 
+(defn- dac-revoke-payload [anchor agent dac-id ep]
+  {:anchor-pubkey anchor :agent-pubkey agent :dac-id dac-id :revoked-epoch ep})
+
 (defn create-dac-revocation
   "Creates a DAC revocation map signed by an anchor cold key."
   [anchor-privkey-bytes {:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch] :as req}]
@@ -171,7 +177,8 @@
        :anchor-pubkey norm-anchor
        :agent-pubkey norm-agent
        :revoked-epoch rev-ep
-       :signature (:sig (principal/prove anchor-privkey-bytes (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)))})))
+       :signature (:sig (principal/prove-wire anchor-privkey-bytes "bitecho-dac-revoke-v1"
+                                              (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)))})))
 
 (defn verify-dac-revocation
   "Verifies a DAC revocation map under its anchor public key (N-1 Dual-Verify: legacy pipe + canonical Fressian).
@@ -187,8 +194,7 @@
                rev-ep (long (or (:revoked-epoch rev) 0))]
            (:ok? (principal/verify-dual-wire
                   norm-anchor (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)
-                  "bitecho-dac-revoke-v1"
-                  {:anchor-pubkey norm-anchor :agent-pubkey norm-agent :dac-id dac-id :revoked-epoch rev-ep}
+                  "bitecho-dac-revoke-v1" (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)
                   (:signature rev)))))))
     (catch #?(:clj Exception :cljs :default) _ false)))
 

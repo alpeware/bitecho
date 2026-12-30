@@ -6,7 +6,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -1419,13 +1419,12 @@
 (defn sign-rolodex-entry
   "Signs a Rolodex entry under domain tag \"bitecho/rolodex/v1\", returning hex signature."
   [ed25519-priv entry]
-  (fressian/bytes->hex (crypto/sign ed25519-priv (rolodex/entry-signing-bytes entry))))
+  (:sig (principal/prove ed25519-priv (rolodex/entry-signing-bytes entry))))
 
 (defn verify-rolodex-entry
   "Verifies a Rolodex entry's Ed25519 signature under domain tag \"bitecho/rolodex/v1\"."
   [ed25519-pub entry sig-hex-or-bytes]
-  (boolean (crypto/verify ed25519-pub (rolodex/entry-signing-bytes entry)
-                          (if (string? sig-hex-or-bytes) (fressian/hex->bytes sig-hex-or-bytes) sig-hex-or-bytes))))
+  (true? (:ok? (principal/verify ed25519-pub (rolodex/entry-signing-bytes entry) sig-hex-or-bytes))))
 
 ;; =============================================================================
 ;; BIP-C Genesis Signature & HKDF-SHA-256 + AES-256-GCM Memory Chain
@@ -1435,15 +1434,15 @@
   "Produces the 64-byte RFC 8032 Ed25519 signature over
    \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
   ^bytes [ed25519-priv ed25519-pub]
-  (crypto/sign ed25519-priv (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub))))
+  (:sig-bytes (principal/prove ed25519-priv (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub)))))
 
 (defn verify-genesis-memory
   "Verifies the 64-byte RFC 8032 Ed25519 genesis signature over
    \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
   [ed25519-pub sig-bytes]
-  (let [sig (if (string? sig-bytes) (fressian/hex->bytes sig-bytes) sig-bytes)]
-    (boolean (and (= 64 (fressian/count-bytes sig))
-                  (crypto/verify ed25519-pub (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub)) sig)))))
+  (when-let [sig (principal/coerce-sig-bytes sig-bytes)]
+    (and (= 64 (fressian/count-bytes sig))
+         (true? (:ok? (principal/verify ed25519-pub (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub)) sig))))))
 
 (defn derive-aead-key
   "Derives 32-byte AES-256-GCM key via HKDF-SHA-256 over Ed25519 seed

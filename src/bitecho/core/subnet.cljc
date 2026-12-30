@@ -1421,7 +1421,10 @@
         exp-ep (long (or expires-epoch 0))
         max-spend (long (or max-spend-per-epoch 0))
         canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend caps)
-        dac-sig (:sig (principal/prove anchor-privkey canonical-str))
+        dac-sig (:sig (principal/prove-wire anchor-privkey "bitecho-dac-v1"
+                                            {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
+                                             :issued-epoch iss-ep :expires-epoch exp-ep
+                                             :max-spend-per-epoch max-spend :scopes caps}))
         dac-map {:bitecho/type :dac
                  :dac-id (data/compute-cid (fressian/utf8->bytes canonical-str))
                  :anchor-pubkey norm-anchor

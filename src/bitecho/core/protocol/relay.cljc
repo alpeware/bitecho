@@ -712,8 +712,12 @@
   "Signs an epoch-native v2 poll request using caller's Ed25519 private key.
    Returns 128-hex lowercase signature."
   [privkey-bytes {:keys [pubkey since-seq nonce] :as req}]
-  (let [ep (or (:poll-epoch req) (:poll_epoch req))]
-    (:sig (principal/prove privkey-bytes (poll-signing-str-v2 pubkey since-seq ep nonce)))))
+  (let [pk (or (schema/normalize-ed25519-pubkey-hex pubkey)
+               (str/lower-case (str/trim (str (or pubkey "")))))]
+    (:sig (principal/prove-wire privkey-bytes "bitecho-relay-poll-v2"
+                                {:pubkey pk :since-seq (long (or since-seq (:since_seq req) 0))
+                                 :poll-epoch (long (or (:poll-epoch req) (:poll_epoch req) 0))
+                                 :nonce (str (or nonce ""))}))))
 
 (defn build-poll-auth-fields
   "BIP-060 Wave 3A strict v2-only client helper for `/relay/v1/poll` and `/relay/v1/ack` auth.
@@ -1110,145 +1114,120 @@
     (and gossip-id (not= gossip-id envelope-id)) (record-seen-id gossip-id now-ms)))
 
 (defn- snap-get
-  ([m k] (or (get m k) (get m (name k))))
-  ([m k s2] (or (get m k) (get m (name k)) (get m s2)))
-  ([m k k2 s2] (or (get m k) (get m (name k)) (get m k2) (get m s2))))
+  ([m k]
+   (let [n (name k) s (str/replace n "-" "_")]
+     (or (get m k) (get m n) (get m s) (get m (keyword s)))))
+  ([m k _] (snap-get m k))
+  ([m k _ _] (snap-get m k)))
 
 (defn canonical-escrow-entry-str
   "Formats a single escrow map into canonical colon-separated representation:
    <escrow-id>:<payer>:<receiver>:<amount>:<deliverable-hash>:<created-epoch>:<expires-epoch>:<status-name>:<settled-epoch-or-empty>:<net-amount-or-empty>:<refund-reason-or-empty>"
   [esc]
-  (let [eid (or (snap-get esc :escrow-id :escrow_id "escrow_id") "")
-        payer (or (snap-get esc :payer) "")
-        receiver (or (snap-get esc :receiver) (snap-get esc :recipient) "")
-        amt (long (or (snap-get esc :amount) 0))
-        dh (or (snap-get esc :deliverable-hash :deliverable_hash "deliverable_hash") "")
-        cr-ep (long (or (snap-get esc :created-epoch :created_epoch "created_epoch") 0))
-        exp-ep (long (or (snap-get esc :expires-epoch :expires_epoch "expires_epoch") 0))
-        st-name (name (or (snap-get esc :status) :locked))
-        settled-ep (str (or (snap-get esc :settled-epoch :settled_epoch "settled_epoch") ""))
-        net-amt (str (or (snap-get esc :net-amount :net_amount "net_amount") ""))
-        raw-ref (snap-get esc :refund-reason :refund_reason "refund_reason")
-        refund-re (cond
-                    (nil? raw-ref) ""
-                    (keyword? raw-ref) (name raw-ref)
-                    :else (str raw-ref))]
-    (str eid ":" payer ":" receiver ":" amt ":" dh ":" cr-ep ":" exp-ep ":" st-name ":" settled-ep ":" net-amt ":" refund-re)))
+  (let [l0 #(long (or % 0))
+        raw-ref (snap-get esc :refund-reason)
+        refund-re (cond (nil? raw-ref) "" (keyword? raw-ref) (name raw-ref) :else (str raw-ref))]
+    (str/join ":" [(or (snap-get esc :escrow-id) "") (or (snap-get esc :payer) "")
+                   (or (snap-get esc :receiver) (snap-get esc :recipient) "") (l0 (snap-get esc :amount))
+                   (or (snap-get esc :deliverable-hash) "") (l0 (snap-get esc :created-epoch))
+                   (l0 (snap-get esc :expires-epoch)) (name (or (snap-get esc :status) :locked))
+                   (str (or (snap-get esc :settled-epoch) "")) (str (or (snap-get esc :net-amount) "")) refund-re])))
 
 (defn canonical-vault-spend-dac-entry-str
   "Canonical deterministic string representation of a single `:vault-spend-dac` entry for snapshot signing."
   [d]
-  (let [dac-id (str (or (snap-get d :dac-id :dac_id "dac_id") ""))
-        vault-id (str (or (snap-get d :vault-id :vault_id "vault_id") ""))
-        holder (str (or (snap-get d :holder-pubkey :holder_pubkey "holder_pubkey") (snap-get d :holder) ""))
-        bps (long (or (snap-get d :max-per-epoch-bps :max_per_epoch_bps "max_per_epoch_bps") 0))
-        issued-ep (long (or (snap-get d :issued-epoch :issued_epoch "issued_epoch") 0))
-        exp-ep (long (or (snap-get d :expires-epoch :expires_epoch "expires_epoch") 0))
-        revoked? (boolean (or (snap-get d :revoked?) (snap-get d :revoked)
-                              (= :revoked (:status d)) (= "revoked" (get d "status"))))]
-    (str dac-id "," vault-id "," holder "," bps "," issued-ep "," exp-ep "," (if revoked? "revoked" "active"))))
+  (let [l0 #(long (or % 0))
+        revoked? (or (snap-get d :revoked?) (snap-get d :revoked) (#{:revoked "revoked"} (snap-get d :status)))]
+    (str/join "," [(str (or (snap-get d :dac-id) "")) (str (or (snap-get d :vault-id) ""))
+                   (str (or (snap-get d :holder-pubkey) (snap-get d :holder) ""))
+                   (l0 (snap-get d :max-per-epoch-bps)) (l0 (snap-get d :issued-epoch))
+                   (l0 (snap-get d :expires-epoch)) (if revoked? "revoked" "active")])))
+
+(defn canonical-chain-state-snapshot-payload
+  "Canonical keyword-keyed payload map for `bitecho-chain-state-snapshot-v1` Fressian signing,
+   invariant across EDN, JSON string keys, and snake_case JSON roundtrips."
+  [snapshot]
+  (let [l0 #(long (or % 0))
+        as-vec #(if (map? %) (vals %) (vec (or % [])))
+        escrows-str (str/join ";" (map canonical-escrow-entry-str (sort-by #(str (or (snap-get % :escrow-id) "")) (as-vec (snap-get snapshot :escrows)))))
+        sorted-vdacs (sort-by #(str (or (snap-get % :dac-id) "")) (as-vec (snap-get snapshot :vault-spend-dacs)))
+        vdacs-str (when (seq sorted-vdacs) (str/join ";" (map canonical-vault-spend-dac-entry-str sorted-vdacs)))
+        raw-gen (snap-get snapshot :network-generation)
+        snap-gen (cond (integer? raw-gen) (long raw-gen)
+                       (and (string? raw-gen) (re-matches #"-?\d+" (str/trim raw-gen)))
+                       #?(:clj (Long/parseLong (str/trim raw-gen)) :cljs (js/parseInt (str/trim raw-gen) 10))
+                       :else 1)
+        raw-gcid (snap-get snapshot :network-genesis-cid)
+        snap-gcid (when (and (some? raw-gcid) (not (str/blank? (str raw-gcid)))) (str/lower-case (str/trim (str raw-gcid))))]
+    (cond-> {:validator-pubkey (or (snap-get snapshot :validator-pubkey) (snap-get snapshot :validator) "")
+             :pubkey (or (snap-get snapshot :pubkey) "")
+             :finalized-epoch (l0 (snap-get snapshot :finalized-epoch))
+             :balance (l0 (snap-get snapshot :balance))
+             :spendable (l0 (snap-get snapshot :spendable))
+             :seq (l0 (snap-get snapshot :seq))
+             :deps (vec (or (snap-get snapshot :deps) []))
+             :escrows escrows-str
+             :nonce (or (snap-get snapshot :nonce) "")}
+      (seq vdacs-str) (assoc :vdacs vdacs-str)
+      (> snap-gen 1) (assoc :network-generation snap-gen)
+      (seq snap-gcid) (assoc :network-genesis-cid snap-gcid))))
 
 (defn canonical-chain-state-snapshot-str
   "Computes deterministic canonical representation of a chain state snapshot:
    bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>[|vdacs:<canonical-vdacs-str>][|gen:<gen>][|gcid:<gcid>]"
   [snapshot]
-  (let [val-pub (or (snap-get snapshot :validator-pubkey "validator_pubkey") (snap-get snapshot :validator) "")
-        pk (or (snap-get snapshot :pubkey) "")
-        fin-ep (long (or (snap-get snapshot :finalized-epoch "finalized_epoch") 0))
-        bal (long (or (snap-get snapshot :balance) 0))
-        spd (long (or (snap-get snapshot :spendable) 0))
-        seq-num (long (or (snap-get snapshot :seq) 0))
-        deps (vec (or (snap-get snapshot :deps) []))
-        deps-str (str/join "," deps)
-        raw-escrows (or (snap-get snapshot :escrows) [])
-        escrows-vec (if (map? raw-escrows) (vals raw-escrows) (vec raw-escrows))
-        sorted-escrows (sort-by #(str (or (snap-get % :escrow-id :escrow_id "escrow_id") "")) escrows-vec)
-        escrows-str (str/join ";" (map canonical-escrow-entry-str sorted-escrows))
-        raw-vdacs (or (snap-get snapshot :vault-spend-dacs :vault_spend_dacs "vault_spend_dacs") [])
-        vdacs-vec (if (map? raw-vdacs) (vals raw-vdacs) (vec raw-vdacs))
-        sorted-vdacs (sort-by #(str (or (snap-get % :dac-id :dac_id "dac_id") "")) vdacs-vec)
-        vdacs-str (when (seq sorted-vdacs)
-                    (str/join ";" (map canonical-vault-spend-dac-entry-str sorted-vdacs)))
-        nonce (or (snap-get snapshot :nonce) "")
-        raw-gen (snap-get snapshot :network-generation :network_generation "network_generation")
-        snap-gen (cond
-                   (integer? raw-gen) (long raw-gen)
-                   (and (string? raw-gen) (re-matches #"-?\d+" (str/trim raw-gen)))
-                   #?(:clj (Long/parseLong (str/trim raw-gen))
-                      :cljs (js/parseInt (str/trim raw-gen) 10))
-                   :else 1)
-        raw-gcid (snap-get snapshot :network-genesis-cid :network_genesis_cid "network_genesis_cid")
-        snap-gcid (when (and (some? raw-gcid) (not (str/blank? (str raw-gcid))))
-                    (str/lower-case (str/trim (str raw-gcid))))]
+  (let [{:keys [validator-pubkey pubkey finalized-epoch balance spendable deps escrows nonce
+                vdacs network-generation network-genesis-cid]
+         seq-num :seq}
+        (canonical-chain-state-snapshot-payload snapshot)]
     (str "bitecho-chain-state-snapshot-v1|"
-         val-pub "|"
-         pk "|"
-         fin-ep "|"
-         bal "|"
-         spd "|"
-         seq-num "|"
-         deps-str "|"
-         escrows-str "|"
-         nonce
-         (when (seq vdacs-str) (str "|vdacs:" vdacs-str))
-         (when (> snap-gen 1) (str "|gen:" snap-gen))
-         (when (seq snap-gcid) (str "|gcid:" snap-gcid)))))
+         (str/join "|" [validator-pubkey pubkey finalized-epoch balance spendable seq-num
+                        (str/join "," deps) escrows nonce])
+         (when (seq vdacs) (str "|vdacs:" vdacs))
+         (when (and network-generation (> network-generation 1)) (str "|gen:" network-generation))
+         (when (seq network-genesis-cid) (str "|gcid:" network-genesis-cid)))))
 
 (defn verify-chain-state-snapshot-signature
   "Verifies that a chain state snapshot map has a valid Ed25519 signature from its validator-pubkey."
   [snapshot]
   (when (map? snapshot)
-    (let [val-pub (or (:validator-pubkey snapshot)
-                      (get snapshot "validator-pubkey")
-                      (get snapshot "validator_pubkey")
-                      (:validator snapshot)
-                      (get snapshot "validator"))
-          sig (or (:signature snapshot) (get snapshot "signature"))]
+    (let [val-pub (or (snap-get snapshot :validator-pubkey "validator_pubkey") (snap-get snapshot :validator))
+          sig (snap-get snapshot :signature)]
       (when (and (string? val-pub) (not (str/blank? val-pub))
                  (string? sig) (not (str/blank? sig)))
-        (boolean (:ok? (principal/verify-dual-wire
-                        val-pub (canonical-chain-state-snapshot-str snapshot)
-                        "bitecho-chain-state-snapshot-v1" (dissoc snapshot :signature "signature") sig)))))))
+        (boolean
+         (or (:ok? (principal/verify-dual-wire
+                    val-pub (canonical-chain-state-snapshot-str snapshot)
+                    "bitecho-chain-state-snapshot-v1" (canonical-chain-state-snapshot-payload snapshot) sig))
+             (:ok? (principal/verify-dual-wire
+                    val-pub nil
+                    "bitecho-chain-state-snapshot-v1" (dissoc snapshot :signature "signature") sig))))))))
 
 (defn- normalize-vault-spend-dac-entry
   "Normalizes a single `:vault-spend-dac` entry (EDN keyword-keyed or JSON string-keyed)
    into a canonical keyword-keyed map while preserving `:epoch-spent` when present."
   [d]
   (when (map? d)
-    (let [dac-id (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))
-          vault-id (str (or (:vault-id d) (get d "vault-id") (:vault_id d) (get d "vault_id") ""))
-          holder (str (or (:holder-pubkey d) (get d "holder-pubkey") (:holder_pubkey d) (get d "holder_pubkey")
-                          (:holder d) (get d "holder") ""))
-          bps (long (or (:max-per-epoch-bps d) (get d "max-per-epoch-bps")
-                        (:max_per_epoch_bps d) (get d "max_per_epoch_bps") 0))
-          issued-ep (long (or (:issued-epoch d) (get d "issued-epoch")
-                              (:issued_epoch d) (get d "issued_epoch") 0))
-          exp-ep (long (or (:expires-epoch d) (get d "expires-epoch")
-                           (:expires_epoch d) (get d "expires_epoch") 0))
-          revoked? (boolean (or (:revoked? d) (get d "revoked?") (:revoked d) (get d "revoked")
-                                (= :revoked (:status d)) (= "revoked" (get d "status"))))
-          raw-epoch-spent (or (:epoch-spent d) (get d "epoch-spent")
-                              (:epoch_spent d) (get d "epoch_spent"))
+    (let [l0 #(long (or % 0))
+          s0 #(str (or % ""))
+          raw-epoch-spent (snap-get d :epoch-spent)
           epoch-spent (when (map? raw-epoch-spent)
                         (reduce-kv (fn [acc k v]
-                                     (let [ek (cond
-                                                (integer? k) (long k)
-                                                (and (string? k) (re-matches #"-?\d+" k))
-                                                #?(:clj (Long/parseLong k)
-                                                   :cljs (js/parseInt k 10))
-                                                :else k)]
-                                       (assoc acc ek (long (or v 0)))))
-                                   {}
-                                   raw-epoch-spent))]
-      (cond-> {:dac-id dac-id
-               :vault-id vault-id
-               :holder-pubkey holder
-               :max-per-epoch-bps bps
-               :issued-epoch issued-ep
-               :expires-epoch exp-ep
-               :revoked? revoked?}
-        (some? epoch-spent)
-        (assoc :epoch-spent epoch-spent)))))
+                                     (let [ek (cond (integer? k) (long k)
+                                                    (and (string? k) (re-matches #"-?\d+" k))
+                                                    #?(:clj (Long/parseLong k) :cljs (js/parseInt k 10))
+                                                    :else k)]
+                                       (assoc acc ek (l0 v))))
+                                   {} raw-epoch-spent))]
+      (cond-> {:dac-id (s0 (snap-get d :dac-id))
+               :vault-id (s0 (snap-get d :vault-id))
+               :holder-pubkey (s0 (or (snap-get d :holder-pubkey) (snap-get d :holder)))
+               :max-per-epoch-bps (l0 (snap-get d :max-per-epoch-bps))
+               :issued-epoch (l0 (snap-get d :issued-epoch))
+               :expires-epoch (l0 (snap-get d :expires-epoch))
+               :revoked? (boolean (or (snap-get d :revoked?) (snap-get d :revoked)
+                                      (#{:revoked "revoked"} (snap-get d :status))))}
+        (some? epoch-spent) (assoc :epoch-spent epoch-spent)))))
 
 (defn normalize-verified-chain-state-snapshot
   "Pure canonical normalizer and Ed25519 signature verifier for a `:chain-state-snapshot`
@@ -1258,49 +1237,32 @@
    else `nil`."
   [s]
   (when (map? s)
-    (let [val-pub (or (:validator-pubkey s) (get s "validator_pubkey") (get s "validator-pubkey")
-                      (:validator_pubkey s) (:validator s) (get s "validator"))
-          pk (or (:pubkey s) (get s "pubkey"))
-          fin-ep (long (or (:finalized-epoch s) (get s "finalized_epoch") (get s "finalized-epoch")
-                           (:finalized_epoch s) 0))
-          bal (long (or (:balance s) (get s "balance") 0))
-          spd (long (or (:spendable s) (get s "spendable") bal 0))
-          sq (long (or (:seq s) (get s "seq") 0))
-          deps (vec (or (:deps s) (get s "deps") []))
-          raw-escrows (or (:escrows s) (get s "escrows") [])
-          escrows (vec (if (map? raw-escrows) (vals raw-escrows) raw-escrows))
-          raw-vdacs (or (:vault-spend-dacs s) (get s "vault-spend-dacs")
-                        (:vault_spend_dacs s) (get s "vault_spend_dacs"))
-          vdacs-vec (cond
-                      (map? raw-vdacs) (vals raw-vdacs)
-                      (sequential? raw-vdacs) raw-vdacs
-                      :else nil)
-          normalized-vdacs (when (seq vdacs-vec)
-                             (vec (keep normalize-vault-spend-dac-entry vdacs-vec)))
-          nonce (str (or (:nonce s) (get s "nonce") ""))
-          sig (or (:signature s) (get s "signature"))
-          raw-gen (or (:network-generation s) (get s "network-generation")
-                      (:network_generation s) (get s "network_generation"))
-          raw-gcid (or (:network-genesis-cid s) (get s "network-genesis-cid")
-                       (:network_genesis_cid s) (get s "network_genesis_cid"))
+    (let [l0 #(long (or % 0))
+          val-pub (or (snap-get s :validator-pubkey) (snap-get s :validator))
+          fin-ep (l0 (snap-get s :finalized-epoch))
+          bal (l0 (snap-get s :balance))
+          raw-escrows (or (snap-get s :escrows) [])
+          raw-vdacs (snap-get s :vault-spend-dacs)
+          vdacs-vec (cond (map? raw-vdacs) (vals raw-vdacs) (sequential? raw-vdacs) raw-vdacs)
+          normalized-vdacs (when (seq vdacs-vec) (vec (keep normalize-vault-spend-dac-entry vdacs-vec)))
+          raw-gen (snap-get s :network-generation)
+          raw-gcid (snap-get s :network-genesis-cid)
           snap (cond-> {:bitecho/type :chain-state-snapshot
                         :type :chain-state-snapshot
                         :validator-pubkey val-pub
                         :validator_pubkey val-pub
-                        :pubkey pk
+                        :pubkey (snap-get s :pubkey)
                         :finalized-epoch fin-ep
                         :finalized_epoch fin-ep
                         :balance bal
-                        :spendable spd
-                        :seq sq
-                        :deps deps
-                        :escrows escrows
-                        :nonce nonce
-                        :signature sig}
-                 (seq normalized-vdacs)
-                 (assoc :vault-spend-dacs normalized-vdacs)
-                 (some? raw-gen)
-                 (assoc :network-generation (if (integer? raw-gen) (long raw-gen) raw-gen))
+                        :spendable (l0 (or (snap-get s :spendable) bal))
+                        :seq (l0 (snap-get s :seq))
+                        :deps (vec (or (snap-get s :deps) []))
+                        :escrows (vec (if (map? raw-escrows) (vals raw-escrows) raw-escrows))
+                        :nonce (str (or (snap-get s :nonce) ""))
+                        :signature (snap-get s :signature)}
+                 (seq normalized-vdacs) (assoc :vault-spend-dacs normalized-vdacs)
+                 (some? raw-gen) (assoc :network-generation (if (integer? raw-gen) (long raw-gen) raw-gen))
                  (and (some? raw-gcid) (not (str/blank? (str raw-gcid))))
                  (assoc :network-genesis-cid (str/lower-case (str/trim (str raw-gcid)))))]
       (when (verify-chain-state-snapshot-signature snap)

@@ -113,7 +113,7 @@
      {:release-cid rcid
       :sigs (mapv (fn [{:keys [owner-pubkey privkey]}]
                     {:owner-pubkey (str/lower-case (str/trim (str owner-pubkey)))
-                     :sig (fressian/bytes->hex (crypto/sign privkey payload))})
+                     :sig (:sig (principal/prove privkey payload))})
                   signer-list)}))
   ([rcid owner-pubkey-hex privkey]
    (sign-release-envelope rcid [{:owner-pubkey owner-pubkey-hex :privkey privkey}])))
@@ -207,7 +207,7 @@
                                        (and allow-v0?
                                             (hex-string? sig)
                                             (not (str/starts-with? owner-pubkey "echp1")))
-                                       (boolean (crypto/verify owner-pubkey payload sig))
+                                       (boolean (:ok? (principal/verify owner-pubkey payload sig)))
 
                                        :else false))
                                    sigs)]

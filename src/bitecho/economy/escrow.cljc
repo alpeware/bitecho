@@ -107,23 +107,24 @@
      (when (and (string? eid) (string? dh) (string? v))
        (str "bitecho-escrow-verdict-v1|" eid "|" dh "|" v)))))
 
+(defn- escrow-verdict-payload
+  [escrow-id deliverable-hash verdict]
+  {:escrow-id (str/trim (str escrow-id))
+   :deliverable-hash (if (nil? deliverable-hash) "" (str/lower-case (str/trim (str deliverable-hash))))
+   :verdict (str/upper-case (str/trim (str verdict)))})
+
 (defn sign-escrow-verdict
-  "Signs canonical escrow-bound verdict payload (`canonical-escrow-verdict-str`) with
-   verifier private key bytes/hex. Returns lowercase hex signature string, or nil
-   if inputs are invalid (never signing blank or delimiter-unsafe escrow IDs)."
+  "Signs canonical escrow-bound verdict payload with verifier private key bytes/hex.
+   Returns lowercase hex signature string, or nil if inputs are invalid."
   ([privkey-bytes escrow-id verdict]
    (sign-escrow-verdict privkey-bytes escrow-id "" verdict))
   ([privkey-bytes escrow-id deliverable-hash verdict]
-   (when-let [s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
-     (when (or (fressian/bytes? privkey-bytes)
-               (schema/non-blank-str? privkey-bytes))
-       (try
-         (let [b (fressian/utf8->bytes s)
-               sk (if (string? privkey-bytes)
-                    (basalt/hex->bytes (str/trim privkey-bytes))
-                    privkey-bytes)]
-           (:sig (principal/prove sk b)))
-         (catch #?(:clj Exception :cljs :default) _ nil))))))
+   (when (and (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)
+              (or (fressian/bytes? privkey-bytes) (schema/non-blank-str? privkey-bytes)))
+     (try
+       (let [sk (if (string? privkey-bytes) (basalt/hex->bytes (str/trim privkey-bytes)) privkey-bytes)]
+         (:sig (principal/prove-wire sk "bitecho-escrow-verdict-v1" (escrow-verdict-payload escrow-id deliverable-hash verdict))))
+       (catch #?(:clj Exception :cljs :default) _ nil)))))
 
 (defn verify-escrow-verdict-sig
   "Verifies a verifier signature strictly against the canonical `escrow-id`-bound
@@ -135,13 +136,11 @@
   ([verifier-pubkey-hex escrow-id deliverable-hash verdict sig-hex]
    (let [pk (schema/normalize-hex verifier-pubkey-hex)
          sig (schema/normalize-hex sig-hex)
-         s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)
-         canon-payload {:escrow-id (str/trim (str escrow-id))
-                        :deliverable-hash (if (nil? deliverable-hash) "" (str/lower-case (str/trim (str deliverable-hash))))
-                        :verdict (str/upper-case (str/trim (str verdict)))}]
+         s (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)]
      (boolean
       (and (schema/non-blank-str? pk) (schema/non-blank-str? sig) (string? s)
-           (:ok? (principal/verify-dual-wire pk s "bitecho-escrow-verdict-v1" canon-payload sig)))))))
+           (:ok? (principal/verify-dual-wire pk s "bitecho-escrow-verdict-v1"
+                                             (escrow-verdict-payload escrow-id deliverable-hash verdict) sig)))))))
 
 (defn canonical-escrow-release-str
   "Formats canonical outcome attestation string for payer Ed25519 release signature."
@@ -151,12 +150,12 @@
        (schema/normalize-hex deliverable-hash)))
 
 (defn sign-escrow-release
-  "Signs canonical outcome release string using payer's private key bytes. Returns hex string."
+  "Signs canonical outcome release payload using payer's private key bytes. Returns hex string."
   [privkey-bytes escrow-id deliverable-hash]
-  (let [s (canonical-escrow-release-str escrow-id deliverable-hash)
-        b (fressian/utf8->bytes s)
-        sk (if (string? privkey-bytes) (basalt/hex->bytes privkey-bytes) privkey-bytes)]
-    (:sig (principal/prove sk b))))
+  (let [sk (if (string? privkey-bytes) (basalt/hex->bytes privkey-bytes) privkey-bytes)]
+    (:sig (principal/prove-wire sk "bitecho-escrow-release-v1"
+                                {:escrow-id (schema/normalize-hex escrow-id)
+                                 :deliverable-hash (schema/normalize-hex deliverable-hash)}))))
 
 (defn verify-escrow-release-sig
   "Verifies payer's Ed25519 signature over canonical outcome release string or canonical

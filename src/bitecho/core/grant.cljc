@@ -892,9 +892,9 @@
                raw-sig (or (:signature dac) (get dac "signature"))
                raw-iss (g :issued-epoch "issued_epoch" "issued-epoch" :issued_epoch)
                raw-exp (g :expires-epoch "expires_epoch" "expires-epoch" :expires_epoch)
-               raw-max (cond (contains? dac :max-spend-per-epoch) (:max-spend-per-epoch dac)
-                             (contains? dac :max_spend_per_epoch) (:max_spend_per_epoch dac)
-                             :else (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
+               raw-max (if (contains? dac :max-spend-per-epoch)
+                         (:max-spend-per-epoch dac)
+                         (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
                raw-scopes (or (:scopes dac) (get dac "scopes"))
                valid-agent? #(boolean (or (valid-dac-v1-hex? %) (principal/canonical-principal-id % {:allow-v0? false})))]
            (cond
@@ -1471,7 +1471,10 @@
   ([store-or-state domain id {:keys [rotation-registry]}]
    (boolean
     (when (and (revocation-domains domain) (some? id) (map? store-or-state))
-      (let [store (if (set? (get-in store-or-state [domain :ids])) store-or-state (hydrate-revocations store-or-state))
+      (let [store (cond
+                    (set? (get-in store-or-state [domain :ids])) store-or-state
+                    (set? (get-in store-or-state [:revocations domain :ids])) (:revocations store-or-state)
+                    :else (hydrate-revocations store-or-state))
             id-set (get-in store [domain :ids] #{})
             nid (normalize-rev-id domain id)]
         (when (and (seq id-set) nid)

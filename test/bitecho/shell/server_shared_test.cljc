@@ -2373,10 +2373,13 @@
                       input-pub (if upper? (str/upper-case pub-hex) pub-hex)
                       env (hub-msg/build-p2p-link-bind-envelope input-pub (:private kp) sid)
                       norm-sender (hub-common/normalize-pubkey-hex input-pub)
-                      expected-sig (fressian/bytes->hex
-                                    (crypto/sign (:private kp)
-                                                 (fressian/utf8->bytes
-                                                  (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid))))
+                      legacy-sig (fressian/bytes->hex
+                                  (crypto/sign (:private kp)
+                                               (fressian/utf8->bytes
+                                                (str "bitecho-p2p-link-bind-v1|" norm-sender "|" sid))))
+                      canon-sig (:sig (principal/prove (:private kp)
+                                                       (:bytes (principal/signing-bytes "bitecho-p2p-link-bind-v1"
+                                                                                        {:sender norm-sender :session-id sid}))))
                       tampered-sid (assoc env :session-id (str sid "-x"))
                       tampered-type (assoc env :type :other :bitecho/type :other)
                       tampered-sig (assoc env :signature (str (if (str/starts-with? (:signature env) "a") "b" "a")
@@ -2385,8 +2388,9 @@
                        (= :p2p-link-bind (:bitecho/type env))
                        (= norm-sender (:sender env))
                        (= sid (:session-id env))
-                       (= expected-sig (:signature env))
+                       (= canon-sig (:signature env))
                        (true? (hub-msg/verify-p2p-link-bind env))
+                       (true? (hub-msg/verify-p2p-link-bind (assoc env :signature legacy-sig)))
                        (not (hub-msg/verify-p2p-link-bind tampered-sid))
                        (not (hub-msg/verify-p2p-link-bind tampered-type))
                        (not (hub-msg/verify-p2p-link-bind tampered-sig))

@@ -958,9 +958,9 @@
     :else
     (fx/fail-diag :invalid-principal-spec {:kind (:kind spec)})))
 
-(defn- ->signing-bytes
-  "Coerces `payload` to bytes: raw bytes pass through, UTF-8 strings encode as UTF-8,
-   and structured Clojure values (maps/vectors) encode via `crypto/canonical-signing-bytes`."
+(defn encode-signing-payload
+  "Coerces `payload` to canonical signing bytes: raw bytes pass through, UTF-8 strings encode as UTF-8,
+   and structured Clojure values (maps/vectors) encode via canonical Fressian."
   [payload]
   (cond
     (nil? payload) nil
@@ -974,7 +974,7 @@
   ([signer payload]
    (prove signer payload {}))
   ([signer payload {:keys [context dsa-provider]}]
-   (let [payload-bytes (->signing-bytes payload)]
+   (let [payload-bytes (encode-signing-payload payload)]
      (if-not payload-bytes
        (fx/fail-diag :invalid-signing-payload)
        (if (map? signer)
@@ -984,8 +984,15 @@
          (let [ctx-res (wrap-context-bytes context payload-bytes)]
            (if-not (:ok? ctx-res)
              ctx-res
-             {:ok? true
-              :sig (str/lower-case (fressian/bytes->hex (crypto/sign signer (:bytes ctx-res))))})))))))
+             (let [sig-bs (crypto/sign signer (:bytes ctx-res))]
+               {:ok? true
+                :sig (str/lower-case (fressian/bytes->hex sig-bs))
+                :sig-bytes sig-bs}))))))))
+
+(defn prove-wire
+  "Canonical P2 domain-separated wire proof producer (`prove` over `signing-bytes`)."
+  [signer domain-tag payload]
+  (prove signer (:bytes (signing-bytes domain-tag payload))))
 
 (defn- alias-hits-set?
   [id target-set registry]
@@ -1011,7 +1018,8 @@
   ([expected-id payload proof
     {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider skip-context-wrap?]
      :or {allow-v0? true pqc-only? false}}]
-   (let [payload-bytes (->signing-bytes payload)
+   (let [expected-id (if (fressian/bytes? expected-id) (fressian/bytes->hex expected-id) expected-id)
+         payload-bytes (encode-signing-payload payload)
          rev-set (normalize-alias-target-set revoked-ids rotation-registry)
          twin-set (normalize-alias-target-set advisory-twins rotation-registry)
          eff-allow-v0? (and allow-v0? (not pqc-only?))
@@ -1088,24 +1096,33 @@
        (fx/fail-diag :invalid-principal-proof {:principal-id expected-id})))))
 
 (defn verify-dual-wire
-  "BIP-070 Wave 1 N-1 Dual-Verify receiver helper:
-   Verifies `proof` against `expected-id` accepting BOTH legacy wire bytes
-   (`legacy-bytes`, e.g., pipe-delimited UTF-8 string or byte array) AND canonical
-   Fressian `signing-bytes` (`[domain-tag payload-map]`).
-   Returns `{:ok? true :wire-format :legacy|:canonical ...}` or fail-closed `:fx/diagnose`."
+  "BIP-070 Wave 1/2 N-1 Dual-Verify receiver helper:
+   Verifies `proof` against `expected-id` checking canonical Fressian `signing-bytes`
+   (`[domain-tag payload-map]`) first, then falling back to legacy wire bytes
+   (`legacy-bytes`, e.g., pipe-delimited UTF-8 string or byte array) during the N-1 window.
+   Returns `{:ok? true :wire-format :canonical|:legacy :legacy-fallback? bool ...}`
+   (emitting a counted `:legacy-wire-sig-accepted` `:fx/diagnose` on legacy fallback)
+   or fail-closed `:fx/diagnose`."
   ([expected-id legacy-bytes domain-tag payload-map proof]
    (verify-dual-wire expected-id legacy-bytes domain-tag payload-map proof {}))
   ([expected-id legacy-bytes domain-tag payload-map proof opts]
-   (let [leg-bytes (when (or (fressian/bytes? legacy-bytes) (string? legacy-bytes)) (->signing-bytes legacy-bytes))
-         v1 (when leg-bytes (verify expected-id leg-bytes proof opts))]
-     (if (:ok? v1)
-       (assoc v1 :wire-format :legacy)
-       (let [sb (when (and (string? domain-tag) (not (str/blank? domain-tag)) (some? payload-map))
-                  (signing-bytes domain-tag payload-map))
-             v2 (when (:ok? sb) (verify expected-id (:bytes sb) proof opts))]
-         (if (:ok? v2)
-           (assoc v2 :wire-format :canonical)
-           (or v1 v2 (fx/fail-diag :signature-invalid {:principal-id expected-id}))))))))
+   (let [sb (when (and (string? domain-tag) (not (str/blank? domain-tag)) (some? payload-map))
+              (signing-bytes domain-tag payload-map))
+         v-canon (when (:ok? sb) (verify expected-id (:bytes sb) proof opts))]
+     (if (:ok? v-canon)
+       (assoc v-canon :wire-format :canonical :legacy-fallback? false)
+       (let [leg-bytes (when (or (fressian/bytes? legacy-bytes) (string? legacy-bytes))
+                         (encode-signing-payload legacy-bytes))
+             v-leg (when leg-bytes (verify expected-id leg-bytes proof opts))]
+         (if (:ok? v-leg)
+           (assoc v-leg
+                  :wire-format :legacy
+                  :legacy-fallback? true
+                  :effects (conj (vec (:effects v-leg))
+                                 (fx/diag-fx :legacy-wire-sig-accepted :info
+                                             {:domain domain-tag
+                                              :principal-id (:principal-id v-leg)})))
+           (or v-canon v-leg (fx/fail-diag :signature-invalid {:principal-id expected-id}))))))))
 
 (defn verify-equivocation
   "Canonical P2 equivocation proof verifier (`Slice P2-B`):

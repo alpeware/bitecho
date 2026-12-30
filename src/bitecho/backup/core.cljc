@@ -11,6 +11,7 @@
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
@@ -197,7 +198,7 @@
                               :pointer/target (:blob/cid blob)
                               :pointer/proof {:proof/type :self}}
                 canon-ptr (data/canonical-pointer-map ptr-template)
-                signing-bytes (crypto/canonical-signing-bytes
+                signing-bytes (principal/encode-signing-payload
                                (data/canonical-pointer-signing-payload canon-ptr))]
             {:ok? true
              :blob blob

@@ -337,6 +337,12 @@
   [sub-id norm-sender norm-target sid]
   (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid))
 
+(defn- hub-relay-payload [sub sender target sid]
+  {:subnet-id sub :sender sender :target-pubkey target :session-id sid})
+
+(defn- broadcast-payload [sub sender sq mid txt ep did]
+  {:subnet-id sub :sender sender :seq sq :msg-id mid :text txt :epoch ep :dac-id (or did "")})
+
 (defn build-p2p-hub-relay-envelope
   "Builds a zero-burn signed `:p2p-hub-relay` envelope allowing a P2P hub (such as Nexus)
    to forward an opaque end-to-end sealed session envelope (`:sealed-envelope`) to `:target-pubkey`
@@ -346,8 +352,8 @@
         norm-target (common/normalize-pubkey-hex target-pubkey)
         sub-id (str (or subnet-id (:subnet-id sealed-envelope) "global"))
         sid (str (or session-id ""))
-        canonical-str (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
-        sig-hex (:sig (principal/prove sender-privkey (fressian/utf8->bytes canonical-str)))
+        sig-hex (:sig (principal/prove-wire sender-privkey "bitecho-p2p-hub-relay-v1"
+                                            (hub-relay-payload sub-id norm-sender norm-target sid)))
         payload {:protocol-version common/current-wire-version
                  :wire-format common/current-wire-format
                  :subnet-id sub-id
@@ -1185,8 +1191,8 @@
                    ;; Cleartext path when no active epoch keybox is cached (or explicit :cleartext? true)
                    (let [msg-id (compute-broadcast-msg-id sub-id sender next-seq text)
                          dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
-                         sig-str (canonical-broadcast-str sub-id sender next-seq msg-id text epoch dac-id)
-                         sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes sig-str)))
+                         sig-hex (:sig (principal/prove-wire privkey-bytes "bitecho-broadcast-v1"
+                                                             (broadcast-payload sub-id (common/normalize-pubkey-hex sender) (long next-seq) msg-id text (long (or epoch 0)) dac-id)))
                          ;; N-1 wire invariant: ZERO route metadata inside signed wire payload
                          payload (cond-> {:protocol-version common/current-wire-version
                                           :wire-format common/current-wire-format
@@ -1751,12 +1757,11 @@
                            (let [norm-sender (common/normalize-pubkey-hex (:sender m))
                                  norm-target (common/normalize-pubkey-hex (:target-pubkey m))
                                  sub-id (str (or (:subnet-id m) (:subnet-id state) "global"))
-                                 sid (str (or (:session-id m) ""))
-                                 canonical-str (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
-                                 canon-payload {:subnet-id sub-id :sender norm-sender :target-pubkey norm-target :session-id sid}]
-                             (boolean (:ok? (principal/verify-dual-wire
-                                             norm-sender canonical-str "bitecho-p2p-hub-relay-v1"
-                                             canon-payload (:signature m))))))
+                                 sid (str (or (:session-id m) ""))]
+                             (true? (:ok? (principal/verify-dual-wire
+                                           norm-sender (canonical-p2p-hub-relay-string sub-id norm-sender norm-target sid)
+                                           "bitecho-p2p-hub-relay-v1"
+                                           (hub-relay-payload sub-id norm-sender norm-target sid) (:signature m))))))
            [st-def decision effs]
            (defense/evaluate-zero-burn-relay-frame
             def-st
@@ -1844,17 +1849,14 @@
          [(common/bump-diag state :p2p-signaling-rejected) [(common/stdout-fx diag-evt)]])))))
 
 (defn build-p2p-link-bind-envelope
-  "Canonical `:p2p-link-bind` envelope builder (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
-   Wave 20B Northstar S2 single-source trust consolidation)."
+  "Canonical `:p2p-link-bind` envelope builder (canonical Fressian `bitecho-p2p-link-bind-v1`)."
   [sender-pub sender-priv sid]
-  (let [norm-sender (common/normalize-pubkey-hex sender-pub)
-        sig-str (data/canonical-p2p-link-bind-string norm-sender sid)
-        sig-hex (:sig (principal/prove sender-priv (fressian/utf8->bytes sig-str)))]
+  (let [norm-sender (common/normalize-pubkey-hex sender-pub)]
     {:bitecho/type :p2p-link-bind
      :type :p2p-link-bind
      :sender norm-sender
      :session-id sid
-     :signature sig-hex}))
+     :signature (:sig (principal/prove-wire sender-priv "bitecho-p2p-link-bind-v1" {:sender norm-sender :session-id sid}))}))
 
 (defn verify-p2p-link-bind
   "Canonical `:p2p-link-bind` wire message signature verifier (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`,
@@ -1984,17 +1986,10 @@
                dac-id (when (map? wire-dac) (or (:dac-id wire-dac) (get wire-dac "dac_id") (get wire-dac "dac-id")))
                expected-msg-id (compute-broadcast-msg-id sub-id norm-sender seq-num text)
                sig-str (canonical-broadcast-str sub-id norm-sender seq-num msg-id text epoch dac-id)
-               canon-payload {:subnet-id sub-id
-                              :sender norm-sender
-                              :seq seq-num
-                              :msg-id msg-id
-                              :text text
-                              :epoch epoch
-                              :dac-id (or dac-id "")}
                sig-valid? (and (= msg-id expected-msg-id)
                                (boolean (:ok? (principal/verify-dual-wire
                                                norm-sender sig-str "bitecho-broadcast-v1"
-                                               canon-payload raw-sig))))
+                                               (broadcast-payload sub-id norm-sender seq-num msg-id text epoch dac-id) raw-sig))))
                trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
                requires-dac? (boolean (seq trusted-anchors))
                dac-check (when (and sig-valid? (map? wire-dac))

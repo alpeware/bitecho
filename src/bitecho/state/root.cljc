@@ -6,8 +6,7 @@
    60s CAS-retry instrumentation, CI top-level atom inventory scanner,
    and bounded HTTP waiter / SMTP line buffer guards.
    Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+  (:require [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -1349,8 +1348,7 @@
   "Signs a config pointer manifest map with `authority-privkey`."
   [authority-privkey pointer-map]
   (let [canon (canonical-config-pointer-map pointer-map)
-        sig (crypto/sign-canonical authority-privkey (canonical-config-pointer-signing-payload canon))
-        sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
+        sig-hex (:sig (principal/prove authority-privkey (canonical-config-pointer-signing-payload canon)))]
     (merge (select-keys (:artifacts canon) chunk-const/manifest-cid-keys)
            (into {} (filter (comp some? val)) (select-keys pointer-map sign-extra-keys))
            (assoc canon :config-hash (crypto/sha256-hex canon) :signature sig-hex))))
@@ -1583,7 +1581,7 @@
            floor-ok? (>= ptr-seq floor-seq)
            req-thresh (required-deploy-threshold state)
            payload-obj (canonical-config-pointer-signing-payload canon)
-           payload-bytes (crypto/canonical-signing-bytes payload-obj)
+           payload-bytes (principal/encode-signing-payload payload-obj)
            auth-res (verify-deploy-proof-or-sig
                      trusted revoked author payload-bytes
                      {:principal-proof (:principal-proof pointer-map)
@@ -1640,7 +1638,7 @@
            author (schema/normalize-hex (:author-pubkey crl))
            req-thresh (max 2 (required-deploy-threshold (assoc state :deploy-channel :active)))
            payload-obj (canonical-crl-signing-payload crl)
-           payload-bytes (crypto/canonical-signing-bytes payload-obj)
+           payload-bytes (principal/encode-signing-payload payload-obj)
            auth-res (verify-deploy-proof-or-sig
                      trusted revoked author payload-bytes
                      {:principal-proof (:principal-proof crl)

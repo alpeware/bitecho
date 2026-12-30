@@ -17,6 +17,7 @@
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -4888,7 +4889,7 @@
                                                                                       (or (rt-adapter/identity->server-mldsa65-signer identity)
                                                                                           (:privkey-bytes identity)))
                                          :service-gateway-sign-fn (when-let [sk (:privkey-bytes identity)]
-                                                                    (fn [msg-bytes] (crypto/sign sk msg-bytes)))
+                                                                    (comp :sig-bytes (partial principal/prove sk)))
                                          :service-gateway-pack-cap-fn (when-let [sk (:privkey-bytes identity)]
                                                                         (fn [cap-opts]
                                                                           (core-storage/pack-capability-descriptor

@@ -1667,7 +1667,7 @@
                              :else nil)
               tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
               unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
-          (if (and tx-pk-bytes tx-sig-bytes (crypto/verify-canonical tx-pk-bytes unsigned-tx tx-sig-bytes))
+          (if (and tx-pk-bytes tx-sig-bytes (:ok? (principal/verify tx-pk-bytes unsigned-tx tx-sig-bytes)))
             {:ok? true :sender tx-sender}
             {:ok? false})))
 

@@ -108,9 +108,8 @@
                            :seq seq-num
                            :cumulative-debit debit
                            :signature nil})
-            data (ack-payload-data unsigned-ack)
             privkey (fressian/to-bytes (or (:callee-privkey offer-ctx) (:home-node-privkey offer-ctx)))
-            sig (:sig (principal/prove privkey data))
+            sig (:sig (principal/prove-wire privkey "bitecho-rendezvous-ack-v1" (dissoc (into {} unsigned-ack) :signature)))
             signed-ack (assoc unsigned-ack :signature sig)]
         {:status :ok :delivery-ack signed-ack}))))
 
@@ -125,8 +124,8 @@
                        :seq seq-num
                        :cumulative-debit cumulative-debit
                        :signature nil})
-        data (ack-payload-data unsigned-ack)
-        sig (:sig (principal/prove (fressian/to-bytes privkey) data))]
+        sig (:sig (principal/prove-wire (fressian/to-bytes privkey) "bitecho-rendezvous-ack-v1"
+                                        (dissoc (into {} unsigned-ack) :signature)))]
     (assoc unsigned-ack :signature sig)))
 
 (defn verify-delivery-ack

@@ -9,7 +9,7 @@
    - Wave 2 enforces maker escrow locking (`:fx-escrow-insufficient`), single-use consumed
      `quote-id` (`:fx-quote-already-consumed`), bounded TTL (`:fx-quote-ttl-exceeded`),
      and `<= Number.MAX_SAFE_INTEGER` credit overflow guards on every leg."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto.principal :as principal]
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]))
 
@@ -203,7 +203,7 @@
 
       (or (not (string? maker)) (not (schema/valid-principal? maker))
           (not (string? signature))
-          (not (crypto/verify-canonical (schema/normalize-hex maker) (quote-signing-tuple quote) signature)))
+          (not (:ok? (principal/verify (schema/normalize-hex maker) (quote-signing-tuple quote) signature))))
       (fx-fail :fx-invalid-quote-signature generation {:quote-id quote-id})
 
       (or (not (integer? in-amt)) (< in-amt min-amt) (> in-amt max-amt))

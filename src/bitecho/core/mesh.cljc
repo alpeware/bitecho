@@ -12,6 +12,7 @@
             [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
@@ -459,7 +460,7 @@
   "Serializes agent principal/public key and event map into deterministic v2 canonical Fressian signing bytes."
   [agent-pubkey-hex event]
   (let [clean (dissoc event :sender :sender-pubkey-bytes :rng)]
-    (crypto/canonical-signing-bytes [(or agent-pubkey-hex "") (canonicalize-for-signing clean)])))
+    (principal/encode-signing-payload [(or agent-pubkey-hex "") (canonicalize-for-signing clean)])))
 
 (def current-wire-version
   "Current Bitecho mesh wire protocol envelope version."
@@ -1393,9 +1394,8 @@
                     (map? (:validator-set-mirror st))
                     (assoc :validator-set-mirror (:validator-set-mirror st)))]
     (when (and val-pub val-priv)
-      (let [canonical-str (relay/canonical-chain-state-snapshot-str base-snap)
-            sig (crypto/sign val-priv (fressian/utf8->bytes canonical-str))
-            sig-hex (if (string? sig) sig (basalt/bytes->hex sig))
+      (let [sig-hex (:sig (principal/prove-wire val-priv "bitecho-chain-state-snapshot-v1"
+                                                (relay/canonical-chain-state-snapshot-payload base-snap)))
             signed (assoc base-snap :signature sig-hex)]
         (when (and (map? signed) (string? (:signature signed)) (not (str/blank? (:signature signed))))
           signed)))))

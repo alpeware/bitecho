@@ -11,7 +11,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.record :as record]
-            [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
@@ -211,7 +210,7 @@
                {:ok? true
                 :canon canon
                 :sanitized sanitized
-                :signing-bytes (crypto/canonical-signing-bytes payload)
+                :signing-bytes (principal/encode-signing-payload payload)
                 :effects []}))))))))
 
 (defn finalize-record-pointer-with-sig

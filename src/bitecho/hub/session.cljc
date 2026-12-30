@@ -206,6 +206,19 @@
        session-id "|" caller "|" callee "|" offer-hash "|"
        caller-x25519 "|" (long epoch)))
 
+(defn- rdv-header-payload [caller callee offer-hash ep burn topic hn dac-id suites]
+  (cond-> {:caller caller :callee callee :offer-hash offer-hash :epoch (long ep)
+           :burn (long burn) :topic (str (or topic "")) :home-node hn :dac-id (or dac-id "")}
+    (seq suites) (assoc :crypto-suites (mapv #(if (keyword? %) (name %) (str %)) suites))))
+
+(defn- rdv-ack-payload [caller callee offer-hash x25519 ep ack-sig sel-suite]
+  (cond-> {:caller caller :callee callee :offer-hash offer-hash :callee-x25519 x25519
+           :epoch (long ep) :ack-sig (str (or ack-sig ""))}
+    (and (string? sel-suite) (not (str/blank? sel-suite))) (assoc :selected-suite sel-suite)))
+
+(defn- rdv-reveal-payload [sid caller callee offer-hash x25519 ep]
+  {:session-id sid :caller caller :callee callee :offer-hash offer-hash :caller-x25519 x25519 :epoch (long ep)})
+
 (defn exec-rendezvous-policy
   "Configures pure rendezvous policy for Callee introducer introduction."
   [state cmd-map]
@@ -327,8 +340,8 @@
                                                         :dac active-dac
                                                         :subnet-id sub-id}
                                                  net-uri (assoc :network-uri net-uri)))
-                header-str (canonical-rendezvous-header-str caller callee offer-hash epoch burn-amt topic home-node dac-id suites)
-                sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes header-str)))
+                sig-hex (:sig (principal/prove-wire privkey-bytes "bitecho-rendezvous-header-v1"
+                                                    (rdv-header-payload caller callee offer-hash epoch burn-amt topic home-node dac-id suites)))
                 wire-payload (cond-> {:protocol-version common/current-wire-version
                                       :wire-format common/current-wire-format
                                       :subnet-id sub-id
@@ -403,9 +416,9 @@
                                                (rendezvous-classical-suites (:crypto-suites state))))
                              sealed/suite-v1-aes256gcm)
                          sealed/suite-v1-chacha20poly1305)
-        ack-str (canonical-rendezvous-ack-str caller callee offer-hash callee-x25519-pub epoch (:signature signed-ack)
-                                              (when has-caller-suites? selected-suite))
-        sig-hex (:sig (principal/prove privkey-bytes (fressian/utf8->bytes ack-str)))
+        sig-hex (:sig (principal/prove-wire privkey-bytes "bitecho-rendezvous-ack-v1"
+                                            (rdv-ack-payload caller callee offer-hash callee-x25519-pub epoch (:signature signed-ack)
+                                                             (when has-caller-suites? selected-suite))))
         ack-payload (cond-> {:protocol-version common/current-wire-version
                              :wire-format common/current-wire-format
                              :subnet-id sub-id
@@ -2469,15 +2482,12 @@
                              (or (:dac-id (:dac dac-check)) (get (:dac dac-check) "dac_id")))
                     suites (or (:crypto-suites msg) (get msg "crypto_suites") (get msg "crypto-suites"))
                     header-str (canonical-rendezvous-header-str caller callee offer-hash epoch burn topic home-node dac-id suites)
-                    header-canon (cond-> {:caller caller :callee callee :offer-hash offer-hash :epoch epoch
-                                          :burn burn :topic topic :home-node home-node :dac-id (or dac-id "")}
-                                   (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites))))
                     suite-neg (sealed/negotiate-crypto-suite (or suites [sealed/suite-v1-chacha20poly1305])
                                                              (rendezvous-classical-suites (:crypto-suites state)))
                     valid-sig? (and (:ok? suite-neg)
                                     (boolean (:ok? (principal/verify-dual-wire
                                                     caller header-str "bitecho-rendezvous-header-v1"
-                                                    header-canon (:signature msg)))))]
+                                                    (rdv-header-payload caller callee offer-hash epoch burn topic home-node dac-id suites) (:signature msg)))))]
                 (if-not valid-sig?
                   [state []]
                   (let [pol (or (:rendezvous-policy state)
@@ -2554,13 +2564,10 @@
                                    (contains? offered-suites sealed/suite-v1-chacha20poly1305))
                     effective-suite (or sel-str sealed/suite-v1-chacha20poly1305)
                     ack-str (canonical-rendezvous-ack-str (:caller msg) (:callee msg) offer-hash callee-x25519 epoch ack-sig sel-str)
-                    ack-canon (cond-> {:caller (:caller msg) :callee (:callee msg) :offer-hash offer-hash
-                                       :callee-x25519 callee-x25519 :epoch epoch :ack-sig ack-sig}
-                                sel-str (assoc :selected-suite sel-str))
                     sig-valid? (and suite-valid?
                                     (boolean (:ok? (principal/verify-dual-wire
                                                     (:callee msg) ack-str "bitecho-rendezvous-ack-v1"
-                                                    ack-canon (:signature msg)))))]
+                                                    (rdv-ack-payload (:caller msg) (:callee msg) offer-hash callee-x25519 epoch ack-sig sel-str) (:signature msg)))))]
                 (if-not (and ack-valid? sig-valid?)
                   [state []]
                   (let [session-id (:session-id outbound)
@@ -2572,9 +2579,8 @@
                     (if-not keys
                       [state []]
                       (let [sub-id (str (or (:subnet-id outbound) (:subnet-id state) "global"))
-                            reveal-str (canonical-rendezvous-reveal-str session-id (:pubkey state) (:callee outbound)
-                                                                        offer-hash (:caller-x25519-pub outbound) (:epoch state))
-                            reveal-sig (:sig (principal/prove privkey-bytes (fressian/utf8->bytes reveal-str)))
+                            reveal-sig (:sig (principal/prove-wire privkey-bytes "bitecho-rendezvous-reveal-v1"
+                                                                   (rdv-reveal-payload session-id (:pubkey state) (:callee outbound) offer-hash (:caller-x25519-pub outbound) (:epoch state))))
                             reveal-payload {:protocol-version common/current-wire-version
                                             :wire-format common/current-wire-format
                                             :subnet-id sub-id
@@ -2708,12 +2714,11 @@
                                             (matching-offer-hash? offer-base state offer-hash))]
                  (if-not commitment-valid?
                    [state []]
-                   (let [reveal-str (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 (long (:epoch msg)))
-                         reveal-canon {:session-id sid :caller caller :callee callee :offer-hash offer-hash
-                                       :caller-x25519 caller-x25519 :epoch (long (:epoch msg))}
-                         sig-valid? (boolean (:ok? (principal/verify-dual-wire
-                                                    caller reveal-str "bitecho-rendezvous-reveal-v1"
-                                                    reveal-canon (:signature msg))))]
+                   (let [ep (long (:epoch msg))
+                         sig-valid? (true? (:ok? (principal/verify-dual-wire
+                                                  caller (canonical-rendezvous-reveal-str sid caller callee offer-hash caller-x25519 ep)
+                                                  "bitecho-rendezvous-reveal-v1"
+                                                  (rdv-reveal-payload sid caller callee offer-hash caller-x25519 ep) (:signature msg))))]
                      (if-not sig-valid?
                        [state []]
                        (let [caller-eph (try (basalt/hex->bytes caller-x25519) (catch #?(:clj Exception :cljs :default) _ nil))

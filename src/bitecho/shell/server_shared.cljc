@@ -593,7 +593,7 @@
      :service-gateway-sign-fn (if pqc-signer
                                 (let [s (assoc pqc-signer :context :tx)]
                                   #(some-> (principal/sign-principal-proof s %) :proof pipeline/hex-normalize-proof))
-                                (fn [msg-bytes] (crypto/sign prov-sk msg-bytes)))
+                                (fn [msg-bytes] (:sig-bytes (principal/prove prov-sk msg-bytes))))
      :service-gateway-wal-fn (fn [effects] (append-wal-fn state-dir effects))
      :boot-diagnostics (:boot-diagnostics gw-st)
      :policy policy}))
@@ -1247,8 +1247,7 @@
             cid (:blob/cid blob)
             lpub (str/lower-case auth-pub)
             pop-tuple ["bitecho-pointer-pop-v1" lpub (str sid) ptr-path cid lpub ""]
-            pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-            pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+            pop-sig (:sig (principal/prove auth-priv pop-tuple))
             ptr-res (rc/sign-record-pointer
                      auth-priv
                      {:pointer/subnet sid

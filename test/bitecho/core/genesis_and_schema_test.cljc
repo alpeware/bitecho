@@ -2758,13 +2758,13 @@
                              (not (contains? inner :p2p-direct))
                              (not (contains? inner :peers-targeted))
                              (not (contains? inner :fanout)))
-         ;; N-1 canonical-broadcast-str verification
+         ;; N-1 dual-verify: canonical emission + legacy pipe reception
          sig-str (hub-msg/canonical-broadcast-str
                   (:subnet-id inner) (:sender inner) (:seq inner)
                   (:msg-id inner) (:text inner) (:epoch inner) nil)
-         sig-ok? (crypto/verify (basalt/hex->bytes (:sender inner))
-                                (fressian/utf8->bytes sig-str)
-                                (basalt/hex->bytes (:signature inner)))
+         canon-pm {:subnet-id (:subnet-id inner) :sender (:sender inner) :seq (:seq inner)
+                   :msg-id (:msg-id inner) :text (:text inner) :epoch (:epoch inner) :dac-id ""}
+         sig-ok? (= :canonical (:wire-format (principal/verify-dual-wire (:sender inner) sig-str "bitecho-broadcast-v1" canon-pm (:signature inner))))
          ;; Relay dedup across P2P + mesh legs with identical wire bytes
          r0 (relay/init-relay-state {:relay-id "ns1"
                                      :rotation-registry (env2-h/rot-reg-for alice-id bob-id)

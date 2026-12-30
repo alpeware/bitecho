@@ -4,8 +4,7 @@
    - §5.7 Acyclicity invariant: ZERO requires of `bitecho.rpc.*`, `bitecho.hub.*`,
      `bitecho.storage.*`, or `sci.core`.
    - 0 atoms, 0 I/O, 0 wall-clock calls."
-  (:require [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
+  (:require [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
@@ -415,7 +414,7 @@
      returning `:principal-proof` (`:context :pointer`)."
   [authority-signer descriptor]
   (if (map? authority-signer)
-    (let [canon-bytes (crypto/canonical-signing-bytes (canonical-bootstrap-payload descriptor))
+    (let [canon-bytes (principal/encode-signing-payload (canonical-bootstrap-payload descriptor))
           proof (if (= :multisig-mldsa65 (:signer-alg authority-signer))
                   (let [ms-desc (or (:multisig-descriptor authority-signer) (:descriptor authority-signer))
                         ms-id-res (principal/derive-principal-id :multisig-mldsa65 ms-desc)
@@ -450,8 +449,7 @@
                     (:proof proof-res)))]
       (assoc descriptor :principal-proof proof))
     (let [payload (canonical-bootstrap-payload descriptor)
-          sig (crypto/sign-canonical authority-signer payload)
-          sig-hex (if (string? sig) sig (fressian/bytes->hex sig))]
+          sig-hex (:sig (principal/prove authority-signer payload))]
       (assoc descriptor :signature sig-hex))))
 
 (defn verify-bootstrap-descriptor
@@ -532,7 +530,7 @@
                      payload (canonical-bootstrap-payload desc)
                      valid? (cond
                               (map? pproof)
-                              (let [canon-bytes (crypto/canonical-signing-bytes payload)
+                              (let [canon-bytes (principal/encode-signing-payload payload)
                                     ver (principal/verify-principal-proof
                                          eff-auth canon-bytes pproof
                                          (pqc/default-mldsa65-provider)
@@ -542,7 +540,7 @@
                                          (principal/pqc-signer-alg? (:signer-alg ver)))))
 
                               (and allow-v0? (string? sig) (not (str/blank? sig)))
-                              (crypto/verify-canonical eff-auth payload sig)
+                              (boolean (:ok? (principal/verify eff-auth payload sig)))
 
                               :else false)]
                  (if valid?
