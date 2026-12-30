@@ -12,6 +12,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -100,11 +101,11 @@
 
 (defn bump-diag
   "Single canonical diagnostic counter helper for pure S6 hubs (`DIAG_UPDATE_IN` ratchet).
-   Increments `[:diagnostics k]` by `delta` (default 1)."
+   Delegates to `bitecho.fx/record-diag`."
   ([state k]
-   (bump-diag state k 1))
+   (fx/record-diag state k 1))
   ([state k delta]
-   (update-in state [:diagnostics k] (fnil + 0) (long delta))))
+   (fx/record-diag state k delta)))
 
 (defn effective-chain-epoch
   "Returns the best-known on-chain epoch from `:epoch` and `[:account :finalized-epoch]`."

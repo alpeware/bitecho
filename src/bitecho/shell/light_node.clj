@@ -17,6 +17,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
@@ -145,7 +146,7 @@
                           diag (or (:diagnose w-res)
                                    {:fx/type :fx/diagnose :reason err})]
                       (when-let [sa (:state-atom eff)]
-                        (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
+                        (swap! sa fx/record-diag :env2-sign-failed))
                       (if-let [od! (:on-diagnose! eff)]
                         (od! diag)
                         (err-json! diag))
@@ -336,7 +337,7 @@
             update :telemetry
             (fn [m]
               (cond-> (assoc m :state-save-ms next-ring :state-bytes (schema/long0 state-bytes))
-                (seq effs) (update-in [:diagnostics :state-save-slow] inc0))))
+                (seq effs) (fx/record-diag :state-save-slow))))
      (when (and state-atom (seq effs))
        (ln-shared/inc-diag! state-atom :state-save-slow))
      effs)))
@@ -590,7 +591,7 @@
   (fn [state-file state]
     (ln-shared/save-light-state-sync!
      state-file state
-     {:on-deferred! #(swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :state-save-deferred-pending-migration] inc0)
+     {:on-deferred! #(swap! jvm-light-runtime-atom update :telemetry fx/record-diag :state-save-deferred-pending-migration)
       :write-atomic! (fn [sf ^bytes encoded]
                        (locking light-state-save-lock
                          (let [t0 (System/currentTimeMillis)]
@@ -1168,27 +1169,31 @@
         ks-path (str (io/file state-dir "identity" "keystore.enc.edn"))
         base-ks-io {:resolve-passphrase! identity/resolve-keystore-passphrase!
                     :file-exists? #(.exists (io/file %))
-                    :read-utf8! #(slurp (io/file %))}]
+                    :read-utf8! #(slurp (io/file %))}
+        mk (fn [st resp & [effs]]
+             (cond-> (select-keys (hub-common/native->compat (hub-common/hub-fx st {:reply resp :extra effs}))
+                                  [:state :response])
+               (some? effs) (assoc :effects effs)))]
     (case verb
       "backup-put"
       (let [res (publish-encrypted-backup! {:key-provider kp :identity identity :state state
                                             :subnet-id sub-id :slot slot :node-role :jvm :relay-url art-relay
                                             :voucher voucher :spend-dac-id spend-dac-id
                                             :storage-rpc-state-snapshot (select-keys state ln-shared/env2-snapshot-keys)})]
-        {:state (:state res)
-         :response (light-rt/format-backup-put-response res {:cmd-key? true :relay-url art-relay})
-         :effects (:effects res)})
+        (mk (:state res)
+            (light-rt/format-backup-put-response res {:cmd-key? true :relay-url art-relay})
+            (:effects res)))
 
       "backup-restore"
       (let [backup-path (backup/backup-pointer-path (kp/public-key kp) slot)
             fetched (default-http-fetch-backup-pointer-and-blob! art-relay backup-path)]
         (if-not (:ok? fetched)
-          {:state state :response (light-rt/format-backup-restore-fetch-error fetched backup-path {:cmd-key? true})}
+          (mk state (light-rt/format-backup-restore-fetch-error fetched backup-path {:cmd-key? true}))
           (let [res (restore-encrypted-backup! {:key-provider kp :local-state state
                                                 :blob (:blob fetched) :pointer (:pointer fetched) :slot slot})]
-            {:state (:state res)
-             :response (light-rt/format-backup-restore-response res {:cmd-key? true})
-             :effects (:effects res)})))
+            (mk (:state res)
+                (light-rt/format-backup-restore-response res {:cmd-key? true})
+                (:effects res)))))
 
       "identity-migrate"
       (let [{:keys [passphrase passphrase-file]} (ln-shared/extract-cmd-passphrase-opts cmd-map opts)
@@ -1197,12 +1202,12 @@
                  (cond-> {} passphrase (assoc :passphrase passphrase) passphrase-file (assoc :passphrase-file passphrase-file)))
             migrated? (boolean (some #(= :keystore-migrated-to-encrypted (:reason %)) (:diagnostics mig)))]
         (if (and (not= false (:ok? mig)) (= :encrypted-keystore-0600 (:keystore-security-tier mig)))
-          {:state (cond-> (assoc state :keystore-security-tier :encrypted-keystore-0600)
-                    migrated? (update-in [:diagnostics :keystore-migrated-to-encrypted] inc0))
-           :response {"ok" true "cmd" "identity-migrate" "migrated" migrated?
-                      "pubkey" (or (:pubkey-hex mig) (kp/public-key (:key-provider mig)))
-                      "keystore_path" ks-path "keystore_security_tier" "encrypted-keystore-0600"}}
-          {:state state :response {"ok" false "cmd" "identity-migrate" "error" (name (or (:error mig) :passphrase-required))}}))
+          (mk (cond-> (assoc state :keystore-security-tier :encrypted-keystore-0600)
+                migrated? (fx/record-diag :keystore-migrated-to-encrypted))
+              {"ok" true "cmd" "identity-migrate" "migrated" migrated?
+               "pubkey" (or (:pubkey-hex mig) (kp/public-key (:key-provider mig)))
+               "keystore_path" ks-path "keystore_security_tier" "encrypted-keystore-0600"})
+          (mk state {"ok" false "cmd" "identity-migrate" "error" (name (or (:error mig) :passphrase-required))})))
 
       "rotate-principal"
       (select-keys
@@ -1522,11 +1527,9 @@
         q-opts (cond-> (merge opts prep {:identity identity})
                  (map? target-node) (assoc :node target-node))
         outcome (query-statusz! state-atom q-opts)]
-    {:state @state-atom
-     :response (hub-ops/format-statusz-response outcome)
-     :effects []
-     :net-envelopes []
-     :stdout-events []}))
+    (assoc (hub-common/native->compat
+            (hub-common/hub-fx @state-atom {:reply (hub-ops/format-statusz-response outcome)}))
+           :effects [])))
 
 (def init-conn-state
   "Canonical alias for `ln-shared/init-conn-state` bound to `:jvm-light-node`."
@@ -3212,13 +3215,13 @@
                   :on-cas #(exec-jvm-cas! state-dir %)
                   :on-telemetry (fn [item]
                                   (when-let [c (or (get-in item [:diagnostic :code]) (:op item))]
-                                    (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics c] inc0)))})
+                                    (swap! jvm-light-runtime-atom update :telemetry fx/record-diag c)))})
             rt (runtime/create-runtime initial-state jsh)
             jsh-handlers (kernel-exec/make-shell-exec-handlers jsh)
             step-runtime! (fn [ev]
                             (kernel-exec/step-and-exec!
                              (:state-atom rt) kernel/step-one ev jsh-handlers
-                             {:on-diagnose! #(swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics (or (:code %) :diagnose)] inc0)}))
+                             {:on-diagnose! #(swap! jvm-light-runtime-atom update :telemetry fx/record-diag (or (:code %) :diagnose))}))
             _ (swap! jvm-light-runtime-atom update :serve assoc :state initial-state :jvm-shell jsh :runtime rt)
             state-atom (cursor :state)
             _ (swap! state-atom hub-ops/enable-peer-devops-admin-policy (:enable-peer-devops-admin? opts))
@@ -3481,10 +3484,12 @@
                                     (fn [st]
                                       (let [p (hub-msg/plan-keybox-boot-hydration st {:now-ms (System/currentTimeMillis)})]
                                         [(:state p) p])))]
-                          (run! (fn [item]
-                                  (try (fetch-keybox-bundle-jvm! item identity state-atom state-file event-out effective-relay-url)
-                                       (catch Exception _ nil)))
-                                (filter #(= :http/fetch-keybox-bundle (:op %)) (:effects plan))))
+                          (kernel-exec/exec-effects!
+                           (filterv #(= :http/fetch-keybox-bundle (:op %)) (:effects plan))
+                           {:http/fetch-keybox-bundle
+                            (fn [item]
+                              (try (fetch-keybox-bundle-jvm! item identity state-atom state-file event-out effective-relay-url)
+                                   (catch Exception _ nil)))}))
                         (catch Exception _ nil))))
                 cleanup! (fn []
                            (ln-shared/cleanup-partial-serve-startup!

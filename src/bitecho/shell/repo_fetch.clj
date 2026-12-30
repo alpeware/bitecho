@@ -11,6 +11,7 @@
   (:require [bitecho.core.bip043 :as bip043]
             [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.light-node :as ln-jvm]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -211,13 +212,13 @@
                       (and (map? rpc-res) (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res))
                       (do
                         (when state-atom
-                          (swap! state-atom update-in [:diagnostics :repo-fetch-storage-rpc-payment-required] (fnil inc 0)))
+                          (swap! state-atom fx/record-diag :repo-fetch-storage-rpc-payment-required))
                         (reduced nil))
 
                       :else
                       (do
                         (when state-atom
-                          (swap! state-atom update-in [:diagnostics :repo-fetch-legacy-http-blob-fallback] (fnil inc 0)))
+                          (swap! state-atom fx/record-diag :repo-fetch-legacy-http-blob-fallback))
                         (let [url (str (base-artifact-url rurl) "/artifact/v1/blob/" cid)
                               bs (http-get-bytes url timeout-ms)]
                           (if (and bs (= cid (data/compute-cid bs)))

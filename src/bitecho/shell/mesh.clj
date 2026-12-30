@@ -13,6 +13,7 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.memento.constants :as mc]
             [bitecho.memento.memory-chain :as memory-chain]
@@ -1155,52 +1156,33 @@
         (let [ep (schema/long0 (or (:last-executed-finalized-epoch chain-st) (:epoch chain-st)))
               diag! #(default-mesh-conn-diagnose! (assoc % :fx/type :fx/diagnose))
               [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload chain-st :node-id node-id})
-              exec-effs
-              (fn exec-effs [wst0 ok-res0 wrote0? effs]
-                (reduce
-                 (fn [[wst ok-res wrote?] eff]
-                   (cond
-                     (and (= :fx/persist (:fx/type eff)) (= :write-snapshot (:op eff)))
-                     (let [{:keys [payload epoch generation]} eff
-                           wres (save-epoch-snapshot!
-                                 state-dir node-id payload
-                                 {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
-                                  :min-keep (or min-keep snap/default-min-keep)
-                                  :skip-prune? true})
-                           ev (assoc (if (:ok? wres)
-                                       {:type :write-succeeded :filename (:filename wres)}
-                                       {:type :write-failed :error (:error wres)})
-                                     :generation generation :epoch epoch)
-                           [wst2 effs2] (snap/transition-writer wst ev)
-                           next-ok (if (:ok? wres) ok-res {:ok? false :error (or (:error wres) :snapshot-write-failed)})
-                           next-wrote? (or wrote? (boolean (:ok? wres)))]
-                       (when-not (:ok? wres) (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
-                       (exec-effs wst2 next-ok next-wrote? effs2))
-
-                     (and (= :fx/persist (:fx/type eff)) (= :prune-snapshots (:op eff)))
-                     (let [{:keys [current-epoch generation]} eff
-                           pres (prune-epoch-snapshots!
-                                 state-dir (or (:node-id eff) node-id) current-epoch
-                                 {:keep-epochs (or (:keep-epochs eff) keep-epochs snap/default-keep-epochs)
-                                  :min-keep (or (:min-keep eff) min-keep snap/default-min-keep)})
-                           ev (assoc (if (:ok? pres)
+              handlers {:write-snapshot!
+                        (fn [{:keys [payload epoch generation]}]
+                          (let [wres (save-epoch-snapshot!
+                                      state-dir node-id payload
+                                      {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
+                                       :min-keep (or min-keep snap/default-min-keep) :skip-prune? true})]
+                            (when-not (:ok? wres)
+                              (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
+                            {:follow-up-events
+                             [(assoc (if (:ok? wres)
+                                       {:type :write-succeeded :filename (:filename wres) :wrote? true :ok? true}
+                                       {:type :write-failed :error (or (:error wres) :snapshot-write-failed) :ok? false})
+                                     :generation generation :epoch epoch)]}))
+                        :prune-snapshots!
+                        (fn [{:keys [current-epoch generation] :as eff}]
+                          (let [pres (prune-epoch-snapshots!
+                                      state-dir (or (:node-id eff) node-id) current-epoch
+                                      {:keep-epochs (or (:keep-epochs eff) keep-epochs snap/default-keep-epochs)
+                                       :min-keep (or (:min-keep eff) min-keep snap/default-min-keep)})]
+                            {:follow-up-events
+                             [(assoc (if (:ok? pres)
                                        {:type :prune-succeeded :deleted-count (long (:deleted pres 0))}
                                        {:type :prune-failed :error (:errors pres)})
-                                     :generation generation)
-                           [wst2 effs2] (snap/transition-writer wst ev)]
-                       (doseq [d effs2 :when (= :fx/diagnose (:fx/type d))]
-                         (default-mesh-conn-diagnose! d))
-                       [wst2 ok-res wrote?])
-
-                     (= :fx/diagnose (:fx/type eff))
-                     (do (default-mesh-conn-diagnose! eff) [wst ok-res wrote?])
-
-                     :else
-                     (do (diag! {:reason :unrecognized-snapshot-effect :effect-type (:fx/type eff) :effect-op (:op eff) :epoch ep :node-id node-id})
-                         [wst {:ok? false :error :no-snapshot-effect-executed} wrote?])))
-                 [wst0 ok-res0 wrote0?]
-                 effs))
-              [wst res wrote?] (exec-effs st1 {:ok? true} false effs1)]
+                                     :generation generation)]}))
+                        :on-diagnose! default-mesh-conn-diagnose!}
+              [wst res wrote?]
+              (kernel-exec/run-writer-step! snap/transition-writer st1 effs1 handlers)]
           (if (and (:ok? res) (not wrote?))
             (do (diag! {:reason :no-snapshot-effect-executed :epoch ep :node-id node-id})
                 [wst {:ok? false :error :no-snapshot-effect-executed}])
@@ -1311,7 +1293,7 @@
                                            (merge % (select-keys prev-root [:durable :ephemeral :diagnostics])))]
                                    (update-in r [:durable :chain]
                                               (fn [c] (-> c (update :persist-errors-count inc0) (assoc :last-persist-error err)
-                                                          (update-in [:diagnostics :persist-failed] inc0) (assoc-in [:diagnostics :last-error] err)))))))))
+                                                          (fx/record-diag :persist-failed 1 {:last-error err})))))))))
                    _ (kernel-exec/step-and-exec!
                       state-atom #(bip048-rt/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers
                       {:max-depth 32 :persist-barrier-fn (when persist? run-barrier!)

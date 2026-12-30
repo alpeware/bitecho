@@ -9982,3 +9982,51 @@
                   (and (true? (:ok? res))
                        (contains? (get bt cid) [sub p-path])))))
 
+(defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): fx/record-diag deterministically increments [:diagnostics k] by delta, merges optional extra fields, and preserves unrelated state."}
+  prop-bip068-w2b-fx-record-diag-invariants 50
+  (prop/for-all [k (gen/elements [:dropped :stale-generation :invalid-frame :retry-exhausted])
+                 init-v (gen/choose 0 50)
+                 delta (gen/choose 1 10)
+                 err-str (gen/elements ["timeout" "eof" "bad-sig"])]
+                (let [st0 {:other :keep :diagnostics {k init-v :untouched 7}}
+                      st1 (fx/record-diag st0 k)
+                      st2 (fx/record-diag st0 k delta)
+                      st3 (fx/record-diag st0 k delta {:last-error err-str})
+                      st-nil (fx/record-diag {} k)]
+                  (and (= (inc init-v) (get-in st1 [:diagnostics k]))
+                       (= (+ init-v delta) (get-in st2 [:diagnostics k]))
+                       (= (+ init-v delta) (get-in st3 [:diagnostics k]))
+                       (= err-str (get-in st3 [:diagnostics :last-error]))
+                       (= 7 (get-in st3 [:diagnostics :untouched]))
+                       (= :keep (:other st3))
+                       (= 1 (get-in st-nil [:diagnostics k]))))))
+
+(defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): kernel-exec/exec-wal-effects! and exec-mesh-conn-effects! dispatch canonical effects and never silently drop unknown effects."}
+  prop-bip068-w2b-kernel-exec-consolidated-dispatchers 40
+  (prop/for-all [wal-entries (gen/vector (gen/hash-map :op (gen/elements [:reserve :commit :release])
+                                                       :seq (gen/choose 1 100)) 1 4)]
+                (let [written (atom [])
+                      diags (atom [])
+                      wal-fx (conj (mapv (fn [e] {:fx/type :fx/persist :op :append-wal :entry e}) wal-entries)
+                                   {:fx/type :fx/diagnose :code :wal-test-diag :reason :wal-test-diag}
+                                   {:fx/type :fx/persist :op :unknown-wal-op})
+                      wal-res (kernel-exec/exec-wal-effects!
+                               wal-fx
+                               {:append-wal! #(swap! written conj (:entry %))
+                                :on-diagnose! #(swap! diags conj %)})
+                      closed (atom [])
+                      mesh-diags (atom [])
+                      mesh-res (kernel-exec/exec-mesh-conn-effects!
+                                [{:fx/type :fx/stream :op :close-node :node :n1}
+                                 {:fx/type :fx/diagnose :code :mesh-diag :reason :mesh-diag}
+                                 {:fx/type :fx/stream :op :unknown-mesh-op}]
+                                {:close-node! #(swap! closed conj %)
+                                 :on-diagnose! #(swap! mesh-diags conj %)})]
+                  (and (= wal-entries @written)
+                       (= 1 (:unknown wal-res))
+                       (>= (count @diags) 2)
+                       (= [:n1] @closed)
+                       (= 1 (:unknown mesh-res))
+                       (>= (count @mesh-diags) 2)))))
+
+

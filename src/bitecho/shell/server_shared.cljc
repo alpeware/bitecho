@@ -301,13 +301,16 @@
    (apply-shell-event! shell-atom event close-fn nil))
   ([shell-atom event close-fn on-diagnose-fn]
    (let [effs (step-atom-pair! shell-atom #(core-infra/transition-shell % event))]
-     (doseq [eff effs]
-       (cond
-         (and (= :close-resources (:op eff)) close-fn)
-         (try (close-fn (:resources eff)) (catch #?(:clj Exception :cljs :default) _ nil))
-
-         (and (fx/diagnose? eff) on-diagnose-fn)
-         (on-diagnose-fn eff)))
+     (kernel-exec/exec-effects!
+      effs
+      (cond-> {}
+        close-fn (assoc :close-resources
+                        (fn [eff]
+                          (try (close-fn (:resources eff))
+                               (catch #?(:clj Exception :cljs :default) _ nil))))
+        on-diagnose-fn (assoc :fx/diagnose on-diagnose-fn
+                              :diagnose on-diagnose-fn))
+      (when on-diagnose-fn {:on-diagnose! on-diagnose-fn}))
      @shell-atom)))
 
 (defn make-shell-event-applier
@@ -471,11 +474,15 @@
   (let [ar-atom (:app-release-atom rt)
         ptr-res (resolve-path-fn rt "web/app/release" now-ms)
         emit-diags! (fn [effs]
-                      (doseq [eff effs]
-                        (when (and (or (fx/diagnose? eff) (= :diagnose (:type eff))) on-diagnose-fn)
-                          (on-diagnose-fn {:fx/type :fx/diagnose
-                                           :reason (or (:kind eff) :app-release-diagnose)
-                                           :detail (:reason eff)}))))]
+                      (when on-diagnose-fn
+                        (let [emit-one! (fn [eff]
+                                          (on-diagnose-fn {:fx/type :fx/diagnose
+                                                           :reason (or (:kind eff) :app-release-diagnose)
+                                                           :detail (:reason eff)}))]
+                          (kernel-exec/exec-effects!
+                           effs
+                           {:fx/diagnose emit-one!
+                            :diagnose emit-one!}))))]
     (cond
       (nil? ar-atom)
       {:ok? false :fallback? true}

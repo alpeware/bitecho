@@ -269,7 +269,7 @@
 
 (defn- inc-ls-diag!
   [a k]
-  (when a (swap! a update-in [:light-state :diagnostics k] inc0)))
+  (when a (swap! a update :light-state fx/record-diag k)))
 
 (def ^:private effective-dev-subnet browser/effective-dev-subnet)
 
@@ -320,7 +320,7 @@
                    (swap! node-atom
                           (fn [curr]
                             (-> curr
-                                (update-in [:conn :diagnostics :event-listener-errors] inc0)
+                                (update :conn fx/record-diag :event-listener-errors)
                                 (assoc-in [:conn :diagnostics :last-error] (str "event-listener-error:" emsg))))))
                  (conj errs emsg)))))
          []
@@ -1044,7 +1044,7 @@
                        (fn [curr]
                          (-> curr
                              (update-in [:relay-poll :active-relay-idx] inc0)
-                             (update-in [:light-state :diagnostics :broadcast-poll-failed] inc0)
+                             (update :light-state fx/record-diag :broadcast-poll-failed)
                              (assoc-in [:light-state :diagnostics :last-error] (str "broadcast-poll-failed:" emsg)))))
                 (emit-diagnose-event! node-atom
                                       {:fx/type :fx/diagnose
@@ -1934,7 +1934,7 @@
                   (swap! node-atom
                          (fn [st]
                            (reduce (fn [acc eff]
-                                     (update-in acc [:diagnostics (or (:reason eff) :disco-diagnose)] inc0))
+                                     (fx/record-diag acc (or (:reason eff) :disco-diagnose)))
                                    st
                                    (:effects disco-plan)))))
               candidates (if (and disco-plan (seq (:targets disco-plan)))
@@ -2510,7 +2510,7 @@
   (let [cause-str (cond (keyword? cause) (name cause) (some? cause) (str cause) :else (name err-diag))]
     (when-let [na @active-node-atom]
       (swap! na #(-> %
-                     (update-in [:light-state :diagnostics err-diag] inc0)
+                     (update :light-state fx/record-diag err-diag)
                      (assoc-in [:light-state :diagnostics :last-error]
                                (if (= err-diag :untrusted-bootstrap-descriptor)
                                  (str "untrusted-bootstrap-descriptor:" cause-str)
@@ -2565,7 +2565,7 @@
                           (-> (dissoc :trusted-directory-pubkey :trusted-authority-pubkeys)
                               (update :light-state dissoc :trusted-directory-pubkey :trusted-authority-pubkeys)
                               (assoc-in [:light-state :bootstrap] (:descriptor boot-sel))
-                              (update-in [:light-state :diagnostics :stale-persisted-bootstrap-replaced] inc0))))
+                              (update :light-state fx/record-diag :stale-persisted-bootstrap-replaced))))
              redial-timer-gen (get-in st [:redial-state :timer-generation])
              _ (start-browser-auto-sync! node-atom)
              _ (when-not (:relay-poll-timer st)
@@ -2945,8 +2945,8 @@
                                       :auto-sync-stall-tracker tracker
                                       :auto-sync-last-error (:last-error sync-st'))
                          (:stalled? sync-st')
-                         (-> (update-in [:diagnostics :auto-sync-stalled] inc0)
-                             (update-in [:diagnostics :finalized-epoch-stalled] inc0)))]
+                         (-> (fx/record-diag :auto-sync-stalled)
+                             (fx/record-diag :finalized-epoch-stalled)))]
                (assoc n
                       :auto-sync sync-st'
                       :light-state ls'))))))
@@ -2974,8 +2974,8 @@
              alias-reason (:alias-reason eff)]
          (swap! node-atom
                 (fn [n]
-                  (cond-> (update-in n [:light-state :diagnostics reason] inc0)
-                    alias-reason (update-in [:light-state :diagnostics alias-reason] inc0)))))))
+                  (cond-> (update n :light-state fx/record-diag reason)
+                    alias-reason (update :light-state fx/record-diag alias-reason)))))))
 
    :emit-event
    (fn [_] (when (deref-safe node-atom) (notify-ui-listeners!)))
@@ -3473,7 +3473,7 @@
                    suite (or (:suite session) sealed/suite-v2-x25519-mlkem768-aes256gcm)]
                (if (and require-pqc? (not (sealed/hybrid-suite? suite)))
                  (do
-                   (swap! na update-in [:diagnostics :pqc-suite-required-rejected] inc0)
+                   (swap! na fx/record-diag :pqc-suite-required-rejected)
                    (clj->js {:ok false :sent false :error "pqc-suite-required" :suite suite}))
                  (let [sealed-frame (sealed/seal-message session-keys seq-num plaintext nil suite {:require-pqc? require-pqc?})
                        env {:type :sealed-message
@@ -3592,7 +3592,7 @@
       (let [err-str (or (get-in cur-node [:light-state :last-live-mldsa65-error])
                         "missing-mldsa65-keypair")
             updated-st (swap! na (fn [n]
-                                   (cond-> (update-in n [:light-state :diagnostics :broadcast-missing-mldsa65-keypair] inc0)
+                                   (cond-> (update n :light-state fx/record-diag :broadcast-missing-mldsa65-keypair)
                                      (not (get-in n [:light-state :last-live-mldsa65-error]))
                                      (assoc-in [:light-state :last-live-mldsa65-error] err-str))))]
         (persist-node-state! updated-st)
@@ -3902,7 +3902,7 @@
                                                (-> st
                                                    (assoc-in [:light-state :principal-id] (:principal-id bundle))
                                                    (assoc-in [:light-state :sig-alg] "mldsa65")
-                                                   (update-in [:light-state :diagnostics :principal-rotated] inc0)
+                                                   (update :light-state fx/record-diag :principal-rotated)
                                                    (assoc :live-mldsa65 {:principal-id (:principal-id bundle)
                                                                          :sig-alg "mldsa65"
                                                                          :mldsa65-pk-hex (:mldsa65-pk-hex bundle)
@@ -4746,7 +4746,7 @@
         upd! (fn [f & args] (apply swap! browser-runtime-atom update :updater f args))
         bump-upd-err! (fn [s ek dropped?]
                         (cond-> (-> s (assoc :last-error ek) (update-in [:diagnostics :causes ek] inc0))
-                          dropped? (update-in [:diagnostics :dropped] inc0)))
+                          dropped? (fx/record-diag :dropped)))
         st0 (cond-> (state-root/init-light-updater-state opt-cfg)
               (:ok? boot-tr)
               (assoc :active-trusted-root (:manifest boot-tr)
@@ -4973,7 +4973,7 @@
                                    st (if na @na {:diagnostics {}})
                                    res (browser/check-browser-bundle-freshness st config/version remote-ver)]
                                (when (and na (not (:fresh? res)))
-                                 (swap! na update-in [:conn :diagnostics :stale-browser-bundle] inc0))
+                                 (swap! na update :conn fx/record-diag :stale-browser-bundle))
                                (clj->js res)))
     "startAutoUpdater" start-browser-auto-updater!
     "getAutoUpdaterStatus" (fn [] (clj->js (or (:updater @browser-runtime-atom) {})))
@@ -6428,7 +6428,7 @@
   [na reason detail]
   (when na
     (inc-ls-diag! na reason)
-    (swap! na update-in [:diagnostics reason] inc0))
+    (swap! na fx/record-diag reason))
   {:fx/type :fx/diagnose :reason reason :detail detail})
 
 (defn- parse-browser-kem-seq

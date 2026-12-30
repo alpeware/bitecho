@@ -50,25 +50,28 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-068 Wave 2A re-baseline:
-   legacy-kind-maps 207->0, legacy-effect-shapes 422->215, Vector 2356 anti-gaming :kind scanner;
-   tightened :max-total-sexprs 329394->329391, :max-sexprs-per-cap 7008.4->7008.32,
-   :max-shell-total-sexprs 103514->103511, :max-shell-browser-sexprs 23240->23237,
-   :min-defspec-share 0.33551->0.33573). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-068 Wave 2B re-baseline:
+   legacy-return-keys 215->31, effect-executors-broad 72->10, diag-writes 734->512,
+   diag-update-ins 298->74 [BEATS aspirational target 100!];
+   tightened :max-total-sexprs 329391->329099, :max-sexprs-per-cap 7008.32->7002.11,
+   :max-shell-total-sexprs 103511->103474, :max-shell-browser-sexprs 23237->23195,
+   :max-shell-node-light-sexprs 26430->26390, :max-shell-jvm-light-sexprs 7962->7957,
+   :max-shell-node-full-sexprs 21636->21630, :max-shell-jvm-full-sexprs 11406->11365,
+   :min-defspec-share 0.33573->0.33665). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329385
-   :max-sexprs-per-cap 7008.2
+   :max-total-sexprs 329093
+   :max-sexprs-per-cap 7002.0
    :min-cljc-share 0.7864
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-068 Wave 2A; zero slack)
-   :max-shell-total-sexprs 103505
-   :max-shell-browser-sexprs 23237
-   :max-shell-node-light-sexprs 26430
-   :max-shell-jvm-light-sexprs 7962
-   :max-shell-node-full-sexprs 21630
-   :max-shell-jvm-full-sexprs 11406
+   ;; P4: Per-target shell s-exprs (BIP-068 Wave 2B; zero slack)
+   :max-shell-total-sexprs 103468
+   :max-shell-browser-sexprs 23195
+   :max-shell-node-light-sexprs 26390
+   :max-shell-jvm-light-sexprs 7957
+   :max-shell-node-full-sexprs 21624
+   :max-shell-jvm-full-sexprs 11365
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 5
@@ -80,7 +83,7 @@
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
    :max-kernel-purity-violations 0
    :max-duplicate-defn-names 4
-   :max-diag-update-ins 298
+   :max-diag-update-ins 74
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
@@ -93,14 +96,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-068 Wave 2A)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-068 Wave 2B)
    :max-test-files 280
-   :max-test-sexprs 348150
-   :max-test-prod-sexpr-ratio 1.05697
+   :max-test-sexprs 348381
+   :max-test-prod-sexpr-ratio 1.05861
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.33596})
+   :min-defspec-share 0.33687})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

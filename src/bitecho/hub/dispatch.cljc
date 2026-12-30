@@ -78,48 +78,52 @@
    diagnostics, and upgrades any remaining non-deferred outbound `:net-envelopes` via
    `:envelope-v2-encoder` while preserving routing hints on Clojure metadata. NEVER emits `:v 1`."
   [state envs privkey-bytes opts]
-  (if-not (and (map? opts)
-               (or (fn? (:envelope-v2-encoder opts))
-                   (true? (:envelope-v2-emit? opts)))
-               (seq envs))
-    {:state state :net-envelopes envs}
-    (let [enc-fn (or (when (fn? (:envelope-v2-encoder opts)) (:envelope-v2-encoder opts))
-                     (when (true? (:envelope-v2-emit? opts)) env2/wrap-agent-event-detailed))
-          fail-env (fn [st net-envs m]
-                     (let [reason (or (get-in m [:diagnose :reason]) (:error m) (:reason m))]
-                       {:state (cond-> (hub-common/bump-diag st :env2-sign-failed)
-                                 (keyword? reason) (hub-common/bump-diag reason))
-                        :net-envelopes net-envs}))]
-      (reduce (fn [{:keys [state net-envelopes]} env]
-                (let [raw-bind? (and (map? env)
-                                     (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
-                                     (string? (:sender env)))]
-                  (cond
-                    (and (map? env) (= 2 (:v env)) (map? (:proof env)))
-                    (if (:bitecho.env2/tx-counted? (meta env))
-                      {:state state :net-envelopes (conj net-envelopes env)}
-                      {:state (hub-common/bump-diag state :env2-tx-count)
-                       :net-envelopes (conj net-envelopes (vary-meta env assoc :bitecho.env2/tx-counted? true))})
+  (let [proj (fn [[st out-envs]]
+               (select-keys (hub-common/native->compat (hub-common/hub-fx st {:envelopes out-envs}))
+                            [:state :net-envelopes]))]
+    (if-not (and (map? opts)
+                 (or (fn? (:envelope-v2-encoder opts))
+                     (true? (:envelope-v2-emit? opts)))
+                 (seq envs))
+      (proj [state envs])
+      (let [enc-fn (or (when (fn? (:envelope-v2-encoder opts)) (:envelope-v2-encoder opts))
+                       (when (true? (:envelope-v2-emit? opts)) env2/wrap-agent-event-detailed))
+            fail-env (fn [st net-envs m]
+                       (let [reason (or (get-in m [:diagnose :reason]) (:error m) (:reason m))]
+                         [(cond-> (hub-common/bump-diag st :env2-sign-failed)
+                            (keyword? reason) (hub-common/bump-diag reason))
+                          net-envs]))]
+        (proj
+         (reduce (fn [[st net-envs] env]
+                   (let [raw-bind? (and (map? env)
+                                        (= :p2p-link-bind (or (:type env) (:bitecho/type env)))
+                                        (string? (:sender env)))]
+                     (cond
+                       (and (map? env) (= 2 (:v env)) (map? (:proof env)))
+                       (if (:bitecho.env2/tx-counted? (meta env))
+                         [st (conj net-envs env)]
+                         [(hub-common/bump-diag st :env2-tx-count)
+                          (conj net-envs (vary-meta env assoc :bitecho.env2/tx-counted? true))])
 
-                    (and (map? env) (:v2-failed? env))
-                    (fail-env state net-envelopes env)
+                       (and (map? env) (:v2-failed? env))
+                       (fail-env st net-envs env)
 
-                    (and (map? env) (fn? enc-fn) (not= 2 (:v env)) (not (:crypto-effect env))
-                         (or (map? (:event env)) raw-bind?))
-                    (let [w (enc-fn (if raw-bind? env (:event env))
-                                    (if raw-bind? (:sender env) (:agent-pubkey env))
-                                    privkey-bytes (:dac env) opts)]
-                      (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
-                        (let [rm (merge (select-keys (meta env) routing-hint-keys)
-                                        (select-keys env routing-hint-keys))]
-                          {:state (hub-common/bump-diag state :env2-tx-count)
-                           :net-envelopes (conj net-envelopes (vary-meta (:envelope w) merge rm {:bitecho.env2/tx-counted? true}))})
-                        (fail-env state net-envelopes w)))
+                       (and (map? env) (fn? enc-fn) (not= 2 (:v env)) (not (:crypto-effect env))
+                            (or (map? (:event env)) raw-bind?))
+                       (let [w (enc-fn (if raw-bind? env (:event env))
+                                       (if raw-bind? (:sender env) (:agent-pubkey env))
+                                       privkey-bytes (:dac env) opts)]
+                         (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
+                           (let [rm (merge (select-keys (meta env) routing-hint-keys)
+                                           (select-keys env routing-hint-keys))]
+                             [(hub-common/bump-diag st :env2-tx-count)
+                              (conj net-envs (vary-meta (:envelope w) merge rm {:bitecho.env2/tx-counted? true}))])
+                           (fail-env st net-envs w)))
 
-                    :else
-                    {:state state :net-envelopes (conj net-envelopes env)})))
-              {:state state :net-envelopes []}
-              envs))))
+                       :else
+                       [st (conj net-envs env)])))
+                 [state []]
+                 envs))))))
 
 (defn build-principal-rotate-envelope
   "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record.
@@ -175,10 +179,10 @@
          persisted-global? (= persisted-sub "global")
          explicit-global? (= raw-explicit "global")
          blocked-res (fn [err reason extra]
-                       {:ok? false :reconciled? false :blocked? true :error err
-                        :state (hub-common/bump-diag state reason)
-                        :effects [(merge {:fx/type :fx/diagnose :reason reason} extra)]
-                        :stdout-events []})]
+                       (merge (hub-common/native->compat
+                               (hub-common/hub-fx (hub-common/bump-diag state reason)
+                                                  {:extra [(merge {:fx/type :fx/diagnose :reason reason} extra)]}))
+                              {:ok? false :reconciled? false :blocked? true :error err}))]
      (if (or persisted-global? explicit-global?)
        (blocked-res :legacy-global-subnet-retired :legacy-global-subnet-rejected
                     {:legacy-value "global" :source (if explicit-global? :explicit-flag :persisted-state)})
@@ -196,12 +200,14 @@
              sub-ev (when invalid-sub-flag? {"event" "subscribe-subnets-invalid" "raw" (str explicit-subscribe-subnets)})
              merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
          (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
-           {:ok? true :reconciled? false :blocked? false
-            :state (cond-> (assoc base-state :subscribed-subnets merged-subs
-                                  :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
-                     invalid-sub-flag? (update-in [:diagnostics :subscribe-subnets-invalid] (fnil inc 0)))
-            :effects (if sub-diag [sub-diag] [])
-            :stdout-events (if sub-ev [sub-ev] [])}
+           (merge (hub-common/native->compat
+                   (hub-common/hub-fx (cond-> (assoc base-state :subscribed-subnets merged-subs
+                                                     :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
+                                        invalid-sub-flag? (hub-common/bump-diag :subscribe-subnets-invalid))
+                                      {:stdout (if sub-ev [sub-ev] [])
+                                       :extra (if sub-diag [sub-diag] [])}))
+                  {:ok? true :reconciled? false :blocked? false
+                   :effects (if sub-diag [sub-diag] [])})
            (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
                              (canonical-network-uri-for-subnet persisted-sub)
                              "devnet.bitecho.org")
@@ -222,14 +228,15 @@
                                      (and cross-net? reset?)
                                      (assoc :account nil :chain-state-snapshots {} :sessions {}
                                             :pending-offers {} :relay-since-broadcast-seq 0 :relay-cursors {}))
-                             (update-in [:diagnostics :subnet-id-reconciled] (fnil inc 0)))
+                             (hub-common/bump-diag :subnet-id-reconciled))
                      st1 (hub-common/enqueue-actionable-events st0 [evt])]
-                 {:ok? true
-                  :reconciled? true
-                  :blocked? false
-                  :state st1
-                  :effects (vec (remove nil? [sub-diag diag]))
-                  :stdout-events (vec (remove nil? [sub-ev evt]))})))))))))
+                 (merge (hub-common/native->compat
+                         (hub-common/hub-fx st1
+                                            {:stdout (vec (remove nil? [sub-ev evt]))
+                                             :extra (vec (remove nil? [sub-diag diag]))}))
+                        {:ok? true
+                         :reconciled? true
+                         :blocked? false}))))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Discover, Reoffer Backoff & Silence Alerts
@@ -238,8 +245,8 @@
 (defn- cmd-get [m & ks] (some #(get m %) ks))
 
 (defn- plain-res
-  ([st resp] {:state st :response resp :net-envelopes [] :stdout-events []})
-  ([st resp fx] {:state st :response resp :effects fx :net-envelopes [] :stdout-events []}))
+  ([st resp] (hub-common/native->compat (hub-common/hub-fx st {:reply resp})))
+  ([st resp fx] (hub-common/native->compat (hub-common/hub-fx st {:reply resp :extra fx}))))
 
 (defn- math-pow-2 [n]
   #?(:clj (long (Math/pow 2.0 (double n)))
@@ -550,9 +557,11 @@
           (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
             (let [ev {"event" "budget-floor-reached" "spendable" spendable
                       "required_burn" required-burn "min_balance" (long min-balance)}]
-              {:state (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
-               :response (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
-               :net-envelopes [] :stdout-events [ev]})
+              (hub-common/native->compat
+               (hub-common/hub-fx
+                (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
+                {:reply (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
+                 :stdout [ev]})))
             (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
                         (let [[st1 fx1] (hub-econ/keystore-locked-result state cmd-name)]
                           (plain-res st1
@@ -587,12 +596,14 @@
                               reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)]
                           (if (some? reply)
                             (hub-common/project-canonical-fx-extras
-                             (cond-> {:state (if root-in? new-light (assoc new-light :kernel k1-meta))
-                                      :kernel (if root-in? k1 k1-meta)
-                                      :response (:response reply)
-                                      :net-envelopes (vec (or (:net-envelopes reply) []))
-                                      :stdout-events (vec (or (:stdout-events reply) []))}
-                               (seq (:effects reply)) (assoc :effects (:effects reply)))
+                             (assoc (hub-common/native->compat
+                                     (hub-common/hub-fx
+                                      (if root-in? new-light (assoc new-light :kernel k1-meta))
+                                      {:reply (:response reply)
+                                       :envelopes (vec (or (:net-envelopes reply) []))
+                                       :stdout (vec (or (:stdout-events reply) []))
+                                       :extra (vec (or (:effects reply) []))}))
+                                    :kernel (if root-in? k1 k1-meta))
                              kfx)
                             (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)
                                   c (name (or (:code (first diags)) :kernel-rejected))]
@@ -608,9 +619,7 @@
                                                         e))
                                                     (:net-envelopes res))
                                        upgraded (maybe-upgrade-command-envelopes (:state res) tagged privkey-bytes opts)]
-                                   (assoc res
-                                          :state (:state upgraded)
-                                          :net-envelopes (:net-envelopes upgraded)))
+                                   (merge res upgraded))
                                  res)
                          legacy-diag (update :effects (fnil conj []) legacy-diag))]
               (if (seq (:stdout-events res'))

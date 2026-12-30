@@ -15,6 +15,7 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
@@ -131,12 +132,12 @@
                                            (:stdout-events reconciled-res)))
                                     (:stdout-events dac-rec))
                               (:stdout-events gen-rec))]
-         {:ok? true
-          :state st
-          :stdout-events stdout-evs
-          :effects (:effects gen-rec)
-          :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
-          :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res)) (seq (:effects dac-rec)) (schema/kget-some gen-rec :cleared? :recorded?)))})))))
+         (merge (hub-common/native->compat
+                 (hub-common/hub-fx st {:stdout stdout-evs :extra (:effects gen-rec)}))
+                {:ok? true
+                 :effects (:effects gen-rec)
+                 :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
+                 :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res)) (seq (:effects dac-rec)) (schema/kget-some gen-rec :cleared? :recorded?)))}))))))
 
 ;; =============================================================================
 ;; 2. Relay URL & Command Execution Classification (`handle-serve-line!` + `run-one-shot!`)
@@ -790,12 +791,11 @@
         parsed (cap-dl/parse-datalog-rpc-query raw-q)
         pqc-opts (identity->pqc-cmd-opts identity)
         fail-mode-b! (fn [diag-k err-str & [extra-resp extra-diag]]
-                       (let [st' (swap! state-atom update-in [:diagnostics diag-k] inc0)]
-                         (on-done {:state st'
-                                   :response (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
-                                   :effects [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]
-                                   :net-envelopes []
-                                   :stdout-events []})))]
+                       (let [st' (swap! state-atom fx/record-diag diag-k)]
+                         (on-done (hub-common/native->compat
+                                   (hub-common/hub-fx st'
+                                                      {:reply (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
+                                                       :extra [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]})))))]
     (if-not (:ok? parsed)
       (on-done (hub-dispatch/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
       (let [parsed-q (:q parsed)

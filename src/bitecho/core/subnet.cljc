@@ -24,6 +24,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
@@ -31,7 +32,6 @@
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
-(def ^:private inc0 (fnil inc 0))
 
 (defn- effective-revoked-ids
   [state]
@@ -310,7 +310,7 @@
                            :term new-term
                            :adopted-incumbent? adopted-incumbent?)
               adopt-higher? (-> (assoc :last-heartbeat-ms t)
-                                (update-in [:diagnostics :adopted-higher-term-leader] inc0)))
+                                (fx/record-diag :adopted-higher-term-leader)))
      :effects effects}))
 
 ;; =============================================================================
@@ -364,7 +364,7 @@
                           (update-in [:data :blobs :entries] dissoc cid)
                           (update-in [:data :blobs :unpinned-bytes] #(max 0 (- (long (or % 0)) sz)))
                           (cond-> hot? (update-in [:data :blobs :hot-bytes] #(max 0 (- (long (or % 0)) sz))))
-                          (update-in [:diagnostics :self-path-owner-blob-gc-evicted] inc0))))
+                          (fx/record-diag :self-path-owner-blob-gc-evicted))))
                   state
                   expired-cids))))))
 
@@ -873,7 +873,7 @@
             (grant/apply-grant-revocation (:grant-revocations instance) norm-rev opts)
             fxs (vec effects)
             inst-diag (reduce #(if (and (= :fx/diagnose (:fx/type %2)) (keyword? (:code %2)))
-                                 (update-in %1 [:diagnostics (:code %2)] inc0) %1)
+                                 (fx/record-diag %1 (:code %2)) %1)
                               instance fxs)]
         (if ok?
           (let [gid (or (:grant/id revocation) (:grant/id norm-rev))]
@@ -890,8 +890,8 @@
                       :reason (if rate-limited? :self-path-owner-blob-rate-limited :subnet-gate-rejected)
                       :error err
                       :subnet sid}
-                st' (cond-> (update-in instance [:diagnostics :gate-rejected] inc0)
-                      rate-limited? (update-in [:diagnostics :self-path-owner-blob-rate-limited] inc0))]
+                st' (cond-> (fx/record-diag instance :gate-rejected)
+                      rate-limited? (fx/record-diag :self-path-owner-blob-rate-limited))]
             {:state st'
              :applied? false
              :error err
@@ -922,7 +922,7 @@
                           :subnet sid
                           :required burn-floor
                           :provided provided-burn}]
-                {:state (update-in instance [:diagnostics diag-key] inc0)
+                {:state (fx/record-diag instance diag-key)
                  :applied? false
                  :error err
                  :effects [diag]})
@@ -933,10 +933,10 @@
                             instance)
                     inst1 (cond-> inst0
                             (and paid-op? (= :legacy-receipt-shimmed tel))
-                            (update-in [:diagnostics :legacy-receipt-shimmed] inc0)
+                            (fx/record-diag :legacy-receipt-shimmed)
 
                             (and paid-op? (= :physics-receipt-admitted tel))
-                            (update-in [:diagnostics :physics-receipt-admitted] inc0)
+                            (fx/record-diag :physics-receipt-admitted)
 
                             (and paid-op? (map? (:ledger pay-res)))
                             (assoc :rollup-ledger (:ledger pay-res))
@@ -1016,15 +1016,15 @@
                                    :else
                                    {:fx/type :fx/diagnose :reason :missing-target-blob :subnet sid :target target-cid})]
                         {:state (cond-> (assoc-in inst1 [:data :blobs] (:store pre-blob-read))
-                                  is-anchor-path? (update-in [:diagnostics :anchor-rejected] inc0)
-                                  is-witness-path? (update-in [:diagnostics :forbidden-witness-descriptor-publish] inc0))
+                                  is-anchor-path? (fx/record-diag :anchor-rejected)
+                                  is-witness-path? (fx/record-diag :forbidden-witness-descriptor-publish))
                          :applied? false
                          :error (if is-witness-path? :forbidden-witness-descriptor-publish :missing-target-blob)
                          :effects (conj (vec (:effects pre-blob-read)) diag)})
 
                       (and is-witness-path? (not (:ok? witness-v)))
                       (let [werr (or (:error witness-v) :forbidden-witness-descriptor-publish)]
-                        {:state (update-in inst1 [:diagnostics werr] inc0)
+                        {:state (fx/record-diag inst1 werr)
                          :applied? false
                          :error werr
                          :effects (vec (:effects witness-v))})
@@ -1047,7 +1047,7 @@
                                          (verify-subnet-anchor ptr (:blob pre-blob-read) ctx prev-entry)))]
                         (if (and is-anchor-path? (not (:ok? anchor-v)))
                           (let [diag {:fx/type :fx/diagnose :reason :anchor-rejected :error (:error anchor-v) :subnet sid :pointer ptr}]
-                            {:state (update-in inst1 [:diagnostics :anchor-rejected] inc0)
+                            {:state (fx/record-diag inst1 :anchor-rejected)
                              :applied? false
                              :error (:error anchor-v)
                              :effects [diag]})
@@ -1090,7 +1090,7 @@
                                   ;; "subnet/policy" cannot be tombstoned and must have its target Blob present & valid BEFORE recording Pointer!
                                   (if (nil? (:pointer/target valid-ptr))
                                     (let [diag {:fx/type :fx/diagnose :reason :invalid-policy-update :subnet sid}]
-                                      {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
+                                      {:state (fx/record-diag inst1 :policy-rejected)
                                        :applied? false
                                        :error :invalid-policy-update
                                        :effects [diag]})
@@ -1099,7 +1099,7 @@
                                                                    :policy-cid (:policy-cid inst1)}
                                                                   valid-ptr)]
                                       (if (seq floor-effs)
-                                        {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
+                                        {:state (fx/record-diag inst1 :policy-rejected)
                                          :applied? false
                                          :error (:last-error new-floor)
                                          :effects floor-effs}
@@ -1120,7 +1120,7 @@
                                                   v-pol (validate-subnet-policy merged-pol)]
                                               (if-not (and (:ok? v-pol) (= sid (:subnet/id merged-pol)))
                                                 (let [diag {:fx/type :fx/diagnose :reason :invalid-policy-update :subnet sid}]
-                                                  {:state (update-in inst1 [:diagnostics :policy-rejected] inc0)
+                                                  {:state (fx/record-diag inst1 :policy-rejected)
                                                    :applied? false
                                                    :error :invalid-policy-update
                                                    :effects [diag]})

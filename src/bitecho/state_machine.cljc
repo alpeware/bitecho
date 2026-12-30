@@ -465,7 +465,7 @@
                          (when (map? (:diagnose res)) (:diagnose res)))]
          (assoc res
                 :diagnose diag
-                :state (update-in state [:diagnostics :principal-rotation-rejected] (fnil inc 0))))
+                :state (fx/record-diag state :principal-rotation-rejected)))
        (let [next-state (-> state
                             (assoc :rotation-registry (:registry res))
                             (migrate-rotated-ledger-accounts))]
@@ -1469,7 +1469,7 @@
                         (assoc-in [:config :validators] new-vals)
                         (assoc-in [:config :peers-map] merged-peers)
                         (assoc-in [:config :mesh-nodes] new-mesh)
-                        (update-in [:diagnostics :validator-set-promoted] (fnil inc 0)))
+                        (fx/record-diag :validator-set-promoted))
                 diag {:fx/type :fx/diagnose
                       :reason :validator-set-promoted
                       :epoch ep
@@ -2019,15 +2019,15 @@
                                               payload
                                               (transfer-validation-opts state)))))]
     (if replay?
-      {:state (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
+      {:state (fx/record-diag state :network-replay-rejected)
        :commands [{:fx/type :fx/diagnose
                    :reason :network-replay-rejected
                    :expected-network-uri (state-network-uri state)}]}
       (if expired-gossip?
-        {:state (update-in state [:diagnostics :expired-gossip-dropped] (fnil inc 0))
+        {:state (fx/record-diag state :expired-gossip-dropped)
          :commands []}
         (if invalid-transfer-gossip?
-          {:state (update-in state [:diagnostics :invalid-transfer-gossip-rejected] (fnil inc 0))
+          {:state (fx/record-diag state :invalid-transfer-gossip-rejected)
            :commands [{:fx/type :fx/diagnose
                        :reason :invalid-transfer-gossip-rejected
                        :message-id msg-id}]}
@@ -2677,7 +2677,7 @@
 (defn- diag-reject
   ([state reason] (diag-reject state reason nil))
   ([state reason extra]
-   {:state (update-in state [:diagnostics reason] (fnil inc 0))
+   {:state (fx/record-diag state reason)
     :commands [(diag-cmd reason extra)]}))
 
 (defn check-cell-conservation
@@ -2696,7 +2696,7 @@
 
 (defn- fail-rcpt
   ([s] (update s :failed-receipts-count (fnil inc 0)))
-  ([s dk] (-> s (update :failed-receipts-count (fnil inc 0)) (update-in [:diagnostics dk] (fnil inc 0)))))
+  ([s dk] (-> s (update :failed-receipts-count (fnil inc 0)) (fx/record-diag dk))))
 
 (defn- stage-and-gossip
   [state rcpt]
@@ -2887,7 +2887,7 @@
      (fn [st b]
        (let [st (if (:gap-jumped? b)
                   (-> st
-                      (update-in [:diagnostics :finalized-ancestor-gap-recovered] (fnil inc 0))
+                      (fx/record-diag :finalized-ancestor-gap-recovered)
                       (assoc :needs-ledger-reconcile? true))
                   st)
              b-hash (:hash b)
@@ -2917,7 +2917,7 @@
                                stale?
                                (-> s
                                    (update :failed-receipts-count (fnil inc 0))
-                                   (update-in [:diagnostics :stale-receipt-epoch-rejected] (fnil inc 0)))
+                                   (fx/record-diag :stale-receipt-epoch-rejected))
 
                                (or (contains? (or (:executed-receipt-ids s) #{}) rid)
                                    (some (fn [[_ rids]] (contains? rids rid)) (:executed-receipts-by-epoch s)))
@@ -2999,7 +2999,7 @@
                                                (:state lr)
                                                (-> s
                                                    (update :failed-receipts-count (fnil inc 0))
-                                                   (update-in [:diagnostics :cell-cutover-receipt-rejected] (fnil inc 0))
+                                                   (fx/record-diag :cell-cutover-receipt-rejected)
                                                    (update :_cell-cutover-receipt-fx (fnil into []) (:effects lr)))))
                                            (fail-rcpt s)))
 
@@ -3252,7 +3252,7 @@
                                                                                    (set/union (set new-vals) (set (keys new-mesh))))]
                                            (-> (apply-membership-maps s new-vals new-mesh next-peers)
                                                (merge-validator-keys (:validator-keys r))
-                                               (update-in [:diagnostics :membership-reconfigured] (fnil inc 0))))
+                                               (fx/record-diag :membership-reconfigured)))
                                          (fail-rcpt s))
 
                                        :principal-rotate
@@ -3269,7 +3269,7 @@
 
                                        (-> s
                                            (update :failed-receipts-count (fnil inc 0))
-                                           (update-in [:diagnostics :unknown-receipt-type] (fnil inc 0))))
+                                           (fx/record-diag :unknown-receipt-type)))
                                      [next-exec next-exec-ord] (fifo-track (:executed-receipt-ids s-effect)
                                                                            (:executed-receipt-order s-effect)
                                                                            rid
@@ -3452,7 +3452,7 @@
                                                       :amount (:amount transfer)
                                                       :payload-bytes (mapv long payload-bytes)})))
             state-staged (cond
-                           replay? (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
+                           replay? (fx/record-diag state :network-replay-rejected)
                            (and staged-transfer (:ok? staged-transfer)) (:state staged-transfer)
                            :else state)
             gossip-cmds (if staged-transfer
@@ -3466,7 +3466,7 @@
       (let [sender-authorized? (or (nil? event-sender)
                                    (= (:sender transfer-map) event-sender))
             state-with-applied-ledger (cond
-                                        replay? (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
+                                        replay? (fx/record-diag state :network-replay-rejected)
                                         sender-authorized? (apply-payload-to-ledger state payload-bytes)
                                         :else state)]
         {:state state-with-applied-ledger
@@ -4040,7 +4040,7 @@
         (reject-retired-or-noop state payer-hex :lock-intent)
         (cond
           (not (:ok? bounty-opts))
-          {:state (update-in state [:diagnostics :invalid-bounty-escrow-lock] (fnil inc 0))
+          {:state (fx/record-diag state :invalid-bounty-escrow-lock)
            :commands [{:fx/type :fx/diagnose :reason :invalid-bounty-escrow-lock :error (:error bounty-opts)}]}
 
           (or (nil? payer-hex) (nil? receiver-hex) (= payer-hex receiver-hex)
@@ -4082,7 +4082,7 @@
               (let [lr (apply-escrow-lock-state state escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
                 (if (:ok? lr)
                   {:state (:state lr) :commands []}
-                  {:state (update-in state [:diagnostics :cell-cutover-rejected] (fnil inc 0))
+                  {:state (fx/record-diag state :cell-cutover-rejected)
                    :commands (mapv #(assoc % :fx/type :fx/diagnose) (:effects lr))}))
               {:state state :commands []})))))))
 
@@ -4100,23 +4100,23 @@
                                 (:epoch state)
                                 (or (:epoch event) (:epoch state) 0)))]
       (if-not (and escrow (= :locked (:status escrow)))
-        {:state (update-in state [:diagnostics :release-intent-escrow-not-found] (fnil inc 0))
+        {:state (fx/record-diag state :release-intent-escrow-not-found)
          :commands [{:fx/type :fx/diagnose :reason :release-intent-escrow-not-found :escrow-id escrow-id}]}
         (let [{:keys [amount tb-res replay-ok? eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth? solution sender-hex]}
               (eval-escrow-release-auth state escrow escrow-id event current-epoch :event
                                         #(payer-write-authorized? state event %1 %2))]
           (cond
             (not replay-ok?)
-            {:state (update-in state [:diagnostics :bounty-escrow-replay-rejected] (fnil inc 0))
+            {:state (fx/record-diag state :bounty-escrow-replay-rejected)
              :commands [{:fx/type :fx/diagnose :reason :bounty-escrow-replay-rejected :escrow-id escrow-id}]}
 
             (or (not (:ok? tb-res)) (not (pos? amount)))
-            {:state (update-in state [:diagnostics :rejected-release-intents] (fnil inc 0))
+            {:state (fx/record-diag state :rejected-release-intents)
              :commands [{:fx/type :fx/diagnose :reason (or (:error tb-res) :invalid-escrow-amount) :escrow-id escrow-id}]}
 
             (not (or payer-auth? preimage-auth? puzzle-auth?))
             {:state (-> state
-                        (update-in [:diagnostics :rejected-release-intents] (fnil inc 0))
+                        (fx/record-diag :rejected-release-intents)
                         (cond-> (and puzzle-res (not (:valid? puzzle-res)))
                           (assoc-in [:diagnostics :last-puzzle-error] (:error puzzle-res))))
              :commands []}
@@ -4126,7 +4126,7 @@
                   conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "refund:" escrow-id))
                                    (some (fn [r] (and (= (:type r) :refund-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
               (if conflicting?
-                {:state (update-in state [:diagnostics :conflicting-escrow-intent] (fnil inc 0))
+                {:state (fx/record-diag state :conflicting-escrow-intent)
                  :commands []}
                 (let [rid (or (:receipt-id event) (str "release:" escrow-id))
                       pproof (or (:principal-proof event) (get event "principal_proof"))
@@ -4192,7 +4192,7 @@
                     conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "release:" escrow-id))
                                      (some (fn [r] (and (= (:type r) :release-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
                 (if conflicting?
-                  {:state (update-in state [:diagnostics :conflicting-escrow-intent] (fnil inc 0))
+                  {:state (fx/record-diag state :conflicting-escrow-intent)
                    :commands []}
                   (let [rid (or (:receipt-id event) (str "refund:" escrow-id))
                         pproof (or (:principal-proof event) (get event "principal_proof"))
@@ -4933,7 +4933,7 @@
                                    :epoch (max (long (or (:epoch state) 0)) fin-epoch)
                                    :pending-receipts []
                                    :mempool [])
-                            (update-in [:diagnostics :checkpoints-applied] (fnil inc 0)))
+                            (fx/record-diag :checkpoints-applied))
                   (= 2 snap-ver)
                   (-> (dissoc :fee-scale-bps :treasury)
                       (merge (extract-v2-checkpoint-fields snapshot))
@@ -5170,7 +5170,7 @@
                                          :last-executed-finalized-epoch new-fin
                                          :needs-ledger-reconcile? false)
                                   (assoc-in [:ledger-sync :phase] :idle)
-                                  (update-in [:diagnostics :ledger-quorum-reconciled] (fnil inc 0)))]
+                                  (fx/record-diag :ledger-quorum-reconciled))]
                 [new-state [(diag-cmd :ledger-quorum-reconciled
                                       {:before-hash local-hash :after-hash top-hash :quorum-count (count agreeing)
                                        :dropped-local-accounts dropped-local-cnt :finalized-epoch new-fin})]]))))))))
@@ -5473,7 +5473,7 @@
                 err? (or (not (true? (:healthy? sh')))
                          (boolean (some #(= :error (:severity %)) fx)))]
             (if err?
-              {:state (update-in prev-state [:diagnostics :invalid-checkpoint-rejected] (fnil inc 0))
+              {:state (fx/record-diag prev-state :invalid-checkpoint-rejected)
                :commands (into (vec (:commands res0)) (mapv #(assoc % :fx/type :fx/diagnose) fx))}
               (let [chk (check-cell-conservation (assoc next-st' :cell-shadow sh'))]
                 (cond-> (assoc res0 :state (:state chk))
@@ -5510,7 +5510,7 @@
       (let [br (apply-fn state rcpt (:epoch state 0))]
         (if (:ok? br)
           {:state (:state br) :commands []}
-          {:state (update-in state [:diagnostics diag-k] (fnil inc 0)) :commands []})))))
+          {:state (fx/record-diag state diag-k) :commands []})))))
 
 (defn handle-event
   "Pure root reducer. Takes the current state and an event,

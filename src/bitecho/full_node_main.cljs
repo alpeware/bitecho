@@ -139,7 +139,7 @@
 (def ^:private inc0 (fnil inc 0))
 (defn- inc-diag!
   ([k] (inc-diag! runtime-metrics-atom k))
-  ([a k] (when a (swap! a update-in [:diagnostics k] inc0))))
+  ([a k] (when a (swap! a fx/record-diag k))))
 (defn- read-method? [m] (contains? #{"GET" "HEAD"} m))
 (defn- err-or [m d] (or (:error m) d))
 (defn- a-get [a & ks] (get-in @a ks))
@@ -245,7 +245,7 @@
                              (-> m
                                  (assoc :loop-sampler-expected-ms (+ now 1000)
                                         :loop-lag-samples next-ring)
-                                 (cond-> (seq effs) (update-in [:diagnostics :event-loop-lag-high] inc0))
+                                 (cond-> (seq effs) (fx/record-diag :event-loop-lag-high))
                                  (update :defense-state
                                          (fn [dst]
                                            (first (defense/update-adaptive-pressure
@@ -829,7 +829,7 @@
              (cond-> (update m :pointer-snapshot-debounce
                              dissoc :timer-id :pending-state :pending-state-dir :pending-shell-atom :pending-subnet-atom)
                (:flush? plan)
-               (update-in [:diagnostics :pointer-snapshot-shutdown-flushed] inc0))))
+               (fx/record-diag :pointer-snapshot-shutdown-flushed))))
     (doseq [eff (:effects plan)]
       (log-diagnostic! eff))
     (if (:flush? plan)
@@ -868,7 +868,7 @@
                                     :pending-shell-atom shell-atom
                                     :pending-subnet-atom subnet-atom)
                       (:backed-off? dec-res)
-                      (update-in [:diagnostics :pointer-snapshot-backoff-shedding] inc0))))
+                      (fx/record-diag :pointer-snapshot-backoff-shedding))))
            (doseq [eff (:effects dec-res)]
              (log-diagnostic! eff))
            (when-not (a-get runtime-metrics-atom :pointer-snapshot-debounce :timer-id)
@@ -2053,7 +2053,7 @@
                               :now-ms now-ms})
                   paced? (= :artifact-http-shed-peer-replication-paced (get-in gate [:diagnose :reason]))
                   m2 (if paced?
-                       (update-in m1 [:diagnostics :artifact-http-shed-peer-replication-paced] inc0)
+                       (fx/record-diag m1 :artifact-http-shed-peer-replication-paced)
                        m1)]
               [m2 [gate p-effs]])))]
      (doseq [eff p-effs]
@@ -2663,9 +2663,8 @@
                                           do-wake)
                                 [admitted? w-effs] (check-bounded-waiter-admission waiters-atom norm-pk wake-fn)]
                             (if-not admitted?
-                              (do (when (:shell-atom rt)
-                                    (doseq [eff w-effs]
-                                      (swap! (:shell-atom rt) core-infra/record-shell-diagnostic eff)))
+                              (do (when-let [sa (:shell-atom rt)]
+                                    (kernel-exec/exec-effects! w-effs {} {:default-handler #(swap! sa core-infra/record-shell-diagnostic %)}))
                                   (send-err! res 503 "http-waiter-cap-exceeded"))
                               (do (swap! waiters-atom #(-> % (update norm-pk (fnil conj #{}) wake-fn) (update :broadcast (fnil conj #{}) wake-fn)))
                                   (swap! poll-st assoc :timer-id (js/setTimeout wake-fn wait-ms-clamped))
@@ -3349,7 +3348,7 @@
                                 (core-infra/resolve-full-node-stage-admission-epoch @sa))
                            {:keys [status body]} (server-shared/build-config-stage-response chk)]
                        (if-not (:ok? chk)
-                         (doseq [eff (:effects chk)] (log-diagnostic! eff))
+                         (kernel-exec/exec-effects! (:effects chk) {} {:default-handler log-diagnostic!})
                          (when-not (:idempotent? chk)
                            (dispatch! {:type :stage-config-pointer :pointer ptr-map})))
                        (send-json! res status body))))))))))
@@ -4023,8 +4022,8 @@
                              :cpu-throttle-suspected? (boolean (:cpu-throttle-suspected? ratio-eval))
                              :last-snapshot-bytes snap-bytes
                              :snapshot-encode-samples next-ring)
-                (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] inc0)
-                (:cpu-throttle-suspected? ratio-eval) (update-in [:diagnostics :host-cpu-throttle-detected] inc0))))
+                (seq slow-effs) (fx/record-diag :snapshot-encode-slow)
+                (:cpu-throttle-suspected? ratio-eval) (fx/record-diag :host-cpu-throttle-detected))))
      (doseq [eff (:effects ratio-eval)]
        (log-diagnostic! eff)))))
 
@@ -4075,7 +4074,7 @@
                     (fn [m]
                       (cond-> (update-in m [:last-saved-snapshots path-key :skipped-clean] inc0)
                         (:backed-off? dec-res)
-                        (update-in [:diagnostics :snapshot-encode-backoff-shedding] inc0))))
+                        (fx/record-diag :snapshot-encode-backoff-shedding))))
              (doseq [eff (:effects dec-res)]
                (log-diagnostic! eff))
              true)
@@ -5302,15 +5301,13 @@
                            (catch :default _ nil)))
                        (js/setTimeout
                         (fn []
-                          (doseq [ef (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))]
-                            (cond
-                              (= :reconcile-ledger (:op ef))
-                              (doseq [ref (kernel-exec/swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
-                                (when (fx/diagnose? ref)
-                                  (log-diagnostic! ref)))
-
-                              (fx/diagnose? ef)
-                              (log-diagnostic! ef))))
+                          (kernel-exec/exec-effects!
+                           (kernel-exec/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))
+                           {:reconcile-ledger
+                            #(kernel-exec/exec-effects!
+                              (kernel-exec/swap-transition! state-atom (fn [s] (core-mesh/reconcile-quorum-ledger-sync s (:responses %) (:nonce %))))
+                              {:fx/diagnose log-diagnostic!})
+                            :fx/diagnose log-diagnostic!}))
                         4000))))))))
          tick-fn! (fn []
                     (try
@@ -5656,7 +5653,7 @@
                      (swap! runtime-metrics-atom
                             (fn [rm]
                               (-> rm
-                                  (update-in [:diagnostics :peer-heartbeat-probe-backed-off] inc0)
+                                  (fx/record-diag :peer-heartbeat-probe-backed-off)
                                   (update :peer-heartbeat-state
                                           core-infra/record-peer-heartbeat-backoff pid (:effective-interval-ms plan)))))
                      (doseq [eff (:effects plan)]
@@ -5735,7 +5732,7 @@
          (let [r (circle/verify-and-apply-cold-root-recovery-by-cid st norm-cid raw-bytes ctx)]
            [(if (:ok? r)
               (:state r)
-              (update-in st [:diagnostics (err-or r :cold-root-recovery-rejected)] inc0))
+              (fx/record-diag st (err-or r :cold-root-recovery-rejected)))
             r]))))))
 
 (defn verify-full-node-boot-trusted-root!

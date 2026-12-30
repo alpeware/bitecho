@@ -695,25 +695,26 @@
                  :ts-ms 1000000}
           send-stub (fn [st _ _] [st []])
           ;; Matching :network-uri & :network-genesis-cid -> admitted!
-          res-ok (hub-ops/handle-peer-rpc-frame-in-session
-                  base-st "sess-1" (:principal-id caller) 1 frame nil nil
-                  {:now-ms 1000000} {:send-fn send-stub})
+          [_ fx-ok] (hub-ops/handle-peer-rpc-frame-in-session
+                     base-st "sess-1" (:principal-id caller) 1 frame nil nil
+                     {:now-ms 1000000} {:send-fn send-stub})
           ;; Mismatched :network-uri -> rejected!
-          res-bad-net (hub-ops/handle-peer-rpc-frame-in-session
-                       (assoc base-st :network-uri "bitecho://wrong-net")
-                       "sess-1" (:principal-id caller) 1 frame nil nil
-                       {:now-ms 1000000} {:send-fn send-stub})
+          [_ fx-bad-net] (hub-ops/handle-peer-rpc-frame-in-session
+                          (assoc base-st :network-uri "bitecho://wrong-net")
+                          "sess-1" (:principal-id caller) 1 frame nil nil
+                          {:now-ms 1000000} {:send-fn send-stub})
           ;; Mismatched :network-genesis-cid -> rejected!
-          res-bad-gen (hub-ops/handle-peer-rpc-frame-in-session
-                       (assoc base-st :network-genesis-cid wrong-cid)
-                       "sess-1" (:principal-id caller) 1 frame nil nil
-                       {:now-ms 1000000} {:send-fn send-stub})]
-      (is (some #(= "peer-rpc-exec-request" (get % "event")) (:stdout-events res-ok))
-          (pr-str (:stdout-events res-ok)))
-      (is (some #(= "peer-rpc-denied" (get % "event")) (:stdout-events res-bad-net))
-          (pr-str (:stdout-events res-bad-net)))
-      (is (some #(= "peer-rpc-denied" (get % "event")) (:stdout-events res-bad-gen))
-          (pr-str (:stdout-events res-bad-gen))))))
+          [_ fx-bad-gen] (hub-ops/handle-peer-rpc-frame-in-session
+                          (assoc base-st :network-genesis-cid wrong-cid)
+                          "sess-1" (:principal-id caller) 1 frame nil nil
+                          {:now-ms 1000000} {:send-fn send-stub})
+          stdout-of (fn [fx] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %))) (:event %)) fx))]
+      (is (some #(= "peer-rpc-exec-request" (get % "event")) (stdout-of fx-ok))
+          (pr-str (stdout-of fx-ok)))
+      (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of fx-bad-net))
+          (pr-str (stdout-of fx-bad-net)))
+      (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of fx-bad-gen))
+          (pr-str (stdout-of fx-bad-gen))))))
 
 #?(:clj
    (deftest gate-hh4b-l2-jvm-grandchild-fd-drain-test

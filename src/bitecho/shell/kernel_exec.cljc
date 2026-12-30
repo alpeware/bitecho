@@ -79,7 +79,7 @@
                          :error (err-message e)})]))
     [diag nil]))
 
-(defn- record-diag [acc counter-k on-diag! diag]
+(defn- record-exec-diag [acc counter-k on-diag! diag]
   (let [[d err-d] (emit-diag! on-diag! diag)]
     (cond-> (-> acc
                 (update counter-k inc)
@@ -108,15 +108,15 @@
                  (cond-> (update acc :executed inc)
                    (sequential? fevs) (update :follow-up-events into fevs)))
                (catch #?(:clj Throwable :cljs :default) e
-                 (record-diag acc :errors on-diagnose!
-                              (diag-map :effect-handler-threw
-                                        {:effect-type (or raw-tag nt) :effect-op (:op norm-eff)
-                                         :error (err-message e) :raw raw-eff}))))
+                 (record-exec-diag acc :errors on-diagnose!
+                                   (diag-map :effect-handler-threw
+                                             {:effect-type (or raw-tag nt) :effect-op (:op norm-eff)
+                                              :error (err-message e) :raw raw-eff}))))
              (if (and (= :fx/diagnose nt) (not unknown-norm?) (fn? on-diagnose!))
-               (record-diag acc :executed on-diagnose! raw-eff)
-               (record-diag acc :unknown on-diagnose!
-                            (diag-map :unknown-effect-type
-                                      {:effect-type (or raw-tag nt) :effect-op (:op norm-eff) :raw raw-eff})))))]
+               (record-exec-diag acc :executed on-diagnose! raw-eff)
+               (record-exec-diag acc :unknown on-diagnose!
+                                 (diag-map :unknown-effect-type
+                                           {:effect-type (or raw-tag nt) :effect-op (:op norm-eff) :raw raw-eff})))))]
      (dissoc
       (reduce
        (fn [acc [raw-eff norm-eff]]
@@ -225,6 +225,50 @@
      (fn? prune-snapshots!) (assoc :prune-snapshots prune-snapshots!)
      (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose!
                                :diagnose on-diagnose!))))
+
+(defn run-writer-step!
+  "Drains bounded snapshot-writer follow-up transitions via `exec-writer-effects!`,
+   returning `[final-writer-state ok-res wrote?]`."
+  [transition-fn init-wst init-effs handlers]
+  (loop [wst init-wst effs init-effs ok-res {:ok? true} wrote? false depth 0]
+    (if (or (empty? effs) (>= depth 8))
+      [wst ok-res wrote?]
+      (let [{:keys [unknown follow-up-events]} (exec-writer-effects! effs handlers)
+            fail-ev (first (filter #(false? (:ok? %)) follow-up-events))
+            ok1 (cond (pos? (long (or unknown 0))) {:ok? false :error :no-snapshot-effect-executed}
+                      fail-ev {:ok? false :error (or (:error fail-ev) :snapshot-write-failed)}
+                      :else ok-res)
+            [wst' next-effs] (reduce (fn [[w acc] ev]
+                                       (let [[w' e'] (transition-fn w (dissoc ev :ok? :wrote?))]
+                                         [w' (into acc e')]))
+                                     [wst []] follow-up-events)]
+        (recur wst' next-effs ok1 (or wrote? (boolean (some :wrote? follow-up-events))) (inc depth))))))
+
+(defn exec-wal-effects!
+  "Shared gateway WAL effect runner (`:append-wal`, `:fx/diagnose`) backed by `exec-effects!`."
+  [effects {:keys [append-wal! on-diagnose!]}]
+  (exec-effects!
+   effects
+   (cond-> {}
+     (fn? append-wal!) (assoc :append-wal append-wal!
+                              [:fx/persist :append-wal] append-wal!)
+     (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose!
+                               :diagnose on-diagnose!))
+   (when (fn? on-diagnose!) {:on-diagnose! on-diagnose!})))
+
+(defn exec-mesh-conn-effects!
+  "Shared validator mesh connection effect runner (`:close-node`, `:fx/diagnose`, `:ignore-stale`)
+   backed by `exec-effects!`."
+  [effects {:keys [close-node! on-diagnose!]}]
+  (exec-effects!
+   effects
+   (cond-> {}
+     (fn? close-node!) (assoc :close-node #(when (:node %) (close-node! (:node %)))
+                              [:fx/stream :close-node] #(when (:node %) (close-node! (:node %))))
+     (fn? on-diagnose!) (assoc :fx/diagnose on-diagnose!
+                               :diagnose on-diagnose!
+                               :ignore-stale on-diagnose!))
+   (when (fn? on-diagnose!) {:on-diagnose! on-diagnose!})))
 
 (defn dispatch-updater-effect!
   "Shared IO-injected effect dispatcher for `reduce-light-update-tick` across Node light-node,

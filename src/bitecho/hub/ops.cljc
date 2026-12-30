@@ -664,27 +664,27 @@
                           (assoc :seen-witness-buckets (:seen-witness-buckets res)))
                         (common/bump-diag :mode-b-queries-verified))
             rows (datalog-val->json (:tuples res))]
-        {:ok? true
-         :state next-st
-         :response (cond-> {"ok" true
-                            "mode" "mode-b"
-                            "results" rows
-                            "count" (count rows)
-                            "mode_b_floors" (datalog-val->json (:mode-b-floors res))}
-                     (:basis mode-b-response) (assoc "basis" (datalog-val->json (:basis mode-b-response))))
-         :effects (or (:effects res) [])
-         :net-envelopes []
-         :stdout-events []})
+        (assoc (common/native->compat
+                (common/hub-fx next-st
+                               {:reply (cond-> {"ok" true
+                                                "mode" "mode-b"
+                                                "results" rows
+                                                "count" (count rows)
+                                                "mode_b_floors" (datalog-val->json (:mode-b-floors res))}
+                                         (:basis mode-b-response) (assoc "basis" (datalog-val->json (:basis mode-b-response))))
+                                :extra (or (:effects res) [])}))
+               :ok? true
+               :effects (or (:effects res) [])))
       (let [err-k (or (:error res) :mode-b-proof-invalid)]
-        {:ok? false
-         :error err-k
-         :state (common/bump-diag state err-k)
-         :response {"ok" false
-                    "mode" "mode-b"
-                    "error" (name err-k)}
-         :effects (or (:effects res) [])
-         :net-envelopes []
-         :stdout-events []}))))
+        (assoc (common/native->compat
+                (common/hub-fx (common/bump-diag state err-k)
+                               {:reply {"ok" false
+                                        "mode" "mode-b"
+                                        "error" (name err-k)}
+                                :extra (or (:effects res) [])}))
+               :ok? false
+               :error err-k
+               :effects (or (:effects res) []))))))
 
 (defn exec-datalog-query
   "BIP-039 Wave B (`query --datalog`) + BIP-050 Wave 2 (`W2.3`): Pure Sans-IO Datalog query execution."
@@ -949,18 +949,17 @@
 (defn vcs-fail-response
   "Pure Rule-5 failure helper incrementing `[:diagnostics err-k]` and emitting `:diagnose`."
   [state err-k & [detail op-name]]
-  {:ok? false
-   :state (common/bump-diag state err-k)
-   :response (cond-> {"ok" false
-                      "cmd" "vcs"
-                      "error" (name err-k)}
-               op-name (assoc "op" op-name)
-               detail (assoc "detail" (datalog-val->json detail)))
-   :effects [{:fx/type :fx/diagnose
-              :reason err-k
-              :detail detail}]
-   :net-envelopes []
-   :stdout-events []})
+  (assoc (common/native->compat
+          (common/hub-fx (common/bump-diag state err-k)
+                         {:reply (cond-> {"ok" false
+                                          "cmd" "vcs"
+                                          "error" (name err-k)}
+                                   op-name (assoc "op" op-name)
+                                   detail (assoc "detail" (datalog-val->json detail)))
+                          :extra [{:fx/type :fx/diagnose
+                                   :reason err-k
+                                   :detail detail}]}))
+         :ok? false))
 
 (defn prepare-vcs-write
   "BIP-052 Phase A (Pure Sans-IO): Phase 1 of fail-closed `vcs import` / `vcs apply`."
@@ -1130,12 +1129,13 @@
                    commit-ptr?
                    (assoc "seq" ptr-seq
                           "burn" (long (or burn 0))))]
-        {:ok? true
-         :state next-state
-         :response resp
-         :effects cache-effs
-         :net-envelopes (if commit-ptr? net-envelopes [])
-         :stdout-events []}))))
+        (assoc (common/native->compat
+                (common/hub-fx next-state
+                               {:reply resp
+                                :envelopes (if commit-ptr? net-envelopes [])
+                                :extra cache-effs}))
+               :ok? true
+               :effects cache-effs)))))
 
 (defn exec-vcs
   "BIP-052 Wave 2 + Phase A: Pure Sans-IO `vcs` handler."
@@ -1799,30 +1799,29 @@
                        (let [[st-r fx-r] (exec-peer-rpc-respond
                                           state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m)
                                           privkey-bytes opts)]
-                         {:state st-r
-                          :net-envelopes (into [] (keep #(when (= :net-envelope (:op %)) (:envelope %))) fx-r)}))]
+                         [st-r (into [] (keep #(when (= :net-envelope (:op %)) (:envelope %))) fx-r)]))]
          (cond
            cached-fx
            (let [cached (:cached-response cached-fx)
                  ok? (boolean (and (map? cached) (:ok? cached)))
-                 resp (respond (cond-> {"op" (:rpc-op cached-fx) "ok" ok? :skip-devops-record? true}
-                                 (and ok? (map? cached)) (assoc "result" (:result cached))
-                                 (not ok?) (assoc "error" (or (when (map? cached) (:error cached))
-                                                              :devops-admin-idempotency-replay))))]
-             {:state (:state resp)
-              :net-envelopes (into ack-v (:net-envelopes resp))
-              :stdout-events [(assoc base-ev "event" "peer-rpc-devops-cached-replay"
-                                     "op" (format-peer-rpc-op-str (:rpc-op cached-fx))
-                                     "idempotency_key" (:idempotency-key cached-fx) "duplicate" true)]})
+                 [st-r envs-r] (respond (cond-> {"op" (:rpc-op cached-fx) "ok" ok? :skip-devops-record? true}
+                                          (and ok? (map? cached)) (assoc "result" (:result cached))
+                                          (not ok?) (assoc "error" (or (when (map? cached) (:error cached))
+                                                                       :devops-admin-idempotency-replay))))]
+             (common/hub-fx st-r
+                            {:envelopes (into ack-v envs-r)
+                             :stdout [(assoc base-ev "event" "peer-rpc-devops-cached-replay"
+                                             "op" (format-peer-rpc-op-str (:rpc-op cached-fx))
+                                             "idempotency_key" (:idempotency-key cached-fx) "duplicate" true)]}))
 
            (not exec-fx)
            (let [err-k (or (:reason diag-fx) :peer-rpc-denied)
-                 resp (respond {"op" (when (or (keyword? (:op frame)) (string? (:op frame))) (:op frame))
-                                "ok" false "error" err-k :skip-devops-record? true})]
-             {:state (common/bump-diag (:state resp) :peer-rpc-denied)
-              :net-envelopes (into ack-v (:net-envelopes resp))
-              :stdout-events [(assoc base-ev "event" "peer-rpc-denied"
-                                     "op" (format-peer-rpc-op-str (:op frame)) "error" (name err-k))]})
+                 [st-r envs-r] (respond {"op" (when (or (keyword? (:op frame)) (string? (:op frame))) (:op frame))
+                                         "ok" false "error" err-k :skip-devops-record? true})]
+             (common/hub-fx (common/bump-diag st-r :peer-rpc-denied)
+                            {:envelopes (into ack-v envs-r)
+                             :stdout [(assoc base-ev "event" "peer-rpc-denied"
+                                             "op" (format-peer-rpc-op-str (:op frame)) "error" (name err-k))]}))
 
            :else
            (let [exec-res (execute-builtin-peer-rpc state1 frame exec-fx)]
@@ -1845,21 +1844,21 @@
                                           [frame :app-cid "app_cid"] [frame :capability-scope "capability_scope"]
                                           [exec-fx :devops-plan "devops_plan"] [exec-fx :idempotency-key "idempotency_key"]
                                           [exec-fx :bounds "bounds"]]))]
-                 {:state state2 :net-envelopes ack-v :stdout-events [req-evt]})
-               (let [resp (respond {"op" (:rpc-op exec-fx) "ok" (boolean (:ok? exec-res))
-                                    "result" (:result exec-res) "error" (:error exec-res)
-                                    "truncated" (:truncated? exec-res) "duration_ms" (:duration-ms exec-res)})]
-                 {:state (:state resp)
-                  :net-envelopes (into ack-v (:net-envelopes resp))
-                  :stdout-events [(assoc base-ev "event" "peer-rpc-handled" "ok" (boolean (:ok? exec-res)))]})))))
+                 (common/hub-fx state2 {:envelopes ack-v :stdout [req-evt]}))
+               (let [[st-r envs-r] (respond {"op" (:rpc-op exec-fx) "ok" (boolean (:ok? exec-res))
+                                             "result" (:result exec-res) "error" (:error exec-res)
+                                             "truncated" (:truncated? exec-res) "duration_ms" (:duration-ms exec-res)})]
+                 (common/hub-fx st-r
+                                {:envelopes (into ack-v envs-r)
+                                 :stdout [(assoc base-ev "event" "peer-rpc-handled" "ok" (boolean (:ok? exec-res)))]}))))))
 
        (= ftype :peer-rpc-res)
        (let [ack-v (if ack-env [ack-env] [])
              diag-ev (fn [reason extra] (merge {"event" "diagnostic" "reason" reason "session_id" session-id} extra))]
          (if-not (and (fn? ensure-fn) (fn? sync-fn) (fn? transition-fn) (fn? peer-gen-fn))
-           {:state (common/bump-diag state :peer-rpc-missing-runtime-hooks)
-            :net-envelopes ack-v
-            :stdout-events [(diag-ev "peer-rpc-missing-runtime-hooks" nil)]}
+           (common/hub-fx (common/bump-diag state :peer-rpc-missing-runtime-hooks)
+                          {:envelopes ack-v
+                           :stdout [(diag-ev "peer-rpc-missing-runtime-hooks" nil)]})
            (let [req-id (:req-id frame)
                  swept (sweep-expired-peer-rpc-pending state now-ms correlate-ops)
                  st-swept (:state swept)
@@ -1873,16 +1872,16 @@
              (cond
                (not (and corr-entry
                          (= (common/normalize-pubkey-hex sender) (common/normalize-pubkey-hex pend-peer))))
-               {:state (common/bump-diag st-swept :peer-rpc-unsolicited-response)
-                :net-envelopes ack-v
-                :stdout-events (conj swept-evts (diag-ev "peer-rpc-unsolicited-response" {"req_id" req-id}))}
+               (common/hub-fx (common/bump-diag st-swept :peer-rpc-unsolicited-response)
+                              {:envelopes ack-v
+                               :stdout (conj swept-evts (diag-ev "peer-rpc-unsolicited-response" {"req_id" req-id}))})
 
                (or (< pend-gen cur-gen) (< pend-sess-gen cur-sess-gen))
-               {:state (-> (sync-fn st-swept (update corr :pending dissoc [session-id req-id]))
-                           (common/bump-diag :peer-rpc-stale-generation))
-                :net-envelopes ack-v
-                :stdout-events (conj swept-evts (diag-ev "peer-rpc-stale-generation"
-                                                         {"req_id" req-id "pending_generation" pend-gen "current_generation" cur-gen}))}
+               (common/hub-fx (-> (sync-fn st-swept (update corr :pending dissoc [session-id req-id]))
+                                  (common/bump-diag :peer-rpc-stale-generation))
+                              {:envelopes ack-v
+                               :stdout (conj swept-evts (diag-ev "peer-rpc-stale-generation"
+                                                                 {"req_id" req-id "pending_generation" pend-gen "current_generation" cur-gen}))})
 
                :else
                (let [[corr' _] (transition-fn
@@ -1906,12 +1905,12 @@
                                (some? (:truncated? frame)) (assoc "truncated" (boolean (:truncated? frame)))
                                (integer? (:duration-ms frame)) (assoc "duration_ms" (:duration-ms frame))
                                (map? (:settlement-receipt frame)) (assoc "settlement_receipt" (:settlement-receipt frame)))]
-                 {:state st'
-                  :net-envelopes ack-v
-                  :stdout-events (conj swept-evts res-evt)})))))
+                 (common/hub-fx st'
+                                {:envelopes ack-v
+                                 :stdout (conj swept-evts res-evt)}))))))
 
        :else
-       {:state state :net-envelopes (if ack-env [ack-env] []) :stdout-events []}))))
+       (common/hub-fx state {:envelopes (if ack-env [ack-env] [])})))))
 
 ;; =============================================================================
 ;; 7. BIP-059-S6-5d / BIP-060 W4-B: Discover, Service, Help & Ops Hub Step Reducer

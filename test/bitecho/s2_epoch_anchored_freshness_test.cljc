@@ -152,10 +152,10 @@
                  :sessions {"s1" {:state "open" :peer pk-peer}}}
           send-fn (fn [st _ _]
                     [st [{:fx/type :fx/emit :channel :reply :op :response :payload {"ok" true}}]])
-          res (hub-ops/handle-peer-rpc-frame-in-session
-               state "s1" pk-peer 1 frame nil nil {:now-ms now-ms} {:send-fn send-fn})]
-      (is (= 1 (get-in res [:state :peer-rpc-state :diagnostics :allowed])))
-      (is (nil? (get-in res [:state :peer-rpc-state :diagnostics :peer-rpc-wallclock-fallback]))))))
+          [st' _] (hub-ops/handle-peer-rpc-frame-in-session
+                   state "s1" pk-peer 1 frame nil nil {:now-ms now-ms} {:send-fn send-fn})]
+      (is (= 1 (get-in st' [:peer-rpc-state :diagnostics :allowed])))
+      (is (nil? (get-in st' [:peer-rpc-state :diagnostics :peer-rpc-wallclock-fallback]))))))
 
 (deftest data-pointer-resolve-and-apply-epoch-freshness-test
   (testing "resolve-pointer and apply-pointer are epoch-primary (immune to +600s wall-clock skew) and count wall-clock fallback"

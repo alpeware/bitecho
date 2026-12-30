@@ -814,7 +814,7 @@
                                          :diag-reason :event-loop-lag-high})]
                   (swap! light-runtime-telemetry-atom
                          #(cond-> (assoc % :event-loop-lag-ms next-ring :loop-expected-ms (+ now 1000))
-                            (seq effs) (update-in [:diagnostics :event-loop-lag-high] inc0)))))
+                            (seq effs) (fx/record-diag :event-loop-lag-high)))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -1091,7 +1091,7 @@
                                           (swap! light-runtime-telemetry-atom
                                                  (fn [m]
                                                    (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
-                                                     (seq slow-effs) (update-in [:diagnostics :state-save-slow] inc0))))
+                                                     (seq slow-effs) (fx/record-diag :state-save-slow))))
                                           (run-writer! (step-writer! {:type :write-succeeded :generation generation :epoch epoch})))))
                                (.catch fail!)))
                          (catch :default e (fail! e)))))))}))]
@@ -1182,7 +1182,7 @@
         tier (or (:keystore-security-tier identity) (:keystore-security-tier state) :ephemeral-memory)
         st-with-diags (reduce (fn [st d]
                                 (if-let [r (:reason d)]
-                                  (update-in st [:diagnostics r] inc0)
+                                  (fx/record-diag st r)
                                   st))
                               (assoc state :keystore-security-tier tier)
                               all-diags)]
@@ -1355,19 +1355,19 @@
              (swap! light-runtime-telemetry-atom
                     #(-> %
                          (assoc :cache-index idx1)
-                         (update-in [:diagnostics :cache-hydrate] inc0)))
+                         (fx/record-diag :cache-hydrate)))
              (if (true? (:sync? opts))
                (try (save-cache-index! state-dir idx1) (catch :default _ nil))
                (save-cache-index-async! state-dir idx1))
              {:hit? true
               :source :disk
               :bytes (:bytes disk)
-              :state (update-in state [:diagnostics :cache-hydrate] inc0)})
+              :state (fx/record-diag state :cache-hydrate)})
            (do
              (inc-diag! :cache-miss)
              {:hit? false
               :reason :cache-miss
-              :state (update-in state [:diagnostics :cache-miss] inc0)})))))))
+              :state (fx/record-diag state :cache-miss)})))))))
 
 (def maybe-hydrate-state-for-read!
   "BIP-025 F7 + BIP-035: Production read-through hydration wrapper for `storage-get` / `artifact-get`."
@@ -1821,10 +1821,10 @@
                                      :detail (if (:rpc-error res)
                                                (str "rpc-" (name (:rpc-error res)) "-" (:status res))
                                                (str (name (:stage res)) "-http-" (:status res)))}))
-           (cb {:ok? (boolean (:ok? res))
-                :state st'
-                :response (light-rt/format-backup-put-response
-                           res {:subnet-id sub-id :canonical-error->wire-fn errors/canonical-error->wire})})))))
+           (cb (assoc (hub-common/native->compat
+                       (hub-common/hub-fx st' {:reply (light-rt/format-backup-put-response
+                                                       res {:subnet-id sub-id :canonical-error->wire-fn errors/canonical-error->wire})}))
+                      :ok? (boolean (:ok? res))))))))
 
     "backup-restore"
     (let [st @state-atom
@@ -1852,30 +1852,28 @@
                       {:pk own-pk :sk provider :method "GET" :path (str "/artifact/v1/blob/" cid) :subnet sub-id}
                       done))}
        (fn [fetched]
-         (if-not (:ok? fetched)
-           (cb {:ok? false :state st
-                :response (light-rt/format-backup-restore-fetch-error fetched path {:cmd-key? false})})
-           (let [res (restore-node-encrypted-backup
-                      {:key-provider provider :local-state @state-atom
-                       :blob (:blob fetched) :pointer (:pointer fetched) :slot slot
-                       :min-expected-seq min-expected-seq :observed-hwm observed-hwm})]
-             (if-not (:ok? res)
-               (cb {:ok? false :state @state-atom
-                    :response (light-rt/format-backup-restore-response res {:cmd-key? false})})
-               (let [st' (assoc (:state res) :keystore-security-tier (:keystore-security-tier identity))]
-                 (doseq [e (:effects res)] (when (fx/diagnose? e) (emit-stderr-diagnose! e)))
-                 (reset! state-atom st')
-                 (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                 (cb {:ok? true :state st'
-                      :response (light-rt/format-backup-restore-response res {:cmd-key? false :restored-flag? true})}))))))))
+         (let [emit! (fn [ok? s r] (cb (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))]
+           (if-not (:ok? fetched)
+             (emit! false st (light-rt/format-backup-restore-fetch-error fetched path {:cmd-key? false}))
+             (let [res (restore-node-encrypted-backup
+                        {:key-provider provider :local-state @state-atom
+                         :blob (:blob fetched) :pointer (:pointer fetched) :slot slot
+                         :min-expected-seq min-expected-seq :observed-hwm observed-hwm})]
+               (if-not (:ok? res)
+                 (emit! false @state-atom (light-rt/format-backup-restore-response res {:cmd-key? false}))
+                 (let [st' (assoc (:state res) :keystore-security-tier (:keystore-security-tier identity))]
+                   (kernel-exec/exec-effects! (:effects res) {:fx/diagnose emit-stderr-diagnose!} {:on-diagnose! emit-stderr-diagnose!})
+                   (reset! state-atom st')
+                   (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                   (emit! true st' (light-rt/format-backup-restore-response res {:cmd-key? false :restored-flag? true}))))))))))
 
     "identity-migrate"
-    (let [{:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! (ln-shared/extract-cmd-passphrase-opts cmd-map opts))]
+    (let [{:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase! (ln-shared/extract-cmd-passphrase-opts cmd-map opts))
+          emit! (fn [ok? s r] (cb (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))]
       (doseq [d diagnostics] (emit-stderr-diagnose! d))
       (if (str/blank? (str passphrase))
-        (cb {:ok? false
-             :state @state-atom
-             :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "missing-passphrase"}))})
+        (emit! false @state-atom
+               (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "missing-passphrase"})))
         (let [identity-dir (.join node-path (str state-dir) "identity")
               _ (.mkdirSync node-fs identity-dir #js {:recursive true})
               enc-file (.join node-path identity-dir "keystore.enc.edn")
@@ -1891,21 +1889,19 @@
                                                               :ice-creds (:ice-creds identity)}}
                                                   true)]
           (if-not (:ok? verify-open)
-            (cb {:ok? false
-                 :state @state-atom
-                 :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "migration-verify-failed"}))})
+            (emit! false @state-atom
+                   (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "migration-verify-failed"})))
             (let [st' (-> @state-atom
                           (assoc :keystore-security-tier :encrypted-keystore-0600)
-                          (update-in [:diagnostics :keystore-migrated-to-encrypted] inc0))]
+                          (fx/record-diag :keystore-migrated-to-encrypted))]
               (emit-stderr-diagnose! {:reason :keystore-migrated-to-encrypted :path enc-file})
               (reset! state-atom st')
               (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-              (cb {:ok? true
-                   :state st'
-                   :response {"ok" true
-                              "migrated" true
-                              "keystore_security_tier" "encrypted-keystore-0600"
-                              "path" enc-file}}))))))
+              (emit! true st'
+                     {"ok" true
+                      "migrated" true
+                      "keystore_security_tier" "encrypted-keystore-0600"
+                      "path" enc-file}))))))
 
     "rotate-principal"
     (ln-shared/handle-rotate-principal!
@@ -2313,11 +2309,9 @@
     (query-statusz!
      state-atom q-opts
      (fn [outcome]
-       (on-done {:state @state-atom
-                 :response (hub-ops/format-statusz-response outcome)
-                 :effects []
-                 :net-envelopes []
-                 :stdout-events []})))))
+       (on-done (assoc (hub-common/native->compat
+                        (hub-common/hub-fx @state-atom {:reply (hub-ops/format-statusz-response outcome)}))
+                       :effects []))))))
 
 (defn- settle-rpc-on-runtime!
   "Settles an in-flight RPC response on `runtime-atom` via `transport-rpc/reduce-rpc-client`
@@ -2362,7 +2356,7 @@
            (ln-shared/build-outbound-env2-opts sa ident opts opts))]
     (when-not (:ok? r)
       (let [d (or (:diagnose r) {:fx/type :fx/diagnose :reason (or (:error r) :env2-sign-failed)})]
-        (when sa (swap! sa update-in [:diagnostics :env2-sign-failed] inc0))
+        (when sa (swap! sa fx/record-diag :env2-sign-failed))
         (if-let [od! (:on-diagnose! opts)]
           (od! d)
           (node-err-json! d))))
@@ -4151,23 +4145,20 @@
         {:ok? false :error :rpc-wal-write-failed :detail (or (when e (.-message e)) (str e))}))))
 
 (defn- flush-gateway-wal-effects!
-  "Flushes all `:wal-append-fsync` effects in `gw-fx`. Returns `{:ok? true}` if all succeeded,
-   or the first `{:ok? false :error :rpc-wal-write-failed ...}` while counting `:rpc-wal-write-failed`."
+  "Flushes all `:wal-append-fsync` effects in `gw-fx` via `kernel-exec/exec-effects!`.
+   Returns `{:ok? true}` if all succeeded, or the first `{:ok? false :error :rpc-wal-write-failed ...}`
+   while counting `:rpc-wal-write-failed`."
   [runtime-atom state-dir gw-fx]
-  (reduce (fn [acc gf]
-            (if-not (:ok? acc)
-              acc
-              (if (= :wal-append-fsync (:op gf))
+  (let [res (kernel-exec/exec-effects!
+             (filterv #(= :wal-append-fsync (:op %)) (or gw-fx []))
+             {:wal-append-fsync
+              (fn [gf]
                 (let [wres (append-gateway-wal-fsync! state-dir (:record gf))]
-                  (if (:ok? wres)
-                    acc
-                    (do
-                      (when runtime-atom
-                        (swap! runtime-atom update-in [:service-gateway :diagnostics :rpc-wal-write-failed] inc0))
-                      wres)))
-                acc)))
-          {:ok? true}
-          (or gw-fx [])))
+                  (when-not (:ok? wres)
+                    (when runtime-atom
+                      (swap! runtime-atom update :service-gateway #(fx/record-diag % :rpc-wal-write-failed)))
+                    {:follow-up-events [wres]})))})]
+    (or (first (:follow-up-events res)) {:ok? true})))
 
 (defn- load-service-gateway-node!
   "BIP-057/063: Replays `0600` `<state-dir>/rpc-receipts.wal.edn` on boot via
@@ -4186,7 +4177,7 @@
         (catch :default _
           (-> (pipeline/init-pipeline-state init-opts)
               (assoc :paid-admission-halted? true)
-              (update-in [:diagnostics :rpc-receipts-load-failed] inc0)))))))
+              (fx/record-diag :rpc-receipts-load-failed)))))))
 
 (defn- load-plugin-pins-node!
   "Reloads durable `plugins-pins.edn` + content-addressed plugin blobs on boot (`Lumen M1`).
@@ -4215,7 +4206,7 @@
             :path pfile
             :error (peer-rpc/sanitize-error-detail (or (when e (.-message e)) (str e)))})
           {:registry (-> (plugin-rpc/init-plugin-registry init-opts)
-                         (update-in [:diagnostics :plugin-pins-reload-failed] inc0)
+                         (fx/record-diag :plugin-pins-reload-failed)
                          (assoc-in [:diagnostics :last-error] :plugin-pins-reload-failed))
            :sources {}
            :reply-routes {}})))))
@@ -4365,8 +4356,9 @@
                                 (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
                                 (persist-plugin-blob-node! state-dir (:source-cid extra-src) (:source-bytes extra-src)))
                               (when-not diag
-                                (doseq [f fx :when (= :persist-plugin-pins (:op f))]
-                                  (persist-plugin-pins-node! state-dir (:pins f))))
+                                (kernel-exec/exec-effects!
+                                 (filterv #(= :persist-plugin-pins (:op %)) fx)
+                                 {:persist-plugin-pins #(persist-plugin-pins-node! state-dir (:pins %))}))
                               (if diag
                                 (err-done (name (or (:reason diag) (:code diag))) {"detail" (:detail diag)})
                                 (done-fn {"ok" true "subcommand" sub
@@ -4607,7 +4599,7 @@
                            dg (:diagnose dac-res)
                            reg-pre (if dg
                                      (-> reg
-                                         (update-in [:diagnostics (:reason dg)] inc0)
+                                         (fx/record-diag (:reason dg))
                                          (assoc-in [:diagnostics :last-error] (:reason dg)))
                                      reg)
                            [reg' fx] (plugin-rpc/transition-plugin-registry
@@ -4755,24 +4747,24 @@
                      :op op-kw :now-ms (.now js/Date) :payload launch-prep}))
         exec-fx!
         (fn exec-fx! [fxs]
-          (doseq [fx fxs]
-            (case (:op fx)
-              :mealy-rpc-reply
+          (kernel-exec/exec-effects!
+           fxs
+           {:mealy-rpc-reply
+            (fn [fx]
               (send-reply-fn!
                (cond-> {"cmd" "rpc-respond" "session_id" sid-wire "req_id" (:req-id fx)
                         "op" (str (namespace (:rpc-op fx)) "/" (name (:rpc-op fx)))
                         "ok" (boolean (:ok? fx)) "now_ms" (.now js/Date)}
                  (:ok? fx) (assoc "result" (:result fx))
-                 (not (:ok? fx)) (assoc "error" (when (:error fx) (name (:error fx))))))
-
-              :kill-mealy-process
+                 (not (:ok? fx)) (assoc "error" (when (:error fx) (name (:error fx)))))))
+            :kill-mealy-process
+            (fn [fx]
               (let [pid (get-in @runtime-atom [:mealy-rpc :procs (:session-id fx)])]
                 (swap! runtime-atom update-in [:mealy-rpc :procs] dissoc (:session-id fx))
-                (kill-mealy-proc-group! pid))
-
-              :execute-mealy-turn
-              (let [{:keys [session-id generation turn-id harness model workspace-dir argv timeout-ms]} fx
-                    start-ms (.now js/Date)
+                (kill-mealy-proc-group! pid)))
+            :execute-mealy-turn
+            (fn [{:keys [session-id generation turn-id harness model workspace-dir argv timeout-ms] :as fx}]
+              (let [start-ms (.now js/Date)
                     finish-turn!
                     (fn [ok? reply err trace]
                       (let [rfxs (rt-adapter/step-atom-in!
@@ -4818,9 +4810,8 @@
                         (.on proc "error" #(settle! (fn [] (finish-turn! false nil :mealy-spawn-failed {:detail (.-message %)}))))
                         (.on proc "close" #(settle! (fn [] (if (zero? (or % 0))
                                                              (finish-turn! true (:out @proc-st) nil {:harness harness :model model :exit-code 0})
-                                                             (finish-turn! false nil :mealy-turn-failed {:exit-code % :stderr (:err @proc-st)}))))))))))
-
-              nil)))]
+                                                             (finish-turn! false nil :mealy-turn-failed {:exit-code % :stderr (:err @proc-st)})))))))))))}
+           {:on-diagnose! emit-stderr-diagnose!}))]
     (exec-fx! init-fxs)
     identity))
 
@@ -4882,7 +4873,7 @@
                                      (try (.unlinkSync node-fs fp) (+ acc sz) (catch :default _ acc))))
                                  0 orphans)]
                   (when (seq orphans)
-                    (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-orphan-tmp-cleaned] (fnil + 0) (count orphans))
+                    (swap! light-runtime-telemetry-atom fx/record-diag :state-orphan-tmp-cleaned (count orphans))
                     (emit-json-line! {"event" "diagnose" "reason" "state-orphan-tmp-cleaned"
                                       "count" (count orphans) "reclaimed_bytes" reclaimed}
                                      events-out)))
@@ -5258,10 +5249,12 @@
                                       state-atom
                                       #(let [p (hub-msg/plan-keybox-boot-hydration % {:now-ms (.now js/Date)})]
                                          [(:state p) (:effects p)]))]
-                            (doseq [eff effs]
-                              (when (= :http/fetch-keybox-bundle (:op eff))
+                            (kernel-exec/exec-effects!
+                             (filterv #(= :http/fetch-keybox-bundle (:op %)) effs)
+                             {:http/fetch-keybox-bundle
+                              (fn [eff]
                                 (try (fetch-keybox-bundle-node! eff identity state-atom state-file event-out effective-relay-url)
-                                     (catch :default _ nil))))))
+                                     (catch :default _ nil)))})))
                         (let [since-mseq (cursor runtime-atom [:control :since-mseq])
                               since-bseq (cursor runtime-atom [:control :since-bseq])
                               polling? (cursor runtime-atom [:control :polling?])

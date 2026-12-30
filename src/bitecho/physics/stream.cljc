@@ -6,6 +6,7 @@
      compute strictly over BIP-B padded outer wire lengths, never unpadded plaintext length."
   (:require [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.schema :as schema]))
 
 (def aead-frame-overhead-bytes
@@ -82,8 +83,8 @@
         (cond
           (or (nil? cur) (not= :open (:phase cur)))
           (let [st' (-> state
-                        (update-in [:diagnostics :dropped] (fnil inc 0))
-                        (update-in [:diagnostics :stream-not-open] (fnil inc 0)))]
+                        (fx/record-diag :dropped)
+                        (fx/record-diag :stream-not-open))]
             {:ok? false
              :error :stream-not-open
              :padded-wire-bytes 0
@@ -92,8 +93,8 @@
 
           (or (not (integer? generation)) (not= ev-gen cur-gen))
           (let [st' (-> state
-                        (update-in [:diagnostics :dropped] (fnil inc 0))
-                        (update-in [:diagnostics :stale-generation-ignored] (fnil inc 0)))]
+                        (fx/record-diag :dropped)
+                        (fx/record-diag :stale-generation-ignored))]
             {:ok? false
              :error :stale-generation-ignored
              :padded-wire-bytes 0
@@ -110,8 +111,8 @@
             (if-not (:ok? m)
               (let [err (:error m)
                     st' (-> state
-                            (update-in [:diagnostics :dropped] (fnil inc 0))
-                            (update-in [:diagnostics err] (fnil inc 0)))]
+                            (fx/record-diag :dropped)
+                            (fx/record-diag err))]
                 {:ok? false
                  :error err
                  :padded-wire-bytes 0
@@ -145,8 +146,8 @@
 
           (or (not (integer? generation)) (not= ev-gen cur-gen))
           (let [st' (-> state
-                        (update-in [:diagnostics :dropped] (fnil inc 0))
-                        (update-in [:diagnostics :stale-generation-ignored] (fnil inc 0)))]
+                        (fx/record-diag :dropped)
+                        (fx/record-diag :stale-generation-ignored))]
             {:ok? false
              :error :stale-generation-ignored
              :state st'

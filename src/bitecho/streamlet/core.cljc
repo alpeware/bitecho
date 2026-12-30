@@ -9,6 +9,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -628,7 +629,7 @@
         (if (and prev-b-hash (not= prev-b-hash b-hash))
           ;; JEP-01: Reject Byzantine vote equivocation fail-closed
           (-> state
-              (update-in [:diagnostics :vote-equivocations] (fnil inc 0))
+              (fx/record-diag :vote-equivocations)
               (update :equivocated-voters (fnil conj #{}) pubkey-hex))
           (let [current-votes (get-in state [:block-votes b-hash] #{})
                 new-votes (conj current-votes pubkey-hex)
@@ -1509,7 +1510,7 @@
                                                           (assoc-in [:block-depths (:parent-hash block)] parent-depth)
                                                           (assoc-in [:block-depths b-hash] block-depth))
                                                 (pos? prior-max)
-                                                (update-in [:diagnostics :ancestor-sync-reanchored] (fnil inc 0))))
+                                                (fx/record-diag :ancestor-sync-reanchored)))
                                             (assoc-in s-with-depth [:block-depths b-hash] 1)))
                                         s-with-depth)]
                        (-> s-anchored
@@ -1647,7 +1648,7 @@
                 :epoch curr-ep
                 :elapsed-ms elapsed
                 :min-dwell-ms min-dwell}
-          state' (update-in state [:diagnostics :tick-suppressed-epoch-already-advanced] (fnil inc 0))]
+          state' (fx/record-diag state :tick-suppressed-epoch-already-advanced)]
       {:state (prune-streamlet-state state') :commands [diag]})
     (let [new-epoch (inc (get state :epoch 0))
           state (-> state
@@ -1802,7 +1803,7 @@
             st' (-> state
                     (advance-epoch quorum-epoch now-ms)
                     (assoc :epoch-catchup-witnesses {})
-                    (update-in [:diagnostics :quorum-epoch-catchup] (fnil inc 0)))]
+                    (fx/record-diag :quorum-epoch-catchup))]
         {:jump-to-epoch (long quorum-epoch)
          :state st'
          :diagnose diag})
@@ -1815,7 +1816,7 @@
                   :threshold threshold}
             st' (-> state
                     (assoc :epoch-catchup-witnesses above-horizon)
-                    (update-in [:diagnostics reason-on-drop] (fnil inc 0)))]
+                    (fx/record-diag reason-on-drop))]
         {:jump-to-epoch nil
          :state st'
          :diagnose diag}))))

@@ -19,6 +19,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -155,7 +156,7 @@
                          (update :unpinned-bytes #(max 0 (- (long (or % 0)) sz)))
                          (cond-> was-hot?
                            (update :hot-bytes #(max 0 (- (long (or % 0)) sz))))
-                         (update-in [:diagnostics :evicted-unpinned] inc0))))
+                         (fx/record-diag :evicted-unpinned))))
             st))))))
 
 (defn evict-hot-lru
@@ -204,8 +205,8 @@
                             (update :hot-bytes #(max 0 (- (long (or % 0)) sz)))
                             (cond-> was-app-pinned?
                               (update :pinned-app-bytes #(max 0 (- (long (or % 0)) sz))))
-                            (update-in [:diagnostics :evicted-hot] inc0)
-                            (update-in [:diagnostics :blob-hot-evicted] inc0))
+                            (fx/record-diag :evicted-hot)
+                            (fx/record-diag :blob-hot-evicted))
                         (conj effs diag)))
                [st effs]))))))))
 
@@ -237,7 +238,7 @@
                      (update :hot-bytes #(max 0 (- (long (or % 0)) sz)))
                      (cond-> was-app-pinned?
                        (update :pinned-app-bytes #(max 0 (- (long (or % 0)) sz))))
-                     (update-in [:diagnostics :blob-demoted-cold] inc0))]
+                     (fx/record-diag :blob-demoted-cold))]
          {:demoted? true :cid cid :freed-bytes sz :store st'})))))
 
 (defn put-blob
@@ -252,7 +253,7 @@
          media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
      (if (or (not (string? raw-cid)) (str/blank? raw-cid) (not (bytes? bs)))
        (let [diag {:fx/type :fx/diagnose :reason :malformed-blob}
-             st' (update-in store [:diagnostics :cid-mismatch] inc0)]
+             st' (fx/record-diag store :cid-mismatch)]
          {:ok? false :error :malformed-blob :store st' :effects [diag]})
        (let [norm-cid (str/lower-case (str/trim raw-cid))
              actual-cid (compute-cid bs)]
@@ -261,7 +262,7 @@
                        :reason :blob-cid-mismatch
                        :expected norm-cid
                        :actual actual-cid}
-                 st' (update-in store [:diagnostics :cid-mismatch] inc0)]
+                 st' (fx/record-diag store :cid-mismatch)]
              {:ok? false :error :blob-cid-mismatch :store st' :effects [diag]})
            (let [existing (get-in store [:entries norm-cid])
                  sz (fressian/count-bytes bs)
@@ -331,7 +332,7 @@
                                    (update :committed-bytes #(max 0 (+ (long (or % 0)) delta-sz)))
                                    (cond-> (zero? pins)
                                      (update :unpinned-bytes #(max 0 (+ (long (or % 0)) delta-sz))))
-                                   (update-in [:diagnostics :blob-stored-cold] inc0))
+                                   (fx/record-diag :blob-stored-cold))
                            st2 (evict-unpinned-lru st1 norm-cid)]
                        {:ok? true :cid norm-cid :store st2 :effects [diag]}))
                    (let [entry {:cid norm-cid
@@ -378,7 +379,7 @@
                     :size sz
                     :pinned-app-bytes curr-app
                     :max-pinned-app-bytes max-app}
-              st' (update-in store [:diagnostics :pinned-app-cap-exceeded] inc0)]
+              st' (fx/record-diag store :pinned-app-cap-exceeded)]
           {:ok? false :error :pinned-app-cap-exceeded :cid norm-cid :store st' :effects [diag]})
 
         :else
@@ -468,7 +469,7 @@
                           :cid norm-cid
                           :pinned? pinned?}
                    (:subnet opts) (assoc :subnet (:subnet opts)))
-             st' (update-in store [:diagnostics :cache-misses] inc0)]
+             st' (fx/record-diag store :cache-misses)]
          {:hit? false
           :blob nil
           :store st'

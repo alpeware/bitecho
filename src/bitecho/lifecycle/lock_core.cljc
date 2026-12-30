@@ -7,7 +7,8 @@
       for Node.js Light, JVM Light, and Full Node shells.
    2. Two-phase Browser `navigator.locks` + `BroadcastChannel` multi-tab leader election
       and automatic leader handoff."
-  (:require [bitecho.errors.core :as errors]))
+  (:require [bitecho.errors.core :as errors]
+            [bitecho.fx :as fx]))
 
 (def default-max-reclaim-retries
   "Maximum bounded stale-lock reclaim retries to prevent livelock under concurrent startup races."
@@ -66,7 +67,7 @@
                 (assoc :role :rejected
                        :holder-pid existing-pid
                        :last-error "duplicate-instance")
-                (update-in [:diagnostics :duplicate-serve-instance-rejected] (fnil inc 0)))]
+                (fx/record-diag :duplicate-serve-instance-rejected))]
     [st' [diag {:fx/type :fx/emit :op :reject-duplicate :error err}]]))
 
 (defn transition-lock
@@ -81,8 +82,8 @@
         stale? (and (some? ev-gen) (< (long ev-gen) cur-gen))]
     (if stale?
       (let [st' (-> st
-                    (update-in [:diagnostics :stale-lock-callback] (fnil inc 0))
-                    (update-in [:diagnostics :ignored-stale] (fnil inc 0)))
+                    (fx/record-diag :stale-lock-callback)
+                    (fx/record-diag :ignored-stale))
             diag {:fx/type :fx/diagnose
                   :reason :stale-lock-callback
                   :event-type ev-type
@@ -139,7 +140,7 @@
                              :stale-pid stale-pid
                              :last-error nil
                              :reclaim-retries 0)
-                      (update-in [:diagnostics :stale-serve-lock-reclaimed] (fnil inc 0)))
+                      (fx/record-diag :stale-serve-lock-reclaimed))
               diag {:fx/type :fx/diagnose
                     :reason :stale-serve-lock-reclaimed
                     :stale-pid stale-pid
@@ -149,7 +150,7 @@
         :stale-reclaim-race
         (let [retries (long (or (:reclaim-retries st) 0))
               max-r (long (or (:max-reclaim-retries st) default-max-reclaim-retries))
-              st-counted (update-in st [:diagnostics :stale-serve-lock-race] (fnil inc 0))]
+              st-counted (fx/record-diag st :stale-serve-lock-race)]
           (if (< retries max-r)
             (let [next-retry (inc retries)
                   st' (assoc st-counted :reclaim-retries next-retry)
@@ -193,7 +194,7 @@
                                  :generation next-gen
                                  :leader-tab-id (:self-id st)
                                  :last-error nil)
-                    handoff? (update-in [:diagnostics :browser-tab-leader-handoff] (fnil inc 0)))
+                    handoff? (fx/record-diag :browser-tab-leader-handoff))
               effs (cond-> []
                      handoff? (conj {:fx/type :fx/diagnose
                                      :reason :browser-tab-leader-handoff
@@ -212,7 +213,7 @@
                       (assoc :role :single
                              :leader-tab-id (:self-id st)
                              :last-error nil)
-                      (update-in [:diagnostics :web-locks-unavailable] (fnil inc 0)))
+                      (fx/record-diag :web-locks-unavailable))
               diag {:fx/type :fx/diagnose
                     :reason :web-locks-unavailable
                     :lock-id (:lock-id st')}]
@@ -245,7 +246,7 @@
             [st' []]))
 
         ;; Unknown event -> zero silent failures (Rule 5)
-        (let [st' (update-in st [:diagnostics :ignored-stale] (fnil inc 0))
+        (let [st' (fx/record-diag st :ignored-stale)
               diag {:fx/type :fx/diagnose
                     :reason :unknown-lock-event
                     :event-type ev-type

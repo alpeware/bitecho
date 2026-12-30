@@ -142,7 +142,7 @@
   (let [cur-gen (schema/long0 (:policy-generation defense-state))
         req-gen (schema/long0 generation)]
     (if (< req-gen cur-gen)
-      [(update-in defense-state [:diagnostics :stale-defense-policy-ignored] inc0)
+      [(fx/record-diag defense-state :stale-defense-policy-ignored)
        [{:fx/type :fx/diagnose
          :reason :stale-defense-policy-ignored
          :generation req-gen
@@ -579,7 +579,7 @@
                     (assoc :global-relay-window-start-ms (if reset-win? now-ms win-start)
                            :global-relay-bytes-in-window bytes-so-far)
                     (inc-ctr :relay-pressure-shed)
-                    (update-in [:diagnostics :relay-pressure-shed] inc0))
+                    (fx/record-diag :relay-pressure-shed))
             diag {:fx/type :fx/diagnose
                   :reason :relay-pressure-shed
                   :traffic-class effective-class
@@ -1539,7 +1539,7 @@
                            :pressure-backoff-ms next-backoff)
               changed?
               (-> (inc-ctr :pressure-transitions)
-                  (update-in [:diagnostics :defense-pressure-transition] inc0)))
+                  (fx/record-diag :defense-pressure-transition)))
         effects (if changed?
                   [{:fx/type :fx/diagnose
                     :reason :defense-pressure-transition
@@ -1576,7 +1576,7 @@
             secret (when (and (string? raw-secret) (not (str/blank? raw-secret))) raw-secret)
             win (long (:pre-auth-cookie-window-ms policy default-pre-auth-cookie-window-ms))]
         (if-not secret
-          (let [st' (cond-> (update-in defense-state [:diagnostics :missing-cookie-secret] inc0)
+          (let [st' (cond-> (fx/record-diag defense-state :missing-cookie-secret)
                       enforce? (inc-ctr :pre-auth-rejected))]
             [st'
              (cond-> {:action (if enforce? :drop :allow)
@@ -1598,7 +1598,7 @@
                   counter-k (if (and enforce? supplied?) :pre-auth-rejected :pre-auth-challenged)
                   st' (-> defense-state
                           (update-in [:counters counter-k] inc0)
-                          (update-in [:diagnostics reason] inc0))]
+                          (fx/record-diag reason))]
               [st'
                (cond-> {:action (if enforce? :challenge :allow)
                         :cookie fresh

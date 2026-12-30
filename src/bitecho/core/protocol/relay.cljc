@@ -18,6 +18,7 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
@@ -27,7 +28,7 @@
 (def ^:private inc0 (fnil inc 0))
 
 (defn- bump-relay-diag
-  ([st k] (update-in st [:diagnostics k] inc0))
+  ([st k] (fx/record-diag st k))
   ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
 (def ^:private v0-pubkey-hex-pattern
   (re-pattern (str "^(?:" principal/ed25519-spki-prefix-hex ")?[0-9a-f]{64}$")))
@@ -2036,7 +2037,7 @@
                                denied-bcast-count
                                (count explicit-denied-subs))
                 watermark-reset? (or reset-seq? reset-bseq?)
-                new-st (cond-> (update-in state-with-nonce [:diagnostics :polled] inc0)
+                new-st (cond-> (fx/record-diag state-with-nonce :polled)
                          watermark-reset?
                          (bump-relay-diag :watermark-reset)
                          (pos? denied-count)

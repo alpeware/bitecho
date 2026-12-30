@@ -637,7 +637,8 @@
   [state new-genesis-cid]
   (let [new-cid (executor/normalize-cid64 new-genesis-cid)
         stored-cid (when (map? state) (executor/normalize-cid64 (:network-genesis-cid state)))
-        noop {:state state :cleared? false :recorded? false :effects [] :stdout-events []}]
+        noop (merge (hub-common/native->compat (hub-common/hub-fx state {}))
+                    {:cleared? false :recorded? false :effects []})]
     (cond
       (or (not (map? state)) (nil? new-cid) (= stored-cid new-cid))
       noop
@@ -652,7 +653,7 @@
             st' (-> (hub-common/clear-stale-chain-cache-fields state 0)
                     (assoc :network-genesis-cid new-cid
                            :prev-network-genesis-cid stored-cid)
-                    (update-in [:diagnostics :genesis-cid-cache-cleared] (fnil inc 0)))
+                    (hub-common/bump-diag :genesis-cid-cache-cleared))
             evicted-sd (- (long (get-in st' [:diagnostics :spend-dacs-cleared-on-generation-reset] 0))
                           (long (get-in state [:diagnostics :spend-dacs-cleared-on-generation-reset] 0)))
             diag {:fx/type :fx/diagnose :reason :genesis-cid-cache-cleared
@@ -662,11 +663,13 @@
                       {:fx/type :fx/diagnose
                        :reason :spend-dacs-cleared-on-generation-reset
                        :cleared-count evicted-sd})]
-        {:state st' :cleared? true :recorded? false
-         :prev-genesis-cid stored-cid :new-genesis-cid new-cid
-         :prev-finalized-epoch prev-fin
-         :effects (cond-> [diag] sd-diag (conj sd-diag))
-         :stdout-events [{"event" "genesis-cid-cache-cleared"
-                          "prev_genesis_cid" stored-cid
-                          "new_genesis_cid" new-cid
-                          "prev_finalized_epoch" prev-fin}]}))))
+        (merge (hub-common/native->compat
+                (hub-common/hub-fx st'
+                                   {:stdout [{"event" "genesis-cid-cache-cleared"
+                                              "prev_genesis_cid" stored-cid
+                                              "new_genesis_cid" new-cid
+                                              "prev_finalized_epoch" prev-fin}]
+                                    :extra (cond-> [diag] sd-diag (conj sd-diag))}))
+               {:cleared? true :recorded? false
+                :prev-genesis-cid stored-cid :new-genesis-cid new-cid
+                :prev-finalized-epoch prev-fin})))))

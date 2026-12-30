@@ -58,6 +58,22 @@
     :error reason
     :diagnose (merge {:fx/type :fx/diagnose :reason reason} detail)}))
 
+(defn record-diag
+  "Single canonical pure diagnostic-counter helper (`BIP-068 Wave 2B`, Rule 5).
+   Increments `[:diagnostics k]` by `delta` (default 1) and optionally merges
+   `extra-fields` into `:diagnostics`."
+  ([state k]
+   (record-diag state k 1 nil))
+  ([state k delta]
+   (record-diag state k delta nil))
+  ([state k delta extra-fields]
+   (let [d0 (or (:diagnostics state) {})
+         d1 (if (some? k)
+              (assoc d0 k (+ (long (or (get d0 k) 0)) (long delta)))
+              d0)
+         d2 (if (map? extra-fields) (merge d1 extra-fields) d1)]
+     (assoc state :diagnostics d2))))
+
 (defn partition-effects
   "Partitions a sequence of effect maps into `{:valid [...] :invalid [...]}`."
   [effects]

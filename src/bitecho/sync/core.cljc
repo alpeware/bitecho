@@ -2,7 +2,8 @@
   "Uniform Periodic Sync & F-EPOCH-1 Loud-Stall Contract (BIP-022 Stage B, Row 5; Rules 2, 4, 5).
    Single pure generation-tagged `.cljc` reducer shared identically across Browser, Node.js Light,
    and JVM Light shells."
-  (:require [bitecho.observability.core :as obs]
+  (:require [bitecho.fx :as fx]
+            [bitecho.observability.core :as obs]
             [clojure.string :as str]))
 
 (def default-sync-interval-ms
@@ -91,10 +92,10 @@
                         (assoc :in-flight? false :active-fetch-gen nil :last-advanced-ms anchor-ms
                                :stalled? stalled? :stall-started-ms stall-start
                                :stall-duration-ms frozen-ms :last-error err)
-                        (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
-              extra-diag-k (update-in [:diagnostics extra-diag-k] (fnil inc 0))
-              stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
-                           (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
+                        (fx/record-diag :auto-sync-failed))
+              extra-diag-k (fx/record-diag extra-diag-k)
+              stalled? (-> (fx/record-diag :auto-sync-stalled)
+                           (fx/record-diag :finalized-epoch-stalled)))
         diag (cond-> {:fx/type :fx/diagnose :reason reason :generation cur-gen}
                (= reason :auto-sync-failed) (assoc :error err))
         stall-diag (when stalled?
@@ -119,8 +120,8 @@
                     (< (long ev-gen) cur-gen))]
     (if stale?
       (let [st' (-> st
-                    (update-in [:diagnostics :stale-auto-sync-callback] (fnil inc 0))
-                    (update-in [:diagnostics :ignored-stale] (fnil inc 0)))
+                    (fx/record-diag :stale-auto-sync-callback)
+                    (fx/record-diag :ignored-stale))
             diag {:fx/type :fx/diagnose
                   :reason :stale-auto-sync-callback
                   :event-type ev-type
@@ -156,7 +157,7 @@
                       :generation cur-gen}]]
 
             (:in-flight? st-vis)
-            (let [st' (update-in st-vis [:diagnostics :auto-sync-tick-skipped-in-flight] (fnil inc 0))
+            (let [st' (fx/record-diag st-vis :auto-sync-tick-skipped-in-flight)
                   diag {:fx/type :fx/diagnose
                         :reason :auto-sync-tick-skipped-in-flight
                         :generation cur-gen}]
@@ -237,8 +238,8 @@
                                      :stall-started-ms stall-start
                                      :stall-duration-ms frozen-ms
                                      :last-error "auto-sync-stalled")
-                              (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
-                              (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0)))
+                              (fx/record-diag :auto-sync-stalled)
+                              (fx/record-diag :finalized-epoch-stalled))
                       ev (build-auto-sync-event {:ok? false
                                                  :synced? false
                                                  :stalled? true
@@ -358,7 +359,7 @@
           [st' [{:fx/type :fx/timer :op :cancel-timer :generation next-gen}]])
 
         ;; Unknown event -> zero silent failures (Rule 5)
-        (let [st' (update-in st [:diagnostics :ignored-stale] (fnil inc 0))
+        (let [st' (fx/record-diag st :ignored-stale)
               diag {:fx/type :fx/diagnose
                     :reason :unknown-sync-event
                     :event-type ev-type

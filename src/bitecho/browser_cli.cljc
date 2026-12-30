@@ -249,38 +249,29 @@
    - `privkey-bytes`: signing private key bytes (or nil if hardware-locked)
    Returns `{:ok? bool :verb str :response map :state updated-state :net-envelopes vec :p2p-dial map-or-nil :effects vec}`."
   [state verb-or-cmd params privkey-bytes]
-  (let [norm (normalize-cli-invocation verb-or-cmd params)]
+  (let [norm (normalize-cli-invocation verb-or-cmd params)
+        wrap (fn [st resp opts]
+               (merge (hub-common/native->compat
+                       (hub-common/hub-fx st {:reply resp
+                                              :envelopes (:envelopes opts)
+                                              :stdout (:stdout opts)
+                                              :extra (:effects opts)}))
+                      {:effects (vec (or (:effects opts) []))}
+                      (dissoc opts :envelopes :stdout :effects)))]
     (if-not (:ok? norm)
-      {:ok? false
-       :error (:error norm)
-       :verb (:verb norm)
-       :state state
-       :response (:response norm)
-       :net-envelopes []
-       :stdout-events []
-       :effects (if (:diagnose norm) [(:diagnose norm)] [])}
+      (wrap state (:response norm)
+            {:ok? false :error (:error norm) :verb (:verb norm)
+             :effects (if (:diagnose norm) [(:diagnose norm)] [])})
       (let [verb (:verb norm)
             cmd-map (:cmd-map norm)]
         (cond
           (or (cli/help-requested? cmd-map)
               (cli/help-requested? params))
-          {:ok? true
-           :verb verb
-           :state state
-           :response (build-browser-help verb)
-           :net-envelopes []
-           :stdout-events []
-           :effects []}
+          (wrap state (build-browser-help verb) {:ok? true :verb verb})
 
           (= verb "help")
-          (let [target-verb (or (get cmd-map "verb") (get cmd-map "topic"))]
-            {:ok? true
-             :verb "help"
-             :state state
-             :response (build-browser-help target-verb)
-             :net-envelopes []
-             :stdout-events []
-             :effects []})
+          (wrap state (build-browser-help (or (get cmd-map "verb") (get cmd-map "topic")))
+                {:ok? true :verb "help"})
 
           :else
           (let [has-light? (map? (:light-state state))
@@ -324,15 +315,14 @@
                                     (assoc :light-state next-light)
                                     (assoc :sessions (:sessions next-light)))
                                 next-light)]
-            {:ok? (boolean (get enriched-resp "ok" true))
-             :verb verb
-             :cmd (get cmd-map "cmd")
-             :state updated-state
-             :response enriched-resp
-             :net-envelopes (vec (or (:net-envelopes res) []))
-             :p2p-dial (:p2p-dial res)
-             :stdout-events (vec (or (:stdout-events res) []))
-             :effects (vec (or (:effects res) []))}))))))
+            (wrap updated-state enriched-resp
+                  {:ok? (boolean (get enriched-resp "ok" true))
+                   :verb verb
+                   :cmd (get cmd-map "cmd")
+                   :envelopes (vec (or (:net-envelopes res) []))
+                   :p2p-dial (:p2p-dial res)
+                   :stdout (vec (or (:stdout-events res) []))
+                   :effects (vec (or (:effects res) []))})))))))
 
 ;; =============================================================================
 ;; 4. Petname / Rolodex Metadata (D40.4, BIP-016 Aligned, Pure Sans-IO)

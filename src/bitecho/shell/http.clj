@@ -24,6 +24,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.identity :as identity]
@@ -1239,7 +1240,7 @@
 
 (defn- inc-relay-diag!
   [relay-atom k]
-  (when relay-atom (swap! relay-atom update-in [:diagnostics k] inc0)))
+  (when relay-atom (swap! relay-atom fx/record-diag k)))
 
 (defn forward-upstream-validator-http!
   "BUG-OFFER-CONSENSUS-BURN (L1): Forwards signed `:wire-bytes` to each upstream

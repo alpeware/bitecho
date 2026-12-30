@@ -26,6 +26,8 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
@@ -197,7 +199,7 @@
                                   :current-gen curr-gen
                                   :event-gen event-gen})
             new-conn (cond-> (-> conn
-                                 (update-in [:diagnostics :ignored-stale] inc0)
+                                 (fx/record-diag :ignored-stale)
                                  (record-conn-diagnostic-event
                                   {:fx/type :fx/diagnose
                                    :kind :ignored-stale
@@ -360,7 +362,7 @@
           (if-not (= (:phase conn) :open)
             ;; Rule 5: Dropped send when connection is not open
             (let [new-conn (-> conn
-                               (update-in [:diagnostics :dropped] inc0)
+                               (fx/record-diag :dropped)
                                (assoc-in [:diagnostics :last-error] "connection-not-open")
                                (record-conn-diagnostic-event
                                 {:fx/type :fx/diagnose
@@ -392,7 +394,7 @@
             (not= (:phase conn) :open)
             ;; Dropped: message received while not open
             (let [new-conn (-> conn
-                               (update-in [:diagnostics :dropped] inc0)
+                               (fx/record-diag :dropped)
                                (assoc-in [:diagnostics :last-error] "message-received-when-not-open")
                                (record-conn-diagnostic-event
                                 {:fx/type :fx/diagnose
@@ -412,7 +414,7 @@
             (not fmt-supported?)
             ;; Rule 5: Unsupported wire format dropped with counted diagnostic
             (let [new-conn (-> conn
-                               (update-in [:diagnostics :unsupported-format-dropped] inc0)
+                               (fx/record-diag :unsupported-format-dropped)
                                (assoc-in [:diagnostics :last-error] "unsupported-wire-format")
                                (record-conn-diagnostic-event
                                 {:fx/type :fx/diagnose
@@ -434,7 +436,7 @@
             ;; Valid incoming message. Record background throttle if hidden.
             (let [hidden? (= (:visibility-state conn) "hidden")
                   new-conn (if hidden?
-                             (update-in conn [:diagnostics :background-throttled-events] inc0)
+                             (fx/record-diag conn :background-throttled-events)
                              conn)
                   effects [{:type :deliver-message
                             :generation curr-gen
@@ -464,7 +466,7 @@
                                (assoc :phase next-phase)
                                (cond-> terminal? (assoc :channel nil :transport nil))
                                (assoc-in [:diagnostics :phase] next-phase)
-                               (update-in [:diagnostics :ice-disconnects] inc0)
+                               (fx/record-diag :ice-disconnects)
                                (assoc-in [:diagnostics :last-error] (name kind))
                                (record-conn-diagnostic-event
                                 {:fx/type :fx/diagnose
@@ -495,7 +497,7 @@
                   new-conn (-> base-conn
                                (assoc :phase restored-phase)
                                (assoc-in [:diagnostics :phase] restored-phase)
-                               (update-in [:diagnostics :ice-reconnects] inc0)
+                               (fx/record-diag :ice-reconnects)
                                (assoc-in [:diagnostics :last-error] nil)
                                (record-conn-diagnostic-event
                                 {:fx/type :fx/diagnose
@@ -592,7 +594,7 @@
 
         ;; Fallback for unhandled events: count drop, emit diagnose
         (let [new-conn (-> conn
-                           (update-in [:diagnostics :dropped] inc0)
+                           (fx/record-diag :dropped)
                            (assoc-in [:diagnostics :last-error] "unknown-event")
                            (record-conn-diagnostic-event
                             {:fx/type :fx/diagnose
@@ -1747,7 +1749,7 @@
               (fn [st]
                 (if (contains? st :light-state)
                   (update-in st [:light-state :diagnostics reason] inc0)
-                  (update-in st [:diagnostics reason] inc0))))))))
+                  (fx/record-diag st reason))))))))
 
 #?(:cljs
    (defn- idb-has-store?
@@ -2131,8 +2133,7 @@
                          (assoc-in [:p2p-dial-conns peer-pk] next-conn)))
                    effs])))))]
      (when effect-handler-fn
-       (doseq [eff effects]
-         (effect-handler-fn eff)))
+       (kernel-exec/exec-effects! effects {} {:default-handler effect-handler-fn}))
      effects)))
 
 (defn cleanup-p2p-dial-conn!
@@ -2716,7 +2717,7 @@
     (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
       [(-> st
            (update :ignored-stale inc0)
-           (update-in [:diagnostics :stale-auto-sync-callback] inc0))
+           (fx/record-diag :stale-auto-sync-callback))
        [{:fx/type :fx/diagnose
          :reason :stale-auto-sync-callback
          :event-generation (long ev-gen)
@@ -2761,7 +2762,7 @@
         :timeout
         [(-> st
              (assoc :auto-sync-in-flight? false :last-error "auto-sync-timeout")
-             (update-in [:diagnostics :auto-sync-timeout] inc0))
+             (fx/record-diag :auto-sync-timeout))
          [{:fx/type :fx/diagnose
            :reason :auto-sync-timeout
            :generation cur-gen}]]
@@ -2899,18 +2900,20 @@
    Executes a parsed CLI command against browser node state and returns:
    {:ok? bool :state updated-state :response map :net-envelopes vector :verb str}."
   [state cmd-or-args privkey-bytes]
-  (let [{:keys [ok? error verb opts cmd-map]} (cli/parse-cli-command cmd-or-args)]
+  (let [{:keys [ok? error verb opts cmd-map]} (cli/parse-cli-command cmd-or-args)
+        wrap (fn [st resp extra]
+               (merge (hub-common/native->compat
+                       (hub-common/hub-fx st {:reply resp
+                                              :envelopes (:envelopes extra)
+                                              :stdout (:stdout extra)
+                                              :extra (:effects extra)}))
+                      (dissoc extra :envelopes :stdout :effects)))]
     (if-not ok?
-      {:ok? false
-       :error error
-       :verb verb
-       :state state
-       :response {"ok" false "error" (name (or error :invalid-verb))}
-       :net-envelopes []
-       :stdout-events []}
+      (wrap state {"ok" false "error" (name (or error :invalid-verb))}
+            {:ok? false :error error :verb verb})
       (if (or (cli/help-requested? opts) (cli/help-requested? cmd-map))
-        {:ok? true :state state :verb verb :response (assoc (cli/public-help-payload) "verb" verb)
-         :net-envelopes [] :stdout-events [] :cache-effects []}
+        (wrap state (assoc (cli/public-help-payload) "verb" verb)
+              {:ok? true :verb verb :cache-effects []})
         (let [has-light-state? (map? (:light-state state))
               base-target (if has-light-state? (:light-state state) state)
               liveness-target (if (and has-light-state? (= "status" verb))
@@ -2937,10 +2940,11 @@
               next-light (if (= "status" verb)
                            (cond-> base-target legacy-cnt (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
                            (:state res))]
-          {:ok? (boolean (get response "ok" true)) :state (if has-light-state? (assoc state :light-state next-light) next-light)
-           :verb verb :cmd (get cmd-map "cmd") :response response :p2p-dial p2p-dial
-           :net-envelopes (or net-envelopes []) :stdout-events (or stdout-events [])
-           :cache-effects (or cache-effects []) :effects (vec (or effects []))})))))
+          (wrap (if has-light-state? (assoc state :light-state next-light) next-light)
+                response
+                {:ok? (boolean (get response "ok" true)) :verb verb :cmd (get cmd-map "cmd")
+                 :p2p-dial p2p-dial :envelopes (or net-envelopes []) :stdout (or stdout-events [])
+                 :cache-effects (or cache-effects []) :effects (vec (or effects []))}))))))
 
 (defn- parse-semver-tuple
   [v]
@@ -2989,7 +2993,7 @@
                            :local-version (str local-version)
                            :remote-version (str remote-ver)}
                     cid-stale? (assoc :local-cid local-cid :remote-cid remote-cid))
-             st' (update-in st [:diagnostics :stale-browser-bundle] inc0)]
+             st' (fx/record-diag st :stale-browser-bundle)]
          {:ok? false
           :fresh? false
           :local-version (str local-version)
@@ -3495,7 +3499,7 @@
         sid (:session-id event)
         ev-gen (:generation event)
         stale-drop (fn [prev]
-                     [(update-in st0 [:diagnostics :ignored-stale] inc0)
+                     [(fx/record-diag st0 :ignored-stale)
                       [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]])]
     (case ev-type
       :p2p-open
@@ -3571,7 +3575,7 @@
             (let [eff-sid (or sid (:session-id prev))]
               [(-> st0
                    (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
-                   (update-in [:diagnostics :ice-failovers] inc0))
+                   (fx/record-diag :ice-failovers))
                [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
                 {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
                 {:fx/type :fx/diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
@@ -3610,7 +3614,7 @@
                  unacked?
                  [(-> acc-st
                       (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
-                      (update-in [:diagnostics :asymmetric-stall-failovers] inc0))
+                      (fx/record-diag :asymmetric-stall-failovers))
                   (into acc-effs
                         [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
                          {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
@@ -3619,7 +3623,7 @@
                  ice-timed-out?
                  [(-> acc-st
                       (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
-                      (update-in [:diagnostics :ice-failovers] inc0))
+                      (fx/record-diag :ice-failovers))
                   (into acc-effs
                         [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
                          {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
@@ -3645,7 +3649,7 @@
            (if was-open?
              [(-> acc-st
                   (assoc-in [:peers pk] p')
-                  (update-in [:diagnostics :reconnect-teardowns] inc0))
+                  (fx/record-diag :reconnect-teardowns))
               (into acc-effs
                     [{:fx/type :fx/stream :op :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
                      {:fx/type :fx/stream :op :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
@@ -3796,60 +3800,45 @@
         [parsed-dom parsed-nick] (hub-identity/split-qualified-directory-name raw-nick raw-domain)
         norm-nick (when (hub-identity/valid-directory-path? parsed-nick)
                     (hub-identity/normalize-directory-path parsed-nick))
-        norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))]
+        norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
+        mk (fn [ok? st resp effs]
+             (assoc (hub-common/native->compat (hub-common/hub-fx st {:reply resp :extra effs}))
+                    :ok? ok? :effects effs))]
     (if-not (true? (:ok? outcome))
-      (let [st' (update-in light-state [:diagnostics :directory-lookup-http-failed] inc0)
+      (let [st' (fx/record-diag light-state :directory-lookup-http-failed)
             err (or (:error outcome) "directory-entry-not-found")]
-        {:ok? false
-         :state st'
-         :response (cond-> {"ok" false
-                            "error" (if (keyword? err) (name err) (str err))}
-                     (:status outcome) (assoc "http_status" (:status outcome)))
-         :effects [{:fx/type :fx/diagnose
-                    :reason :directory-lookup-http-failed
-                    :status (:status outcome)}]})
+        (mk false st'
+            (cond-> {"ok" false "error" (if (keyword? err) (name err) (str err))}
+              (:status outcome) (assoc "http_status" (:status outcome)))
+            [{:fx/type :fx/diagnose :reason :directory-lookup-http-failed :status (:status outcome)}]))
       (let [raw-desc (or (kget outcome :descriptor "descriptor") (when (string? (:body-text outcome))
                                                                    (let [parsed (hub-identity/parse-directory-descriptor-text (:body-text outcome))]
                                                                      (if (and (map? parsed) (kget parsed :descriptor "descriptor"))
                                                                        (kget parsed :descriptor "descriptor")
                                                                        parsed))))]
         (if-not (and (map? raw-desc) (seq raw-desc) norm-nick)
-          (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] inc0)]
-            {:ok? false
-             :state st'
-             :response {"ok" false
-                        "error" "directory-descriptor-invalid"
-                        "failure_type" "protocol-mismatch"}
-             :effects [{:fx/type :fx/diagnose
-                        :reason :directory-lookup-verify-failed}]})
+          (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
+              {"ok" false "error" "directory-descriptor-invalid" "failure_type" "protocol-mismatch"}
+              [{:fx/type :fx/diagnose :reason :directory-lookup-verify-failed}])
           (let [dir-pk (kget cmd-map "directory_pubkey" "directory-pubkey" :directory-pubkey :directory_pubkey)
-                verify-cmd (cond-> {"cmd" "directory-lookup"
-                                    "domain" norm-dom
-                                    "nickname" norm-nick
-                                    "descriptor" raw-desc}
-                             dir-pk
-                             (assoc "directory_pubkey" dir-pk))
+                verify-cmd (cond-> {"cmd" "directory-lookup" "domain" norm-dom
+                                    "nickname" norm-nick "descriptor" raw-desc}
+                             dir-pk (assoc "directory_pubkey" dir-pk))
                 v-res (hub-dispatch/handle-command light-state verify-cmd nil
                                                    {:ingress :internal
                                                     :generation (or (:shell-generation light-state)
                                                                     (kernel/current-generation light-state))})]
             (if (true? (get-in v-res [:response "ok"]))
-              {:ok? true
-               :state (:state v-res)
-               :response (cond-> (assoc (:response v-res)
-                                        "remote" true
-                                        "verified" true)
-                           (:url outcome) (assoc "source_url" (:url outcome)))
-               :effects []}
-              (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] inc0)]
-                {:ok? false
-                 :state st'
-                 :response (assoc (or (:response v-res) {})
-                                  "ok" false
-                                  "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
-                                  "failure_type" "protocol-mismatch")
-                 :effects [{:fx/type :fx/diagnose
-                            :reason :directory-lookup-verify-failed}]}))))))))
+              (mk true (:state v-res)
+                  (cond-> (assoc (:response v-res) "remote" true "verified" true)
+                    (:url outcome) (assoc "source_url" (:url outcome)))
+                  [])
+              (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
+                  (assoc (or (:response v-res) {})
+                         "ok" false
+                         "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
+                         "failure_type" "protocol-mismatch")
+                  [{:fx/type :fx/diagnose :reason :directory-lookup-verify-failed}]))))))))
 
 ;; =============================================================================
 ;; 12. PQC Live ML-DSA-65 Divergence Guard (FOLLOWUP-LUMEN0174-LIVE-KEY-DIVERGENCE-GUARD)

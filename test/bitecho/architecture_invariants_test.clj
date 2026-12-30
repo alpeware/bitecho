@@ -45,17 +45,19 @@
    (zero slack, monotonic — tightened in BIP-068 Wave 1:
    mutable-cells 243->167 [crypto-atoms 71->0, puzzle-ops alter-var-root 2->0,
    non-interop-set 10->8, defonce-dynamic 1->0];
-   BIP-068 Wave 2A: legacy-kind-maps 207->0, legacy-effect-shapes 422->215)."
+   BIP-068 Wave 2A: legacy-kind-maps 207->0, legacy-effect-shapes 422->215;
+   BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
+   diag-writes 734->512)."
   {:max-zero-caller-primitives 2
    :max-mutable-cells 167
-   :max-effect-executors-broad 72
-   :max-legacy-effect-shapes 215
+   :max-effect-executors-broad 10
+   :max-legacy-effect-shapes 31
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 239
    :max-re-export-aliases 363
-   :max-diag-writes 734
+   :max-diag-writes 512
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 0
    :max-pointer-table-writers 0
@@ -161,9 +163,6 @@
 
 (def ^:private raw-signing-fn-names
   #{"canonical-signing-bytes" "sign-canonical" "verify-canonical"})
-
-(def ^:private legacy-return-keys
-  #{:net-envelopes :stdout-events :response})
 
 (def ^:private write-ops
   #{'assoc 'assoc-in 'update 'update-in 'dissoc})
@@ -409,6 +408,20 @@
         has-kind? (not (contains? (get non-effect-domain-kind-allowlist path) kval))
         :else false))))
 
+(def ^:private always-legacy-return-keys
+  #{:net-envelopes :stdout-events})
+
+(def ^:private reducer-return-context-keys
+  #{:state :effects :net-envelopes :stdout-events})
+
+(defn- legacy-response-map?
+  "Returns true iff map literal `m` uses `:response` as a legacy reducer/effect return
+   map (rather than a canonical `:fx/*` effect or a non-effect wire/HTTP/RPC/CLI data struct)."
+  [m]
+  (and (contains? m :response)
+       (not (canonical-fx-type? (get m :fx/type)))
+       (boolean (some #(contains? m %) reducer-return-context-keys))))
+
 (defn scan-legacy-effect-shapes
   "Pure scanner counting legacy effect shapes in `forms`:
    - `:effect` in map literals or `assoc`/`assoc-in`
@@ -416,7 +429,7 @@
    - `:type :diagnose` in map literals or `assoc`
    - legacy/disguised `:kind <kw>` (or alias keys like `:event-kind`/`:effect-kind`)
      without canonical `:fx/type` (excluding audited non-effect domain value structs)
-   - `:net-envelopes` / `:stdout-events` / `:response` keys in map literals or `assoc`/`update`."
+   - `:net-envelopes` / `:stdout-events` anywhere, or `:response` in reducer/effect return maps."
   [path forms]
   (let [counts (volatile! {:effect-maps-and-assocs 0
                            :effect-destructures 0
@@ -440,9 +453,11 @@
              (vswap! counts update :legacy-type-diagnose inc))
            (when (legacy-kind-map? path x)
              (vswap! counts update :legacy-kind-maps inc))
-           (doseq [rk legacy-return-keys]
+           (doseq [rk always-legacy-return-keys]
              (when (contains? x rk)
-               (vswap! counts update :legacy-return-keys inc))))
+               (vswap! counts update :legacy-return-keys inc)))
+           (when (legacy-response-map? x)
+             (vswap! counts update :legacy-return-keys inc)))
          (when (seq? x)
            (let [hd (first x)]
              (when (= 'assoc hd)
@@ -461,11 +476,14 @@
                                        (or (contains? #{"diagnose" :diagnose} (get kv-map :type))
                                            (not (contains? (get non-effect-domain-kind-allowlist path) v))))))
                      (vswap! counts update :legacy-kind-maps inc))
-                   (when (legacy-return-keys k)
+                   (when (or (always-legacy-return-keys k)
+                             (and (= :response k)
+                                  (not canonical-assoc?)
+                                  (some #(contains? kv-map %) reducer-return-context-keys)))
                      (vswap! counts update :legacy-return-keys inc)))))
              (when (and (#{'assoc-in 'update 'update-in} hd)
-                        (some #(or (legacy-return-keys %)
-                                   (and (vector? %) (some legacy-return-keys %)))
+                        (some #(or (always-legacy-return-keys %)
+                                   (and (vector? %) (some always-legacy-return-keys %)))
                               (rest x)))
                (vswap! counts update :legacy-return-keys inc)))))))
     (let [m @counts]
@@ -538,34 +556,52 @@
                  (vswap! counts update prim-k inc))))))))
     @counts))
 
+(def ^:private canonical-kernel-exec-delegates
+  #{"exec-effects!"
+    "exec-writer-effects!"
+    "exec-conn-effects!"
+    "exec-wal-effects!"
+    "exec-mesh-conn-effects!"
+    "step-and-exec!"
+    "dispatch-updater-effect!"
+    "run-disk-cache-effects!"
+    "execute-mesh-conn-effects!"})
+
 (defn- broad-effect-executor-def?
-  "Returns true iff top-level `def-form` (`defn`/`defn-`/`def`-lambda) is a broad
-   effect executor: name matches `-(effects?|commands|fx)!$`, body calls
-   `exec-effects!` / `exec-writer-effects!`, or body loops over effects/commands
-   dispatching on an effect tag."
+  "Returns true iff top-level `def-form` (`defn`/`defn-`/`def`-lambda) is a genuine
+   effect executor (not a pure non-`!` data fold or thin `kernel-exec` delegator):
+   - Name matches `-(effects?|commands|fx)!$` AND body does not simply delegate to
+     a canonical `kernel-exec` helper without its own custom effect-dispatch loop; OR
+   - Body contains a custom effect-dispatch loop (`doseq`/`run!`, or `reduce` inside an
+     effectful `!` fn) iterating over effects/commands/fx and dispatching on an effect tag."
   [def-form]
   (let [nm (name (second def-form))
-        name-match? (boolean (re-find #"-(?:effects?|commands|fx)!$" nm))]
-    (if name-match?
-      true
-      (let [calls-exec? (volatile! false)
-            has-eff-loop? (volatile! false)
-            has-tag-dispatch? (volatile! false)]
-        (walk-code
-         def-form
-         (fn [x]
-           (when (seq? x)
-             (let [hd (first x)
-                   hd-name (when (symbol? hd) (name hd))]
-               (when (#{"exec-effects!" "exec-writer-effects!"} hd-name)
-                 (vreset! calls-exec? true))
-               (when (and (#{'doseq 'reduce 'run!} hd)
-                          (re-find #"(?i)(?:effect|eff|fx|cmd|command)" (pr-str (take 3 x))))
-                 (vreset! has-eff-loop? true))
-               (when (and (#{'case 'cond 'condp} hd)
-                          (re-find #":fx/type|:effect|:op|:kind" (pr-str x)))
-                 (vreset! has-tag-dispatch? true))))))
-        (or @calls-exec? (and @has-eff-loop? @has-tag-dispatch?))))))
+        impure-name? (str/ends-with? nm "!")
+        name-match? (boolean (re-find #"-(?:effects?|commands|fx)!$" nm))
+        delegates-to-kernel-exec? (volatile! false)
+        has-eff-loop? (volatile! false)
+        has-tag-dispatch? (volatile! false)]
+    (walk-code
+     def-form
+     (fn [x]
+       (when (seq? x)
+         (let [hd (first x)
+               hd-name (when (symbol? hd) (name hd))
+               hd-ns (when (symbol? hd) (namespace hd))]
+           (when (and hd-name
+                      (contains? canonical-kernel-exec-delegates hd-name)
+                      (or (some? hd-ns) (= "exec-effects!" hd-name)))
+             (vreset! delegates-to-kernel-exec? true))
+           (when (and (or (#{'doseq 'run!} hd)
+                          (and (= 'reduce hd) impure-name?))
+                      (re-find #"(?i)(?:effect|eff|fx|cmd|command)" (pr-str (take 3 x))))
+             (vreset! has-eff-loop? true))
+           (when (and (#{'case 'cond 'condp} hd)
+                      (re-find #":fx/type|:effect|:op|:kind" (pr-str x)))
+             (vreset! has-tag-dispatch? true))))))
+    (let [custom-loop? (and @has-eff-loop? @has-tag-dispatch?)]
+      (or custom-loop?
+          (and name-match? (not @delegates-to-kernel-exec?))))))
 
 (defn- pointer-table-key?
   [k]
@@ -1340,6 +1376,35 @@
                        (= 0 (scan "src/bitecho/shell/demo.clj" canonical-fx-src))
                        (= 0 (scan domain-path domain-src))
                        (= 1 (scan "src/bitecho/shell/demo.clj" domain-src))))))
+
+(defspec ^{:fast true
+           :doc "BIP-068 Wave 2B: Legacy return-key scanner ALWAYS catches :net-envelopes/:stdout-events and reducer-return {:state ... :response ...} maps, while allowing canonical :fx/* effects and non-effect data/wire/HTTP/RPC structs with :response."}
+  prop-legacy-return-keys-distinguishes-effect-maps-from-data-structs 50
+  (prop/for-all [k (gen/elements [:net-envelopes :stdout-events])]
+                (let [always-legacy-src (str "(defn f [] {" k " []})")
+                      reducer-resp-src "(defn step [st] {:state st :response {:ok true}})"
+                      fx-resp-src "(defn emit-fx [r] {:fx/type :fx/emit :op :rpc-reply :response r})"
+                      wire-data-src "(defn parse-stun [b] {:ok? true :response b :mapped-ip \"1.2.3.4\"})"
+                      scan (fn [s] (:legacy-return-keys (scan-legacy-effect-shapes "src/bitecho/demo.cljc"
+                                                                                   (e/parse-string-all s ratchet/parse-opts))))]
+                  (and (= 1 (scan always-legacy-src))
+                       (= 1 (scan reducer-resp-src))
+                       (= 0 (scan fx-resp-src))
+                       (= 0 (scan wire-data-src))))))
+
+(defspec ^{:fast true
+           :doc "BIP-068 Wave 2B: Broad effect executor scanner catches custom effect-dispatch loops and non-delegating execute-*-effects! fns, while not falsely flagging pure kernel reduce folds or thin kernel-exec/exec-effects! callers."}
+  prop-broad-effect-executor-catches-custom-loops-and-ignores-pure-folds 40
+  (prop/for-all [fx-tag (gen/elements [:fx/type :op])]
+                (let [custom-loop-src (str "(defn run-custom! [effects] (doseq [eff effects] (case (" fx-tag " eff) :a (do-a!) nil)))")
+                      custom-named-src "(defn execute-custom-effects! [effects] (run! println effects))"
+                      pure-fold-src "(defn fold-records [eff-state items] (reduce (fn [s x] (case (:op x) :put (assoc s :x x) s)) eff-state items))"
+                      delegating-caller-src "(defn handle-ev! [fx h] (kernel-exec/exec-effects! fx h))"
+                      parse-one (fn [s] (first (e/parse-string-all s ratchet/parse-opts)))]
+                  (and (true? (broad-effect-executor-def? (parse-one custom-loop-src)))
+                       (true? (broad-effect-executor-def? (parse-one custom-named-src)))
+                       (false? (broad-effect-executor-def? (parse-one pure-fold-src)))
+                       (false? (broad-effect-executor-def? (parse-one delegating-caller-src)))))))
 
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)

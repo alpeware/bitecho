@@ -791,7 +791,7 @@
 
 (defn- bump-peer-diag
   [st k]
-  (update-in st [:diagnostics k] (fnil inc 0)))
+  (fx/record-diag st k))
 
 (defn devops-idempotency-cache-key
   "Returns canonical scoped cache key `[peer-or-global norm-op trimmed-key]`."
@@ -949,7 +949,7 @@
         ev-gen (:generation event)
         etype (:type event)]
     (if (and (integer? ev-gen) (< (long ev-gen) cur-gen))
-      [(update-in st [:diagnostics :ignored-stale] (fnil inc 0))
+      [(fx/record-diag st :ignored-stale)
        [(fx/typed-diag-fx :stale-peer-rpc-generation {:event-type etype :event-generation (long ev-gen) :current-generation cur-gen})]]
       (case etype
         :set-policy

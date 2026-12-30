@@ -223,7 +223,7 @@
 
       stale?
       (-> st
-          (update-in [:diagnostics :config-pointer-env2-stale-seq] inc0)
+          (fx/record-diag :config-pointer-env2-stale-seq)
           (assoc-in [:diagnostics :last-config-pointer-env2-stale]
                     {:prev-seq (long prev-seq)
                      :seen-seq (when (number? new-seq) (long new-seq))}))
@@ -3189,7 +3189,7 @@
       (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes))
       (let [total-bytes (byte-len raw-bytes)
             plan (chunk-const/plan-rpc-chunk-slices total-bytes chunk-size)]
-        (doseq [eff (:effects plan)] (record-diag! eff))
+        (kernel-exec/exec-effects! (:effects plan) {:fx/diagnose record-diag!} {:default-handler record-diag!})
         (if-not (:ok? plan)
           (let [err (or (:error plan) :chunk-plan-failed)]
             (fail-diag! err {:detail (:reason plan) :size-bytes total-bytes}
@@ -3242,7 +3242,7 @@
                                            (fn [ptr-res]
                                              (if (and ptr-res (not (:ok? ptr-res)))
                                                (do
-                                                 (doseq [fx (:effects ptr-res)] (record-diag! fx))
+                                                 (kernel-exec/exec-effects! (:effects ptr-res) {:fx/diagnose record-diag!} {:default-handler record-diag!})
                                                  (on-done (assoc ptr-res
                                                                  :stage :pointer-resign
                                                                  :manifest-cid manifest-cid)))
@@ -3907,8 +3907,8 @@
                             _ (when (and (not v2-ok?) (keyword? (:error admitted)))
                                 (swap! state-atom
                                        #(-> %
-                                            (update-in [:diagnostics :env2-rejected-count] inc0)
-                                            (update-in [:diagnostics (:error admitted)] inc0))))
+                                            (fx/record-diag :env2-rejected-count)
+                                            (fx/record-diag (:error admitted)))))
                             st1 @state-atom
                             st-rej (+ (schema/long0 (get-in st1 [:diagnostics :p2p-signaling-rejected]))
                                       (schema/long0 (get-in st1 [:diagnostics :broadcast-rejected])))
@@ -4110,7 +4110,7 @@
       (if (str/blank? (str auto-relay))
         (do
           (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
-                                 (update-in [:diagnostics :local-state-corrupt-auto-restore-failed] inc0)))
+                                 (fx/record-diag :local-state-corrupt-auto-restore-failed)))
           ((:emit-stderr-diagnose! io) {:reason :local-state-corrupt-auto-restore-failed :detail "no-relay-url"})
           {:ok? false :reason :local-state-corrupt-auto-restore-failed})
         ((:backup-restore! io)
@@ -4119,7 +4119,7 @@
            (if (:ok? res)
              (do
                (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
-                                      (update-in [:diagnostics :local-state-corrupt-auto-restored] inc0)))
+                                      (fx/record-diag :local-state-corrupt-auto-restored)))
                (when-let [save! (:save-state-async! io)]
                  (try-nil #(save! @state-atom)))
                (let [cid (or (:cid res) (get-in res [:response "cid"]) "restored")]
@@ -4134,7 +4134,7 @@
                             :local-state-corrupt-no-backup
                             :local-state-corrupt-auto-restore-failed)]
                (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
-                                      (update-in [:diagnostics reason] inc0)))
+                                      (fx/record-diag reason)))
                ((:emit-stderr-diagnose! io) {:reason reason :detail (or (:detail res) err-str)})
                (cond-> {:ok? false :reason reason}
                  (:error res) (assoc :error (:error res)))))))))))
@@ -4367,7 +4367,7 @@
   (when state-atom
     (swap! state-atom (fn [st]
                         (-> st
-                            (update-in [:diagnostics tag] inc0)
+                            (fx/record-diag tag)
                             (assoc-in [:diagnostics :last-diagnostic]
                                       {:fx/type :fx/diagnose :tag tag :info info}))))))
 
@@ -4417,7 +4417,7 @@
          [ring effs] (status-core/record-latency-sample
                       (:ctl-ms tm) (max 0 (schema/long0 ctl-ms))
                       {:max-samples status-core/default-latency-ring-max :warn-ms warn-ms :diag-reason :ctl-latency-high})
-         upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (update-in [:diagnostics :ctl-latency-high] inc0))]
+         upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (fx/record-diag :ctl-latency-high))]
      (if nested? (swap! runtime-atom update :telemetry upd) (swap! runtime-atom upd))
      (when (and state-atom (seq effs)) (swap! state-atom update-in [:diagnostics :ctl-latency-high] inc0))
      effs)))
@@ -4688,7 +4688,7 @@
     (let [upd #(let [[t-st effs] (status-core/evaluate-os-thresholds (:os-threshold-state %) os-fd)
                      fp? (boolean (some (fn [e] (= :fd-pressure-high (:reason e))) effs))]
                  (cond-> (assoc % :os-threshold-state t-st :last-fd-pressure-fire? fp?)
-                   fp? (update-in [:diagnostics :fd-pressure-high] inc0)))
+                   fp? (fx/record-diag :fd-pressure-high)))
           updated (if (seq telemetry-path)
                     (get-in (swap! telemetry-atom update-in telemetry-path upd) telemetry-path)
                     (swap! telemetry-atom upd))]
@@ -4784,8 +4784,8 @@
         (when state-atom
           (swap! state-atom (fn [st]
                               (-> st
-                                  (update-in [:diagnostics :events-out-write-failed] inc0)
-                                  (update-in [:diagnostics :dropped] inc0)))))
+                                  (fx/record-diag :events-out-write-failed)
+                                  (fx/record-diag :dropped)))))
         (when warn-fn! (try-nil #(warn-fn! err)))))))
 
 (defn cleanup-partial-serve-startup!
@@ -5684,7 +5684,7 @@
             (dissoc (:state mig-res) :migration-deferred?)
             (-> (:state mig-res)
                 (assoc :migration-deferred? true)
-                (update-in [:diagnostics :migration-insufficient-disk-space] inc0))))))))
+                (fx/record-diag :migration-insufficient-disk-space))))))))
 
 (defn read-new-cmd-file-lines!
   "Reads newly appended complete UTF-8 lines or balanced JSON objects from `cmd-file-path`
@@ -6262,10 +6262,11 @@
            on-rotated-commit! jvm-cmd-format?]}
    on-done]
   (let [st @state-atom
+        emit! (fn [ok? s r] (on-done (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))
         {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))]
     (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
     (if (str/blank? (str passphrase))
-      (on-done {:ok? false :state st :response (format-error "missing-passphrase")})
+      (emit! false st (format-error "missing-passphrase"))
       (let [enc-file (ensure-enc-file!)
             enc-exists? (file-exists? enc-file)
             existing-open (when enc-exists?
@@ -6279,30 +6280,30 @@
             maybe-submit! (fn [rot-res state-cur err-resp-fn done-sub!]
                             (if-not (:ok? rot-res)
                               (let [err (or (:error rot-res) :env2-sign-failed)
-                                    st-err (update-in state-cur [:diagnostics :env2-sign-failed] inc0)]
+                                    st-err (fx/record-diag state-cur :env2-sign-failed)]
                                 (when (and on-diagnostics! (:diagnose rot-res))
                                   (on-diagnostics! [(:diagnose rot-res)]))
-                                (on-done {:ok? false :state st-err :response (err-resp-fn err)}))
+                                (emit! false st-err (err-resp-fn err)))
                               (if (non-blank-str? relay-url)
                                 (submit-envelope! relay-url (:envelope rot-res) done-sub!)
                                 (done-sub! false))))]
         (cond
           (and enc-exists? (not (:ok? existing-open)))
-          (on-done {:ok? false :state st :response (format-error "existing-keystore-unlock-failed")})
+          (emit! false st (format-error "existing-keystore-unlock-failed"))
 
           (and (some? existing-mldsa) (not (:ok? existing-mldsa)))
-          (on-done {:ok? false :state st :response (format-error (name (or (:error existing-mldsa) :invalid-mldsa65-seed)))})
+          (emit! false st (format-error (name (or (:error existing-mldsa) :invalid-mldsa65-seed))))
 
           (and (:ok? existing-mldsa) (:present? existing-mldsa))
           (let [rebuilt (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
                          existing-open
                          {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
             (if-not (:ok? rebuilt)
-              (on-done {:ok? false :state st
-                        :response (cond-> {"ok" false
-                                           "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
-                                           "principal_id" (:principal-id existing-mldsa)}
-                                    jvm-cmd-format? (assoc "cmd" "rotate-principal"))})
+              (emit! false st
+                     (cond-> {"ok" false
+                              "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
+                              "principal_id" (:principal-id existing-mldsa)}
+                       jvm-cmd-format? (assoc "cmd" "rotate-principal")))
               (let [rot-res (hub-dispatch/build-principal-rotate-envelope
                              ed-pub ed-priv sub-target (:record rebuilt)
                              {:mldsa65-signer (light-rt/mldsa-rec->signer existing-mldsa)})]
@@ -6320,26 +6321,26 @@
                                (assoc st :principal-id (:principal-id rebuilt) :sig-alg (:sig-alg rebuilt)
                                       :keystore-security-tier :encrypted-keystore-0600)
                                st)]
-                     (on-done {:ok? true :state st'
-                               :response (cond-> {"ok" true
-                                                  "already_rotated" true
-                                                  "resubmitted" (if jvm-cmd-format? (boolean submitted?) true)
-                                                  "prev_principal_id" (:prev-principal-id rebuilt)
-                                                  "principal_id" (:principal-id rebuilt)
-                                                  "sig_alg" (:sig-alg rebuilt)
-                                                  "epoch" epoch
-                                                  "mesh_submitted" (boolean submitted?)
-                                                  "keystore_security_tier" "encrypted-keystore-0600"
-                                                  "path" enc-file}
-                                           jvm-cmd-format? (assoc "cmd" "rotate-principal"))})))))))
+                     (emit! true st'
+                            (cond-> {"ok" true
+                                     "already_rotated" true
+                                     "resubmitted" (if jvm-cmd-format? (boolean submitted?) true)
+                                     "prev_principal_id" (:prev-principal-id rebuilt)
+                                     "principal_id" (:principal-id rebuilt)
+                                     "sig_alg" (:sig-alg rebuilt)
+                                     "epoch" epoch
+                                     "mesh_submitted" (boolean submitted?)
+                                     "keystore_security_tier" "encrypted-keystore-0600"
+                                     "path" enc-file}
+                              jvm-cmd-format? (assoc "cmd" "rotate-principal")))))))))
 
           :else
           (let [bundle (kp/build-v0-to-mldsa65-rotation-bundle
                         {:ed25519-pubkey-hex ed-pub :ed25519-privkey-bytes ed-priv :epoch epoch})]
             (if-not (:ok? bundle)
-              (on-done {:ok? false :state st
-                        :response (cond-> {"ok" false "error" (name (or (:error bundle) :principal-rotation-failed))}
-                                    jvm-cmd-format? (assoc "cmd" "rotate-principal"))})
+              (emit! false st
+                     (cond-> {"ok" false "error" (name (or (:error bundle) :principal-rotation-failed))}
+                       jvm-cmd-format? (assoc "cmd" "rotate-principal")))
               (let [seed (or (:seed-bytes existing-open) (kp/extract-ed25519-seed ed-priv))
                     meta-merged (merge (when (map? existing-meta) existing-meta)
                                        (when build-base-meta (build-base-meta))
@@ -6353,14 +6354,14 @@
                     verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
                 (if-not (and (:ok? verify-open) (:ok? verify-mldsa) (:present? verify-mldsa)
                              (or (not jvm-cmd-format?) (= (:principal-id bundle) (:principal-id verify-mldsa))))
-                  (on-done {:ok? false :state st
-                            :response (if jvm-cmd-format?
-                                        {"ok" false "cmd" "rotate-principal" "error" "keystore-rotation-verify-failed"}
-                                        (format-error "rotation-verify-failed"))})
+                  (emit! false st
+                         (if jvm-cmd-format?
+                           {"ok" false "cmd" "rotate-principal" "error" "keystore-rotation-verify-failed"}
+                           (format-error "rotation-verify-failed")))
                   (let [st' (cond-> (assoc st :keystore-security-tier :encrypted-keystore-0600
                                            :principal-id (:principal-id bundle)
                                            :sig-alg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65"))
-                              (not jvm-cmd-format?) (update-in [:diagnostics :principal-rotated] inc0))
+                              (not jvm-cmd-format?) (fx/record-diag :principal-rotated))
                         rot-res (hub-dispatch/build-principal-rotate-envelope
                                  ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
                                  {:mldsa65-signer (light-rt/mldsa-rec->signer verify-mldsa)})]
@@ -6376,18 +6377,18 @@
                                      :mldsa65-pk-hex (:pk-hex verify-mldsa)
                                      :mldsa65-privkey-bytes (:private-key verify-mldsa)}))
                        (when on-rotated-commit! (on-rotated-commit! st' bundle enc-file))
-                       (on-done {:ok? true :state st'
-                                 :response (merge {"ok" true
-                                                   "prev_principal_id" (:prev-principal-id bundle)
-                                                   "principal_id" (:principal-id bundle)
-                                                   "sig_alg" (if jvm-cmd-format? (:sig-alg bundle) "mldsa65")
-                                                   "epoch" epoch
-                                                   "mesh_submitted" (boolean submitted?)
-                                                   "keystore_security_tier" "encrypted-keystore-0600"
-                                                   "path" enc-file}
-                                                  (if jvm-cmd-format?
-                                                    {"cmd" "rotate-principal" "already_rotated" false}
-                                                    {"rotated" true}))})))))))))))))
+                       (emit! true st'
+                              (merge {"ok" true
+                                      "prev_principal_id" (:prev-principal-id bundle)
+                                      "principal_id" (:principal-id bundle)
+                                      "sig_alg" (if jvm-cmd-format? (:sig-alg bundle) "mldsa65")
+                                      "epoch" epoch
+                                      "mesh_submitted" (boolean submitted?)
+                                      "keystore_security_tier" "encrypted-keystore-0600"
+                                      "path" enc-file}
+                                     (if jvm-cmd-format?
+                                       {"cmd" "rotate-principal" "already_rotated" false}
+                                       {"rotated" true})))))))))))))))
 
 (defn handle-provision-or-rotate-kem-keys!
   "Cross-platform `provision-kem-keys` / `rotate-kem-keys` handler across Node.js & JVM."
@@ -6398,19 +6399,20 @@
   (let [rotate? (boolean (or (= verb "rotate-kem-keys") (true? (get cmd-map "rotate")) (true? (:rotate cmd-map))))
         enc-file (enc-file-path)
         {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))
-        st @state-atom]
+        st @state-atom
+        emit! (fn [ok? s r] (on-done (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))]
     (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
     (cond
       (not (file-exists? enc-file))
-      (on-done {:ok? false :state st
-                :response {"ok" false "cmd" verb "error" "encrypted-keystore-required"
-                           "detail" "keystore.enc.edn does not exist; run identity-migrate first"
-                           "path" enc-file}})
+      (emit! false st
+             {"ok" false "cmd" verb "error" "encrypted-keystore-required"
+              "detail" "keystore.enc.edn does not exist; run identity-migrate first"
+              "path" enc-file})
 
       (str/blank? (str passphrase))
-      (on-done {:ok? false :state st
-                :response {"ok" false "cmd" verb "error" "keystore-unlock-failed"
-                           "detail" "missing-passphrase"}})
+      (emit! false st
+             {"ok" false "cmd" verb "error" "keystore-unlock-failed"
+              "detail" "missing-passphrase"})
 
       :else
       (let [existing-ks (try-nil #(edn/read-string (read-utf8! enc-file)))
@@ -6424,8 +6426,7 @@
                                    :rotate? rotate? :now-ms (now-ms)}
                             (some? kem-seq-num) (assoc :kem-seq kem-seq-num))))]
         (if-not (:ok? prov)
-          (on-done {:ok? false :state st
-                    :response {"ok" false "cmd" verb "error" (name (or (:error prov) :kem-provision-failed))}})
+          (emit! false st {"ok" false "cmd" verb "error" (name (or (:error prov) :kem-provision-failed))})
           (let [persist-ok?
                 (if-not (:modified? prov)
                   true
@@ -6436,21 +6437,21 @@
                       (boolean (and (:ok? reopen) (:ok? rekem) (:present? rekem)
                                     (= (:kem-keys prov) (:kem-keys rekem)))))))]
             (if-not persist-ok?
-              (on-done {:ok? false :state st :response {"ok" false "cmd" verb "error" "keystore-kem-verify-failed"}})
+              (emit! false st {"ok" false "cmd" verb "error" "keystore-kem-verify-failed"})
               (let [kem-pub (:kem-keys prov)
                     st' (assoc st :kem-keys kem-pub :keystore-security-tier :encrypted-keystore-0600)]
                 (when-let [ka (:live-kem-keys-atom id-map)]
                   (reset! ka {:kem-keys kem-pub :kem-member-keys (:member-keys prov)}))
                 (when state-atom (reset! state-atom st'))
                 (when on-committed! (on-committed! st'))
-                (on-done {:ok? true :state st'
-                          :response {"ok" true "cmd" verb "provisioned" true
-                                     "modified" (boolean (:modified? prov))
-                                     "already_provisioned" (boolean (:already-provisioned? prov))
-                                     "rotated" (boolean (and (:modified? prov) rotate?))
-                                     "kem_keys" (sb/kem-keys->wire-map kem-pub)
-                                     "keystore_security_tier" "encrypted-keystore-0600"
-                                     "path" enc-file}})))))))))
+                (emit! true st'
+                       {"ok" true "cmd" verb "provisioned" true
+                        "modified" (boolean (:modified? prov))
+                        "already_provisioned" (boolean (:already-provisioned? prov))
+                        "rotated" (boolean (and (:modified? prov) rotate?))
+                        "kem_keys" (sb/kem-keys->wire-map kem-pub)
+                        "keystore_security_tier" "encrypted-keystore-0600"
+                        "path" enc-file})))))))))
 
 ;; =============================================================================
 ;; Wave 29B: Cross-Platform Pointer-Seq, Encrypted Backup, Blob Retry &
@@ -6541,7 +6542,7 @@
             fail-publish! (fn [stage status rpc-err err-detail]
                             (let [diag {:fx/type :fx/diagnose :reason :backup-publish-failed :stage stage :status (or status 0) :error (or rpc-err err-detail)}
                                   err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
-                                  st' (-> (errors/record-error-diagnostic state err) (update-in [:diagnostics :backup-publish-failed] inc0))]
+                                  st' (-> (errors/record-error-diagnostic state err) (fx/record-diag :backup-publish-failed))]
                               (on-done (cond-> {:ok? false :error :storage-publish-failed :canonical-error err
                                                 :stage stage :status status :state st' :effects [diag (errors/diagnose-effect err)]}
                                          rpc-err (assoc :rpc-error rpc-err)))))

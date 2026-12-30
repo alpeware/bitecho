@@ -24,6 +24,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
             [bitecho.rpc.envelope-v2 :as env2]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str])
@@ -1021,7 +1022,7 @@
                  {:ok? false
                   :error err
                   :reason reason
-                  :state (update-in st [:diagnostics err] (fnil inc 0))
+                  :state (fx/record-diag st err)
                   :effects [{:fx/type :fx/diagnose :reason err :detail reason}]})]
      (cond
        (or (nil? challenge)
@@ -1223,7 +1224,7 @@
      (if (or (<= amt 0) (> amt bal))
        {:ok? false
         :error :insufficient-faucet-balance
-        :state (update-in state [:diagnostics :insufficient-faucet-balance] (fnil inc 0))
+        :state (fx/record-diag state :insufficient-faucet-balance)
         :effects [{:fx/type :fx/diagnose :reason :insufficient-faucet-balance}]}
        (let [voucher (issue-blinded-voucher
                       (:treasury-privkey state)
@@ -1277,15 +1278,15 @@
                (long (or (:issued-epoch voucher) 0))]]
     (cond
       (or (not (map? voucher)) (not= :faucet/blinded-voucher (:bitecho/type voucher)))
-      {:ok? false :error :invalid-voucher :state (update-in state [:diagnostics :invalid-voucher] (fnil inc 0))
+      {:ok? false :error :invalid-voucher :state (fx/record-diag state :invalid-voucher)
        :effects [{:fx/type :fx/diagnose :reason :invalid-voucher}]}
 
       (contains? (:redeemed-vouchers state) commitment)
-      {:ok? false :error :voucher-already-redeemed :state (update-in state [:diagnostics :voucher-already-redeemed] (fnil inc 0))
+      {:ok? false :error :voucher-already-redeemed :state (fx/record-diag state :voucher-already-redeemed)
        :effects [{:fx/type :fx/diagnose :reason :voucher-already-redeemed}]}
 
       (or (nil? cl-spki) (not= expected-comm (str/lower-case (str commitment))))
-      {:ok? false :error :voucher-commitment-mismatch :state (update-in state [:diagnostics :voucher-commitment-mismatch] (fnil inc 0))
+      {:ok? false :error :voucher-commitment-mismatch :state (fx/record-diag state :voucher-commitment-mismatch)
        :effects [{:fx/type :fx/diagnose :reason :voucher-commitment-mismatch}]}
 
       (or (nil? issuer)
@@ -1311,12 +1312,12 @@
                    (crypto/verify-canonical issuer tuple (:issuer-sig voucher))
 
                    :else false))))
-      {:ok? false :error :invalid-voucher-signature :state (update-in state [:diagnostics :invalid-voucher-signature] (fnil inc 0))
+      {:ok? false :error :invalid-voucher-signature :state (fx/record-diag state :invalid-voucher-signature)
        :effects [{:fx/type :fx/diagnose :reason :invalid-voucher-signature}]}
 
       (and (pos? earmarked) (> amt earmarked))
       {:ok? false :error :insufficient-earmarked-voucher-balance
-       :state (update-in state [:diagnostics :insufficient-earmarked-voucher-balance] (fnil inc 0))
+       :state (fx/record-diag state :insufficient-earmarked-voucher-balance)
        :effects [{:fx/type :fx/diagnose :reason :insufficient-earmarked-voucher-balance}]}
 
       :else
@@ -1360,19 +1361,19 @@
       (nil? h)
       {:ok? false
        :error :invalid-invite-code
-       :state (update-in state [:diagnostics :invalid-invite-code] (fnil inc 0))
+       :state (fx/record-diag state :invalid-invite-code)
        :effects [{:fx/type :fx/diagnose :reason :invalid-invite-code :detail "missing-or-blank-invite"}]}
 
       (contains? (:invites state) h)
       {:ok? false
        :error :invite-already-registered
-       :state (update-in state [:diagnostics :invite-already-registered] (fnil inc 0))
+       :state (fx/record-diag state :invite-already-registered)
        :effects [{:fx/type :fx/diagnose :reason :invite-already-registered :detail "duplicate-invite-hash-forbidden"}]}
 
       (and (some? expires-epoch) (not (integer? expires-epoch)))
       {:ok? false
        :error :invalid-invite-expiry
-       :state (update-in state [:diagnostics :invalid-invite-expiry] (fnil inc 0))
+       :state (fx/record-diag state :invalid-invite-expiry)
        :effects [{:fx/type :fx/diagnose :reason :invalid-invite-expiry :detail "non-integer-expires-epoch"}]}
 
       :else
@@ -1441,7 +1442,7 @@
        :effects []}
       {:ok? false
        :error :unknown-invite
-       :state (update-in state [:diagnostics :unknown-invite] (fnil inc 0))
+       :state (fx/record-diag state :unknown-invite)
        :effects [{:fx/type :fx/diagnose :reason :unknown-invite :detail "invite-not-found"}]})))
 
 (def default-faucet-url
@@ -1550,7 +1551,7 @@
                  {:ok? false
                   :error err
                   :reason reason
-                  :state (update-in st [:diagnostics err] (fnil inc 0))
+                  :state (fx/record-diag st err)
                   :effects [{:fx/type :fx/diagnose :reason err :detail reason}]})
          nonce (:nonce req)
          challenge (get-in state [:challenges nonce])
