@@ -11271,5 +11271,25 @@
           (empty? (get peek-resp "broadcasts"))
           (= extra-n (count (get peek-new-resp "messages")))))))
 
+(defspec ^{:doc "BIP-067 Wave 2B (ns1 hotfix + Lumen 1072 L1): cache-disk-blob-in-subnet! invokes data/put-data-blob once and forwards :fx/diagnose to shell-atom without throwing on vector :diagnostics."}
+  prop-bip067-w2b-cache-disk-blob-in-subnet-preserves-vector-diagnostics 20
+  (prop/for-all [fill-byte (gen/choose 1 127)
+                 now-ms (gen/choose 1000 999999999)]
+                (let [;; 16 KiB blob with hot-blob-max-bytes=4096 forces data/put-data-blob to emit :blob-stored-cold :fx/diagnose!
+                      raw-bs #?(:clj (byte-array 16384 (byte fill-byte))
+                                :cljs (doto (js/Uint8Array. 16384) (.fill fill-byte)))
+                      blob (data/make-blob raw-bs "application/octet-stream")
+                      subnet-atom (atom {:data (data/init-data-state {:cold-on-first-write? true})})
+                      shell-atom (atom (core-infra/init-shell-state :subnet-runtime))
+                      logged (atom [])
+                      diags (server-shared/cache-disk-blob-in-subnet!
+                             subnet-atom shell-atom blob now-ms #(swap! logged conj %))]
+                  (and (vector? (:diagnostics @shell-atom))
+                       (pos? (count diags))
+                       (= (count diags) (count @logged))
+                       (>= (long (get-in @shell-atom [:diagnostics-counts :blob-stored-cold] 0)) 1)
+                       (some? (get-in @subnet-atom [:data :blobs :entries (:blob/cid blob)]))))))
+
+
 
 

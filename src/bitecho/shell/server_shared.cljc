@@ -317,6 +317,23 @@
     ([shell-atom event] (apply-shell-event! shell-atom event nil on-diagnose-fn))
     ([shell-atom event close-fn] (apply-shell-event! shell-atom event close-fn on-diagnose-fn))))
 
+(defn cache-disk-blob-in-subnet!
+  "BIP-067 Wave 2B (ns1 hotfix + Lumen 1072 L1): Atomically caches a disk-read `blob`
+   into `subnet-atom` via a single `data/put-data-blob` call and forwards any
+   `:fx/diagnose` effects to `shell-atom` via `apply-shell-event!` (preserving
+   `shell-atom`'s vector `:diagnostics` log and `:diagnostics-counts` map)."
+  [subnet-atom shell-atom blob now-ms on-diagnose-fn]
+  (let [effs (step-atom-pair!
+              subnet-atom
+              (fn [cur]
+                (let [r (data/put-data-blob (:data cur) blob now-ms)]
+                  [(assoc cur :data (:state r)) (vec (or (:effects r) []))])))
+        diag-effs (filterv fx/diagnose? effs)]
+    (when shell-atom
+      (doseq [eff diag-effs]
+        (apply-shell-event! shell-atom eff nil on-diagnose-fn)))
+    diag-effs))
+
 (defn- decode-secret-string
   [raw-s preserve-utf8-string?]
   (let [s (str/trim (str raw-s))]

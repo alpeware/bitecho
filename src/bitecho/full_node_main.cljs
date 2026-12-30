@@ -1024,15 +1024,9 @@
              (:state-dir rt) ncid (:shell-atom rt)
              (fn [disk-res]
                (if (:ok? disk-res)
-                 (let [put-res (data/put-data-blob (:data @(:subnet-atom rt)) (:blob disk-res) now-ms)]
-                   (doseq [fx (:effects put-res)]
-                     (when (= :fx/diagnose (:fx/type fx))
-                       (swap! (:shell-atom rt)
-                              #(assoc % :diagnostics (update (or (:diagnostics %) {}) (or (:reason fx) :disk-blob-cache-diagnose) (fnil inc 0))))))
-                   (swap! (:subnet-atom rt)
-                          (fn [cur]
-                            (let [r (data/put-data-blob (:data cur) (:blob disk-res) now-ms)]
-                              (assoc cur :data (:state r)))))
+                 (do
+                   (server-shared/cache-disk-blob-in-subnet!
+                    (:subnet-atom rt) (:shell-atom rt) (:blob disk-res) now-ms log-diagnostic!)
                    (cb {:ok? true
                         :cid ncid
                         :blob (:blob disk-res)
@@ -1047,15 +1041,9 @@
       :fetch-cold-fn (fn [r ncid _ t]
                        (let [disk-res (read-disk-blob! (:state-dir r) ncid (:shell-atom r))]
                          (if (:ok? disk-res)
-                           (let [put-res (data/put-data-blob (:data @(:subnet-atom r)) (:blob disk-res) t)]
-                             (doseq [fx (:effects put-res)]
-                               (when (= :fx/diagnose (:fx/type fx))
-                                 (swap! (:shell-atom r)
-                                        #(assoc % :diagnostics (update (or (:diagnostics %) {}) (or (:reason fx) :disk-blob-cache-diagnose) (fnil inc 0))))))
-                             (swap! (:subnet-atom r)
-                                    (fn [cur]
-                                      (let [res (data/put-data-blob (:data cur) (:blob disk-res) t)]
-                                        (assoc cur :data (:state res)))))
+                           (do
+                             (server-shared/cache-disk-blob-in-subnet!
+                              (:subnet-atom r) (:shell-atom r) (:blob disk-res) t log-diagnostic!)
                              {:ok? true :blob (:blob disk-res) :file-path (:path disk-res)})
                            {:ok? false})))
       :file-entry-fn (fn [r ncid]
