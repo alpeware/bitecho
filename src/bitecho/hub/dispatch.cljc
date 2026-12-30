@@ -80,7 +80,7 @@
    `:envelope-v2-encoder` while preserving routing hints on Clojure metadata. NEVER emits `:v 1`."
   [state envs privkey-bytes opts]
   (let [proj (fn [[st out-envs]]
-               (select-keys (hub-common/native->compat (hub-common/hub-fx st {:envelopes out-envs}))
+               (select-keys (hub-common/compat-fx st {:envelopes out-envs})
                             [:state :net-envelopes]))]
     (if-not (and (map? opts)
                  (or (fn? (:envelope-v2-encoder opts))
@@ -180,9 +180,9 @@
          persisted-global? (= persisted-sub "global")
          explicit-global? (= raw-explicit "global")
          blocked-res (fn [err reason extra]
-                       (merge (hub-common/native->compat
-                               (hub-common/hub-fx (hub-common/bump-diag state reason)
-                                                  {:extra [(merge {:fx/type :fx/diagnose :reason reason} extra)]}))
+                       (merge (hub-common/compat-fx
+                               (hub-common/bump-diag state reason)
+                               {:extra [(merge {:fx/type :fx/diagnose :reason reason} extra)]})
                               {:ok? false :reconciled? false :blocked? true :error err}))]
      (if (or persisted-global? explicit-global?)
        (blocked-res :legacy-global-subnet-retired :legacy-global-subnet-rejected
@@ -201,14 +201,12 @@
              sub-ev (when invalid-sub-flag? {"event" "subscribe-subnets-invalid" "raw" (str explicit-subscribe-subnets)})
              merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
          (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
-           (merge (hub-common/native->compat
-                   (hub-common/hub-fx (cond-> (assoc base-state :subscribed-subnets merged-subs
-                                                     :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
-                                        invalid-sub-flag? (hub-common/bump-diag :subscribe-subnets-invalid))
-                                      {:stdout (if sub-ev [sub-ev] [])
-                                       :extra (if sub-diag [sub-diag] [])}))
-                  {:ok? true :reconciled? false :blocked? false
-                   :effects (if sub-diag [sub-diag] [])})
+           (merge (hub-common/compat-fx
+                   (cond-> (assoc base-state :subscribed-subnets merged-subs
+                                  :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
+                     invalid-sub-flag? (hub-common/bump-diag :subscribe-subnets-invalid))
+                   {:stdout (if sub-ev [sub-ev] []) :extra (if sub-diag [sub-diag] [])})
+                  {:ok? true :reconciled? false :blocked? false :effects (if sub-diag [sub-diag] [])})
            (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
                              (canonical-network-uri-for-subnet persisted-sub)
                              "devnet.bitecho.org")
@@ -231,13 +229,10 @@
                                             :pending-offers {} :relay-since-broadcast-seq 0 :relay-cursors {}))
                              (hub-common/bump-diag :subnet-id-reconciled))
                      st1 (hub-common/enqueue-actionable-events st0 [evt])]
-                 (merge (hub-common/native->compat
-                         (hub-common/hub-fx st1
-                                            {:stdout (vec (remove nil? [sub-ev evt]))
-                                             :extra (vec (remove nil? [sub-diag diag]))}))
-                        {:ok? true
-                         :reconciled? true
-                         :blocked? false}))))))))))
+                 (merge (hub-common/compat-fx
+                         st1 {:stdout (vec (remove nil? [sub-ev evt]))
+                              :extra (vec (remove nil? [sub-diag diag]))})
+                        {:ok? true :reconciled? true :blocked? false}))))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Discover, Reoffer Backoff & Silence Alerts
@@ -246,8 +241,8 @@
 (defn- cmd-get [m & ks] (some #(get m %) ks))
 
 (defn- plain-res
-  ([st resp] (hub-common/native->compat (hub-common/hub-fx st {:reply resp})))
-  ([st resp fx] (hub-common/native->compat (hub-common/hub-fx st {:reply resp :extra fx}))))
+  ([st resp] (hub-common/compat-fx st {:reply resp}))
+  ([st resp fx] (hub-common/compat-fx st {:reply resp :extra fx})))
 
 (defn- math-pow-2 [n]
   #?(:clj (long (Math/pow 2.0 (double n)))
@@ -406,37 +401,39 @@
      (cond-> (assoc c :count (long (or (get-in c [:response "count"]) 0)))
        (true? (get-in c [:response "paused"])) (assoc :paused? true)))))
 
+(defn- compat-ok [res]
+  (let [c (hub-common/native->compat res)]
+    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+
 (defn commit-delivery-outcome
   "Delegated to `bitecho.hub.session/commit-delivery-outcome`."
   [state intent outcome]
-  (let [c (hub-common/native->compat
-           (hub-session/commit-delivery-outcome state intent outcome))]
-    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+  (compat-ok (hub-session/commit-delivery-outcome state intent outcome)))
+
+(defn- compat-pending [res]
+  (let [c (hub-common/native->compat res)]
+    (assoc c :ok? (or (true? (:ok? c)) (true? (get-in c [:response "pending"]))))))
 
 (defn prepare-send-compat
   "Compat delegator to `bitecho.hub.session/prepare-send`."
   [state cmd-map privkey-bytes]
-  (let [c (hub-common/native->compat (hub-session/prepare-send state cmd-map privkey-bytes))]
-    (assoc c :ok? (or (true? (:ok? c)) (true? (get-in c [:response "pending"]))))))
+  (compat-pending (hub-session/prepare-send state cmd-map privkey-bytes)))
 
 (defn prepare-broadcast-compat
   "Compat delegator to `bitecho.hub.messaging/prepare-broadcast`."
   ([state cmd-map privkey-bytes] (prepare-broadcast-compat state cmd-map privkey-bytes nil))
   ([state cmd-map privkey-bytes opts]
-   (let [c (hub-common/native->compat (hub-msg/prepare-broadcast state cmd-map privkey-bytes opts))]
-     (assoc c :ok? (or (true? (:ok? c)) (true? (get-in c [:response "pending"])))))))
+   (compat-pending (hub-msg/prepare-broadcast state cmd-map privkey-bytes opts))))
 
 (defn commit-storage-put-compat
   "Compat delegator to `bitecho.hub.storage/commit-storage-put-outcome`."
   [state intent outcome]
-  (let [c (hub-common/native->compat (hub-storage/commit-storage-put-outcome state intent outcome))]
-    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+  (compat-ok (hub-storage/commit-storage-put-outcome state intent outcome)))
 
 (defn commit-artifact-put-compat
   "Compat delegator to `bitecho.hub.storage/commit-artifact-put-outcome`."
   [state intent outcome]
-  (let [c (hub-common/native->compat (hub-storage/commit-artifact-put-outcome state intent outcome))]
-    (assoc c :ok? (boolean (get-in c [:response "ok"])))))
+  (compat-ok (hub-storage/commit-artifact-put-outcome state intent outcome)))
 
 (defn commit-pointer-replication-compat
   "Compat delegator to `bitecho.hub.storage/commit-pointer-replication-outcome`."
@@ -554,11 +551,10 @@
           (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
             (let [ev {"event" "budget-floor-reached" "spendable" spendable
                       "required_burn" required-burn "min_balance" (long min-balance)}]
-              (hub-common/native->compat
-               (hub-common/hub-fx
-                (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
-                {:reply (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
-                 :stdout [ev]})))
+              (hub-common/compat-fx
+               (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
+               {:reply (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
+                :stdout [ev]}))
             (let [res (if (and (nil? privkey-bytes) (contains? signing-command-verbs cmd-name))
                         (let [[st1 fx1] (hub-econ/keystore-locked-result state cmd-name)]
                           (plain-res st1
@@ -593,13 +589,12 @@
                               reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)]
                           (if (some? reply)
                             (hub-common/project-canonical-fx-extras
-                             (assoc (hub-common/native->compat
-                                     (hub-common/hub-fx
-                                      (if root-in? new-light (assoc new-light :kernel k1-meta))
-                                      {:reply (:response reply)
-                                       :envelopes (vec (or (:net-envelopes reply) []))
-                                       :stdout (vec (or (:stdout-events reply) []))
-                                       :extra (vec (or (:effects reply) []))}))
+                             (assoc (hub-common/compat-fx
+                                     (if root-in? new-light (assoc new-light :kernel k1-meta))
+                                     {:reply (:response reply)
+                                      :envelopes (vec (or (:net-envelopes reply) []))
+                                      :stdout (vec (or (:stdout-events reply) []))
+                                      :extra (vec (or (:effects reply) []))})
                                     :kernel (if root-in? k1 k1-meta))
                              kfx)
                             (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)

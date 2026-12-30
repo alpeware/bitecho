@@ -251,11 +251,8 @@
   [state verb-or-cmd params privkey-bytes]
   (let [norm (normalize-cli-invocation verb-or-cmd params)
         wrap (fn [st resp opts]
-               (merge (hub-common/native->compat
-                       (hub-common/hub-fx st {:reply resp
-                                              :envelopes (:envelopes opts)
-                                              :stdout (:stdout opts)
-                                              :extra (:effects opts)}))
+               (merge (hub-common/compat-fx st {:reply resp :envelopes (:envelopes opts)
+                                                :stdout (:stdout opts) :extra (:effects opts)})
                       {:effects (vec (or (:effects opts) []))}
                       (dissoc opts :envelopes :stdout :effects)))]
     (if-not (:ok? norm)

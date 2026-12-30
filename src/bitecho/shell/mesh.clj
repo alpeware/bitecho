@@ -45,7 +45,7 @@
            [java.util.concurrent Executors LinkedBlockingQueue Semaphore TimeUnit]))
 
 (def ^:private inc0 (fnil inc 0))
-(defn- safe-close-dc! [x] (try (api/close! x) (catch Exception _ nil)))
+(defn- safe-close-dc! [x] (try (api/close! x) (catch Exception _)))
 
 (defn log-mesh-error
   "Logs an error message and exception with context for mesh operations."
@@ -57,11 +57,15 @@
 ;; Shared In-Memory Bus for Fast Test Transport
 ;; ---------------------------------------------------------------------------
 
-(defonce ^:private jvm-mesh-runtime-atom
-  (atom {:in-memory-bus {}
-         :peer-mesh-chunk-handlers {}
-         :active-subnet-policies {}
-         :last-saved-snapshots {}}))
+(defonce ^{:doc "BIP-074B: Single-authority JVM mesh shell runtime root via `runtime/create-runtime`."}
+  jvm-mesh-runtime-atom
+  (:state-atom
+   (bip048-rt/create-runtime
+    {} nil
+    {:root-extras {:in-memory-bus {}
+                   :peer-mesh-chunk-handlers {}
+                   :active-subnet-policies {}
+                   :last-saved-snapshots {}}})))
 
 ;; ---------------------------------------------------------------------------
 ;; Snapshot Persistence (Merged from bitecho.shell.persistence in BIP-060 W8-B)
@@ -115,10 +119,8 @@
         (do
           (jvm-shell/write-atomic-fsync! (.getAbsolutePath file)
                                          (fressian/write-standard-fressian (fressian/normalize-for-wire safe-state)))
-          (swap! jvm-mesh-runtime-atom
-                 #(-> %
-                      (assoc-in [:last-saved-snapshots path-key :state] safe-state)
-                      (update-in [:last-saved-snapshots path-key :saved-count] inc0)))))
+          (swap! jvm-mesh-runtime-atom update-in [:last-saved-snapshots path-key]
+                 #(-> % (assoc :state safe-state) (update :saved-count inc0)))))
       true)))
 
 (defn load-state-from-disk
@@ -234,47 +236,28 @@
           (if (empty? rem-peers)
             {:ok? false :reason last-err}
             (let [[peer-hex conn] (first rem-peers)
-                  peer-node (:node conn)
-                  ch-id (or (:channel-id conn) 0)
+                  fail #(hash-map :ok? false :reason %)
                   req-id (str "jvm-peer-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (System/nanoTime))
                   q (LinkedBlockingQueue.)]
               (swap! jvm-mesh-runtime-atom assoc-in [:peer-mesh-chunk-handlers req-id] q)
               (let [peer-res
                     (try
                       (loop [asm (state-root/init-mesh-chunk-assembly cid chunk-bytes)
-                             offset 0
-                             length chunk-bytes
-                             wait-ms probe-ms
-                             retried? false]
+                             offset 0 length chunk-bytes wait-ms probe-ms retried? false]
                         (let [remaining (- deadline-ms (System/currentTimeMillis))]
                           (if (<= remaining 0)
-                            {:ok? false :reason :mesh-total-timeout}
-                            (let [req (state-root/build-mesh-chunk-request cid offset length req-id)
-                                  sent-ok? (try
-                                             (api/send! peer-node (server-shared/encode-peer-mesh-frame req) ch-id)
-                                             true
-                                             (catch Exception _ false))]
-                              (if-not sent-ok?
-                                {:ok? false :reason :mesh-send-failed}
-                                (let [resp (.poll q (min wait-ms remaining) TimeUnit/MILLISECONDS)]
-                                  (if (nil? resp)
-                                    (if-not retried?
-                                      (recur asm offset length chunk-ms true)
-                                      {:ok? false :reason :mesh-chunk-timeout})
-                                    (let [step (state-root/reduce-mesh-chunk-response asm resp)]
-                                      (cond
-                                        (not (:ok? step))
-                                        {:ok? false :reason (or (:error step) :mesh-chunk-error)}
-
-                                        (:done? step)
-                                        {:ok? true :bytes (:bytes step) :source :mesh :peer peer-hex}
-
-                                        :else
-                                        (recur (:state step)
-                                               (long (get-in step [:next-req :offset]))
-                                               (long (get-in step [:next-req :length]))
-                                               chunk-ms
-                                               false))))))))))
+                            (fail :mesh-total-timeout)
+                            (if-not (try (api/send! (:node conn) (server-shared/encode-peer-mesh-frame (state-root/build-mesh-chunk-request cid offset length req-id)) (or (:channel-id conn) 0)) true (catch Exception _ false))
+                              (fail :mesh-send-failed)
+                              (if-let [resp (.poll q (min wait-ms remaining) TimeUnit/MILLISECONDS)]
+                                (let [step (state-root/reduce-mesh-chunk-response asm resp)]
+                                  (cond
+                                    (not (:ok? step)) (fail (or (:error step) :mesh-chunk-error))
+                                    (:done? step) {:ok? true :bytes (:bytes step) :source :mesh :peer peer-hex}
+                                    :else (recur (:state step) (long (get-in step [:next-req :offset])) (long (get-in step [:next-req :length])) chunk-ms false)))
+                                (if-not retried?
+                                  (recur asm offset length chunk-ms true)
+                                  (fail :mesh-chunk-timeout)))))))
                       (finally
                         (swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc req-id)))]
                 (if (:ok? peer-res)
@@ -360,11 +343,8 @@
    `push-mesh-diagnostic` (bounded ring) and logs non-silently via `log-mesh-error`."
   [diag]
   (when (some? diag)
-    (swap! jvm-mesh-runtime-atom
-           (fn [st]
-             (update st :conn-diagnostics
-                     (fn [cur]
-                       (core-mesh/push-mesh-diagnostic (or cur {}) diag)))))
+    (swap! jvm-mesh-runtime-atom update :conn-diagnostics
+           #(core-mesh/push-mesh-diagnostic (or % {}) diag))
     (log-mesh-error (str "Mesh conn diagnostic: " (pr-str diag)) nil)
     diag))
 
@@ -566,7 +546,7 @@
                                                        (map? raw-ac) raw-ac)
                                               accounts (when (map? ac-map) (or (:accounts ac-map) ac-map))]
                                           (when (map? accounts)
-                                            [nid (into {} (map (fn [[k v]] [k (if (map? v) (into {} v) v)])) accounts)])))
+                                            [nid (update-vals accounts #(if (map? %) (into {} %) %))])))
                                       parsed-snapshots)))
           accountz-converged? (if has-accountz?
                                 (let [ac-vals (vals accountz-maps)]
@@ -577,19 +557,14 @@
                                     :else true))
                                 true)
 
-          max-failed (apply max (map :failed-rcpts snaps))
-          max-fin-lag (apply max (map :fin-lag snaps))
-          max-exec-lag (apply max (map :exec-lag snaps))
-          total-dropped (reduce + 0 (map :conn-drop snaps))
-          total-stale (reduce + 0 (map :conn-stale snaps))
+          [max-failed max-fin-lag max-exec-lag] (mapv #(apply max (map % snaps)) [:failed-rcpts :fin-lag :exec-lag])
+          [total-dropped total-stale] (mapv #(reduce + 0 (map % snaps)) [:conn-drop :conn-stale])
           finality-healthy? (and (<= fin-epoch-skew 2)
                                  (<= max-fin-lag (schema/long0 (:max-finalization-lag opts) 10))
                                  (<= max-exec-lag (schema/long0 (:max-execution-lag opts) 2)))
 
           ;; Wire protocol version convergence check (rolling upgrade window <= 1)
-          wire-versions (vec (keep #(or (get-in % [:connz :protocol_version])
-                                        (get-in % [:connz "protocol_version"]))
-                                   snaps))
+          wire-versions (vec (keep #(schema/kget (:connz %) :protocol_version "protocol_version") snaps))
           [wire-version-status wire-version-converged?]
           (if (or (some :connz snaps) (true? (:require-wire-version? opts)))
             (if (< (count wire-versions) n-snaps)
@@ -650,12 +625,11 @@
                             (get-in shell-node [:shell-node :state-atom]))]
          (when (instance? clojure.lang.IDeref st-atom)
            (kernel/chain-state @st-atom))
-         (when-let [sh (if (:shell-node shell-node) (:shell-node shell-node) shell-node)]
+         (when-let [sh (or (:shell-node shell-node) shell-node)]
            (when-let [ev-in (:events-in sh)]
              (let [reply-ch (async/promise-chan)]
                (async/put! ev-in {:type :query-state :reply-chan reply-ch})
-               (let [[val _] (async/alts!! [reply-ch (async/timeout timeout-ms)])]
-                 val)))))))))
+               (first (async/alts!! [reply-ch (async/timeout timeout-ms)]))))))))))
 
 (defn make-http-handler
   "Creates an HttpHandler for healthz, statusz, connz, burnsz, and accountz endpoints."
@@ -663,7 +637,8 @@
   (let [{:keys [shell-node peer-conns agent-conns transport in-mem-bus identity]} ctx
         cur-st #(or (query-node-state shell-node 500) (kernel/chain-state fallback-state))
         cur-diag #(mesh-conn-diagnostics-summary (when peer-conns @peer-conns) (when agent-conns @agent-conns))
-        into-maps #(into {} (map (fn [[k v]] [k (into {} v)])) %)]
+        into-maps #(update-vals % (partial into {}))
+        pr-ln #(vector 200 (str (pr-str %) "\n"))]
     (reify HttpHandler
       (handle [_ exchange]
         (let [uri (.getRequestURI ^HttpExchange exchange)
@@ -680,28 +655,26 @@
                             " jvm_heap_used=" heap-used-bytes
                             " jvm_direct_buf_bytes=" direct-buffer-bytes
                             " jvm_direct_buf_count=" direct-buffer-count "\n")])
-                "/connz" [200 (str (pr-str (cur-diag)) "\n")]
-                "/burnsz" [200 (str (pr-str (sm/extract-burn-window (cur-st))) "\n")]
+                "/connz" (pr-ln (cur-diag))
+                "/burnsz" (pr-ln (sm/extract-burn-window (cur-st)))
                 "/accountz"
                 (let [st (cur-st)
                       q (.getQuery uri)
-                      pubkey (when q (second (re-find #"(?:^|&)pubkey=([^&]+)" q)))
-                      nonce (when q (second (re-find #"(?:^|&)nonce=([^&]+)" q)))
+                      [pubkey nonce] (when q (mapv #(second (re-find % q)) [#"(?:^|&)pubkey=([^&]+)" #"(?:^|&)nonce=([^&]+)"]))
                       fin-ep (schema/long0 (:last-executed-finalized-epoch st))
                       snap (when (and pubkey nonce identity (map? st))
-                             (try (core-mesh/build-validator-chain-state-snapshot st identity pubkey nonce) (catch Exception _ nil)))
-                      resp (cond
-                             pubkey
-                             (cond-> {:pubkey pubkey :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
-                                      :spendable (sm/spendable-balance st pubkey) :finalized-epoch fin-ep}
-                               snap (assoc :snapshot snap))
-                             (and q (str/includes? q "include-escrows=true"))
-                             {:accounts (into-maps (:ledger st)) :escrows (into-maps (cell-shadow/all-escrows st))
-                              :failed-receipts-count (schema/long0 (:failed-receipts-count st))
-                              :pending-receipts-count (long (count (or (:pending-receipts st) [])))
-                              :epoch (schema/long0 (:epoch st)) :finalized-epoch fin-ep}
-                             :else {:accounts (into-maps (:ledger st)) :finalized-epoch fin-ep})]
-                  [200 (str (pr-str resp) "\n")])
+                             (try (core-mesh/build-validator-chain-state-snapshot st identity pubkey nonce) (catch Exception _)))]
+                  (pr-ln (cond
+                           pubkey
+                           (cond-> {:pubkey pubkey :account (when-let [a (get (:ledger st) pubkey)] (into {} a))
+                                    :spendable (sm/spendable-balance st pubkey) :finalized-epoch fin-ep}
+                             snap (assoc :snapshot snap))
+                           (and q (str/includes? q "include-escrows=true"))
+                           {:accounts (into-maps (:ledger st)) :escrows (into-maps (cell-shadow/all-escrows st))
+                            :failed-receipts-count (schema/long0 (:failed-receipts-count st))
+                            :pending-receipts-count (long (count (or (:pending-receipts st) [])))
+                            :epoch (schema/long0 (:epoch st)) :finalized-epoch fin-ep}
+                           :else {:accounts (into-maps (:ledger st)) :finalized-epoch fin-ep})))
                 [404 "not found\n"])
               resp-bytes (.getBytes ^String body StandardCharsets/UTF_8)]
           (.set (.getResponseHeaders ^HttpExchange exchange) "Content-Type" "text/plain; charset=utf-8")
@@ -713,15 +686,11 @@
   "Starts embedded HTTP server if enabled."
   [http-cfg ctx total-peers fallback-state]
   (when (get http-cfg :enabled? true)
-    (let [port (int (get http-cfg :port 8080))
-          host (str (get http-cfg :host "127.0.0.1"))
-          server (HttpServer/create (InetSocketAddress. ^String host port) 0)
+    (let [server (HttpServer/create (InetSocketAddress. (str (get http-cfg :host "127.0.0.1")) (int (get http-cfg :port 8080))) 0)
           handler (make-http-handler ctx total-peers fallback-state)]
       (doseq [p ["/healthz" "/statusz" "/connz" "/burnsz" "/accountz"]]
         (.createContext server p handler))
-      (.setExecutor server (Executors/newVirtualThreadPerTaskExecutor))
-      (.start server)
-      server)))
+      (doto server (.setExecutor (Executors/newVirtualThreadPerTaskExecutor)) .start))))
 
 ;; ---------------------------------------------------------------------------
 ;; Mesh Transports & Lifecycle
@@ -735,22 +704,15 @@
   ([local-port setup cert-data local-ice local-fp]
    (create-peer-datachannel-node local-port setup cert-data local-ice local-fp nil))
   ([local-port setup cert-data local-ice local-fp turn-config]
-   (let [opts (server-shared/build-peer-datachannel-opts local-port setup turn-config)
-         local-sdp-params {:port local-port
-                           :ice-ufrag (:ufrag local-ice)
-                           :ice-pwd (:pwd local-ice)
-                           :fingerprint local-fp
-                           :setup setup}
-         dc-keys [:running :state-atom :channel :selector :loop-future :remote-addr :callbacks]
+   (let [dc-keys [:running :state-atom :channel :selector :loop-future :remote-addr :callbacks]
          dc-root-atom (rt-adapter/init-atom-cursor!
                        jvm-mesh-runtime-atom
                        [:dc-instances (java.util.UUID/randomUUID)]
                        (assoc (zipmap dc-keys (repeat nil)) :running false))]
-     (into {:opts opts
-            :cert-data cert-data
-            :ice-creds local-ice
-            :local-sdp-params local-sdp-params
-            :shared-channel? false}
+     (into {:opts (server-shared/build-peer-datachannel-opts local-port setup turn-config)
+            :cert-data cert-data :ice-creds local-ice :shared-channel? false
+            :local-sdp-params {:port local-port :ice-ufrag (:ufrag local-ice) :ice-pwd (:pwd local-ice)
+                               :fingerprint local-fp :setup setup}}
            (map (fn [k] [k (server-shared/make-atom-cursor dc-root-atom [k])]))
            dc-keys))))
 
@@ -1107,16 +1069,14 @@
     (let [chain-st (kernel/chain-state state-to-save)]
       (if (and node-id state-dir)
         (let [ep (schema/long0 (or (:last-executed-finalized-epoch chain-st) (:epoch chain-st)))
+              ke (or keep-epochs snap/default-keep-epochs)
+              mk (or min-keep snap/default-min-keep)
               diag! #(default-mesh-conn-diagnose! (assoc % :fx/type :fx/diagnose))
               [st1 effs1] (snap/transition-writer writer-st {:type :request-write :epoch ep :payload chain-st :node-id node-id})
               handlers {:write-snapshot!
                         (fn [{:keys [payload epoch generation]}]
-                          (let [wres (save-epoch-snapshot!
-                                      state-dir node-id payload
-                                      {:epoch epoch :keep-epochs (or keep-epochs snap/default-keep-epochs)
-                                       :min-keep (or min-keep snap/default-min-keep) :skip-prune? true})]
-                            (when-not (:ok? wres)
-                              (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
+                          (let [wres (save-epoch-snapshot! state-dir node-id payload {:epoch epoch :keep-epochs ke :min-keep mk :skip-prune? true})]
+                            (when-not (:ok? wres) (diag! {:reason :snapshot-write-failed :epoch epoch :error (:error wres)}))
                             {:follow-up-events
                              [(assoc (if (:ok? wres)
                                        {:type :write-succeeded :filename (:filename wres) :wrote? true :ok? true}
@@ -1124,10 +1084,8 @@
                                      :generation generation :epoch epoch)]}))
                         :prune-snapshots!
                         (fn [{:keys [current-epoch generation] :as eff}]
-                          (let [pres (prune-epoch-snapshots!
-                                      state-dir (or (:node-id eff) node-id) current-epoch
-                                      {:keep-epochs (or (:keep-epochs eff) keep-epochs snap/default-keep-epochs)
-                                       :min-keep (or (:min-keep eff) min-keep snap/default-min-keep)})]
+                          (let [pres (prune-epoch-snapshots! state-dir (or (:node-id eff) node-id) current-epoch
+                                                             {:keep-epochs (or (:keep-epochs eff) ke) :min-keep (or (:min-keep eff) mk)})]
                             {:follow-up-events
                              [(assoc (if (:ok? pres)
                                        {:type :prune-succeeded :deleted-count (long (:deleted pres 0))}
@@ -1182,9 +1140,12 @@
                   :allow-memory-only? (not has-vf?)
                   :strict-dir-fsync? true})
          root? (and (kernel/kernel-root? initial-state) (contains? (:durable initial-state) :chain))
-         rt (bip048-rt/create-runtime {:chain (if root? (get-in initial-state [:durable :chain]) initial-state)} jvm-sh)
+         chain0 (if root? (get-in initial-state [:durable :chain]) initial-state)
+         rt (bip048-rt/create-runtime {:chain chain0} jvm-sh (when-let [sa (:state-atom opts)] {:state-atom sa}))
          state-atom (:state-atom rt)
-         _ (when root? (swap! state-atom merge (select-keys initial-state [:durable :ephemeral :diagnostics])))
+         _ (when (or root? (:state-atom opts))
+             (swap! state-atom #(cond-> (assoc-in % [:durable :chain] chain0)
+                                  root? (merge (select-keys initial-state [:durable :ephemeral :diagnostics])))))
          [events-in network-in net-out app-out] (repeatedly 4 #(async/chan 8192))
          persist-ch (when persist? (async/chan 2))
          persist-done-ch (when persist? (start-persistence-worker! persist-ch snapshot-filename opts))
@@ -1276,19 +1237,19 @@
 (defn stop-mesh-node!
   "Stops all running resources of a mesh node cleanly."
   [mesh-node]
-  (when-let [^HttpServer srv (:http-server mesh-node)] (try (.stop srv 0) (catch Exception _ nil)))
-  (when-let [^java.util.concurrent.ExecutorService exec (:ticker-executor mesh-node)] (try (.shutdownNow exec) (catch Exception _ nil)))
+  (when-let [^HttpServer srv (:http-server mesh-node)] (try (.stop srv 0) (catch Exception _)))
+  (when-let [^java.util.concurrent.ExecutorService exec (:ticker-executor mesh-node)] (try (.shutdownNow exec) (catch Exception _)))
   (doseq [k [:agent-listener :agent-tcp-listener]] (when-let [l (k mesh-node)] (safe-close-dc! l)))
   (doseq [k [:peer-conns :agent-conns]]
     (when-let [cs (k mesh-node)] (doseq [ck (keys @cs)] (apply-mesh-conn-event! cs ck {:type :shutdown}))))
   (when-let [psw (:peer-snapshot-waiters mesh-node)]
-    (doseq [p (vals @psw)] (try (deliver p nil) (catch Exception _ nil)))
+    (doseq [p (vals @psw)] (try (deliver p nil) (catch Exception _)))
     (reset! psw {}))
   (when-let [pwds (:peer-ice-pwds mesh-node)] (reset! pwds {:order []}))
   (swap! jvm-mesh-runtime-atom assoc :peer-mesh-chunk-handlers {})
   (when (= (:transport mesh-node) :in-memory)
     (swap! jvm-mesh-runtime-atom update :in-memory-bus dissoc (get-in mesh-node [:identity :pubkey-hex])))
-  (when-let [sh (:shell-node mesh-node)] (try (stop-node sh) (catch Exception _ nil)))
+  (when-let [sh (:shell-node mesh-node)] (try (stop-node sh) (catch Exception _)))
   true)
 
 (defn start-mesh-node!
@@ -1355,11 +1316,11 @@
                                        cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
                                        (fn [m] (rt-adapter/dissoc-peer-ice-pwd m u)))))
                               (reg :shell/mesh-peer-snapshot-waiters 256 :timeout {:on-shutdown true}
-                                   #(when % (try (deliver % nil) (catch Exception _ nil))))
+                                   #(when % (try (deliver % nil) (catch Exception _))))
                               (reg :shell/mesh-chunk-handlers state-root/default-max-chunk-handlers :timeout {:timeout-ms 15000}
                                    #(swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc %))])))
          nodes-cfg (get-in config [:cluster :nodes] {})
-         node-idx (into {} (map-indexed (fn [i k] [k i]) (sort-by name (keys nodes-cfg))))
+         node-idx (into {} (map-indexed #(vector %2 %1) (sort-by name (keys nodes-cfg))))
          ctx {:node-id node-id :config config :identity identity :transport transport
               :shell-node shell-node :state-root-atom state-root-atom :cas-retry-atom cas-retry-atom
               :peer-conns peer-conns :agent-conns agent-conns :peer-ice-pwds peer-ice-pwds
@@ -1371,7 +1332,8 @@
          (try (init-datachannel-peer! ctx pid pcfg)
               (catch Exception e (log-mesh-error (str "Failed to initialize peer " pid) e)))))
      (start-net-out-loop! ctx)
-     (let [node-map (merge (dissoc ctx :ledger-sync-atom :in-mem-bus :node-idx :nodes-cfg)
+     (let [mk-l #(init-agent-listener! config identity shell-node transport agent-conns peer-ice-pwds %)
+           node-map (merge (dissoc ctx :ledger-sync-atom :in-mem-bus :node-idx :nodes-cfg)
                            {:state-atom (:state-atom shell-node)
                             :http-server (start-http-server! (get config :http {}) ctx
                                                              (count (disj (set (keys nodes-cfg)) node-id))
@@ -1379,8 +1341,8 @@
                             :ticker-executor (start-ticker! ctx (or (get-in config [:protocol :tick-interval-ms])
                                                                     (get-in initial-state [:config :tick-interval-ms])
                                                                     (:tick-interval-ms config/devnet-config) 10000))
-                            :agent-listener (init-agent-listener! config identity shell-node transport agent-conns peer-ice-pwds false)
-                            :agent-tcp-listener (init-agent-listener! config identity shell-node transport agent-conns peer-ice-pwds true)})]
+                            :agent-listener (mk-l false)
+                            :agent-tcp-listener (mk-l true)})]
        (assoc node-map :stop! #(stop-mesh-node! node-map))))))
 
 ;; =============================================================================

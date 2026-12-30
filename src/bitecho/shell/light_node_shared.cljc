@@ -104,10 +104,15 @@
 (defn- safe-deref-state [state-atom] (when (atom-instance? state-atom) @state-atom))
 
 (defn- finalize-publish-commit [committed net-receipt prep]
-  (assoc (dissoc committed :ok?)
-         :net-envelopes (if (and (:ok? committed) (emit-legacy-artifact-rep-envelopes? net-receipt))
-                          (:net-envelopes prep)
-                          [])))
+  (hub-common/update-compat
+   (dissoc committed :ok?) (:state committed)
+   {:envelopes (if (and (:ok? committed) (emit-legacy-artifact-rep-envelopes? net-receipt))
+                 (:net-envelopes prep) [])}))
+
+(defn- apply-out-write-res [res0 out-write-res state-atom]
+  (if (:applied? out-write-res)
+    (hub-common/update-compat res0 @state-atom {:reply (:response out-write-res)})
+    res0))
 
 (defn- close-entry! [entry]
   (when-let [cf (when (map? entry) (:close-fn entry))]
@@ -829,9 +834,7 @@
                                 (apply-cas-cache! io state-file res0 state-atom)
                                 (let [out-write-res ((:maybe-write-artifact-out-file! io)
                                                      eff-domain-verb effective-map (:response res0) state-atom)
-                                      res1 (if (:applied? out-write-res)
-                                             (assoc res0 :response (:response out-write-res) :state @state-atom)
-                                             res0)
+                                      res1 (apply-out-write-res res0 out-write-res state-atom)
                                       art-relay (light-rt/extract-cmd-relay-url effective-map relay-url)]
                                   (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
                                     ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
@@ -1529,35 +1532,16 @@
                                               (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
                                                                     (mw eff-domain-verb cmd-map (:response res0) state-atom)
                                                                     {:applied? false})
-                                                    res1 (if (:applied? out-write-res)
-                                                           (assoc res0 :response (:response out-write-res) :state @state-atom)
-                                                           res0)]
-                                                (on-dispatched {:prev-state prev-state :res1 res1})))]
+                                                    res1 (apply-out-write-res res0 out-write-res state-atom)]
+                                                (on-dispatched {:prev-state prev-state :res1 res1})))
+                                  run-io! (fn [k & args]
+                                            (if-let [h (k io)] (apply h args) (unsupported-verb! done-one! verb)))]
                               (cond
-                                (:stage-c-verb? cls)
-                                (if-let [h (:handle-stage-c-verb! io)]
-                                  (h verb cmd-map state-atom identity state-file effective-relay-url opts done-one!)
-                                  (unsupported-verb! done-one! verb))
-
-                                (:faucet-claim-verb? cls)
-                                (if-let [h (:handle-faucet-claim! io)]
-                                  (h cmd-map state-atom identity done-one!)
-                                  (unsupported-verb! done-one! verb))
-
-                                (:statusz-verb? cls)
-                                (if-let [h (:handle-statusz! io)]
-                                  (h cmd-map state-atom identity effective-relay-url opts done-one!)
-                                  (unsupported-verb! done-one! verb))
-
-                                (:chunked-artifact-put-verb? cls)
-                                (if-let [h (:handle-artifact-put-chunked! io)]
-                                  (h cmd-map state-atom identity effective-relay-url done-one!)
-                                  (unsupported-verb! done-one! verb))
-
-                                (:chunked-artifact-get-verb? cls)
-                                (if-let [h (:handle-artifact-get-chunked! io)]
-                                  (h cmd-map state-atom identity effective-relay-url done-one!)
-                                  (unsupported-verb! done-one! verb))
+                                (:stage-c-verb? cls) (run-io! :handle-stage-c-verb! verb cmd-map state-atom identity state-file effective-relay-url opts done-one!)
+                                (:faucet-claim-verb? cls) (run-io! :handle-faucet-claim! cmd-map state-atom identity done-one!)
+                                (:statusz-verb? cls) (run-io! :handle-statusz! cmd-map state-atom identity effective-relay-url opts done-one!)
+                                (:chunked-artifact-put-verb? cls) (run-io! :handle-artifact-put-chunked! cmd-map state-atom identity effective-relay-url done-one!)
+                                (:chunked-artifact-get-verb? cls) (run-io! :handle-artifact-get-chunked! cmd-map state-atom identity effective-relay-url done-one!)
 
                                 (:vcs-verb? cls)
                                 (if-let [h (:handle-vcs! io)]
@@ -1570,15 +1554,12 @@
                                                      :generation (or (:generation opts) (:shell-generation @state-atom)
                                                                      (kernel/current-generation @state-atom))))))
 
-                                (:storage-put-net? cls)
-                                (if (:post-artifact! io)
-                                  (execute-storage-put-net! state-atom cmd-map identity art-relay state-file io done-one!)
-                                  (unsupported-verb! done-one! verb))
-
-                                (:artifact-put-net? cls)
-                                (if (:post-artifact! io)
-                                  (execute-artifact-put-net! state-atom cmd-map identity art-relay io done-one!)
-                                  (unsupported-verb! done-one! verb))
+                                (or (:storage-put-net? cls) (:artifact-put-net? cls))
+                                (if-not (:post-artifact! io)
+                                  (unsupported-verb! done-one! verb)
+                                  (if (:storage-put-net? cls)
+                                    (execute-storage-put-net! state-atom cmd-map identity art-relay state-file io done-one!)
+                                    (execute-artifact-put-net! state-atom cmd-map identity art-relay io done-one!)))
 
                                 (light-rt/remote-mode-b-datalog-query? eff-domain-verb cmd-map)
                                 (light-rt/execute-remote-mode-b-datalog-query!
@@ -6252,7 +6233,7 @@
            on-rotated-commit! jvm-cmd-format?]}
    on-done]
   (let [st @state-atom
-        emit! (fn [ok? s r] (on-done (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))
+        emit! #(on-done (assoc (hub-common/compat-fx %2 {:reply %3}) :ok? %1))
         {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))]
     (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
     (if (str/blank? (str passphrase))
@@ -6390,7 +6371,7 @@
         enc-file (enc-file-path)
         {:keys [passphrase diagnostics]} (resolve-passphrase! (extract-cmd-passphrase-opts cmd-map opts))
         st @state-atom
-        emit! (fn [ok? s r] (on-done (assoc (hub-common/native->compat (hub-common/hub-fx s {:reply r})) :ok? ok?)))]
+        emit! #(on-done (assoc (hub-common/compat-fx %2 {:reply %3}) :ok? %1))]
     (when (and on-diagnostics! (seq diagnostics)) (on-diagnostics! diagnostics))
     (cond
       (not (file-exists? enc-file))

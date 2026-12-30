@@ -54,9 +54,9 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 176
+   :max-mutable-cells 170
    :max-effect-executors-broad 10
-   :max-legacy-effect-shapes 31
+   :max-legacy-effect-shapes 20
    :max-fx-op-pairs 131
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
@@ -86,8 +86,8 @@
    :max-light-node-unhandled-lifecycle-ops 0
    :max-raw-peer-mesh-sends 0
    :max-core-shell-requires 2
-   ;; BIP-073 / BIP-074A Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
-   :max-duplicate-shell-state-roots 2
+   ;; BIP-073 / BIP-074B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
+   :max-duplicate-shell-state-roots 0
    :max-core-io-calls 744
    :min-type-table-field-readers 1
    :max-admission-stacks 7

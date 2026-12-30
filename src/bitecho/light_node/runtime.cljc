@@ -124,10 +124,10 @@
                                     [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])))))
              stdout-evs (into (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
                                            (:stdout-events reconciled-res)))
-                                    (:stdout-events dac-rec))
+                                    (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout-event (:op %))) (:payload %))
+                                          (:effects dac-rec)))
                               (:stdout-events gen-rec))]
-         (merge (hub-common/native->compat
-                 (hub-common/hub-fx st {:stdout stdout-evs :extra (:effects gen-rec)}))
+         (merge (hub-common/compat-fx st {:stdout stdout-evs :extra (:effects gen-rec)})
                 {:ok? true
                  :effects (:effects gen-rec)
                  :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
@@ -1171,7 +1171,7 @@
                             next-diags (get-in cmd-res [:state :diagnostics])
                             clean-st (prune-if-disk (cond-> st0 next-diags (assoc :diagnostics next-diags)))]
                         (reset! state-atom clean-st)
-                        (on-done (assoc cmd-res :state clean-st :response resp1))))))))))
+                        (on-done (hub-common/update-compat cmd-res clean-st {:reply resp1}))))))))))
 
           :vcs/import
           (if-not (fn? (:walk-import-dir! vcs-io))

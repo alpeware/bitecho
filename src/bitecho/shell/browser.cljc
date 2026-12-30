@@ -4997,8 +4997,9 @@
 (defn project-inbound-wire-events
   "Pure projector computing all browser UI/event-stream notifications, newly arrived
    pending offers, and inbound `sci-eval` peer-RPC requests from an inbound wire step."
-  [{:keys [prev-st new-st stdout-events now-ms]}]
-  (let [prev-offers (or (:pending-offers prev-st) {})
+  [{:keys [prev-st new-st events stdout-events now-ms]}]
+  (let [ev-list (or events stdout-events)
+        prev-offers (or (:pending-offers prev-st) {})
         curr-offers (or (:pending-offers new-st) {})
         prev-sessions (or (:sessions prev-st) {})
         curr-sessions (or (:sessions new-st) {})
@@ -5030,14 +5031,14 @@
                                :timestamp-ms (or (schema/kget m :timestamp-ms :timestamp_ms) now-ms)})
                             new-direct-msgs)
         bcast-events (mapv #(build-broadcast-received-event % nil now-ms) new-bcast-msgs)
-        stdout-ui-events (vec (keep #(normalize-wire-stdout-browser-event % now-ms) stdout-events))
+        stdout-ui-events (vec (keep #(normalize-wire-stdout-browser-event % now-ms) ev-list))
         sci-eval-reqs (filterv #(and (= "peer-rpc-exec-request" (get % "event"))
                                      (= "sci-eval" (get % "op")))
-                               stdout-events)]
+                               ev-list)]
     {:new-msgs (into new-direct-msgs new-bcast-msgs)
      :new-offers new-offers
      :pre-routing-events (into offer-events session-events)
-     :post-routing-events (-> [] (into direct-events) (into bcast-events) (into stdout-ui-events))
+     :post-routing-events (into (into direct-events bcast-events) stdout-ui-events)
      :sci-eval-requests sci-eval-reqs}))
 
 (defn verify-and-apply-chain-state-response

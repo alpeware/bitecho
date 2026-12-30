@@ -1153,7 +1153,7 @@
                     :file-exists? #(.exists (io/file %))
                     :read-utf8! #(slurp (io/file %))}
         mk (fn [st resp & [effs]]
-             (cond-> (select-keys (hub-common/native->compat (hub-common/hub-fx st {:reply resp :extra effs}))
+             (cond-> (select-keys (hub-common/compat-fx st {:reply resp :extra effs})
                                   [:state :response])
                (some? effs) (assoc :effects effs)))]
     (case verb

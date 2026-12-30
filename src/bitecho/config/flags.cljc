@@ -190,8 +190,7 @@
           :provenance :cli
           :anchors anchors
           :state st1
-          :effects []
-          :stdout-events []})
+          :effects []})
 
        :clear
        (let [diag {:fx/type :fx/diagnose
@@ -211,8 +210,7 @@
           :provenance :cleared
           :anchors #{}
           :state st1
-          :effects [diag]
-          :stdout-events [evt]})
+          :effects [diag {:fx/type :fx/emit :op :stdout-event :payload evt}]})
 
        ;; :omit
        (if (seq inherited)
@@ -235,8 +233,7 @@
             :provenance :config
             :anchors inherited
             :state st1
-            :effects [diag]
-            :stdout-events [evt]})
+            :effects [diag {:fx/type :fx/emit :op :stdout-event :payload evt}]})
          (let [st1 (-> state
                        (assoc :trusted-dac-anchors #{}
                               :trusted-dac-anchors-provenance :default)
@@ -246,8 +243,7 @@
             :provenance :default
             :anchors #{}
             :state st1
-            :effects []
-            :stdout-events []}))))))
+            :effects []}))))))
 
 (defn- non-blank-str [s] (when (and (string? s) (not (str/blank? s))) s))
 

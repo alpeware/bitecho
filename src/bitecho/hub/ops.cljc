@@ -997,7 +997,7 @@
                           :total-bytes (long (or total-bytes 0))
                           :burn burn-amt
                           :local-only? local-only?
-                          :net-envelopes []}}
+                          :envelopes []}}
           (let [local-prev-seq (core-record/state-min-seq state subnet ptr-path)
                 prev-seq (max local-prev-seq (long (or min-remote-seq 0)))
                 seq-num (long (if (some? (:seq parsed)) (:seq parsed) (inc prev-seq)))]
@@ -1061,14 +1061,15 @@
                                     :total-bytes (long (or total-bytes 0))
                                     :burn committed-burn
                                     :local-only? local-only?
-                                    :net-envelopes (if gossip-env [gossip-env] [])}}))))))))))
+                                    :envelopes (if gossip-env [gossip-env] [])}}))))))))))
 
 (defn commit-vcs-write-outcome
   "BIP-052 Phase A (Pure Sans-IO): Phase 2 of fail-closed `vcs import` / `vcs apply`."
   [state write-intent outcome]
   (let [{:keys [op-name subnet path pointer tree-cid tree-blob file-blobs upload-blobs
-                base-tree-cid files-count total-bytes burn local-only? net-envelopes]
+                base-tree-cid files-count total-bytes burn local-only?]
          ptr-seq :seq} write-intent
+        net-envelopes (or (:envelopes write-intent) (:net-envelopes write-intent))
         ok? (true? (:ok? outcome))]
     (if-not ok?
       (let [err-k (or (:error-kw outcome) :vcs-upload-failed)

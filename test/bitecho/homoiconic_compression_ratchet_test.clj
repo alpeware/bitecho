@@ -59,24 +59,24 @@
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 328134
-   :max-sexprs-per-cap 6982.2
+   :max-total-sexprs 328127
+   :max-sexprs-per-cap 6981.5
    :min-cljc-share 0.7865
    :max-ns-sexprs 14456
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-074A; zero slack)
-   :max-shell-total-sexprs 103187
-   :max-shell-browser-sexprs 23176
-   :max-shell-node-light-sexprs 26356
-   :max-shell-jvm-light-sexprs 7933
-   :max-shell-node-full-sexprs 21605
-   :max-shell-jvm-full-sexprs 11276
+   ;; P4: Per-target shell s-exprs (BIP-074B; zero slack)
+   :max-shell-total-sexprs 103172
+   :max-shell-browser-sexprs 23174
+   :max-shell-node-light-sexprs 26345
+   :max-shell-jvm-light-sexprs 7932
+   :max-shell-node-full-sexprs 21604
+   :max-shell-jvm-full-sexprs 11272
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 5
-   :max-total-atoms 20
+   :max-total-atoms 17
    :max-crypto-atoms 0
-   :max-shell-atoms 20
+   :max-shell-atoms 17
    :max-economy-atoms 0
    :max-volatiles 30
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
@@ -98,12 +98,12 @@
    :max-v1-sniffers 0
    ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-069 Wave 2B)
    :max-test-files 154
-   :max-test-sexprs 337422
-   :max-test-prod-sexpr-ratio 1.02821
+   :max-test-sexprs 337369
+   :max-test-prod-sexpr-ratio 1.02817
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
-   :min-defspec-share 0.41526})
+   :min-defspec-share 0.41818})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

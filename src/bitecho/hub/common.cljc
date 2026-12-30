@@ -954,6 +954,19 @@
        fx-vec))
     res))
 
+(defn compat-fx
+  "Shorthand for `(native->compat (hub-fx st opts))`."
+  [st opts]
+  (native->compat (hub-fx st opts)))
+
+(defn update-compat
+  "Updates a compat result map `res` with `st` and field overrides in `opts`."
+  [res st opts]
+  (merge res
+         (compat-fx st (merge {:reply (:response res) :envelopes (:net-envelopes res)
+                               :stdout (:stdout-events res) :extra (:effects res)}
+                              opts))))
+
 (defn finalize-native-hub-step
   "Finalizes a native `[st1 fx]` hub step: normalizes `:fx/diagnose` `:code`, appends
    diagnostic delta effects, and recursively scrubs secret keys from all emitted effects."

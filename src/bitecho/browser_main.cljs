@@ -2277,7 +2277,7 @@
                   _ (exec-browser-cache! (:cache-effects res) node-atom)
                   new-st (:state res)
                   proj (browser/project-inbound-wire-events
-                        {:prev-st st :new-st new-st :stdout-events (:stdout-events res) :now-ms now-ms})]
+                        {:prev-st st :new-st new-st :events (:stdout-events res) :now-ms now-ms})]
               (swap! node-atom (fn [curr]
                                  (let [pnames (or (:petnames curr) (:petnames new-st) browser/default-petnames)]
                                    (-> curr

@@ -112,17 +112,22 @@
   "BIP-028 Phase 1: Dedicated bounded outbound `https.Agent` (replaces unbounded `https.globalAgent`)."
   (make-peer-agent node-https core-infra/default-peer-http-agent-config))
 
-(defonce ^:private runtime-metrics-atom
-  (atom (status-core/init-full-node-runtime-metrics
-         {:status-rate-limiter (incident/init-status-rate-limiter)
-          :scratch-guard (state-root/init-scratch-buffer-guard)
-          :obs-router (obs/init-sink-router {:node-id "full-node"})
-          :defense-state (defense/init-defense-state
-                          {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})
-          :peer-replication-queue (core-infra/init-peer-replication-queue)
-          :cold-blob-write-queue (core-infra/init-cold-blob-write-queue)
-          :default-storage-metering (transport-rpc/init-storage-metering-state)
-          :payment-ledger (rpc-server-ctx/init-payment-ledger)})))
+(defonce ^{:doc "BIP-074B: Single-authority Node.js full-node shell runtime root via `runtime/create-runtime`."}
+  runtime-metrics-atom
+  (:state-atom
+   (bip048-rt/create-runtime
+    {} nil
+    {:root-extras
+     (status-core/init-full-node-runtime-metrics
+      {:status-rate-limiter (incident/init-status-rate-limiter)
+       :scratch-guard (state-root/init-scratch-buffer-guard)
+       :obs-router (obs/init-sink-router {:node-id "full-node"})
+       :defense-state (defense/init-defense-state
+                       {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})
+       :peer-replication-queue (core-infra/init-peer-replication-queue)
+       :cold-blob-write-queue (core-infra/init-cold-blob-write-queue)
+       :default-storage-metering (transport-rpc/init-storage-metering-state)
+       :payment-ledger (rpc-server-ctx/init-payment-ledger)})})))
 
 (defn- root-path-cursor
   "Non-nil `IDeref`/`IReset`/`ISwap` single-authority cursor backed by `(get-in @root path)` (zero extra atoms)."
@@ -5207,22 +5212,21 @@
                          (if loaded-floor
                            (bip048-rt/merge-voted-floor-into-state base loaded-floor)
                            base))
-         rt (bip048-rt/create-runtime {:chain initial-state} vote-barrier-shell)
+         rt (bip048-rt/create-runtime {:chain initial-state} vote-barrier-shell
+                                      (when-let [sa (:state-atom opts)] {:state-atom sa}))
          validator-root-atom (:state-atom rt)
-         _ (swap! validator-root-atom assoc
-                  :peer-conns {} :agent-conns {} :peer-snapshot-waiters {}
-                  :ledger-sync (core-mesh/init-ledger-sync-state) :peer-ice-pwds {} :val-aux {})
+         _ (swap! validator-root-atom
+                  #(cond-> (assoc %
+                                  :peer-conns {} :agent-conns {} :peer-snapshot-waiters {}
+                                  :ledger-sync (core-mesh/init-ledger-sync-state) :peer-ice-pwds {} :val-aux {})
+                     (:state-atom opts) (assoc-in [:durable :chain] initial-state)))
          state-atom (root-path-cursor validator-root-atom [:durable :chain])
          _ (when-let [rr (or (:rotation-registry initial-state) (:rotation-registry config))]
              (swap! runtime-metrics-atom assoc :active-rotation-registry rr))
-         peer-conns (root-path-cursor validator-root-atom :peer-conns)
-         agent-conns (root-path-cursor validator-root-atom :agent-conns)
-         peer-snapshot-waiters (root-path-cursor validator-root-atom :peer-snapshot-waiters)
-         ledger-sync-atom (root-path-cursor validator-root-atom :ledger-sync)
-         cluster-cfg (get config :cluster {})
-         nodes-cfg (get cluster-cfg :nodes {})
-         sorted-ids (vec (sort-by name (keys nodes-cfg)))
-         node-idx (into {} (map-indexed (fn [i k] [k i]) sorted-ids))
+         [peer-conns agent-conns peer-snapshot-waiters ledger-sync-atom]
+         (mapv #(root-path-cursor validator-root-atom %) [:peer-conns :agent-conns :peer-snapshot-waiters :ledger-sync])
+         nodes-cfg (get-in config [:cluster :nodes] {})
+         node-idx (into {} (map-indexed #(vector %2 %1) (sort-by name (keys nodes-cfg))))
          ctx {:node-id node-id
               :config config
               :state-dir state-dir
@@ -5366,19 +5370,14 @@
                  (swap! runtime-metrics-atom
                         status-core/transition-full-node-runtime-metrics
                         {:type :mark-shutting-down})
-                 (when-let [su (get-in @validator-root-atom [:val-aux :stop-updater])] (try (su) (catch :default _ nil)))
+                 (when-let [su (get-in @validator-root-atom [:val-aux :stop-updater])] (try-nil su))
                  (when stop-telemetry! (stop-telemetry!))
                  (js/clearTimeout init-timer)
                  (when-let [iv (:interval @validator-root-atom)] (js/clearInterval iv))
                  (when-let [srv (:http-srv @validator-root-atom)] (safe-close! srv))
-                 (when agent-listener (safe-close-dc! agent-listener))
-                 (when agent-tcp-listener (safe-close-dc! agent-tcp-listener))
-                 (when ingress-tcp-listener (safe-close-dc! ingress-tcp-listener))
-                 (when-let [sf (get-in @validator-root-atom [:val-aux :stun-handle :stop-fn])] (try (sf) (catch :default _ nil)))
-                 (doseq [[peer-hex _] @peer-conns]
-                   (apply-mesh-conn-event! peer-conns peer-hex {:type :shutdown}))
-                 (doseq [[k _] @agent-conns]
-                   (apply-mesh-conn-event! agent-conns k {:type :shutdown}))
+                 (doseq [l [agent-listener agent-tcp-listener ingress-tcp-listener] :when l] (safe-close-dc! l))
+                 (when-let [sf (get-in @validator-root-atom [:val-aux :stun-handle :stop-fn])] (try-nil sf))
+                 (doseq [a [peer-conns agent-conns] [k _] @a] (apply-mesh-conn-event! a k {:type :shutdown}))
                  (when (and persist? snapshot-file)
                    (save-validator-state-to-disk!
                     snapshot-file @state-atom true
@@ -5812,7 +5811,7 @@
             lock-state (:lock-state lock-res)
             node-id (let [nid (or (:node/id config) (:node-id config) :ns3)]
                       (if (keyword? nid) nid (keyword (str nid))))
-            infra-root-atom (atom {})
+            infra-root-atom (:state-atom (bip048-rt/create-runtime {} nil))
             rt-shell-atom (init-cursor! infra-root-atom :rt-shell (core-infra/init-shell-state :subnet-runtime))
             _ (apply-shell-event! rt-shell-atom {:type :start})
             rt-gen (:generation @rt-shell-atom)
@@ -5879,16 +5878,15 @@
                        :max-agent-conns state-root/default-max-agent-conns
                        :max-chunk-handlers state-root/default-max-chunk-handlers
                        :max-smtp-line-bytes state-root/default-max-smtp-line-bytes}
-                      {:http-waiters (fn [wake-fn] (when (fn? wake-fn) (try (wake-fn) (catch :default _ nil))))
-                       :http-passthrough (fn [destroy-fn] (when (fn? destroy-fn) (try (destroy-fn) (catch :default _ nil))))
-                       :mesh-agent-conns (fn [conn] (when-let [n (:node conn)] (safe-close-dc! n)))
-                       :mesh-peer-ice-pwds (fn [x]
-                                             (when-let [pwds-atom (a-get rt-atom :validator-node :peer-ice-pwds)]
-                                               (when-let [u (if (map? x) (:ufrag x) x)]
-                                                 (swap! pwds-atom id-shared/dissoc-peer-ice-pwd u))))
-                       :mesh-chunk-handlers (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))
-                       :smtp-line-buffer (fn [^js s] (when s (safe-destroy! s)))
-                       :persistence-writers (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))})))
+                      {:http-waiters #(when (fn? %) (try-nil %))
+                       :http-passthrough #(when (fn? %) (try-nil %))
+                       :mesh-agent-conns #(when-let [n (:node %)] (safe-close-dc! n))
+                       :mesh-peer-ice-pwds #(when-let [pa (a-get rt-atom :validator-node :peer-ice-pwds)]
+                                              (when-let [u (if (map? %) (:ufrag %) %)]
+                                                (swap! pa id-shared/dissoc-peer-ice-pwd u)))
+                       :mesh-chunk-handlers #(when-let [t (:timer %)] (try-nil (fn [] (js/clearTimeout t))))
+                       :smtp-line-buffer #(when % (safe-destroy! %))
+                       :persistence-writers #(when % (try-nil (fn [] (.unlinkSync node-fs %))))})))
             rt (cond-> {:config eff-config
                         :node-id node-id
                         :state-dir state-dir

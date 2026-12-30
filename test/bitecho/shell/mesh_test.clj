@@ -27,6 +27,7 @@
             [bitecho.observability.core :as obs]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.runtime :as bip048-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.identity :as identity]
@@ -824,53 +825,21 @@
     (is (true? (:valid? res)))
     (is (nil? (:error res)))
 
-    (testing "fails when config is not a map"
-      (let [r (core-mesh/validate-node-config "not-a-map")]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) "map"))))
-
-    (testing "fails when node-id is missing or not a keyword"
-      (let [r (core-mesh/validate-node-config (dissoc base-cfg :node/id))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) "keyword"))))
-
-    (testing "fails when state-dir is missing or blank"
-      (let [r (core-mesh/validate-node-config (assoc base-cfg :state-dir ""))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":state-dir"))))
-
-    (testing "fails when cluster configuration is not a map"
-      (let [r (core-mesh/validate-node-config (assoc base-cfg :cluster "invalid"))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) "Cluster"))))
-
-    (testing "fails when peer has invalid or missing ip"
-      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ip] ""))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":ip"))))
-
-    (testing "fails when peer has invalid or non-positive port"
-      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :port] 0))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":port"))))
-
-    (testing "fails when peer has invalid pubkey hex"
-      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :pubkey] "not-hex-88"))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":pubkey"))))
-
-    (testing "fails when peer has malformed fingerprint"
-      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :fingerprint] "bad-fingerprint"))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":fingerprint"))))
-
-    (testing "fails when peer is missing ice credentials"
-      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ice-ufrag] ""))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":ice-ufrag")))
-      (let [r (core-mesh/validate-node-config (assoc-in base-cfg [:cluster :nodes :node-2 :ice-pwd] ""))]
-        (is (false? (:valid? r)))
-        (is (str/includes? (:error r) ":ice-pwd"))))))
+    (let [chk-bad (fn [c s]
+                    (let [r (core-mesh/validate-node-config c)]
+                      (is (false? (:valid? r)))
+                      (is (str/includes? (:error r) s))))]
+      (doseq [[c s] [["not-a-map" "map"]
+                     [(dissoc base-cfg :node/id) "keyword"]
+                     [(assoc base-cfg :state-dir "") ":state-dir"]
+                     [(assoc base-cfg :cluster "invalid") "Cluster"]
+                     [(assoc-in base-cfg [:cluster :nodes :node-2 :ip] "") ":ip"]
+                     [(assoc-in base-cfg [:cluster :nodes :node-2 :port] 0) ":port"]
+                     [(assoc-in base-cfg [:cluster :nodes :node-2 :pubkey] "not-hex-88") ":pubkey"]
+                     [(assoc-in base-cfg [:cluster :nodes :node-2 :fingerprint] "bad-fingerprint") ":fingerprint"]
+                     [(assoc-in base-cfg [:cluster :nodes :node-2 :ice-ufrag] "") ":ice-ufrag"]
+                     [(assoc-in base-cfg [:cluster :nodes :node-2 :ice-pwd] "") ":ice-pwd"]]]
+        (chk-bad c s)))))
 
 (deftest test-agent-gossip-sieve-nippy-roundtrip
   (let [kp (crypto/generate-keypair)
@@ -6010,6 +5979,11 @@
       (is (= 1 (get-in (:state route-fail) [:diagnostics :control-plane-transports-exhausted])))
       (is (some #(= :control-plane-transports-exhausted (:reason %)) (:effects route-fail))))))
 
+(defn- sync-query-state [node]
+  (let [rch (async/chan 1)]
+    (async/>!! (:events-in node) {:type :query-state :reply-chan rch})
+    (first (async/alts!! [rch (async/timeout 2000)]))))
+
 (defspec ^{:doc "C1 (INC-2026-12-28): JVM persist-before-send barrier implies durable epoch snapshot + voted-floor on disk, never wedges writer, and fails closed on unrecognized snapshot effects."}
   prop-jvm-persist-snapshot-barrier-implies-durable
   10
@@ -6049,9 +6023,7 @@
                        (let [node (mesh/start-node init sfile opts)]
                          (try
                            (async/>!! (:events-in node) {:type :tick})
-                           (let [rch (async/chan 1)
-                                 _ (async/>!! (:events-in node) {:type :query-state :reply-chan rch})
-                                 [st _] (async/alts!! [rch (async/timeout 2000)])
+                           (let [st (sync-query-state node)
                                  [cmd _] (async/alts!! [(:net-out node) (async/timeout 150)])]
                              (and (nil? cmd) (= 1 (:persist-errors-count st)) (= :no-snapshot-effect-executed (:last-persist-error st))))
                            (finally (mesh/stop-node node))))))
@@ -6090,8 +6062,19 @@
                                             (pos? (long (or (:persist-errors-count st) 0)))))))
                                (do (reset! phase :spoof-wire)
                                    (async/>!! (:network-in node) {:type :receive-gossip :generation 999999 :ingress :shell :message {:payload "x"}})
-                                   (let [rch (async/chan 1) _ (async/>!! (:events-in node) {:type :query-state :reply-chan rch})
-                                         [st _] (async/alts!! [rch (async/timeout 2000)])]
-                                     (= :receive-gossip (:last-wire-seen st)))))
+                                   (= :receive-gossip (:last-wire-seen (sync-query-state node)))))
                           (finally (mesh/stop-node node)))))
                     (finally (rm-tree! dir))))))
+
+(defspec ^{:doc "BIP-074B: mesh/start-node binds a caller-supplied runtime/create-runtime root atom identically without creating a competing atom."}
+  prop-validator-start-node-reuses-single-root-atom
+  12
+  (prop/for-all [ep (gen/choose 1 500) n (gen/choose 1 99)]
+                (let [pre-root (:state-atom (bip048-rt/create-runtime {} nil))
+                      st0 (assoc (sm/init-state [] (str "pk-sr-" n)) :epoch ep)
+                      node (mesh/start-node st0 "unused.bin" {:persist? false :state-atom pre-root})]
+                  (try
+                    (and (identical? pre-root (:state-atom node))
+                         (identical? pre-root (get-in node [:runtime :state-atom]))
+                         (= ep (:epoch (mesh/query-node-state node 1000))))
+                    (finally (mesh/stop-node node))))))
