@@ -50,22 +50,22 @@
             [edamame.core :as e]))
 
 (def ^:const ratchets
-  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-066 Wave 2 FINAL re-baseline:
-   zero-churn Fressian chunked-encode cursors, async node-fsp.readFile cold-blob chunk-serve RPC,
-   pure windowed drop counter + sleep-wake gap ctl status annotation, and Vector 2358 L1 :by-target fix;
-   tightened :max-diag-update-ins 300->298 (-2), :max-test-prod-sexpr-ratio 1.05145->1.05123,
-   :min-defspec-share 0.33310->0.33367). Zero slack."
+  "BIP-060 Phase 3 Ratchet v2 GREEN ceilings-at-current (BIP-067 Wave 1 re-baseline:
+   live light-node :unknown-effect-type boot fix in light_node_shared/node_main/light_node,
+   full Ratchet v3 emitter-vs-consumer completeness gate + raw peer-mesh send lock,
+   and pre-canary N/N chunk verification script; tightened :min-cljc-share 0.78669->0.78674,
+   :min-defspec-share 0.33367->0.33436). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
    :max-namespaces 166
-   :max-total-sexprs 329749
-   :max-sexprs-per-cap 7016.0
-   :min-cljc-share 0.78669
-   :max-ns-sexprs 14444
+   :max-total-sexprs 329830
+   :max-sexprs-per-cap 7017.7
+   :min-cljc-share 0.78674
+   :max-ns-sexprs 14459
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs (BIP-066 Wave 2 FINAL; zero slack)
-   :max-shell-total-sexprs 103389
+   ;; P4: Per-target shell s-exprs (BIP-067 Wave 1; zero slack)
+   :max-shell-total-sexprs 103470
    :max-shell-browser-sexprs 23252
-   :max-shell-node-light-sexprs 26352
+   :max-shell-node-light-sexprs 26433
    :max-shell-jvm-light-sexprs 7923
    :max-shell-node-full-sexprs 21633
    :max-shell-jvm-full-sexprs 11406
@@ -93,14 +93,14 @@
    :max-forbidden-node-full 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-066 Wave 2 FINAL)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-067 Wave 1)
    :max-test-files 280
-   :max-test-sexprs 346641
-   :max-test-prod-sexpr-ratio 1.05123
+   :max-test-sexprs 347061
+   :max-test-prod-sexpr-ratio 1.05225
    :max-historical-test-files 166
    :max-test-slurp-calls 163
    :max-test-private-var-pokes 50
-   :min-defspec-share 0.33367})
+   :min-defspec-share 0.33436})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

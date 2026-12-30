@@ -4616,6 +4616,39 @@
          (kernel-exec/exec-effects! lfx hmap {:on-diagnose! df})))
      @conn-atom)))
 
+(defn make-light-node-conn-handlers
+  "Builds canonical light-node lifecycle effect handlers (`:fx/stream`, `:fx/emit`, `:fx/persist`)
+   for `apply-conn-event!`, forwarding to optional callbacks in `opts` and diagnosing any unknown op."
+  [close-node! opts]
+  {:stream (fn [fx enq!]
+             (case (:op fx)
+               :dial (when-let [f (:on-dial! opts)] (f fx))
+               :close-node (when (and (:node fx) (fn? close-node!)) (close-node! (:node fx)))
+               (enq! [{:fx/type :fx/diagnose :code :unknown-stream-op :op (:op fx) :raw fx}])))
+   :telemetry (fn [fx enq!]
+                (case (:op fx)
+                  (:lifecycle-phase :persist-committed) (when-let [f (:on-lifecycle-emit! opts)] (f fx))
+                  (enq! [{:fx/type :fx/diagnose :code :unknown-emit-op :op (:op fx) :raw fx}])))
+   :persist (fn [fx enq!]
+              (case (:op fx)
+                :save (when-let [f (:on-persist! opts)] (f fx))
+                (enq! [{:fx/type :fx/diagnose :code :unknown-persist-op :op (:op fx) :raw fx}])))})
+
+(defn make-light-node-apply-conn-event!
+  "Returns a light-node `apply-conn-event!` fn bound to `peer-id` and `close-node!`
+   with default `:fx/stream`, `:fx/emit`, and `:fx/persist` lifecycle handlers wired
+   (overridable via `(:handlers opts)`)."
+  [peer-id close-node!]
+  (fn
+    ([conn-atom ev]
+     (apply-conn-event! peer-id close-node! conn-atom ev
+                        {:handlers (make-light-node-conn-handlers close-node! nil)}))
+    ([conn-atom ev opts]
+     (let [base-hs (make-light-node-conn-handlers close-node! opts)
+           merged-hs (merge base-hs (:handlers opts))]
+       (apply-conn-event! peer-id close-node! conn-atom ev
+                          (assoc (or opts {}) :handlers merged-hs))))))
+
 (defn send-all-envelopes!
   "Transmits all envelopes using `send-fn` and returns true only if all succeeded.
    3-arity chains sequential async delivery via `(send-fn env cb)`."

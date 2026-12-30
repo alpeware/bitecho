@@ -73,7 +73,10 @@
    :max-wire-ingress-decoders 1
    :max-wal-replay-implementations 1
    :max-gateway-reducers 0
-   :max-payment-hwm-writers 1})
+   :max-payment-hwm-writers 1
+   :max-unhandled-emitted-fx-ops 55
+   :max-light-node-unhandled-lifecycle-ops 0
+   :max-raw-peer-mesh-sends 0})
 
 ;; =============================================================================
 ;; Constants & Domain Specs
@@ -116,7 +119,8 @@
   #{"src/bitecho/state_machine.cljc"
     "src/bitecho/kernel.cljc"
     "src/bitecho/fx.cljc"
-    "src/bitecho/schema.cljc"})
+    "src/bitecho/schema.cljc"
+    "src/bitecho/shell/runtime_adapter.cljc"})
 
 (defn extended-kernel-pure-file?
   "Returns true iff `path` is in the extended Ratchet v3 pure kernel scope."
@@ -816,6 +820,137 @@
       :node-unhandled (set/difference emitted node-handled)})))
 
 ;; =============================================================================
+;; BIP-067 Wave 1: Full Emitter-vs-Consumer Completeness Gate & Peer-Mesh v2 Lock
+;; =============================================================================
+
+(def ^:private fx-shell-dispatcher-paths
+  #{"src/bitecho/shell/kernel_exec.cljc"
+    "src/bitecho/shell/jvm.clj"
+    "src/bitecho/shell/node.cljs"
+    "src/bitecho/shell/browser_shell.cljs"
+    "src/bitecho/shell/sim.cljc"
+    "src/bitecho/shell/mesh.clj"
+    "src/bitecho/shell/light_node.clj"
+    "src/bitecho/shell/light_node_shared.cljc"
+    "src/bitecho/full_node_main.cljs"
+    "src/bitecho/node_main.cljs"
+    "src/bitecho/browser_main.cljs"})
+
+(defn extract-handled-fx-keywords
+  "Extracts the set of keyword tokens referenced in shell dispatcher `forms`."
+  [forms]
+  (let [kws (volatile! #{})]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (when (keyword? x)
+           (vswap! kws conj x)))))
+    @kws))
+
+(defn compute-full-fx-emitter-consumer-coverage
+  "BIP-067 Wave 1 (Vector 2356): Verifies every emitted `(:fx/type, :op)` pair across
+   `emitted-pairs` has a registered `:fx/type` in `fx/effect-families`, and classifies
+   non-`:fx/diagnose` pairs whose `:op` is absent from shell dispatcher `shell-kws`."
+  [emitted-pairs shell-kws]
+  (let [unregistered (into #{}
+                           (keep (fn [[ft _]]
+                                   (when-not (contains? fx/effect-families ft) ft)))
+                           emitted-pairs)
+        unhandled (into #{}
+                        (filter (fn [[ft op]]
+                                  (and (not= :fx/diagnose ft)
+                                       (some? op)
+                                       (not (contains? shell-kws op)))))
+                        emitted-pairs)]
+    {:emitted emitted-pairs
+     :unregistered-types unregistered
+     :unhandled-ops unhandled}))
+
+(defn compute-light-node-lifecycle-coverage
+  "BIP-067 Wave 1 (Vector 2356): Verifies every `(:fx/type, :op)` pair emitted by
+   `runtime_adapter.cljc` (`transition-shell-lifecycle`) is handled by `light_node_shared.cljc`
+   (specifically inside `make-light-node-conn-handlers` / `apply-conn-event!`)."
+  ([]
+   (compute-light-node-lifecycle-coverage
+    (ratchet/read-parsed-forms "src/bitecho/shell/runtime_adapter.cljc")
+    (ratchet/read-parsed-forms "src/bitecho/shell/light_node_shared.cljc")))
+  ([adapter-forms light-shared-forms]
+   (let [emitted (extract-emitted-fx-pairs adapter-forms)
+         handler-defs (->> (expand-top-level-defs light-shared-forms)
+                           (filter #(= "make-light-node-conn-handlers" (name (second %)))))
+         handler-kws (extract-handled-fx-keywords handler-defs)
+         unhandled (into #{}
+                         (filter (fn [[ft op]]
+                                   (and (not= :fx/diagnose ft)
+                                        (some? op)
+                                        (not (contains? handler-kws op)))))
+                         emitted)]
+     {:emitted emitted
+      :handled-kws handler-kws
+      :unhandled unhandled})))
+
+(def ^:private peer-mesh-send-paths
+  #{"src/bitecho/full_node_main.cljs"
+    "src/bitecho/shell/mesh.clj"
+    "src/bitecho/shell/server_shared.cljc"})
+
+(def ^:private raw-wire-encode-fn-names
+  #{"encode-wire" "freeze"})
+
+(def ^:private v2-peer-encode-fn-names
+  #{"encode-peer-mesh-frame" "encode-dtls-consensus-v2" "encode-envelope-v2" "encode-agent-envelope-wire"})
+
+(defn- form-calls-any-fn?
+  [form fn-names]
+  (let [found? (volatile! false)]
+    (walk-code
+     form
+     (fn [x]
+       (when (and (seq? x) (symbol? (first x)) (contains? fn-names (name (first x))))
+         (vreset! found? true))))
+    @found?))
+
+(defn scan-raw-peer-mesh-sends
+  "BIP-067 Wave 1 (INC-2026-12-29 / Lumen 1067): Pure AST scanner returning distinct
+   `[path def-name payload-form]` triples for any validator peer-mesh `(api/send! target payload ...)`
+   call in `full_node_main.cljs`, `shell/mesh.clj`, or `shell/server_shared.cljc` that sends
+   raw non-v2 wire bytes (`fressian/encode-wire` / `nippy/freeze`) instead of routing through
+   `encode-peer-mesh-frame` / `envelope-v2`."
+  [path forms]
+  (if-not (contains? peer-mesh-send-paths path)
+    []
+    (let [top-defs (expand-top-level-defs forms)
+          hits (volatile! #{})]
+      (doseq [d top-defs]
+        (when (or (#{'defn 'defn-} (first d)) (def-lambda? d))
+          (let [fn-name (name (second d))
+                agent-only-fn? (str/includes? (str/lower-case fn-name) "agent")
+                def-has-v2? (form-calls-any-fn? d v2-peer-encode-fn-names)]
+            (when-not agent-only-fn?
+              (walk-code
+               d
+               (fn [x]
+                 (when (and (seq? x)
+                            (symbol? (first x))
+                            (= "send!" (name (first x)))
+                            (= "api" (namespace (first x)))
+                            (>= (count x) 3))
+                   (let [target (second x)
+                         payload (nth x 2)
+                         agent-target? (and (symbol? target)
+                                            (str/includes? (str/lower-case (name target)) "agent"))]
+                     (when-not agent-target?
+                       (cond
+                         (form-calls-any-fn? payload raw-wire-encode-fn-names)
+                         (vswap! hits conj [path fn-name (pr-str payload)])
+
+                         (and (not (form-calls-any-fn? payload v2-peer-encode-fn-names))
+                              (not def-has-v2?))
+                         (vswap! hits conj [path fn-name (pr-str payload)])))))))))))
+      (vec (sort @hits)))))
+
+;; =============================================================================
 ;; Full Ratchet v3 Snapshot Aggregator
 ;; =============================================================================
 
@@ -825,9 +960,30 @@
   ([] (compute-ratchet-v3-metrics ["src" "services"]))
   ([roots]
    (let [paths (ratchet/list-source-paths roots)
-         file-metrics (->> paths
-                           (pmap (fn [p] (analyze-v3-file p (ratchet/read-parsed-forms p))))
+         parsed-files (->> paths
+                           (pmap (fn [p] [p (ratchet/read-parsed-forms p)]))
                            vec)
+         file-metrics (->> parsed-files
+                           (pmap (fn [[p fs]] (analyze-v3-file p fs)))
+                           vec)
+         raw-peer-sends (->> parsed-files
+                             (mapcat (fn [[p fs]] (scan-raw-peer-mesh-sends p fs)))
+                             sort
+                             vec)
+         shell-dispatcher-kws (reduce (fn [acc [p fs]]
+                                        (if (contains? fx-shell-dispatcher-paths p)
+                                          (into acc (extract-handled-fx-keywords fs))
+                                          acc))
+                                      #{}
+                                      parsed-files)
+         emitted-all-pairs (reduce (fn [acc [p fs]]
+                                     (if (str/starts-with? p "src/bitecho/")
+                                       (into acc (extract-emitted-fx-pairs fs))
+                                       acc))
+                                   #{}
+                                   parsed-files)
+         fx-cov (compute-full-fx-emitter-consumer-coverage emitted-all-pairs shell-dispatcher-kws)
+         lc-cov (compute-light-node-lifecycle-coverage)
          prim-callers (apply merge-with + (map :primitive-callers file-metrics))
          zero-prims (vec (sort (for [[k v] prim-callers :when (zero? v)] k)))
          mut-breakdown (apply merge-with + (map :mutable-cells file-metrics))
@@ -916,7 +1072,15 @@
       :gateway-reducers gateway-reducers
       :gateway-reducers-count (count gateway-reducers)
       :payment-hwm-writer-bypasses payment-hwm-bypasses
-      :payment-hwm-writers (+ 1 (count payment-hwm-bypasses))})))
+      :payment-hwm-writers (+ 1 (count payment-hwm-bypasses))
+      :fx-emitter-consumer-coverage fx-cov
+      :unhandled-emitted-fx-ops (vec (sort (:unhandled-ops fx-cov)))
+      :unhandled-emitted-fx-ops-count (count (:unhandled-ops fx-cov))
+      :light-node-lifecycle-coverage lc-cov
+      :light-node-unhandled-lifecycle-ops (vec (sort (:unhandled lc-cov)))
+      :light-node-unhandled-lifecycle-ops-count (count (:unhandled lc-cov))
+      :raw-peer-mesh-sends raw-peer-sends
+      :raw-peer-mesh-sends-count (count raw-peer-sends)})))
 
 ;; =============================================================================
 ;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
@@ -1051,6 +1215,37 @@
                   (and (= [["src/bitecho/transport/rpc.cljc" "mutate" k]] bypass-hits)
                        (empty? pipeline-hits)))))
 
+(defspec ^{:fast true
+           :doc "BIP-067 Wave 1 (Vector 2356): Full emitter-vs-consumer completeness gate catches synthetic unhandled (:fx/type, :op) pairs and unregistered :fx/* families."}
+  prop-fx-emitter-consumer-gate-catches-unhandled-op 40
+  (prop/for-all [fx-family (gen/elements [:fx/stream :fx/emit :fx/persist :fx/cas :fx/send :fx/timer :fx/crypto])
+                 op-suffix (gen/not-empty gen/string-alphanumeric)]
+                (let [synth-op (keyword (str "unhandled-op-" op-suffix))
+                      emitted-src (str "(defn step [] [{:fx/type " fx-family " :op " synth-op "} {:fx/type :fx/bogus :op :noop}])")
+                      shell-src "(defn dispatch [fx] (case (:op fx) :known-op :ok nil))"
+                      emitted-pairs (extract-emitted-fx-pairs (e/parse-string-all emitted-src ratchet/parse-opts))
+                      shell-kws (extract-handled-fx-keywords (e/parse-string-all shell-src ratchet/parse-opts))
+                      cov (compute-full-fx-emitter-consumer-coverage emitted-pairs shell-kws)]
+                  (and (contains? (:unhandled-ops cov) [fx-family synth-op])
+                       (contains? (:unregistered-types cov) :fx/bogus)))))
+
+(defspec ^{:fast true
+           :doc "BIP-067 Wave 1 (INC-2026-12-29 / Lumen 1067): Peer-mesh raw wire send scanner catches non-v2 fressian/encode-wire api/send! calls while allowing encode-peer-mesh-frame and agent-node sends."}
+  prop-raw-peer-mesh-send-scanner-catches-non-v2-send 40
+  (prop/for-all [path (gen/elements ["src/bitecho/full_node_main.cljs"
+                                     "src/bitecho/shell/mesh.clj"
+                                     "src/bitecho/shell/server_shared.cljc"])
+                 msg-type (gen/elements [:keepalive :peer-chain-state-query :artifact-blob-chunk-req :vote])]
+                (let [bad-direct (str "(defn send-bad! [peer-node cid] (api/send! peer-node (fressian/encode-wire {:type " msg-type "}) cid))")
+                      bad-let (str "(defn send-bad-let! [node cid] (let [raw (fressian/encode-wire {:type " msg-type "})] (api/send! node raw cid)))")
+                      good-v2 (str "(defn send-good! [peer-node cid] (api/send! peer-node (server-shared/encode-peer-mesh-frame {:type " msg-type "}) cid))")
+                      good-agent (str "(defn send-agent! [agent-node cid] (api/send! agent-node (fressian/encode-wire {:type " msg-type "}) cid))")
+                      scan #(scan-raw-peer-mesh-sends path (e/parse-string-all % ratchet/parse-opts))]
+                  (and (= 1 (count (scan bad-direct)))
+                       (= 1 (count (scan bad-let)))
+                       (empty? (scan good-v2))
+                       (empty? (scan good-agent))))))
+
 ;; =============================================================================
 ;; CI Gate Test (Ratchet v3 §6 Architectural Invariants)
 ;; =============================================================================
@@ -1096,7 +1291,12 @@
                                          :gateway-reducers-count
                                          :gateway-reducers
                                          :payment-hwm-writers
-                                         :payment-hwm-writer-bypasses])]
+                                         :payment-hwm-writer-bypasses
+                                         :unhandled-emitted-fx-ops-count
+                                         :light-node-unhandled-lifecycle-ops-count
+                                         :light-node-unhandled-lifecycle-ops
+                                         :raw-peer-mesh-sends-count
+                                         :raw-peer-mesh-sends])]
     (println "RATCHET-V3 SNAPSHOT:"
              (pr-str (assoc snapshot-summary
                             :snapshot-emitted (:emitted snap-cov)
@@ -1205,4 +1405,20 @@
     (testing "BIP-063 Wave 3 (P7): Single Payment HWM Authority (rpc/pipeline.cljc only)"
       (is (<= (:payment-hwm-writers m) (:max-payment-hwm-writers ratchets-v3))
           (str "Payment HWM / reserve writers found outside src/bitecho/rpc/pipeline.cljc: "
-               (pr-str (:payment-hwm-writer-bypasses m)))))))
+               (pr-str (:payment-hwm-writer-bypasses m)))))
+
+    (testing "BIP-067 Wave 1 (Vector 2356): Full Emitter-vs-Consumer Completeness Gate & Light-Node Lifecycle Coverage"
+      (is (empty? (get-in m [:fx-emitter-consumer-coverage :unregistered-types]))
+          (str "Emitted :fx/* types missing from fx/effect-families: "
+               (pr-str (get-in m [:fx-emitter-consumer-coverage :unregistered-types]))))
+      (is (<= (:unhandled-emitted-fx-ops-count m) (:max-unhandled-emitted-fx-ops ratchets-v3))
+          (str "Unhandled emitted (:fx/type, :op) pairs exceeded ceiling (" (:unhandled-emitted-fx-ops-count m) "): "
+               (pr-str (:unhandled-emitted-fx-ops m))))
+      (is (<= (:light-node-unhandled-lifecycle-ops-count m) (:max-light-node-unhandled-lifecycle-ops ratchets-v3))
+          (str "Light-node lifecycle effects emitted by runtime_adapter.cljc missing handlers in light_node_shared.cljc: "
+               (pr-str (:light-node-unhandled-lifecycle-ops m)))))
+
+    (testing "BIP-067 Wave 1 (INC-2026-12-29 / Lumen 1067): Zero raw non-v2 validator peer-mesh api/send! calls"
+      (is (<= (:raw-peer-mesh-sends-count m) (:max-raw-peer-mesh-sends ratchets-v3))
+          (str "Raw non-v2 validator peer-mesh api/send! calls found: "
+               (pr-str (:raw-peer-mesh-sends m)))))))

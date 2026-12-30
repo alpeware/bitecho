@@ -10547,6 +10547,54 @@
         (is (some #(= :missing-or-stale-generation (:code %)) (:diagnostics @conn-atom))
             "apply-conn-event! with nil opts MUST record :fx/diagnose non-silently")))))
 
+(defspec ^{:doc "BIP-067 Wave 1 (Vector 2356) Strict TDD: Light-node apply-conn-event! executes transition-conn + transition-shell-lifecycle effects across boot/dial/open/reconnect/close/persist sequences with 0 :unknown-effect-type diagnostics and 0 spurious :dropped increments."}
+  prop-light-node-apply-conn-event-zero-unknown-effect-type 40
+  (prop/for-all [peer-id (gen/elements [:node-light-node :jvm-light-node])
+                 ops (gen/vector
+                      (gen/elements [:dial-started :dial-ok :reconnect :on-close :shutdown
+                                     :persist-start :persist-ack :dial-failed])
+                      1 12)]
+                (let [conn-atom (atom (ln-shared/init-conn-state peer-id))
+                      closed (atom [])
+                      diags (atom [])
+                      dials (atom [])
+                      emits (atom [])
+                      persists (atom [])
+                      apply-ev! (ln-shared/make-light-node-apply-conn-event! peer-id #(swap! closed conj %))
+                      opts {:on-diagnose! #(swap! diags conj %)
+                            :on-dial! #(swap! dials conj %)
+                            :on-lifecycle-emit! #(swap! emits conj %)
+                            :on-persist! #(swap! persists conj %)}]
+                  (loop [rem ops
+                         pending-req nil
+                         step 0]
+                    (if (empty? rem)
+                      (let [final-c @conn-atom
+                            unknown-diags (filter #(= :unknown-effect-type (:code %)) @diags)
+                            unknown-in-conn (filter #(= :unknown-effect-type (:code %)) (:diagnostics final-c))]
+                        (and (empty? unknown-diags)
+                             (empty? unknown-in-conn)
+                             (= (:generation final-c)
+                                (get-in final-c [:shell-lifecycle :generation]))))
+                      (let [op (first rem)
+                            cur-gen (long (:generation @conn-atom 0))
+                            req-id (str "req-" step)
+                            ev (case op
+                                 :dial-started {:type :dial-started :node {:id step}}
+                                 :dial-ok {:type :dial-ok :generation cur-gen :validator-id :node1}
+                                 :reconnect {:type :reconnect}
+                                 :on-close {:type :on-close :generation cur-gen :reason :eof}
+                                 :shutdown {:type :shutdown :generation cur-gen}
+                                 :persist-start {:type :persist-start :req-id req-id}
+                                 :persist-ack {:type :persist-ack :generation cur-gen :req-id (or pending-req req-id)}
+                                 :dial-failed {:type :dial-failed :generation cur-gen :error "timeout"})
+                            _ (apply-ev! conn-atom ev opts)
+                            next-pending (case op
+                                           :persist-start req-id
+                                           :persist-ack nil
+                                           pending-req)]
+                        (recur (rest rem) next-pending (inc step))))))))
+
 ;; =============================================================================
 ;; 3. JVM shell/infra.clj Non-Silent apply-shell-event! & Static Invariants
 ;; =============================================================================

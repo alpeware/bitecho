@@ -1983,8 +1983,8 @@
   conn-core/transition-conn)
 
 (def apply-conn-event!
-  "Canonical alias for `ln-shared/apply-conn-event!` bound to `:node-light-node` & `api/close!`."
-  (partial ln-shared/apply-conn-event! :node-light-node #(api/close! %)))
+  "Canonical Node.js light-node `apply-conn-event!` with lifecycle handlers wired (`Vector 2356`)."
+  (ln-shared/make-light-node-apply-conn-event! :node-light-node #(api/close! %)))
 
 (def discover-peer-transports!
   "Canonical alias for `bitecho.shell.light-node-shared/discover-peer-transports!` (`BIP-042` Stage 1)."

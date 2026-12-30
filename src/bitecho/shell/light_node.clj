@@ -1527,8 +1527,8 @@
   conn-core/transition-conn)
 
 (def apply-conn-event!
-  "Canonical alias for `ln-shared/apply-conn-event!` bound to `:jvm-light-node` & `api/close!`."
-  (partial ln-shared/apply-conn-event! :jvm-light-node #(api/close! %)))
+  "Canonical JVM light-node `apply-conn-event!` with lifecycle handlers wired (`Vector 2356`)."
+  (ln-shared/make-light-node-apply-conn-event! :jvm-light-node #(api/close! %)))
 
 (defn fetch-transport-descriptors-from-relays!
   "BIP-042 Stage 1: Fetches `bitecho.org/infra @ capability/<peer-pk>/transport` signed pointer
