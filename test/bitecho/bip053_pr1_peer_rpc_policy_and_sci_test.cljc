@@ -230,8 +230,7 @@
       (is (= :sci-eval-step-limit (:error r)))))
 
   (testing "Unloaded SCI REPL runtime fails closed with :sci-runtime-not-loaded"
-    (binding [puzzle-ops/*sci-runtime* nil
-              puzzle-ops/*disable-auto-clj-sci* true]
+    (binding [puzzle-ops/*disable-auto-clj-sci* true]
       (let [r (puzzle-ops/eval-repl {:expr "(repl/epoch)" :tier :readonly :snapshot {:epoch 1}})]
         (is (false? (:ok? r)))
         (is (= :sci-runtime-not-loaded (:error r))))))

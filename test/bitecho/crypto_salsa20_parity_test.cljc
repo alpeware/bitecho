@@ -13,6 +13,7 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            #?(:cljs [bitecho.crypto.sealed :as sealed])
             [bitecho.fressian :as fressian]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -249,3 +250,45 @@
                                                      :pointer bad-ptr})]
         (is (not (:ok? bad-res)))
         (is (= :corrupt-backup-payload (:error bad-res)))))))
+
+(defspec ^{:doc "BIP-068 Wave 1: Zero-atom SplitMix64 PRNG and pure-CLJS Curve25519/ChaCha20-Poly1305/AES-256-GCM roundtrip & tamper invariants."}
+  prop-zero-atom-crypto-and-prng-invariants 20
+  (prop/for-all [seed (gen/choose 1 1000000)
+                 pt-vec (gen/vector (gen/choose 0 255) 0 96)
+                 aad-vec (gen/vector (gen/choose 0 255) 0 32)]
+                (let [r1 (crypto/make-random seed)
+                      r2 (crypto/make-random seed)
+                      xs1 (vec (repeatedly 8 #(crypto/next-int r1)))
+                      xs2 (vec (repeatedly 8 #(crypto/next-int r2)))
+                      snap (crypto/random-state r1)
+                      r-restored (crypto/make-random snap)
+                      tail1 (vec (repeatedly 5 #(crypto/next-int r1)))
+                      tail2 (vec (repeatedly 5 #(crypto/next-int r-restored)))
+                      fa (crypto/fork-random r1 "a")
+                      fb (crypto/fork-random r1 "b")
+                      prng-ok? (and (= xs1 xs2)
+                                    (= tail1 tail2)
+                                    (not= (crypto/next-int fa) (crypto/next-int fb)))]
+                  #?(:clj (and prng-ok? (vector? pt-vec) (vector? aad-vec))
+                     :cljs
+                     (let [ka (sealed/pure-x25519-keypair)
+                           kb (sealed/pure-x25519-keypair)
+                           ss1 (sealed/pure-x25519-shared-secret (:private ka) (:public kb))
+                           ss2 (sealed/pure-x25519-shared-secret (:private kb) (:public ka))
+                           nonce (crypto/random-bytes r1 12)
+                           pt (js/Uint8Array. (clj->js pt-vec))
+                           aad (js/Uint8Array. (clj->js aad-vec))
+                           cc-ct (sealed/pure-chacha20-poly1305 ss1 nonce pt aad true)
+                           cc-pt (sealed/pure-chacha20-poly1305 ss2 nonce cc-ct aad false)
+                           cc-bad (js/Uint8Array. cc-ct)
+                           _ (aset cc-bad 0 (bit-xor (aget cc-bad 0) 0xff))
+                           aes-ct (sealed/pure-aes-gcm ss1 nonce pt aad true)
+                           aes-pt (sealed/pure-aes-gcm ss2 nonce aes-ct aad false)
+                           aes-bad (js/Uint8Array. aes-ct)
+                           _ (aset aes-bad 0 (bit-xor (aget aes-bad 0) 0xff))]
+                       (and prng-ok?
+                            (bytes-eq? ss1 ss2)
+                            (bytes-eq? pt cc-pt)
+                            (nil? (sealed/pure-chacha20-poly1305 ss2 nonce cc-bad aad false))
+                            (bytes-eq? pt aes-pt)
+                            (nil? (sealed/pure-aes-gcm ss2 nonce aes-bad aad false))))))))

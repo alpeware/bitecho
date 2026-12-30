@@ -152,8 +152,7 @@
       (is (true? (:valid? ev-res)) (pr-str ev-res)))
 
     ;; Non-throwing `puzzle-ops/try-puzzle-cid` fast-paths precomputed CIDs even when SCI is unloaded
-    (binding [puzzle-ops/*sci-runtime* nil
-              puzzle-ops/*disable-auto-clj-sci* true]
+    (binding [puzzle-ops/*disable-auto-clj-sci* true]
       (is (= {:ok? true :cid puzzle-ops/standard-htlc-cid-hex :precomputed? true}
              (puzzle-ops/try-puzzle-cid puzzle-ops/standard-htlc-puzzle-source)))
       (is (= {:ok? true :cid puzzle-ops/canonical-bounty-cid-hex :precomputed? true}

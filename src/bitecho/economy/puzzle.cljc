@@ -849,10 +849,18 @@
                   :steps (long @steps)
                   :message #?(:clj (.getMessage ^Throwable e) :cljs (str e))})))))))))
 
-(defonce ^{:doc "Registers the SCI/Edamame puzzle runtime implementations into `bitecho.economy.puzzle-ops` on namespace load."}
-  sci-ops-registered?
-  (puzzle-ops/register-sci-runtime!
-   {:canonicalize-puzzle-ast canonicalize-puzzle-ast
-    :puzzle-cid puzzle-cid
-    :puzzle-cid-strict puzzle-cid-strict
-    :eval-puzzle eval-puzzle}))
+(defmethod puzzle-ops/dispatch-sci-op :canonicalize-puzzle-ast
+  [_ [puzzle-source]]
+  (canonicalize-puzzle-ast puzzle-source))
+
+(defmethod puzzle-ops/dispatch-sci-op :puzzle-cid
+  [_ [puzzle-source]]
+  (puzzle-cid puzzle-source))
+
+(defmethod puzzle-ops/dispatch-sci-op :puzzle-cid-strict
+  [_ [puzzle-source]]
+  (puzzle-cid-strict puzzle-source))
+
+(defmethod puzzle-ops/dispatch-sci-op :eval-puzzle
+  [_ [puzzle-source solution env-ctx opts]]
+  (eval-puzzle puzzle-source solution env-ctx opts))

@@ -2,8 +2,8 @@
   "Zero-SCI Pure Sans-IO Puzzle Runtime Boundary (`FEAT-BROWSER-BUNDLE-SCI-SPLIT`).
 
    Holds puzzle constants, precomputed constant CIDs, fail-closed verb predicates,
-   and an injectable dynamic runtime var (`*sci-runtime*`, 0 atoms) populated by
-   `bitecho.economy.puzzle` when SCI + Edamame are loaded:
+   and an extensible zero-mutable-cell `defmulti` (`dispatch-sci-op`) populated via
+   `defmethod` when `bitecho.economy.puzzle` and `bitecho.transport.sci-repl` load:
    - JVM (`:clj`): auto-resolves `bitecho.economy.puzzle` lazily on first call.
    - Node CLI / Tests: `node_main`, `full_node_main`, and test runners require
      `bitecho.economy.puzzle` eagerly at boot.
@@ -111,39 +111,30 @@
   []
   canonical-bounty-cid-hex)
 
-(defonce
-  ^{:dynamic true
-    :doc "Registered SCI/Edamame implementation map `{:canonicalize-puzzle-ast fn, :puzzle-cid fn, :eval-puzzle fn, :eval-repl fn}`."}
-  *sci-runtime*
-  nil)
-
-(defn register-sci-runtime!
-  "Registers the concrete SCI + Edamame evaluator ops into the pure boundary."
-  [ops]
-  (when (and (map? ops)
-             (ifn? (:canonicalize-puzzle-ast ops))
-             (ifn? (:puzzle-cid ops))
-             (ifn? (:eval-puzzle ops)))
-    #?(:clj (alter-var-root #'*sci-runtime* #(merge (or % {}) ops))
-       :cljs (set! *sci-runtime* (merge (or *sci-runtime* {}) ops)))
-    true))
-
-(defn register-repl-runtime!
-  "Registers the BIP-053 tiered SCI REPL evaluator into `*sci-runtime*` (0 atoms)."
-  [eval-repl-fn]
-  (when (ifn? eval-repl-fn)
-    #?(:clj (alter-var-root #'*sci-runtime* assoc :eval-repl eval-repl-fn)
-       :cljs (set! *sci-runtime* (assoc (or *sci-runtime* {}) :eval-repl eval-repl-fn)))
-    true))
-
 (def ^:dynamic *disable-auto-clj-sci*
-  "Testing seam allowing callers to simulate an unloaded SCI runtime on JVM deterministically."
+  "Testing seam allowing callers to simulate an unloaded SCI runtime deterministically."
   false)
+
+(defmulti dispatch-sci-op
+  "Extensible zero-mutable-cell dispatch boundary for lazy SCI/Edamame operations.
+   Populated via `defmethod` when `bitecho.economy.puzzle` and `bitecho.transport.sci-repl` load.
+   Returns `nil` by default when the SCI runtime is not loaded."
+  (fn [op _args] op))
+
+(defmethod dispatch-sci-op :default [_ _] nil)
+
+(defn- sci-op-method
+  [op]
+  (when-not *disable-auto-clj-sci*
+    (let [m (get-method dispatch-sci-op op)
+          d (get-method dispatch-sci-op :default)]
+      (when (and m (not= m d))
+        m))))
 
 (defn- ensure-clj-sci!
   []
   #?(:clj
-     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-puzzle *sci-runtime*)))
+     (when (and (not *disable-auto-clj-sci*) (nil? (sci-op-method :eval-puzzle)))
        (try
          (requiring-resolve 'bitecho.economy.puzzle/eval-puzzle)
          (catch Throwable _ nil)))
@@ -152,7 +143,7 @@
 (defn- ensure-clj-repl!
   []
   #?(:clj
-     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-repl *sci-runtime*)))
+     (when (and (not *disable-auto-clj-sci*) (nil? (sci-op-method :eval-repl)))
        (try
          (requiring-resolve 'bitecho.transport.sci-repl/eval-repl)
          (catch Throwable _ nil)))
@@ -162,15 +153,15 @@
   "Returns true iff the BIP-053 SCI REPL runtime is loaded and registered."
   []
   (ensure-clj-repl!)
-  (ifn? (:eval-repl *sci-runtime*)))
+  (boolean (sci-op-method :eval-repl)))
 
 (defn eval-repl
   "Delegates BIP-053 tiered SCI REPL evaluation to the registered lazy SCI REPL runtime,
    failing closed with `{:ok? false :error :sci-runtime-not-loaded}` when unloaded."
   [req]
   (ensure-clj-repl!)
-  (if-let [f (:eval-repl *sci-runtime*)]
-    (f req)
+  (if (sci-op-method :eval-repl)
+    (dispatch-sci-op :eval-repl [req])
     {:ok? false
      :error :sci-runtime-not-loaded}))
 
@@ -178,22 +169,20 @@
   "Returns true iff the SCI + Edamame runtime is loaded and registered."
   []
   (ensure-clj-sci!)
-  (let [rt *sci-runtime*]
-    (boolean (and (map? rt)
-                  (ifn? (:canonicalize-puzzle-ast rt))
-                  (ifn? (:puzzle-cid rt))
-                  (ifn? (:eval-puzzle rt))))))
+  (boolean (and (sci-op-method :canonicalize-puzzle-ast)
+                (sci-op-method :puzzle-cid)
+                (sci-op-method :eval-puzzle))))
 
 (defn canonicalize-puzzle-ast
   "Delegates AST canonicalization to registered Edamame ops; returns nil if unloaded."
   [puzzle-source]
   (ensure-clj-sci!)
-  (when-let [f (:canonicalize-puzzle-ast *sci-runtime*)]
-    (f puzzle-source)))
+  (when (sci-op-method :canonicalize-puzzle-ast)
+    (dispatch-sci-op :canonicalize-puzzle-ast [puzzle-source])))
 
 (defn try-puzzle-cid
   "Non-throwing SCI-safe CID resolver (BIP-059-CELL-SHADOW FM-3):
-   - Fast-paths known precomputed canonical puzzle sources without touching `*sci-runtime*`.
+   - Fast-paths known precomputed canonical puzzle sources without touching SCI dispatch.
    - Delegates custom string sources to registered `:puzzle-cid-strict` (when `:strict? true`)
      or `:puzzle-cid`, returning `{:ok? false :error :sci-runtime-not-loaded}` when unloaded
      (never throwing in SCI-free browser base bundles)."
@@ -213,14 +202,13 @@
      :else
      (do
        (ensure-clj-sci!)
-       (let [rt *sci-runtime*]
-         (if strict?
-           (if-let [f (:puzzle-cid-strict rt)]
-             (f puzzle-source)
-             {:ok? false :error :sci-runtime-not-loaded})
-           (if-let [f (:puzzle-cid rt)]
-             {:ok? true :cid (f puzzle-source)}
-             {:ok? false :error :sci-runtime-not-loaded})))))))
+       (if strict?
+         (if (sci-op-method :puzzle-cid-strict)
+           (dispatch-sci-op :puzzle-cid-strict [puzzle-source])
+           {:ok? false :error :sci-runtime-not-loaded})
+         (if (sci-op-method :puzzle-cid)
+           {:ok? true :cid (dispatch-sci-op :puzzle-cid [puzzle-source])}
+           {:ok? false :error :sci-runtime-not-loaded}))))))
 
 (defn puzzle-cid
   "Computes canonical lowercase 64-character SHA-256 hex CID for a puzzle source.
@@ -230,8 +218,8 @@
   (if (string? puzzle-source)
     (do
       (ensure-clj-sci!)
-      (if-let [f (:puzzle-cid *sci-runtime*)]
-        (f puzzle-source)
+      (if (sci-op-method :puzzle-cid)
+        (dispatch-sci-op :puzzle-cid [puzzle-source])
         (throw (ex-info "SCI/Edamame puzzle runtime not loaded"
                         {:reason :sci-runtime-not-loaded}))))
     (data/compute-cid puzzle-source)))
@@ -243,8 +231,8 @@
    (eval-puzzle puzzle-source solution env-ctx nil))
   ([puzzle-source solution env-ctx opts]
    (ensure-clj-sci!)
-   (if-let [f (:eval-puzzle *sci-runtime*)]
-     (f puzzle-source solution env-ctx opts)
+   (if (sci-op-method :eval-puzzle)
+     (dispatch-sci-op :eval-puzzle [puzzle-source solution env-ctx opts])
      {:valid? false
       :error :sci-runtime-not-loaded
       :conditions []

@@ -12,7 +12,8 @@
               [java.security MessageDigest KeyPairGenerator KeyFactory Signature]
               [java.security.cert CertificateFactory X509Certificate]
               [java.security.spec X509EncodedKeySpec PKCS8EncodedKeySpec]
-              [java.util Arrays Date Random])))
+              [java.util Arrays Date Random]
+              [java.util.concurrent.atomic AtomicLong])))
 
 ;; =============================================================================
 ;; Pure Synchronous SHA-256
@@ -240,11 +241,10 @@
          z3))))
 
 #?(:clj
-   (deftype SplitMix64PRNG [state-atom]
+   (deftype SplitMix64PRNG [^AtomicLong state]
      IRandom
      (next-long [_]
-       (let [s (swap! state-atom (fn [^long s] (unchecked-add s SPLITMIX_GAMMA)))]
-         (mix64-step s)))
+       (mix64-step (.addAndGet state SPLITMIX_GAMMA)))
      (next-int [this]
        (unchecked-int (next-long this)))
      (next-int [this bound]
@@ -259,61 +259,64 @@
            (aset-byte ^bytes byte-arr i (unchecked-byte (bit-and (next-int this) 0xff))))
          byte-arr))
      (random-state [_]
-       @state-atom)
+       (.get state))
      (fork-random [this]
        (fork-random this nil))
      (fork-random [_ branch-id]
-       (let [cur (long @state-atom)
+       (let [cur (.get state)
              salt (branch-id->long branch-id)
              new-seed (mix64-step (bit-xor cur salt))]
-         (SplitMix64PRNG. (atom new-seed))))
+         (SplitMix64PRNG. (AtomicLong. new-seed))))
 
      clojure.lang.IDeref
      (deref [_]
-       @state-atom)))
+       (.get state))))
 
 #?(:cljs
-   (deftype SplitMix64PRNG [state-atom]
-     IRandom
-     (next-long [_]
-       (let [s (swap! state-atom
-                      (fn [s]
-                        (let [cur (if (js* "typeof ~{} === 'bigint'" s) s (js/BigInt (str (or s 0))))]
-                          (js/BigInt.asIntN 64 (js* "(~{} + 11400714819323198485n) & 18446744073709551615n" cur)))))
-             z3 (mix64-bi s)]
-         (js/Number (js/BigInt.asIntN 53 z3))))
-     (next-int [_]
-       (let [s (swap! state-atom
-                      (fn [s]
-                        (let [cur (if (js* "typeof ~{} === 'bigint'" s) s (js/BigInt (str (or s 0))))]
-                          (js/BigInt.asIntN 64 (js* "(~{} + 11400714819323198485n) & 18446744073709551615n" cur)))))
-             z3 (mix64-bi s)]
-         (js/Number (js/BigInt.asIntN 32 z3))))
-     (next-int [this bound]
-       (let [n (bit-and (next-int this) 0x7fffffff)]
-         (mod n bound)))
-     (next-double [this]
-       (let [n (bit-and (next-int this) 0x7fffffff)]
-         (/ n 0x7fffffff)))
-     (next-bytes [this byte-arr]
-       (let [len (.-length byte-arr)]
-         (dotimes [i len]
-           (aset byte-arr i (bit-and (next-int this) 0xff)))
-         byte-arr))
-     (random-state [_]
-       (let [cur @state-atom]
-         (if (js* "typeof ~{} === 'bigint'" cur) cur (js/BigInt (str (or cur 0))))))
-     (fork-random [this]
-       (fork-random this nil))
-     (fork-random [_ branch-id]
-       (let [cur (if (js* "typeof ~{} === 'bigint'" @state-atom) @state-atom (js/BigInt (str (or @state-atom 0))))
-             salt (branch-id->bi branch-id)
-             new-seed (mix64-bi (js* "(~{} ^ ~{}) & 18446744073709551615n" cur salt))]
-         (SplitMix64PRNG. (atom (js/BigInt.asIntN 64 new-seed)))))
+   (do
+     (defn- make-splitmix-box [seed]
+       (let [b (js/BigInt64Array. 1)]
+         (aset b 0 (if (js* "typeof ~{} === 'bigint'" seed) seed (js/BigInt (str (or seed 0)))))
+         b))
 
-     IDeref
-     (-deref [_]
-       @state-atom)))
+     (deftype SplitMix64PRNG [state-box]
+       IRandom
+       (next-long [_]
+         (let [cur (aget state-box 0)
+               s (js/BigInt.asIntN 64 (js* "(~{} + 11400714819323198485n) & 18446744073709551615n" cur))
+               _ (aset state-box 0 s)
+               z3 (mix64-bi s)]
+           (js/Number (js/BigInt.asIntN 53 z3))))
+       (next-int [_]
+         (let [cur (aget state-box 0)
+               s (js/BigInt.asIntN 64 (js* "(~{} + 11400714819323198485n) & 18446744073709551615n" cur))
+               _ (aset state-box 0 s)
+               z3 (mix64-bi s)]
+           (js/Number (js/BigInt.asIntN 32 z3))))
+       (next-int [this bound]
+         (let [n (bit-and (next-int this) 0x7fffffff)]
+           (mod n bound)))
+       (next-double [this]
+         (let [n (bit-and (next-int this) 0x7fffffff)]
+           (/ n 0x7fffffff)))
+       (next-bytes [this byte-arr]
+         (let [len (.-length byte-arr)]
+           (dotimes [i len]
+             (aset byte-arr i (bit-and (next-int this) 0xff)))
+           byte-arr))
+       (random-state [_]
+         (aget state-box 0))
+       (fork-random [this]
+         (fork-random this nil))
+       (fork-random [_ branch-id]
+         (let [cur (aget state-box 0)
+               salt (branch-id->bi branch-id)
+               new-seed (mix64-bi (js* "(~{} ^ ~{}) & 18446744073709551615n" cur salt))]
+           (SplitMix64PRNG. (make-splitmix-box new-seed))))
+
+       IDeref
+       (-deref [_]
+         (aget state-box 0)))))
 
 #?(:clj
    (extend-type Random
@@ -334,35 +337,27 @@
 (defn make-random
   "Constructs an IRandom seeded SplitMix64 PRNG instance."
   ([]
-   #?(:clj  (SplitMix64PRNG. (atom (System/nanoTime)))
-      :cljs (SplitMix64PRNG. (atom (js/BigInt (.now js/Date))))))
+   #?(:clj  (SplitMix64PRNG. (AtomicLong. (System/nanoTime)))
+      :cljs (SplitMix64PRNG. (make-splitmix-box (js/BigInt (.now js/Date))))))
   ([seed]
-   (cond
-     (instance? SplitMix64PRNG seed)
-     (SplitMix64PRNG. (atom @seed))
-
-     #?@(:clj
-         [(instance? Random seed)
-          (SplitMix64PRNG. (atom (.nextLong ^Random seed)))
-          (number? seed)
-          (SplitMix64PRNG. (atom (.longValue ^Number seed)))
-          (string? seed)
-          (SplitMix64PRNG. (atom (try (Long/parseLong seed) (catch Exception _ (branch-id->long seed)))))
-          (nil? seed)
-          (SplitMix64PRNG. (atom (long 0)))
-          :else
-          (SplitMix64PRNG. (atom (long (hash seed))))]
-         :cljs
-         [(js* "typeof ~{} === 'bigint'" seed)
-          (SplitMix64PRNG. (atom seed))
-          (number? seed)
-          (SplitMix64PRNG. (atom (js/BigInt (str (long seed)))))
-          (string? seed)
-          (SplitMix64PRNG. (atom (try (js/BigInt seed) (catch :default _ (branch-id->bi seed)))))
-          (nil? seed)
-          (SplitMix64PRNG. (atom (js/BigInt 0)))
-          :else
-          (SplitMix64PRNG. (atom (js/BigInt (str (hash seed)))))]))))
+   #?(:clj
+      (let [s (long (cond
+                      (instance? SplitMix64PRNG seed) @seed
+                      (instance? Random seed) (.nextLong ^Random seed)
+                      (number? seed) (.longValue ^Number seed)
+                      (string? seed) (try (Long/parseLong seed) (catch Exception _ (branch-id->long seed)))
+                      (nil? seed) 0
+                      :else (hash seed)))]
+        (SplitMix64PRNG. (AtomicLong. s)))
+      :cljs
+      (let [s (cond
+                (instance? SplitMix64PRNG seed) @seed
+                (js* "typeof ~{} === 'bigint'" seed) seed
+                (number? seed) (js/BigInt (str (long seed)))
+                (string? seed) (try (js/BigInt seed) (catch :default _ (branch-id->bi seed)))
+                (nil? seed) (js/BigInt 0)
+                :else (js/BigInt (str (hash seed))))]
+        (SplitMix64PRNG. (make-splitmix-box s))))))
 
 (defn random-bytes
   "Generates n random bytes.
@@ -455,19 +450,20 @@
              buf (js/Uint8Array. pad-len)]
          (.set buf msg 0)
          (aset buf len 0x80)
-         (let [bl (atom bit-len)]
-           (dotimes [i 8]
-             (aset buf (- pad-len 1 i) (js/Number (js* "(~{} & 0xffn)" @bl)))
-             (reset! bl (js* "(~{} >> 8n)" @bl))))
+         (loop [i 0 bl bit-len]
+           (when (< i 8)
+             (aset buf (- pad-len 1 i) (js/Number (js* "(~{} & 0xffn)" bl)))
+             (recur (inc i) (js* "(~{} >> 8n)" bl))))
          (let [h (into-array (map #(js/BigInt %) iv-arr))
                W (js/Array. 80)]
            (loop [off 0]
              (when (< off pad-len)
                (dotimes [i 16]
-                 (let [w (atom (js/BigInt 0))]
-                   (dotimes [b 8]
-                     (reset! w (js* "((~{} << 8n) | BigInt(~{}))" @w (aget buf (+ off (* i 8) b)))))
-                   (aset W i @w)))
+                 (aset W i
+                       (loop [b 0 w (js/BigInt 0)]
+                         (if (< b 8)
+                           (recur (inc b) (js* "((~{} << 8n) | BigInt(~{}))" w (aget buf (+ off (* i 8) b))))
+                           w))))
                (dotimes [idx (- 80 16)]
                  (let [i (+ idx 16)
                        w-i15 (aget W (- i 15))
@@ -475,49 +471,38 @@
                        s0 (js* "(~{} ^ ~{} ^ (~{} >> 7n))" (rotr64 w-i15 1) (rotr64 w-i15 8) w-i15)
                        s1 (js* "(~{} ^ ~{} ^ (~{} >> 6n))" (rotr64 w-i2 19) (rotr64 w-i2 61) w-i2)]
                    (aset W i (js* "((~{} + ~{} + ~{} + ~{}) & ~{})" (aget W (- i 16)) s0 (aget W (- i 7)) s1 M64))))
-               (let [a (atom (aget h 0))
-                     b (atom (aget h 1))
-                     c (atom (aget h 2))
-                     d (atom (aget h 3))
-                     e (atom (aget h 4))
-                     f (atom (aget h 5))
-                     g (atom (aget h 6))
-                     h-val (atom (aget h 7))]
-                 (dotimes [i 80]
-                   (let [cur-e @e
-                         S1 (js* "(~{} ^ ~{} ^ ~{})" (rotr64 cur-e 14) (rotr64 cur-e 18) (rotr64 cur-e 41))
-                         ch (js* "((~{} & ~{}) ^ ((~{} ^ ~{}) & ~{}))" cur-e @f cur-e M64 @g)
-                         temp1 (js* "((~{} + ~{} + ~{} + ~{} + ~{}) & ~{})" @h-val S1 ch (aget K512 i) (aget W i) M64)
-                         cur-a @a
-                         S0 (js* "(~{} ^ ~{} ^ ~{})" (rotr64 cur-a 28) (rotr64 cur-a 34) (rotr64 cur-a 39))
-                         maj (js* "(((~{} & ~{}) ^ (~{} & ~{}) ^ (~{} & ~{})))" cur-a @b cur-a @c @b @c)
+               (loop [i 0
+                      a (aget h 0) b (aget h 1) c (aget h 2) d (aget h 3)
+                      e (aget h 4) f (aget h 5) g (aget h 6) h-val (aget h 7)]
+                 (if (< i 80)
+                   (let [S1 (js* "(~{} ^ ~{} ^ ~{})" (rotr64 e 14) (rotr64 e 18) (rotr64 e 41))
+                         ch (js* "((~{} & ~{}) ^ ((~{} ^ ~{}) & ~{}))" e f e M64 g)
+                         temp1 (js* "((~{} + ~{} + ~{} + ~{} + ~{}) & ~{})" h-val S1 ch (aget K512 i) (aget W i) M64)
+                         S0 (js* "(~{} ^ ~{} ^ ~{})" (rotr64 a 28) (rotr64 a 34) (rotr64 a 39))
+                         maj (js* "(((~{} & ~{}) ^ (~{} & ~{}) ^ (~{} & ~{})))" a b a c b c)
                          temp2 (js* "((~{} + ~{}) & ~{})" S0 maj M64)]
-                     (reset! h-val @g)
-                     (reset! g @f)
-                     (reset! f @e)
-                     (reset! e (js* "((~{} + ~{}) & ~{})" @d temp1 M64))
-                     (reset! d @c)
-                     (reset! c @b)
-                     (reset! b @a)
-                     (reset! a (js* "((~{} + ~{}) & ~{})" temp1 temp2 M64))))
-                 (aset h 0 (js* "((~{} + ~{}) & ~{})" (aget h 0) @a M64))
-                 (aset h 1 (js* "((~{} + ~{}) & ~{})" (aget h 1) @b M64))
-                 (aset h 2 (js* "((~{} + ~{}) & ~{})" (aget h 2) @c M64))
-                 (aset h 3 (js* "((~{} + ~{}) & ~{})" (aget h 3) @d M64))
-                 (aset h 4 (js* "((~{} + ~{}) & ~{})" (aget h 4) @e M64))
-                 (aset h 5 (js* "((~{} + ~{}) & ~{})" (aget h 5) @f M64))
-                 (aset h 6 (js* "((~{} + ~{}) & ~{})" (aget h 6) @g M64))
-                 (aset h 7 (js* "((~{} + ~{}) & ~{})" (aget h 7) @h-val M64)))
+                     (recur (inc i)
+                            (js* "((~{} + ~{}) & ~{})" temp1 temp2 M64)
+                            a b c
+                            (js* "((~{} + ~{}) & ~{})" d temp1 M64)
+                            e f g))
+                   (do
+                     (aset h 0 (js* "((~{} + ~{}) & ~{})" (aget h 0) a M64))
+                     (aset h 1 (js* "((~{} + ~{}) & ~{})" (aget h 1) b M64))
+                     (aset h 2 (js* "((~{} + ~{}) & ~{})" (aget h 2) c M64))
+                     (aset h 3 (js* "((~{} + ~{}) & ~{})" (aget h 3) d M64))
+                     (aset h 4 (js* "((~{} + ~{}) & ~{})" (aget h 4) e M64))
+                     (aset h 5 (js* "((~{} + ~{}) & ~{})" (aget h 5) f M64))
+                     (aset h 6 (js* "((~{} + ~{}) & ~{})" (aget h 6) g M64))
+                     (aset h 7 (js* "((~{} + ~{}) & ~{})" (aget h 7) h-val M64)))))
                (recur (+ off 128))))
            (let [words (quot out-len 8)
                  out (js/Uint8Array. out-len)]
              (dotimes [i words]
-               (let [v (atom (aget h i))]
-                 (loop [b 7]
-                   (when (>= b 0)
-                     (aset out (+ (* i 8) b) (js/Number (js* "(~{} & 0xffn)" @v)))
-                     (reset! v (js* "(~{} >> 8n)" @v))
-                     (recur (dec b))))))
+               (loop [b 7 v (aget h i)]
+                 (when (>= b 0)
+                   (aset out (+ (* i 8) b) (js/Number (js* "(~{} & 0xffn)" v)))
+                   (recur (dec b) (js* "(~{} >> 8n)" v)))))
              out))))
 
      (defn- ed-sha512 [msg]
@@ -531,15 +516,16 @@
      (defn- modP [x] (js* "((((~{} % ~{}) + ~{}) % ~{}))" x ed-P ed-P ed-P))
      (defn- modL [x] (js* "((((~{} % ~{}) + ~{}) % ~{}))" x ed-L ed-L ed-L))
      (defn- modPow [base exp]
-       (let [res (atom (js/BigInt 1))
-             b (atom (modP base))
-             e (atom exp)]
-         (while (js* "(~{} > 0n)" @e)
-           (when (js* "((~{} & 1n) !== 0n)" @e)
-             (reset! res (modP (js* "(~{} * ~{})" @res @b))))
-           (reset! b (modP (js* "(~{} * ~{})" @b @b)))
-           (reset! e (js* "(~{} >> 1n)" @e)))
-         @res))
+       (loop [res (js/BigInt 1)
+              b (modP base)
+              e exp]
+         (if (js* "(~{} > 0n)" e)
+           (recur (if (js* "((~{} & 1n) !== 0n)" e)
+                    (modP (js* "(~{} * ~{})" res b))
+                    res)
+                  (modP (js* "(~{} * ~{})" b b))
+                  (js* "(~{} >> 1n)" e))
+           res)))
      (defn- invP [x] (modPow x (js* "(~{} - 2n)" ed-P)))
      (def ^:private ed-D (modP (js* "(-121665n * ~{})" (invP (js/BigInt 121666)))))
      (def ^:private ed-I-SQRT (modPow (js/BigInt 2) (js* "((~{} - 1n) / 4n)" ed-P)))
@@ -564,26 +550,25 @@
               (modP (js* "(~{} * ~{})" E H))]))
 
      (defn- scalarMult [k pt]
-       (let [R (atom #js [(js/BigInt 0) (js/BigInt 1) (js/BigInt 1) (js/BigInt 0)])
-             Q (atom pt)
-             n (atom k)]
-         (while (js* "(~{} > 0n)" @n)
-           (when (js* "((~{} & 1n) !== 0n)" @n)
-             (reset! R (ptAdd @R @Q)))
-           (reset! Q (ptAdd @Q @Q))
-           (reset! n (js* "(~{} >> 1n)" @n)))
-         @R))
+       (loop [R #js [(js/BigInt 0) (js/BigInt 1) (js/BigInt 1) (js/BigInt 0)]
+              Q pt
+              n k]
+         (if (js* "(~{} > 0n)" n)
+           (recur (if (js* "((~{} & 1n) !== 0n)" n) (ptAdd R Q) R)
+                  (ptAdd Q Q)
+                  (js* "(~{} >> 1n)" n))
+           R)))
 
      (defn- encodePoint [pt]
        (let [X (aget pt 0) Y (aget pt 1) Z (aget pt 2)
              zi (invP Z)
              x (modP (js* "(~{} * ~{})" X zi))
              y (modP (js* "(~{} * ~{})" Y zi))
-             out (js/Uint8Array. 32)
-             n (atom y)]
-         (dotimes [i 32]
-           (aset out i (js/Number (js* "(~{} & 0xffn)" @n)))
-           (reset! n (js* "(~{} >> 8n)" @n)))
+             out (js/Uint8Array. 32)]
+         (loop [i 0 n y]
+           (when (< i 32)
+             (aset out i (js/Number (js* "(~{} & 0xffn)" n)))
+             (recur (inc i) (js* "(~{} >> 8n)" n))))
          (aset out 31 (bit-or (aget out 31) (bit-shift-left (js/Number (js* "(~{} & 1n)" x)) 7)))
          out))
 
@@ -591,15 +576,15 @@
        (if (or (nil? bytes) (not= (.-length bytes) 32))
          nil
          (let [sign (bit-and (unsigned-bit-shift-right (aget bytes 31) 7) 1)
-               y (atom (js/BigInt 0))]
-           (dotimes [i 32]
-             (let [b (if (= i 31) (bit-and (aget bytes i) 0x7f) (aget bytes i))
-                   bi (js/BigInt (* i 8))]
-               (reset! y (js* "(~{} | (BigInt(~{}) << ~{}))" @y b bi))))
-           (if (js* "(~{} >= ~{})" @y ed-P)
+               y-val (loop [i 0 y (js/BigInt 0)]
+                       (if (< i 32)
+                         (let [b (if (= i 31) (bit-and (aget bytes i) 0x7f) (aget bytes i))
+                               bi (js/BigInt (* i 8))]
+                           (recur (inc i) (js* "(~{} | (BigInt(~{}) << ~{}))" y b bi)))
+                         y))]
+           (if (js* "(~{} >= ~{})" y-val ed-P)
              nil
-             (let [y-val @y
-                   y2 (modP (js* "(~{} * ~{})" y-val y-val))
+             (let [y2 (modP (js* "(~{} * ~{})" y-val y-val))
                    u (modP (js* "(~{} - 1n)" y2))
                    v (modP (js* "((~{} * ~{}) + 1n)" ed-D y2))
                    x-cand1 (modP (js* "(~{} * ~{})" u (invP v)))
@@ -619,18 +604,19 @@
                      #js [x y-val (js/BigInt 1) (modP (js* "(~{} * ~{})" x y-val))]))))))))
 
      (defn- decodeLE [bytes]
-       (let [n (atom (js/BigInt 0))]
-         (dotimes [i (.-length bytes)]
-           (let [bi (js/BigInt (* i 8))]
-             (reset! n (js* "(~{} | (BigInt(~{}) << ~{}))" @n (aget bytes i) bi))))
-         @n))
+       (let [len (.-length bytes)]
+         (loop [i 0 n (js/BigInt 0)]
+           (if (< i len)
+             (let [bi (js/BigInt (* i 8))]
+               (recur (inc i) (js* "(~{} | (BigInt(~{}) << ~{}))" n (aget bytes i) bi)))
+             n))))
 
      (defn- encodeLE32 [num]
-       (let [out (js/Uint8Array. 32)
-             n (atom num)]
-         (dotimes [i 32]
-           (aset out i (js/Number (js* "(~{} & 0xffn)" @n)))
-           (reset! n (js* "(~{} >> 8n)" @n)))
+       (let [out (js/Uint8Array. 32)]
+         (loop [i 0 n num]
+           (when (< i 32)
+             (aset out i (js/Number (js* "(~{} & 0xffn)" n)))
+             (recur (inc i) (js* "(~{} >> 8n)" n))))
          out))
 
      (defn- expandSecret [seed32]
@@ -1189,37 +1175,35 @@
                      (aset out i (aget raw-bytes rev-idx))))))
              out))))
      :cljs
-     (let [r-val (atom (js/BigInt 0))]
-       (dotimes [i 16]
-         (let [bi (js/BigInt (* i 8))]
-           (reset! r-val (js* "(~{} | (BigInt(~{}[~{}]) << ~{}))" @r-val k i bi))))
-       (reset! r-val (js* "(~{} & 0x0ffffffc0ffffffc0ffffffc0fffffffn)" @r-val))
-       (let [s-val (atom (js/BigInt 0))]
-         (dotimes [i 16]
-           (let [bi (js/BigInt (* i 8))]
-             (reset! s-val (js* "(~{} | (BigInt(~{}[16 + ~{}]) << ~{}))" @s-val k i bi))))
-         (let [p (js* "((1n << 130n) - 5n)")
-               a (atom (js/BigInt 0))
-               len (.-length msg)]
-           (loop [i 0]
-             (when (< i len)
-               (let [chunk-len (js/Math.min 16 (- len i))
-                     chunk (.subarray msg i (+ i chunk-len))
-                     num (atom (js/BigInt 0))]
-                 (dotimes [j chunk-len]
-                   (let [bj (js/BigInt (* j 8))]
-                     (reset! num (js* "(~{} | (BigInt(~{}[~{}]) << ~{}))" @num chunk j bj))))
-                 (let [bcl (js/BigInt (* chunk-len 8))]
-                   (reset! num (js* "(~{} | (1n << ~{}))" @num bcl)))
-                 (reset! a (js* "(((~{} + ~{}) * ~{}) % ~{})" @a @num @r-val p))
-                 (recur (+ i 16)))))
-           (reset! a (js* "((~{} + ~{}) % (1n << 128n))" @a @s-val))
-           (let [tag (js/Uint8Array. 16)
-                 n (atom @a)]
-             (dotimes [i 16]
-               (aset tag i (js/Number (js* "(~{} & 0xffn)" @n)))
-               (reset! n (js* "(~{} >> 8n)" @n)))
-             tag))))))
+     (let [r-val (js* "(~{} & 0x0ffffffc0ffffffc0ffffffc0fffffffn)"
+                      (loop [i 0 r (js/BigInt 0)]
+                        (if (< i 16)
+                          (recur (inc i) (js* "(~{} | (BigInt(~{}[~{}]) << ~{}))" r k i (js/BigInt (* i 8))))
+                          r)))
+           s-val (loop [i 0 s (js/BigInt 0)]
+                   (if (< i 16)
+                     (recur (inc i) (js* "(~{} | (BigInt(~{}[16 + ~{}]) << ~{}))" s k i (js/BigInt (* i 8))))
+                     s))
+           p (js* "((1n << 130n) - 5n)")
+           len (.-length msg)
+           a-acc (loop [i 0 a (js/BigInt 0)]
+                   (if (< i len)
+                     (let [chunk-len (js/Math.min 16 (- len i))
+                           chunk (.subarray msg i (+ i chunk-len))
+                           num (js* "(~{} | (1n << ~{}))"
+                                    (loop [j 0 nm (js/BigInt 0)]
+                                      (if (< j chunk-len)
+                                        (recur (inc j) (js* "(~{} | (BigInt(~{}[~{}]) << ~{}))" nm chunk j (js/BigInt (* j 8))))
+                                        nm))
+                                    (js/BigInt (* chunk-len 8)))]
+                       (recur (+ i 16) (js* "(((~{} + ~{}) * ~{}) % ~{})" a num r-val p)))
+                     (js* "((~{} + ~{}) % (1n << 128n))" a s-val)))
+           tag (js/Uint8Array. 16)]
+       (loop [i 0 n a-acc]
+         (when (< i 16)
+           (aset tag i (js/Number (js* "(~{} & 0xffn)" n)))
+           (recur (inc i) (js* "(~{} >> 8n)" n))))
+       tag)))
 
 (defn secretbox
   "Encrypts and authenticates plaintext using 32-byte key and 24-byte nonce (XSalsa20-Poly1305).
@@ -1331,10 +1315,11 @@
                  block0 (salsa20-block sub-k n-rem 0)
                  poly-k (.subarray block0 0 32)
                  expected-tag (poly1305-mac poly-k ct)
-                 tag-diff (atom 0)]
-             (dotimes [i 16]
-               (reset! tag-diff (bit-or @tag-diff (bit-xor (aget recv-tag i) (aget expected-tag i)))))
-             (if (zero? @tag-diff)
+                 tag-diff (loop [i 0 d 0]
+                            (if (< i 16)
+                              (recur (inc i) (bit-or d (bit-xor (aget recv-tag i) (aget expected-tag i))))
+                              d))]
+             (if (zero? tag-diff)
                (let [pt (js/Uint8Array. ct-len)
                      first-chunk (js/Math.min 32 ct-len)]
                  (dotimes [i first-chunk]
@@ -1412,10 +1397,11 @@
                  block0 (salsa20-block sub-k n-rem 0)
                  poly-k (.subarray block0 0 32)
                  expected-tag (poly1305-mac poly-k ct)
-                 tag-diff (atom 0)]
-             (dotimes [i 16]
-               (reset! tag-diff (bit-or @tag-diff (bit-xor (aget recv-tag i) (aget expected-tag i)))))
-             (when (zero? @tag-diff)
+                 tag-diff (loop [i 0 d 0]
+                            (if (< i 16)
+                              (recur (inc i) (bit-or d (bit-xor (aget recv-tag i) (aget expected-tag i))))
+                              d))]
+             (when (zero? tag-diff)
                (let [pt (js/Uint8Array. ct-len)
                      first-chunk (js/Math.min 32 ct-len)]
                  (dotimes [i first-chunk]

@@ -213,5 +213,7 @@
                        :steps @steps-atom
                        :duration-ms (max 0 (- (now-ms) t0))})))))))))))
 
-;; Auto-register into existing puzzle-ops/sci-runtime-atom (0 new atoms!)
-(puzzle-ops/register-repl-runtime! eval-repl)
+;; Register into puzzle-ops/dispatch-sci-op multimethod (0 mutable cells!)
+(defmethod puzzle-ops/dispatch-sci-op :eval-repl
+  [_ [req]]
+  (eval-repl req))
