@@ -2585,11 +2585,7 @@
                                                       :authenticated? (true? (:authenticated? auth-src))
                                                       :event-type (:event-type auth-src)}
                                                      rt))
-                  rpc-req (or (when (= :rpc-req (:type env)) env)
-                              (when (= :rpc-req (get-in env [:event :type])) (:event env)))
-                  chunk-cid (when (= :blob-get-chunk (:op rpc-req))
-                              (or (get-in rpc-req [:payload :cid])
-                                  (get-in rpc-req [:payload "cid"])))
+                  chunk-cid (transport-rpc/extract-relay-rpc-blob-get-chunk-cid env)
                   run-send! (fn [pre-resolved]
                               (server-shared/execute-relay-send-body!
                                {:env env

@@ -11107,4 +11107,36 @@
                        (= (into #{} (keep :target) (vals (:records table)))
                           (record/collect-state-pinned-cids {:data {:record-table table}}))))))
 
+(defspec ^{:doc "BIP-067 Wave 1B (Lumen 1070): extract-relay-rpc-blob-get-chunk-cid unwraps Envelope v2 :rpc/call and v1 :rpc-req :blob-get-chunk frames."}
+  prop-bip067-w1b-extract-relay-rpc-blob-get-chunk-cid-handles-env2-and-v1 20
+  (prop/for-all [cid-hex (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 64))
+                 req-id (gen/fmap #(str "req-" %) (gen/choose 1 99999))
+                 offset (gen/choose 0 65536)]
+                (let [seat (make-rotated-seat)
+                      wrap-v2 (fn [req]
+                                (ln-shared/build-signed-storage-rpc-envelope
+                                 req {:pubkey-hex (:ed-pk-hex seat)
+                                      :privkey-bytes (:ed-sk seat)
+                                      :envelope-v2-emit? true
+                                      :mldsa65-signer (:mldsa-signer seat)
+                                      :peer-id "https://ns2.bitecho.org/relay/v1"
+                                      :peer-supports-v2? true}))
+                      bg-req (rpc/make-rpc-req req-id :blob-get-chunk {:cid cid-hex :offset offset :length 4096 :subnet "bitecho.org/dev"})
+                      bg-v2 (wrap-v2 bg-req)
+                      bg-v2-map (fressian/decode-wire (:wire-bytes bg-v2))
+                      pg-req (rpc/make-rpc-req req-id :pointer-get {:subnet-id "bitecho.org/dev" :path "patches/test.patch"})
+                      pg-v2 (wrap-v2 pg-req)
+                      pg-v2-map (fressian/decode-wire (:wire-bytes pg-v2))
+                      v1-direct {:type :rpc-req :op :blob-get-chunk :payload {:cid cid-hex}}
+                      v1-wrapped {:event {:type :rpc-req :op :blob-get-chunk :payload {"cid" cid-hex}}}]
+                  (and (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid (:wire-bytes bg-v2)))
+                       (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid bg-v2-map))
+                       (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid v1-direct))
+                       (= cid-hex (rpc/extract-relay-rpc-blob-get-chunk-cid v1-wrapped))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid (:wire-bytes pg-v2)))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid pg-v2-map))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid {:type :gossip :payload {}}))
+                       (nil? (rpc/extract-relay-rpc-blob-get-chunk-cid nil))))))
+
+
 

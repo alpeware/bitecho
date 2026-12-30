@@ -1807,6 +1807,37 @@
                          (select-keys b [:settlement-receipt :diagnose]))))]
       (when (and (map? res) (:ok? (validate-rpc-res res))) res))))
 
+(defn extract-relay-rpc-blob-get-chunk-cid
+  "BIP-067 Wave 1B (Lumen 1070): Pure Sans-IO pre-resolver helper for `POST /relay/v1/send`.
+   Extracts the requested CID from both Envelope v2 (`:v 2`, `:t :rpc/call`, `:body {:op :blob-get-chunk}`)
+   and legacy v1 (`:type :rpc-req` or `[:event :type] :rpc-req`) frames (raw bytes, hex string, or decoded map)
+   so async cold-blob pre-fetching works for Envelope v2 `:blob-get-chunk` RPCs without blocking the event loop."
+  [raw-env]
+  (let [raw-input (normalize-relay-rpc-input raw-env)
+        m (cond
+            (map? raw-input) raw-input
+            (fressian/bytes? raw-input)
+            (try (let [dec (fressian/decode-wire-bounded raw-input env2/consensus-wire-decode-opts)]
+                   (when (:ok? dec) (:value dec)))
+                 (catch #?(:clj Throwable :cljs :default) _ nil))
+            :else nil)]
+    (when (map? m)
+      (let [payload (cond
+                      (and (= 2 (:v m)) (= :rpc/call (:t m)) (= :blob-get-chunk (get-in m [:body :op])))
+                      (get-in m [:body :payload])
+
+                      (and (= :rpc-req (:type m)) (= :blob-get-chunk (:op m)))
+                      (:payload m)
+
+                      (and (= :rpc-req (get-in m [:event :type])) (= :blob-get-chunk (get-in m [:event :op])))
+                      (get-in m [:event :payload])
+
+                      :else nil)
+            cid (when (map? payload)
+                  (or (:cid payload) (get payload "cid")))]
+        (when (and (string? cid) (not (str/blank? cid)))
+          cid)))))
+
 (defn try-dispatch-relay-rpc-envelope
   "BIP-039 Wave E (Gate 3) + BIP-059-S5-1b r2 Dual-Read: Pure Sans-IO interceptor for signed
    Fressian `:rpc-req` (v1) and `:rpc/call` (Envelope v2) envelopes submitted to `POST /relay/v1/send`.
